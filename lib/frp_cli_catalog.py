@@ -818,14 +818,19 @@ def find(tokens, role=None, include_aliases=False):
         args = (_arg("HOST", C_CLIENT), _arg("remote-service", ["remote-service"]),
                 _arg("<NAME>", C_CLIENT_SERVICE))
         best = dict(best, args=args, tail="any" if setting else None,
-                    tail_fields={"destination": None, "service": None, "enabled": False, "disabled": False}
+                    tail_fields={"destination": None, "service": None, "hostname": None,
+                                 "publication": ["fqdn","port"], "application": ["http","https"],
+                                 "public-scheme": ["http","https"], "tls": ["server","passthrough"],
+                                 "enabled": False, "disabled": False}
                     if setting else {}, destructive=True, risk="outage" if setting else "irreversible",
                     confirmation="none" if setting else "y_n",
                     summary=("Create or edit" if setting else "Delete") + " an owned Remote Service from the Server",
-                    detail="The request is applied by the authenticated owning Agent. "
-                           "PENDING is not active. Remote Access policy is unchanged.",
+                    detail="Port requests are applied by the authenticated owning Agent. "
+                           "Explicit FQDN reservations are Server-owned and not exposed. "
+                           "New services default to this-host; existing edits preserve destination. "
+                           "Remote Access policy is unchanged.",
                     examples=(("set managed-host ubuntu-prod remote-service https",
-                               "set managed-host ubuntu-prod remote-service https destination this-host service https enabled")
+                               "set managed-host ubuntu-prod remote-service portal service https publication fqdn enabled")
                               if setting else ("unset managed-host ubuntu-prod remote-service https",)))
     if best is not None and best["path"] == ("unset", "managed-host") \
             and len(tokens) >= 4 and tokens[3] == "group":
@@ -1560,6 +1565,8 @@ def domain_help(topic, role):
             "  show service-object <NAME> references\n"
             "  set service-object <NAME> type <tcp|udp|fixed-tcp> port <PORT>\n"
             "  set service-object <NAME> port <PORT>\n"
+            "  set service-object <NAME> application <tcp|http|https>\n"
+            "  Application describes ordinary TCP intent; it does not enable shared ingress.\n"
             "  set service-group <NAME> members a,b\n"
             "  show service-group <NAME> references\n"
         )
@@ -1587,7 +1594,8 @@ def domain_help(topic, role):
             return "Managed Services inventory is available on a Data Relay Link server.\n"
         return ("Managed Services\n================\n\n"
                 "  show managed-services\n\n"
-                "List all Server port mappings with host, service, target and status.\n"
+                "List Server port mappings and pending FQDN reservations with host, service, target and status.\n"
+                "Public connection: SSH command, HTTP/HTTPS URL, RDP command or host:port. Replace <username> before SSH. Pending FQDNs are not exposed.\n"
                 "Disabled and pending mappings are included; released mappings are excluded.\n")
     if topic in ("remote-service", "remote-services"):
         if server:
@@ -1598,7 +1606,10 @@ def domain_help(topic, role):
                 "  show managed-host <HOST> remote-services\n"
                 "  set managed-host <HOST> remote-service <NAME>\n"
                 "  unset managed-host <HOST> remote-service <NAME>\n"
-                "Requests are applied by the owning compatible Agent; PENDING is not active.\n\n"
+                "  set managed-host <HOST> remote-service <NAME> service <SERVICE> enabled|disabled\n"
+                "  set managed-host <HOST> remote-service <NAME> service https publication fqdn enabled\n"
+                "Port requests are applied by the owning Agent; pending FQDNs are Server reservations.\n"
+                "New services default to this-host; PENDING is not active.\n\n"
                 "On an Agent Host:\n"
                 "  show remote-services\n"
                 "  set remote-service <NAME>\n"
@@ -1617,7 +1628,11 @@ def domain_help(topic, role):
             "  show remote-services\n"
             "  show remote-service <NAME>\n"
             "  set remote-service <NAME>   (reviewed create/edit wizard)\n"
-            "  set remote-service <NAME> destination <DEST|this-host> service <SERVICE> hostname <FQDN|none> enabled|disabled\n"
+            "  set remote-service <NAME> service <SERVICE> enabled|disabled\n"
+            "  set remote-service <NAME> service https publication fqdn enabled\n"
+            "  New services default to this-host. Optional destination <DEST>, hostname <FQDN|none> (port) or <auto|FQDN> (FQDN).\n"
+            "  Existing edits preserve omitted fields.\n"
+            "  FQDN is a pending Server reservation only; online changes require authenticated Server support.\n"
             "  unset remote-service <NAME>   (interactive y/N confirmation required)\n"
         )
     if topic == "internet-access":
@@ -1747,8 +1762,12 @@ def domain_help(topic, role):
                     "  system certificate renew",
                     "  system certificate status",
                     "  system certificate preflight",
+                    "  system certificate remote-service status",
+                    "  system certificate remote-service preflight",
+                    "  system certificate remote-service import <CERT> <KEY> [CHAIN]",
                     "  set server public-hostname <FQDN>",
                     "  set server bootstrap-hostname <FQDN>",
+                    "  set server publication-domain <FQDN>",
                 ]
             )
         if client:
@@ -2530,12 +2549,16 @@ NAVIGATION_TREE = {
         ("certificate_issue", "Issue Certificate", "Request and install a certificate for the configured hostname.", "command", "system certificate issue"),
         ("certificate_import", "Import Certificate", "Install a certificate and matching private key from local files.", "workflow", "import_mcp_certificate"),
         ("certificate_renew", "Renew Certificate", "Renew the certificate for the configured hostname.", "command", "system certificate renew"),
+        ("remote_certificate_status", "Remote Service Certificate Status", "Show staged web certificates, not active listeners.", "command", "system certificate remote-service status"),
+        ("remote_certificate_preflight", "Remote Service Certificate Preflight", "Check staged certificate coverage and unresolved ingress prerequisites.", "command", "system certificate remote-service preflight"),
+        ("remote_certificate_import", "Stage Remote Service Certificate", "Validate and store a matching web certificate/key without activating ingress.", "workflow", "import_remote_service_certificate"),
         ("back", "Back", "", "back", None),
     ),
     "server.system.settings": (
         ("server_show_settings", "Show current Server settings", "Inspect configured endpoints, hostnames and port range.", "command", "system status"),
         ("server_set_public", "Remote Service public hostname", "Set the public FQDN used by Remote Service endpoints.", "workflow", "set_public_hostname"),
         ("server_set_bootstrap", "Bootstrap hostname", "Set the hostname used by the Zero-Touch bootstrap endpoint.", "workflow", "set_bootstrap_hostname"),
+        ("server_set_publication_domain", "Publication domain", "Configure the separate web publication suffix; does not activate ingress.", "workflow", "set_publication_domain"),
         ("back", "Back", "", "back", None),
     ),
     "server.system.backup": (

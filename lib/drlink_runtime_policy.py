@@ -247,7 +247,11 @@ def build_proxy_map(plane: ControlPlane) -> dict[str, dict]:
             "public_port": svc["public_port"],
             "client_label": label,
             "hostname": hostname,
-            "enabled": bool(svc["enabled"]),
+            # The legacy/public TCP policy lane must never grant FQDN intent.
+            # A future qualified internal lane needs an explicit admission
+            # contract; a generic enabled bit is not that contract.
+            "enabled": bool(svc["enabled"]) and not (
+                "publication_mode" in svc.keys() and svc["publication_mode"] == "fqdn"),
             "target_mode": svc["target_mode"],
             "target_host": svc["target_host"],
             "target_port": int(svc["target_port"] or 0),
@@ -327,6 +331,7 @@ def authorize_remote(
     proxy_name: str,
     source_ip: str,
     validated_revision: Optional[int] = None,
+    expected_fixture_binding: Optional[dict] = None,
 ) -> dict:
     """Authorize an inbound NewUserConn using canonical Remote Access rules.
 
@@ -372,6 +377,25 @@ def authorize_remote(
     if mapped is None:
         result["reason"] = REASON_UNMAPPED_PROXY
         return result
+
+    if expected_fixture_binding is not None:
+        # Additional restriction only; never grants a pending service or
+        # replaces canonical ordered Remote Access evaluation.
+        row = plane.conn.execute("SELECT row_version FROM published_services WHERE id=?",
+                                 (mapped["published_id"],)).fetchone()
+        epoch = plane.conn.execute("SELECT epoch FROM server_epoch WHERE id=1").fetchone()
+        if (not isinstance(expected_fixture_binding,dict)
+                or mapped["published_id"] != expected_fixture_binding.get("publication_id")
+                or mapped["client_id"] != expected_fixture_binding.get("owner_id")
+                or proxy_name != expected_fixture_binding.get("proxy_name")
+                or row is None or int(row[0]) != expected_fixture_binding.get("generation")
+                or epoch is None or epoch[0] != expected_fixture_binding.get("server_epoch")
+                or mapped["target_mode"] != expected_fixture_binding.get("target_mode")
+                or mapped["target_host"] != expected_fixture_binding.get("target_host")
+                or mapped["target_port"] != expected_fixture_binding.get("target_port")
+                or (mapped["public_port"] is not None and mapped["public_port"] != expected_fixture_binding.get("relay_port"))):
+            result["reason"] = "RELAY_FIXTURE_BINDING_MISMATCH"
+            return result
 
     result["client_id"] = mapped["client_id"]
     result["service_id"] = mapped["service_id"]

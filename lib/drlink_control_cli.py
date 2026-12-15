@@ -70,7 +70,7 @@ def _configuration_export(plane: ControlPlane, rest):
         )
     from drlink_v24_bundle import export_configuration_v24
 
-    text = export_configuration_v24(plane)
+    text = export_configuration_v24(plane, live_pending=True)
     Path = __import__("pathlib").Path
     Path(out_path).write_text(text, encoding="utf-8")
     sys.stdout.write("Configuration exported (redacted): %s\n" % out_path)
@@ -305,6 +305,8 @@ def _public_command_is_read_only(tokens) -> bool:
     if op == "export" and len(tokens) >= 3 and tokens[2] == "configuration":
         return True
     if op == "certificate" and len(tokens) >= 3 and tokens[2] in ("status", "preflight"):
+        return True
+    if tokens[:3] == ["system", "certificate", "remote-service"] and tokens[3:] in (["status"], ["preflight"]):
         return True
     return False
 
@@ -1535,6 +1537,37 @@ def _ai_identity_action(plane: ControlPlane, name: str, args: list[str]) -> int:
     return 0
 
 
+def _remote_service_certificate(plane: ControlPlane, rest):
+    """Separate staged web material from legacy MCP activation."""
+    import drlink_v24 as v24
+
+    if v24.detect_cli_role(plane.root) != "server":
+        raise SystemExit("Remote Service certificate management requires a DRLink Server.")
+    try:
+        if rest == ["status"]:
+            sys.stdout.write(json.dumps({"purpose": "remote-service", "certificates":
+                mcp_tls.remote_service_certificate_status(plane.root)}, indent=2) + "\n")
+            return 0
+        if rest == ["preflight"]:
+            report = mcp_tls.remote_service_certificate_preflight(plane.root, plane=plane)
+            sys.stdout.write(json.dumps(report, indent=2) + "\n")
+            return 1
+        if len(rest) in (3, 4) and rest[0] == "import" and not any(arg.startswith("-") for arg in rest[1:]):
+            view = mcp_tls.stage_remote_service_certificate(
+                plane.root, cert_path=rest[1], key_path=rest[2],
+                chain_path=rest[3] if len(rest) == 4 else None)
+            mcp_tls._audit(plane, "remote_service_certificate_staged",
+                           hostname=view["scope_id"], mode=mcp_tls.MODE_USER_CERTIFICATE,
+                           extra={"fingerprint": view["fingerprint_sha256"]},
+                           purpose="remote-service")
+            sys.stdout.write("Certificate staged; NOT ACTIVE. No frontend or MCP change.\n")
+            sys.stdout.write(json.dumps(view, indent=2) + "\n")
+            return 0
+        raise SystemExit("Usage: system certificate remote-service status | preflight | import <CERT> <KEY> [CHAIN]")
+    except McpTlsError as exc:
+        raise SystemExit("%s (%s)" % (exc, exc.failure_class)) from exc
+
+
 def _system_certificate(plane: ControlPlane, rest):
     if not rest:
         raise SystemExit(
@@ -1545,9 +1578,14 @@ def _system_certificate(plane: ControlPlane, rest):
             "  system certificate renew [--force]\n"
             "  system certificate status\n"
             "  system certificate preflight\n"
+            "  system certificate remote-service status\n"
+            "  system certificate remote-service preflight\n"
+            "  system certificate remote-service import <CERT> <KEY> [CHAIN]\n"
         )
     op = rest[0]
     root = plane.root
+    if op == "remote-service":
+        return _remote_service_certificate(plane, rest[1:])
     try:
         if op != "status":
             mcp_tls.require_public_frontend(root)

@@ -148,7 +148,7 @@ A DRLink Agent is the software installed on that Managed Host.
 
 A Managed Host is usable as a Network Object selector where the policy context allows it, but Managed Host lifecycle remains under Managed Host commands.
 
-`show managed-services` lists all non-released Server-managed mappings, ordered by public port: public endpoint, Managed Host, service name, target and recorded status. It does not mutate service state or prove end-to-end target reachability. `show managed-host-groups` lists groups and counts; `show managed-host-group <GROUP>` lists actual member IDs, names and hostnames, or an explicit empty result. Group membership changes preserve Agent identity, Remote Services and public ports. Managed Host Groups are distinct from Network Groups.
+`show managed-services` lists all non-released Server-managed mappings, ordered by public port: copy-ready public connection (SSH command, HTTP/HTTPS URL, RDP command or generic host:port), Managed Host, service name, target and recorded status. Pending FQDN reservations display their proposed scheme-qualified URL with PENDING_INGRESS, not an active endpoint. It does not mutate service state or prove end-to-end target reachability. `show managed-host-groups` lists groups and counts; `show managed-host-group <GROUP>` lists actual member IDs, names and hostnames, or an explicit empty result. Group membership changes preserve Agent identity, Remote Services and public ports. Managed Host Groups are distinct from Network Groups.
 
 ## 8. Network Objects
 
@@ -226,6 +226,10 @@ Agent Host
 
 Remote Service supports TCP and Fixed TCP Service Objects. UDP Remote Service is not supported.
 The Remote Service wizards offer only supported (TCP/Fixed TCP) Service Objects and Groups and may create a missing Service Object inline. The Network Group wizard offers Network Objects only (no nested Group creation), and a wizard Apply that changes nothing writes no revision, audit record, or runtime change. The Windows Agent wizard uses free-text prompts without contextual choices; unsupported values are rejected at apply time.
+
+### Planned HSI-5..9 HTTP/HTTPS FQDN publication
+
+Use the same Remote Service and Service Object model. A confirmed HTTP/HTTPS application may be published with a stable Server-assigned FQDN on standard HTTP/HTTPS ports. The existing TCP Service Object remains the destination/policy selector; application intent must be explicit and must not be inferred from arbitrary names/ports. New web services default to FQDN, existing services retain their endpoint/exposure, and explicit port mode is supported. Server TLS termination with a covering imported or managed certificate, verified HTTPS origin or HTTP origin, and existing TLS passthrough are distinct modes. Server controls certificate lifecycle and publication authority; Agent owns its service configuration and never receives the Server private key. No additional access-policy subsystem or automatic grants, no new top-level CLI menu, no automatic DNS/firewall change. Exact CLI/Bundle contract is planned in the CLI Master §32.1. Current behavior and release gates remain unchanged until qualification.
 
 ### v2.4 Custom TCP half-close limitation
 

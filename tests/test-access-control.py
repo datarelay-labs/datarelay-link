@@ -492,6 +492,69 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
         denied = self._authorize_via_cache()
         self.assertEqual(denied["decision"], self.RP.DECISION_DENY)
 
+    def test_isolated_relay_scope_restricts_registration_and_canonical_policy(self):
+        from http.client import HTTPConnection
+        from threading import Thread
+        from drlink_control_plane import ControlPlane
+        import drlink_v24 as v24
+        with_plane=ControlPlane(str(self.root))
+        try:
+            v24.ensure_policy_mode(with_plane,"remote","whitelist",oneshot=True)
+            row=with_plane.conn.execute(
+                "SELECT id,row_version FROM published_services WHERE client_id=? AND name='ssh'",(self.mid,)).fetchone()
+            epoch=with_plane.conn.execute("SELECT epoch FROM server_epoch WHERE id=1").fetchone()[0]
+            scope={"publication_id":row["id"],"owner_id":self.mid,"generation":row["row_version"],
+                "proxy_name":self.RP.expected_proxy_name("alpha-host",self.mid,"ssh"),
+                "relay_port":6001,"server_epoch":epoch,"target_host":"127.0.0.1",
+                "target_mode":"self","target_port":22}
+        finally:
+            with_plane.close()
+        self.cache.reload(force=True)
+        handler=self.plugin.make_handler(self.cache,"/access-auth",relay_fixture_binding=scope)
+        server=self.plugin.ThreadingHTTPServer(("127.0.0.1",0),handler)
+        thread=Thread(target=server.serve_forever,daemon=True)
+        thread.start()
+        def call(op,content,body_op=None):
+            conn=HTTPConnection("127.0.0.1",server.server_address[1],timeout=5)
+            try:
+                conn.request("POST","/access-auth?op="+op,
+                    body=json.dumps({"op":body_op or op,"content":content}),
+                    headers={"Content-Type":"application/json"})
+                response=conn.getresponse()
+                self.assertEqual(response.status,200)
+                return json.loads(response.read())
+            finally:
+                conn.close()
+        try:
+            register={"proxy_name":scope["proxy_name"],"proxy_type":"tcp","remote_port":6001}
+            self.assertFalse(call("NewProxy",register)["reject"])
+            for delta in ({"remote_port":0},{"remote_port":6002},{"proxy_type":"udp"},
+                          {"proxy_name":"other"},{"group":"shared"},{"group_key":"key"}):
+                self.assertTrue(call("NewProxy",dict(register,**delta))["reject"])
+            self.assertTrue(call("NewProxy",register,body_op="NewUserConn")["reject"])
+            self.assertTrue(call("Login",register)["reject"])
+            request={"proxy_name":scope["proxy_name"],"proxy_type":"tcp","remote_addr":"198.51.100.9:12345"}
+            self.assertFalse(call("NewUserConn",request)["reject"])
+            self.assertTrue(call("NewUserConn",dict(request,remote_addr="203.0.113.9:12345"))["reject"])
+            self.assertTrue(call("NewUserConn",dict(request,proxy_name="other"))["reject"])
+            # A stale binding cannot be made valid merely by supplying an
+            # allowed source and a known proxy name.
+            probe=ControlPlane(str(self.root))
+            try:
+                for delta in ({"generation":scope["generation"]+1},{"server_epoch":"old"},
+                              {"publication_id":"other"},{"owner_id":"other"},{"target_port":2222},
+                              {"relay_port":6002}):
+                    verdict=self.RP.authorize_remote(probe,proxy_name=scope["proxy_name"],
+                        source_ip="198.51.100.9",expected_fixture_binding=dict(scope,**delta))
+                    self.assertEqual(verdict["decision"],self.RP.DECISION_DENY)
+                    self.assertEqual(verdict["reason"],"RELAY_FIXTURE_BINDING_MISMATCH")
+            finally:
+                probe.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
     def test_healthz_503_when_policy_missing(self):
         from http.client import HTTPConnection
         from threading import Thread

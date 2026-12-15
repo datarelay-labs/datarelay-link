@@ -108,6 +108,7 @@ CREATE TABLE IF NOT EXISTS service_objects (
   name TEXT NOT NULL UNIQUE COLLATE NOCASE,
   type TEXT NOT NULL,
   port INTEGER NOT NULL,
+  application TEXT CHECK(application IS NULL OR (type = 'tcp' AND application IN ('tcp','http','https'))),
   description TEXT NOT NULL DEFAULT '',
   row_version INTEGER NOT NULL DEFAULT 1,
   created_revision INTEGER,
@@ -437,9 +438,22 @@ def _ensure_v2_schema_in_batch(conn: sqlite3.Connection) -> None:
         (("client_id", None), ("name", None)),
         "{r}status = 'PENDING'",
     )
+    service_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(service_objects)")}
+    if "application" not in service_cols:
+        conn.execute("ALTER TABLE service_objects ADD COLUMN application TEXT "
+                     "CHECK(application IS NULL OR (type = 'tcp' AND application IN ('tcp','http','https')))")
     published_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(published_services)")}
     if "public_hostname" not in published_cols:
         conn.execute("ALTER TABLE published_services ADD COLUMN public_hostname TEXT")
+    # A pending FQDN reservation is never an enabled legacy port publication.
+    # This database constraint also fences older reconciliation writers.
+    if "publication_mode" not in published_cols:
+        conn.execute("ALTER TABLE published_services ADD COLUMN publication_mode TEXT "
+                     "NOT NULL DEFAULT 'port' CHECK(publication_mode='port' OR "
+                     "(publication_mode='fqdn' AND public_port IS NULL AND enabled=0 "
+                     "AND public_hostname IS NOT NULL AND length(public_hostname)>0))")
+    if "publication_intent_json" not in published_cols:
+        conn.execute("ALTER TABLE published_services ADD COLUMN publication_intent_json TEXT")
     ensure_partial_unique_index(
         conn,
         "published_services_public_hostname_unique",
@@ -496,6 +510,10 @@ def _ensure_v2_schema_in_batch(conn: sqlite3.Connection) -> None:
 
     with ConnectionWriter(conn).batch():
         now = utc_now_iso()
+        # Publication CAS also needs an epoch on a fresh authenticated
+        # catalog without performing a configuration write during a read.
+        if conn.execute("SELECT epoch FROM server_epoch WHERE id=1").fetchone() is None:
+            conn.execute("INSERT INTO server_epoch(id,epoch) VALUES(1,?)", (secrets.token_hex(8),))
         for plane in POLICY_PLANES:
             row = conn.execute("SELECT plane FROM access_policies WHERE plane = ?", (plane,)).fetchone()
             if not row:
@@ -517,9 +535,9 @@ def _ensure_v2_schema_in_batch(conn: sqlite3.Connection) -> None:
             for name, stype, port in seeds:
                 conn.execute(
                     "INSERT OR IGNORE INTO service_objects"
-                    "(id, name, type, port, description, row_version, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, '', 1, ?, ?)",
-                    (_new_id("sobj"), name, stype, port, now, now),
+                    "(id, name, type, port, application, description, row_version, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, '', 1, ?, ?)",
+                    (_new_id("sobj"), name, stype, port, name if name in ("http", "https") else "tcp", now, now),
                 )
 
 
@@ -667,12 +685,125 @@ def _agent_remote_service_mgmt_snapshot(
     }
 
 
+def _pending_web_version(record):
+    return {"id": record["id"], "generation": record["generation"]} if record else {"id": None, "generation": None}
+
+
+def _pending_web_restore_fields(record):
+    """Restore desired state and assigned name, not a released publication ID."""
+    if not record or not record.get("destination") or not record.get("service"):
+        raise ControlPlaneError("Cannot restore incomplete pending FQDN definition")
+    fields = {"destination": record["destination"], "service": record["service"],
+              "enabled": record["desired_enabled"], "application": record["application"],
+              "public_scheme": record["public_scheme"], "tls_mode": record["tls_mode"]}
+    if record["hostname_intent"] == "auto":
+        fields.update(hostname="auto", assigned_hostname=record["public_hostname"])
+    else:
+        fields["hostname"] = record["public_hostname"]
+    return fields
+
+
+def _pending_web_desired(record):
+    if record is None:
+        return None
+    return {key: record[key] for key in ("destination", "service", "desired_enabled",
+            "application", "public_scheme", "tls_mode", "hostname_intent", "public_hostname")}
+
+
+def _record_pending_web_ack(plane_db, name, epoch, prior, result, *, cancel, prior_selector=None):
+    """Journal authenticated acknowledgment before any projection refresh can fail."""
+    import drlink_mgmt_sync as mgmt
+    try:
+        if not isinstance(result, dict) or str(result.get("name", "")).casefold() != name.casefold():
+            raise ValueError("wrong acknowledgment name")
+        if cancel:
+            if not prior or result.get("state") != "CANCELLED" or result.get("id") != prior["id"]:
+                raise ValueError("invalid cancellation acknowledgment")
+            after = None
+        else:
+            after = mgmt._parse_expected_publication_version(
+                {"id": result.get("id"), "generation": result.get("generation")})
+            if (after["id"] is None or result.get("server_epoch") != epoch
+                    or result.get("state") != "PENDING_INGRESS" or result.get("publication_mode") != "fqdn"
+                    or "public_port" not in result or result["public_port"] is not None
+                    or (not prior and after["generation"] != 1)
+                    or (prior and (after["id"] != prior["id"]
+                        or after["generation"] not in (prior["generation"], prior["generation"] + 1)))):
+                raise ValueError("invalid reservation acknowledgment")
+            if prior and after == _pending_web_version(prior):
+                return after  # authoritative no-op; never undo an unchanged write
+    except (ValueError, KeyError, TypeError, ControlPlaneError) as exc:
+        _record_agent_mgmt_effect(plane_db, {"op":"ambiguous-web", "name":name, "root":plane_db.root})
+        raise mgmt.MgmtAmbiguousWriteError("Pending FQDN acknowledgment could not be verified; review Server state.") from exc
+    _record_agent_mgmt_effect(plane_db, {"op":"pending-web", "name":name, "root":plane_db.root,
+        "epoch":epoch, "prior":dict(prior) if prior else None, "prior_selector":prior_selector,
+        "after":after if after else _pending_web_version(None)})
+    return after
+
+
+def _compensate_pending_web_effect(mgmt, item, *, root=None):
+    """Only compensate the version acknowledged by this operation.
+
+    A cancellation can restore the exact desired FQDN but creates a fresh
+    publication identity. Never overwrite a later operator's reservation.
+    """
+    name, epoch = item["name"], item["epoch"]
+    catalog = mgmt.fetch_server_catalog(root=root)
+    actual_epoch, records = mgmt.pending_web_catalog_records(catalog)
+    current = next((r for r in records if r["name"].casefold() == name.casefold()), None)
+    if actual_epoch != epoch or _pending_web_version(current) != item["after"]:
+        raise ControlPlaneError("PUBLICATION_CONFLICT: pending FQDN changed after acknowledgment")
+    if any(str(r.get("name", "")).casefold() == name.casefold() for r in catalog.get("ownedRemoteServices", [])):
+        raise ControlPlaneError("PUBLICATION_CONFLICT: port publication now owns this name")
+    expected = item["after"]
+    prior = item["prior"]
+    if prior:
+        selector = mgmt.pending_web_selector_review(catalog,prior["destination"],prior["service"])
+        if not item.get("prior_selector") or selector != item["prior_selector"]:
+            raise ControlPlaneError("PUBLICATION_CONFLICT: prior FQDN selector changed; cannot restore previous binding")
+        mgmt.reserve_pending_web_on_server(root=root, name=name,
+            expected_publication_version=expected, expected_server_epoch=epoch, expected_selector=selector,
+            **_pending_web_restore_fields(prior))
+    elif current:
+        mgmt.cancel_pending_web_on_server(root=root, name=name,
+            expected_publication_version=expected, expected_server_epoch=epoch)
+    refreshed = mgmt.fetch_server_catalog(root=root)
+    restored_epoch, records = mgmt.pending_web_catalog_records(refreshed)
+    restored = next((r for r in records if r["name"].casefold() == name.casefold()), None)
+    if restored_epoch != epoch or _pending_web_desired(restored) != _pending_web_desired(prior):
+        raise ControlPlaneError("Pending FQDN compensation could not verify restored desired state")
+
+
 def _compensate_agent_mgmt_effect(mgmt, item: dict, *, root: Optional[str] = None) -> None:
     name = str(item.get("name") or "").strip()
     if not name:
         return
     op = str(item.get("op") or "")
     effect_root = item.get("root") or root
+    if op == "ambiguous-web":
+        raise ControlPlaneError("Pending FQDN write outcome is unknown; synchronize and review before retrying")
+    if op == "pending-web":
+        _compensate_pending_web_effect(mgmt, item, root=effect_root)
+        return
+    if op == "ambiguous-port":
+        raise ControlPlaneError("Reviewed port write outcome unknown; no automatic compensation of an unowned version")
+    if op == "reviewed-port":
+        catalog=mgmt.fetch_server_catalog(root=effect_root)
+        epoch,current=mgmt.reviewed_port_record(catalog,name)
+        if epoch!=item["epoch"] or mgmt.reviewed_port_version(current)!=item["after"]:
+            raise ControlPlaneError("PUBLICATION_CONFLICT: reviewed port changed after acknowledgment")
+        prior=item["prior"]
+        if prior:
+            selector=mgmt.pending_web_selector_review(catalog,prior["destination"],prior["service"],allow_fixed=True)
+            if selector!=item["prior_selector"]:
+                raise ControlPlaneError("PUBLICATION_CONFLICT: prior port selector changed; cannot restore previous binding")
+            mgmt.reviewed_port_upsert(effect_root,name,epoch,item["after"],selector,prior,exact=True)
+        elif current:
+            mgmt.reviewed_port_delete(effect_root,name,epoch,item["after"])
+        restored_epoch,restored=mgmt.reviewed_port_record(mgmt.fetch_server_catalog(root=effect_root),name)
+        if restored_epoch!=epoch or mgmt.reviewed_port_definition(restored)!=mgmt.reviewed_port_definition(prior):
+            raise ControlPlaneError("Reviewed port compensation could not verify restored definition")
+        return
     if op == "create-rs":
         mgmt.delete_remote_service_on_server(root=effect_root, name=name)
         return
@@ -720,7 +851,7 @@ def reconcile_agent_mgmt_side_effects(
         if not name or name.lower() in keep:
             continue
         op = str(item.get("op") or "")
-        if op not in ("create-rs", "update-rs", "delete-rs"):
+        if op not in ("create-rs", "update-rs", "delete-rs", "pending-web", "ambiguous-web", "reviewed-port", "ambiguous-port"):
             continue
         try:
             _compensate_agent_mgmt_effect(mgmt, item, root=root)
@@ -728,6 +859,16 @@ def reconcile_agent_mgmt_side_effects(
         except Exception as exc:
             report["ok"] = False
             report["failures"].append("%s %s: %s" % (op, name, exc))
+    if any(item.get("op") in ("pending-web", "ambiguous-web") for item in effects):
+        # Compensation may advance the Server generation or recreate a
+        # cancelled identity. Replace the rolled-back cache with signed truth.
+        try:
+            catalog = mgmt.fetch_server_catalog(root=root or plane_db.root)
+            mgmt.pending_web_catalog_records(catalog)
+            mgmt.refresh_pending_web_projection(plane_db, catalog)
+        except Exception as exc:
+            report["ok"] = False
+            report["failures"].append("pending FQDN projection refresh: %s" % exc)
     return report
 
 
@@ -2952,21 +3093,40 @@ def validate_service_object_port(value: object) -> int:
     return port
 
 
+def validate_service_application(stype: str, application: str) -> str:
+    """Application intent is descriptive and valid only for ordinary TCP."""
+    if not isinstance(application, str) or application not in ("tcp", "http", "https"):
+        raise ControlPlaneError("Service Object application must be tcp, http, or https")
+    if stype != "tcp":
+        raise ControlPlaneError("Service Object application requires ordinary TCP")
+    return application
+
+
 def set_service_object(
     plane_db,
     name: str,
     *,
     type: Optional[str] = None,
     port: Optional[int] = None,
+    application: Optional[str] = None,
     oneshot: bool = False,
     confirm: Optional[bool] = None,
 ) -> dict:
     name = validate_public_name(name, "Service Object name")
     existing = get_service_object(plane_db, name)
+    # Only explicit new application intent supplies defaults. Never infer web
+    # semantics from a name or port, or change an existing object's port.
+    if oneshot and existing is None and application in ("http", "https"):
+        if type is None:
+            type = "tcp"
+        if port is None and type == "tcp":
+            port = 80 if application == "http" else 443
     if oneshot or (type and port is not None) or (existing and port is not None):
         if existing:
             # Existing-resource partial edit: omitted type keeps current type;
             # port is required for a mutation.
+            if port is None and application is not None:
+                port = int(existing['port'])
             if port is None:
                 raise ControlPlaneError(
                     cli_error("Service Object is incomplete.", expected="  port")
@@ -2994,6 +3154,10 @@ def set_service_object(
             if stype not in SERVICE_TYPES:
                 raise ControlPlaneError("Service Object type must be tcp, udp, or fixed-tcp")
         port = validate_service_object_port(port)
+        if application is not None:
+            app = validate_service_application(stype, application)
+        else:
+            app = existing["application"] if existing and stype == "tcp" else None
         if existing:
             refs = service_object_references(plane_db, name)
             if existing["type"] != stype and refs:
@@ -3027,26 +3191,28 @@ def set_service_object(
                 type=stype,
                 port=port,
             )
-            if impact is None and str(existing["type"]) == stype and int(existing["port"]) == int(port):
+            if impact is None and str(existing["type"]) == stype and int(existing["port"]) == int(port) and existing["application"] == app:
                 return {"operation": "noop", "name": name}
 
             def write():
                 plane_db.conn.execute(
-                    "UPDATE service_objects SET type = ?, port = ?, row_version = row_version + 1, "
+                    "UPDATE service_objects SET type = ?, port = ?, application = ?, row_version = row_version + 1, "
                     "updated_at = ? WHERE id = ?",
-                    (stype, port, utc_now_iso(), existing["id"]),
+                    (stype, port, app, utc_now_iso(), existing["id"]),
                 )
                 # Keep policy enforcement aligned with the reusable Service Object:
                 # rematerialize every Remote/Internet rule that references this object
                 # (directly or via a Service Group).
-                rematerialize_dependent_rules_for_service_object(plane_db, existing["id"])
+                if existing["type"] != stype or int(existing["port"]) != port:
+                    rematerialize_dependent_rules_for_service_object(plane_db, existing["id"])
                 # A failed publication refresh must abort the whole edit: _mutate rolls
                 # the object change back so object and published target never diverge.
                 from drlink_upgrade_reconcile import (
                     rematerialize_published_targets_for_service_object,
                 )
 
-                rematerialize_published_targets_for_service_object(plane_db, existing["id"])
+                if existing["type"] != stype or int(existing["port"]) != port:
+                    rematerialize_published_targets_for_service_object(plane_db, existing["id"])
                 return {"entity": {"type": "service-object", "id": existing["id"], "name": name}, "operation": "update"}
 
             return plane_db._mutate(
@@ -3063,9 +3229,9 @@ def set_service_object(
             oid = _new_id("sobj")
             now = utc_now_iso()
             plane_db.conn.execute(
-                "INSERT INTO service_objects(id, name, type, port, description, row_version, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, '', 1, ?, ?)",
-                (oid, name, stype, port, now, now),
+                "INSERT INTO service_objects(id, name, type, port, application, description, row_version, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, '', 1, ?, ?)",
+                (oid, name, stype, port, app, now, now),
             )
             return {"entity": {"type": "service-object", "id": oid, "name": name}, "operation": "create"}
 
@@ -7450,6 +7616,96 @@ def deliver_pending_remote_service_requests(plane, client_id: str) -> list[dict]
 _UNREVIEWED_REMOTE_SERVICE = object()
 
 
+def pending_web_managed_record(plane, client_id, name):
+    row = plane.conn.execute(
+        "SELECT s.*,m.destination_name,o.name AS object_name,e.epoch "
+        "FROM published_services s LEFT JOIN remote_service_meta m ON m.service_id=s.id "
+        "LEFT JOIN service_objects o ON o.id=m.service_object_id "
+        "JOIN server_epoch e ON e.id=1 WHERE s.client_id=? AND s.name=? COLLATE NOCASE "
+        "AND s.released=0 AND s.publication_mode='fqdn'", (client_id,name)).fetchone()
+    if row is None:
+        return None
+    return {"id":row["id"],"name":row["name"],"generation":int(row["row_version"]),
+            "server_epoch":row["epoch"],"public_hostname":row["public_hostname"],
+            "destination":row["destination_name"],"service":row["object_name"],
+            **json.loads(row["publication_intent_json"])}
+
+
+def change_pending_web_managed(plane, host, name, fields, *, cancel=False, observed=None, reviewed=None, selector_review=None):
+    """Server-owned reservation, not an Agent application or port request."""
+    from frp_control_locks import ExclusiveFileLock, LockTimeout, registry_lock_path
+    from frp_server_config import load_config
+    from drlink_mgmt_sync import _require_managed_host
+    from drlink_v24_runtime import remote_service_proxy_id
+
+    if detect_cli_role(plane.root) == "agent":
+        raise ControlPlaneError(role_error_server_resource("Managed Host Remote Services"))
+    client_id = plane.require_client(host)["id"]
+    name = validate_public_name(name,"Remote Service name")
+    root = Path(plane.root or "/")
+    try:
+        cfg = load_config(root / "etc/drlink/config.json")
+        registry = Path(cfg["registry_file"])
+        if not registry.is_absolute():
+            raise ValueError("registry path must be absolute")
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise ControlPlaneError("Authoritative registry configuration unavailable") from exc
+    try:
+        with ExclusiveFileLock(registry_lock_path(root,registry)):
+            try:
+                state = json.loads(registry.read_text(encoding="utf-8"))
+                if state.get("schema_version") != 2 or not isinstance(state["clients"],dict):
+                    raise ValueError("invalid registry schema")
+                services = state["clients"][client_id]["services"]
+                if not isinstance(services,dict) or any(not isinstance(rec,dict) for rec in services.values()):
+                    raise ValueError("invalid registry service inventory")
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                raise ControlPlaneError("Authoritative registry unavailable or invalid") from exc
+            aliases = {name.casefold(),remote_service_proxy_id(name).casefold()}
+            if any(str(sid).casefold() in aliases or str(rec.get("name") or "").casefold() in aliases
+                   for sid,rec in services.items()):
+                raise ControlPlaneError("Pending FQDN conflicts with existing registry service")
+            _require_managed_host(plane,client_id)
+            current = pending_web_managed_record(plane,client_id,name)
+            epoch = current_server_epoch(plane)
+            if reviewed is not None:
+                actual = (epoch, current["id"] if current else None,
+                          current["generation"] if current else None)
+                if actual != reviewed:
+                    raise ControlPlaneError("PUBLICATION_CONFLICT: FQDN changed after review")
+            if cancel:
+                if not observed:
+                    raise ControlPlaneError("Cancellation requires observed FQDN reservation")
+                return plane.cancel_pending_web_publication(client_id,name,
+                    expected_version={"id":observed["id"],"generation":observed["generation"]},
+                    expected_epoch=observed["server_epoch"])
+            if fields.get("publication","fqdn") != "fqdn":
+                raise ControlPlaneError("FQDN to port migration is not implemented")
+            if not current and any(key not in fields for key in ("service","enabled")):
+                raise ControlPlaneError("New FQDN requires service and enabled|disabled; destination defaults to this-host")
+            if not current and _managed_remote_service_definition(plane,client_id,name):
+                raise ControlPlaneError("Existing port publication requires reviewed migration")
+            prior = current or {}
+            expected = {"id":prior.get("id"),"generation":prior.get("generation")}
+            destination = fields.get("destination",prior.get("destination","this-host"))
+            service = fields.get("service",prior.get("service"))
+            if selector_review is None:
+                from drlink_upgrade_reconcile import resolve_authoritative_remote_target
+                from drlink_mgmt_sync import pending_web_service_review, pending_web_destination_review
+                target = resolve_authoritative_remote_target(plane,destination=destination,
+                    owner_client_id=client_id,service_name=service)
+                selector_review = {"service":pending_web_service_review(target["service_object"]),
+                    "destination":pending_web_destination_review(plane,client_id,destination,resolved=target)}
+            return plane.reserve_pending_web_publication(client_id,name,
+                destination=destination, service=service, expected_selector=selector_review,
+                enabled=fields["enabled"]=="yes" if "enabled" in fields else prior["desired_enabled"],
+                expected_version=expected,expected_epoch=epoch,
+                **{wire:fields[key] for key,wire in (("application","application"),("hostname","hostname"),
+                    ("public-scheme","public_scheme"),("tls","tls_mode")) if key in fields})
+    except LockTimeout as exc:
+        raise ControlPlaneError("Authoritative registry busy; retry after the current operation") from exc
+
+
 def queue_managed_remote_service(plane, host: str, name: str, *,
                                  destination: Optional[str] = None,
                                  service: Optional[str] = None,
@@ -7469,6 +7725,9 @@ def queue_managed_remote_service(plane, host: str, name: str, *,
 
     def write():
         _require_managed_host(plane, client_id)
+        if plane.conn.execute("SELECT 1 FROM published_services WHERE client_id=? AND name=? COLLATE NOCASE "
+                "AND publication_mode='fqdn' AND released=0", (client_id,name)).fetchone():
+            raise ControlPlaneError("Pending FQDN publication requires explicit web lifecycle handling")
         if plane.conn.execute(
             "SELECT 1 FROM managed_remote_service_requests "
             "WHERE client_id=? AND name=? COLLATE NOCASE AND status='PENDING'",
@@ -7490,10 +7749,10 @@ def queue_managed_remote_service(plane, host: str, name: str, *,
                 raise ControlPlaneError("Remote Service not found on this Managed Host.")
             desired = {}
         else:
-            if existing is None and (destination is None or service is None or enabled is None):
-                raise ControlPlaneError("New Remote Service requires destination, service and enabled|disabled.")
+            if existing is None and (service is None or enabled is None):
+                raise ControlPlaneError("New Remote Service requires service and enabled|disabled; destination defaults to this-host.")
             desired = {
-                "destination": destination if destination is not None else existing["destination"],
+                "destination": destination if destination is not None else existing["destination"] if existing else "this-host",
                 "service": service if service is not None else existing["service"],
                 "enabled": enabled if enabled is not None else existing["enabled"],
             }
@@ -8687,6 +8946,105 @@ def allocate_endpoint_port(plane_db, client_id: str, service_name: str, pool_cla
         )
 
 
+def pending_web_agent_record(plane_db, name):
+    from drlink_mgmt_sync import cached_pending_web_publications
+    return next((row for row in cached_pending_web_publications(plane_db)
+                 if row["name"].casefold() == name.casefold()),None)
+
+
+def change_pending_web_agent(plane_db, name, fields, *, cancel=False, observed=None, reviewed=None, selector_review=None, _bundle_effect=False):
+    """Online-only reservation changes, isolated from legacy Agent runtime."""
+    import drlink_mgmt_sync as mgmt
+    import drlink_v24_runtime as runtime
+    from frp_control_locks import ExclusiveFileLock, LockTimeout
+    name = validate_public_name(name,"Remote Service name")
+    root = plane_db.root
+    if not _agent_synchronize_lock_held():
+        if plane_db.conn.in_transaction:
+            raise ControlPlaneError("Pending FQDN requires the Agent synchronization guard before a database transaction")
+        try:
+            with ExclusiveFileLock(runtime._client_state_path(root).with_name("client-synchronize.lock"),
+                                   timeout=float(os.environ.get("DRLINK_SYNCHRONIZE_LOCK_TIMEOUT") or 180)):
+                previous_depth = _agent_synchronize_lock_enter()
+                try:
+                    return change_pending_web_agent(plane_db, name, fields,
+                        cancel=cancel, observed=observed, reviewed=reviewed, selector_review=selector_review, _bundle_effect=_bundle_effect)
+                finally:
+                    _agent_synchronize_lock_restore(previous_depth)
+        except LockTimeout as exc:
+            raise ControlPlaneError("Another Agent synchronization is in progress. Retry after it finishes.") from exc
+    if _bundle_effect and (not plane_db.conn.in_transaction or not getattr(plane_db, "_batch_mode", False)
+                           or reviewed is None):
+        raise ControlPlaneError("Pending FQDN Bundle requires a reviewed batch transaction")
+    if plane_db.conn.execute("SELECT 1 FROM agent_remote_services WHERE name=? COLLATE NOCASE",(name,)).fetchone():
+        raise ControlPlaneError("Existing port Remote Service requires reviewed migration")
+    catalog = mgmt.fetch_server_catalog(root=root)
+    epoch,records = mgmt.pending_web_catalog_records(catalog)
+    current = next((row for row in records if row["name"].casefold()==name.casefold()),None)
+    if reviewed is not None:
+        actual = (epoch, current["id"] if current else None,
+                  current["generation"] if current else None)
+        if actual != reviewed:
+            mgmt.refresh_pending_web_projection(plane_db,catalog)
+            raise ControlPlaneError("PUBLICATION_CONFLICT: FQDN changed after review")
+    cached = observed if cancel else pending_web_agent_record(plane_db,name)
+    if cached and (current is None or any(cached[key]!=current[key] for key in ("id","generation","server_epoch"))):
+        mgmt.refresh_pending_web_projection(plane_db,catalog)
+        raise ControlPlaneError("PUBLICATION_CONFLICT: pending FQDN changed; review show remote-service before retry")
+    if any(str(row.get("name","")).casefold()==name.casefold()
+           for row in catalog.get("ownedRemoteServices",[])):
+        raise ControlPlaneError("Existing port Remote Service requires reviewed migration")
+    expected = {"id":current["id"],"generation":current["generation"]} if current else {"id":None,"generation":None}
+    prior_selector = None
+    if _bundle_effect and current:
+        _pending_web_restore_fields(current)
+        prior_selector = mgmt.pending_web_selector_review(catalog,current["destination"],current["service"])
+        if current["hostname_intent"] == "auto" and (type(catalog.get("pendingWebAssignedHostname")) is not int
+                                                      or catalog["pendingWebAssignedHostname"] != 1):
+            raise ControlPlaneError("Server cannot restore the existing automatic FQDN; no changes applied")
+    try:
+        if cancel:
+            if not current or not cached:
+                raise ControlPlaneError("No observed pending FQDN reservation to cancel")
+            result = mgmt.cancel_pending_web_on_server(root=root,name=name,
+                expected_publication_version=expected,expected_server_epoch=epoch)
+        else:
+            prior = current or {}
+            if not current and any(key not in fields for key in ("service","enabled")):
+                raise ControlPlaneError("New FQDN requires service and enabled|disabled; destination defaults to this-host")
+            if fields.get("publication","fqdn") != "fqdn":
+                raise ControlPlaneError("FQDN to port migration is not implemented; no changes applied")
+            destination = fields.get("destination",prior.get("destination","this-host"))
+            service = fields.get("service",prior.get("service"))
+            actual_selector = mgmt.pending_web_selector_review(catalog,destination,service)
+            if selector_review is not None and selector_review != actual_selector:
+                raise ControlPlaneError("PUBLICATION_CONFLICT: FQDN selector changed after review")
+            result = mgmt.reserve_pending_web_on_server(root=root,name=name,
+                destination=destination, service=service, expected_selector=actual_selector,
+                enabled=(fields["enabled"]=="yes") if "enabled" in fields else prior["desired_enabled"],
+                expected_publication_version=expected,expected_server_epoch=epoch,
+                **{wire:fields[key] for key,wire in (("application","application"),("hostname","hostname"),
+                   ("public-scheme","public_scheme"),("tls","tls_mode"),("assigned-hostname","assigned_hostname")) if key in fields})
+    except mgmt.MgmtAmbiguousWriteError:
+        if _bundle_effect:
+            _record_agent_mgmt_effect(plane_db, {"op":"ambiguous-web","name":name,"root":root})
+        raise
+    if _bundle_effect:
+        acknowledged = _record_pending_web_ack(plane_db, name, epoch, current, result, cancel=cancel, prior_selector=prior_selector)
+    try:
+        refreshed = mgmt.fetch_server_catalog(root=root)
+        refreshed_epoch, refreshed_records = mgmt.pending_web_catalog_records(refreshed)
+        if _bundle_effect:
+            projected = next((r for r in refreshed_records if r["name"].casefold() == name.casefold()), None)
+            if (refreshed_epoch != epoch or _pending_web_version(projected) !=
+                    (acknowledged or _pending_web_version(None))):
+                raise ControlPlaneError("PUBLICATION_CONFLICT: FQDN changed after acknowledgment")
+        mgmt.refresh_pending_web_projection(plane_db,refreshed)
+    except (ControlPlaneError,OSError,ValueError) as exc:
+        raise ControlPlaneError("Server acknowledged the pending FQDN change; local projection refresh failed. Synchronize before retrying.") from exc
+    return result
+
+
 def set_remote_service_agent(
     plane_db,
     name: str,
@@ -8745,6 +9103,8 @@ def set_remote_service_agent(
                 "Retry after it finishes.\n\nNo changes were applied."
             ) from exc
 
+    if pending_web_agent_record(plane_db,name):
+        raise ControlPlaneError("Pending FQDN must use the online web publication workflow")
     identity = load_agent_identity(root)
     host_name = identity.get("hostname") or identity.get("label") or "this-host"
     existing = plane_db.conn.execute(
@@ -8790,9 +9150,9 @@ def set_remote_service_agent(
         )
 
     if oneshot and existing is None:
-        missing = []
         if destination is None:
-            missing.append("destination")
+            destination = "this-host"
+        missing = []
         if service is None:
             missing.append("service")
         if enabled is None:
@@ -8822,6 +9182,9 @@ def set_remote_service_agent(
             server_reachable = False
         except mgmt.MgmtAuthError:
             raise
+
+    if pending_web_agent_record(plane_db,name):
+        raise ControlPlaneError("Pending FQDN must use the online web publication workflow")
 
     if managed_request is not None and (not server_reachable or not mgmt.use_live_mgmt_path(root)):
         raise ControlPlaneError("Managed request requires current Server confirmation. No changes were applied.")
@@ -9755,6 +10118,8 @@ def unset_remote_service_agent(plane_db, name: str, *, root: Optional[str] = Non
                     _agent_synchronize_lock_restore(depth)
         except LockTimeout as exc:
             raise ControlPlaneError("Another Agent synchronization is in progress. Retry after it finishes.") from exc
+    if pending_web_agent_record(plane_db,name):
+        raise ControlPlaneError("Pending FQDN must use the online web publication workflow")
     existing = plane_db.conn.execute(
         "SELECT * FROM agent_remote_services WHERE name = ? COLLATE NOCASE", (name,)
     ).fetchone()

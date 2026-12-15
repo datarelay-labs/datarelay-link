@@ -2403,6 +2403,7 @@ class Allocator:
         proxy_id=None,
         extra_used=None,
         enabled=True,
+        require_exact_port=False,
     ):
         """Authoritatively allocate/reserve a Remote Service endpoint in the registry.
 
@@ -2492,6 +2493,10 @@ class Allocator:
                     remote_port = None
                 elif owner != (machine_id, sid) and not port_is_available(remote_port):
                     remote_port = None
+            if require_exact_port and (coerce_port(preserve_port) is None or remote_port != coerce_port(preserve_port)):
+                # All edits so far are in the in-memory registry. Fail before
+                # saving or allocating a substitute endpoint.
+                raise RegistrySchemaError("Exact endpoint restoration unavailable")
             if remote_port is None:
                 # Exclude our previous port from "used" so allocate can reclaim it.
                 prev_port = coerce_port(previous.get('remote_port'))
@@ -5514,6 +5519,7 @@ def make_handler(allocator):
                         return
                     if path in (
                         '/v1/remote-services',
+                        '/v1/web-publications',
                         '/v1/remote-services-status',
                         '/v1/agent-lifecycle',
                         '/v1/ai-jobs/claim',
@@ -5632,11 +5638,11 @@ def make_handler(allocator):
                     return
                 if length_values:
                     if length > 0 and (
-                            not path.startswith('/v1/remote-services/') or MGMT_SYNC is None):
+                            not path.startswith(('/v1/remote-services/', '/v1/web-publications/')) or MGMT_SYNC is None):
                         self._reject_request_body(
                             400, {'error': 'request body not supported'}, length)
                         return
-                if path.startswith('/v1/remote-services/') and MGMT_SYNC is not None:
+                if path.startswith(('/v1/remote-services/', '/v1/web-publications/')) and MGMT_SYNC is not None:
                     if length > 65536:
                         self._reject_request_body(
                             413, api_error('request body is too large', 'INVALID_REQUEST'),

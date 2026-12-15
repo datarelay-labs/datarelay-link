@@ -5,6 +5,8 @@ function Get-FrpInteractivePaths {
         'show status', 'show agent', 'show remote-services', 'show remote-service <NAME>',
         'set remote-service <NAME> destination <DEST> service <SERVICE> enabled',
         'set remote-service <NAME> destination <DEST> service <SERVICE> disabled',
+        'set remote-service <NAME> service <SERVICE> publication fqdn enabled',
+        'set remote-service <NAME> service <SERVICE> publication fqdn disabled',
         'set remote-service <NAME> service <SERVICE>',
         'set remote-service <NAME> destination <DEST>',
         'set remote-service <NAME> enabled', 'set remote-service <NAME> disabled',
@@ -61,7 +63,10 @@ function Get-FrpInteractiveCompletions {
         if (-not $valid) { continue }
         $next = $parts[$index]
         if ($next -eq '<NAME>') {
-            try { $results += @((ConvertTo-FrpV24RemoteMap).Keys) } catch { }
+            try {
+                $results += @((ConvertTo-FrpV24RemoteMap).Keys)
+                $results += @(Get-FrpV24PendingWebRecords -Catalog (Read-FrpV24DisplayCatalog) -AllowRetained | ForEach-Object { $_.name })
+            } catch { }
         } elseif ($next -eq '<DEST>') {
             $results += 'this-host'
         } elseif ($next -eq '<SERVICE>') {
@@ -136,14 +141,109 @@ function Invoke-FrpInteractiveCommand {
     # Named positional binding preserves literal paths containing spaces and
     # prevents PowerShell parameter syntax from becoming an execution channel.
     $names = @('Command','SubCommand','Id','Property','Value','Extra1','Extra2','Extra3','Extra4')
-    if ($Tokens.Count -gt $names.Count) { Write-Host 'ERROR: unexpected extra arguments.'; return }
+    if ($Tokens.Count -gt $names.Count -and ($Tokens.Count -gt 18 -or $Tokens[0] -ine 'set' -or $Tokens[1] -ine 'remote-service')) {
+        Write-Host 'ERROR: unexpected extra arguments.'; return
+    }
     $bound = @{}
-    for ($i=0; $i -lt $Tokens.Count; $i++) { $bound[$names[$i]] = $Tokens[$i] }
+    for ($i=0; $i -lt [Math]::Min($Tokens.Count,$names.Count); $i++) { $bound[$names[$i]] = $Tokens[$i] }
+    if ($Tokens.Count -gt $names.Count) { $bound['Remaining'] = [string[]]$Tokens[$names.Count..($Tokens.Count-1)] }
     try {
         & $Entry @bound
         if ($LASTEXITCODE -ne 0) { Write-Host ("Command failed with exit code {0}." -f $LASTEXITCODE) }
     } catch {
         Write-Host ("ERROR: {0}" -f $_.Exception.Message)
+    }
+}
+
+function Invoke-FrpInteractivePendingWebWizard {
+    # Use the same reviewed body, CAS mutation and client lock as the direct
+    # CLI. Re-dispatching text alone would drop the reviewed publication version.
+    param([string]$Name,$Catalog,$Current,$Initial)
+    $draft=ConvertTo-FrpPlainObject $Initial
+    while ($true) {
+        try {
+            $plan=New-FrpV24PendingWebBundleChange -Item ([pscustomobject]$draft) -Catalog $Catalog -Current $Current
+        } catch {
+            Write-Host $_.Exception.Message
+            Write-Host 'No changes were applied.'
+            return
+        }
+        Write-Host ''
+        Write-Host ('Review pending FQDN: {0}' -f $Name)
+        Write-Host ('  Destination: {0}; Service: {1}; Desired: {2}' -f $plan.item.destination,$plan.item.service,$plan.item.enabled)
+        Write-Host ('  Application: {0}; Public scheme: {1}; TLS: {2}' -f $plan.item.application,$plan.item.publicScheme,$plan.item.tlsMode)
+        Write-Host ('  Hostname: {0} ({1})' -f $(if ($plan.item.publicHostname) {$plan.item.publicHostname} else {'auto assignment on Apply'}),$plan.item.hostnameIntent)
+        Write-Host '  PENDING_INGRESS; not exposed. No public port or active route.'
+        Write-Host '  1. Apply  2. Edit  0. Cancel'
+        $choice=Read-FrpInteractiveLine -Prompt 'Select: ' -NoCompletion
+        if ($null -eq $choice -or $choice -eq '0') { Write-Host 'No changes were applied.'; return }
+        if ($choice -eq '1') {
+            if ($plan.op -eq 'NO_CHANGE') {
+                try { Assert-FrpV24PendingWebBundleReview -Changes @($plan); Write-Host 'NO CHANGE' }
+                catch { Write-Host $_.Exception.Message }
+                return
+            }
+            try {
+                $rc=Invoke-FrpWithClientLock {
+                    Invoke-FrpV24PendingWebChange -Name $Name -Fields $plan.fields -Reviewed $plan.review
+                }
+                if ($rc -ne 0) { Write-Host ('Command failed with exit code {0}.' -f $rc) }
+            } catch { Write-Host $_.Exception.Message }
+            return
+        }
+        if ($choice -ne '2') { continue }
+        Write-Host '  1. Destination  2. Service  3. Desired state'
+        Write-Host '  4. Application  5. Hostname  6. Public scheme / TLS  0. Back'
+        $edit=Read-FrpInteractiveLine -Prompt 'Edit field: ' -NoCompletion
+        if ($null -eq $edit) { Write-Host 'No changes were applied.'; return }
+        $candidate=@{} + $draft
+        switch ($edit) {
+            '1' {
+                $value=Read-FrpInteractiveLine -Prompt ('Destination [{0}]: ' -f $plan.item.destination) -NoCompletion
+                if ($value) {$candidate['destination']=$value}
+            }
+            '2' {
+                $value=Read-FrpInteractiveLine -Prompt ('Service Object [{0}]: ' -f $plan.item.service) -NoCompletion
+                if ($value) {$candidate['service']=$value}
+            }
+            '3' {
+                $value=Read-FrpInteractiveLine -Prompt 'State (enabled/disabled): ' -NoCompletion
+                if ($value -in @('enabled','disabled')) {$candidate['enabled']=($value -ieq 'enabled')}
+                elseif ($value) {Write-Host 'Invalid state.';continue}
+            }
+            '4' {
+                $value=Read-FrpInteractiveLine -Prompt ('Application (http/https) [{0}]: ' -f $plan.item.application) -NoCompletion
+                if ($value) {$candidate['application']=$value.ToLowerInvariant()}
+            }
+            '5' {
+                $value=Read-FrpInteractiveLine -Prompt 'Hostname (auto or FQDN; blank preserves): ' -NoCompletion
+                if ($value -ceq 'auto') {
+                    $candidate['hostnameIntent']='auto'
+                    $candidate.Remove('publicHostname')
+                } elseif ($value) {
+                    $candidate['hostnameIntent']='explicit'
+                    $candidate['publicHostname']=$value
+                }
+            }
+            '6' {
+                $value=Read-FrpInteractiveLine -Prompt ('Public scheme (http/https) [{0}]: ' -f $plan.item.publicScheme) -NoCompletion
+                if (-not $value) { $value=$plan.item.publicScheme }
+                if ($value -notin @('http','https')) {Write-Host 'Invalid public scheme.';continue}
+                $candidate['publicScheme']=$value.ToLowerInvariant()
+                if ($value -ieq 'http') {$candidate['tlsMode']=$null}
+                else {
+                    $default=if ($plan.item.tlsMode) {$plan.item.tlsMode} else {'server'}
+                    $tls=Read-FrpInteractiveLine -Prompt ('TLS (server/passthrough) [{0}]: ' -f $default) -NoCompletion
+                    if ($null -eq $tls) {Write-Host 'No changes were applied.';return}
+                    $candidate['tlsMode']=if ($tls) {$tls.ToLowerInvariant()} else {$default}
+                }
+            }
+            default {continue}
+        }
+        try {
+            New-FrpV24PendingWebBundleChange -Item ([pscustomobject]$candidate) -Catalog $Catalog -Current $Current | Out-Null
+            $draft=$candidate
+        } catch { Write-Host $_.Exception.Message }
     }
 }
 
@@ -154,6 +254,28 @@ function Invoke-FrpInteractiveRemoteWizard {
     if (-not $Name) { return }
     $existing = $null
     try { $existing = Get-FrpV24RemoteRecord -Name $Name } catch { }
+    $pending = Get-FrpV24PendingWebRecord -Name $Name -Catalog (Read-FrpV24ReviewCatalog) -AllowRetained
+    $catalog=$null
+    if ($pending -or -not $existing) {
+        try {
+            $catalog=Get-FrpV24Catalog -ReadOnly -RequireLive:([bool]$pending)
+            $live=Get-FrpV24PendingWebRecord -Name $Name -Catalog $catalog
+            if ($pending -and -not $live) { throw 'ERROR: observed pending FQDN no longer available; synchronize and review' }
+            if ($live) {
+                # A live read is required even when the legacy catalog path
+                # was eligible for offline fallback.
+                $catalog=Get-FrpV24Catalog -ReadOnly -RequireLive
+                $live=Get-FrpV24PendingWebRecord -Name $Name -Catalog $catalog
+                if (-not $live) { throw 'ERROR: pending FQDN changed during review' }
+                Invoke-FrpInteractivePendingWebWizard -Name $Name -Catalog $catalog -Current $live -Initial @{name=$Name;publication='fqdn'}
+                return
+            }
+        } catch {
+            if ($pending -or -not (Test-FrpV24OfflineEligibleError -Message $_.Exception.Message)) {
+                Write-Host $_.Exception.Message; return
+            }
+        }
+    }
     $destDefault = 'this-host'
     if ($existing -and $existing.destination) { $destDefault = [string]$existing.destination }
     $dest = Read-FrpInteractiveLine -Prompt "Destination [$destDefault]: " -NoCompletion
@@ -172,7 +294,30 @@ function Invoke-FrpInteractiveRemoteWizard {
     if (-not $enabled) { $enabled = $enabledDefault }
     if ($enabled -notin @('enabled','disabled')) { Write-Host 'ERROR: invalid state. No changes were applied.'; return }
     Write-Host ("Remote Service: {0}; Destination: {1}; Service Object: {2}; State: {3}" -f $Name,$dest,$service,$enabled)
-    $answer = Read-FrpInteractiveLine -Prompt 'Apply changes? [y/N]: ' -NoCompletion
+    $webChoice=$false
+    if (-not $existing -and $catalog) {
+        $obj=@($catalog.serviceObjects | Where-Object { $_ -and $_.name -ieq $service })
+        if ($obj.Count -eq 1 -and $obj[0].type -ceq 'tcp' -and $obj[0].application -cin @('http','https') -and
+            (Test-FrpV24PendingWebCatalogMarker -Catalog $catalog)) {
+            $webChoice=$true
+        }
+    }
+    if ($webChoice) {
+        $answer=Read-FrpInteractiveLine -Prompt 'Apply port service [y], reserve FQDN instead [f], cancel [N]: ' -NoCompletion
+        if ($answer -ieq 'f') {
+            try {
+                $catalog=Get-FrpV24Catalog -ReadOnly -RequireLive
+                $live=Get-FrpV24PendingWebRecord -Name $Name -Catalog $catalog
+                if ($live) { throw 'ERROR: PUBLICATION_CONFLICT: FQDN appeared during review' }
+                Invoke-FrpInteractivePendingWebWizard -Name $Name -Catalog $catalog -Current $null -Initial @{
+                    name=$Name;publication='fqdn';destination=$dest;service=$service;enabled=($enabled -ieq 'enabled')
+                }
+            } catch { Write-Host $_.Exception.Message }
+            return
+        }
+    } else {
+        $answer = Read-FrpInteractiveLine -Prompt 'Apply changes? [y/N]: ' -NoCompletion
+    }
     if ($answer -ine 'y' -and $answer -ine 'yes') { Write-Host 'No changes were applied.'; return }
     Invoke-FrpInteractiveCommand -Entry $Entry -Tokens @('set','remote-service',$Name,'destination',$dest,'service',$service,$enabled)
 }

@@ -1,0 +1,214 @@
+# Pending FQDN lifecycle uses only signed management/catalog, never FRP state.
+. (Join-Path $PSScriptRoot 'common.ps1')
+. (Join-Path $PSScriptRoot '_import.ps1')
+try {
+    $script:pending=$null
+    $script:epoch='epoch-1'
+    $script:writes=0
+    $script:offline=$false
+    $script:oldServer=$false
+    $script:badAck=$false
+    $script:failProjectionAfterWrite=$false
+    $script:failNextCatalog=$false
+    $script:nextId=0
+    $script:domain='example.com'
+    $script:selectorGeneration=1
+    function Read-FrpClientState { return [pscustomobject]@{machine_id='fixture-agent';hostname='fixture-agent';services=@{}} }
+    function ConvertTo-FrpV24RemoteMap { return @{} }
+    function Confirm-FrpV24Destructive { return $true }
+    function Test-FrpIsEnrolled { return $true }
+    function Get-FrpV24RemoteRecord { return $null }
+    function Get-FrpV24PendingDeletes { return @() }
+    function Update-FrpV24Runtime { throw 'pending FQDN must not activate runtime' }
+    function Save-FrpV24ServiceMap { throw 'pending FQDN must not write FRP desired state' }
+    function Get-CatalogFixture {
+        $rows=@()
+        if ($script:pending) { $rows+= (ConvertFrom-FrpJson -Json (Get-FrpCanonicalJson $script:pending)) }
+        $catalog=@{serviceObjects=@(@{id='service-https';generation=$script:selectorGeneration;name='https';type='tcp';port=443;application='https'});ownedRemoteServices=@()}
+        if (-not $script:oldServer) {
+            $catalog['pendingWebPublicationCAS']=1
+            $catalog['pendingWebAssignedHostname']=1
+            $catalog['pendingWebSelectorCAS']=1
+            $catalog['pendingWebDestinations']=@(@{name='this-host';review=@{
+                object_id=$null;object_generation=$null;object_type=$null;target_host='127.0.0.1';
+                target_mode='self';destination_client_id='fixture-agent'}})
+            $catalog['publicationVersionCAS']=1
+            $catalog['portPublicationEpochCAS']=1
+            $catalog['portPublicationSelectorCAS']=1
+            $catalog['pendingWebPublicationEpoch']=$script:epoch
+            $catalog['ownedPendingWebPublications']=$rows
+        }
+        return (ConvertFrom-FrpJson -Json (Get-FrpCanonicalJson $catalog))
+    }
+    function Invoke-FrpV24MgmtRequest {
+        param($Method,$Path,$Body)
+        if ($script:offline) { throw 'ERROR: allocator request failed: offline fixture' }
+        if ($Method -eq 'GET') {
+            if ($script:failNextCatalog) {$script:failNextCatalog=$false;throw 'injected projection refresh failure'}
+            Assert-FrpEqual '/v1/catalog' $Path 'only catalog reads'
+            return (Get-CatalogFixture)
+        }
+        $script:writes++
+        Assert-FrpEqual $script:epoch $Body.expected_server_epoch 'write is epoch bound'
+        Assert-FrpEqual 1 $Body.protocol_version 'protocol version'
+        $expected=Get-FrpV24PendingWebVersion -Record $script:pending
+        Assert-FrpTrue (Test-FrpV24PendingWebVersionEqual -Left $expected -Right $Body.expected_publication_version) 'write uses reviewed publication CAS'
+        if ($Method -eq 'DELETE') {
+            Assert-FrpEqual '/v1/web-publications/portal' $Path 'dedicated cancellation path'
+            $ack=@{name='portal';state='CANCELLED';id=$script:pending.id}
+            $script:pending=$null
+            return [pscustomobject]$ack
+        }
+        Assert-FrpEqual '/v1/web-publications' $Path 'dedicated reservation path'
+        Assert-FrpEqual (Get-FrpV24PendingWebSelectorReview -Body $Body -Catalog (Get-CatalogFixture)) (Get-FrpCanonicalJson $Body.expected_selector) 'write carries exact reviewed selector'
+        $gen=if ($script:pending) {$script:pending.generation+1} else {1}
+        $id=if ($script:pending) {$script:pending.id} else {$script:nextId++; 'svc-'+$script:nextId}
+        $intent=if ($Body.hostname -ceq 'auto') {'auto'} else {'explicit'}
+        $hostValue=if ($intent -ceq 'explicit') {$Body.hostname}
+            elseif ($Body.assigned_hostname) {$Body.assigned_hostname}
+            elseif ($script:pending -and $script:pending.hostname_intent -ceq 'auto') {$script:pending.public_hostname}
+            else {$Body.name+'.'+$script:domain}
+        $script:pending=@{id=$id;name=$Body.name;generation=$gen;server_epoch=$script:epoch
+            state='PENDING_INGRESS';publication_mode='fqdn';public_port=$null
+            destination=$Body.destination;service=$Body.service;desired_enabled=$Body.enabled
+            application=$Body.application;public_scheme=$Body.public_scheme;tls_mode=$Body.tls_mode
+            hostname_intent=$intent;public_hostname=$hostValue}
+        if ($script:failProjectionAfterWrite) {
+            $script:failProjectionAfterWrite=$false
+            $script:failNextCatalog=$true
+        }
+        $ack=ConvertTo-FrpPlainObject $script:pending
+        if ($script:badAck) { $ack['generation']=999 }
+        return [pscustomobject]$ack
+    }
+    $fields=@{service='https';enabled=$true;tls_mode='passthrough'}
+    Assert-FrpEqual 0 (Invoke-FrpV24PendingWebChange -Name portal -Fields $fields -Quiet) 'create pending FQDN'
+    $observed=Get-FrpV24PendingWebRecord -Name portal -Catalog (Read-FrpV24ReviewCatalog)
+    Assert-FrpEqual 'this-host' $observed.destination 'new destination defaults to this-host'
+    Assert-FrpEqual 'portal.example.com' $observed.public_hostname 'assigned FQDN persisted only in catalog'
+    $display=Format-FrpV24PendingWebRecord -Row $observed
+    Assert-FrpTrue ($display -match 'PENDING_INGRESS' -and $display -match 'not active' -and $display -notmatch 'HEALTHY') 'pending display never claims route availability'
+    Assert-FrpEqual 0 (Invoke-FrpV24PendingWebChange -Name portal -Fields @{enabled=$false} -Quiet) 'patch pending desired state'
+    Assert-FrpTrue (-not $script:pending.desired_enabled) 'disabled intent persisted'
+    Assert-FrpEqual 'passthrough' $script:pending.tls_mode 'unrelated edit preserves TLS'
+    $script:pending.generation++
+    $before=$script:writes
+    $rejected=$false
+    try { Invoke-FrpV24PendingWebChange -Name portal -Fields @{enabled=$true} -Quiet | Out-Null }
+    catch { $rejected=$_.Exception.Message -match 'PUBLICATION_CONFLICT' }
+    Assert-FrpTrue $rejected 'changed observed version requires review'
+    Assert-FrpEqual $before $script:writes 'conflict never retries mutation'
+    $script:oldServer=$true
+    Save-FrpV24CatalogCache -Catalog (Get-CatalogFixture)
+    Assert-FrpTrue ($null -ne (Get-FrpV24PendingWebRecord -Name portal -Catalog (Read-FrpV24ReviewCatalog) -AllowRetained)) 'older Server retains pending projection'
+    $rejected=$false
+    try { Assert-FrpV24NoPendingWebPortMutation -Name portal -Catalog (Get-CatalogFixture) } catch { $rejected=$_.Exception.Message -match 'PUBLICATION_CONFLICT' }
+    Assert-FrpTrue $rejected 'legacy port mutation cannot discard pending FQDN'
+    $rejected=$false
+    try { Invoke-FrpV24PendingWebChange -Name portal -Fields @{enabled=$true} -Quiet | Out-Null } catch { $rejected=$_.Exception.Message -match 'does not support' }
+    Assert-FrpTrue $rejected 'old Server does not fall back'
+    Assert-FrpEqual $before $script:writes 'old Server receives no mutation'
+    $script:oldServer=$false
+    $script:offline=$true
+    $rejected=$false
+    try { Invoke-FrpV24PendingWebChange -Name portal -Fields @{enabled=$true} -Quiet | Out-Null } catch { $rejected=$true }
+    Assert-FrpTrue $rejected 'offline pending FQDN fails closed'
+    Assert-FrpEqual $before $script:writes 'offline does not queue or send write'
+    $script:offline=$false
+    $script:badAck=$true
+    $rejected=$false
+    try { Invoke-FrpV24PendingWebChange -Name portal -Fields @{enabled=$true} -Quiet | Out-Null } catch { $rejected=$_.Exception.Message -match 'RECOVERY_REQUIRED' }
+    Assert-FrpTrue $rejected 'malformed acknowledgment is not success'
+    Assert-FrpEqual ($before+1) $script:writes 'uncertain mutation not automatically retried'
+    $script:badAck=$false
+    Save-FrpV24CatalogCache -Catalog (Get-CatalogFixture)
+    Assert-FrpEqual 0 (Invoke-FrpV24PendingWebChange -Name portal -Cancel -NoConfirm -Quiet) 'cancel pending FQDN using CAS'
+    Assert-FrpTrue ($null -eq $script:pending) 'Server reservation removed'
+    Assert-FrpEqual 0 @(Get-FrpV24PendingWebRecords -Catalog (Read-FrpV24ReviewCatalog) -AllowRetained).Count 'signed absence clears retained projection'
+    # Real Bundle parse/plan/apply/export with mocked signed catalog transport.
+    $file=Join-Path $env:FRP_WINDOWS_ROOT 'fqdn.yaml'
+    @'
+configurationBundle:
+  context: agent
+  remoteServices:
+    - name: portal
+      publication: fqdn
+      service: https
+      hostnameIntent: auto
+      tlsMode: passthrough
+      enabled: true
+'@ | Set-Content -LiteralPath $file
+    $before=$script:writes
+    $plan=Get-FrpV24BundlePlan -Bundle (Read-FrpV24AgentBundle -Path $file)
+    Assert-FrpEqual 'CREATE' $plan[0].op 'Bundle stages new pending FQDN'
+    Assert-FrpEqual $before $script:writes 'plan is read-only'
+    Assert-FrpEqual 0 (Invoke-FrpV24AgentBundleApply -Path $file) 'Bundle creates without activating FRP'
+    $export=Join-Path $env:FRP_WINDOWS_ROOT 'export.yaml'
+    $snapshot=Export-FrpV24AgentBundleText
+    Set-Content -LiteralPath $export -Value $snapshot
+    Assert-FrpTrue ($snapshot -match "hostnameIntent: 'auto'" -and $snapshot -match "publicHostname: 'portal.example.com'") 'export keeps auto assignment'
+    Assert-FrpEqual 'NO_CHANGE' (Get-FrpV24BundlePlan -Bundle (Read-FrpV24AgentBundle -Path $export))[0].op 'export roundtrip is no-op'
+    $oldId=$script:pending.id
+    $delete=Join-Path $env:FRP_WINDOWS_ROOT 'delete.yaml'
+    @'
+configurationBundle:
+  context: agent
+  remoteServices:
+    - name: portal
+      state: absent
+'@ | Set-Content -LiteralPath $delete
+    Assert-FrpEqual 0 (Invoke-FrpV24AgentBundleApply -Path $delete) 'Bundle cancels pending FQDN'
+    Assert-FrpTrue ($null -eq $script:pending) 'cancel removed reservation'
+    $script:domain='new.example.com'
+    Assert-FrpEqual 0 (Invoke-FrpV24AgentBundleApply -Path $export) 'reapplying prior snapshot restores exact auto hostname'
+    Assert-FrpEqual 'portal.example.com' $script:pending.public_hostname 'domain change does not replace assigned name'
+    Assert-FrpTrue ($oldId -ne $script:pending.id) 'cancel/restore receives new publication identity'
+    $patch=Join-Path $env:FRP_WINDOWS_ROOT 'patch.yaml'
+    @'
+configurationBundle:
+  context: agent
+  remoteServices:
+    - name: portal
+      enabled: false
+'@ | Set-Content -LiteralPath $patch
+    $stale=Get-FrpV24BundlePlan -Bundle (Read-FrpV24AgentBundle -Path $patch)
+    $script:pending.generation++
+    $before=$script:writes
+    $rejected=$false
+    try { Assert-FrpV24PendingWebBundleReview -Changes $stale } catch {$rejected=$_.Exception.Message -match 'PUBLICATION_CONFLICT'}
+    Assert-FrpTrue $rejected 'stale reviewed Bundle rejected'
+    Assert-FrpEqual $before $script:writes 'review conflict sends no write'
+    Save-FrpV24CatalogCache -Catalog (Get-CatalogFixture)
+    $stale=Get-FrpV24BundlePlan -Bundle (Read-FrpV24AgentBundle -Path $patch)
+    $script:selectorGeneration++
+    $before=$script:writes
+    $rejected=$false
+    try { Assert-FrpV24PendingWebBundleReview -Changes $stale } catch {$rejected=$_.Exception.Message -match 'PUBLICATION_CONFLICT'}
+    Assert-FrpTrue $rejected 'selector generation changes invalidate reviewed Bundle'
+    Assert-FrpEqual $before $script:writes 'stale selector never sends write'
+    $script:failProjectionAfterWrite=$true
+    $output=@(& {Invoke-FrpV24AgentBundleApply -Path $patch} 6>&1)
+    Assert-FrpTrue (($output -join [Environment]::NewLine) -match 'Previous configuration was restored') 'acknowledged write compensated on refresh failure'
+    Assert-FrpTrue $script:pending.desired_enabled 'compensated original desired state'
+    $script:badAck=$true
+    $output=@(& {Invoke-FrpV24AgentBundleApply -Path $patch} 6>&1)
+    Assert-FrpTrue (($output -join [Environment]::NewLine) -match 'RECOVERY_REQUIRED') 'unknown write outcome requires review'
+    $script:badAck=$false
+    Save-FrpV24CatalogCache -Catalog (Get-CatalogFixture)
+    # Wizard reuses reviewed mutation; cancellation and selective edit preserve intent.
+    . (Join-Path $script:WindowsLib 'FrpInteractive.ps1')
+    function Invoke-FrpWithClientLock {param($Action) & $Action}
+    $script:answers=New-Object System.Collections.Queue
+    function Read-FrpInteractiveLine {param($Prompt,[switch]$NoCompletion) if ($script:answers.Count) {return [string]$script:answers.Dequeue()} return $null}
+    $current=Get-FrpV24PendingWebRecord -Name portal -Catalog (Get-CatalogFixture)
+    $before=$script:writes
+    $script:answers.Enqueue('0')
+    Invoke-FrpInteractivePendingWebWizard -Name portal -Catalog (Get-CatalogFixture) -Current $current -Initial @{name='portal';publication='fqdn'}
+    Assert-FrpEqual $before $script:writes 'Wizard cancel sends no write'
+    foreach ($answer in @('2','3','enabled','1')) {$script:answers.Enqueue($answer)}
+    Invoke-FrpInteractivePendingWebWizard -Name portal -Catalog (Get-CatalogFixture) -Current $current -Initial @{name='portal';publication='fqdn'}
+    Assert-FrpTrue $script:pending.desired_enabled 'Wizard selective edit sets desired state'
+    Assert-FrpEqual 'portal.example.com' $script:pending.public_hostname 'Wizard preserves assigned hostname'
+    Assert-FrpEqual 'passthrough' $script:pending.tls_mode 'Wizard preserves unrelated TLS intent'
+    Write-FrpTestPass 'test-v24-pending-web'
+} finally { Remove-FrpWindowsTestRoot }

@@ -502,17 +502,19 @@
     "roles": "server",
     "category": "Server",
     "summary": "Change server settings",
-    "detail": "Set or clear public and Bootstrap hostnames. Bootstrap inherits public hostname when unset, otherwise uses the configured allocator HTTPS authority. Installer sources are automatic.",
+    "detail": "Set or clear public and Bootstrap hostnames, or the independent publication domain. The domain setting does not activate shared web ingress. Bootstrap inherits public hostname when unset, otherwise uses the configured allocator HTTPS authority. Installer sources are automatic.",
     "examples": [
       "set server public-hostname frp.example.com",
-      "set server bootstrap-hostname bootstrap.example.com"
+      "set server bootstrap-hostname bootstrap.example.com",
+      "set server publication-domain web.example.com"
     ],
     "args": [
       {
-        "name": "public-hostname|bootstrap-hostname",
+        "name": "public-hostname|bootstrap-hostname|publication-domain",
         "complete": [
           "public-hostname",
-          "bootstrap-hostname"
+          "bootstrap-hostname",
+          "publication-domain"
         ],
         "required": true
       },
@@ -604,17 +606,19 @@
     "roles": "server",
     "category": "Server",
     "summary": "Clear optional server hostname settings",
-    "detail": "Set or clear public and Bootstrap hostnames. Bootstrap inherits public hostname when unset, otherwise uses the configured allocator HTTPS authority. Installer sources are automatic.",
+    "detail": "Set or clear public and Bootstrap hostnames, or the independent publication domain. The domain setting does not activate shared web ingress. Bootstrap inherits public hostname when unset, otherwise uses the configured allocator HTTPS authority. Installer sources are automatic.",
     "examples": [
       "unset server public-hostname",
-      "unset server bootstrap-hostname"
+      "unset server bootstrap-hostname",
+      "unset server publication-domain"
     ],
     "args": [
       {
-        "name": "public-hostname|bootstrap-hostname",
+        "name": "public-hostname|bootstrap-hostname|publication-domain",
         "complete": [
           "public-hostname",
-          "bootstrap-hostname"
+          "bootstrap-hostname",
+          "publication-domain"
         ],
         "required": true
       }
@@ -2207,13 +2211,16 @@
       "certificate"
     ],
     "category": "System",
-    "summary": "MCP public certificate operations",
+    "summary": "MCP and scoped Remote Service certificate operations",
     "examples": [
       "system certificate issue",
       "system certificate import /path/fullchain.pem /path/privkey.pem",
       "system certificate renew",
       "system certificate status",
-      "system certificate preflight"
+      "system certificate preflight",
+      "system certificate remote-service status",
+      "system certificate remote-service preflight",
+      "system certificate remote-service import <CERT> <KEY> [CHAIN]"
     ],
     "args": [
       {
@@ -2223,7 +2230,8 @@
           "import",
           "renew",
           "status",
-          "preflight"
+          "preflight",
+          "remote-service"
         ],
         "required": true
       }
@@ -2355,6 +2363,97 @@
       "system certificate preflight"
     ],
     "args": [],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "system",
+      "certificate",
+      "remote-service",
+      "preflight"
+    ],
+    "roles": "server",
+    "category": "System",
+    "summary": "Check staged Remote Service certificate coverage",
+    "detail": "Read-only publication-domain wildcard coverage and deployment diagnostics. Does not qualify ingress, DNS, or browser trust.",
+    "examples": [
+      "system certificate remote-service preflight"
+    ],
+    "args": [],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "system",
+      "certificate",
+      "remote-service",
+      "status"
+    ],
+    "roles": "server",
+    "category": "System",
+    "summary": "Show staged Remote Service certificates",
+    "detail": "Read-only SAN coverage, validity and staging state; no frontend or browser trust claim.",
+    "examples": [
+      "system certificate remote-service status"
+    ],
+    "args": [],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "system",
+      "certificate",
+      "remote-service",
+      "import"
+    ],
+    "roles": "server",
+    "category": "System",
+    "summary": "Stage a Remote Service certificate",
+    "detail": "Validate and atomically stage a matching SAN/wildcard certificate and private key. Reimport with the same SAN set replaces staged material only; no listener reload or MCP change.",
+    "examples": [
+      "system certificate remote-service import <CERT> <KEY> [CHAIN]"
+    ],
+    "args": [
+      {
+        "name": "<CERT>",
+        "complete": "path",
+        "required": true
+      },
+      {
+        "name": "<KEY>",
+        "complete": "path",
+        "required": true
+      },
+      {
+        "name": "CHAIN",
+        "complete": "path",
+        "required": false
+      }
+    ],
     "tail": null,
     "internal": null,
     "aliases": [],
@@ -2741,7 +2840,9 @@
     "detail": "Create or edit a Service Object. The calculated security impact of an edit is checked before mutation. A y/N confirmation is required when that impact broadens or materially narrows access; safe creation and no-change paths need no additional confirmation.",
     "examples": [
       "set service-object <NAME>",
-      "set service-object postgres type tcp port 5432"
+      "set service-object postgres type tcp port 5432",
+      "set service-object portal application https",
+      "set service-object web8080 application http port 8080"
     ],
     "args": [
       {
@@ -2764,7 +2865,8 @@
         "udp",
         "fixed-tcp"
       ],
-      "port": null
+      "port": null,
+      "application": ["tcp", "http", "https"]
     }
   },
   {
@@ -3089,7 +3191,7 @@
     "examples": [
       "set managed-host ubuntu-prod group edge",
       "set managed-host ubuntu-prod remote-service https",
-      "set managed-host ubuntu-prod remote-service https destination this-host service https enabled"
+      "set managed-host ubuntu-prod remote-service portal service https publication fqdn enabled"
     ],
     "args": [
       {
@@ -3595,8 +3697,9 @@
     "detail": "Create or edit a Remote Service. A new name creates a service; an existing name opens its reviewed edit wizard. SERVICE selects a Server-defined TCP or Fixed TCP Service Object; the Server allocates/reserves the public endpoint, so the Agent does not choose a public port. Use destination this-host for the Agent itself or a supported destination object. Use enabled or disabled in the complete form to change activation. Editing or disabling can interrupt access to the service. The explicit complete command authorizes that change without an additional confirmation prompt; the wizard reviews the change before apply.",
     "examples": [
       "set remote-service <NAME>",
-      "set remote-service ssh-access destination this-host service ssh enabled",
+      "set remote-service ssh-access service ssh enabled",
       "set remote-service vendor-api destination this-host service vendor-fixed-tcp enabled",
+      "set remote-service portal service https publication fqdn enabled",
       "show remote-service <NAME>"
     ],
     "args": [
@@ -3618,6 +3721,11 @@
     "tail_fields": {
       "destination": null,
       "service": null,
+      "hostname": null,
+      "publication": ["fqdn", "port"],
+      "application": ["http", "https"],
+      "public-scheme": ["http", "https"],
+      "tls": ["server", "passthrough"],
       "enabled": false,
       "disabled": false
     }

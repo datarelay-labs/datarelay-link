@@ -19,6 +19,7 @@ param(
     [Parameter(Position = 6)][string]$Extra2,
     [Parameter(Position = 7)][string]$Extra3,
     [Parameter(Position = 8)][string]$Extra4,
+    [Parameter(Position = 9, ValueFromRemainingArguments = $true)][string[]]$Remaining,
 
     [switch]$Check,
     [switch]$Yes,
@@ -46,10 +47,16 @@ $normalized = $false
 $script:V24Destination = $null
 $script:V24Service = $null
 $script:V24Enabled = $null
+$script:V24Publication = $null
+$script:V24WebFields = @{}
 $script:V24File = $null
 $interactiveEntry = -not $PSBoundParameters.ContainsKey('Command') -and $PSBoundParameters.Count -eq 0
 $cmdLower = ([string]$Command).ToLowerInvariant()
 $subLower = if ($SubCommand) { $SubCommand.ToLowerInvariant() } else { '' }
+if ($Remaining -and -not ($cmdLower -eq 'set' -and $subLower -eq 'remote-service' -and $Id -and $Id -ne '?')) {
+    Write-Host 'ERROR: unexpected extra arguments.'
+    exit 2
+}
 
 foreach ($legacyNamed in @('Force','DownloadUrl','ExpectedSha256','Preset','Name','TargetHost','TargetPort','Enable','Disable','Output')) {
     if ($PSBoundParameters.ContainsKey($legacyNamed)) {
@@ -114,8 +121,9 @@ function Exit-FrpServerOwnedAccessPolicy {
 }
 
 function Set-FrpV24RemoteTokens {
-    $tokens = @(@($Property, $Value, $Extra1, $Extra2, $Extra3, $Extra4) |
+    $tokens = @((@($Property, $Value, $Extra1, $Extra2, $Extra3, $Extra4) + @($Remaining)) |
         Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+    if ($tokens.Count -gt 15) { Write-Host 'ERROR: unexpected extra arguments.'; exit 2 }
     $seenDestination = $false
     $seenService = $false
     $seenEnabled = $false
@@ -143,6 +151,18 @@ function Set-FrpV24RemoteTokens {
                 if ($seenEnabled) { Write-Host 'ERROR: enabled/disabled may be supplied only once'; exit 2 }
                 $seenEnabled = $true
                 $script:V24Enabled = $false
+            }
+            'publication' {
+                if ($script:V24Publication -or $i + 1 -ge $tokens.Count) { Write-Host 'ERROR: duplicate or missing publication field'; exit 2 }
+                $script:V24Publication = ([string]$tokens[++$i]).ToLowerInvariant()
+                if ($script:V24Publication -notin @('port','fqdn')) { Write-Host 'ERROR: publication must be port or fqdn'; exit 2 }
+            }
+            { $_ -in @('application','hostname','public-scheme','tls') } {
+                $wire = switch ($token) { 'public-scheme' {'public_scheme'} 'tls' {'tls_mode'} default {$token} }
+                if ($script:V24WebFields.ContainsKey($wire) -or $i + 1 -ge $tokens.Count) {
+                    Write-Host ('ERROR: duplicate or missing {0} field' -f $token); exit 2
+                }
+                $script:V24WebFields[$wire] = [string]$tokens[++$i]
             }
             default {
                 Write-Host ("ERROR: unknown Remote Service field: {0}" -f $tokens[$i])
@@ -380,6 +400,9 @@ show
 
 set
   set remote-service <NAME> destination <DEST|this-host> service <SERVICE> enabled|disabled
+  set remote-service <NAME> service <SERVICE> publication fqdn enabled|disabled
+    Optional FQDN fields: destination, application http|https, hostname auto|FQDN,
+    public-scheme http|https, tls server|passthrough (pending, not exposed)
 
 unset
   unset remote-service <NAME>
@@ -427,6 +450,9 @@ function Show-FrpClientContextHelp {
             Write-Host '  show remote-services'
             Write-Host '  show remote-service <NAME>'
             Write-Host '  set remote-service <NAME> destination <DEST|this-host> service <SERVICE> enabled|disabled'
+            Write-Host '  set remote-service <NAME> service <SERVICE> publication fqdn enabled|disabled'
+            Write-Host '  FQDN fields: destination, application http|https, hostname auto|FQDN, public-scheme http|https, tls server|passthrough'
+            Write-Host '  Pending FQDNs require a live authenticated Server and are not exposed.'
             Write-Host '  unset remote-service <NAME>'
         }
         'workflows' {
@@ -1498,6 +1524,20 @@ switch ($Command) {
     'v24-set' {
         $rc = Invoke-FrpWithClientLock {
             try {
+                $observedWeb = Get-FrpV24PendingWebRecord -Name $Id -Catalog (Read-FrpV24ReviewCatalog) -AllowRetained
+                if ($observedWeb -and $script:V24Publication -eq 'port') {
+                    throw 'ERROR: pending FQDN to port migration requires separate review'
+                }
+                if ($script:V24Publication -eq 'fqdn' -or $observedWeb) {
+                    $fields = @{} + $script:V24WebFields
+                    if ($script:V24Destination) { $fields['destination'] = $script:V24Destination }
+                    if ($script:V24Service) { $fields['service'] = $script:V24Service }
+                    if ($null -ne $script:V24Enabled) { $fields['enabled'] = $script:V24Enabled }
+                    return (Invoke-FrpV24PendingWebChange -Name $Id -Fields $fields)
+                }
+                if ($script:V24WebFields.Count -gt 0) {
+                    throw 'ERROR: web publication fields require publication fqdn or an observed pending FQDN'
+                }
                 $args = @{ Name = $Id }
                 if ($script:V24Destination) { $args['Destination'] = $script:V24Destination }
                 if ($script:V24Service) { $args['Service'] = $script:V24Service }
@@ -1512,7 +1552,12 @@ switch ($Command) {
     }
     'v24-unset' {
         $rc = Invoke-FrpWithClientLock {
-            try { return (Invoke-FrpV24UnsetRemoteService -Name $Id) }
+            try {
+                if (Get-FrpV24PendingWebRecord -Name $Id -Catalog (Read-FrpV24ReviewCatalog) -AllowRetained) {
+                    return (Invoke-FrpV24PendingWebChange -Name $Id -Cancel)
+                }
+                return (Invoke-FrpV24UnsetRemoteService -Name $Id)
+            }
             catch { Write-Host $_.Exception.Message; return 1 }
         }
         exit [int]$rc

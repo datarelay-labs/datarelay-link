@@ -54,6 +54,188 @@ class HsiServiceHostnames(unittest.TestCase):
         options.update(kwargs)
         return self.plane.set_published_service(owner, name, **options)
 
+    def test_pending_fqdn_reserves_no_raw_port_and_reuses_identity(self):
+        cfg=Path(self.tmp,"etc/drlink/config.json")
+        cfg.write_text(json.dumps({"role":"server","publication_domain":"web.example.com"}))
+        def reserve(owner,name,**kwargs):
+            return self.plane.reserve_pending_web_publication(owner,name,
+                destination="this-host",service="http",enabled=True,**kwargs)
+        a=reserve(OWNER_A,"portal")
+        b=reserve(OWNER_B,"portal")
+        self.assertEqual(a["public_hostname"],"portal.web.example.com")
+        self.assertNotEqual(a["public_hostname"],b["public_hostname"])
+        self.assertTrue(b["public_hostname"].endswith(".web.example.com"))
+        self.assertEqual(a["application"],"http")
+        self.assertEqual(a["public_scheme"],"http")
+        self.assertEqual(a["state"],"PENDING_INGRESS")
+        self.assertIsNone(a["public_port"])
+        rev=self.plane.current_revision()
+        cfg.write_text(json.dumps({"role":"server","publication_domain":"new.example.com"}))
+        self.assertEqual(reserve(OWNER_A,"portal"),a)
+        self.assertEqual(self.plane.current_revision(),rev)
+        row=self.plane.conn.execute("SELECT * FROM published_services WHERE id=?",(a["id"],)).fetchone()
+        self.assertEqual((row["enabled"],row["public_port"],row["publication_mode"]),(0,None,"fqdn"))
+        self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM port_reservations").fetchone()[0],0)
+        self.assertIn("PENDING_INGRESS", self.plane.format_published_service(OWNER_A,"portal"))
+        with self.assertRaisesRegex(ControlPlaneError, "binding already uses"):
+            reserve(OWNER_A,"duplicate")
+        self.assertEqual(frp_frontend.service_sni_routes_from_db(self.tmp),{})
+        with self.assertRaises(ControlPlaneError):
+            self.plane.set_published_service(OWNER_A,"portal",enabled=True)
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.plane.conn.execute("UPDATE published_services SET enabled=1,public_port=6000 WHERE id=?",(a["id"],))
+        self.assertEqual(self.plane.current_revision(),rev)
+
+    def test_automatic_fqdn_restore_preserves_assigned_name_and_rejects_conflicts(self):
+        cfg=Path(self.tmp,"etc/drlink/config.json")
+        cfg.write_text(json.dumps({"role":"server","publication_domain":"old.example.com"}))
+        epoch=v24.current_server_epoch(self.plane)
+        absent={"id":None,"generation":None}
+        def reserve(owner,name,**kwargs):
+            return self.plane.reserve_pending_web_publication(owner,name,
+                destination="this-host",service="http",enabled=True,
+                expected_epoch=epoch,expected_version=absent,**kwargs)
+        first=reserve(OWNER_A,"portal")
+        self.plane.cancel_pending_web_publication(OWNER_A,"portal",expected_epoch=epoch,
+            expected_version={"id":first["id"],"generation":first["generation"]})
+        cfg.write_text(json.dumps({"role":"server","publication_domain":"new.example.com"}))
+        restored=reserve(OWNER_A,"portal",hostname="auto",assigned_hostname=first["public_hostname"])
+        self.assertEqual(restored["public_hostname"],first["public_hostname"])
+        self.assertEqual(restored["hostname_intent"],"auto")
+        self.assertNotEqual(restored["id"],first["id"])
+        revision=self.plane.current_revision()
+        for kwargs in ({"hostname":"auto","assigned_hostname":restored["public_hostname"]},
+                       {"hostname":"auto","assigned_hostname":"INVALID.Example.com"},
+                       {"hostname":"explicit.example.com","assigned_hostname":"exact.example.com"}):
+            with self.subTest(kwargs=kwargs),self.assertRaises(ControlPlaneError):
+                reserve(OWNER_B,"other",**kwargs)
+        self.assertEqual(self.plane.current_revision(),revision)
+        self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM port_reservations").fetchone()[0],0)
+
+    def test_pending_fqdn_inventory_displays_copyable_proposed_url_without_activation(self):
+        cfg=Path(self.tmp,"etc/drlink/config.json")
+        cfg.write_text(json.dumps({"role":"server","publication_domain":"web.example.com"}))
+        record=self.plane.reserve_pending_web_publication(OWNER_A,"portal",
+            destination="this-host",service="http",enabled=True,public_scheme="https")
+        revision=self.plane.current_revision()
+        for args in (["managed-services"], ["managed-host",OWNER_A,"remote-services"]):
+            output=io.StringIO()
+            with mock.patch.object(cli,"_public_endpoint_host",return_value="relay.example.com"), contextlib.redirect_stdout(output):
+                self.assertEqual(cli.handle_show(self.plane,args),0)
+            self.assertIn("https://"+record["public_hostname"],output.getvalue())
+            self.assertIn("PENDING_INGRESS",output.getvalue())
+            self.assertIn("not exposed",output.getvalue())
+            self.assertNotIn(":443",output.getvalue().split("https://"+record["public_hostname"],1)[0])
+        self.assertEqual(self.plane.current_revision(),revision)
+        row=self.plane.conn.execute("SELECT enabled,public_port FROM published_services WHERE id=?",(record["id"],)).fetchone()
+        self.assertEqual(tuple(row),(0,None))
+
+    def test_pending_fqdn_explicit_collision_legacy_migration_and_tls_validation(self):
+        cfg=Path(self.tmp,"etc/drlink/config.json")
+        cfg.write_text(json.dumps({"role":"server","publication_domain":"web.example.com","public_hostname":"control.example.com"}))
+        self._service(OWNER_A,"legacy",public_hostname="legacy.example.com")
+        before=self.plane.current_revision()
+        def reserve(name,**kwargs):
+            return self.plane.reserve_pending_web_publication(OWNER_B,name,
+                destination="this-host",service="http",enabled=True,**kwargs)
+        for kwargs in ({"hostname":"control.example.com"},{"hostname":"legacy.example.com"},
+                       {"hostname":"none"},{"public_scheme":"https","tls_mode":"passthrough"},
+                       {"public_scheme":"http","tls_mode":"server"},{"application":"tcp"}):
+            with self.subTest(kwargs=kwargs),self.assertRaises(ControlPlaneError):
+                reserve("bad",**kwargs)
+        with self.assertRaises(ControlPlaneError):
+            self.plane.reserve_pending_web_publication(OWNER_A,"legacy",
+                destination="this-host",service="http",enabled=True)
+        self.assertEqual(self.plane.current_revision(),before)
+        result=reserve("portal",hostname="BÜCHER.Example.COM.",public_scheme="https")
+        self.assertEqual(result["public_hostname"],"xn--bcher-kva.example.com")
+        self.assertEqual(result["tls_mode"],"server")
+        self.assertEqual(result["state"],"PENDING_INGRESS")
+        self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM port_reservations").fetchone()[0],1)
+
+    def test_old_agent_cannot_convert_or_release_pending_fqdn(self):
+        import drlink_mgmt_sync as mgmt
+        cfg=Path(self.tmp,"etc/drlink/config.json")
+        cfg.write_text(json.dumps({"role":"server","publication_domain":"web.example.com"}))
+        result=self.plane.reserve_pending_web_publication(OWNER_A,"portal",
+            destination="this-host",service="https",enabled=True)
+        self.assertEqual(result["tls_mode"],"server")
+        alloc=mock.Mock()
+        alloc.remote_service_transaction.return_value=contextlib.nullcontext()
+        auth=mgmt.MgmtAuthContext(OWNER_A,{},"fixture",1,allocator=alloc)
+        body={"name":"PORTAL","destination":"this-host","service":"https","enabled":True}
+        before=self.plane.current_revision()
+        with self.assertRaisesRegex(mgmt.MgmtSyncError,"FQDN"):
+            mgmt.server_upsert_remote_service(self.plane,auth,body)
+        with self.assertRaisesRegex(mgmt.MgmtSyncError,"FQDN"):
+            mgmt.server_delete_remote_service(self.plane,auth,"portal")
+        with self.assertRaisesRegex(ControlPlaneError,"FQDN"):
+            v24.queue_managed_remote_service(self.plane,OWNER_A,"portal",delete=True)
+        with self.assertRaisesRegex(ControlPlaneError,"FQDN"):
+            self.plane.set_published_service(OWNER_A,"PORTAL",enabled=True)
+        alloc.reserve_remote_service_endpoint.assert_not_called()
+        alloc.release_remote_service_endpoint.assert_not_called()
+        self.assertEqual(self.plane.current_revision(),before)
+        self.assertEqual(mgmt.build_catalog_payload(self.plane,machine_id=OWNER_A)["ownedRemoteServices"],[])
+        with self.assertRaisesRegex(mgmt.MgmtSyncError,"not supported"):
+            mgmt.server_upsert_remote_service(self.plane,auth,dict(body,name="new",publication="fqdn"))
+        row=self.plane.conn.execute("SELECT * FROM published_services WHERE id=?",(result["id"],)).fetchone()
+        self.assertEqual(row["publication_mode"],"fqdn")
+        self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM port_reservations").fetchone()[0],0)
+
+    def test_pending_fqdn_rejects_old_registry_association_and_health_claim(self):
+        import drlink_upgrade_reconcile as ur
+        import drlink_mgmt_sync as mgmt
+        cfg = Path(self.tmp, "etc/drlink/config.json")
+        cfg.write_text(json.dumps({"role": "server", "publication_domain": "web.example.com"}))
+        result = self.plane.reserve_pending_web_publication(
+            OWNER_A, "portal", destination="this-host", service="https", enabled=True)
+        rev = self.plane.current_revision()
+        for sid, extra in (("portal", {}), ("rs-portal", {"name":"portal","v24_remote_service":True})):
+            registry = {"clients": {OWNER_A: {"services": {sid: {
+                "remote_port": 6000, "enabled": True, **extra}}}}}
+            plan = ur.preview_upgrade_reconciliation(self.plane, registry)
+            self.assertEqual(len(plan["pending_web_conflicts"]), 1)
+            self.assertTrue(plan["has_work"])
+            with self.assertRaisesRegex(ControlPlaneError, "Pending FQDN"):
+                ur.apply_upgrade_reconciliation(self.plane, registry)
+        auth = mgmt.MgmtAuthContext(OWNER_A, {}, "fixture", 1)
+        response = mgmt.server_report_remote_service_status(
+            self.plane, auth, {"services": [{"name":"portal", "status":"HEALTHY", "runtime_verified":True}]})
+        self.assertEqual(response["services"][0]["status"], "DEGRADED")
+        self.assertFalse(response["services"][0]["runtime_verified"])
+        self.assertIsNone(response["services"][0]["endpoint_port"])
+        self.assertEqual(self.plane.current_revision(), rev)
+        row = self.plane.conn.execute("SELECT * FROM published_services WHERE id=?", (result["id"],)).fetchone()
+        self.assertEqual((row["enabled"], row["public_port"]), (0,None))
+        self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM port_reservations").fetchone()[0], 0)
+
+    def test_pending_web_same_scheme_preserves_passthrough_and_registry_conflict(self):
+        import drlink_mgmt_sync as mgmt
+        cfg=Path(self.tmp,"etc/drlink/config.json")
+        cfg.write_text(json.dumps({"role":"server","publication_domain":"web.example.com"}))
+        result=self.plane.reserve_pending_web_publication(OWNER_A,"portal",
+            destination="this-host",service="https",enabled=True,tls_mode="passthrough")
+        rev=self.plane.current_revision()
+        unchanged=self.plane.reserve_pending_web_publication(OWNER_A,"portal",
+            destination="this-host",service="https",enabled=True,public_scheme="https")
+        self.assertEqual(unchanged,result)
+        self.assertEqual(self.plane.current_revision(),rev)
+        alloc=mock.Mock()
+        alloc.remote_service_transaction.return_value=contextlib.nullcontext()
+        alloc.load_registry.return_value={"clients":{OWNER_A:{"services":{
+            "rs-portal":{"name":"portal","remote_port":6000,"enabled":True}}}}}
+        auth=mgmt.MgmtAuthContext(OWNER_A,{},"fixture",1,allocator=alloc)
+        body={"protocol_version":1,"expected_server_epoch":v24.current_server_epoch(self.plane),
+              "expected_publication_version":{"id":result["id"],"generation":result["generation"]}}
+        with self.assertRaisesRegex(mgmt.MgmtSyncError,"registry"):
+            mgmt.server_reserve_pending_web(self.plane,auth,dict(body,name="portal",destination="this-host",service="https",enabled=True))
+        with self.assertRaisesRegex(mgmt.MgmtSyncError,"registry"):
+            mgmt.server_cancel_pending_web(self.plane,auth,"portal",body)
+        alloc.reserve_remote_service_endpoint.assert_not_called()
+        alloc.release_remote_service_endpoint.assert_not_called()
+        self.assertEqual(self.plane.current_revision(),rev)
+
     def test_hostname_is_idna_normalized_and_keeps_port_mode(self):
         self._service(OWNER_A, "portal", public_hostname="BÜCHER.Example.")
         row = self.plane.conn.execute(
@@ -201,6 +383,166 @@ class HsiServiceHostnames(unittest.TestCase):
         self.assertIn("WARNING legacy_local_rows=2", result.stdout)
         self.assertIn("rows preserved", result.stdout)
         self.assertEqual(db.stat().st_mtime_ns, before)
+
+    def test_pending_ingress_plan_and_isolated_http_tls_passthrough_renderer(self):
+        cfg=Path(self.tmp,"etc/drlink/config.json")
+        cfg.write_text(json.dumps({"role":"server","public_ip":"control.example.com",
+            "publication_domain":"web.example.com","deployment_mode":"single443"}))
+        http=self.plane.reserve_pending_web_publication(OWNER_A,"portal",
+            destination="this-host",service="http",enabled=True)
+        https=self.plane.reserve_pending_web_publication(OWNER_A,"secure",
+            destination="this-host",service="https",enabled=True,tls_mode="passthrough")
+        disabled=self.plane.reserve_pending_web_publication(OWNER_B,"disabled",
+            destination="this-host",service="http",enabled=False)
+        rev=self.plane.current_revision()
+        plan=frp_frontend.plan_pending_web_ingress(self.plane)
+        self.assertEqual(plan,frp_frontend.plan_pending_web_ingress(self.plane))
+        self.assertEqual(plan["activation"],"NOT_ACTIVE")
+        self.assertEqual(plan["transport"],"LOOPBACK_QUALIFICATION_ONLY")
+        by_id={r["id"]:r for r in plan["routes"]}
+        self.assertEqual(by_id[http["id"]]["state"],"REVIEWED_INTENT")
+        self.assertEqual(by_id[https["id"]]["state"],"REVIEWED_INTENT")
+        self.assertEqual(by_id[disabled["id"]]["state"],"DESIRED_DISABLED")
+        module=Path(self.tmp,"ngx_stream_module.so")
+        module.write_bytes(b"module path sentinel")
+        args=dict(http_port=18080,https_port=18443,tls_internal_port=16443,
+                  stream_module_path=str(module),pid_path=self.tmp+"/candidate.pid",
+                  temp_root=self.tmp+"/nginx")
+        bindings={}
+        for receipt,port in ((http,16001),(https,16002)):
+            route=by_id[receipt["id"]]
+            bindings[receipt["id"]]=dict(owner_id=route["owner_id"],
+                generation=route["generation"],proxy_name=route["proxy_name"],
+                selector_digest=route["selector_digest"],address="127.0.0.1",port=port)
+        text=frp_frontend.render_web_ingress_candidate(plan,relay_bindings=bindings,**args)
+        self.assertIn("listen 127.0.0.1:18080 default_server;",text)
+        self.assertIn("listen 127.0.0.1:18443;",text)
+        self.assertIn("portal.web.example.com",text)
+        self.assertIn("secure.web.example.com 127.0.0.1:16002;",text)
+        self.assertIn("proxy_pass http://127.0.0.1:16001;",text)
+        self.assertIn("default \"\";",text)
+        self.assertIn("ssl_reject_handshake on;",text)
+        self.assertEqual(text.count("proxy_bind $remote_addr;"),2)
+        self.assertIn("proxy_set_header X-Forwarded-For $remote_addr;",text)
+        self.assertNotIn("disabled.web.example.com",text)
+        self.assertNotIn("transparent",text)
+        self.assertNotIn("proxy_protocol",text)
+        self.assertNotIn("real_ip_header",text)
+        self.assertNotIn("listen 80;",text)
+        for invalid in ({"owner_id":"other"},{"generation":0},{"address":"0.0.0.0"},
+                        {"port":18080},{"port":16002},{"proxy_name":"other"},{"selector_digest":"stale"}):
+            bad=dict(bindings)
+            bad[http["id"]]=dict(bad[http["id"]],**invalid)
+            with self.subTest(invalid=invalid),self.assertRaises(ValueError):
+                frp_frontend.render_web_ingress_candidate(plan,relay_bindings=bad,**args)
+        self.assertEqual(self.plane.current_revision(),rev)
+        self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM port_reservations").fetchone()[0],0)
+        self.assertEqual(self.plane.conn.execute("SELECT SUM(enabled) FROM published_services").fetchone()[0],0)
+        self.assertEqual(frp_frontend.service_sni_routes_from_db(self.tmp),{})
+        # Existing canonical policy mapping must remain disabled pending
+        # verified activation; a candidate render cannot grant access.
+        from drlink_runtime_policy import build_proxy_map
+        self.assertFalse(build_proxy_map(self.plane)[by_id[http["id"]]["proxy_name"]]["enabled"])
+        cfg.write_text(json.dumps({"role":"server","public_ip":"control.example.com",
+            "publication_domain":"web.example.com","bootstrap_hostname":"portal.web.example.com"}))
+        with self.assertRaisesRegex(ValueError,"stale"):
+            frp_frontend.assert_pending_web_ingress_plan_current(self.plane,plan)
+        conflicted=frp_frontend.plan_pending_web_ingress(self.plane)
+        route=next(r for r in conflicted["routes"] if r["id"]==http["id"])
+        self.assertEqual(route["state"],"PENDING_INGRESS")
+        self.assertIn("reserved authority",route["blockers"][0])
+        with self.assertRaisesRegex(ValueError,"unresolved"):
+            frp_frontend.render_web_ingress_candidate(conflicted,relay_bindings=bindings,**args)
+
+    def test_web_relay_fixture_keeps_control_and_tcp_ports_internal(self):
+        import hashlib
+        root=Path(self.tmp)
+        (root/"etc/drlink/config.json").write_text(json.dumps({"role":"server",
+            "public_ip":"control.example.com","publication_domain":"web.example.com"}))
+        v24.set_service_object(self.plane,"fixture-http",type="tcp",port=19080,application="http",oneshot=True)
+        v24.set_service_object(self.plane,"fixture-https",type="tcp",port=19443,application="https",oneshot=True)
+        first=self.plane.reserve_pending_web_publication(OWNER_A,"portal",
+            destination="this-host",service="fixture-http",enabled=True)
+        second=self.plane.reserve_pending_web_publication(OWNER_B,"secure",
+            destination="this-host",service="fixture-https",enabled=True,tls_mode="passthrough")
+        plan=frp_frontend.plan_pending_web_ingress(self.plane)
+        routes={r["id"]:r for r in plan["routes"]}
+        bindings={}
+        for receipt,port in ((first,16001),(second,16002)):
+            r=routes[receipt["id"]]
+            bindings[r["id"]]=dict(owner_id=r["owner_id"],generation=r["generation"],
+                proxy_name=r["proxy_name"],selector_digest=r["selector_digest"],address="127.0.0.1",port=port)
+        control={first["id"]:17001,second["id"]:17002}
+        access={first["id"]:17101,second["id"]:17102}
+        args=dict(workspace=root,relay_bindings=bindings,control_ports=control,access_ports=access,
+                  reserved_ports=(18080,18443,16443))
+        before=self.plane.current_revision()
+        directory,manifest=frp_frontend.prepare_web_relay_fixture(self.plane,plan,**args)
+        try:
+            base=Path(directory.name)
+            self.assertEqual(manifest["state"],"NOT_ACTIVE")
+            self.assertEqual(manifest["plan_digest"],plan["digest"])
+            tokens=[]
+            for rid,rec in manifest["routes"].items():
+                server=Path(rec["frps_config"])
+                agent=Path(rec["frpc_config"])
+                server_text=server.read_text()
+                agent_text=agent.read_text()
+                self.assertIn('bindAddr = "127.0.0.1"',server_text)
+                self.assertIn('proxyBindAddr = "127.0.0.1"',server_text)
+                self.assertIn('allowPorts = [{ single = %d }]'%bindings[rid]["port"],server_text)
+                self.assertIn('ops = ["NewProxy", "NewUserConn"]',server_text)
+                self.assertIn('transport.tls.force = true',server_text)
+                self.assertIn('transport.tls.trustedCaFile = ',agent_text)
+                self.assertIn('name = "%s"'%routes[rid]["proxy_name"],agent_text)
+                self.assertIn('remotePort = %d'%bindings[rid]["port"],agent_text)
+                self.assertEqual(rec["frps_sha256"],hashlib.sha256(server.read_bytes()).hexdigest())
+                self.assertEqual(rec["frpc_sha256"],hashlib.sha256(agent.read_bytes()).hexdigest())
+                self.assertNotIn("server_token",server_text)
+                self.assertNotIn("0.0.0.0",server_text)
+                token=server.parent/"token"
+                tokens.append(token.read_bytes())
+                for path in (server,agent,token,server.parent/"control.key"):
+                    self.assertEqual(path.stat().st_mode & 0o777,0o600)
+                self.assertNotIn(tokens[-1].decode(),json.dumps(manifest))
+            self.assertNotEqual(tokens[0],tokens[1])
+        finally:
+            directory.cleanup()
+        self.assertFalse(base.exists())
+        self.assertEqual(self.plane.current_revision(),before)
+        self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM port_reservations").fetchone()[0],0)
+        self.assertFalse((root/"etc/frp/frps.toml").exists())
+        for bad in ({first["id"]:16001,second["id"]:17002},{first["id"]:6001,second["id"]:17002},
+                    {first["id"]:18080,second["id"]:17002},{first["id"]:17002,second["id"]:17002}):
+            with self.subTest(bad=bad),self.assertRaisesRegex(ValueError,"reserved or duplicated"):
+                frp_frontend.prepare_web_relay_fixture(self.plane,plan,**dict(args,control_ports=bad))
+        with mock.patch.dict(os.environ,{"FRP_DEPLOY_TEST_ROOT":"/"}):
+            with self.assertRaisesRegex(ValueError,"explicitly selected"):
+                frp_frontend.prepare_web_relay_fixture(self.plane,plan,**args)
+        # The new fixture does not authorize the pending policy proxy.
+        from drlink_runtime_policy import authorize_remote
+        route=routes[first["id"]]
+        verdict=authorize_remote(self.plane,proxy_name=route["proxy_name"],source_ip="127.0.0.2")
+        self.assertEqual(verdict["decision"],"DENY")
+
+    def test_pending_ingress_review_fences_dependency_changes(self):
+        Path(self.tmp,"etc/drlink/config.json").write_text(json.dumps({"role":"server",
+            "public_ip":"control.example.com","publication_domain":"web.example.com"}))
+        v24.set_service_object(self.plane,"web-origin",type="tcp",port=8080,application="http",oneshot=True)
+        r=self.plane.reserve_pending_web_publication(OWNER_A,"portal",
+            destination="this-host",service="web-origin",enabled=True)
+        plan=frp_frontend.plan_pending_web_ingress(self.plane)
+        self.assertEqual(plan["routes"][0]["state"],"REVIEWED_INTENT")
+        v24.set_service_object(self.plane,"web-origin",port=8081,oneshot=True)
+        with self.assertRaisesRegex(ValueError,"stale"):
+            frp_frontend.assert_pending_web_ingress_plan_current(self.plane,plan)
+        candidate=frp_frontend.plan_pending_web_ingress(self.plane)["routes"][0]
+        self.assertEqual(candidate["id"],r["id"])
+        # The existing Server rematerializes dependent target ports; the old
+        # review and its selector-bound relay binding must still be invalid.
+        self.assertEqual(candidate["state"],"REVIEWED_INTENT")
+        self.assertEqual(candidate["selector"]["service"]["port"],8081)
+        self.assertNotEqual(candidate["selector_digest"],plan["routes"][0]["selector_digest"])
 
     def test_shared443_sni_renderer_keeps_tls_passthrough_and_closes_unknown_hosts(self):
         module = Path(self.tmp, "ngx_stream_module.so")
@@ -440,6 +782,118 @@ class HsiServiceHostnames(unittest.TestCase):
             ])
         self.assertEqual(setter.call_args.kwargs["public_hostname"], "")
 
+    def test_short_legacy_managed_request_defaults_to_self(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.handle_set(self.plane,["managed-host",OWNER_A,
+                "remote-service","ssh-access","service","ssh","enabled"]),0)
+        row=self.plane.conn.execute("SELECT desired_json FROM managed_remote_service_requests WHERE name='ssh-access'").fetchone()
+        self.assertEqual(json.loads(row[0])["destination"],"this-host")
+        self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM published_services").fetchone()[0],0)
+
+    def test_managed_web_wizard_defaults_edit_cancel_and_stale_review(self):
+        from drlink_v24_wizard import ScriptedIO,set_wizard_io
+        cfg=Path(self.tmp,"etc/drlink/config.json")
+        registry=Path(self.tmp,"var/lib/drlink/runtime/client-inventory.json")
+        registry.parent.mkdir(parents=True,exist_ok=True)
+        registry.write_text(json.dumps({"schema_version":2,"clients":{OWNER_A:{"services":{}}}}))
+        cfg.write_text(json.dumps({"role":"server","publication_domain":"web.example.com",
+                                   "registry_file":str(registry)}))
+        def run(answers):
+            out=[]
+            set_wizard_io(ScriptedIO(answers,out=out))
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(cli.handle_set(self.plane,["managed-host",OWNER_A,"remote-service","portal"]),0)
+            finally:
+                set_wizard_io(None)
+            return "".join(out)
+        before=self.plane.current_revision()
+        text=run(["","https","","none","4","3"])
+        self.assertIn("Publication : FQDN (PENDING_INGRESS",text)
+        self.assertEqual(self.plane.current_revision(),before)
+        text=run(["","https","","none","4","1"])
+        self.assertIn("TLS Mode    : server",text)
+        row=v24.pending_web_managed_record(self.plane,OWNER_A,"portal")
+        self.assertEqual(row["destination"],"this-host")
+        self.assertEqual(row["public_hostname"],"portal.web.example.com")
+        text=run(["2","1","n","1"])
+        self.assertEqual(text.count("Change field"),1)
+        self.assertFalse(v24.pending_web_managed_record(self.plane,OWNER_A,"portal")["desired_enabled"])
+        rev=self.plane.current_revision()
+        run(["1"])
+        self.assertEqual(self.plane.current_revision(),rev)
+        from unittest.mock import patch
+        from drlink_v24_wizard import _review_menu
+        def race(*args,**kwargs):
+            v24.change_pending_web_managed(self.plane,OWNER_A,"portal",{"enabled":"yes"})
+            return "apply"
+        with patch("drlink_v24_wizard._review_menu",side_effect=race):
+            with self.assertRaisesRegex(ControlPlaneError,"changed after review"):
+                run([])
+        self.assertTrue(v24.pending_web_managed_record(self.plane,OWNER_A,"portal")["desired_enabled"])
+        self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM port_reservations").fetchone()[0],0)
+        self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM managed_remote_service_requests").fetchone()[0],0)
+
+    def test_managed_server_pending_fqdn_cli_and_reviewed_cancel(self):
+        cfg=Path(self.tmp,"etc/drlink/config.json")
+        registry=Path(self.tmp,"var/lib/drlink/runtime/client-inventory.json")
+        registry.parent.mkdir(parents=True,exist_ok=True)
+        registry.write_text(json.dumps({"schema_version":2,"clients":{
+            OWNER_A:{"services":{}},OWNER_B:{"services":{}}}}))
+        cfg.write_text(json.dumps({"role":"server","publication_domain":"web.example.com",
+                                   "registry_file":str(registry)}))
+        original=registry.read_bytes()
+        output=io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(cli.handle_set(self.plane,["managed-host",OWNER_A,"remote-service","portal",
+                "service","https","publication","fqdn","tls","passthrough","enabled"]),0)
+            self.assertEqual(cli.handle_show(self.plane,["managed-host",OWNER_A,"remote-services"]),0)
+        self.assertIn("PENDING_INGRESS",output.getvalue())
+        self.assertIn("portal.web.example.com",output.getvalue())
+        self.assertNotIn("HEALTHY",output.getvalue())
+        row=self.plane.conn.execute("SELECT * FROM published_services WHERE client_id=? AND name='portal'",(OWNER_A,)).fetchone()
+        self.assertEqual((row["publication_mode"],row["enabled"],row["public_port"]),("fqdn",0,None))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.handle_set(self.plane,["managed-host",OWNER_A,"remote-service","portal","disabled"]),0)
+        rev=self.plane.current_revision()
+        with mock.patch("drlink_control_cli._confirm_from_stdin",return_value=False),contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.handle_unset(self.plane,["managed-host",OWNER_A,"remote-service","portal"]),1)
+        self.assertEqual(self.plane.current_revision(),rev)
+        def concurrent_edit(_message):
+            v24.change_pending_web_managed(self.plane,OWNER_A,"portal",{"enabled":"yes"})
+            return True
+        with mock.patch("drlink_control_cli._confirm_from_stdin",side_effect=concurrent_edit):
+            with self.assertRaisesRegex(ControlPlaneError,"PUBLICATION_CONFLICT"):
+                cli.handle_unset(self.plane,["managed-host",OWNER_A,"remote-service","portal"])
+        with mock.patch("drlink_control_cli._confirm_from_stdin",return_value=True),contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.handle_unset(self.plane,["managed-host",OWNER_A,"remote-service","portal"]),0)
+        self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM published_services").fetchone()[0],0)
+        self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM managed_remote_service_requests").fetchone()[0],0)
+        self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM port_reservations").fetchone()[0],0)
+        self.assertEqual(registry.read_bytes(),original)
+
+    def test_managed_pending_fqdn_registry_and_queue_conflicts(self):
+        cfg=Path(self.tmp,"etc/drlink/config.json")
+        registry=Path(self.tmp,"var/lib/drlink/runtime/client-inventory.json")
+        registry.parent.mkdir(parents=True,exist_ok=True)
+        cfg.write_text(json.dumps({"role":"server","publication_domain":"web.example.com","registry_file":str(registry)}))
+        fields={"destination":"this-host","service":"https","publication":"fqdn","enabled":"yes"}
+        rev=self.plane.current_revision()
+        with self.assertRaisesRegex(ControlPlaneError,"registry"):
+            v24.change_pending_web_managed(self.plane,OWNER_A,"portal",fields)
+        registry.write_text(json.dumps({"schema_version":2,"clients":{OWNER_A:{"services":{
+            "rs-portal":{"name":"portal","remote_port":6000}}}}}))
+        with self.assertRaisesRegex(ControlPlaneError,"registry"):
+            v24.change_pending_web_managed(self.plane,OWNER_A,"portal",fields)
+        self.assertEqual(self.plane.current_revision(),rev)
+        registry.write_text(json.dumps({"schema_version":2,"clients":{OWNER_A:{"services":{}}}}))
+        v24.queue_managed_remote_service(self.plane,OWNER_A,"portal",destination="this-host",service="https",enabled=True)
+        rev=self.plane.current_revision()
+        with self.assertRaisesRegex(ControlPlaneError,"managed request"):
+            v24.change_pending_web_managed(self.plane,OWNER_A,"portal",fields)
+        self.assertEqual(self.plane.current_revision(),rev)
+        self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM published_services").fetchone()[0],0)
+
     def test_managed_host_one_shot_command_queues_hostname_and_clear(self):
         with mock.patch.object(cli, "_require_server"), \
              mock.patch.object(v24, "queue_managed_remote_service", return_value={"id": "rsreq_test"}) as queue:
@@ -482,6 +936,54 @@ class HsiServiceHostnames(unittest.TestCase):
             self.assertEqual(cli.handle_show(self.plane, ["managed-host", OWNER_A, "remote-services"]), 0)
         self.assertIn("HOSTNAME", output.getvalue())
         self.assertIn("portal.example.com", output.getvalue())
+
+    def test_pending_fqdn_reuses_agent_synchronization_guard(self):
+        import drlink_mgmt_sync as mgmt
+        # The Bundle holds the synchronization guard before BEGIN IMMEDIATE.
+        # Nested FQDN operations must not acquire the same file lock again.
+        with mock.patch("frp_control_locks.ExclusiveFileLock") as lock, \
+             mock.patch.object(mgmt, "fetch_server_catalog", side_effect=ControlPlaneError("fixture stop")) as fetch:
+            with self.assertRaisesRegex(ControlPlaneError, "fixture stop"):
+                v24.change_pending_web_agent(self.plane, "portal", {})
+            self.assertEqual(lock.call_count, 1)
+            self.assertEqual(fetch.call_count, 1)
+            self.assertFalse(v24._agent_synchronize_lock_held())
+            depth = v24._agent_synchronize_lock_enter()
+            try:
+                with self.assertRaisesRegex(ControlPlaneError, "fixture stop"):
+                    v24.change_pending_web_agent(self.plane, "portal", {})
+                self.assertEqual(lock.call_count, 1)
+                self.assertEqual(fetch.call_count, 2)
+                self.assertTrue(v24._agent_synchronize_lock_held())
+            finally:
+                v24._agent_synchronize_lock_restore(depth)
+            self.plane.conn.execute("BEGIN IMMEDIATE")
+            try:
+                with self.assertRaisesRegex(ControlPlaneError, "guard before a database transaction"):
+                    v24.change_pending_web_agent(self.plane, "portal", {})
+                self.assertEqual(lock.call_count, 1)
+                self.assertEqual(fetch.call_count, 2)
+            finally:
+                self.plane.conn.rollback()
+
+    def test_legacy_agent_bundle_refuses_to_ignore_pending_fqdn(self):
+        self.plane.conn.execute(
+            "INSERT INTO agent_object_catalog(kind,name,payload,synced_at) VALUES(?,?,?,?)",
+            ("pending-web-publication", "portal", '{"name":"portal"}', "now"),
+        )
+        self.plane.commit_if_autonomous()
+        revision = self.plane.current_revision()
+        for fields in ("      state: absent\n",
+                       "      destination: this-host\n      service: https\n      enabled: true\n"):
+            bundle = ("configurationBundle:\n  context: agent\n  remoteServices:\n"
+                      "    - name: PORTAL\n" + fields)
+            with self.assertRaisesRegex(BundleError, "pending FQDN"):
+                prepare_v24_plan(self.plane, bundle, role="agent")
+        with mock.patch.object(v24, "detect_cli_role", return_value="agent"):
+            with self.assertRaisesRegex(BundleError, "pending FQDN"):
+                export_configuration_v24(self.plane)
+        self.assertEqual(self.plane.current_revision(), revision)
+        self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM agent_remote_services").fetchone()[0], 0)
 
     def test_bundle_diff_does_not_ignore_hostname_change(self):
         self.plane.conn.execute(

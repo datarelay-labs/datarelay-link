@@ -73,6 +73,38 @@ try {
     catch { $rejected = $_.Exception.Message -match 'missing signed AI job response' }
     Assert-FrpTrue $rejected 'empty completion rejected'
 
+    Assert-FrpEqual 'remote-service.set' (Get-FrpV24MgmtOperation -Method POST -Path '/v1/web-publications') 'FQDN reservation uses existing signed operation class'
+    Assert-FrpEqual 'remote-service.delete' (Get-FrpV24MgmtOperation -Method DELETE -Path '/v1/web-publications/portal') 'FQDN cancellation uses existing signed operation class'
+    $script:webResponseMode='valid'
+    function Invoke-FrpHttpsJson {
+        param($Method,$Url,$Body,$Headers,$TimeoutSec)
+        $payload=@{pendingWebPublicationCAS=1;pendingWebPublicationEpoch='epoch-1';ownedPendingWebPublications=@()}
+        if ($Method -eq 'POST') { $payload=@{id='svc-1';name='portal';generation=1;state='PENDING_INGRESS'} }
+        if ($script:webResponseMode -ne 'missing-nonce') {
+            $payload['request_nonce']=if ($script:webResponseMode -eq 'replay') {'old-nonce'} else {$Headers['X-Mgmt-Nonce']}
+        }
+        if ($script:webResponseMode -ne 'unsigned') {
+            $payload['response_hmac']=Get-FrpHmacHex -Secret ('aa' * 32) -Message (Get-FrpCanonicalJson $payload)
+        }
+        return (Get-FrpCanonicalJson $payload)
+    }
+    $webCatalog=Invoke-FrpV24MgmtRequest -Method GET -Path '/v1/catalog'
+    Assert-FrpEqual 'epoch-1' $webCatalog.pendingWebPublicationEpoch 'signed nonce-bound FQDN catalog'
+    $webBody=@{protocol_version=1;expected_publication_version=@{id=$null;generation=$null};expected_server_epoch='epoch-1';name='portal'}
+    $ack=Invoke-FrpV24MgmtRequest -Method POST -Path '/v1/web-publications' -Body $webBody
+    Assert-FrpEqual 'svc-1' $ack.id 'signed nonce-bound FQDN acknowledgment'
+    foreach ($mode in @('replay','missing-nonce','unsigned')) {
+        $script:webResponseMode=$mode
+        foreach ($method in @('GET','POST')) {
+            $rejected=$false
+            try {
+                if ($method -eq 'GET') { Invoke-FrpV24MgmtRequest -Method GET -Path '/v1/catalog' | Out-Null }
+                else { Invoke-FrpV24MgmtRequest -Method POST -Path '/v1/web-publications' -Body $webBody | Out-Null }
+            } catch { $rejected=$_.Exception.Message -match 'nonce|HMAC' }
+            Assert-FrpTrue $rejected ("FQDN {0} rejects {1} response" -f $method,$mode)
+        }
+    }
+
     Write-FrpTestPass 'test-crypto'
 } finally {
     Remove-FrpWindowsTestRoot

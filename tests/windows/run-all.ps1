@@ -75,6 +75,8 @@ $tests = @(
     'test-publication-version-intent.ps1',
     'test-pending-delete-schema.ps1',
     'test-v24-runtime-verification.ps1',
+    'test-v24-pending-web.ps1',
+    'test-v24-mixed-port-receipt.ps1',
     'test-reconcile-release.ps1',
     'test-public-hostname.ps1',
     'test-sync-reconcile.ps1',

@@ -481,17 +481,10 @@ def _pem_first_cert(blob: bytes | str) -> bytes:
     return (text[start : stop + len(end)] + "\n").encode("utf-8")
 
 
-def validate_cert_key_pair(
-    cert_pem: bytes | str,
-    key_pem: bytes | str,
-    *,
-    hostname: str,
-    allow_expired: bool = False,
-    require_chain: bool = False,
-    chain_pem: bytes | str | None = None,
+def _validate_key_material(
+    cert_pem: bytes | str, key_pem: bytes | str, *, allow_expired: bool = False
 ) -> dict:
     x509, hashes, serialization, ec, rsa, NameOID = _load_cryptography()
-    host = canonicalize_hostname(hostname)
     if isinstance(cert_pem, str):
         cert_pem_b = cert_pem.encode("utf-8")
     else:
@@ -530,6 +523,25 @@ def validate_cert_key_pair(
     if meta["not_yet_valid"]:
         raise McpTlsError("certificate is not yet valid", failure_class="CERT_NOT_YET_VALID")
 
+    return meta
+
+
+def validate_cert_key_pair(
+    cert_pem: bytes | str,
+    key_pem: bytes | str,
+    *,
+    hostname: str,
+    allow_expired: bool = False,
+    require_chain: bool = False,
+    chain_pem: bytes | str | None = None,
+) -> dict:
+    # MCP remains exact-name only. Remote Service SAN/wildcard matching is
+    # deliberately not an option on this management trust boundary.
+    host = canonicalize_hostname(hostname)
+    cert_pem_b = cert_pem.encode("utf-8") if isinstance(cert_pem, str) else cert_pem
+    meta = _validate_key_material(cert_pem, key_pem, allow_expired=allow_expired)
+    x509, *_rest = _load_cryptography()
+
     names = set(n.lower() for n in meta["sans"])
     if meta["subject_cn"]:
         names.add(meta["subject_cn"].lower())
@@ -565,6 +577,457 @@ def validate_cert_key_pair(
 
     meta["fullchain_pem"] = fullchain
     return meta
+
+
+def _remote_service_san_matches(host: str, name: str) -> bool:
+    """Exact DNS SAN or a complete leftmost label wildcard, never CN fallback."""
+    from frp_hostname import normalize_public_hostname
+    name = name.lower()
+    wildcard = name.startswith("*.")
+    try:
+        canonical = normalize_public_hostname(name[2:] if wildcard else name)
+    except (TypeError, ValueError):
+        return False
+    if not canonical or "*" in canonical:
+        return False
+    if wildcard:
+        return host.endswith("." + canonical) and host.count(".") == canonical.count(".") + 1
+    return host == canonical
+
+
+def _strict_remote_service_chain(blob: bytes | str) -> list[bytes]:
+    x509, *_rest = _load_cryptography()
+    raw = blob.encode("utf-8") if isinstance(blob, str) else blob
+    if not isinstance(raw, bytes) or not raw or len(raw) > 1024 * 1024:
+        raise McpTlsError("invalid Remote Service certificate material", failure_class="INVALID_CHAIN")
+    pattern = rb"-----BEGIN CERTIFICATE-----[\r\n]+[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----"
+    certs = re.findall(pattern, raw)
+    if not certs or len(certs) > 16 or re.sub(pattern, b"", raw).strip():
+        raise McpTlsError("invalid Remote Service certificate PEM chain", failure_class="INVALID_CHAIN")
+    try:
+        for cert in certs:
+            x509.load_pem_x509_certificate(cert)
+    except Exception as exc:
+        raise McpTlsError("invalid Remote Service certificate PEM chain", failure_class="INVALID_CHAIN") from exc
+    return [cert + b"\n" for cert in certs]
+
+
+def validate_remote_service_certificate(
+    cert_pem: bytes | str,
+    key_pem: bytes | str,
+    *,
+    hostname: str,
+    chain_pem: bytes | str | None = None,
+) -> dict:
+    """Validate material for one exact Remote Service publication hostname.
+
+    The supplied last chain certificate is an explicit verification anchor
+    only for this offline material check. This does not establish browser trust,
+    activate a frontend, change MCP trust, or distribute private material.
+    """
+    from frp_hostname import normalize_public_hostname
+    try:
+        host = normalize_public_hostname(hostname)
+    except (ValueError, TypeError) as exc:
+        raise McpTlsError("invalid Remote Service hostname", failure_class="HOSTNAME_INVALID") from exc
+    if not host:
+        raise McpTlsError("Remote Service hostname required", failure_class="HOSTNAME_INVALID")
+    certs = _strict_remote_service_chain(cert_pem)
+    if chain_pem is not None:
+        supplied = _strict_remote_service_chain(chain_pem)
+        if fingerprint_pem(supplied[0]) == fingerprint_pem(certs[0]):
+            supplied = supplied[1:]
+        # Both fullchain and separate issuer chain may be provided. Deduplicate
+        # only identical material and retain its order.
+        known = {fingerprint_pem(c) for c in certs}
+        for cert in supplied:
+            fingerprint = fingerprint_pem(cert)
+            if fingerprint not in known:
+                certs.append(cert)
+                known.add(fingerprint)
+    if len(certs) > 16:
+        raise McpTlsError("Remote Service certificate chain too long", failure_class="INVALID_CHAIN")
+    if not isinstance(key_pem, (str, bytes)) or len(key_pem) > 1024 * 1024:
+        raise McpTlsError("invalid Remote Service private key", failure_class="INVALID_KEY")
+    meta = _validate_key_material(certs[0], key_pem)
+    if not any(_remote_service_san_matches(host, name) for name in meta["sans"]):
+        raise McpTlsError("certificate DNS SAN does not cover Remote Service hostname",
+                          failure_class="HOSTNAME_MISMATCH")
+    # Require an ordered chain, not an arbitrary set of certificates from which
+    # OpenSSL might select an unrelated valid path.
+    x509, *_rest = _load_cryptography()
+    parsed = [x509.load_pem_x509_certificate(c) for c in certs]
+    constraints = [ext.value for ext in parsed[0].extensions
+                   if isinstance(ext.value, x509.BasicConstraints)]
+    if any(value.ca for value in constraints):
+        raise McpTlsError("CA certificate cannot be a Remote Service leaf", failure_class="INVALID_CERT")
+    if len(certs) < 2 and parsed[0].issuer != parsed[0].subject:
+        raise McpTlsError("Remote Service issuer chain is required", failure_class="INVALID_CHAIN")
+    if any(child.issuer != parent.subject for child, parent in zip(parsed, parsed[1:])):
+        raise McpTlsError("Remote Service issuer chain is not ordered", failure_class="INVALID_CHAIN")
+    try:
+        with tempfile.TemporaryDirectory(prefix="drlink-cert-check-") as directory:
+            root = Path(directory)
+            leaf = root / "leaf.pem"
+            anchor = root / "anchor.pem"
+            leaf.write_bytes(certs[0])
+            anchor.write_bytes(certs[-1])
+            args = ["openssl", "verify", "-purpose", "sslserver", "-partial_chain",
+                    "-check_ss_sig", "-trusted", str(anchor)]
+            if len(certs) > 2:
+                intermediates = root / "intermediates.pem"
+                intermediates.write_bytes(b"".join(certs[1:-1]))
+                args += ["-untrusted", str(intermediates)]
+            result = subprocess.run(args + [str(leaf)], capture_output=True, timeout=10,
+                                    check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise McpTlsError("Remote Service chain verifier unavailable", failure_class="INVALID_CHAIN") from exc
+    if result.returncode:
+        raise McpTlsError("Remote Service certificate chain verification failed",
+                          failure_class="INVALID_CHAIN")
+    meta.update(purpose="remote-service", hostname=host, fullchain_pem=b"".join(certs),
+                browser_trust="NOT_TESTED")
+    return meta
+
+
+def _remote_service_store(root) -> Path:
+    from frp_state_paths import REMOTE_SERVICE_TLS_TREE
+    return _root(root) / REMOTE_SERVICE_TLS_TREE.path
+
+
+def _remote_service_scope(cert_pem) -> tuple[str, list[str], str]:
+    """One canonical SAN set is one staged certificate rotation scope."""
+    from frp_hostname import normalize_public_hostname
+    names = []
+    for san in parse_cert_meta(cert_pem)["sans"]:
+        wildcard = san.startswith("*.")
+        try:
+            name = normalize_public_hostname(san[2:] if wildcard else san)
+        except ValueError as exc:
+            raise McpTlsError("invalid Remote Service DNS SAN", failure_class="HOSTNAME_INVALID") from exc
+        if not name:
+            raise McpTlsError("invalid Remote Service DNS SAN", failure_class="HOSTNAME_INVALID")
+        names.append(("*." if wildcard else "") + name)
+    names = sorted(set(names))
+    if not names:
+        raise McpTlsError("Remote Service DNS SAN required", failure_class="HOSTNAME_MISMATCH")
+    scope = hashlib.sha256(json.dumps(names, separators=(",", ":")).encode()).hexdigest()
+    host = ("drlink-cert-check." + names[0][2:]) if names[0].startswith("*.") else names[0]
+    return scope, names, host
+
+
+def _read_remote_service_material(path, *, secret=False, nofollow=False, limit=1024*1024):
+    # Check the opened descriptor, not a separate path stat. Source files may
+    # be operator-managed symlinks; the product-owned store may never be one.
+    flags = os.O_RDONLY | os.O_NONBLOCK
+    if nofollow:
+        flags |= os.O_NOFOLLOW
+    try:
+        with os.fdopen(os.open(path, flags), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+                raise McpTlsError("invalid certificate material file", failure_class="IMPORT_READ_FAILED")
+            if secret and stat.S_IMODE(info.st_mode) & 0o077:
+                raise McpTlsError("private material requires 0600 or stricter",
+                                  failure_class="UNSAFE_KEY_PERMISSIONS")
+            data = stream.read(limit + 1)
+            if not data or len(data) > limit:
+                raise McpTlsError("invalid certificate material size", failure_class="IMPORT_READ_FAILED")
+            return data
+    except OSError as exc:
+        raise McpTlsError("unable to read certificate material", failure_class="IMPORT_READ_FAILED") from exc
+
+
+def _check_remote_service_store(path: Path) -> None:
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) & 0o077 or info.st_uid != os.geteuid():
+        raise McpTlsError("unsafe Remote Service certificate store", failure_class="UNSAFE_KEY_PERMISSIONS")
+
+
+def _remote_service_record_material(path: Path):
+    raw = _read_remote_service_material(path, secret=True, nofollow=True, limit=4*1024*1024)
+    try:
+        record = json.loads(raw)
+        cert = record["fullchain_pem"]
+        key = record["key_pem"]
+        scope, names, host = _remote_service_scope(_pem_first_cert(cert))
+        if scope + ".json" != path.name or type(record["version"]) is not int or record["version"] != 1:
+            raise ValueError("scope mismatch")
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise McpTlsError("invalid staged certificate record", failure_class="INVALID_CERT") from exc
+    return scope, names, host, cert, key
+
+
+def _remote_service_record(path: Path) -> dict:
+    scope, names, host, cert, key = _remote_service_record_material(path)
+    meta = parse_cert_meta(_pem_first_cert(cert))
+    if meta["expired"] or meta["not_yet_valid"]:
+        state = "EXPIRED" if meta["expired"] else "INVALID"
+    else:
+        meta = validate_remote_service_certificate(cert, key, hostname=host)
+        state = "STAGED"
+    meta["chain_sha256"] = hashlib.sha256(b"".join(_strict_remote_service_chain(cert))).hexdigest()
+    return _remote_service_public_view(scope, names, meta, state)
+
+
+def _reviewed_remote_service_material(root, hostname, expected):
+    """Internal candidate-only accessor. Public status never receives PEMs."""
+    if (not isinstance(expected,dict) or not isinstance(expected.get("scope_id"),str)
+            or not re.fullmatch(r"[0-9a-f]{64}",expected["scope_id"])):
+        raise McpTlsError("invalid reviewed certificate scope", failure_class="INVALID_CERT")
+    selected = select_remote_service_certificate(root,hostname)
+    if not selected or any(selected.get(k)!=expected.get(k) for k in ("scope_id","fingerprint_sha256","chain_sha256","not_after")):
+        raise McpTlsError("reviewed certificate changed; regenerate candidate", failure_class="CERT_SCOPE_CONFLICT")
+    store = _remote_service_store(root)
+    _check_remote_service_store(store)
+    scope, names, _, cert, key = _remote_service_record_material(store/(expected["scope_id"]+".json"))
+    meta = validate_remote_service_certificate(cert,key,hostname=hostname)
+    if (scope != expected["scope_id"] or meta["fingerprint_sha256"] != expected["fingerprint_sha256"]
+            or hashlib.sha256(meta["fullchain_pem"]).hexdigest() != expected["chain_sha256"]):
+        raise McpTlsError("reviewed certificate changed; regenerate candidate", failure_class="CERT_SCOPE_CONFLICT")
+    return meta["fullchain_pem"], key.encode("ascii")
+
+
+def _remote_service_public_view(scope, names, meta, state="STAGED") -> dict:
+    # Allow-list public fields; never return a PEM, source path, or private key.
+    return {"scope_id": scope, "sans": names, "state": state,
+            "activation": "NOT_ACTIVE", "browser_trust": "NOT_TESTED",
+            **{field: meta[field] for field in ("fingerprint_sha256", "issuer", "not_before",
+                                                 "not_after", "days_remaining", "chain_sha256")}}
+
+
+def remote_service_certificate_status(root=None) -> list[dict]:
+    store = _remote_service_store(root)
+    if not store.exists() and not store.is_symlink():
+        return []
+    _check_remote_service_store(store)
+    result = []
+    for path in sorted(store.glob("*.json")):
+        if not re.fullmatch(r"[0-9a-f]{64}\.json", path.name):
+            raise McpTlsError("unexpected staged certificate record", failure_class="INVALID_CERT")
+        try:
+            result.append(_remote_service_record(path))
+        except (McpTlsError, ValueError, TypeError):
+            result.append({"scope_id": path.stem, "state": "INVALID",
+                           "activation": "NOT_ACTIVE", "browser_trust": "NOT_TESTED"})
+    return result
+
+
+def select_remote_service_certificate(root, hostname: str) -> Optional[dict]:
+    """Select only verified staged metadata, exact SAN before wildcard.
+
+    A damaged record may have lost its scope, so it prevents selection.
+    An expired or ambiguous higher-priority match is never silently replaced
+    by a lower-priority certificate. This does not authorize active ingress.
+    """
+    from frp_hostname import normalize_public_hostname
+    try:
+        host = normalize_public_hostname(hostname)
+    except ValueError as exc:
+        raise McpTlsError("invalid Remote Service hostname", failure_class="HOSTNAME_INVALID") from exc
+    if not host:
+        raise McpTlsError("Remote Service hostname required", failure_class="HOSTNAME_INVALID")
+    return _select_remote_service_certificate_from_records(host, remote_service_certificate_status(root))
+
+
+def _select_remote_service_certificate_from_records(host: str, records: list[dict]) -> Optional[dict]:
+    """Evaluate one canonical name against a single verified inventory snapshot."""
+    if any(record["state"] == "INVALID" for record in records):
+        raise McpTlsError("invalid staged certificate inventory", failure_class="INVALID_CERT")
+    exact = [record for record in records if host in record.get("sans", ())]
+    wildcard = [record for record in records if any(
+        name.startswith("*.") and _remote_service_san_matches(host, name)
+        for name in record.get("sans", ()))]
+    matches = exact or wildcard
+    if not matches:
+        return None
+    if len(matches) != 1:
+        raise McpTlsError("ambiguous Remote Service certificate scope", failure_class="CERT_SCOPE_CONFLICT")
+    selected = matches[0]
+    if selected["state"] != "STAGED":
+        raise McpTlsError("selected Remote Service certificate is not valid",
+                          failure_class="CERT_EXPIRED" if selected["state"] == "EXPIRED" else "INVALID_CERT")
+    return selected
+
+
+_UNREAD_CERTIFICATE_INVENTORY = object()
+
+
+def remote_service_certificate_scope_coverage(plane, *, records=_UNREAD_CERTIFICATE_INVENTORY) -> dict:
+    """Evaluate current FQDN termination intent without modifying any state.
+
+    Wildcard coverage for the automatic domain is useful, but it is not proof
+    that every assigned hostname is covered. Explicit names can be outside the
+    domain, exact SANs take precedence, and passthrough/HTTP require no frontend
+    certificate. Read the certificate inventory once per evaluation.
+    """
+    from frp_hostname import normalize_public_hostname
+
+    entries = []
+    if records is _UNREAD_CERTIFICATE_INVENTORY:
+        try:
+            records = remote_service_certificate_status(plane.root)
+        except (McpTlsError, OSError):
+            records = None
+    rows = plane.conn.execute(
+        "SELECT name,public_hostname,publication_intent_json FROM published_services "
+        "WHERE publication_mode='fqdn' AND released=0 ORDER BY public_hostname,name"
+    )
+    for row in rows:
+        entry = {"name": row["name"], "hostname": row["public_hostname"], "coverage": "INVALID"}
+        try:
+            intent = json.loads(row["publication_intent_json"])
+            scheme, mode = intent["public_scheme"], intent["tls_mode"]
+            app = intent["application"]
+            host = normalize_public_hostname(row["public_hostname"])
+            if not host or host != row["public_hostname"] or app not in ("http", "https"):
+                raise ValueError("invalid publication intent")
+            if ((scheme == "http" and mode is None) or
+                    (scheme == "https" and mode == "passthrough" and app == "https")):
+                entry["coverage"] = "NOT_REQUIRED"
+            elif scheme == "https" and mode == "server":
+                if records is None:
+                    raise McpTlsError("staged inventory unavailable", failure_class="INVALID_CERT")
+                selected = _select_remote_service_certificate_from_records(host, records)
+                entry["coverage"] = "STAGED" if selected else "MISSING"
+                if selected:
+                    entry["scope_id"] = selected["scope_id"]
+            else:
+                raise ValueError("invalid publication scheme or TLS mode")
+        except McpTlsError as exc:
+            entry["coverage"] = "EXPIRED" if exc.failure_class == "CERT_EXPIRED" else "INVALID"
+        except (KeyError, TypeError, ValueError):
+            entry["coverage"] = "INVALID"
+        entries.append(entry)
+    counts = {state: sum(e["coverage"] == state for e in entries)
+              for state in ("STAGED", "MISSING", "EXPIRED", "INVALID", "NOT_REQUIRED")}
+    return {"publications": entries, "counts": counts,
+            "inventory": "INVALID" if records is None or any(r["state"] == "INVALID" for r in records) else "READABLE"}
+
+
+def remote_service_certificate_preflight(root=None, *, plane=None) -> dict:
+    """Read-only staged coverage diagnostics; never report ingress ready."""
+    from frp_server_config import load_config, publication_domain, ConfigError
+    result = {"state": "NOT_READY", "publication_domain": "NOT_CONFIGURED",
+              "deployment_mode": explicit_deployment_mode(root) or "NOT_CONFIGURED",
+              "wildcard_coverage": "MISSING", "ingress": "NOT_QUALIFIED",
+              "dns": "NOT_TESTED", "browser_trust": "NOT_TESTED",
+              "next_action": "Set Server publication-domain; qualify shared ingress before activation."}
+    records = _UNREAD_CERTIFICATE_INVENTORY
+    if plane is not None:
+        if root is None:
+            root = plane.root
+        try:
+            records = remote_service_certificate_status(root)
+        except (McpTlsError, OSError):
+            records = None
+        result["assigned_scope_coverage"] = remote_service_certificate_scope_coverage(plane, records=records)
+        if result["assigned_scope_coverage"]["publications"]:
+            # Candidate planning is independent of installed listener activation.
+            # Do not expose backend identities, key material or raw configuration.
+            from frp_frontend import plan_pending_web_ingress
+            from drlink_control_db import ControlPlaneError
+            try:
+                plan = plan_pending_web_ingress(plane, records=records)
+                result["ingress_candidates"] = {"state":"NOT_ACTIVE",
+                    "transport":plan["transport"],"digest":plan["digest"],
+                    "publications":[{key:row[key] for key in ("name","hostname","state","blockers")}
+                                    for row in plan["routes"]]}
+            except (ControlPlaneError, OSError, ValueError, TypeError, KeyError):
+                result["ingress_candidates"] = {"state":"REVIEW_UNAVAILABLE",
+                    "next_action":"Review Server authority, publication metadata and certificate inventory."}
+    try:
+        cfg = load_config(_root(root) / "etc/drlink/config.json")
+        domain = publication_domain(cfg)
+    except (ConfigError, OSError, ValueError):
+        result["publication_domain"] = "INVALID"
+        result["next_action"] = "Correct Server publication-domain configuration."
+        return result
+    if not domain:
+        return result
+    result["publication_domain"] = domain
+    if records is _UNREAD_CERTIFICATE_INVENTORY:
+        try:
+            records = remote_service_certificate_status(root)
+        except (McpTlsError, OSError):
+            records = None
+    if records is None:
+        result["wildcard_coverage"] = "INVALID"
+        result["next_action"] = "Repair staged certificate inventory before activation."
+        return result
+    matches = [record for record in records if "*." + domain in record.get("sans", ())]
+    if any(record["state"] == "INVALID" for record in records) or len(matches) > 1:
+        result["wildcard_coverage"] = "INVALID"
+        result["next_action"] = "Repair conflicting or invalid staged certificate scope."
+    elif matches:
+        record = matches[0]
+        result["wildcard_coverage"] = record["state"]
+        result["wildcard_scope_id"] = record["scope_id"]
+        result["next_action"] = ("Qualify shared ingress before activation." if record["state"] == "STAGED"
+                                 else "Import a valid replacement certificate.")
+    else:
+        result["next_action"] = "Import a covering wildcard or exact-name certificate; automatic coverage is missing."
+    return result
+
+
+def stage_remote_service_certificate(root, *, cert_path, key_path, chain_path=None) -> dict:
+    """Validate and atomically replace one *staged* SAN scope, never activate it.
+
+    A single secret record makes key/chain replacement atomic. Exact SAN set
+    equality permits rotation; overlapping identical SANs in distinct sets
+    reject instead of silently replacing another certificate's scope.
+    """
+    cert = _read_remote_service_material(cert_path)
+    key = _read_remote_service_material(key_path, secret=True)
+    chain = _read_remote_service_material(chain_path) if chain_path is not None else None
+    try:
+        scope, names, host = _remote_service_scope(_pem_first_cert(cert))
+    except ValueError as exc:
+        raise McpTlsError("invalid Remote Service certificate", failure_class="INVALID_CERT") from exc
+    meta = validate_remote_service_certificate(cert, key, hostname=host, chain_pem=chain)
+    meta["chain_sha256"] = hashlib.sha256(meta["fullchain_pem"]).hexdigest()
+    view = _remote_service_public_view(scope, names, meta)
+    # Serialize the validated key rather than storing arbitrary trailing input.
+    # Encrypted keys are already rejected by the common material validator.
+    _, _, serialization, *_rest = _load_cryptography()
+    key = serialization.load_pem_private_key(key, password=None).private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption())
+    record = json.dumps({"version": 1, "fullchain_pem": meta["fullchain_pem"].decode("ascii"),
+                         "key_pem": key.decode("ascii")}, sort_keys=True).encode()
+    store = _remote_service_store(root)
+    # Share the lifecycle boundary with Server backup/restore and settings.
+    from frp_control_locks import lifecycle_lock_path, fsync_dir
+    lock = lifecycle_lock_path(_root(root))
+    try:
+        with ExclusiveFileLock(lock, timeout=30):
+            store.mkdir(mode=0o700, parents=True, exist_ok=True)
+            _check_remote_service_store(store)
+            fsync_dir(store.parent)
+            for current in remote_service_certificate_status(root):
+                if current["scope_id"] == scope:
+                    continue
+                if current["state"] == "INVALID" or set(current.get("sans", ())) & set(names):
+                    raise McpTlsError("conflicting or invalid staged certificate scope",
+                                      failure_class="CERT_SCOPE_CONFLICT")
+            path = store / (scope + ".json")
+            if path.exists() or path.is_symlink():
+                if _read_remote_service_material(path, secret=True, nofollow=True, limit=4*1024*1024) == record:
+                    return view
+            fd, tmp = tempfile.mkstemp(prefix=".stage-", dir=store)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(record)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                durable_replace(tmp, path)
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+            return view
+    except (OSError, LockTimeout) as exc:
+        raise McpTlsError("unable to store staged Remote Service certificate",
+                          failure_class="STAGING_FAILED") from exc
 
 
 def _write_secret_file(path: Path, data: bytes | str, mode: int = 0o600) -> None:
@@ -726,7 +1189,8 @@ def compute_status(state: dict, meta: Optional[dict] = None) -> str:
 # ---------------------------------------------------------------------------
 
 def _audit(plane, action: str, *, hostname: str = "", mode: str = "", result: str = "ok",
-           failure_class: str = "", extra: Optional[dict] = None) -> None:
+           failure_class: str = "", extra: Optional[dict] = None,
+           purpose: str = "mcp") -> None:
     details = {
         "hostname": hostname,
         "mode": mode,
@@ -746,7 +1210,7 @@ def _audit(plane, action: str, *, hostname: str = "", mode: str = "", result: st
             plane._audit(
                 revision=revision,
                 action=action,
-                entity_type="mcp_tls",
+                entity_type="remote_service_tls" if purpose == "remote-service" else "mcp_tls",
                 entity_id=hostname or "mcp-tls",
                 operation=action,
                 result=result,

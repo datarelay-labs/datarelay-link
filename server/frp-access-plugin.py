@@ -384,7 +384,26 @@ class PolicyCache:
             return None
 
 
-def make_handler(cache: PolicyCache, plugin_path: str):
+def make_handler(cache: PolicyCache, plugin_path: str, *, relay_fixture_binding=None):
+    # An isolated native fixture can further restrict the existing handler
+    # to one reviewed publication/proxy. This is not a production CLI option,
+    # identity credential, activation receipt or alternate policy engine.
+    if relay_fixture_binding is not None:
+        import re
+        scope = dict(relay_fixture_binding)
+        if (not ROOT or Path(ROOT).resolve() == Path("/") or
+                Path(ROOT).resolve() not in cache.config_path.resolve().parents or
+                not all(isinstance(scope.get(k),str) and scope[k] for k in
+                        ("publication_id","owner_id","proxy_name","server_epoch")) or
+                scope.get("target_mode") != "self" or scope.get("target_host") != "127.0.0.1" or
+                type(scope.get("target_port")) is not int or not 1<=scope["target_port"]<=65535 or
+                not re.fullmatch(r"[A-Za-z0-9._-]{1,128}",scope["proxy_name"]) or
+                type(scope.get("generation")) is not int or scope["generation"]<1 or
+                type(scope.get("relay_port")) is not int or not 1024<scope["relay_port"]<=65535):
+            raise ValueError("invalid isolated relay fixture binding")
+    else:
+        scope = None
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -500,6 +519,25 @@ def make_handler(cache: PolicyCache, plugin_path: str):
                         {"reject": True, "reject_reason": "malformed request", "unchange": True},
                     )
                     return
+                if scope is not None:
+                    # NewProxy is registered only on the isolated FRPS lane.
+                    # Reject unsupported operations, cross-route names, group
+                    # sharing and requested dynamic/alternate port allocation.
+                    content = req.get("content")
+                    if (op not in ("NewProxy","NewUserConn") or req.get("op") != op
+                            or not isinstance(content,dict)
+                            or content.get("proxy_name") != scope["proxy_name"]
+                            or content.get("proxy_type") != "tcp"):
+                        self._send_json(200, {"reject":True,"reject_reason":"relay fixture binding mismatch","unchange":True})
+                        return
+                    if op == "NewProxy":
+                        if (type(content.get("remote_port")) is not int
+                                or content["remote_port"] != scope["relay_port"]
+                                or content.get("group") or content.get("group_key")):
+                            self._send_json(200, {"reject":True,"reject_reason":"relay fixture port mismatch","unchange":True})
+                        else:
+                            self._send_json(200, {"reject":False,"unchange":True})
+                        return
                 op = op or str(req.get("op") or "")
                 if op != "NewUserConn":
                     # Only NewUserConn is registered; ignore others safely.
@@ -549,6 +587,8 @@ def make_handler(cache: PolicyCache, plugin_path: str):
                         validated = getattr(plane, "_access_validated_revision", None)
                         if validated is not None:
                             extra["validated_revision"] = validated
+                        if scope is not None:
+                            extra["expected_fixture_binding"] = scope
                         verdict = RP.authorize_remote(
                             plane,
                             proxy_name=proxy_name,

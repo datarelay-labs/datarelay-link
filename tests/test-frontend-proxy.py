@@ -135,6 +135,7 @@ def test_backend_identity_ip_and_dns():
             'ai-jobs/complete',
             'install-grant(?:/close)?',
             'remote-services/[^/]+',
+            'web-publications(?:/[^/]+)?',
         ):
             if route not in conf:
                 fail('management route missing', route)
@@ -497,6 +498,9 @@ def test_live_management_routes_through_frontend():
             'debian': ['repo.example.test:443'],
         }
         cfg_path.write_text(json.dumps(cfg, indent=2) + '\n', encoding='utf-8')
+        (server_root / 'etc/drlink').mkdir(parents=True)
+        (server_root / 'etc/drlink/config.json').write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
         plane = ControlPlane(str(server_root))
         plane.upsert_client(machine, label='agent-a', hostname='agent-a')
         job_id = plane.enqueue_ai_job(
@@ -642,6 +646,21 @@ def test_live_management_routes_through_frontend():
             if registry_path.read_bytes() != registry_before:
                 fail('unsigned conditional compensation changed registry')
             pass_('SINGLE443_COMPENSATION_AUTH_REQUIRED')
+            catalog = mgmt.fetch_server_catalog(root=str(agent_root))
+            epoch = catalog["pendingWebPublicationEpoch"]
+            web = mgmt.reserve_pending_web_on_server(root=str(agent_root), name="web-fixture",
+                destination="this-host", service="https", enabled=True,
+                expected_publication_version={"id":None,"generation":None}, expected_server_epoch=epoch)
+            if web.get("state") != "PENDING_INGRESS" or web.get("public_port") is not None:
+                fail("signed pending FQDN reservation through frontend", web)
+            cancel = mgmt.cancel_pending_web_on_server(root=str(agent_root), name="web-fixture",
+                expected_publication_version={"id":web["id"],"generation":web["generation"]},
+                expected_server_epoch=epoch)
+            if cancel.get("state") != "CANCELLED":
+                fail("signed pending FQDN cancellation through frontend", cancel)
+            if json.loads(registry_path.read_text())["clients"][machine].get("services"):
+                fail("pending FQDN created a legacy allocator registry service")
+            pass_("SINGLE443_PENDING_WEB_SIGNED_RESERVE_CANCEL_NO_RAW_PORT")
             claimed = mgmt.claim_ai_jobs_on_server(root=str(agent_root), limit=4)
             ids = [job['id'] for job in claimed.get('jobs') or []]
             if job_id not in ids:

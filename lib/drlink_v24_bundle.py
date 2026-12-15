@@ -61,11 +61,12 @@ AGENT_SECTIONS = ("remoteServices",)
 
 NETWORK_OBJECT_KEYS = frozenset({"name", "type", "value", "state"})
 NETWORK_GROUP_KEYS = frozenset({"name", "members", "state"})
-SERVICE_OBJECT_KEYS = frozenset({"name", "type", "port", "state"})
+SERVICE_OBJECT_KEYS = frozenset({"name", "type", "port", "application", "state"})
 SERVICE_GROUP_KEYS = frozenset({"name", "members", "state"})
 PERMISSION_OBJECT_KEYS = frozenset({"name", "permissions", "state"})
 PERMISSION_GROUP_KEYS = frozenset({"name", "members", "state"})
-REMOTE_SERVICE_KEYS = frozenset({"name", "destination", "service", "enabled", "publicHostname", "state"})
+REMOTE_SERVICE_KEYS = frozenset({"name", "destination", "service", "enabled", "publicHostname", "state", "publication"})
+WEB_SERVICE_KEYS = REMOTE_SERVICE_KEYS | frozenset({"application", "publicScheme", "tlsMode", "hostnameIntent"})
 ACCESS_SECTION_KEYS = frozenset({"mode", "enforcement", "rules", "state"})
 ACCESS_RULE_KEYS = frozenset(
     {"name", "source", "destination", "service", "enabled", "state", "mode", "expires"}
@@ -285,7 +286,10 @@ def _validate_service_object_item(item: dict) -> dict:
             "Service Object '%s' has invalid type '%s'.\n\nAccepted: tcp, udp, fixed-tcp."
             % (name, item.get("type"))
         )
-    return {"name": name, "type": stype, "port": _parse_port(item.get("port"), name)}
+    result = {"name": name, "type": stype, "port": _parse_port(item.get("port"), name)}
+    if "application" in item:
+        result["application"] = v24.validate_service_application(stype, item["application"])
+    return result
 
 
 def _validate_group_item(item: dict, *, kind: str, keys: frozenset, member_field: str = "members") -> dict:
@@ -392,10 +396,17 @@ def _materialize_existing_remote_service_patch(
 ) -> dict:
     """Fill omitted selector fields for an existing Agent patch."""
     item = _require_mapping(item, "remoteServices entry")
-    if str(item.get("state") or "").strip().lower() == "absent":
-        return item
     name = str(item.get("name") or "").strip()
     if not name:
+        return item
+    # Pending FQDN reservations are server-owned; the legacy Agent Bundle
+    # cannot treat their absence from the runtime table as a successful no-op.
+    if plane.conn.execute(
+        "SELECT 1 FROM agent_object_catalog WHERE kind='pending-web-publication' "
+        "AND name=? COLLATE NOCASE", (name,),
+    ).fetchone():
+        _bundle_error("Remote Service '%s' has a pending FQDN reservation; do not interpret it as a legacy port publication." % name)
+    if str(item.get("state") or "").strip().lower() == "absent":
         return item
     existing = plane.conn.execute(
         "SELECT destination, service_object FROM agent_remote_services "
@@ -419,6 +430,8 @@ def _validate_remote_service_item(item: dict) -> dict:
     name = _require_name(item, "Remote Service")
     if str(item.get("state") or "").lower() == "absent":
         return {"name": name, "state": "absent"}
+    if "publication" in item and item["publication"] != "port":
+        _bundle_error("Remote Service '%s': unsupported port publication mode" % name)
     dest = item.get("destination")
     svc = item.get("service")
     if not isinstance(dest, str) or not dest.strip():
@@ -440,6 +453,119 @@ def _validate_remote_service_item(item: dict) -> dict:
         # documented clear operation, equivalent to the legacy empty string.
         out["publicHostname"] = "" if item["publicHostname"] is None else item["publicHostname"]
     return out
+
+
+def _pending_web_bundle_catalog(plane, entries):
+    """Read-only online review for explicit or last-observed FQDN names."""
+    import drlink_mgmt_sync as mgmt
+    names = {str(i.get("name", "")).strip().casefold() for i in entries if isinstance(i, dict)}
+    cached = {str(r["name"]).casefold() for r in plane.conn.execute(
+        "SELECT name FROM agent_object_catalog WHERE kind='pending-web-publication'")}
+    explicit = any(isinstance(i, dict) and (i.get("publication") == "fqdn" or
+                   bool(set(i) & (WEB_SERVICE_KEYS - REMOTE_SERVICE_KEYS))) for i in entries)
+    # The cache can miss reservations created by the managed Server CLI.
+    # Review live authority for every online named edit, not only deletes.
+    opportunistic = bool(names) and mgmt.use_live_mgmt_path(plane.root) and v24.detect_server_reachable(plane, plane.root)
+    if not explicit and not (names & cached) and not opportunistic:
+        return None, {}, cached
+    try:
+        catalog = mgmt.fetch_server_catalog(root=plane.root)
+        if "pendingWebPublicationCAS" not in catalog and not explicit and not (names & cached):
+            return None, {}, cached  # legacy Server, no known FQDN intent
+        epoch, rows = mgmt.pending_web_catalog_records(catalog)
+    except mgmt.MgmtUnavailableError as exc:
+        if not explicit and not (names & cached):
+            return None, {}, cached
+        raise BundleError("Cannot review pending FQDN configuration without a current authenticated Server catalog. No changes were applied.") from exc
+    except (ControlPlaneError, OSError, ValueError) as exc:
+        raise BundleError("Cannot review pending FQDN configuration without a current authenticated Server catalog. No changes were applied.") from exc
+    return catalog, {r["name"].casefold(): r for r in rows}, cached
+
+
+def _prepare_pending_web_change(plane, item, current, catalog):
+    """Create a reviewed, pending-only change; no live mutation during planning."""
+    from frp_hostname import normalize_public_hostname
+    item = _require_mapping(item, "remoteServices entry")
+    name = v24.validate_public_name(_require_name(item, "Remote Service"), "Remote Service name")
+    _reject_unknown_keys(item, WEB_SERVICE_KEYS, "Remote Service '%s'" % name)
+    _absent_and_present_fields(item)
+    epoch = catalog["pendingWebPublicationEpoch"]
+    version = v24._pending_web_version(current)
+    change = {"kind":"pending-web-publication", "name":name,
+              "reviewed":(epoch, version["id"], version["generation"]),
+              "observed":current}
+    if plane.conn.execute("SELECT 1 FROM agent_remote_services WHERE name=? COLLATE NOCASE", (name,)).fetchone() or any(
+            str(r.get("name","")).casefold() == name.casefold() for r in catalog.get("ownedRemoteServices", [])):
+        _bundle_error("Remote Service '%s': existing port publication requires reviewed migration" % name)
+    if current:
+        v24._pending_web_restore_fields(current)
+        if current["hostname_intent"] == "auto" and (type(catalog.get("pendingWebAssignedHostname")) is not int
+                                                      or catalog["pendingWebAssignedHostname"] != 1):
+            _bundle_error("Server cannot restore existing automatic pending FQDN")
+    if str(item.get("state") or "").lower() == "absent":
+        change.update(op="DELETE" if current else "NO_CHANGE", item={"name":name,"state":"absent"})
+        return change
+    if item.get("publication", "fqdn") != "fqdn":
+        _bundle_error("Remote Service '%s': FQDN to port migration requires separate review" % name)
+    prior = current or {}
+    dest = item.get("destination", prior.get("destination", "this-host"))
+    service = item.get("service", prior.get("service"))
+    if not isinstance(dest, str) or not dest.strip() or not isinstance(service, str) or not service.strip():
+        _bundle_error("Remote Service '%s': FQDN requires destination and service" % name)
+    dest, service = dest.strip(), service.strip()
+    objects = [r for r in catalog.get("serviceObjects", []) if str(r.get("name","")).casefold() == service.casefold()]
+    if len(objects) != 1 or objects[0].get("type") != "tcp":
+        _bundle_error("Remote Service '%s': FQDN requires a Server ordinary TCP Service Object" % name)
+    obj = objects[0]
+    import drlink_mgmt_sync as mgmt
+    selector = mgmt.pending_web_selector_review(catalog,dest,service)
+    app = item.get("application", prior.get("application", obj.get("application")))
+    scheme = item.get("publicScheme", prior.get("public_scheme", app))
+    tls = item.get("tlsMode", prior.get("tls_mode") if current and scheme == prior.get("public_scheme")
+                   else ("server" if scheme == "https" else None))
+    if (app not in ("http","https") or scheme not in ("http","https")
+            or (scheme == "http" and tls is not None)
+            or (scheme == "https" and tls not in ("server","passthrough"))
+            or (tls == "passthrough" and app != "https")
+            or (app == "https" and scheme == "http" and "publicScheme" not in item
+                and not (prior.get("application") == "https" and prior.get("public_scheme") == "http"))):
+        _bundle_error("Remote Service '%s': invalid or implicit FQDN application/public scheme/TLS mode" % name)
+    intent = item.get("hostnameIntent",
+                      "explicit" if "publicHostname" in item else prior.get("hostname_intent", "auto"))
+    if intent not in ("auto","explicit"):
+        _bundle_error("Remote Service '%s': pending FQDN requires auto or explicit hostname intent" % name)
+    hostname = item.get("publicHostname")
+    if "publicHostname" not in item and intent == prior.get("hostname_intent"):
+        hostname = prior.get("public_hostname")
+    try:
+        if hostname is not None:
+            if not isinstance(hostname, str) or not hostname.strip():
+                raise ValueError("publicHostname must be a DNS name")
+            canonical = normalize_public_hostname(hostname)
+            if not canonical or (intent == "auto" and canonical != hostname):
+                raise ValueError("assigned automatic FQDN must be canonical")
+            hostname = canonical
+        elif "publicHostname" in item or intent == "explicit":
+            raise ValueError("pending FQDN cannot clear its hostname")
+        if intent == "auto" and hostname and (type(catalog.get("pendingWebAssignedHostname")) is not int
+                                                or catalog["pendingWebAssignedHostname"] != 1):
+            raise ValueError("Server cannot restore exact automatic FQDN")
+    except (ValueError, TypeError) as exc:
+        _bundle_error("Remote Service '%s': %s" % (name, exc))
+    enabled = (_parse_bool_field(item["enabled"]) if "enabled" in item else prior.get("desired_enabled", True))
+    normalized = {"name":name,"publication":"fqdn","destination":dest,"service":str(obj["name"]),
+                  "enabled":enabled,"application":app,"publicScheme":scheme,"tlsMode":tls,
+                  "hostnameIntent":intent}
+    if hostname:
+        normalized["publicHostname"] = hostname
+    desired = {"destination":dest,"service":str(obj["name"]),"desired_enabled":enabled,
+               "application":app,"public_scheme":scheme,"tls_mode":tls,
+               "hostname_intent":intent,"public_hostname":hostname}
+    change.update(op="NO_CHANGE" if current and v24._pending_web_desired(current) == desired else "SET",
+                  item=normalized)
+    # Final re-diff must not substitute a changed object for a reviewed selector.
+    change["service_review"] = selector
+    return change
 
 
 def _normalize_bundle_expires(name: str, value: Any) -> str:
@@ -1118,9 +1244,11 @@ _APPLY_CREATE_ORDER = {
     "internet-access-rule": 80,
     "ai-access-rule": 80,
     "remote-service": 90,
+    "pending-web-publication": 90,
 }
 _APPLY_DELETE_ORDER = {
     "remote-service": 10,
+    "pending-web-publication": 10,
     "remote-access-rule": 20,
     "internet-access-rule": 20,
     "ai-access-rule": 20,
@@ -1589,6 +1717,7 @@ def prepare_v24_plan(
                 existing
                 and existing["type"] == str(item.get("type") or "").lower()
                 and int(existing["port"]) == int(item.get("port"))
+                and ("application" not in item or existing["application"] == item["application"])
             ):
                 changes.append({"op": "NO_CHANGE", "kind": "service-object", "name": name})
             else:
@@ -1783,13 +1912,28 @@ def prepare_v24_plan(
                     if c.get("kind") == "%s-access" % family and c.get("op") == "CONFIGURE":
                         c["op"] = "NO_CHANGE"
     else:
-        rss = [
-            _validate_remote_service_item(
-                _materialize_existing_remote_service_patch(plane, i)
-            )
-            for i in (body.get("remoteServices") or [])
-        ]
-        validated_body["remoteServices"] = rss
+        entries = body.get("remoteServices") or []
+        catalog, pending, cached = _pending_web_bundle_catalog(plane, entries)
+        rss = []
+        web_changes = []
+        for raw_item in entries:
+            raw_item = _require_mapping(raw_item, "remoteServices entry")
+            key = str(raw_item.get("name") or "").strip().casefold()
+            current = pending.get(key)
+            explicit = raw_item.get("publication") == "fqdn" or bool(set(raw_item) & (WEB_SERVICE_KEYS - REMOTE_SERVICE_KEYS))
+            if current or explicit:
+                if current and not explicit and key not in cached and str(raw_item.get("state") or "").lower() != "absent":
+                    _bundle_error("Remote Service '%s' has a pending FQDN not previously observed; explicitly select publication: fqdn or synchronize and review" % raw_item.get("name"))
+                if catalog is None:
+                    _bundle_error("Cannot review pending FQDN without authenticated Server catalog")
+                change = _prepare_pending_web_change(plane, raw_item, current, catalog)
+                web_changes.append(change)
+                continue
+            if key in cached:
+                _bundle_error("Observed pending FQDN no longer exists on Server; synchronize and review before applying a legacy port Bundle")
+            rss.append(_validate_remote_service_item(_materialize_existing_remote_service_patch(plane, raw_item)))
+        validated_body["remoteServices"] = rss + [c["item"] for c in web_changes]
+        changes.extend(web_changes)
         identity = v24.load_agent_identity(plane.root)
         host_name = identity.get("hostname") or identity.get("label") or "this-host"
         for item in rss:
@@ -1853,6 +1997,10 @@ def prepare_v24_plan(
             })
 
     mutating = [c for c in changes if c.get("op") != "NO_CHANGE"]
+    if context == "agent" and any(c["kind"]=="pending-web-publication" for c in changes):
+        for c in mutating:
+            if c["kind"]=="remote-service":
+                c["port_review"]=_prepare_mixed_port_review(plane,c,catalog)
     if mutating:
         _validate_plan_applyability(plane, mutating, agent=context == "agent")
     impact, structured = _security_impact_for_plan(plane, context, validated_body, changes)
@@ -1893,6 +2041,11 @@ def format_v24_plan(plan: V24Plan) -> str:
     else:
         for c in plan.mutating_changes:
             lines.append("  %s %s %s" % (c["op"], c["kind"], c.get("name") or ""))
+            if c["kind"] == "pending-web-publication" and c["op"] == "SET":
+                item = c["item"]
+                lines.append("    %s %s -> %s/%s (PENDING_INGRESS; not exposed)" %
+                             (item["publicScheme"], item.get("publicHostname", "auto"),
+                              item["destination"], item["service"]))
     if plan.security_impact:
         lines.extend(["", "Security impact:"])
         for item in plan.security_impact:
@@ -1944,6 +2097,14 @@ def _raise_plan_confirmation(plan: V24Plan) -> None:
     )
 
 
+def _verify_web_bundle_review(original, refreshed):
+    def reviews(plan):
+        return {c["name"].casefold(): (c.get("reviewed"), c.get("service_review"), c.get("port_review"), c.get("item"), c["op"])
+                for c in plan.changes if c.get("kind") == "pending-web-publication" or c.get("port_review") is not None}
+    if reviews(original) != reviews(refreshed):
+        raise ConcurrencyError("PUBLICATION_CONFLICT: pending FQDN review changed. No changes were applied. Re-export/review the Bundle.")
+
+
 def _resolve_plan_for_apply(plane: ControlPlane, plan: V24Plan) -> V24Plan:
     """Fail closed on stale review state, then re-diff under the write lock.
 
@@ -1965,6 +2126,7 @@ def _resolve_plan_for_apply(plane: ControlPlane, plan: V24Plan) -> V24Plan:
                 plane, source,
                 allow_legacy_hostname_restore=plan.allow_legacy_hostname_restore,
             )
+            _verify_web_bundle_review(plan, refreshed)
             if refreshed.no_change:
                 return refreshed
         raise ConcurrencyError(
@@ -1981,6 +2143,7 @@ def _resolve_plan_for_apply(plane: ControlPlane, plan: V24Plan) -> V24Plan:
             plane, source,
             allow_legacy_hostname_restore=plan.allow_legacy_hostname_restore,
         )
+        _verify_web_bundle_review(plan, fresh)
         resolved_base = getattr(fresh, "base_revision", None)
         if resolved_base is not None and int(resolved_base) != current:
             raise ConcurrencyError(
@@ -1993,6 +2156,110 @@ def _resolve_plan_for_apply(plane: ControlPlane, plan: V24Plan) -> V24Plan:
             )
         return fresh
     return plan
+
+
+def _prepare_mixed_port_review(plane, change, catalog):
+    import drlink_mgmt_sync as mgmt
+    name=change["name"]
+    epoch,prior=mgmt.reviewed_port_record(catalog,name)
+    local=plane.conn.execute("SELECT * FROM agent_remote_services WHERE name=? COLLATE NOCASE",(name,)).fetchone()
+    if bool(local is not None)!=bool(prior is not None):
+        raise BundleError("Mixed Bundle port is not synchronized; no changes applied")
+    prior_selector=None
+    if prior:
+        prior_selector=mgmt.pending_web_selector_review(catalog,prior["destination"],prior["service"],allow_fixed=True)
+        target=prior_selector["destination"]
+        if (local["delete_pending"] or local["pending_allocation"] or
+                local["service_object"].casefold()!=prior["service"].casefold()
+                or (local["destination"].casefold()!=prior["destination"].casefold()
+                    and (not local["destination_client_id"] or local["destination_client_id"]!=prior["destination_client_id"]))
+                or bool(local["enabled"])!=prior["enabled"] or local["endpoint_port"]!=prior["endpoint_port"]
+                or (local["public_hostname"] or None)!=prior["public_hostname"]
+                or prior["target_host"]!=target["target_host"] or prior["target_mode"]!=target["target_mode"]
+                or prior["destination_client_id"]!=target["destination_client_id"]
+                or prior["target_port"]!=prior_selector["service"]["port"]):
+            raise BundleError("Mixed Bundle requires fully acknowledged prior port binding")
+    desired=None
+    selector=None
+    if change["op"]!="DELETE":
+        item=change["item"]
+        desired={"destination":item["destination"],"service":item["service"],"enabled":item["enabled"],
+                 "public_hostname":item.get("publicHostname",(prior or {}).get("public_hostname")),
+                 "endpoint_port":(prior or {}).get("endpoint_port")}
+        selector=mgmt.pending_web_selector_review(catalog,desired["destination"],desired["service"],allow_fixed=True)
+    return {"epoch":epoch,"prior":prior,"prior_selector":prior_selector,"desired":desired,"selector":selector}
+
+
+def _apply_mixed_port_change(plane,change):
+    """Apply only a reviewed signed port effect, then project into the existing Agent DB transaction."""
+    import drlink_mgmt_sync as mgmt
+    review=change["port_review"]
+    name=change["name"]
+    catalog=mgmt.fetch_server_catalog(root=plane.root)
+    if _prepare_mixed_port_review(plane,change,catalog)!=review:
+        raise ConcurrencyError("PUBLICATION_CONFLICT: mixed port review changed")
+    epoch=review["epoch"]
+    version=mgmt.reviewed_port_version(review["prior"])
+    try:
+        if change["op"]=="DELETE":
+            after=mgmt.reviewed_port_delete(plane.root,name,epoch,version)
+            receipt=None
+        else:
+            after,receipt=mgmt.reviewed_port_upsert(plane.root,name,epoch,version,review["selector"],review["desired"],
+                exact=review["prior"] is not None)
+    except mgmt.MgmtAmbiguousWriteError:
+        v24._record_agent_mgmt_effect(plane,{"op":"ambiguous-port","name":name,"root":plane.root})
+        raise
+    v24._record_agent_mgmt_effect(plane,{"op":"reviewed-port","name":name,"root":plane.root,
+        "epoch":epoch,"prior":review["prior"],"prior_selector":review["prior_selector"],"after":after})
+    change["applied_port_version"]=after
+    if receipt is None:
+        plane.conn.execute("DELETE FROM agent_remote_services WHERE name=? COLLATE NOCASE",(name,))
+    else:
+        # Same durable runtime projection as the ordinary Agent writer; no
+        # legacy online upsert or offline queue can be invoked for this effect.
+        plane.conn.execute("INSERT OR REPLACE INTO agent_remote_services"
+            "(name,destination,destination_client_id,service_object,enabled,status,endpoint_host,endpoint_port,"
+            "pending_allocation,delete_pending,pool_class,public_hostname,reason,updated_at)"
+            "VALUES(?,?,?,?,?,?,?,?,0,0,?,?,?,?)",
+            (receipt["name"],receipt["destination"],receipt.get("destination_client_id"),receipt["service"],
+             int(receipt["enabled"]),"DEGRADED" if receipt["enabled"] else "DISABLED",receipt["endpoint_host"],
+             receipt["endpoint_port"],receipt["pool_class"],receipt.get("public_hostname"),
+             receipt.get("reason",""),v24.utc_now_iso()))
+    change["applied_port_definition"] = (mgmt.reviewed_port_definition(receipt) if receipt else None)
+
+
+def _verify_final_pending_web_bundle(plane, plan):
+    """Do not commit a local snapshot that already lost its reviewed Server state."""
+    changes = [c for c in plan.changes if c.get("kind") == "pending-web-publication"]
+    if not changes:
+        return
+    import drlink_mgmt_sync as mgmt
+    catalog = mgmt.fetch_server_catalog(root=plane.root)
+    epoch, rows = mgmt.pending_web_catalog_records(catalog)
+    by_name = {r["name"].casefold():r for r in rows}
+    port_names = {str(r.get("name","")).casefold() for r in catalog.get("ownedRemoteServices", [])}
+    for change in changes:
+        key = change["name"].casefold()
+        reviewed_epoch, ident, generation = change["reviewed"]
+        expected = change.get("applied_web_version", {"id":ident,"generation":generation})
+        if (reviewed_epoch != epoch or key in port_names or
+                v24._pending_web_version(by_name.get(key)) != expected):
+            raise ConcurrencyError("PUBLICATION_CONFLICT: pending FQDN changed before Bundle commit; review Server state.")
+        selector = change.get("service_review")
+        if selector is not None and mgmt.pending_web_selector_review(catalog,change["item"]["destination"],change["item"]["service"]) != selector:
+            raise ConcurrencyError("PUBLICATION_CONFLICT: FQDN selector changed before Bundle commit")
+    for change in plan.mutating_changes:
+        review=change.get("port_review")
+        if review is None:
+            continue
+        port_epoch,record=mgmt.reviewed_port_record(catalog,change["name"])
+        if (port_epoch!=review["epoch"] or mgmt.reviewed_port_version(record)!=change.get("applied_port_version")
+                or mgmt.reviewed_port_definition(record)!=change.get("applied_port_definition")):
+            raise ConcurrencyError("PUBLICATION_CONFLICT: mixed port changed before Bundle commit")
+        if record and mgmt.pending_web_selector_review(catalog,record["destination"],record["service"],allow_fixed=True)!=review["selector"]:
+            raise ConcurrencyError("PUBLICATION_CONFLICT: mixed port selector changed before Bundle commit")
+    mgmt.refresh_pending_web_projection(plane,catalog)
 
 
 def apply_v24_plan(
@@ -2076,6 +2343,7 @@ def apply_v24_plan(
             with plane.batch(isolated=True):
                 for c in _ordered_v24_changes(fresh.mutating_changes):
                     _apply_one(plane, c)
+                _verify_final_pending_web_bundle(plane,fresh)
 
             revision_snapshot = {"summary": summary}
             if snapshot_meta:
@@ -2143,16 +2411,19 @@ def apply_v24_plan(
                 ) from exc
             raise ControlPlaneError("No changes were applied. %s" % exc) from exc
 
-        if is_agent:
+        if is_agent and any(c["kind"] == "remote-service" for c in fresh.mutating_changes):
             _finalize_agent_bundle_runtime(plane, fresh, checkpoint)
             checkpoint = None
-    except (ConfirmationRequired, ConcurrencyError):
-        raise
+        elif is_agent:
+            # Pending reservations have no local FRP generation or active route.
+            # Do not restart/activate a working Agent for a pending-only Bundle.
+            plane._agent_mgmt_side_effects = []
     except Exception as exc:
         msg = str(exc)
         if is_agent and getattr(plane, "_agent_mgmt_side_effects", None):
-            if "Previous configuration was restored" in msg or "PARTIAL:" in msg or "RECOVERY_REQUIRED" in msg:
-                raise
+            # A later conflict/confirmation is not proof that earlier writes
+            # were untouched. Only an empty effect journal proves that no
+            # compensation remains to be attempted, never the error wording.
             report = v24.reconcile_agent_mgmt_side_effects(plane, root=plane.root)
             if not report.get("ok"):
                 details = "\n".join("  %s" % f for f in (report.get("failures") or [])) or "  unknown"
@@ -2164,6 +2435,8 @@ def apply_v24_plan(
                     "Original error:\n%s\n\n"
                     "Run:\n  system diagnostics" % (details, msg)
                 ) from exc
+            if isinstance(exc, (ConfirmationRequired, ConcurrencyError)):
+                raise ControlPlaneError("ConfigurationBundle interrupted after Server mutation. Previous desired configuration was restored.\n" + msg) from exc
         elif is_agent:
             v24.reconcile_agent_mgmt_side_effects(plane, root=plane.root)
         raise
@@ -2176,7 +2449,10 @@ def _finalize_agent_bundle_runtime(plane: ControlPlane, plan: V24Plan, checkpoin
     """Activate Agent runtime after the desired-state transaction commits."""
     import drlink_v24_runtime as runtime
 
-    applied = runtime.apply_agent_runtime(plane, root=plane.root)
+    try:
+        applied = runtime.apply_agent_runtime(plane, root=plane.root)
+    except Exception as exc:
+        applied = {"ok":False,"error":str(exc)}
     if applied.get("skipped") or applied.get("ok"):
         runtime.mark_runtime_status(plane, ok=True, generation=int(applied.get("generation") or 0))
         v24._push_agent_remote_service_status(plane, root=plane.root)
@@ -2257,7 +2533,8 @@ def _apply_one(plane: ControlPlane, change: dict, *, server_reachable_override: 
             v24.unset_service_object(plane, name)
         else:
             v24.set_service_object(
-                plane, name, type=item.get("type"), port=int(item.get("port")), oneshot=True
+                plane, name, type=item.get("type"), port=int(item.get("port")),
+                application=item.get("application"), oneshot=True
             )
     elif kind == "service-group":
         if op == "DELETE":
@@ -2352,7 +2629,27 @@ def _apply_one(plane: ControlPlane, change: dict, *, server_reachable_override: 
                     if reworded is exc:
                         raise
                     raise reworded from exc
+    elif kind == "pending-web-publication":
+        if local_validation:
+            return  # already validated against signed catalog; no remote dry-run write
+        fields = {}
+        if op != "DELETE":
+            fields = {"publication":"fqdn","destination":item["destination"],"service":item["service"],
+                      "enabled":"yes" if item["enabled"] else "no","application":item["application"],
+                      "public-scheme":item["publicScheme"],
+                      "hostname":"auto" if item["hostnameIntent"] == "auto" else item["publicHostname"]}
+            if item["tlsMode"] is not None:
+                fields["tls"] = item["tlsMode"]
+            if item["hostnameIntent"] == "auto" and "publicHostname" in item:
+                fields["assigned-hostname"] = item["publicHostname"]
+        result = v24.change_pending_web_agent(plane, name, fields, cancel=op=="DELETE",
+            observed=change.get("observed"), reviewed=change["reviewed"],
+            selector_review=change.get("service_review"), _bundle_effect=True)
+        change["applied_web_version"] = v24._pending_web_version(None if op=="DELETE" else result)
     elif kind == "remote-service":
+        if change.get("port_review") is not None and not local_validation:
+            _apply_mixed_port_change(plane,change)
+            return
         reachable = (v24.detect_server_reachable(plane, plane.root)
                      if server_reachable_override is None else server_reachable_override)
         if op == "DELETE":
@@ -2399,7 +2696,7 @@ def build_v24_rollback_bundle(plane: ControlPlane, target_text: str) -> str:
     entries for resources or rules that exist now but not in the target.
     """
     target = parse_v24_bundle(target_text)
-    current = parse_v24_bundle(export_configuration_v24(plane))
+    current = parse_v24_bundle(export_configuration_v24(plane, live_pending=True))
     if target["context"] != current["context"]:
         raise BundleError(
             "ERROR:\nRollback snapshot role does not match the current host.\n\n"
@@ -2440,7 +2737,11 @@ def build_v24_rollback_bundle(plane: ControlPlane, target_text: str) -> str:
         # Bundles. Never add a present-state field to an absent record.
         for item in body.get("remoteServices") or []:
             if isinstance(item, dict) and str(item.get("state") or "").strip().lower() != "absent":
-                item.setdefault("publicHostname", None)
+                if item.get("publication") != "fqdn":
+                    # Historical snapshots describe port publications only.
+                    # A rollback must not silently treat one as an FQDN patch.
+                    item["publication"] = "port"
+                    item.setdefault("publicHostname", None)
         reconcile_named_list("remoteServices")
     else:
         for key in (
@@ -2547,9 +2848,31 @@ def _export_selector_union(plane: ControlPlane, body: dict, names: list, *, serv
         suffix += 1
 
 
-def export_configuration_v24(plane: ControlPlane) -> str:
+def _pending_web_export_rows(plane, *, live_pending=False):
+    """Pure cached snapshot for revision capture; optional signed live public export."""
+    import drlink_mgmt_sync as mgmt
+    try:
+        cached = mgmt.cached_pending_web_publications(plane)
+        if live_pending and mgmt.use_live_mgmt_path(plane.root) and v24.detect_server_reachable(plane, plane.root):
+            catalog = mgmt.fetch_server_catalog(root=plane.root)
+            if "pendingWebPublicationCAS" in catalog:
+                return mgmt.pending_web_catalog_records(catalog)[1]
+            if cached:
+                _bundle_error("Server no longer advertises pending FQDN support; cannot export an incomplete snapshot")
+        if not cached:
+            return []
+        return mgmt.pending_web_catalog_records({
+            "pendingWebPublicationCAS":1,
+            "pendingWebPublicationEpoch":cached[0]["server_epoch"],
+            "ownedPendingWebPublications":cached})[1]
+    except (ControlPlaneError, ValueError, KeyError, TypeError, OSError) as exc:
+        raise BundleError("Cannot export pending FQDN configuration safely. No configuration file was written.") from exc
+
+
+def export_configuration_v24(plane: ControlPlane, *, live_pending=False) -> str:
     role = v24.detect_cli_role(plane.root)
     if role == "agent":
+        pending = _pending_web_export_rows(plane, live_pending=live_pending)
         services = []
         for row in plane.conn.execute(
             "SELECT * FROM agent_remote_services WHERE delete_pending = 0 ORDER BY name"
@@ -2563,6 +2886,18 @@ def export_configuration_v24(plane: ControlPlane) -> str:
                     **({"publicHostname": row["public_hostname"]} if row["public_hostname"] else {}),
                 }
             )
+        names = {r["name"].casefold() for r in services}
+        for row in pending:
+            if row["name"].casefold() in names:
+                _bundle_error("Remote Service has conflicting port and pending FQDN definitions")
+            v24._pending_web_restore_fields(row)
+            item = {"name":row["name"],"publication":"fqdn","destination":row["destination"],
+                    "service":row["service"],"enabled":row["desired_enabled"],
+                    "application":row["application"],"publicScheme":row["public_scheme"],
+                    "tlsMode":row["tls_mode"],"hostnameIntent":row["hostname_intent"],
+                    "publicHostname":row["public_hostname"]}
+            services.append(item)
+        services.sort(key=lambda r:r["name"].casefold())
         doc = {
             "configurationBundle": {
                 "context": "agent",
@@ -2617,8 +2952,11 @@ def export_configuration_v24(plane: ControlPlane) -> str:
         if ngs:
             body["networkGroups"] = ngs
         sos = []
-        for row in plane.conn.execute("SELECT name, type, port FROM service_objects ORDER BY name"):
-            sos.append({"name": row["name"], "type": row["type"], "port": int(row["port"])})
+        for row in plane.conn.execute("SELECT name, type, port, application FROM service_objects ORDER BY name"):
+            item = {"name": row["name"], "type": row["type"], "port": int(row["port"])}
+            if row["application"] is not None:
+                item["application"] = row["application"]
+            sos.append(item)
         if sos:
             body["serviceObjects"] = sos
         sgs = []

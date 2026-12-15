@@ -1430,6 +1430,590 @@ class MgmtApiAuthTests(unittest.TestCase):
         self.assertEqual(self._snapshot(), before)
         self.assertEqual(self.server.conn.execute("SELECT public_port FROM published_services WHERE id=?", (recreated["publication_id"],)).fetchone()[0], recreated["endpoint_port"])
 
+    def test_epoch_bound_port_restoration_and_stale_absence(self):
+        url = self.base + "/v1/remote-services"
+        catalog = mgmt.fetch_server_catalog(root=self.agent_tmp)
+        self.assertEqual(catalog["portPublicationEpochCAS"], 1)
+        epoch = catalog["pendingWebPublicationEpoch"]
+        absent = {"id": None, "generation": None}
+        body = json.loads(self._create_body("epoch-port"))
+        body.update(expected_publication_version=absent, expected_server_epoch=epoch)
+        before = self._snapshot()
+        with self.assertRaisesRegex(mgmt.MgmtSyncError, "PUBLICATION_CONFLICT"):
+            mgmt._request_json("POST", url, dict(body, expected_server_epoch="old"), root=self.agent_tmp)
+        self.assertEqual(self._snapshot(), before)
+        first = mgmt._request_json("POST", url, body, root=self.agent_tmp)
+        version = {"id": first["publication_id"], "generation": first["publication_generation"]}
+        delete = {"expected_publication_version": version, "expected_server_epoch": epoch}
+        before = self._snapshot()
+        with self.assertRaisesRegex(mgmt.MgmtSyncError, "PUBLICATION_CONFLICT"):
+            mgmt._request_json("DELETE", url + "/epoch-port", dict(delete, expected_server_epoch="old"), root=self.agent_tmp)
+        self.assertEqual(self._snapshot(), before)
+        self.assertEqual(mgmt._request_json("DELETE", url+"/epoch-port", delete, root=self.agent_tmp)["status"], "DELETED")
+        before = self._snapshot()
+        with self.assertRaisesRegex(mgmt.MgmtSyncError, "PUBLICATION_CONFLICT"):
+            mgmt._request_json("DELETE", url+"/epoch-port", delete, root=self.agent_tmp)
+        self.assertEqual(self._snapshot(), before)
+        restored = mgmt._request_json("POST", url, dict(body, preserve_endpoint_port=first["endpoint_port"],
+                          require_exact_endpoint_port=True), root=self.agent_tmp)
+        self.assertEqual(restored["endpoint_port"], first["endpoint_port"])
+
+    def test_agent_web_wizard_signed_create_and_edit(self):
+        import io
+        from contextlib import redirect_stdout
+        import drlink_v24_cli as cli
+        from drlink_v24_wizard import ScriptedIO,set_wizard_io
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        agent=ControlPlane(self.agent_tmp)
+        self.addCleanup(agent.close)
+        def run(answers):
+            out=[]
+            set_wizard_io(ScriptedIO(answers,out=out))
+            try:
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(cli.handle_set(agent,["remote-service","portal"]),0)
+            finally:
+                set_wizard_io(None)
+            return "".join(out)
+        text=run(["","https","","4","3"])
+        self.assertIn("Publication : FQDN",text)
+        self.assertEqual(self._snapshot()["services"],0)
+        text=run(["","https","","4","1"])
+        self.assertIn("TLS Mode    : server",text)
+        row=mgmt.cached_pending_web_publications(agent)[0]
+        self.assertEqual(row["destination"],"this-host")
+        self.assertEqual(row["public_hostname"],"portal.web.example.com")
+        run(["2","7","passthrough","1"])
+        row=mgmt.cached_pending_web_publications(agent)[0]
+        self.assertEqual(row["tls_mode"],"passthrough")
+        self.assertEqual(agent.conn.execute("SELECT COUNT(*) FROM agent_remote_services").fetchone()[0],0)
+        self.assertEqual(self._snapshot()["ports"],0)
+
+    def test_agent_cli_pending_fqdn_projection_and_no_legacy_runtime(self):
+        import io
+        from contextlib import redirect_stdout
+        from unittest import mock
+        import drlink_v24_cli as cli
+        import frp_ctl_grammar as grammar
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        agent=ControlPlane(self.agent_tmp)
+        self.addCleanup(agent.close)
+        command=["set","remote-service","portal",
+                 "service","https","publication","fqdn","tls","passthrough","enabled"]
+        self.assertEqual(grammar.match(command,"client")["status"],"ok")
+        output=io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(cli.handle_set(agent,command[1:]),0)
+            self.assertEqual(cli.handle_show(agent,["remote-service","portal"]),0)
+            self.assertEqual(cli.handle_show(agent,["remote-services"]),0)
+        self.assertIn("PENDING_INGRESS",output.getvalue())
+        self.assertIn("portal.web.example.com",output.getvalue())
+        self.assertNotIn("HEALTHY",output.getvalue())
+        self.assertEqual(agent.conn.execute("SELECT COUNT(*) FROM agent_remote_services").fetchone()[0],0)
+        before=self._snapshot()
+        with self.assertRaisesRegex(ControlPlaneError,"migration"):
+            cli.handle_set(agent,["remote-service","portal","publication","port"])
+        self.assertEqual(self._snapshot(),before)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.handle_set(agent,["remote-service","portal","disabled"]),0)
+        pending=mgmt.fetch_server_catalog(root=self.agent_tmp)["ownedPendingWebPublications"][0]
+        self.assertFalse(pending["desired_enabled"])
+        self.assertEqual(pending["tls_mode"],"passthrough")
+        mgmt.apply_catalog_to_agent(agent,{"serviceObjects":[]})
+        self.assertTrue(mgmt.cached_pending_web_publications(agent))
+        with mock.patch.object(mgmt,"fetch_server_catalog",side_effect=mgmt.MgmtSyncError("offline")):
+            with self.assertRaises(mgmt.MgmtSyncError):
+                cli.handle_set(agent,["remote-service","portal","enabled"])
+        self.assertEqual(agent.conn.execute("SELECT COUNT(*) FROM agent_remote_services").fetchone()[0],0)
+        with mock.patch("drlink_control_cli._stdin_is_interactive",return_value=True), \
+             mock.patch("drlink_control_cli._confirm_from_stdin",return_value=True), redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.handle_unset(agent,["remote-service","portal"]),0)
+        self.assertEqual(mgmt.cached_pending_web_publications(agent),[])
+        self.assertEqual(self._snapshot()["ports"],0)
+
+    def test_pending_web_bundle_plan_apply_export_rollback(self):
+        from unittest import mock
+        from drlink_v24_bundle import (prepare_v24_plan, apply_v24_plan,
+            export_configuration_v24, build_v24_rollback_bundle, parse_v24_bundle, format_v24_plan)
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"old.example.com"}')
+        agent=ControlPlane(self.agent_tmp)
+        self.addCleanup(agent.close)
+        empty=export_configuration_v24(agent)
+        text="""configurationBundle:
+  context: agent
+  remoteServices:
+    - name: portal
+      publication: fqdn
+      service: https
+      hostnameIntent: auto
+      tlsMode: passthrough
+      enabled: true
+"""
+        initial=self._snapshot()
+        plan=prepare_v24_plan(agent,text)
+        self.assertEqual(self._snapshot(),initial)
+        self.assertIn("PENDING_INGRESS; not exposed",format_v24_plan(plan))
+        with mock.patch("drlink_v24_runtime.apply_agent_runtime") as activate:
+            self.assertEqual(apply_v24_plan(agent,plan,confirm=True)["status"],"APPLIED")
+            activate.assert_not_called()
+        snapshot=export_configuration_v24(agent)
+        row=parse_v24_bundle(snapshot)["body"]["remoteServices"][0]
+        self.assertEqual((row["publication"],row["hostnameIntent"],row["publicHostname"]),
+                         ("fqdn","auto","portal.old.example.com"))
+        self.assertEqual(row["tlsMode"],"passthrough")
+        self.assertTrue(prepare_v24_plan(agent,snapshot).no_change)
+        self.assertEqual(apply_v24_plan(agent,prepare_v24_plan(agent,snapshot),confirm=True)["status"],"NO_CHANGE")
+        edit=text.replace("enabled: true","enabled: false")
+        stale=prepare_v24_plan(agent,edit)
+        v24.change_pending_web_agent(agent,"portal",{"tls":"server"})
+        with self.assertRaisesRegex(ControlPlaneError,"PUBLICATION_CONFLICT"):
+            apply_v24_plan(agent,stale,confirm=True)
+        self.assertTrue(mgmt.cached_pending_web_publications(agent)[0]["desired_enabled"])
+        rollback=build_v24_rollback_bundle(agent,empty)
+        self.assertEqual(apply_v24_plan(agent,prepare_v24_plan(agent,rollback),confirm=True)["status"],"APPLIED")
+        self.assertEqual(mgmt.cached_pending_web_publications(agent),[])
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"new.example.com"}')
+        rollback=build_v24_rollback_bundle(agent,snapshot)
+        self.assertEqual(apply_v24_plan(agent,prepare_v24_plan(agent,rollback),confirm=True)["status"],"APPLIED")
+        restored=mgmt.cached_pending_web_publications(agent)[0]
+        self.assertEqual(restored["public_hostname"],"portal.old.example.com")
+        self.assertEqual(restored["hostname_intent"],"auto")
+        self.assertEqual(restored["tls_mode"],"passthrough")
+        self.assertEqual(self._snapshot()["ports"],0)
+        self.assertEqual(agent.conn.execute("SELECT COUNT(*) FROM agent_remote_services").fetchone()[0],0)
+
+    def test_pending_web_bundle_second_write_failure_compensates_first(self):
+        from unittest import mock
+        from drlink_v24_bundle import prepare_v24_plan, apply_v24_plan
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        agent=ControlPlane(self.agent_tmp)
+        self.addCleanup(agent.close)
+        text="""configurationBundle:
+  context: agent
+  remoteServices:
+    - name: portal
+      publication: fqdn
+      service: https
+    - name: other
+      publication: fqdn
+      service: http
+"""
+        plan=prepare_v24_plan(agent,text)
+        revision=agent.current_revision()
+        reserve=mgmt.reserve_pending_web_on_server
+        def fail_second(*args,**kwargs):
+            if kwargs.get("name")=="other":
+                raise mgmt.MgmtSyncError("injected second reservation failure")
+            return reserve(*args,**kwargs)
+        with mock.patch.object(mgmt,"reserve_pending_web_on_server",side_effect=fail_second):
+            with self.assertRaisesRegex(ControlPlaneError,"injected second reservation failure"):
+                apply_v24_plan(agent,plan,confirm=True)
+        self.assertEqual(agent.current_revision(),revision)
+        self.assertEqual(mgmt.cached_pending_web_publications(agent),[])
+        self.assertEqual(mgmt.fetch_server_catalog(root=self.agent_tmp)["ownedPendingWebPublications"],[])
+        self.assertEqual(self._snapshot()["ports"],0)
+
+    def test_mixed_bundle_compensates_port_and_fqdn_under_reviewed_versions(self):
+        from unittest import mock
+        import drlink_v24_bundle as bundle
+        from drlink_control_plane import ConcurrencyError
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        agent=ControlPlane(self.agent_tmp)
+        self.addCleanup(agent.close)
+        text="""configurationBundle:
+  context: agent
+  remoteServices:
+    - name: portal
+      publication: fqdn
+      service: https
+    - name: shell
+      destination: this-host
+      service: ssh
+      publicHostname: shell.example.com
+      enabled: true
+"""
+        plan=bundle.prepare_v24_plan(agent,text)
+        self.assertEqual(sum(c.get("port_review") is not None for c in plan.changes),1)
+        before=agent.current_revision()
+        with mock.patch.object(bundle,"_verify_final_pending_web_bundle",
+                               side_effect=ConcurrencyError("injected mixed final conflict")):
+            with self.assertRaisesRegex(ControlPlaneError,"Previous desired configuration was restored"):
+                bundle.apply_v24_plan(agent,plan,confirm=True)
+        catalog=mgmt.fetch_server_catalog(root=self.agent_tmp)
+        self.assertEqual(catalog["ownedRemoteServices"],[])
+        self.assertEqual(catalog["ownedPendingWebPublications"],[])
+        self.assertEqual(agent.current_revision(),before)
+        self.assertEqual(agent.conn.execute("SELECT COUNT(*) FROM agent_remote_services").fetchone()[0],0)
+        self.assertEqual(self._snapshot()["ports"],0)
+
+    def test_port_and_pending_web_share_effective_binding_uniqueness(self):
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        v24.set_service_object(self.server,"shared-web",type="tcp",port=8443,application="https",oneshot=True)
+        for name in ("origin-a","origin-b"):
+            v24.set_network_object(self.server,name,type="ip",value="192.0.2.42",oneshot=True)
+        catalog=mgmt.fetch_server_catalog(root=self.agent_tmp)
+        epoch=catalog["pendingWebPublicationEpoch"]
+        absent={"id":None,"generation":None}
+        def reserve(name,dest):
+            return mgmt.reserve_pending_web_on_server(root=self.agent_tmp,name=name,destination=dest,
+                service="shared-web",enabled=True,expected_publication_version=absent,expected_server_epoch=epoch,
+                expected_selector=mgmt.pending_web_selector_review(mgmt.fetch_server_catalog(root=self.agent_tmp),dest,"shared-web"))
+        first=reserve("portal","origin-a")
+        before=self._snapshot()
+        with self.assertRaisesRegex(ControlPlaneError,"binding already uses"):
+            reserve("duplicate","origin-b")
+        desired={"destination":"origin-b","service":"shared-web","enabled":True}
+        selector=mgmt.pending_web_selector_review(catalog,"origin-b","shared-web",allow_fixed=True)
+        with self.assertRaisesRegex(ControlPlaneError,"binding already uses"):
+            mgmt.reviewed_port_upsert(self.agent_tmp,"legacy",epoch,absent,selector,desired)
+        self.assertEqual(self._snapshot(),before)
+        mgmt.cancel_pending_web_on_server(root=self.agent_tmp,name="portal",
+            expected_publication_version={"id":first["id"],"generation":first["generation"]},expected_server_epoch=epoch)
+        mgmt.reviewed_port_upsert(self.agent_tmp,"legacy",epoch,absent,selector,desired)
+        before=self._snapshot()
+        with self.assertRaisesRegex(ControlPlaneError,"binding already uses"):
+            reserve("portal","origin-a")
+        self.assertEqual(self._snapshot(),before)
+
+    def test_pending_web_bundle_final_conflict_compensates_owned_writes(self):
+        from unittest import mock
+        from drlink_control_plane import ConcurrencyError
+        import drlink_v24_bundle as bundle
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        agent=ControlPlane(self.agent_tmp)
+        self.addCleanup(agent.close)
+        text="""configurationBundle:
+  context: agent
+  remoteServices:
+    - name: portal
+      publication: fqdn
+      service: https
+"""
+        plan=bundle.prepare_v24_plan(agent,text)
+        revision=agent.current_revision()
+        # Conflict at the final boundary, after an acknowledged reservation.
+        with mock.patch.object(bundle,"_verify_final_pending_web_bundle",
+                               side_effect=ConcurrencyError("injected late conflict")):
+            with self.assertRaisesRegex(ControlPlaneError,"Previous desired configuration was restored"):
+                bundle.apply_v24_plan(agent,plan,confirm=True)
+        self.assertEqual(agent.current_revision(),revision)
+        self.assertEqual(mgmt.cached_pending_web_publications(agent),[])
+        self.assertEqual(mgmt.fetch_server_catalog(root=self.agent_tmp)["ownedPendingWebPublications"],[])
+        self.assertEqual(self._snapshot()["ports"],0)
+
+    def test_pending_web_bundle_invalid_and_offline_never_falls_back(self):
+        from unittest import mock
+        from drlink_v24_bundle import prepare_v24_plan
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        agent=ControlPlane(self.agent_tmp)
+        self.addCleanup(agent.close)
+        base="configurationBundle:\n  context: agent\n  remoteServices:\n    - name: portal\n      publication: fqdn\n      service: https\n"
+        initial=self._snapshot()
+        for invalid in ("      hostnameIntent: none\n", "      hostnameIntent: explicit\n",
+                        "      publicScheme: http\n      tlsMode: passthrough\n",
+                        "      hostnameIntent: auto\n      publicHostname: BAD.Example.com\n",
+                        "      destination: missing-target\n"):
+            with self.subTest(invalid=invalid),self.assertRaises(ControlPlaneError):
+                prepare_v24_plan(agent,base+invalid)
+            self.assertEqual(self._snapshot(),initial)
+        with mock.patch.object(mgmt,"fetch_server_catalog",side_effect=mgmt.MgmtUnavailableError("offline")), \
+             mock.patch.object(mgmt,"reserve_pending_web_on_server") as write:
+            with self.assertRaisesRegex(ControlPlaneError,"pending FQDN"):
+                prepare_v24_plan(agent,base)
+            write.assert_not_called()
+        self.assertEqual(self._snapshot(),initial)
+
+    def test_pending_web_bundle_compensation_preserves_desired_state(self):
+        from unittest import mock
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"old.example.com"}')
+        agent=ControlPlane(self.agent_tmp)
+        self.addCleanup(agent.close)
+        def observed():
+            epoch,rows=mgmt.pending_web_catalog_records(mgmt.fetch_server_catalog(root=self.agent_tmp))
+            return epoch, next((r for r in rows if r["name"]=="portal"),None)
+        def change(fields, cancel=False, fail_projection=False):
+            epoch,prior=observed()
+            mgmt.refresh_pending_web_projection(agent,mgmt.fetch_server_catalog(root=self.agent_tmp))
+            reviewed=(epoch,prior["id"] if prior else None,prior["generation"] if prior else None)
+            depth=v24._agent_synchronize_lock_enter()
+            agent.conn.execute("BEGIN IMMEDIATE")
+            try:
+                with agent.batch(isolated=True):
+                    if fail_projection:
+                        with mock.patch.object(mgmt,"refresh_pending_web_projection",side_effect=ControlPlaneError("injected projection failure")):
+                            v24.change_pending_web_agent(agent,"portal",fields,cancel=cancel,observed=prior,
+                                reviewed=reviewed,_bundle_effect=True)
+                    else:
+                        v24.change_pending_web_agent(agent,"portal",fields,cancel=cancel,observed=prior,
+                            reviewed=reviewed,_bundle_effect=True)
+            finally:
+                agent.conn.rollback()
+                v24._agent_synchronize_lock_restore(depth)
+        fields={"service":"https","enabled":"yes","publication":"fqdn"}
+        change(fields)
+        self.assertIsNotNone(observed()[1])
+        self.assertTrue(v24.reconcile_agent_mgmt_side_effects(agent)["ok"])
+        self.assertIsNone(observed()[1])
+        v24.change_pending_web_agent(agent,"portal",fields)
+        original=observed()[1]
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"new.example.com"}')
+        with self.assertRaisesRegex(ControlPlaneError,"projection refresh failed"):
+            change({"enabled":"no"},fail_projection=True)
+        self.assertFalse(observed()[1]["desired_enabled"])
+        self.assertTrue(v24.reconcile_agent_mgmt_side_effects(agent)["ok"])
+        self.assertEqual(v24._pending_web_desired(observed()[1]),v24._pending_web_desired(original))
+        change({},cancel=True)
+        self.assertIsNone(observed()[1])
+        self.assertTrue(v24.reconcile_agent_mgmt_side_effects(agent)["ok"])
+        restored=observed()[1]
+        self.assertEqual(v24._pending_web_desired(restored),v24._pending_web_desired(original))
+        self.assertNotEqual(restored["id"],original["id"])
+        self.assertEqual(mgmt.cached_pending_web_publications(agent),[restored])
+        change({"enabled":"no"})
+        current=observed()[1]
+        mgmt.reserve_pending_web_on_server(root=self.agent_tmp,name="portal",
+            destination=current["destination"],service=current["service"],enabled=True,
+            expected_publication_version=v24._pending_web_version(current),
+            expected_server_epoch=current["server_epoch"])
+        newer=observed()[1]
+        report=v24.reconcile_agent_mgmt_side_effects(agent)
+        self.assertFalse(report["ok"])
+        self.assertIn("PUBLICATION_CONFLICT",str(report))
+        self.assertEqual(observed()[1],newer)
+        self.assertEqual(self._snapshot()["ports"],0)
+        self.assertEqual(agent.conn.execute("SELECT COUNT(*) FROM agent_remote_services").fetchone()[0],0)
+
+    def test_pending_web_bundle_ambiguous_effect_never_guesses_ownership(self):
+        from unittest import mock
+        agent=ControlPlane(self.agent_tmp)
+        self.addCleanup(agent.close)
+        v24._record_agent_mgmt_effect(agent,{"op":"ambiguous-web","name":"portal","root":self.agent_tmp})
+        with mock.patch.object(mgmt,"reserve_pending_web_on_server") as reserve, \
+             mock.patch.object(mgmt,"cancel_pending_web_on_server") as cancel:
+            report=v24.reconcile_agent_mgmt_side_effects(agent)
+        self.assertFalse(report["ok"])
+        self.assertIn("outcome is unknown",str(report))
+        reserve.assert_not_called()
+        cancel.assert_not_called()
+
+    def test_signed_pending_web_atomic_selector_review(self):
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        v24.set_service_object(self.server,"selector-web",type="tcp",port=8443,application="https",oneshot=True)
+        v24.set_network_object(self.server,"selector-origin",type="ip",value="192.0.2.10",oneshot=True)
+        def catalog():
+            return mgmt.fetch_server_catalog(root=self.agent_tmp)
+        def selector():
+            return mgmt.pending_web_selector_review(catalog(),"selector-origin","selector-web")
+        reviewed = selector()
+        args = dict(root=self.agent_tmp,name="selector-portal",destination="selector-origin",
+                    service="selector-web",enabled=True,expected_publication_version={"id":None,"generation":None},
+                    expected_server_epoch=catalog()["pendingWebPublicationEpoch"],expected_selector=reviewed)
+        v24.set_service_object(self.server,"selector-web",port=9443,oneshot=True)
+        before = self._snapshot()
+        with self.assertRaisesRegex(mgmt.MgmtSyncError,"PUBLICATION_CONFLICT.*selector"):
+            mgmt.reserve_pending_web_on_server(**args)
+        self.assertEqual(self._snapshot(),before)
+        args["expected_selector"] = selector()
+        v24.set_network_object(self.server,"selector-origin",value="192.0.2.11",oneshot=True)
+        before = self._snapshot()
+        with self.assertRaisesRegex(mgmt.MgmtSyncError,"PUBLICATION_CONFLICT.*selector"):
+            mgmt.reserve_pending_web_on_server(**args)
+        self.assertEqual(self._snapshot(),before)
+        args["expected_selector"] = selector()
+        result=mgmt.reserve_pending_web_on_server(**args)
+        self.assertEqual(result["state"],"PENDING_INGRESS")
+        row=self.server.conn.execute("SELECT target_host,target_port,public_port FROM published_services WHERE id=?",
+                                     (result["id"],)).fetchone()
+        self.assertEqual(tuple(row),("192.0.2.11",9443,None))
+        self.assertEqual(self._snapshot()["ports"],before["ports"])
+
+    def test_pending_web_review_fences_managed_host_effective_address(self):
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        v24.set_service_object(self.server,"selector-managed-web",type="tcp",port=8443,
+                               application="https",oneshot=True)
+        self.server.upsert_client(MACHINE_B,label="selector-peer",hostname="selector-peer")
+        self.server.set_endpoint_addresses("selector-peer",[
+            {"address":"192.0.2.20","active":False},
+            {"address":"192.0.2.21","active":True}])
+        catalog=mgmt.fetch_server_catalog(root=self.agent_tmp)
+        review=mgmt.pending_web_selector_review(catalog,"selector-peer","selector-managed-web")
+        self.assertEqual(review["destination"]["target_host"],"192.0.2.21")
+        self.assertEqual(review["destination"]["destination_client_id"],MACHINE_B)
+        args=dict(root=self.agent_tmp,name="peer-portal",destination="selector-peer",
+                  service="selector-managed-web",enabled=True,expected_selector=review,
+                  expected_publication_version={"id":None,"generation":None},
+                  expected_server_epoch=catalog["pendingWebPublicationEpoch"])
+        self.server.set_endpoint_addresses("selector-peer",[
+            {"address":"192.0.2.20","active":True},
+            {"address":"192.0.2.21","active":False}])
+        before=self._snapshot()
+        with self.assertRaisesRegex(mgmt.MgmtSyncError,"PUBLICATION_CONFLICT.*selector"):
+            mgmt.reserve_pending_web_on_server(**args)
+        self.assertEqual(self._snapshot(),before)
+        args["expected_selector"]=mgmt.pending_web_selector_review(
+            mgmt.fetch_server_catalog(root=self.agent_tmp),"selector-peer","selector-managed-web")
+        result=mgmt.reserve_pending_web_on_server(**args)
+        row=self.server.conn.execute("SELECT target_host,public_port FROM published_services WHERE id=?",
+                                     (result["id"],)).fetchone()
+        self.assertEqual(tuple(row),("192.0.2.20",None))
+
+    def test_signed_pending_web_protocol_cas_and_cancellation(self):
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        url=self.base+"/v1/web-publications"
+        absent={"id":None,"generation":None}
+        before=self._snapshot()
+        catalog=mgmt.fetch_server_catalog(root=self.agent_tmp)
+        self.assertEqual(catalog["pendingWebPublicationCAS"],1)
+        self.assertEqual(catalog["ownedPendingWebPublications"],[])
+        args=dict(name="portal",destination="this-host",service="https",enabled=True,
+                  expected_publication_version=absent,
+                  expected_server_epoch=catalog["pendingWebPublicationEpoch"])
+        first=mgmt.reserve_pending_web_on_server(root=self.agent_tmp,**args)
+        self.assertEqual(first["public_hostname"],"portal.web.example.com")
+        self.assertEqual(first["state"],"PENDING_INGRESS")
+        self.assertIsNone(first["public_port"])
+        self.assertEqual(self._snapshot()["ports"],before["ports"])
+        version={"id":first["id"],"generation":first["generation"]}
+        args["expected_publication_version"]=version
+        self.assertEqual(mgmt.reserve_pending_web_on_server(root=self.agent_tmp,**args),first)
+        catalog=mgmt.fetch_server_catalog(root=self.agent_tmp)
+        self.assertEqual(catalog["ownedRemoteServices"],[])
+        self.assertEqual(catalog["ownedPendingWebPublications"][0]["generation"],first["generation"])
+        self.assertEqual(mgmt.build_catalog_payload(self.server,machine_id=MACHINE_B)["ownedPendingWebPublications"],[])
+        self.assertNotIn("ownedPendingWebPublications",mgmt.build_catalog_payload(self.server))
+        args["enabled"]=False
+        second=mgmt.reserve_pending_web_on_server(root=self.agent_tmp,**args)
+        self.assertGreater(second["generation"],first["generation"])
+        snapshot=self._snapshot()
+        with self.assertRaisesRegex(mgmt.MgmtSyncError,"PUBLICATION_CONFLICT"):
+            mgmt.reserve_pending_web_on_server(root=self.agent_tmp,**args)
+        with self.assertRaisesRegex(mgmt.MgmtSyncError,"PUBLICATION_CONFLICT"):
+            mgmt.cancel_pending_web_on_server(root=self.agent_tmp,name="portal",expected_publication_version=version,
+                                              expected_server_epoch=args["expected_server_epoch"])
+        self.assertEqual(self._snapshot(),snapshot)
+        args["expected_publication_version"]={"id":second["id"],"generation":second["generation"]}
+        result=mgmt.cancel_pending_web_on_server(root=self.agent_tmp,name="portal",
+                   expected_publication_version=args["expected_publication_version"],
+                   expected_server_epoch=args["expected_server_epoch"])
+        self.assertEqual(result["state"],"CANCELLED")
+        self.assertEqual(self._snapshot()["services"],before["services"])
+        self.assertEqual(self._snapshot()["ports"],before["ports"])
+        args["expected_publication_version"]=absent
+        third=mgmt.reserve_pending_web_on_server(root=self.agent_tmp,**args)
+        self.assertNotEqual(third["id"],first["id"])
+        with self.assertRaisesRegex(mgmt.MgmtSyncError,"PUBLICATION_CONFLICT"):
+            mgmt.cancel_pending_web_on_server(root=self.agent_tmp,name="portal",expected_publication_version=version,
+                                              expected_server_epoch=args["expected_server_epoch"])
+        self.assertEqual(self._snapshot()["ports"],before["ports"])
+
+    def test_signed_pending_web_exact_automatic_restore_requires_capability(self):
+        from unittest import mock
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"new.example.com"}')
+        epoch=v24.current_server_epoch(self.server)
+        args=dict(name="portal",destination="this-host",service="https",enabled=True,
+                  expected_publication_version={"id":None,"generation":None},expected_server_epoch=epoch,
+                  hostname="auto",assigned_hostname="portal.old.example.com")
+        catalog=mgmt.fetch_server_catalog(root=self.agent_tmp)
+        self.assertEqual(catalog.pop("pendingWebAssignedHostname"),1)
+        with mock.patch.object(mgmt,"fetch_server_catalog",return_value=catalog), \
+             mock.patch.object(mgmt,"_request_json") as send:
+            with self.assertRaisesRegex(mgmt.MgmtSyncError,"exact automatic FQDN restoration"):
+                mgmt.reserve_pending_web_on_server(root=self.agent_tmp,**args)
+            send.assert_not_called()
+        before=self._snapshot()
+        result=mgmt.reserve_pending_web_on_server(root=self.agent_tmp,**args)
+        self.assertEqual(result["public_hostname"],args["assigned_hostname"])
+        self.assertEqual(result["hostname_intent"],"auto")
+        self.assertEqual(self._snapshot()["ports"],before["ports"])
+        args["expected_publication_version"]={"id":result["id"],"generation":result["generation"]}
+        self.assertEqual(mgmt.reserve_pending_web_on_server(root=self.agent_tmp,**args),result)
+
+    def test_pending_web_protocol_concurrent_cas_and_restore_epoch(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        epoch=mgmt.fetch_server_catalog(root=self.agent_tmp)["pendingWebPublicationEpoch"]
+        args=dict(name="portal",destination="this-host",service="http",enabled=True,
+                  expected_publication_version={"id":None,"generation":None},
+                  expected_server_epoch=epoch,protocol_version=1)
+        url=self.base+"/v1/web-publications"
+        barrier=Barrier(2)
+        def create(hostname):
+            barrier.wait(timeout=5)
+            try:
+                return mgmt._request_json("POST",url,dict(args,hostname=hostname),root=self.agent_tmp)
+            except mgmt.MgmtSyncError as exc:
+                return str(exc)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes=list(pool.map(create,("one.example.com","two.example.com")))
+        successes=[x for x in outcomes if isinstance(x,dict)]
+        self.assertEqual(len(successes),1,outcomes)
+        self.assertTrue(any(isinstance(x,str) and "PUBLICATION_CONFLICT" in x for x in outcomes),outcomes)
+        first=successes[0]
+        self.assertEqual(self._snapshot()["ports"],0)
+        backup=self.server.backup(os.path.join(self.server_tmp,"pending-web-restore.tar"))
+        version={"id":first["id"],"generation":first["generation"]}
+        args.update(expected_publication_version=version,enabled=False)
+        self.server.restore(backup)
+        snapshot=self._snapshot()
+        fresh=mgmt.fetch_server_catalog(root=self.agent_tmp)
+        self.assertNotEqual(fresh["pendingWebPublicationEpoch"],epoch)
+        self.assertEqual(fresh["ownedPendingWebPublications"][0]["id"],first["id"])
+        self.assertEqual(fresh["ownedPendingWebPublications"][0]["generation"],first["generation"])
+        with self.assertRaisesRegex(mgmt.MgmtSyncError,"Server epoch changed"):
+            mgmt._request_json("POST",url,args,root=self.agent_tmp)
+        with self.assertRaisesRegex(mgmt.MgmtSyncError,"Server epoch changed"):
+            mgmt._request_json("DELETE",url+"/portal",{"protocol_version":1,
+                "expected_server_epoch":epoch,"expected_publication_version":version},root=self.agent_tmp)
+        self.assertEqual(self._snapshot(),snapshot)
+        args["expected_server_epoch"]=fresh["pendingWebPublicationEpoch"]
+        result=mgmt._request_json("POST",url,args,root=self.agent_tmp)
+        self.assertGreater(result["generation"],first["generation"])
+        self.assertFalse(result["desired_enabled"])
+        self.assertIsNone(result["public_port"])
+
+    def test_pending_web_protocol_rejects_legacy_server_and_invalid_writes(self):
+        from unittest import mock
+        args=dict(name="portal",destination="this-host",service="http",enabled=True,
+                  expected_publication_version={"id":None,"generation":None},
+                  expected_server_epoch=v24.current_server_epoch(self.server))
+        before=self._snapshot()
+        with mock.patch.object(mgmt,"fetch_server_catalog",return_value={"publicationVersionCAS":1}), \
+             mock.patch.object(mgmt,"_request_json") as send:
+            with self.assertRaisesRegex(mgmt.MgmtSyncError,"does not support"):
+                mgmt.reserve_pending_web_on_server(root=self.agent_tmp,**args)
+            send.assert_not_called()
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        url=self.base+"/v1/web-publications"
+        for invalid in ({"expected_publication_version":None},{"enabled":"yes"},
+                        {"target_host":"127.0.0.1"},{"protocol_version":2},
+                        {"service":"ssh"},{"hostname":"none"}):
+            body=dict(args,protocol_version=1)
+            body.update(invalid)
+            with self.subTest(invalid=invalid),self.assertRaises(mgmt.MgmtSyncError):
+                mgmt._request_json("POST",url,body,root=self.agent_tmp)
+            self.assertEqual(self._snapshot(),before)
+        code,_=self._http("POST","/v1/web-publications",body=json.dumps(dict(args,protocol_version=1)).encode())
+        self.assertEqual(code,403)
+        self.assertEqual(self._snapshot(),before)
+
     def test_stale_publication_generation_cannot_verify_rebound_service(self):
         v24.set_service_object(self.server, "alternate-ssh", type="tcp", port=2222, oneshot=True)
         def publish(service, port):
@@ -2219,6 +2803,27 @@ class MgmtApiErrorClassificationTests(unittest.TestCase):
         self.assertNotEqual(msg, mgmt.AUTH_REJECTED)
         self.assertNotIn("re-enrolled", msg.lower())
         self.assertNotIn("management identity has been revoked", msg.lower())
+
+    def test_pending_web_gateway_and_invalid_encoding_are_ambiguous(self):
+        from io import BytesIO
+        from unittest import mock
+        import urllib.error
+        from types import SimpleNamespace
+        url=self.base+"/v1/web-publications"
+        for code in (500,502,503,504):
+            error=urllib.error.HTTPError(url,code,"fixture gateway failure",{},BytesIO(b'{"error":"fixture"}'))
+            opener=SimpleNamespace(open=mock.Mock(side_effect=error))
+            with self.subTest(code=code),mock.patch.object(mgmt,"_management_opener",return_value=opener):
+                with self.assertRaises(mgmt.MgmtAmbiguousWriteError):
+                    mgmt._request_json("POST",url,{"name":"portal"},root=self.agent_tmp)
+        for body in (b"\xff",b'{"error":"unexpected"}'):
+            response=mock.MagicMock()
+            response.__enter__.return_value=response
+            response.read.return_value=body
+            opener=SimpleNamespace(open=mock.Mock(return_value=response))
+            with self.subTest(body=body),mock.patch.object(mgmt,"_management_opener",return_value=opener):
+                with self.assertRaises(mgmt.MgmtAmbiguousWriteError):
+                    mgmt._request_json("POST",url,{"name":"portal"},root=self.agent_tmp)
 
     def test_mutating_transport_failure_is_ambiguous(self):
         original = mgmt.AGENT_PROXY.build_opener

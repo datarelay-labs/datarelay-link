@@ -122,6 +122,614 @@ def service_sni_routes_from_db(root):
         plane.close()
 
 
+
+def _web_ingress_digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'),
+                                     ensure_ascii=True).encode('ascii')).hexdigest()
+
+
+def _web_ingress_name(value):
+    from frp_hostname import normalize_public_hostname
+    name = normalize_public_hostname(value)
+    if not name or name != value:
+        raise ValueError('web ingress requires a canonical assigned FQDN')
+    return name
+
+
+def _web_ingress_reserved_hosts(plane):
+    """Recheck all reserved authorities, not just names seen at reservation."""
+    import drlink_mcp_tls as tls
+    root = Path(plane.root or '/')
+    hosts, ports = external_reserved_roles(root)
+    reserved = {str(h).strip().lower().rstrip('.') for h in hosts if h}
+    import frp_server_config as server_config
+    from urllib.parse import urlsplit
+    config=server_config.load_config(root/'etc/drlink/config.json')
+    for key in ('allocator_public_url','bootstrap_public_url'):
+        value=config.get(key)
+        if value:
+            parsed=urlsplit(value)
+            if not parsed.hostname:
+                raise ValueError('invalid Server public URL authority')
+            reserved.add(parsed.hostname.lower().rstrip('.'))
+    # Do not use the display reader's fallback to default on malformed data.
+    state_row = plane.conn.execute("SELECT value FROM system_meta WHERE key=?", (tls.META_KEY,)).fetchone()
+    state = json.loads(state_row[0], object_pairs_hook=_unique_json) if state_row else {}
+    if not isinstance(state,dict):
+        raise ValueError('MCP TLS authority metadata invalid')
+    pending = state.get('pending_intent')
+    if pending is None:
+        pending = {}
+    active_path = tls.active_dir(root) / 'meta.json'
+    active = json.loads(active_path.read_text(), object_pairs_hook=_unique_json) if active_path.exists() else {}
+    if not isinstance(pending,dict) or not isinstance(active,dict):
+        raise ValueError('MCP TLS authority metadata invalid')
+    for name in (state.get('hostname'), pending.get('hostname'), active.get('hostname')):
+        if name is not None and not isinstance(name,str):
+            raise ValueError('MCP TLS authority hostname invalid')
+        if name:
+            reserved.add(name.strip().lower().rstrip('.'))
+    external = load_external_vhosts(root, reserved_hosts=reserved, reserved_ports=ports)
+    validate_external_mcp_authority(external, root)
+    reserved.update(entry['hostname'] for entry in external)
+    reserved.update(str(row['public_hostname']).lower().rstrip('.') for row in plane.conn.execute(
+        "SELECT public_hostname FROM published_services WHERE publication_mode='port' "
+        "AND released=0 AND public_hostname IS NOT NULL"))
+    return reserved
+
+
+_UNREAD_WEB_INGRESS_CERTS = object()
+
+
+def plan_pending_web_ingress(plane, *, records=_UNREAD_WEB_INGRESS_CERTS):
+    """Read-only route reconciliation input, never an activation receipt."""
+    import drlink_mcp_tls as tls
+    import drlink_mgmt_sync as mgmt
+    import drlink_runtime_policy as policy
+    from drlink_control_db import ControlPlaneError
+    from drlink_upgrade_reconcile import resolve_authoritative_remote_target
+    from drlink_v24_runtime import remote_service_proxy_id
+    import frp_server_config as server_config
+
+    autonomous = not plane.conn.in_transaction
+    if autonomous:
+        plane.conn.execute('BEGIN')
+    try:
+        epoch_row = plane.conn.execute("SELECT epoch FROM server_epoch WHERE id=1").fetchone()
+        if not epoch_row or not epoch_row[0]:
+            raise ValueError('Server epoch unavailable for web ingress review')
+        revision = plane.current_revision()
+        reserved = _web_ingress_reserved_hosts(plane)
+        proxies = policy.build_proxy_map(plane)
+        cfg = server_config.load_config(Path(plane.root or '/') / 'etc/drlink/config.json')
+        topology = {'deployment_mode': normalize_deployment_mode(cfg.get('deployment_mode')),
+                    'reserved_authorities': sorted(reserved),
+                    'idle_timeout_seconds': remote_service_idle_timeout_seconds(cfg)}
+        if records is _UNREAD_WEB_INGRESS_CERTS:
+            try:
+                records = tls.remote_service_certificate_status(plane.root)
+            except (tls.McpTlsError, OSError):
+                records = None
+        routes = []
+        seen = set()
+        for row in plane.conn.execute(
+                "SELECT p.*,m.destination_name,m.destination_client_id,m.service_object_id,"
+                "m.pending_allocation,m.delete_pending,m.runtime_verified,o.name AS service_name "
+                "FROM published_services p LEFT JOIN remote_service_meta m ON m.service_id=p.id "
+                "LEFT JOIN service_objects o ON o.id=m.service_object_id "
+                "WHERE p.publication_mode='fqdn' AND p.released=0 ORDER BY p.id"):
+            route = {'id':row['id'], 'generation':int(row['row_version']), 'owner_id':row['client_id'],
+                     'name':row['name'], 'hostname':row['public_hostname'], 'state':'PENDING_INGRESS',
+                     'activation':'NOT_ACTIVE', 'blockers':[]}
+            routes.append(route)
+            try:
+                host = _web_ingress_name(row['public_hostname'])
+                if host in reserved or host in seen:
+                    raise ValueError('hostname conflicts with another or reserved authority')
+                seen.add(host)
+                if row['public_port'] is not None or row['enabled'] or row['runtime_verified']:
+                    raise ValueError('pending publication has unexpected runtime exposure')
+                if plane.conn.execute(
+                        "SELECT 1 FROM port_reservations WHERE released=0 AND "
+                        "(service_id=? OR (client_id=? AND service_name=? COLLATE NOCASE))",
+                        (row['id'],row['client_id'],row['name'])).fetchone():
+                    raise ValueError('pending publication has existing public port reservation')
+                if row['delete_pending'] or not row['pending_allocation'] or not row['service_name']:
+                    raise ValueError('pending publication metadata is incomplete')
+                intent = json.loads(row['publication_intent_json'])
+                if (not isinstance(intent,dict) or set(intent) != {
+                        'application','public_scheme','tls_mode','hostname_intent','desired_enabled'}
+                        or type(intent['desired_enabled']) is not bool
+                        or intent['hostname_intent'] not in ('auto','explicit')):
+                    raise ValueError('invalid pending publication intent')
+                app, scheme, mode = intent['application'],intent['public_scheme'],intent['tls_mode']
+                if (app not in ('http','https') or not (
+                        (scheme == 'http' and mode is None) or
+                        (scheme == 'https' and mode == 'server') or
+                        (scheme == 'https' and mode == 'passthrough' and app == 'https'))):
+                    raise ValueError('invalid pending publication protocol combination')
+                route.update(application=app,public_scheme=scheme,tls_mode=mode,
+                             desired_enabled=intent['desired_enabled'])
+                owner = mgmt._require_managed_host(plane,row['client_id'])
+                target = resolve_authoritative_remote_target(plane,destination=row['destination_name'],
+                    owner_client_id=row['client_id'],service_name=row['service_name'])
+                service = target['service_object']
+                if (service['type'] != 'tcp' or service['id'] != row['service_object_id'] or
+                        (target['target_host'],target['target_port'],target['target_mode'],
+                         target.get('destination_client_id')) !=
+                        (row['target_host'],row['target_port'],row['target_mode'],row['destination_client_id'])):
+                    raise ValueError('authoritative target changed; review pending publication again')
+                proxy = policy.expected_proxy_name(owner['hostname'] or '',row['client_id'],
+                                                    remote_service_proxy_id(row['name']))
+                mapped = proxies.get(proxy)
+                if not mapped or mapped['published_id'] != row['id'] or mapped['client_id'] != row['client_id']:
+                    raise ValueError('publication has no unique canonical policy proxy')
+                route.update(proxy_name=proxy,selector={
+                    'service':mgmt.pending_web_service_review(service),
+                    'destination':mgmt.pending_web_destination_review(plane,row['client_id'],
+                                                                      row['destination_name'],resolved=target)})
+                route['selector_digest'] = _web_ingress_digest(route['selector'])
+                if not intent['desired_enabled']:
+                    route['state'] = 'DESIRED_DISABLED'
+                    continue
+                if scheme == 'https' and mode == 'server':
+                    if records is None:
+                        raise ValueError('staged certificate inventory unavailable')
+                    selected = tls._select_remote_service_certificate_from_records(host,records)
+                    if not selected:
+                        raise ValueError('covering staged certificate missing')
+                    route['certificate'] = {key:selected[key] for key in ('scope_id','fingerprint_sha256','chain_sha256','not_after')}
+                # Until explicit overrides are implemented, re-encryption
+                # verifies the public DNS name using explicit candidate trust.
+                route['origin_tls_name'] = host if app == 'https' and mode != 'passthrough' else None
+                route['origin_trust'] = ('CANDIDATE_MATERIAL_REQUIRED' if route['origin_tls_name'] else 'NOT_REQUIRED')
+                route['state'] = 'REVIEWED_INTENT'
+            except (ControlPlaneError, tls.McpTlsError, TypeError, ValueError, KeyError) as exc:
+                route['blockers'].append(str(exc))
+        plan = {'schema_version':1,'server_epoch':epoch,'revision':revision,
+                'activation':'NOT_ACTIVE','transport':'LOOPBACK_QUALIFICATION_ONLY',
+                'topology':topology,'routes':routes}
+        plan['digest'] = _web_ingress_digest(plan)
+        return plan
+    finally:
+        if autonomous:
+            plane.conn.execute('ROLLBACK')
+
+
+def assert_pending_web_ingress_plan_current(plane, plan):
+    """Re-review the exact route, selector and cert fingerprint before use."""
+    if plan_pending_web_ingress(plane) != plan:
+        raise ValueError('web ingress review is stale; regenerate candidate')
+
+
+def _candidate_path(path, field):
+    path = _require_abs_path(path, field)
+    if not _EXTERNAL_PATH.fullmatch(path):
+        raise ValueError('%s contains unsupported nginx path characters' % field)
+    return path
+
+
+def validate_web_ingress_relay_bindings(plan, relay_bindings, *, reserved_ports=()):
+    """Validate all candidate transport identities before generating either half."""
+    if not isinstance(plan,dict) or plan.get('schema_version') != 1 or (
+            plan.get('activation') != 'NOT_ACTIVE' or
+            plan.get('transport') != 'LOOPBACK_QUALIFICATION_ONLY' or
+            plan.get('digest') != _web_ingress_digest({k:v for k,v in plan.items() if k!='digest'})):
+        raise ValueError('invalid web ingress candidate plan')
+    selected = [r for r in plan['routes'] if r['state'] != 'DESIRED_DISABLED']
+    if not selected or any(r['state'] != 'REVIEWED_INTENT' or r['blockers'] for r in selected):
+        raise ValueError('web ingress candidate contains unresolved routes')
+    if not isinstance(relay_bindings,dict) or set(relay_bindings) != {r['id'] for r in selected}:
+        raise ValueError('relay binding set must match reviewed publications exactly')
+    used = set(reserved_ports)
+    for route in selected:
+        binding = relay_bindings[route['id']]
+        if (not isinstance(binding,dict) or set(binding) != {'owner_id','generation','proxy_name','selector_digest','address','port'}
+                or binding['owner_id'] != route['owner_id'] or binding['generation'] != route['generation']
+                or binding['proxy_name'] != route['proxy_name']
+                or binding['selector_digest'] != route['selector_digest'] or binding['address'] != '127.0.0.1'
+                or type(binding['port']) is not int or not 1024 < binding['port'] <= 65535
+                or binding['port'] in used):
+            raise ValueError('invalid, conflicting or stale qualification relay binding')
+        used.add(binding['port'])
+    return selected
+
+
+def render_web_ingress_candidate(plan, *, relay_bindings, certificate_files=None,
+                                 origin_trust_files=None, http_port, https_port,
+                                 tls_internal_port, stream_module_path,
+                                 pid_path, temp_root, error_log='stderr'):
+    """Pure nginx renderer for an isolated IPv4 loopback qualification lane.
+
+    Explicit candidate bindings represent separately provisioned test TCP
+    relays, not allocation authority. No public listener, transparent/nonlocal
+    binding, firewall, kernel routes, or live frontend is modified. The
+    existing FRP NewUserConn policy must admit each backend connection.
+    """
+    import drlink_mcp_tls as tls
+    listeners = [http_port,https_port,tls_internal_port]
+    if any(type(port) is not int or not 1024 < port <= 65535 for port in listeners) or len(set(listeners)) != 3:
+        raise ValueError('qualification listeners require distinct unprivileged ports')
+    selected = validate_web_ingress_relay_bindings(plan,relay_bindings,reserved_ports=listeners)
+    idle = remote_service_idle_timeout_seconds({'remote_service_idle_timeout_seconds':
+                                                plan['topology']['idle_timeout_seconds']})
+    module = _candidate_path(stream_module_path,'stream_module_path')
+    if not Path(module).is_file():
+        raise ValueError('nginx stream module unavailable')
+    pid_path = _candidate_path(pid_path,'pid_path')
+    temp_root = _candidate_path(temp_root,'temp_root')
+    error_log = _require_error_log(error_log)
+    if error_log not in ('stderr','/dev/stderr','stdout','/dev/stdout'):
+        error_log = _candidate_path(error_log,'error_log')
+    certificate_files = certificate_files or {}
+    origin_trust_files = origin_trust_files or {}
+    stream_routes, blocks = [], []
+    names = set()
+    for route in sorted(selected,key=lambda r:r['hostname']):
+        hostname = _web_ingress_name(route['hostname'])
+        if hostname in names:
+            raise ValueError('duplicate candidate hostname')
+        names.add(hostname)
+        port = relay_bindings[route['id']]['port']
+        scheme, mode, app = route['public_scheme'],route['tls_mode'],route['application']
+        if scheme == 'https' and mode == 'passthrough' and app == 'https':
+            stream_routes.append('        %s 127.0.0.1:%d;' % (hostname,port))
+            continue
+        if not ((scheme == 'http' and mode is None) or (scheme == 'https' and mode == 'server')):
+            raise ValueError('invalid web ingress candidate protocol')
+        cert_config = ''
+        listen = '127.0.0.1:%d' % http_port
+        if scheme == 'https':
+            stream_routes.append('        %s 127.0.0.1:%d;' % (hostname,tls_internal_port))
+            listen = '127.0.0.1:%d ssl' % tls_internal_port
+            expected = route['certificate']
+            files = certificate_files.get(expected['scope_id'])
+            if not isinstance(files,dict) or set(files) != {'certificate','private_key'}:
+                raise ValueError('covering certificate files unavailable in candidate')
+            cert = _candidate_path(files['certificate'],'certificate')
+            key = _candidate_path(files['private_key'],'private_key')
+            meta = tls.validate_remote_service_certificate(
+                tls._read_remote_service_material(cert,nofollow=True),
+                tls._read_remote_service_material(key,secret=True,nofollow=True),hostname=hostname)
+            if (meta['fingerprint_sha256'] != expected['fingerprint_sha256']
+                    or hashlib.sha256(meta['fullchain_pem']).hexdigest() != expected['chain_sha256']):
+                raise ValueError('candidate certificate does not match reviewed fingerprint or chain')
+            cert_config = ('        ssl_certificate %s;\n        ssl_certificate_key %s;\n'
+                           '        ssl_protocols TLSv1.2 TLSv1.3;\n'
+                           '        if ($ssl_server_name !~* "^%s$") { return 421; }\n'
+                           % (cert,key,re.escape(hostname)))
+        origin_tls = ''
+        if app == 'https':
+            trust = origin_trust_files.get(route['id'])
+            if not trust:
+                raise ValueError('verified HTTPS origin requires explicit candidate trust material')
+            trust = _candidate_path(trust,'origin_trust')
+            if not Path(trust).is_file() or Path(trust).is_symlink():
+                raise ValueError('candidate origin trust material unavailable')
+            tls_name = _web_ingress_name(route['origin_tls_name'])
+            origin_tls = ('            proxy_ssl_server_name on;\n'
+                          '            proxy_ssl_name %s;\n'
+                          '            proxy_ssl_verify on;\n'
+                          '            proxy_ssl_trusted_certificate %s;\n'
+                          '            proxy_ssl_verify_depth 5;\n' % (tls_name,trust))
+        elif app != 'http':
+            raise ValueError('invalid candidate origin application')
+        blocks.append('''
+    server {
+        listen %(listen)s;
+        server_name %(host)s;
+%(cert)s\
+        if ($host != %(host)s) { return 421; }
+        if ($http_host !~* "^%(host_regex)s(?::[0-9]{1,5})?$") { return 421; }
+        location / {
+            proxy_pass %(application)s://127.0.0.1:%(port)d;
+            proxy_bind $remote_addr;
+            proxy_http_version 1.1;
+            proxy_set_header Host %(host)s;
+            proxy_set_header Forwarded "";
+            proxy_set_header X-Forwarded-For $remote_addr;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-Proto %(scheme)s;
+            proxy_set_header Upgrade $http_upgrade;
+            proxy_set_header Connection $connection_upgrade;
+            proxy_buffering off;
+            proxy_request_buffering off;
+            proxy_connect_timeout 5s;
+            proxy_read_timeout %(idle)ds;
+            proxy_send_timeout %(idle)ds;
+%(origin_tls)s\
+        }
+    }
+''' % {'listen':listen,'host':hostname,'host_regex':re.escape(hostname),'cert':cert_config,
+       'application':app,'port':port,'scheme':scheme,'origin_tls':origin_tls,'idle':idle})
+    # Bind both hops to the actual socket peer for TLS termination.
+    # No keepalive pool, real_ip/PROXY-protocol trust or header-based admission.
+    return '''load_module %(module)s;
+pid %(pid)s;
+error_log %(error)s warn;
+daemon off;
+worker_processes 1;
+events { worker_connections 1024; }
+stream {
+    map $ssl_preread_server_name $web_upstream {
+        default "";
+%(stream)s
+    }
+    server {
+        listen 127.0.0.1:%(https)d;
+        ssl_preread on;
+        proxy_bind $remote_addr;
+        proxy_pass $web_upstream;
+        proxy_connect_timeout 5s;
+        proxy_timeout %(idle)ds;
+    }
+}
+http {
+    access_log off;
+    server_tokens off;
+    map $http_upgrade $connection_upgrade {
+        default upgrade;
+        '' close;
+    }
+    client_body_temp_path %(temp)s/body;
+    proxy_temp_path %(temp)s/proxy;
+    server {
+        listen 127.0.0.1:%(http)d default_server;
+        server_name _;
+        return 421;
+    }
+    server {
+        listen 127.0.0.1:%(internal)d ssl default_server;
+        ssl_reject_handshake on;
+    }
+%(blocks)s
+}
+''' % {'module':module,'pid':pid_path,'error':error_log,'stream':'\n'.join(stream_routes),
+       'https':https_port,'http':http_port,'internal':tls_internal_port,
+       'temp':temp_root,'blocks':''.join(blocks),'idle':idle}
+
+
+
+
+def prepare_web_relay_fixture(plane, plan, *, workspace, relay_bindings, control_ports,
+                              access_ports, reserved_ports=()):
+    """Materialize isolated FRPS/frpc configs for native transport qualification.
+
+    Stock FRP 0.71.0 TCP listeners all use the instance's ProxyBindAddr.
+    Rebinding the installed instance would break existing public services.
+    For this fixture only, use an independent loopback instance per reviewed
+    route with one allowed port and a fresh, route-scoped token. No live
+    control endpoint, shared product token or Agent runtime is modified.
+    Pending canonical policy remains disabled; a positive native policy
+    fixture must use its own explicitly configured test publication.
+    """
+    import tempfile
+    import secrets
+    import frp_server_config as server_config
+    from frp_infrastructure_ports import infrastructure_ports, service_port_range, tcp_relay_port_range
+
+    if not plane.root or Path(plane.root).resolve() == Path('/'):
+        raise ValueError('relay fixture requires an isolated native fixture root')
+    root = Path(plane.root).resolve(strict=True)
+    fixture_root = os.environ.get('FRP_DEPLOY_TEST_ROOT')
+    if not fixture_root or Path(fixture_root).resolve(strict=True) != root:
+        raise ValueError('relay fixture requires an explicitly selected native test root')
+    workspace = Path(workspace).resolve(strict=True)
+    if workspace != root and root not in workspace.parents:
+        raise ValueError('relay workspace must be inside the fixture root')
+    info = workspace.stat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise ValueError('relay workspace must be owner-only')
+    assert_pending_web_ingress_plan_current(plane,plan)
+    cfg = server_config.load_config(root/'etc/drlink/config.json')
+    forbidden = set(reserved_ports) | infrastructure_ports(cfg) | {80,443}
+    for low,high in (service_port_range(cfg),tcp_relay_port_range(cfg)):
+        forbidden.update(range(low,high+1))
+    forbidden.update(int(r[0]) for r in plane.conn.execute(
+        "SELECT public_port FROM port_reservations WHERE released=0 AND public_port IS NOT NULL"))
+    selected = validate_web_ingress_relay_bindings(plan,relay_bindings,reserved_ports=forbidden)
+    ids = {r['id'] for r in selected}
+    if not isinstance(control_ports,dict) or not isinstance(access_ports,dict) or (
+            set(control_ports)!=ids or set(access_ports)!=ids):
+        raise ValueError('control and access ports must match reviewed routes')
+    used = forbidden | {b['port'] for b in relay_bindings.values()}
+    for ports in (control_ports,access_ports):
+        for port in ports.values():
+            if type(port) is not int or not 1024 < port <= 65535 or port in used:
+                raise ValueError('relay fixture control/access port is reserved or duplicated')
+            used.add(port)
+
+    directory = tempfile.TemporaryDirectory(prefix='web-relay-',dir=str(workspace))
+    base = Path(directory.name)
+
+    def write(path,data):
+        fd = os.open(str(path),os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+        with os.fdopen(fd,'wb') as stream:
+            stream.write(data.encode('utf-8'))
+            stream.flush()
+            os.fsync(stream.fileno())
+
+    try:
+        routes = {}
+        for route in selected:
+            rid = route['id']
+            binding = relay_bindings[rid]
+            target = route['selector']['destination']
+            # Only a local origin is supported by this native fixture. Never
+            # silently dial a real customer endpoint from a test candidate.
+            if target['target_mode'] != 'self' or target['target_host'] != '127.0.0.1':
+                raise ValueError('relay fixture requires a reviewed this-host loopback origin')
+            local_port = route['selector']['service']['port']
+            if type(local_port) is not int or not 1024 < local_port <= 65535 or local_port in used:
+                raise ValueError('relay fixture origin port conflicts with a candidate listener')
+            proxy = route['proxy_name']
+            if not isinstance(proxy,str) or not re.fullmatch(r'[A-Za-z0-9._-]{1,128}',proxy):
+                raise ValueError('invalid reviewed relay proxy identity')
+            item = base/hashlib.sha256(rid.encode('utf-8')).hexdigest()
+            item.mkdir(mode=0o700)
+            token = item/'token'
+            write(token,secrets.token_hex(32))
+            # Fixture TLS uses an ephemeral leaf and trust anchor issued only
+            # for this loopback control path. No production PKI is read.
+            from cryptography import x509
+            from cryptography.hazmat.primitives import hashes, serialization
+            from cryptography.hazmat.primitives.asymmetric import ec
+            from cryptography.x509.oid import NameOID, ExtendedKeyUsageOID
+            from datetime import datetime, timedelta, timezone
+            key = ec.generate_private_key(ec.SECP256R1())
+            subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME,'drlink-relay-fixture')])
+            now = datetime.now(timezone.utc)
+            cert = (x509.CertificateBuilder().subject_name(subject).issuer_name(subject)
+                    .public_key(key.public_key()).serial_number(x509.random_serial_number())
+                    .not_valid_before(now-timedelta(minutes=1)).not_valid_after(now+timedelta(days=1))
+                    .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address('127.0.0.1'))]),critical=False)
+                    .add_extension(x509.BasicConstraints(ca=False,path_length=None),critical=True)
+                    .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]),critical=False)
+                    .sign(key,hashes.SHA256()))
+            cert_path,key_path = item/'control.crt',item/'control.key'
+            write(cert_path,cert.public_bytes(serialization.Encoding.PEM).decode('ascii'))
+            write(key_path,key.private_bytes(serialization.Encoding.PEM,serialization.PrivateFormat.PKCS8,
+                                            serialization.NoEncryption()).decode('ascii'))
+            # TOML quoted strings are emitted via JSON escaping; the file
+            # paths are absolute and no secrets appear in the config text.
+            q = json.dumps
+            server = '\n'.join([
+                'bindAddr = "127.0.0.1"',
+                'bindPort = %d' % control_ports[rid],
+                'proxyBindAddr = "127.0.0.1"',
+                'auth.method = "token"',
+                'auth.tokenSource.type = "file"',
+                'auth.tokenSource.file.path = %s' % q(str(token)),
+                'auth.additionalScopes = ["HeartBeats", "NewWorkConns"]',
+                'transport.tls.force = true',
+                'transport.tls.certFile = %s' % q(str(cert_path)),
+                'transport.tls.keyFile = %s' % q(str(key_path)),
+                'allowPorts = [{ single = %d }]' % binding['port'],
+                '[[httpPlugins]]',
+                'name = "frp-access"',
+                'addr = "127.0.0.1:%d"' % access_ports[rid],
+                'path = "/access-auth"',
+                'ops = ["NewProxy", "NewUserConn"]',
+            ])+'\n'
+            agent = '\n'.join([
+                'serverAddr = "127.0.0.1"',
+                'serverPort = %d' % control_ports[rid],
+                'auth.method = "token"',
+                'auth.tokenSource.type = "file"',
+                'auth.tokenSource.file.path = %s' % q(str(token)),
+                'auth.additionalScopes = ["HeartBeats", "NewWorkConns"]',
+                'transport.tls.enable = true',
+                'transport.tls.trustedCaFile = %s' % q(str(cert_path)),
+                'transport.tls.serverName = "127.0.0.1"',
+                '[[proxies]]',
+                'name = %s' % q(proxy),
+                'type = "tcp"',
+                'localIP = "127.0.0.1"',
+                'localPort = %d' % local_port,
+                'remotePort = %d' % binding['port'],
+            ])+'\n'
+            write(item/'frps.toml',server)
+            write(item/'frpc.toml',agent)
+            routes[rid] = {'proxy_name':proxy,'publication_id':rid,'owner_id':route['owner_id'],
+                'generation':route['generation'],'selector_digest':route['selector_digest'],
+                'server_epoch':plan['server_epoch'],'target_host':target['target_host'],
+                'target_mode':target['target_mode'],'target_port':local_port,
+                'control_port':control_ports[rid],'access_port':access_ports[rid],
+                'relay_port':binding['port'],'frps_config':str(item/'frps.toml'),
+                'frpc_config':str(item/'frpc.toml'),
+                'frps_sha256':hashlib.sha256(server.encode('utf-8')).hexdigest(),
+                'frpc_sha256':hashlib.sha256(agent.encode('utf-8')).hexdigest()}
+        assert_pending_web_ingress_plan_current(plane,plan)
+        manifest={'state':'NOT_ACTIVE','transport':'LOOPBACK_QUALIFICATION_ONLY',
+                  'plan_digest':plan['digest'],'routes':routes}
+        write(base/'manifest.json',json.dumps(manifest,sort_keys=True,indent=2))
+        return directory,manifest
+    except Exception:
+        directory.cleanup()
+        raise
+
+
+def prepare_web_ingress_candidate(plane, plan, *, workspace, relay_bindings,
+                                  origin_trust_files=None, http_port, https_port,
+                                  tls_internal_port, stream_module_path):
+    """Materialize an isolated candidate under an explicit native fixture root.
+
+    The returned TemporaryDirectory owns every derived file and must stay
+    alive for the test. This is deliberately unavailable for the installed
+    root; it cannot publish a route or replace live frontend/certificate files.
+    """
+    import tempfile
+    import drlink_mcp_tls as tls
+
+    if not plane.root or Path(plane.root).resolve() == Path('/'):
+        raise ValueError('candidate materialization requires an isolated native fixture root')
+    root = Path(plane.root).resolve(strict=True)
+    workspace = Path(workspace).resolve(strict=True)
+    if workspace != root and root not in workspace.parents:
+        raise ValueError('candidate workspace must be inside the fixture root')
+    info = workspace.stat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise ValueError('candidate workspace must be owner-only')
+    assert_pending_web_ingress_plan_current(plane,plan)
+    directory = tempfile.TemporaryDirectory(prefix='web-ingress-',dir=str(workspace))
+    base = Path(directory.name)
+
+    def write(name, data):
+        path = base/name
+        fd = os.open(str(path),os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+        with os.fdopen(fd,'wb') as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        return str(path)
+
+    try:
+        cert_files, trust_files, trust_digests = {}, {}, {}
+        supplied = origin_trust_files or {}
+        required = {r['id'] for r in plan['routes'] if r['state']=='REVIEWED_INTENT' and r.get('origin_tls_name')}
+        if not isinstance(supplied,dict) or set(supplied)!=required:
+            raise ValueError('candidate origin trust set must match reviewed HTTPS origins')
+        for route in plan['routes']:
+            if route['state']!='REVIEWED_INTENT':
+                continue
+            if 'certificate' in route:
+                expected = route['certificate']
+                scope = expected['scope_id']
+                cert,key = tls._reviewed_remote_service_material(plane.root,route['hostname'],expected)
+                if scope not in cert_files:
+                    cert_files[scope] = {'certificate':write(scope+'.crt',cert),
+                                         'private_key':write(scope+'.key',key)}
+            if route['id'] in required:
+                source = Path(supplied[route['id']]).resolve(strict=True)
+                if root not in source.parents or Path(supplied[route['id']]).is_symlink():
+                    raise ValueError('candidate origin trust file must belong to the fixture root')
+                raw = tls._read_remote_service_material(source,nofollow=True)
+                # Validate PEM chain syntax now; runtime verification remains
+                # nginx's TLS handshake against this exact copied trust file.
+                tls._strict_remote_service_chain(raw)
+                digest = hashlib.sha256(raw).hexdigest()
+                trust_digests[route['id']] = digest
+                trust_files[route['id']] = write('trust-'+hashlib.sha256(route['id'].encode()).hexdigest()+'.pem',raw)
+        (base/'nginx').mkdir(mode=0o700)
+        rendered = render_web_ingress_candidate(plan,relay_bindings=relay_bindings,
+            certificate_files=cert_files,origin_trust_files=trust_files,
+            http_port=http_port,https_port=https_port,tls_internal_port=tls_internal_port,
+            stream_module_path=stream_module_path,pid_path=str(base/'nginx.pid'),temp_root=str(base/'nginx'))
+        # Recheck all selectors, topology, and staged cert selection after the
+        # candidate copies. A concurrent rotation cannot silently replace them.
+        assert_pending_web_ingress_plan_current(plane,plan)
+        config_path = write('nginx.conf',rendered.encode('utf-8'))
+        manifest = {'state':'NOT_ACTIVE','transport':plan['transport'],'plan_digest':plan['digest'],
+                    'config_sha256':hashlib.sha256(rendered.encode('utf-8')).hexdigest(),
+                    'relay_bindings_digest':_web_ingress_digest(relay_bindings),
+                    'origin_trust_sha256':trust_digests}
+        write('manifest.json',json.dumps(manifest,sort_keys=True,indent=2).encode('utf-8'))
+        return directory, config_path, manifest
+    except Exception:
+        directory.cleanup()
+        raise
+
+
 def remote_service_idle_timeout_seconds(config):
     """Validate the idle timeout for shared-443 TLS passthrough routes."""
     value = config.get(
@@ -876,7 +1484,7 @@ def allocator_proxy_locations(allocator_listen_port, ca_cert):
     # separately so /v1/profiles and other allocator internals do not match.
     management = (
         'location ~ ^/v1/(?:catalog|remote-services-status|remote-services|agent-lifecycle|'
-        'ai-jobs/claim|ai-jobs/complete|install-grant(?:/close)?|remote-services/[^/]+)$'
+        'ai-jobs/claim|ai-jobs/complete|install-grant(?:/close)?|remote-services/[^/]+|web-publications(?:/[^/]+)?)$'
     )
     return (
         # Stock Nginx rejects authority-form CONNECT before location routing.

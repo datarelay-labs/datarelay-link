@@ -134,6 +134,9 @@ python3 tests/test-zero-touch-guided-preflight.py
 python3 tests/test-operator-input-validation.py
 python3 tests/test-remote-service-activation-exit.py
 python3 tests/test-hsi-service-hostnames.py
+python3 tests/test-hsi-application-intent.py
+python3 tests/test-hsi-publication-domain.py
+python3 tests/test-hsi-certificate-scope.py
 python3 tests/test-v24-remote-service-distributed-atomicity.py RemoteServiceDistributedAtomicity.test_managed_request_applies_and_receipts_public_hostname
 python3 tests/test-remote-service-upsert-no-churn.py RemoteServiceUpsertNoChurn.test_agent_hostname_value_is_validated_stored_and_returned
 python3 tests/test-remote-service-upsert-no-churn.py RemoteServiceUpsertNoChurn.test_idna_hostnames_repeat_sync_use_server_canonical_value_without_churn
