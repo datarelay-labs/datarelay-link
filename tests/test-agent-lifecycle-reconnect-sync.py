@@ -305,6 +305,97 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
                     create.assert_called_once()
                     self.assertTrue(agent.stop.called)
 
+    def _stopped_managed_fixture(self, *, known=True, stopped=True):
+        root=Path(self.root)
+        base=root/'private'
+        base.mkdir(mode=0o700)
+        attempt=base/('attempt-'+'a'*32)
+        attempt.mkdir(mode=0o700)
+        lease={'lease_id':'b'*32,'owner_id':'c'*32,'server_epoch':'epoch',
+               'scope_digest':'d'*64,'expires_at':123456}
+        prior={'protocol_version':2,'managed_lifecycle':True,'owner_id':lease['owner_id'],
+               'state':'REVIEWED_INTENT','retained_lease':None,
+               'server_epoch':'epoch','plan_digest':'e'*64}
+        lifecycle._store_relay_receipt(attempt,{'state':'ATTEMPT','server_epoch':'epoch',
+            'plan_digest':'e'*64},marker='managed-attempt.json')
+        lifecycle._store_relay_receipt(attempt,prior,initial=True)
+        if known:
+            lifecycle._store_relay_receipt(attempt,lease)
+        if stopped:
+            lifecycle._store_relay_receipt(attempt,{'state':'LOCAL_STOPPED','reserve_started':True,
+                'lease_id':lease['lease_id'] if known else None},marker='relay-local-stopped.json')
+        return base,attempt,lease,prior
+
+    def test_managed_recovery_retires_only_exact_lease_and_waits_for_absence(self):
+        import drlink_mgmt_sync as mgmt
+        base,attempt,lease,prior=self._stopped_managed_fixture()
+        retained=dict(prior,state='RETIRE_REQUIRED',retained_lease=lease)
+        with mock.patch.object(mgmt,'request_private_web_relay_review',
+                side_effect=[retained,retained,prior]) as review, \
+                mock.patch.object(mgmt,'request_private_web_relay_lease_action') as revoke, \
+                mock.patch.object(mgmt,'request_private_web_relay_reservation') as reserve:
+            result=lifecycle.reconcile_stopped_managed_relay(self.root,base)
+            self.assertEqual(result['state'],'WAITING_SERVER_RETIREMENT')
+            self.assertFalse(lifecycle._managed_relay_history_clear(base))
+            revoke.assert_called_once_with(root=self.root,lease=lease,action='revoke')
+            self.assertEqual(lifecycle.reconcile_stopped_managed_relay(self.root,base)['state'],'CLEAR')
+            self.assertTrue(lifecycle._managed_relay_history_clear(base))
+            revoke.assert_called_once()
+            reserve.assert_not_called()
+            self.assertEqual(review.call_count,3)
+            self.assertTrue((attempt/'relay-receipt.json').is_file())
+
+    def test_managed_recovery_lost_reservation_never_revokes_unidentified_lease(self):
+        import drlink_mgmt_sync as mgmt
+        base,attempt,lease,prior=self._stopped_managed_fixture(known=False)
+        with mock.patch.object(mgmt,'request_private_web_relay_review',return_value=prior) as review, \
+                mock.patch.object(mgmt,'request_private_web_relay_lease_action') as revoke, \
+                mock.patch.object(mgmt,'request_private_web_relay_reservation') as reserve:
+            self.assertEqual(lifecycle.reconcile_stopped_managed_relay(self.root,base)['state'],
+                             'AMBIGUOUS_RESERVATION')
+            self.assertFalse(lifecycle._managed_relay_history_clear(base))
+            review.assert_not_called()
+            revoke.assert_not_called()
+            reserve.assert_not_called()
+
+    def test_managed_recovery_rejects_changed_authority_or_foreign_lease(self):
+        import drlink_mgmt_sync as mgmt
+        base,attempt,lease,prior=self._stopped_managed_fixture()
+        with mock.patch.object(mgmt,'request_private_web_relay_review',
+                side_effect=[dict(prior,server_epoch='new'),
+                    dict(prior,state='RETIRE_REQUIRED',retained_lease=dict(lease,lease_id='f'*32))]), \
+                mock.patch.object(mgmt,'request_private_web_relay_lease_action') as revoke:
+            for _ in range(2):
+                self.assertEqual(lifecycle.reconcile_stopped_managed_relay(self.root,base)['state'],
+                                 'RECOVERY_REQUIRED')
+                self.assertFalse(lifecycle._managed_relay_history_clear(base))
+            revoke.assert_not_called()
+
+    def test_managed_recovery_rejects_unknown_child_or_material(self):
+        import drlink_mgmt_sync as mgmt
+        base,attempt,lease,prior=self._stopped_managed_fixture(stopped=False)
+        with mock.patch.object(mgmt,'request_private_web_relay_review') as review, \
+                mock.patch.object(mgmt,'request_private_web_relay_lease_action') as revoke:
+            self.assertEqual(lifecycle.reconcile_stopped_managed_relay(self.root,base)['state'],
+                             'RECOVERY_REQUIRED')
+            lifecycle._store_relay_receipt(attempt,{'state':'LOCAL_STOPPED','reserve_started':True,
+                'lease_id':lease['lease_id']},marker='relay-local-stopped.json')
+            (attempt/'unknown-material').mkdir()
+            self.assertEqual(lifecycle.reconcile_stopped_managed_relay(self.root,base)['state'],
+                             'RECOVERY_REQUIRED')
+            self.assertFalse(lifecycle._managed_relay_history_clear(base))
+            review.assert_not_called()
+            revoke.assert_not_called()
+
+    def test_managed_recovery_rejects_replaced_or_untrusted_stop_receipt(self):
+        import drlink_mgmt_sync as mgmt
+        base,attempt,lease,prior=self._stopped_managed_fixture(stopped=False)
+        (attempt/'relay-local-stopped.json').symlink_to(attempt/'relay-attempt.json')
+        with mock.patch.object(mgmt,'request_private_web_relay_review') as review:
+            self.assertEqual(lifecycle.reconcile_stopped_managed_relay(self.root,base)['state'],
+                             'RECOVERY_REQUIRED')
+            review.assert_not_called()
+
     def test_managed_relay_requires_selected_signed_public_review(self):
         import drlink_mgmt_sync as mgmt
         create=mock.Mock()

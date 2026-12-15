@@ -229,7 +229,7 @@ def _relay_pending(state):
 
 def _store_relay_receipt(base,value,*,initial=False,marker=None):
     from frp_control_locks import fsync_dir
-    if marker not in (None,'managed-attempt.json','relay-retired.json'):
+    if marker not in (None,'managed-attempt.json','relay-local-stopped.json','relay-retired.json'):
         raise ValueError('invalid private Relay receipt marker')
     path=base/(marker or ('relay-attempt.json' if initial else 'relay-receipt.json'))
     fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
@@ -284,6 +284,14 @@ class SharedPrivateRelaySession:
             self.agent.stop()
             stopped=True
             self.local_stopped=True
+            if self.managed:
+                # This receipt is written only by the owner that stopped the
+                # exact child and verified material cleanup. A cold process
+                # must never reconstruct this assertion from a PID or age.
+                _store_relay_receipt(self.agent.workspace,
+                    {'state':'LOCAL_STOPPED','reserve_started':self.reserve_started,
+                     'lease_id':self.lease.get('lease_id') if self.lease else None},
+                    marker='relay-local-stopped.json')
         finally:
             try:
                 if self.lease is not None:
@@ -434,39 +442,176 @@ class ManagedPrivateRelayLifecycle:
             self._finish()
 
 
-def _managed_relay_history_clear(base):
-    """Reject unfinished managed attempts; do not repair or delete history."""
+def _managed_receipt(path):
+    """Read bounded, exact owner-only attempt evidence; never follow links."""
     import stat
-    if not base.exists():
-        return not base.is_symlink()
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,'rb') as stream:
+        info=os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid()
+                or stat.S_IMODE(info.st_mode)!=0o600 or info.st_nlink!=1
+                or info.st_size>65536):
+            raise ValueError('invalid managed Relay receipt ownership')
+        data=stream.read(65537)
+        if len(data)>65536:
+            raise ValueError('managed Relay receipt exceeds bound')
+    from frp_frontend import _unique_json
+    value=json.loads(data,object_pairs_hook=_unique_json)
+    if not isinstance(value,dict):
+        raise ValueError('invalid managed Relay receipt')
+    return value
+
+
+def _managed_relay_attempts(base):
+    """Enumerate only trusted managed attempt directories."""
+    import stat
+    import re
+    base=Path(base)
+    if not os.path.lexists(base):
+        return
     info=base.lstat()
     if (not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.geteuid()
             or stat.S_IMODE(info.st_mode)!=0o700 or base.resolve(strict=True)!=base):
-        return False
-    for attempt in base.iterdir():
+        raise ValueError('managed Relay history unavailable')
+    for attempt in sorted(base.iterdir()):
         if not attempt.name.startswith('attempt-'):
             continue
         info=attempt.lstat()
-        if (not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.geteuid()
+        if (not re.fullmatch(r'attempt-[0-9a-f]{32}',attempt.name)
+                or not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.geteuid()
                 or stat.S_IMODE(info.st_mode)!=0o700 or attempt.resolve(strict=True)!=attempt):
-            return False
+            raise ValueError('managed Relay attempt ownership unavailable')
         marker=attempt/'managed-attempt.json'
         if not os.path.lexists(marker):
             continue
-        for receipt in (marker,attempt/'relay-retired.json'):
-            try:
-                info=receipt.lstat()
-                if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid()
-                        or stat.S_IMODE(info.st_mode)!=0o600 or info.st_nlink!=1):
-                    return False
-            except OSError:
-                return False
-        try:
-            if json.loads((attempt/'relay-retired.json').read_text())['state']!='RETIRED':
-                return False
-        except (OSError,ValueError,KeyError,TypeError):
-            return False
-    return True
+        intent=_managed_receipt(marker)
+        if (set(intent)!={'state','server_epoch','plan_digest'} or intent['state']!='ATTEMPT'
+                or not isinstance(intent['server_epoch'],str) or not intent['server_epoch']
+                or not isinstance(intent['plan_digest'],str)
+                or not re.fullmatch(r'[0-9a-f]{64}',intent['plan_digest'])):
+            raise ValueError('managed Relay attempt identity invalid')
+        retired=attempt/'relay-retired.json'
+        if os.path.lexists(retired):
+            receipt=_managed_receipt(retired)
+            if (set(receipt)!={'state','lease_id'} or receipt['state']!='RETIRED'
+                    or receipt['lease_id'] is not None and (
+                        not isinstance(receipt['lease_id'],str)
+                        or not re.fullmatch(r'[0-9a-f]{32}',receipt['lease_id']))):
+                raise ValueError('managed Relay retirement identity invalid')
+            continue
+        yield attempt,intent
+
+
+def _managed_relay_history_clear(base):
+    try:
+        return not list(_managed_relay_attempts(base))
+    except (OSError,ValueError,TypeError,KeyError):
+        return False
+
+
+def reconcile_stopped_managed_relay(root,base):
+    """Reconcile only durable local-stop evidence, under all owner barriers.
+
+    A lost reservation reply cannot identify a lease to revoke. An empty
+    inventory alone cannot fence a delayed reservation request. Keep that
+    attempt unresolved; never replay reservation or revoke an unrelated lease.
+    A known receipt permits exact, idempotent revocation.
+    No material, PID, or historical marker is deleted.
+    """
+    import drlink_mgmt_sync as mgmt
+    import re
+    pending=list(_managed_relay_attempts(base))
+    if not pending:
+        return {'state':'CLEAR','remaining':0}
+    # Managed operation serializes attempts. Multiple unfinished attempts
+    # indicate an inconsistent history, not a recoverable normal state.
+    if len(pending)!=1:
+        return {'state':'RECOVERY_REQUIRED','remaining':len(pending)}
+    attempt,intent=pending[0]
+    try:
+        stopped=_managed_receipt(attempt/'relay-local-stopped.json')
+        if (set(stopped)!={'state','reserve_started','lease_id'}
+                or stopped['state']!='LOCAL_STOPPED' or type(stopped['reserve_started']) is not bool
+                or stopped['lease_id'] is not None and (
+                    not isinstance(stopped['lease_id'],str)
+                    or not re.fullmatch(r'[0-9a-f]{32}',stopped['lease_id']))
+                or not stopped['reserve_started'] and stopped['lease_id'] is not None):
+            raise ValueError('invalid local stop receipt')
+        # stop() must have removed all owned material. Unknown residual files
+        # remain for explicit recovery, never delete or inspect their contents.
+        allowed={'managed-attempt.json','relay-attempt.json','relay-receipt.json',
+                 'relay-local-stopped.json'}
+        if any(path.name not in allowed for path in attempt.iterdir()):
+            raise ValueError('managed Relay material absence unconfirmed')
+        lease=None
+        if not stopped['reserve_started'] and os.path.lexists(attempt/'relay-receipt.json'):
+            raise ValueError('unexpected reservation receipt')
+        if stopped['reserve_started']:
+            prior=_managed_receipt(attempt/'relay-attempt.json')
+            if (prior.get('protocol_version')!=2 or prior.get('managed_lifecycle') is not True
+                    or prior.get('state')!='REVIEWED_INTENT' or prior.get('retained_lease') is not None
+                    or prior.get('server_epoch')!=intent['server_epoch']
+                    or prior.get('plan_digest')!=intent['plan_digest']):
+                raise ValueError('managed Relay original review invalid')
+            if stopped['lease_id'] is not None:
+                lease=_managed_receipt(attempt/'relay-receipt.json')
+                fields=('lease_id','owner_id','server_epoch','scope_digest','expires_at')
+                if (lease.get('lease_id')!=stopped['lease_id']
+                        or lease.get('owner_id')!=prior.get('owner_id')
+                        or lease.get('server_epoch')!=intent['server_epoch']):
+                    raise ValueError('managed Relay retained receipt mismatch')
+                lease={k:lease[k] for k in fields}
+            else:
+                # No exact reservation acknowledgement: even a subsequent
+                # empty snapshot cannot prove an older request won't arrive.
+                return {'state':'AMBIGUOUS_RESERVATION','remaining':1}
+            if (not isinstance(lease['owner_id'],str)
+                    or not re.fullmatch(r'[0-9a-f]{32}',lease['owner_id'])
+                    or not isinstance(lease['scope_digest'],str)
+                    or not re.fullmatch(r'[0-9a-f]{64}',lease['scope_digest'])
+                    or type(lease['expires_at']) is not int or lease['expires_at']<=0):
+                raise ValueError('invalid retained lease receipt')
+            review=mgmt.request_private_web_relay_review(root=root,managed=True)
+            if (review.get('managed_lifecycle') is not True
+                    or review['owner_id']!=prior.get('owner_id')
+                    or review['server_epoch']!=intent['server_epoch']):
+                raise ValueError('managed Relay recovery authority changed')
+            retained=review['retained_lease']
+            if retained is not None:
+                if lease is None or retained!=lease:
+                    return {'state':'RECOVERY_REQUIRED','remaining':1}
+                mgmt.request_private_web_relay_lease_action(root=root,lease=lease,action='revoke')
+                # Revocation is not release. A subsequent signed inventory
+                # must confirm absence before writing retirement completion.
+                review=mgmt.request_private_web_relay_review(root=root,managed=True)
+                if (review.get('managed_lifecycle') is not True
+                        or review['owner_id']!=prior.get('owner_id')
+                        or review['server_epoch']!=intent['server_epoch']
+                        or review['retained_lease'] is not None):
+                    return {'state':'WAITING_SERVER_RETIREMENT','remaining':1}
+        _store_relay_receipt(attempt,{'state':'RETIRED','lease_id':stopped['lease_id']},
+                             marker='relay-retired.json')
+        return {'state':'CLEAR','remaining':0}
+    except (OSError,ValueError,TypeError,KeyError,mgmt.MgmtSyncError):
+        return {'state':'RECOVERY_REQUIRED','remaining':1}
+
+
+def installed_managed_relay_recover():
+    """Explicit recovery; never starts a child, removes files or changes policy."""
+    import sys
+    from drlink_frpc_supervisor import PrivateWebRelayAgent
+    from drlink_mgmt_sync import agent_management_transport
+    from drlink_v24_runtime import _client_state_path
+    state=_client_state_path('/')
+    if sys.platform!='linux' or os.geteuid()!=0 or state!=Path('/etc/frp/client-state.json'):
+        raise ValueError('managed Relay requires canonical Agent state')
+    with ExitStack() as locks:
+        for name in ('client-private-relay-owner.lock','client-software-upgrade.lock','client-synchronize.lock'):
+            locks.enter_context(_relay_lock(state.with_name(name)))
+        if _relay_pending(state):
+            return {'state':'RECOVERY_REQUIRED','remaining':None}
+        with agent_management_transport():
+            return reconcile_stopped_managed_relay('/',PrivateWebRelayAgent.INSTALLED_WORKSPACE)
 
 
 def installed_managed_relay_start():
@@ -679,6 +824,7 @@ def main(argv=None) -> int:
     once_cmd = sub.add_parser("once")
     disconnect_cmd = sub.add_parser("disconnect")
     intent_cmd = sub.add_parser("set-intent")
+    sub.add_parser("private-relay-recover",help=argparse.SUPPRESS)
     relay_cmd = sub.add_parser("private-relay")
     relay_cmd.add_argument("--root",required=True)
     relay_cmd.add_argument("--workspace",required=True)
@@ -693,6 +839,14 @@ def main(argv=None) -> int:
         item.add_argument("--root", default=None)
     intent_cmd.add_argument("intent", choices=sorted(VALID_INTENTS))
     args = parser.parse_args(argv)
+    if args.command == "private-relay-recover":
+        try:
+            result=installed_managed_relay_recover()
+        except Exception:
+            print("Private Relay recovery unavailable.",file=__import__('sys').stderr)
+            return 1
+        print(json.dumps(result,sort_keys=True))
+        return 0 if result["state"]=="CLEAR" else 1
     if args.command == "private-relay":
         if not (args.retire_only or args.review_only) and (not args.epoch or not args.digest):
             parser.error("private-relay requires the explicitly reviewed epoch and digest")
