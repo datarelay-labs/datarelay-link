@@ -212,6 +212,7 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
         generation.reload_pending=False
         generation.verified_generation=None
         owner=mock.Mock()
+        owner.supervisor._lock=threading.RLock()
         owner.generation=generation
         owner.supervisor._allocator=self.allocator
         owner.supervisor._plane.root=str(root)
@@ -220,7 +221,10 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
         owner.sha256="a"*64
         owner.reconcile_lifecycle.return_value={"state":"RECONCILED"}
         def dispatch(method,path,headers,body,**kwargs):
-            self.assertEqual((method,path,body),("POST","/v1/web-relay/status",b"{}"))
+            self.assertEqual((method,body),("POST",b"{}"))
+            self.assertIn(path,("/v1/web-relay/status","/v1/web-relay/review"))
+            if path.endswith("/review"):
+                self.assertTrue(owner.blocked)
             self.assertTrue(kwargs["transport_check"]())
             self.assertIs(kwargs["verifier"].allocator,self.allocator)
             self.assertIs(kwargs["shared_frontend"],owner)
@@ -230,11 +234,11 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
                                              native_source_observer=observer)
         thread=threading.Thread(target=server.serve_forever,kwargs={"poll_interval":.02})
         thread.start()
-        def request():
+        def request(path="/v1/web-relay/status"):
             conn=http.client.HTTPSConnection("127.0.0.1",server.server_address[1],
                                              context=trust,timeout=5)
             try:
-                conn.request("POST","/v1/web-relay/status",body=b"{}",
+                conn.request("POST",path,body=b"{}",
                              headers={"Content-Type":"application/json"})
                 response=conn.getresponse()
                 return response.status,json.loads(response.read())
@@ -249,6 +253,22 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
             server.attach_native_relay_owner(owner)
             self.assertEqual(request(),(200,{"state":"fixture","activation":"NOT_ACTIVE"}))
             owner.supervisor.handle_private_management.assert_called_once()
+            # Recovery refuses reserve/material but retains signed review,
+            # status and revoke so an owner can locate its retained lease.
+            owner.reconcile_lifecycle.return_value={"state":"RECOVERY_REQUIRED"}
+            server._reconcile_native_relay()
+            self.assertTrue(server._relay_recovery_required)
+            self.assertTrue(owner.blocked)
+            for path in ("session","material"):
+                self.assertEqual(request("/v1/web-relay/"+path)[0],503)
+            owner.supervisor.handle_private_management.assert_called_once()
+            self.assertEqual(request("/v1/web-relay/review")[0],200)
+            self.assertEqual(request()[0],200)
+            owner.supervisor.handle_private_management.reset_mock()
+            with owner.supervisor._lock:
+                server.native_relay_closing=True
+            self.assertEqual(request()[0],503)
+            owner.supervisor.handle_private_management.assert_not_called()
             with self.assertRaisesRegex(ValueError,"verified isolated"):
                 server.attach_native_relay_owner(owner)
         finally:

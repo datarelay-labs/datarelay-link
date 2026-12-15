@@ -1573,6 +1573,23 @@ spec:
         self.assertIn("ACME account material removed", out.getvalue())
 
 
+class TestInstalledFrontendReloadAuthority(unittest.TestCase):
+    def test_installed_reload_uses_service_even_if_pid_file_exists(self):
+        with mock.patch.object(mcp_tls.subprocess,'run') as run, mock.patch.object(mcp_tls.os,'kill') as kill:
+            mcp_tls.reload_frontend('/')
+        self.assertEqual(run.call_args.args[0],
+                         ['systemctl','reload','drlink-frontend.service'])
+        self.assertTrue(run.call_args.kwargs['check'])
+        kill.assert_not_called()
+
+    def test_installed_service_failure_does_not_fall_back_to_raw_pid(self):
+        with mock.patch.object(mcp_tls.subprocess,'run',side_effect=OSError('unavailable')), mock.patch.object(mcp_tls.os,'kill') as kill:
+            with self.assertRaises(mcp_tls.McpTlsError) as error:
+                mcp_tls.reload_frontend('/')
+        self.assertEqual(error.exception.failure_class,'PROXY_RELOAD_FAILED')
+        kill.assert_not_called()
+
+
 class TestNativeSystemdFrontendIdentity(unittest.TestCase):
     def setUp(self):
         self.owner=mcp_tls.NativeSystemdFrontendIdentity

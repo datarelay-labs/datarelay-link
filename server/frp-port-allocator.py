@@ -5491,6 +5491,8 @@ def make_handler(allocator,*,native_source_observer=None):
                             self.send_json(404, {'error':'not found'})
                             return
                         if (self.server.native_relay_closing or
+                                (self.server._relay_recovery_required and path in (
+                                    '/v1/web-relay/session','/v1/web-relay/material')) or
                                 Path(RP.root_from_cfg(allocator.cfg) or '/').resolve()!=native_source_observer.root):
                             self.send_json(503, {'error':'private relay lifecycle unavailable'},close=True)
                             return
@@ -5500,11 +5502,21 @@ def make_handler(allocator,*,native_source_observer=None):
                                     and self.request.context is self.server.ssl_context
                                     and self.request.version() is not None)
                         from frp_infrastructure_ports import web_relay_port_pool
-                        handled=native_relay_owner.supervisor.handle_private_management(
-                            'POST',path,self.headers,body,
-                            verifier=MGMT_SYNC.AllocatorMgmtVerifier(allocator),
-                            private_ports=sorted(web_relay_port_pool(allocator.cfg)),
-                            transport_check=transport_check,shared_frontend=native_relay_owner)
+                        # Serialize with the same owner lock used by reconciliation
+                        # and shutdown. Recheck at the mutation boundary, not only
+                        # before waiting for a busy supervisor.
+                        with native_relay_owner.supervisor._lock:
+                            if (self.server.native_relay_closing or
+                                    self.server.native_relay_owner is not native_relay_owner or
+                                    (self.server._relay_recovery_required and path in (
+                                        '/v1/web-relay/session','/v1/web-relay/material'))):
+                                handled=(503,{'error':'private relay lifecycle unavailable'})
+                            else:
+                                handled=native_relay_owner.supervisor.handle_private_management(
+                                    'POST',path,self.headers,body,
+                                    verifier=MGMT_SYNC.AllocatorMgmtVerifier(allocator),
+                                    private_ports=sorted(web_relay_port_pool(allocator.cfg)),
+                                    transport_check=transport_check,shared_frontend=native_relay_owner)
                         if handled is None:
                             raise ValueError('private relay dispatch unavailable')
                         self.send_json(handled[0],handled[1],close=True)
@@ -5820,17 +5832,22 @@ def make_allocator_server(allocator, host, port, context,*,native_source_observe
 
         def _reconcile_native_relay(self):
             owner=self.native_relay_owner
-            try:
-                result=owner.reconcile_lifecycle()
-                if result.get('state')=='RECOVERY_REQUIRED':
+            with owner.supervisor._lock:
+                if self.native_relay_closing:
+                    return
+                try:
+                    result=owner.reconcile_lifecycle()
+                    if result.get('state')=='RECOVERY_REQUIRED':
+                        self._relay_recovery_required=True
+                        owner.blocked=True
+                        owner.retire_ingress()
+                except Exception:
+                    # Publish the recovery fence before releasing the dispatch
+                    # lock. Keep durable records and prohibit new admission.
                     self._relay_recovery_required=True
-            except Exception:
-                # Do not retry an ambiguous frontend transition as a new
-                # admission. Retain the generation/lease recovery records.
-                self._relay_recovery_required=True
-                owner.blocked=True
-                owner.retire_ingress()
-                print('WARNING: native relay reconciliation requires recovery',flush=True)
+                    owner.blocked=True
+                    owner.retire_ingress()
+                    print('WARNING: native relay reconciliation requires recovery',flush=True)
 
         def service_actions(self):
             if self.idle_probe_reader is not None:

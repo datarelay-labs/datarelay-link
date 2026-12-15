@@ -1892,27 +1892,33 @@ def issue_private_ca_certificate(root, *, hostname: str, pki_dir: Optional[str |
 # ---------------------------------------------------------------------------
 
 def reload_frontend(root: Optional[str | Path] = None) -> None:
-    """Graceful nginx reload when a live frontend is present."""
-    base = _root(root)
+    """Reload through the existing installed service owner, never a live PID file.
+
+    Ordinary certificate lifecycle keeps support for older systemd/kernel
+    versions. Reviewed relay generations use their stricter exact-owner
+    reload and route proof, not this ordinary certificate reload.
+    """
+    base = _root(root).resolve()
+    if base == Path('/'):
+        try:
+            subprocess.run(
+                ["systemctl", "reload", NativeSystemdFrontendIdentity.UNIT],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=15,
+            )
+        except Exception as exc:
+            raise McpTlsError('frontend reload failed', failure_class='PROXY_RELOAD_FAILED') from exc
+        return
+    # Preserve the existing isolated native fixture contract.
     pid_path = base / "run" / "drlink" / "frontend" / "nginx.pid"
     if not pid_path.is_file():
-        # Unit may manage PID; try systemctl when not under test root.
-        if str(base) in ("/", ""):
-            try:
-                subprocess.run(
-                    ["systemctl", "reload", "drlink-frontend.service"],
-                    check=True,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=15,
-                )
-            except Exception as exc:
-                raise McpTlsError('frontend reload failed', failure_class='PROXY_RELOAD_FAILED') from exc
-        elif (base / 'etc/drlink/frontend.conf').is_file():
+        if (base / 'etc/drlink/frontend.conf').is_file():
             raise McpTlsError('installed frontend PID is missing', failure_class='PROXY_RELOAD_FAILED')
         return
     try:
         pid = int(pid_path.read_text(encoding="utf-8").strip())
+        if pid <= 1:
+            raise ValueError("invalid frontend PID")
     except Exception as exc:
         raise McpTlsError("frontend PID is unreadable", failure_class="PROXY_RELOAD_FAILED") from exc
     try:
