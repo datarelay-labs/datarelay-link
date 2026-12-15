@@ -226,6 +226,22 @@ def _frontend_http_user() -> str:
     """
     import pwd
 
+    # The exact installed service owner is available on modern Linux. A
+    # failed observation is not a reason to fall back to an unverified PID.
+    # Keep the pre-existing compatibility path only for older Python/OS
+    # versions without pidfd support; it is not native Relay qualification.
+    if sys.platform=='linux' and hasattr(os,'pidfd_open'):
+        owner=None
+        try:
+            owner=NativeSystemdFrontendIdentity()
+            uid=owner.worker_uid()
+            return pwd.getpwuid(uid).pw_name
+        except (OSError,ValueError,KeyError,subprocess.SubprocessError):
+            return ""
+        finally:
+            if owner is not None:
+                owner.close()
+
     try:
         master = subprocess.run(
             ["systemctl", "show", "drlink-frontend.service",
@@ -2023,6 +2039,20 @@ def _validate_frontend_candidate(path,rendered):
         Path(candidate).unlink()
 
 
+def _ordinary_frontend_bytes(base,path):
+    """Reject retained Relay ownership before an ordinary frontend write."""
+    if (_private_relay_frontend_journal_path(base).exists() or _private_relay_frontend_journal_path(base).is_symlink()
+            or _web_resource_record_path(base).exists() or _web_resource_record_path(base).is_symlink()):
+        raise McpTlsError('private relay frontend recovery required',failure_class='PROXY_CONFIG_INVALID')
+    if path.is_symlink() or not path.is_file():
+        raise McpTlsError('frontend configuration ownership unavailable',failure_class='PROXY_CONFIG_INVALID')
+    raw=path.read_bytes()
+    if _PRIVATE_RELAY_FRONTEND_MARKER in raw or _PRIVATE_WEB_FRONTEND_MARKER in raw:
+        raise McpTlsError('private relay frontend transition owns this mapping',
+                          failure_class='PROXY_CONFIG_INVALID')
+    return raw
+
+
 def refresh_frontend_config(root, *, enabled: bool = True,
                             acme_challenge_hostname: Optional[str] = None) -> Optional[dict]:
     """Converge the installed derived frontend using the canonical renderer.
@@ -2037,22 +2067,15 @@ def refresh_frontend_config(root, *, enabled: bool = True,
         if base == Path('/'):
             raise McpTlsError('installed single-443 frontend configuration is missing', failure_class='PROXY_CONFIG_INVALID')
         return None
-    old = path.read_bytes()
-    if (_private_relay_frontend_journal_path(base).exists() or _private_relay_frontend_journal_path(base).is_symlink()
-            or _web_resource_record_path(base).exists() or _web_resource_record_path(base).is_symlink()):
-        raise McpTlsError('private relay frontend recovery required',failure_class='PROXY_CONFIG_INVALID')
-    if (_PRIVATE_RELAY_FRONTEND_MARKER in old or _PRIVATE_WEB_FRONTEND_MARKER in old):
-        # Ordinary certificate/ACME regeneration cannot silently remove an
-        # owned mapping. The relay lifecycle must retire it first.
-        raise McpTlsError('private relay frontend transition owns this mapping',
-                          failure_class='PROXY_CONFIG_INVALID')
+    old = _ordinary_frontend_bytes(base,path)
     rendered,port = _render_current_frontend_config(base,enabled=enabled,
         acme_challenge_hostname=acme_challenge_hostname)
     _validate_frontend_candidate(path,rendered)
-    if path.read_bytes()!=old:
+    if _ordinary_frontend_bytes(base,path)!=old:
         raise McpTlsError('frontend configuration changed during review',failure_class='PROXY_CONFIG_INVALID')
-    _write_public_file(path,rendered,0o600)
-    return {'path':path,'previous':old,'port':port}
+    candidate=rendered.encode('utf-8')
+    _write_public_file(path,candidate,0o600)
+    return {'path':path,'previous':old,'candidate':candidate,'port':port}
 
 
 
@@ -3543,6 +3566,29 @@ class NativeSystemdFrontendIdentity:
             raise ValueError('installed frontend generation changed during worker observation')
         return workers
 
+    def worker_uid(self):
+        """One stable non-root effective identity across the owned workers."""
+        workers=self.workers()
+        if not workers:
+            raise ValueError('installed frontend has no workers')
+        uids=set()
+        for pid,start in workers:
+            from drlink_frpc_supervisor import process_start
+            if process_start(pid)!=start:
+                raise ValueError('installed frontend worker changed')
+            rows=[line.split()[1:] for line in
+                  (Path('/proc')/str(pid)/'status').read_text().splitlines()
+                  if line.startswith('Uid:')]
+            if len(rows)!=1 or len(rows[0])!=4:
+                raise ValueError('installed frontend worker identity unavailable')
+            values={int(value) for value in rows[0]}
+            if len(values)!=1 or 0 in values:
+                raise ValueError('installed frontend worker identity ambiguous')
+            uids.update(values)
+        if len(uids)!=1 or self.workers()!=workers:
+            raise ValueError('installed frontend worker generation changed')
+        return next(iter(uids))
+
     def close(self):
         if self.pidfd is not None:
             os.close(self.pidfd)
@@ -4182,21 +4228,39 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
         return result
 
 
-def restore_acme_http01_frontend(root, snapshot: Optional[dict], *, reload: bool = True) -> None:
-    """Roll back a temporary HTTP-01 nginx route; never touch TLS key material."""
+def _assert_ordinary_frontend_candidate(root,snapshot):
+    base=_root(root)
+    path=base/'etc/drlink/frontend.conf'
+    if (Path(snapshot['path'])!=path or
+            _ordinary_frontend_bytes(base,path)!=snapshot['candidate']):
+        raise McpTlsError('frontend candidate ownership changed',
+                          failure_class='PROXY_CONFIG_INVALID')
+    return path
+
+
+def _restore_ordinary_frontend(root,snapshot,*,reload):
+    """Compensate only the exact candidate written by this operation.
+
+    An unrelated writer or a retained relay transition owns its own bytes.
+    Never restore an earlier snapshot over that generation or signal it.
+    """
     if not snapshot:
         return
-    if (_private_relay_frontend_journal_path(_root(root)).exists()
-            or _private_relay_frontend_journal_path(_root(root)).is_symlink()
-            or _web_resource_record_path(_root(root)).exists()
-            or _web_resource_record_path(_root(root)).is_symlink()
-            or any(marker in Path(snapshot['path']).read_bytes()
-                   for marker in (_PRIVATE_RELAY_FRONTEND_MARKER,_PRIVATE_WEB_FRONTEND_MARKER))):
-        raise McpTlsError('private relay frontend transition owns this mapping',
-                          failure_class='PROXY_CONFIG_INVALID')
-    _write_public_file(snapshot['path'], snapshot['previous'], 0o600)
-    if reload:
-        reload_frontend(root)
+    try:
+        path=_assert_ordinary_frontend_candidate(root,snapshot)
+        _write_public_file(path,snapshot['previous'],0o600)
+        if reload:
+            if _ordinary_frontend_bytes(_root(root),path)!=snapshot['previous']:
+                raise ValueError('restored frontend ownership changed')
+            reload_frontend(root)
+    except (OSError,ValueError,KeyError,McpTlsError) as exc:
+        raise McpTlsError('frontend rollback unconfirmed',
+                          failure_class='PROXY_ROLLBACK_FAILED') from exc
+
+
+def restore_acme_http01_frontend(root, snapshot: Optional[dict], *, reload: bool = True) -> None:
+    """Roll back only our temporary HTTP-01 route; never touch TLS keys."""
+    _restore_ordinary_frontend(root,snapshot,reload=reload)
 
 
 def prepare_acme_http01_frontend(root, hostname: str, *, reload: bool = True) -> Optional[dict]:
@@ -4211,7 +4275,9 @@ def prepare_acme_http01_frontend(root, hostname: str, *, reload: bool = True) ->
     snapshot = refresh_frontend_config(root, acme_challenge_hostname=host)
     try:
         if reload and snapshot:
+            _assert_ordinary_frontend_candidate(root,snapshot)
             reload_frontend(root)
+            _assert_ordinary_frontend_candidate(root,snapshot)
     except Exception:
         if snapshot:
             restore_acme_http01_frontend(root, snapshot, reload=reload)
@@ -4411,6 +4477,11 @@ def activate_material(plane, root, meta: dict, *, reload: bool = True, health_po
     _validate_agent_tls_roles(root, host, mode)
 
     def _do():
+        # Refuse an already owned Relay mapping before changing even
+        # staged/active material. Recheck the same guard at frontend write.
+        frontend_path = _root(root) / 'etc/drlink/frontend.conf'
+        if frontend_path.exists() or frontend_path.is_symlink():
+            _ordinary_frontend_bytes(_root(root),frontend_path)
         fullchain = meta["fullchain_pem"]
         key_pem = meta["key_pem"]
         _stage_material(root, fullchain, key_pem, meta)
@@ -4428,16 +4499,18 @@ def activate_material(plane, root, meta: dict, *, reload: bool = True, health_po
         # Snapshot whether we had a prior valid cert
         prior = read_active_material(root)
         frontend_snapshot = None
-        frontend_path = _root(root) / 'etc/drlink/frontend.conf'
-        if frontend_path.is_file():
-            frontend_snapshot = {'path': frontend_path, 'previous': frontend_path.read_bytes()}
+        reload_attempted=False
         try:
             _activate_staged(root)
             frontend_snapshot = refresh_frontend_config(root)
             if reload:
+                if frontend_snapshot:
+                    _assert_ordinary_frontend_candidate(root,frontend_snapshot)
+                reload_attempted=True
                 reload_frontend(root)
                 if frontend_snapshot:
                     verify_active_frontend_certificate(root, host, frontend_snapshot['port'], meta['fingerprint_sha256'])
+                    _assert_ordinary_frontend_candidate(root,frontend_snapshot)
             if health_port:
                 ca = health_ca
                 if mode == MODE_PRIVATE_CA and not ca:
@@ -4449,21 +4522,25 @@ def activate_material(plane, root, meta: dict, *, reload: bool = True, health_po
                         failure_class=health.get("failure_class") or "HTTPS_HEALTH_FAILED",
                     )
         except Exception as exc:
-            if prior:
-                restore_previous_on_failure(root)
-            else:
-                for child in active_dir(root).iterdir():
-                    if child.is_file():
-                        child.unlink()
-            if frontend_snapshot:
-                _write_public_file(frontend_snapshot['path'], frontend_snapshot['previous'], 0o600)
-            if reload:
-                try:
+            try:
+                if prior:
+                    if not restore_previous_on_failure(root):
+                        raise ValueError('previous certificate unavailable')
+                else:
+                    for child in active_dir(root).iterdir():
+                        if child.is_file():
+                            child.unlink()
+                if frontend_snapshot:
+                    _restore_ordinary_frontend(root,frontend_snapshot,reload=reload_attempted)
+                elif reload_attempted:
+                    # No owned frontend candidate: never reload an unknown
+                    # installed mapping during compensation.
+                    if frontend_path.exists() or frontend_path.is_symlink():
+                        raise ValueError('frontend rollback ownership unavailable')
                     reload_frontend(root)
-                except Exception as reload_exc:
-                    _LOG.warning("Frontend reload after failed TLS activation also failed (%s)",
-                                 type(reload_exc).__name__)
-                    pass
+            except Exception as rollback_exc:
+                raise McpTlsError('TLS activation failed and rollback is unconfirmed',
+                                  failure_class='PROXY_ROLLBACK_FAILED') from rollback_exc
             if isinstance(exc, McpTlsError):
                 raise
             raise McpTlsError(str(exc), failure_class="ACTIVATION_FAILED") from exc
@@ -4780,13 +4857,14 @@ def clear_tls(plane, root=None, *, purge_secrets: bool = False) -> dict:
         frontend_snapshot = refresh_frontend_config(root, enabled=False)
         try:
             if frontend_snapshot:
+                _assert_ordinary_frontend_candidate(root,frontend_snapshot)
                 reload_frontend(root)
+                _assert_ordinary_frontend_candidate(root,frontend_snapshot)
             state = default_state()
             save_state(plane, state)
         except Exception:
             if frontend_snapshot:
-                _write_public_file(frontend_snapshot['path'], frontend_snapshot['previous'], 0o600)
-                reload_frontend(root)
+                _restore_ordinary_frontend(root,frontend_snapshot,reload=True)
             raise
         if purge_secrets:
             tree = tls_tree(root)

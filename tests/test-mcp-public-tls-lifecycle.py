@@ -1096,7 +1096,8 @@ spec:
         # frontend configured without a user directive ran as 'nobody'.
         master = subprocess.CompletedProcess([], 0, stdout="2412264\\n".replace("\\n", "\n"))
         worker = subprocess.CompletedProcess([], 0, stdout="65534\\n".replace("\\n", "\n"))
-        with (mock.patch.object(mcp_tls.subprocess, "run", side_effect=[master, worker]) as runner,
+        with (mock.patch.object(mcp_tls.sys, "platform", "legacy-test"),
+              mock.patch.object(mcp_tls.subprocess, "run", side_effect=[master, worker]) as runner,
               mock.patch("pwd.getpwuid", return_value=type("User", (), {"pw_name": "nobody"})())):
             self.assertEqual(mcp_tls._frontend_http_user(), "nobody")
             self.assertEqual(runner.call_count, 2)
@@ -1108,11 +1109,81 @@ spec:
             ])
 
     def test_http01_unknown_worker_does_not_guess_www_data(self):
-        with mock.patch.object(
+        with mock.patch.object(mcp_tls.sys,"platform","legacy-test"), mock.patch.object(
             mcp_tls.subprocess, "run",
             return_value=subprocess.CompletedProcess([], 0, stdout="0\\n".replace("\\n", "\n")),
         ):
             self.assertEqual(mcp_tls._frontend_http_user(), "")
+
+    def test_http01_modern_owner_failure_never_falls_back_to_ps(self):
+        with mock.patch.object(mcp_tls.sys,'platform','linux'), \
+                mock.patch.object(mcp_tls.os,'pidfd_open',create=True), \
+                mock.patch.object(mcp_tls,'NativeSystemdFrontendIdentity',side_effect=ValueError('unit changed')), \
+                mock.patch.object(mcp_tls.subprocess,'run') as legacy:
+            self.assertEqual(mcp_tls._frontend_http_user(),'')
+            legacy.assert_not_called()
+
+    def test_http01_modern_owner_uses_verified_worker_and_closes_receipt(self):
+        with mock.patch.object(mcp_tls.sys,'platform','linux'), \
+                mock.patch.object(mcp_tls.os,'pidfd_open',create=True), \
+                mock.patch.object(mcp_tls,'NativeSystemdFrontendIdentity') as identity, \
+                mock.patch('pwd.getpwuid',return_value=type('User',(),{'pw_name':'nobody'})()) as lookup:
+            owner=identity.return_value
+            owner.worker_uid.return_value=65534
+            self.assertEqual(mcp_tls._frontend_http_user(),'nobody')
+            lookup.assert_called_once_with(65534)
+            owner.close.assert_called_once_with()
+
+    def test_ordinary_frontend_rollback_never_overwrites_foreign_generation(self):
+        base=Path(self.tmp)
+        path=base/'etc/drlink/frontend.conf'
+        path.write_bytes(b'prior')
+        with mock.patch.object(mcp_tls,'_render_current_frontend_config',return_value=('candidate',443)), \
+                mock.patch.object(mcp_tls,'_validate_frontend_candidate'):
+            snapshot=mcp_tls.refresh_frontend_config(base)
+        self.assertEqual(snapshot['candidate'],b'candidate')
+        path.write_bytes(b'foreign')
+        with mock.patch.object(mcp_tls,'reload_frontend') as reload:
+            with self.assertRaises(mcp_tls.McpTlsError) as error:
+                mcp_tls.restore_acme_http01_frontend(base,snapshot)
+            self.assertEqual(error.exception.failure_class,'PROXY_ROLLBACK_FAILED')
+            reload.assert_not_called()
+        self.assertEqual(path.read_bytes(),b'foreign')
+
+    def test_activation_refuses_relay_owner_before_material_staging(self):
+        host='mcp.example.test'
+        base=Path(self.tmp)
+        path=base/'etc/drlink/frontend.conf'
+        path.write_bytes(mcp_tls._PRIVATE_RELAY_FRONTEND_MARKER+b'a'*64+b'\n')
+        with mock.patch.object(mcp_tls,'_validate_agent_tls_roles'), \
+                mock.patch.object(mcp_tls,'_stage_material') as stage, \
+                mock.patch.object(mcp_tls,'reload_frontend') as reload:
+            with self.assertRaisesRegex(mcp_tls.McpTlsError,'owns this mapping'):
+                mcp_tls.activate_material(self.plane,base,{'hostname':host,'mode':mcp_tls.MODE_PRIVATE_CA})
+            stage.assert_not_called()
+            reload.assert_not_called()
+        self.assertEqual(path.read_bytes(),mcp_tls._PRIVATE_RELAY_FRONTEND_MARKER+b'a'*64+b'\n')
+
+    def test_activation_failed_refresh_does_not_restore_unowned_config(self):
+        host='mcp.example.test'
+        base=Path(self.tmp)
+        path=base/'etc/drlink/frontend.conf'
+        path.write_bytes(b'prior')
+        cert,key=_synth_leaf(host)
+        meta=mcp_tls.validate_cert_key_pair(cert,key,hostname=host)
+        meta.update(mode=mcp_tls.MODE_USER_CERTIFICATE,hostname=host,fullchain_pem=cert,key_pem=key)
+        def failed_refresh(*args,**kwargs):
+            path.write_bytes(b'foreign')
+            raise mcp_tls.McpTlsError('injected changed frontend',failure_class='PROXY_CONFIG_INVALID')
+        with mock.patch.object(mcp_tls,'_validate_agent_tls_roles'), \
+                mock.patch.object(mcp_tls,'refresh_frontend_config',side_effect=failed_refresh), \
+                mock.patch.object(mcp_tls,'reload_frontend') as reload:
+            with self.assertRaises(mcp_tls.McpTlsError) as error:
+                mcp_tls.activate_material(self.plane,base,meta)
+            self.assertEqual(error.exception.failure_class,'PROXY_CONFIG_INVALID')
+            reload.assert_not_called()
+        self.assertEqual(path.read_bytes(),b'foreign')
+        self.assertIsNone(mcp_tls.read_active_material(base))
 
     def test_acme_account_conflict_reuses_existing_registration(self):
         host = "mcp.example.test"
