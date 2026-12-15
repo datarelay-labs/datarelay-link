@@ -623,6 +623,37 @@ class HsiServiceHostnames(unittest.TestCase):
         registry["clients"][OWNER_B]=dict(identity)
         with self.assertRaisesRegex(ValueError,"shared across owners"):
             frp_frontend.review_authenticated_web_relay_scope(self.plane,auth,plan,**args)
+        del registry["clients"][OWNER_B]
+        # No real socket binding is needed in this deterministic lifecycle test.
+        pool=range(18000,18010)
+        with mock.patch.object(frp_frontend,"_web_relay_port_unoccupied",return_value=True):
+            lease=frp_frontend._allocate_web_relay_lease(self.plane,auth,plan,
+                private_ports=pool,lease_seconds=900)
+            ports=set(frp_frontend._web_relay_scope_ports(lease["scope"]))
+            self.assertEqual(ports,set(range(18000,18005)))
+            self.assertTrue(frp_frontend.web_relay_lease_current(self.plane,allocator,lease))
+            self.assertEqual(frp_frontend.web_relay_leased_ports(self.plane),ports)
+            with self.assertRaisesRegex(ValueError,"already holds"):
+                frp_frontend._allocate_web_relay_lease(self.plane,auth,plan,private_ports=pool,lease_seconds=900)
+            with self.assertRaisesRegex(ControlPlaneError,"private web relay lease"):
+                self.plane.set_published_service(OWNER_B,"legacy-port",public_port=18000)
+            with mock.patch("time.time",return_value=lease["expires_at"]):
+                self.assertFalse(frp_frontend.web_relay_lease_current(self.plane,allocator,lease))
+            self.assertEqual(frp_frontend.web_relay_leased_ports(self.plane),ports)
+            retired=frp_frontend.recover_web_relay_leases(self.plane,allocator)[0]
+            self.assertEqual(retired["phase"],"RETIRING")
+            self.assertFalse(frp_frontend.web_relay_lease_current(self.plane,allocator,lease))
+            with self.assertRaisesRegex(ValueError,"not confirmed"):
+                frp_frontend.release_retired_web_relay_lease(self.plane,allocator,retired,
+                    supervisor_absence=lambda _:False)
+            with mock.patch.object(frp_frontend,"_web_relay_port_unoccupied",return_value=False):
+                with self.assertRaisesRegex(ValueError,"occupied"):
+                    frp_frontend.release_retired_web_relay_lease(self.plane,allocator,retired,
+                        supervisor_absence=lambda _:True)
+            self.assertEqual(frp_frontend.web_relay_leased_ports(self.plane),ports)
+            self.assertEqual(frp_frontend.release_retired_web_relay_lease(self.plane,allocator,retired,
+                supervisor_absence=lambda _:True)["state"],"RELEASED")
+            self.assertEqual(frp_frontend.web_relay_leased_ports(self.plane),set())
         self.assertEqual(self.plane.current_revision(),revision)
         self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM port_reservations").fetchone()[0],0)
 

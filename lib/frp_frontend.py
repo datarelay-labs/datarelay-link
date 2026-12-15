@@ -563,72 +563,108 @@ def review_authenticated_web_relay_scope(plane, auth, plan, *, relay_bindings,
     performs no allocation, credential issuance or activation.
     """
     import drlink_mgmt_sync as mgmt
-    import frp_server_config as server_config
-    from frp_infrastructure_ports import infrastructure_ports, service_port_range, tcp_relay_port_range
     if not isinstance(auth,mgmt.MgmtAuthContext) or auth.allocator is None:
         raise ValueError('relay scope requires authenticated enrolled owner context')
     if plane.conn.in_transaction:
-        raise ValueError('relay scope requires registry lock before SQLite snapshot')
-    owner_id=auth.machine_id
+        raise ValueError('relay scope review requires registry lock before SQLite snapshot')
     with auth.allocator.registry_lock():
         state=auth.allocator.load_registry()
-        clients=state.get('clients')
-        if not isinstance(clients,dict):
-            raise ValueError('relay management identity inventory unavailable')
-        client=clients.get(owner_id)
-        identity=_relay_management_identity(client)
-        if identity!=_relay_management_identity(auth.client):
-            raise ValueError('relay owner enrollment changed after authentication')
-        if any(mid!=owner_id and isinstance(other,dict)
-               and other.get('mgmt_status')=='enrolled'
-               and other.get('mgmt_fingerprint')==client['mgmt_fingerprint']
-               for mid,other in clients.items()):
-            raise ValueError('relay management identity is shared across owners')
         plane.conn.execute('BEGIN')
         try:
-            mgmt._require_managed_host(plane,owner_id)
-            assert_pending_web_ingress_plan_current(plane,plan)
-            cfg=server_config.load_config(Path(plane.root or '/')/'etc/drlink/config.json')
-            forbidden=infrastructure_ports(cfg) | {80,443}
-            for lo,hi in (service_port_range(cfg),tcp_relay_port_range(cfg)):
-                forbidden.update(range(lo,hi+1))
-            forbidden.update(int(row[0]) for row in plane.conn.execute(
-                "SELECT public_port FROM port_reservations WHERE released=0 AND public_port IS NOT NULL"))
-            forbidden.update(_external_reserved_ports(cfg))
-            external=load_external_vhosts(Path(plane.root or '/'))
-            forbidden.update(entry['backend_port'] for entry in external)
-            ports=(control_port,callback_port,inventory_port)
-            if (any(type(x) is not int or not 1024<x<=65535 or x in forbidden for x in ports)
-                    or len(set(ports))!=len(ports)):
-                raise ValueError('relay control/callback/inventory port is reserved or duplicated')
-            forbidden.update(ports)
-            selected=[r for r in plan['routes'] if r['owner_id']==owner_id
-                      and r['state']!='DESIRED_DISABLED']
-            if not selected:
-                raise ValueError('owner has no reviewed enabled web publication')
-            owner_plan={**plan,'routes':selected}
-            owner_plan['digest']=_web_ingress_digest({k:v for k,v in owner_plan.items() if k!='digest'})
-            selected=validate_web_ingress_relay_bindings(owner_plan,relay_bindings,reserved_ports=forbidden)
-            routes={}
-            for route in selected:
-                proxy=route['proxy_name']
-                if proxy in routes or not re.fullmatch(r'[A-Za-z0-9._-]{1,128}',proxy):
-                    raise ValueError('invalid or duplicate canonical relay proxy name')
-                target=route['selector']['destination']
-                routes[proxy]={'publication_id':route['id'],'owner_id':owner_id,
-                    'generation':route['generation'],'server_epoch':plan['server_epoch'],
-                    'proxy_name':proxy,'selector_digest':route['selector_digest'],
-                    'relay_port':relay_bindings[route['id']]['port'],
-                    'target_mode':target['target_mode'],'target_host':target['target_host'],
-                    'target_port':route['selector']['service']['port']}
-            scope={'schema_version':1,'state':'NOT_ACTIVE','owner_id':owner_id,
-                   'enrollment_binding':identity,'server_epoch':plan['server_epoch'],
-                   'plan_digest':plan['digest'],'control_port':control_port,
-                   'callback_port':callback_port,'inventory_port':inventory_port,'routes':routes}
-            scope['digest']=_web_ingress_digest(scope)
-            return scope
+            return _review_web_relay_scope_locked(plane,auth,plan,state=state,
+                relay_bindings=relay_bindings,control_port=control_port,
+                callback_port=callback_port,inventory_port=inventory_port)
         finally:
             plane.conn.execute('ROLLBACK')
+
+
+def _web_relay_forbidden_ports(plane, *, registry=None):
+    import frp_server_config as server_config
+    from frp_infrastructure_ports import infrastructure_ports, service_port_range, tcp_relay_port_range
+    cfg=server_config.load_config(Path(plane.root or '/')/'etc/drlink/config.json')
+    forbidden=infrastructure_ports(cfg) | {80,443}
+    for lo,hi in (service_port_range(cfg),tcp_relay_port_range(cfg)):
+        forbidden.update(range(lo,hi+1))
+    forbidden.update(int(row[0]) for row in plane.conn.execute(
+        "SELECT public_port FROM port_reservations WHERE released=0 AND public_port IS NOT NULL"))
+    forbidden.update(int(row[0]) for row in plane.conn.execute(
+        "SELECT public_port FROM published_services WHERE released=0 AND public_port IS NOT NULL"))
+    forbidden.update(_external_reserved_ports(cfg))
+    if registry is not None:
+        from frp_infrastructure_ports import coerce_port
+        for item in registry.get('reserved') or []:
+            port=coerce_port(item)
+            if port is None:
+                raise ValueError('invalid registry port reservation')
+            forbidden.add(port)
+        for client in registry['clients'].values():
+            if not isinstance(client,dict) or not isinstance(client.get('services',{}),dict):
+                raise ValueError('invalid registry service inventory')
+            for service in client.get('services',{}).values():
+                if not isinstance(service,dict):
+                    raise ValueError('invalid registry service inventory')
+                if service.get('remote_port') is not None:
+                    port=coerce_port(service['remote_port'])
+                    if port is None:
+                        raise ValueError('invalid registry service port')
+                    forbidden.add(port)
+    external=load_external_vhosts(Path(plane.root or '/'))
+    forbidden.update(entry['backend_port'] for entry in external)
+    return forbidden
+
+
+def _review_web_relay_scope_locked(plane,auth,plan,*,state,relay_bindings,
+                                  control_port,callback_port,inventory_port):
+    """Registry lock and SQLite transaction are owned by the caller."""
+    import drlink_mgmt_sync as mgmt
+    if not plane.conn.in_transaction:
+        raise ValueError('relay scope requires an owned SQLite snapshot')
+    owner_id=auth.machine_id
+    clients=state.get('clients')
+    if not isinstance(clients,dict):
+        raise ValueError('relay management identity inventory unavailable')
+    client=clients.get(owner_id)
+    identity=_relay_management_identity(client)
+    if identity!=_relay_management_identity(auth.client):
+        raise ValueError('relay owner enrollment changed after authentication')
+    if any(mid!=owner_id and isinstance(other,dict)
+           and other.get('mgmt_status')=='enrolled'
+           and other.get('mgmt_fingerprint')==client['mgmt_fingerprint']
+           for mid,other in clients.items()):
+        raise ValueError('relay management identity is shared across owners')
+    mgmt._require_managed_host(plane,owner_id)
+    assert_pending_web_ingress_plan_current(plane,plan)
+    forbidden=_web_relay_forbidden_ports(plane,registry=state)
+    ports=(control_port,callback_port,inventory_port)
+    if (any(type(x) is not int or not 1024<x<=65535 or x in forbidden for x in ports)
+            or len(set(ports))!=len(ports)):
+        raise ValueError('relay control/callback/inventory port is reserved or duplicated')
+    forbidden.update(ports)
+    selected=[r for r in plan['routes'] if r['owner_id']==owner_id
+              and r['state']!='DESIRED_DISABLED']
+    if not selected:
+        raise ValueError('owner has no reviewed enabled web publication')
+    owner_plan={**plan,'routes':selected}
+    owner_plan['digest']=_web_ingress_digest({k:v for k,v in owner_plan.items() if k!='digest'})
+    selected=validate_web_ingress_relay_bindings(owner_plan,relay_bindings,reserved_ports=forbidden)
+    routes={}
+    for route in selected:
+        proxy=route['proxy_name']
+        if proxy in routes or not re.fullmatch(r'[A-Za-z0-9._-]{1,128}',proxy):
+            raise ValueError('invalid or duplicate canonical relay proxy name')
+        target=route['selector']['destination']
+        routes[proxy]={'publication_id':route['id'],'owner_id':owner_id,
+            'generation':route['generation'],'server_epoch':plan['server_epoch'],
+            'proxy_name':proxy,'selector_digest':route['selector_digest'],
+            'relay_port':relay_bindings[route['id']]['port'],
+            'target_mode':target['target_mode'],'target_host':target['target_host'],
+            'target_port':route['selector']['service']['port']}
+    scope={'schema_version':1,'state':'NOT_ACTIVE','owner_id':owner_id,
+           'enrollment_binding':identity,'server_epoch':plan['server_epoch'],
+           'plan_digest':plan['digest'],'control_port':control_port,
+           'callback_port':callback_port,'inventory_port':inventory_port,'routes':routes}
+    scope['digest']=_web_ingress_digest(scope)
+    return scope
 
 
 def assert_web_relay_scope_current(plane,auth,plan,scope):
@@ -652,6 +688,274 @@ def _validate_web_relay_scope(scope):
             or scope.get('digest')!=_web_ingress_digest({k:v for k,v in scope.items() if k!='digest'})
             or not isinstance(scope.get('routes'),dict) or not scope['routes']):
         raise ValueError('invalid reviewed relay owner scope')
+
+
+
+_WEB_RELAY_LEASE_PREFIX = 'web_relay_lease:'
+_WEB_RELAY_LEASE_PHASES = frozenset(('RESERVED','RETIRING'))
+_WEB_RELAY_LEASE_PATH = '/v1/web-relay/session'
+
+
+def _web_relay_scope_ports(scope):
+    _validate_web_relay_scope(scope)
+    ports=[scope[k] for k in ('control_port','callback_port','inventory_port')]
+    ports.extend(r['relay_port'] for r in scope['routes'].values())
+    if (any(type(p) is not int or not 1024<p<=65535 for p in ports)
+            or len(set(ports))!=len(ports)):
+        raise ValueError('invalid durable relay port scope')
+    return ports
+
+
+def _web_relay_leases_locked(plane):
+    """Operational reservations only, never a policy or activation authority."""
+    records={}
+    used=set()
+    owners=set()
+    for row in plane.conn.execute("SELECT key,value FROM system_meta WHERE key GLOB ?",
+                                  (_WEB_RELAY_LEASE_PREFIX+'*',)):
+        lease=json.loads(row['value'],object_pairs_hook=_unique_json)
+        if (not isinstance(lease,dict) or set(lease)!={
+                'schema_version','lease_id','phase','scope','created_at','expires_at'}
+                or type(lease['schema_version']) is not int or lease['schema_version']!=1
+                or not isinstance(lease['lease_id'],str)
+                or not re.fullmatch(r'[0-9a-f]{32}',lease['lease_id'])
+                or row['key']!=_WEB_RELAY_LEASE_PREFIX+lease['lease_id']
+                or lease['phase'] not in _WEB_RELAY_LEASE_PHASES
+                or type(lease['created_at']) is not int or type(lease['expires_at']) is not int
+                or lease['expires_at']<=lease['created_at']):
+            raise ValueError('invalid durable web relay lease; refuse allocation')
+        scope=lease['scope']
+        ports=_web_relay_scope_ports(scope)
+        owner=scope.get('owner_id')
+        if not isinstance(owner,str) or not owner or owner in owners or used.intersection(ports):
+            raise ValueError('conflicting durable web relay lease; refuse allocation')
+        owners.add(owner)
+        used.update(ports)
+        records[lease['lease_id']]=lease
+    return records,used
+
+
+def web_relay_leased_ports(plane):
+    # Legacy setters use this exact SQLite snapshot, not a second inventory.
+    # Empty installs avoid decoding any records; corruption is fail-closed.
+    return _web_relay_leases_locked(plane)[1]
+
+
+def _web_relay_store_lease(plane,lease):
+    plane.conn.execute("INSERT INTO system_meta(key,value) VALUES (?,?) "
+                       "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                       (_WEB_RELAY_LEASE_PREFIX+lease['lease_id'],
+                        json.dumps(lease,sort_keys=True,separators=(',',':'))))
+
+
+def _web_relay_port_unoccupied(port):
+    """Conservative dual-stack bind check; no SO_REUSEPORT or fallback.
+
+    This is a point-in-time availability check, not a socket reservation.
+    The supervisor must reject actual bind failure and retire the lease.
+    """
+    import socket
+    sockets=[]
+    try:
+        for family,addr in ((socket.AF_INET,('0.0.0.0',port)),
+                            (socket.AF_INET6,('::',port))):
+            sock=socket.socket(family,socket.SOCK_STREAM)
+            sockets.append(sock)
+            if family==socket.AF_INET6:
+                sock.setsockopt(socket.IPPROTO_IPV6,socket.IPV6_V6ONLY,1)
+            sock.bind(addr)
+        return True
+    except OSError:
+        return False
+    finally:
+        for sock in sockets:
+            sock.close()
+
+
+def _allocate_web_relay_lease(plane,auth,plan,*,private_ports,lease_seconds):
+    """Internal writer after existing management nonce consumption.
+
+    private_ports is an explicit Server-owned pool, never supplied by Agent.
+    No default pool, credential issuance, listener start or public port row.
+    Expired, stale and retiring leases still own their ports until reaped.
+    """
+    import secrets
+    import time
+    from drlink_mgmt_sync import MgmtAuthContext
+    if not isinstance(auth,MgmtAuthContext) or auth.allocator is None or plane.conn.in_transaction:
+        raise ValueError('relay allocation requires authenticated owner and independent transaction')
+    if (not isinstance(private_ports,(list,tuple,range)) or not private_ports
+            or len(private_ports)>65535 or any(type(p) is not int or not 1024<p<=65535 for p in private_ports)
+            or len(set(private_ports))!=len(private_ports)):
+        raise ValueError('invalid explicit Server private relay pool')
+    if type(lease_seconds) is not int or not 60<=lease_seconds<=3600:
+        raise ValueError('invalid web relay lease duration')
+    with auth.allocator.registry_lock():
+        state=auth.allocator.load_registry()
+        def writer():
+            records,used=_web_relay_leases_locked(plane)
+            if any(r['scope']['owner_id']==auth.machine_id for r in records.values()):
+                raise ValueError('owner already holds relay lease; retire it before reprovisioning')
+            assert_pending_web_ingress_plan_current(plane,plan)
+            selected=[r for r in plan['routes'] if r['owner_id']==auth.machine_id
+                      and r['state']!='DESIRED_DISABLED']
+            if not selected or any(r['state']!='REVIEWED_INTENT' or r['blockers'] for r in selected):
+                raise ValueError('owner relay routes are not ready for lease review')
+            if not isinstance(state.get('clients'),dict):
+                raise ValueError('relay management identity inventory unavailable')
+            reserved=_web_relay_forbidden_ports(plane,registry=state)
+            forbidden=reserved|used
+            if set(private_ports)&reserved:
+                raise ValueError('explicit private relay pool overlaps existing infrastructure')
+            ports=[]
+            for port in sorted(private_ports):
+                if port not in forbidden and _web_relay_port_unoccupied(port):
+                    ports.append(port)
+                    if len(ports)==len(selected)+3:
+                        break
+            if len(ports)!=len(selected)+3:
+                raise ValueError('private relay port pool exhausted')
+            bindings={r['id']:{'owner_id':r['owner_id'],'generation':r['generation'],
+                'proxy_name':r['proxy_name'],'selector_digest':r['selector_digest'],
+                'address':'127.0.0.1','port':port} for r,port in zip(selected,ports[3:])}
+            scope=_review_web_relay_scope_locked(plane,auth,plan,state=state,
+                relay_bindings=bindings,control_port=ports[0],callback_port=ports[1],inventory_port=ports[2])
+            now=int(time.time())
+            lease={'schema_version':1,'lease_id':secrets.token_hex(16),'phase':'RESERVED',
+                'scope':scope,'created_at':now,'expires_at':now+lease_seconds}
+            _web_relay_store_lease(plane,lease)
+            return lease
+        return plane.operate('web-relay-reserve','Reserved private relay ports; not active',writer)
+
+
+def reserve_authenticated_web_relay_lease(plane,verifier,headers,raw,*,plan,private_ports,lease_seconds=900):
+    """Internal signed request entry point, not registered on the installed API.
+
+    Request binds exactly the reviewed Server epoch and plan digest. Reuse
+    existing enrolled ECDSA verification and durable management nonce admission;
+    never use a bearer token or a caller-supplied authenticated identity.
+    """
+    import drlink_mgmt_sync as mgmt
+    import frp_mgmt_auth as identity
+    if not isinstance(verifier,mgmt.AllocatorMgmtVerifier):
+        raise ValueError('private relay lease requires production management verifier')
+    if not isinstance(raw,bytes) or len(raw)>4096:
+        raise ValueError('invalid private relay request')
+    request=json.loads(raw.decode('utf-8'),object_pairs_hook=_unique_json)
+    if (not isinstance(request,dict) or type(request.get('protocol_version')) is not int
+            or request!={'protocol_version':1,'server_epoch':plan['server_epoch'],'plan_digest':plan['digest']}):
+        raise ValueError('private relay request does not match reviewed intent')
+    auth=mgmt._authenticate_mgmt_api(verifier,headers,raw,op=identity.MGMT_OP_WEB_RELAY_RESERVE,
+                                      method='POST',path=_WEB_RELAY_LEASE_PATH)
+    mgmt._require_managed_host(plane,auth.machine_id)
+    mgmt._commit_auth_nonce(verifier,auth)
+    lease=_allocate_web_relay_lease(plane,auth,plan,private_ports=private_ports,lease_seconds=lease_seconds)
+    # Do not return enrollment fingerprint or internal route inventory to the
+    # public API. This receipt alone is not a usable transport credential.
+    return lease,mgmt._with_response_mac({'lease_id':lease['lease_id'],'state':'NOT_ACTIVE',
+        'expires_at':lease['expires_at'],'server_epoch':lease['scope']['server_epoch']},auth)
+
+
+def web_relay_lease_current(plane,allocator,lease):
+    """Current-authority callback, false on expiry, revoke or changed route."""
+    import time
+    import drlink_mgmt_sync as mgmt
+    try:
+        if plane.conn.in_transaction:
+            return False
+        with allocator.registry_lock():
+            state=allocator.load_registry()
+            plane.conn.execute('BEGIN')
+            try:
+                records,_=_web_relay_leases_locked(plane)
+                current=records.get(lease['lease_id'])
+                if (current!=lease or current['phase']!='RESERVED'
+                        or not current['created_at']<=int(time.time())<current['expires_at']):
+                    return False
+                scope=current['scope']
+                client=state['clients'][scope['owner_id']]
+                auth=mgmt.MgmtAuthContext(scope['owner_id'],client,'',0,allocator=allocator)
+                plan=plan_pending_web_ingress(plane)
+                bindings={r['publication_id']:{'owner_id':r['owner_id'],
+                    'generation':r['generation'],'proxy_name':r['proxy_name'],
+                    'selector_digest':r['selector_digest'],'address':'127.0.0.1','port':r['relay_port']}
+                    for r in scope['routes'].values()}
+                reviewed=_review_web_relay_scope_locked(plane,auth,plan,state=state,relay_bindings=bindings,
+                    control_port=scope['control_port'],callback_port=scope['callback_port'],
+                    inventory_port=scope['inventory_port'])
+                return reviewed==scope
+            finally:
+                plane.conn.execute('ROLLBACK')
+    except Exception:
+        return False
+
+
+def retire_web_relay_lease(plane,allocator,lease_id,*,expected_scope_digest):
+    """Durably deny future callbacks before supervised process teardown.
+
+    Idempotent exact-lease transition, including expired or old-epoch records.
+    No listener, credential or process effects occur in this transaction.
+    """
+    if plane.conn.in_transaction:
+        raise ValueError('relay retirement requires independent transaction')
+    with allocator.registry_lock():
+        def writer():
+            records,_=_web_relay_leases_locked(plane)
+            lease=records.get(lease_id)
+            if not lease or lease['scope']['digest']!=expected_scope_digest:
+                raise ValueError('relay lease retirement conflict')
+            if lease['phase']!='RETIRING':
+                lease={**lease,'phase':'RETIRING'}
+                _web_relay_store_lease(plane,lease)
+            return lease
+        return plane.operate('web-relay-retire','Retiring private relay; ports quarantined',writer)
+
+
+def release_retired_web_relay_lease(plane,allocator,lease,*,supervisor_absence):
+    """Reclaim only after trusted supervisor confirms the exact lane is gone.
+
+    The absence callback is internal, never a request boolean. It must confirm
+    child/process tree, ingress mapping and session material teardown. After
+    crash/restore, uncertainty keeps ports quarantined. A free bind alone is
+    not proof of teardown. Pending FQDN policy is unaffected.
+    """
+    if plane.conn.in_transaction or not callable(supervisor_absence):
+        raise ValueError('relay release requires supervised teardown')
+    with allocator.registry_lock():
+        def writer():
+            records,_=_web_relay_leases_locked(plane)
+            current=records.get(lease['lease_id'])
+            if current!=lease or current['phase']!='RETIRING':
+                raise ValueError('relay lease release conflict')
+            if supervisor_absence(current) is not True:
+                raise ValueError('private relay teardown is not confirmed')
+            if not all(_web_relay_port_unoccupied(p) for p in _web_relay_scope_ports(current['scope'])):
+                raise ValueError('retired relay ports remain occupied')
+            plane.conn.execute("DELETE FROM system_meta WHERE key=?",
+                               (_WEB_RELAY_LEASE_PREFIX+current['lease_id'],))
+            return {'lease_id':current['lease_id'],'state':'RELEASED'}
+        return plane.operate('web-relay-release','Released retired private relay ports',writer)
+
+
+def recover_web_relay_leases(plane,allocator):
+    """Cold supervisor recovery: quarantine all persisted leases before reuse.
+
+    Do not resume saved credentials or infer that a prior child is dead merely
+    because the supervisor restarted. Restored old-epoch records also retire.
+    Teardown and exact absence confirmation are separate steps.
+    """
+    if plane.conn.in_transaction:
+        raise ValueError('relay recovery requires independent transaction')
+    with allocator.registry_lock():
+        def writer():
+            records,_=_web_relay_leases_locked(plane)
+            retired=[]
+            for lease in records.values():
+                lease={**lease,'phase':'RETIRING'}
+                _web_relay_store_lease(plane,lease)
+                retired.append(lease)
+            return retired
+        return plane.operate('web-relay-recover','Quarantined recovered private relay leases',writer)
 
 
 def render_web_relay_session_configs(scope, *, control_host, control_public_port,

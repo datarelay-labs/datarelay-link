@@ -3585,6 +3585,12 @@ class ControlPlane:
                     )
             if rport is None:
                 rport = self._allocate_port(client["id"], name)
+            from frp_frontend import web_relay_leased_ports
+            try:
+                if int(rport) in web_relay_leased_ports(self):
+                    raise ControlPlaneError("Public port is reserved by a private web relay lease")
+            except (ValueError,TypeError,KeyError) as exc:
+                raise ControlPlaneError("Private web relay port inventory is invalid") from exc
             if existing:
                 unchanged = (
                     existing["service_type"] == stype
@@ -3638,6 +3644,11 @@ class ControlPlane:
     def _allocate_port(self, client_id: str, service_name: str) -> int:
         used = {r[0] for r in self.conn.execute("SELECT public_port FROM port_reservations WHERE released = 0")}
         used |= {r[0] for r in self.conn.execute("SELECT public_port FROM published_services WHERE public_port IS NOT NULL AND released = 0")}
+        from frp_frontend import web_relay_leased_ports
+        try:
+            used |= web_relay_leased_ports(self)
+        except (ValueError,TypeError,KeyError) as exc:
+            raise ControlPlaneError("Private web relay port inventory is invalid") from exc
         for port in range(6000, 6099):
             if port not in used:
                 self.conn.execute(
