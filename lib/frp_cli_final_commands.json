@@ -502,19 +502,21 @@
     "roles": "server",
     "category": "Server",
     "summary": "Change server settings",
-    "detail": "Set or clear public and Bootstrap hostnames, or the independent publication domain. The domain setting does not activate shared web ingress. Bootstrap inherits public hostname when unset, otherwise uses the configured allocator HTTPS authority. Installer sources are automatic.",
+    "detail": "Set or clear public and Bootstrap hostnames, or the independent publication domain. The domain and private web-relay-pool settings do not activate shared web ingress. A pool change must preserve retained reservations and remain disjoint. Bootstrap inherits public hostname when unset, otherwise uses the configured allocator HTTPS authority. Installer sources are automatic.",
     "examples": [
       "set server public-hostname frp.example.com",
       "set server bootstrap-hostname bootstrap.example.com",
-      "set server publication-domain web.example.com"
+      "set server publication-domain web.example.com",
+      "set server web-relay-pool 18000 18099"
     ],
     "args": [
       {
-        "name": "public-hostname|bootstrap-hostname|publication-domain",
+        "name": "public-hostname|bootstrap-hostname|publication-domain|web-relay-pool",
         "complete": [
           "public-hostname",
           "bootstrap-hostname",
-          "publication-domain"
+          "publication-domain",
+          "web-relay-pool"
         ],
         "required": true
       },
@@ -605,20 +607,22 @@
     ],
     "roles": "server",
     "category": "Server",
-    "summary": "Clear optional server hostname settings",
-    "detail": "Set or clear public and Bootstrap hostnames, or the independent publication domain. The domain setting does not activate shared web ingress. Bootstrap inherits public hostname when unset, otherwise uses the configured allocator HTTPS authority. Installer sources are automatic.",
+    "summary": "Clear optional server settings",
+    "detail": "Set or clear public and Bootstrap hostnames, or the independent publication domain. The domain and private web-relay-pool settings do not activate shared web ingress. A pool change must preserve retained reservations and remain disjoint. Bootstrap inherits public hostname when unset, otherwise uses the configured allocator HTTPS authority. Installer sources are automatic.",
     "examples": [
       "unset server public-hostname",
       "unset server bootstrap-hostname",
-      "unset server publication-domain"
+      "unset server publication-domain",
+      "unset server web-relay-pool"
     ],
     "args": [
       {
-        "name": "public-hostname|bootstrap-hostname|publication-domain",
+        "name": "public-hostname|bootstrap-hostname|publication-domain|web-relay-pool",
         "complete": [
           "public-hostname",
           "bootstrap-hostname",
-          "publication-domain"
+          "publication-domain",
+          "web-relay-pool"
         ],
         "required": true
       }

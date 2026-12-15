@@ -1581,6 +1581,11 @@ PY
       value="$(frpctl_nav_prompt_id "Publication domain: ")" || return 1
       frpctl_dispatch set server publication-domain "$value" || true
       ;;
+    set_web_relay_pool)
+      value="$(frpctl_nav_prompt_id "Private Relay start port: ")" || return 1
+      id="$(frpctl_nav_prompt_id "Private Relay end port: ")" || return 1
+      frpctl_dispatch set server web-relay-pool "$value" "$id" || true
+      ;;
     restore_backup)
       path="$(frpctl_select_backup_archive)" || return 1
       frpctl_dispatch system restore "$path" || true
@@ -4639,6 +4644,14 @@ frpctl_dispatch_canonical() {
     unset_server_publication_domain)
       frpctl_require_server || return 1
       frpctl_invoke frp-server-set publication-domain --unset
+      ;;
+    set_server_web_relay_pool)
+      frpctl_require_server || return 1
+      frpctl_invoke frp-server-set web-relay-pool "$(frpctl_json_get "$result" start)" "$(frpctl_json_get "$result" end)"
+      ;;
+    unset_server_web_relay_pool)
+      frpctl_require_server || return 1
+      frpctl_invoke frp-server-set web-relay-pool --unset
       ;;
     set_service)
       frpctl_require_client || return 1

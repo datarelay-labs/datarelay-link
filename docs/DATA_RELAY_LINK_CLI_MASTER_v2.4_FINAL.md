@@ -1639,6 +1639,8 @@ The existing persisted Service Object types are tcp/udp/fixed-tcp; HTTP/HTTPS ar
 Proposed one-shot additions, scoped to existing command families (no aliases):
 ~~~text
 set server publication-domain remote.isoc.ooo
+set server web-relay-pool 18000 18099
+unset server web-relay-pool
 set service-object web8080 type tcp port 8080 application http
 set remote-service portal destination this-host service web8080 enabled
 set remote-service portal public-scheme https tls server

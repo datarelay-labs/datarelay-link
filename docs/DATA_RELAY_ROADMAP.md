@@ -799,6 +799,19 @@ Current evidence: direct native FRP HTTPS callback preserves source; native HTTP
 
 Source-first sequence (owner direction 2026-12-15): implement the remaining admitted HSI source, retaining activation guards; execute native topology, policy and integrated qualification together after source completion. Pending selector fencing, shared hostname authority, named origin CA staging and pending origin override source are implemented; operational relay, live TLS lifecycle and reviewed migration remain open. No existing candidate repin or shared-host changes. Preserve established Full User E2E contracts; incorporate the HSI-specific criteria in the canonical test inventory with the implementation, without claiming current 116-ID PASS from new design text.
 
+**Integrated execution packages (owner direction 2026-12-15 — large batches):** Do not treat individual helpers or source commits as finished user-facing milestones. Preserve the source-first order and the distinct release/production approval boundary.
+
+| Package | Scope and completion gate | State |
+|---|---|---|
+| WP1 — Operational Relay | Complete shared/Direct/Control lifecycle, native Server and Agent service integration, owned ingress and quarantine/recovery, explicit pool configuration and upgrade/restore guard, Windows native CSR/material ACL and child lifecycle. All selected source paths wired, no unreviewed activation. | IN_PROGRESS |
+| WP2 — FQDN product | Server TLS activation/renewal/revocation/rollback, verified port-to-FQDN replacement and cutover, new web default with explicit legacy port mode, coherent CLI/Wizard/Bundle and compatibility. All admitted HSI source closed. | PENDING |
+| WP3 — Integrated qualification | Audit and freeze combined source; regenerate native artifacts/provenance once; functional/security/platform/install/update/rollback/restore tests and native CI, including selected NRA/OMI/MCP changes. Fix concrete failures and requalify affected gates. | PENDING |
+| WP4 — Performance and resilience | Exact candidate p95 <=550 ms (500 preferred), worker CPU -30% versus FFI, memory/overload/reconnect, mixed load, 3600-second and planned 24-hour soak. Measure before tuning. | PENDING |
+| WP5 — Final user acceptance | Independent OAuth consent/refresh/revoke for four real MCP clients, canonical 116-ID native Full User E2E plus HSI acceptance journeys, two complete same-HEAD PASS runs. Merge/release/production remain separate. | PENDING |
+
+WP1 current source checkpoint: native allocator can attach an exact verified isolated generation owner after backend startup and dispatch the existing signed Relay lifecycle on actual TLS. Reconcile runs outside the accept loop with one outstanding pass; revoke and shutdown preserve quarantine and uncertain recovery evidence. The existing Server CLI/config writer now supports explicit private Relay pool set/unset, status, help, menu and completion. Pool scope and auxiliary Direct reservations are checked separately while the allocator protects both. Regression source is written but not executed. The installed service does not select the isolated attachment; native Windows, upgrade/restore, production-ready service wiring with the activation guard, and actual qualification remain open. Do not claim a deployed or active FQDN service.
+
+
 ## 19. Stable non-goals
 
 Data Relay Link is not being expanded into:

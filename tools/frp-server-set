@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Set or unset optional server hostname settings.
+"""Set or unset optional server settings.
 
 Supported keys:
   hostname            — published-service access alias (public_hostname)
   bootstrap-hostname  — Zero-Touch public TLS bootstrap hostname
   publication-domain  — suffix for new web publication intent
+  web-relay-pool      — explicit disjoint private relay port interval
   managed-job-timeout-cap — maximum Async Job deadline in seconds (1..86400)
 
-These update server hostname metadata or the Async Job deadline cap:
+These update Server metadata, the private Relay reservation pool or the Async Job deadline cap:
   - do not restart drlink-server / allocator / frontend
   - do not rotate CA, tokens, or CLIENT IDs
   - do not change remote_port reservations
@@ -57,7 +58,9 @@ def usage():
         '  frp-server-set bootstrap-hostname <fqdn>\n'
         '  frp-server-set bootstrap-hostname --unset\n'
         '  frp-server-set publication-domain <fqdn>\n'
-        '  frp-server-set publication-domain --unset\n',
+        '  frp-server-set publication-domain --unset\n'
+        '  frp-server-set web-relay-pool <start> <end>\n'
+        '  frp-server-set web-relay-pool --unset\n'
         '  frp-server-set managed-job-timeout-cap <1..86400>\n'
         '  frp-server-set managed-job-timeout-cap --unset\n',
         file=sys.stderr,
@@ -70,15 +73,23 @@ def main(argv):
         usage()
     key = argv[0]
     if key not in ('hostname', 'bootstrap-hostname', 'bootstrap_hostname',
-                   'managed-job-timeout-cap', 'publication-domain'):
+                   'managed-job-timeout-cap', 'publication-domain', 'web-relay-pool'):
         usage()
     normalized = ('bootstrap-hostname' if key.startswith('bootstrap') else
-                  key if key in ('managed-job-timeout-cap', 'publication-domain') else 'hostname')
+                  key if key in ('managed-job-timeout-cap', 'publication-domain', 'web-relay-pool') else 'hostname')
     action = argv[1]
     unset = action in ('--unset', 'unset', '')
     hostname = ''
     timeout_cap = None
-    if not unset:
+    pool_start=pool_end=None
+    if normalized=='web-relay-pool' and not unset:
+        if len(argv)!=3 or not all(value.isascii() and value.isdecimal() for value in argv[1:]):
+            usage()
+        try:
+            pool_start,pool_end=map(int,argv[1:])
+        except ValueError:
+            fail('web-relay-pool requires two decimal port numbers')
+    elif not unset:
         if action.startswith('-'):
             usage()
         if normalized == 'managed-job-timeout-cap':
@@ -117,6 +128,8 @@ def main(argv):
                 previous = SCFG.set_bootstrap_hostname(cfg, '' if unset else hostname)
             elif normalized == 'publication-domain':
                 previous = SCFG.set_publication_domain(cfg, '' if unset else hostname)
+            elif normalized == 'web-relay-pool':
+                previous = SCFG.set_web_relay_pool(cfg,pool_start,pool_end)
             else:
                 previous = cfg.get('managed_job_timeout_cap_seconds')
                 if unset:
@@ -150,6 +163,10 @@ def main(argv):
                 actor='frp-server-set',
                 details={'domain': SCFG.publication_domain(cfg), 'previous': previous},
             )
+        elif normalized == 'web-relay-pool':
+            AUDIT.try_emit('server.web_relay_pool_%s'%('unset' if unset else 'set'),
+                actor='frp-server-set',
+                details={'start':pool_start,'end':pool_end,'previous':previous})
         else:
             if normalized == 'hostname':
                 event_set = 'server.hostname_set'
@@ -184,6 +201,11 @@ def main(argv):
               ('unset' if unset else 'set: ' + SCFG.publication_domain(cfg)))
         print('Existing endpoints are unchanged. Shared web ingress is not enabled by this setting.')
         print('No services were restarted. DNS remains operator-managed.')
+        return 0
+
+    if normalized == 'web-relay-pool':
+        print('Private Web Relay pool %s.'%('unset' if unset else '%d-%d'%(pool_start,pool_end)))
+        print('Reservation configuration only. No listeners or services were activated or restarted.')
         return 0
 
     if normalized == 'managed-job-timeout-cap':

@@ -36,6 +36,36 @@ class PublicationDomainTests(unittest.TestCase):
         self.assertNotEqual(grammar.match(["set","server","publication-domain","web.example.com"],"agent")["status"],"ok")
         self.assertIn("publication-domain",grammar.completion_candidates("set server ","server",[],[],[]))
 
+    def test_web_relay_pool_public_contract_and_atomic_tool(self):
+        result=grammar.match(["set","server","web-relay-pool","18000","18009"],"server")
+        self.assertEqual((result["action"],result["start"],result["end"]),
+                         ("set_server_web_relay_pool",18000,18009))
+        self.assertEqual(grammar.match(["unset","server","web-relay-pool"],"server")["action"],
+                         "unset_server_web_relay_pool")
+        self.assertIn("web-relay-pool",grammar.completion_candidates("set server ","server",[],[],[]))
+        for bad in (["18000"],["18000","18001"],["x","18009"],["18009","18000"]):
+            self.assertNotEqual(grammar.match(["set","server","web-relay-pool",*bad],"server")["status"],"ok")
+        self.assertNotEqual(grammar.match(["set","server","web-relay-pool","18000","18009"],"agent")["status"],"ok")
+        with tempfile.TemporaryDirectory(prefix="drlink-relay-pool-") as directory:
+            root=Path(directory)
+            path=root/"etc/drlink/config.json"
+            path.parent.mkdir(parents=True)
+            original={"role":"server","public_ip":"192.0.2.8"}
+            path.write_text(json.dumps(original))
+            env=dict(os.environ,FRP_DEPLOY_TEST_ROOT=directory,PYTHONDONTWRITEBYTECODE="1")
+            def call(*args):
+                return subprocess.run([sys.executable,str(ROOT/"tools/frp-server-set"),"web-relay-pool",*args],
+                    env=env,capture_output=True,text=True,timeout=10)
+            outcome=call("18000","18009")
+            self.assertEqual(outcome.returncode,0,outcome.stderr)
+            self.assertEqual(json.loads(path.read_text()),dict(original,web_relay_port_start=18000,web_relay_port_end=18009))
+            self.assertIn("No listeners or services",outcome.stdout)
+            before=path.read_bytes()
+            self.assertNotEqual(call("6000","7000").returncode,0)
+            self.assertEqual(path.read_bytes(),before)
+            self.assertEqual(call("--unset").returncode,0)
+            self.assertEqual(json.loads(path.read_text()),original)
+
     def test_tool_uses_existing_config_and_does_not_change_authorities(self):
         with tempfile.TemporaryDirectory(prefix="drlink-domain-") as directory:
             root=Path(directory)

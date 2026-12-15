@@ -242,6 +242,29 @@ def set_publication_domain(cfg, domain):
     return previous
 
 
+def set_web_relay_pool(cfg, start=None, end=None):
+    """Set both bounds atomically in memory; the canonical writer fences leases."""
+    from frp_infrastructure_ports import web_relay_port_pool
+    keys=("web_relay_port_start","web_relay_port_end")
+    previous={key:cfg[key] for key in keys if key in cfg}
+    proposed=dict(cfg)
+    if start is None and end is None:
+        for key in keys:
+            proposed.pop(key,None)
+    else:
+        proposed.update(zip(keys,(start,end)))
+    try:
+        web_relay_port_pool(proposed)
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
+    for key in keys:
+        if key in proposed:
+            cfg[key]=proposed[key]
+        else:
+            cfg.pop(key,None)
+    return previous
+
+
 def public_hostname(cfg):
     if not isinstance(cfg, dict):
         return ''
