@@ -774,6 +774,34 @@ def _web_relay_scope_ports(scope):
     return ports
 
 
+def _web_relay_lease_ports(lease):
+    """The existing allocator protects auxiliary fixture ports with the lease."""
+    scope=lease['scope']
+    ports=_web_relay_scope_ports(scope)
+    direct=lease.get('direct_ingress',{})
+    if (not isinstance(direct,dict) or len(direct)>len(scope['routes'])
+            or direct and 'runtime_claim' not in lease):
+        raise ValueError('invalid retained direct ingress set')
+    for proxy,receipt in direct.items():
+        route=scope['routes'].get(proxy)
+        if (route is None or not isinstance(receipt,dict) or set(receipt)!={
+                'address','port','inode','device','route_digest','claim_id'}
+                or receipt['route_digest']!=_web_ingress_digest(route)
+                or receipt['claim_id']!=lease['runtime_claim']['claim_id']
+                or type(receipt['port']) is not int or not 1024<receipt['port']<=65535
+                or type(receipt['inode']) is not int or receipt['inode']<=0
+                or type(receipt['device']) is not int or receipt['device']<0):
+            raise ValueError('invalid retained direct ingress receipt')
+        address=ipaddress.ip_address(receipt['address'])
+        if validate_isolated_web_destinations({'ipv%d'%address.version:receipt['address']},
+                address.version==6)!={'ipv%d'%address.version:receipt['address']}:
+            raise ValueError('noncanonical direct ingress address')
+        ports.append(receipt['port'])
+    if len(ports)!=len(set(ports)):
+        raise ValueError('duplicate retained direct ingress port')
+    return ports
+
+
 def _web_relay_leases_locked(plane):
     """Operational reservations only, never a policy or activation authority."""
     records={}
@@ -783,7 +811,7 @@ def _web_relay_leases_locked(plane):
                                   (_WEB_RELAY_LEASE_PREFIX+'*',)):
         lease=json.loads(row['value'],object_pairs_hook=_unique_json)
         fields={'schema_version','lease_id','phase','scope','created_at','expires_at'}
-        if (not isinstance(lease,dict) or set(lease)-{'material_receipt','runtime_claim'}!=fields
+        if (not isinstance(lease,dict) or set(lease)-{'material_receipt','runtime_claim','direct_ingress'}!=fields
                 or type(lease['schema_version']) is not int or lease['schema_version']!=1
                 or not isinstance(lease['lease_id'],str)
                 or not re.fullmatch(r'[0-9a-f]{32}',lease['lease_id'])
@@ -820,7 +848,7 @@ def _web_relay_leases_locked(plane):
                     or not lease['material_receipt']['issued_at']<=claim['claimed_at']<lease['expires_at']):
                 raise ValueError('invalid durable relay runtime claim')
         scope=lease['scope']
-        ports=_web_relay_scope_ports(scope)
+        ports=_web_relay_lease_ports(lease)
         owner=scope.get('owner_id')
         if not isinstance(owner,str) or not owner or owner in owners or used.intersection(ports):
             raise ValueError('conflicting durable web relay lease; refuse allocation')
@@ -1061,6 +1089,56 @@ def claim_web_relay_runtime(plane,allocator,lease):
         return plane.operate('web-relay-runtime-claim','Claimed private relay child lifetime; not active',writer)
 
 
+def retain_direct_ingress(plane,allocator,lease,owner):
+    """Persist an already-owned isolated listener before scheduling it.
+
+    No new allocator, public publication or runtime grant. A crash after
+    this commit keeps the extra port in the same existing lease quarantine.
+    """
+    import time
+    from copy import deepcopy
+    if (Path(plane.root or '/').resolve()==Path('/') or plane.conn.in_transaction
+            or not isinstance(owner,NativeDirectIngressListener)):
+        raise ValueError('direct ingress requires isolated lease owner')
+    with allocator.registry_lock():
+        state=allocator.load_registry()
+        def writer():
+            records,used=_web_relay_leases_locked(plane)
+            current=records.get(lease['lease_id'])
+            proxy=owner.route['proxy_name']
+            if (current!=lease or current['phase']!='RESERVED'
+                    or 'runtime_claim' not in current or
+                    not current['created_at']<=int(time.time())<current['expires_at']
+                    or proxy in current.get('direct_ingress',{})
+                    or not owner.current(current['scope']['routes'].get(proxy))):
+                raise ValueError('direct ingress lease or listener changed')
+            import drlink_mgmt_sync as mgmt
+            scope=current['scope']
+            auth=mgmt.MgmtAuthContext(scope['owner_id'],state['clients'][scope['owner_id']],
+                                      '',0,allocator=allocator)
+            _review_current_web_relay_scope_locked(plane,auth,current,state)
+            plan=plan_pending_web_ingress(plane)
+            matches=[r for r in plan['routes'] if r['id']==owner.route['publication_id']
+                     and r['state']=='REVIEWED_INTENT' and r['tls_mode']=='passthrough'
+                     and r['application']=='https' and r['selector_digest']==owner.route['selector_digest']]
+            if len(matches)!=1 or plan['digest']!=scope['plan_digest']:
+                raise ValueError('direct ingress requires current raw passthrough route')
+            port=owner.endpoint[1]
+            if port in (used|_web_relay_forbidden_ports(plane,registry=state)
+                        |web_relay_protected_ports(plane)):
+                raise ValueError('direct ingress port already reserved')
+            updated=deepcopy(current)
+            updated.setdefault('direct_ingress',{})[proxy]={
+                'address':str(ipaddress.ip_address(owner.endpoint[0])),
+                'port':port,'device':owner.identity[0],'inode':owner.identity[1],
+                'route_digest':_web_ingress_digest(owner.route),
+                'claim_id':current['runtime_claim']['claim_id']}
+            _web_relay_lease_ports(updated)
+            _web_relay_store_lease(plane,updated)
+            return updated
+        return plane.operate('web-relay-direct-retain','Retained isolated direct fixture port; not active',writer)
+
+
 def retire_web_relay_lease(plane,allocator,lease_id,*,expected_scope_digest):
     """Durably deny future callbacks before supervised process teardown.
 
@@ -1168,7 +1246,10 @@ def release_retired_web_relay_lease(plane,allocator,lease,*,supervisor_absence):
                 raise ValueError('relay lease release conflict')
             if supervisor_absence(current) is not True:
                 raise ValueError('private relay teardown is not confirmed')
-            if not all(_web_relay_port_unoccupied(p) for p in _web_relay_scope_ports(current['scope'])):
+            if any(not _direct_ingress_kernel_absent(r['port'],r['inode'])
+                    for r in current.get('direct_ingress',{}).values()):
+                raise ValueError('retired direct ingress kernel listener remains')
+            if not all(_web_relay_port_unoccupied(p) for p in _web_relay_lease_ports(current)):
                 raise ValueError('retired relay ports remain occupied')
             plane.conn.execute("DELETE FROM system_meta WHERE key=?",
                                (_WEB_RELAY_LEASE_PREFIX+current['lease_id'],))
@@ -2623,6 +2704,23 @@ def relay_verified_https_origin(ingress, upstream, *, context, hostname,
         upstream.close()
 
 
+def _direct_ingress_kernel_absent(port,inode):
+    """Conservative dual-stack kernel check, including replacement listeners."""
+    try:
+        for table in ('/proc/net/tcp','/proc/net/tcp6'):
+            with open(table,encoding='ascii') as stream:
+                for line in list(stream)[1:]:
+                    parts=line.split()
+                    if len(parts)<10:
+                        return False
+                    if parts[3]=='0A' and (int(parts[1].rsplit(':',1)[1],16)==port
+                            or int(parts[9])==inode):
+                        return False
+        return True
+    except (OSError,ValueError,IndexError):
+        return False
+
+
 class NativeDirectIngressListener:
     """Owner-transferred raw TCP fixture listener, never an installed port grant.
 
@@ -2720,19 +2818,7 @@ class NativeDirectIngressListener:
         # independently replaced listener still holds the reserved port.
         if not self.retired.is_set() or self.listener.fileno()!=-1:
             return False
-        try:
-            for table in ('/proc/net/tcp','/proc/net/tcp6'):
-                with open(table,encoding='ascii') as stream:
-                    for line in list(stream)[1:]:
-                        parts=line.split()
-                        if len(parts)<10:
-                            return False
-                        if parts[3]=='0A' and (int(parts[1].rsplit(':',1)[1],16)==self.endpoint[1]
-                                or int(parts[9])==self.identity[1]):
-                            return False
-            return True
-        except (OSError,ValueError,IndexError):
-            return False
+        return _direct_ingress_kernel_absent(self.endpoint[1],self.identity[1])
 
 
 class NativeWebIngressSourceBindings:

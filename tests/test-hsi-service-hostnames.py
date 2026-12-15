@@ -892,20 +892,41 @@ class HsiServiceHostnames(unittest.TestCase):
                 self.assertFalse(revoked["authority_current"])
                 self.assertFalse(frp_frontend.web_relay_lease_current(self.plane,allocator,claimed))
                 self.assertEqual(frp_frontend.web_relay_leased_ports(self.plane),ports)
+            # Simulate a persisted Direct receipt from a previous
+            # supervisor lifetime. This fixture exercises reservation and
+            # recovery, not raw passthrough adoption or real traffic.
+            retained=frp_frontend._web_relay_leases_locked(self.plane)[0][claimed["lease_id"]]
+            direct_proxy=next(iter(retained["scope"]["routes"]))
+            route=retained["scope"]["routes"][direct_proxy]
+            retained["direct_ingress"]={direct_proxy:{
+                "address":"10.254.1.2","port":18481,"inode":12345,"device":1,
+                "route_digest":frp_frontend._web_ingress_digest(route),
+                "claim_id":retained["runtime_claim"]["claim_id"]}}
+            self.plane.operate("fixture-direct-receipt","Synthetic cold recovery receipt",
+                               lambda:frp_frontend._web_relay_store_lease(self.plane,retained))
+            ports.add(18481)
+            self.assertEqual(frp_frontend.read_web_relay_leased_ports(self.tmp),ports)
             retired=frp_frontend.recover_web_relay_leases(self.plane,allocator)[0]
+            self.assertEqual(retired["direct_ingress"],retained["direct_ingress"])
             self.assertEqual(retired["runtime_claim"],claimed["runtime_claim"])
             self.assertEqual(retired["phase"],"RETIRING")
             self.assertFalse(frp_frontend.web_relay_lease_current(self.plane,allocator,lease))
             with self.assertRaisesRegex(ValueError,"not confirmed"):
                 frp_frontend.release_retired_web_relay_lease(self.plane,allocator,retired,
                     supervisor_absence=lambda _:False)
-            with mock.patch.object(frp_frontend,"_web_relay_port_unoccupied",return_value=False):
-                with self.assertRaisesRegex(ValueError,"occupied"):
+            with mock.patch.object(frp_frontend,"_direct_ingress_kernel_absent",return_value=False):
+                with self.assertRaisesRegex(ValueError,"kernel listener remains"):
                     frp_frontend.release_retired_web_relay_lease(self.plane,allocator,retired,
                         supervisor_absence=lambda _:True)
-            self.assertEqual(frp_frontend.web_relay_leased_ports(self.plane),ports)
-            self.assertEqual(frp_frontend.release_retired_web_relay_lease(self.plane,allocator,retired,
-                supervisor_absence=lambda _:True)["state"],"RELEASED")
+            with mock.patch.object(frp_frontend,"_direct_ingress_kernel_absent",return_value=True) as absent:
+                with mock.patch.object(frp_frontend,"_web_relay_port_unoccupied",return_value=False):
+                    with self.assertRaisesRegex(ValueError,"occupied"):
+                        frp_frontend.release_retired_web_relay_lease(self.plane,allocator,retired,
+                            supervisor_absence=lambda _:True)
+                self.assertEqual(frp_frontend.web_relay_leased_ports(self.plane),ports)
+                self.assertEqual(frp_frontend.release_retired_web_relay_lease(self.plane,allocator,retired,
+                    supervisor_absence=lambda _:True)["state"],"RELEASED")
+                absent.assert_called_with(18481,12345)
             self.assertEqual(frp_frontend.web_relay_leased_ports(self.plane),set())
         self.assertEqual(self.plane.current_revision(),revision)
         self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM port_reservations").fetchone()[0],0)

@@ -1047,6 +1047,12 @@ class PrivateWebRelaySupervisor:
                     or port in forbidden):
                 raise ValueError("direct fixture port or route conflicts with owned authority")
             owner=frontend.NativeDirectIngressListener(listener,route)
+            try:
+                retained=frontend.retain_direct_ingress(self._plane,self._allocator,lane["lease"],owner)
+            except BaseException:
+                owner.retire()
+                raise
+            lane["lease"]=retained
             self._direct_ingress[key]=owner
             return {"state":"OWNED","activation":"NOT_ACTIVE"}
 
@@ -1080,6 +1086,10 @@ class PrivateWebRelaySupervisor:
             if (lane is None or not self._authority_current(lane)
                     or not owner.current(lane["lease"]["scope"]["routes"].get(proxy_name))):
                 raise ValueError("direct ingress route authority changed")
+            receipt=lane["lease"].get("direct_ingress",{}).get(proxy_name)
+            if (receipt is None or receipt["port"]!=owner.endpoint[1]
+                    or (receipt["device"],receipt["inode"])!=owner.identity):
+                raise ValueError("direct ingress durable receipt changed")
             result[key]=owner
         return result
 
@@ -1689,7 +1699,7 @@ class SharedRelayFrontendOwner:
             plane=self.supervisor._plane
             plan=frontend.plan_pending_web_ingress(plane)
             bindings={}
-            reserved=set()
+            reserved=frontend.web_relay_leased_ports(plane)
             for lane in self.supervisor._lanes.values():
                 lease=lane["lease"]
                 reserved.update(frontend._web_relay_scope_ports(lease["scope"]))
