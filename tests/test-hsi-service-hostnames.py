@@ -657,7 +657,8 @@ class HsiServiceHostnames(unittest.TestCase):
                         issue(self.plane,verifier,{},json.dumps({**body,**change}).encode(),
                               control_tls_name="control.example.com")
                 issued=issue(self.plane,verifier,{},json.dumps(body).encode(),
-                             control_tls_name="control.example.com")
+                             control_tls_name="control.example.com",
+                             control_endpoint={"host":"control.example.com","port":443})
                 self.assertEqual(consume.call_args.args,(verifier,auth))
                 with self.assertRaisesRegex(ValueError,"already issued"):
                     issue(self.plane,verifier,{},json.dumps(body).encode(),
@@ -674,6 +675,18 @@ class HsiServiceHostnames(unittest.TestCase):
                       scope_digest=body["scope_digest"],control_tls_name="control.example.com",now=int(time.time()))
             material=frp_frontend.validate_web_relay_agent_material(key,reply,**args)
             self.assertIs(material["private_key"],key)
+            connection=material["connection"]
+            self.assertEqual(connection,frp_frontend.web_relay_agent_connection(lease["scope"],
+                control_host="control.example.com",control_public_port=443,
+                control_tls_name="control.example.com"))
+            self.assertNotIn("enrollment_binding",json.dumps(connection))
+            self.assertNotIn(foreign["id"],json.dumps(connection))
+            with self.assertRaises(ValueError):
+                frp_frontend.validate_web_relay_agent_connection({**connection,
+                    "routes":connection["routes"]+connection["routes"]})
+            with self.assertRaises(ValueError):
+                frp_frontend.validate_web_relay_agent_material(key,{**reply,"connection":{
+                    **connection,"control_tls_name":"other.example.com"}},**args)
             self.assertEqual(material["token"],issued["server_material"]["token"])
             self.assertNotEqual(material["peer_ca"],issued["server_material"]["peer_ca"])
             self.assertNotIn(material["token"],json.dumps(lease))
@@ -726,6 +739,29 @@ class HsiServiceHostnames(unittest.TestCase):
             self.assertEqual(frp_frontend.web_relay_leased_ports(self.plane),set())
         self.assertEqual(self.plane.current_revision(),revision)
         self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM port_reservations").fetchone()[0],0)
+
+    def test_private_agent_relay_ambiguous_acquisition_never_retries(self):
+        from drlink_frpc_supervisor import PrivateWebRelayAgent
+        import drlink_mgmt_sync as sync
+        import time
+        agent=object.__new__(PrivateWebRelayAgent)
+        agent.root=Path(self.tmp)
+        agent._attempted=False
+        agent._retired=False
+        agent._process=None
+        agent._directory=None
+        agent._lease_id=None
+        lease={"lease_id":"a"*32,"expires_at":int(time.time())+120}
+        with mock.patch.object(sync,"request_private_web_relay_material",
+                side_effect=sync.MgmtAmbiguousWriteError("delivery uncertain")) as request, \
+             mock.patch("subprocess.Popen") as spawn:
+            with self.assertRaises(sync.MgmtAmbiguousWriteError):
+                agent.start(lease,control_tls_name="control.example.com")
+            self.assertTrue(agent._retired)
+            with self.assertRaisesRegex(ValueError,"new lease lifecycle"):
+                agent.start(lease,control_tls_name="control.example.com")
+            request.assert_called_once()
+            spawn.assert_not_called()
 
     def test_web_relay_fixture_keeps_control_and_tcp_ports_internal(self):
         import hashlib

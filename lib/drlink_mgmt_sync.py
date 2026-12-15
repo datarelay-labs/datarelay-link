@@ -1149,6 +1149,8 @@ def request_private_web_relay_material(*,root,lease,control_tls_name):
     try:
         if response.get("expires_at")!=lease["expires_at"]:
             raise ValueError("relay expiry mismatch")
+        if "connection" not in response:
+            raise ValueError("authenticated relay connection projection unavailable")
         return frontend.validate_web_relay_agent_material(key,response,owner_id=owner,
             lease_id=lease["lease_id"],server_epoch=lease["server_epoch"],scope_digest=lease["scope_digest"],
             control_tls_name=control_tls_name,now=int(time.time()))

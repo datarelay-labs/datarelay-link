@@ -97,6 +97,129 @@ class Child:
         if len(self.buffer)>65536:self.buffer=b''  # Never persist raw FRP output.
 
 
+
+class PrivateWebRelayAgent:
+    """One-shot POSIX Agent lifecycle for an isolated native relay.
+
+    Uses the existing signed management acquisition and stock frpc. Does not
+    join the ordinary client's auto-restart supervisor: a lost private session
+    must be retired by the Server and receive a new lease. No installed entry
+    point invokes this class. Caller schedules reconcile and owns revocation.
+    """
+    def __init__(self,root,*,workspace,binary):
+        import stat
+        self.root=Path(root).resolve(strict=True)
+        self.workspace=Path(workspace)
+        self.binary=Path(binary)
+        if (os.name!='posix' or self.root==Path('/')
+                or not self.workspace.is_absolute()
+                or self.workspace.resolve(strict=True)!=self.workspace
+                or self.root not in self.workspace.parents):
+            raise ValueError('private Agent relay requires isolated native workspace')
+        info=self.workspace.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.geteuid()
+                or stat.S_IMODE(info.st_mode)!=0o700):
+            raise ValueError('private Agent relay workspace is not owner-only')
+        if not self.binary.is_absolute() or self.binary.resolve(strict=True)!=self.binary:
+            raise ValueError('private Agent frpc path must be exact')
+        info=self.binary.stat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022
+                or not info.st_mode&0o111):
+            raise ValueError('private Agent frpc must be root-controlled and executable')
+        self._binary_identity=(info.st_dev,info.st_ino)
+        self._attempted=False
+        self._lease_id=None
+        self._deadline=None
+        self._expires_at=None
+        self._directory=None
+        self._process=None
+        self._retired=False
+
+    def start(self,lease,*,control_tls_name):
+        """Acquire once through verified HTTPS; do not retry ambiguous delivery."""
+        import drlink_mgmt_sync as mgmt
+        import frp_frontend as frontend
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes
+        if self._attempted or self._retired:
+            raise ValueError('private Agent relay requires a new lease lifecycle')
+        self._attempted=True
+        try:
+            if not isinstance(lease,dict):
+                raise ValueError('private Agent relay receipt unavailable')
+            self._lease_id=lease['lease_id']
+            self._expires_at=lease['expires_at']
+            remaining=self._expires_at-time.time()
+            if not 0<remaining<=3600:
+                raise ValueError('private Agent relay lease expired')
+            self._deadline=time.monotonic()+remaining
+            issued=mgmt.request_private_web_relay_material(root=str(self.root),
+                lease=lease,control_tls_name=control_tls_name)
+            connection=issued.pop('connection')
+            leaf=x509.load_pem_x509_certificate(issued['certificate'].encode('ascii'))
+            self._directory,paths=frontend.stage_private_web_relay_material(
+                self.workspace,issued,expected_certificate_sha256=leaf.fingerprint(hashes.SHA256()).hex())
+            text=frontend.render_web_relay_agent_connection(connection,
+                owner_id=lease['owner_id'],agent_material=paths)
+            path=Path(self._directory.name)/'frpc.toml'
+            fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+            with os.fdopen(fd,'w',encoding='utf-8') as handle:
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+            info=self.binary.stat()
+            if ((info.st_dev,info.st_ino)!=self._binary_identity or info.st_uid!=0
+                    or info.st_mode&0o022):
+                raise ValueError('private Agent frpc identity changed')
+            if time.time()>=self._expires_at or time.monotonic()>=self._deadline:
+                raise ValueError('private Agent relay lease expired before launch')
+            self._process=subprocess.Popen([str(self.binary),'-c',str(path)],
+                stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                cwd=self._directory.name,close_fds=True)
+            # Child creation is not proof of authenticated Login or Proxy
+            # registration. The Server's native inventory owns that evidence.
+            if self._process.poll() is not None:
+                raise ValueError('private Agent relay child exited during launch')
+            return {'lease_id':self._lease_id,'state':'CHILD_STARTED','activation':'NOT_ACTIVE'}
+        except BaseException:
+            self.stop()
+            raise
+
+    def stop(self):
+        """Stop only the directly owned child; retain files if exit is uncertain."""
+        self._retired=True
+        process=self._process
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=3)
+        if process is not None and process.poll() is None:
+            raise ValueError('private Agent relay exit unconfirmed')
+        if self._directory is not None:
+            self._directory.cleanup()
+            if Path(self._directory.name).exists():
+                raise ValueError('private Agent relay cleanup unconfirmed')
+            self._directory=None
+        return {'lease_id':self._lease_id,'state':'RETIRE_REQUIRED','activation':'NOT_ACTIVE'}
+
+    def reconcile(self,*,authority_current):
+        """Caller-provided authenticated lease observation, never a local allow flag."""
+        if not callable(authority_current):
+            raise ValueError('private Agent relay authority observation required')
+        try:
+            valid=(self._attempted and not self._retired and self._process is not None
+                   and self._process.poll() is None and time.time()<self._expires_at
+                   and time.monotonic()<self._deadline and authority_current(self._lease_id) is True)
+        except Exception:
+            valid=False
+        if not valid:
+            return self.stop()
+        return {'lease_id':self._lease_id,'state':'CHILD_STARTED','activation':'NOT_ACTIVE'}
+
+
 class ConfigWatch:
     """Linux directory watch handles atomic config replacement.
 

@@ -1159,7 +1159,7 @@ def validate_web_relay_agent_material(key,response,*,owner_id,lease_id,server_ep
     from cryptography.x509.oid import ExtendedKeyUsageOID
     fields={'protocol_version','lease_id','owner_id','server_epoch','scope_digest',
             'expires_at','control_tls_name','token','certificate','peer_ca','certificate_issuer'}
-    if (not isinstance(response,dict) or set(response)!=fields
+    if (not isinstance(response,dict) or set(response)-{'connection'}!=fields
             or type(response['protocol_version']) is not int or response['protocol_version']!=1
             or any(response[k]!=v for k,v in {'owner_id':owner_id,'lease_id':lease_id,
                 'server_epoch':server_epoch,'scope_digest':scope_digest,
@@ -1202,8 +1202,14 @@ def validate_web_relay_agent_material(key,response,*,owner_id,lease_id,server_ep
             or _web_relay_public_key_bytes(leaf.public_key())!=_web_relay_public_key_bytes(key.public_key())):
         raise ValueError('relay client certificate is not bound to local key')
     issuer.public_key().verify(leaf.signature,leaf.tbs_certificate_bytes,ec.ECDSA(leaf.signature_hash_algorithm))
-    return {'token':response['token'],'certificate':response['certificate'],
+    result={'token':response['token'],'certificate':response['certificate'],
             'peer_ca':response['peer_ca'],'private_key':key}
+    if 'connection' in response:
+        connection=validate_web_relay_agent_connection(response['connection'])
+        if connection['control_tls_name']!=control_tls_name:
+            raise ValueError('relay control identity differs from certificate review')
+        result['connection']=connection
+    return result
 
 
 
@@ -1228,7 +1234,7 @@ def _review_current_web_relay_scope_locked(plane,auth,lease,state):
         raise ValueError('relay lease authority changed')
 
 
-def issue_authenticated_web_relay_material(plane,verifier,headers,raw,*,control_tls_name):
+def issue_authenticated_web_relay_material(plane,verifier,headers,raw,*,control_tls_name,control_endpoint=None):
     """Internal lifecycle entry; no installed listener or API registration.
 
     A future qualified supervisor supplies the Server-owned TLS identity and
@@ -1273,6 +1279,12 @@ def issue_authenticated_web_relay_material(plane,verifier,headers,raw,*,control_
                 raise ValueError('relay material already issued; retire lease before reprovisioning')
             server,agent,receipt=_build_web_relay_session_material(lease,csr,
                 control_tls_name=control_tls_name,now=int(time.time()))
+            if control_endpoint is not None:
+                if not isinstance(control_endpoint,dict) or set(control_endpoint)!={'host','port'}:
+                    raise ValueError('invalid reviewed relay control endpoint')
+                agent['connection']=web_relay_agent_connection(lease['scope'],
+                    control_host=control_endpoint['host'],control_public_port=control_endpoint['port'],
+                    control_tls_name=control_tls_name)
             lease={**lease,'material_receipt':receipt}
             _web_relay_store_lease(plane,lease)
             # Keep secret objects in this return value only. operate's audit
@@ -1400,26 +1412,80 @@ def render_web_relay_server_config(scope, *, server_material,callback_path,inven
     return '\n'.join(server)+'\n'
 
 
-def render_web_relay_agent_config(scope, *, control_host,control_public_port,control_tls_name,agent_material):
-    """Render the matching Agent lane; caller supplies authenticated endpoint and scope."""
+
+def web_relay_agent_connection(scope, *, control_host, control_public_port, control_tls_name):
+    """Owner-only connection projection, excluding Server private metadata.
+
+    The lifecycle supplies an already reviewed control mapping. This function
+    does not create that mapping or attest public reachability.
+    """
     _validate_web_relay_scope(scope)
-    host=_require_host(control_host,'relay control host')
-    port=_require_port(control_public_port,'relay control port')
-    tls_name=_require_host(control_tls_name,'relay TLS identity')
-    _web_relay_tls_name(tls_name)
+    connection={'control_host':control_host,'control_port':control_public_port,
+        'control_tls_name':control_tls_name,
+        'routes':[{'proxy_name':name,'target_host':r['target_host'],
+                   'target_port':r['target_port'],'relay_port':r['relay_port']}
+                  for name,r in sorted(scope['routes'].items())]}
+    return validate_web_relay_agent_connection(connection)
+
+
+def validate_web_relay_agent_connection(connection):
+    if not isinstance(connection,dict) or set(connection)!={
+            'control_host','control_port','control_tls_name','routes'}:
+        raise ValueError('invalid private relay connection projection')
+    for field in ('control_host','control_tls_name'):
+        value=connection[field]
+        if not isinstance(value,str) or _require_host(value,field)!=value:
+            raise ValueError('invalid relay control identity')
+        _web_relay_tls_name(value)
+    if type(connection['control_port']) is not int or not 1<=connection['control_port']<=65535:
+        raise ValueError('invalid relay control port')
+    routes=connection['routes']
+    if not isinstance(routes,list) or not 1<=len(routes)<=256:
+        raise ValueError('invalid private relay route count')
+    names,ports=set(),set()
+    for r in routes:
+        if (not isinstance(r,dict) or set(r)!={'proxy_name','target_host','target_port','relay_port'}
+                or not isinstance(r['proxy_name'],str)
+                or not re.fullmatch(r'[A-Za-z0-9._-]{1,128}',r['proxy_name'])
+                or r['proxy_name'] in names or type(r['target_port']) is not int
+                or not 1<=r['target_port']<=65535 or type(r['relay_port']) is not int
+                or not 1024<r['relay_port']<=65535 or r['relay_port'] in ports
+                or not isinstance(r['target_host'],str)
+                or _require_host(r['target_host'],'relay target')!=r['target_host']):
+            raise ValueError('invalid or duplicate private relay route')
+        names.add(r['proxy_name'])
+        ports.add(r['relay_port'])
+    from copy import deepcopy
+    return deepcopy(connection)
+
+
+def render_web_relay_agent_connection(connection, *, owner_id,agent_material):
+    """Render only the MAC-verified Agent projection; never accept arbitrary TOML."""
+    connection=validate_web_relay_agent_connection(connection)
+    if not isinstance(owner_id,str) or not re.fullmatch(r'[0-9a-f]{32}',owner_id):
+        raise ValueError('invalid private relay owner')
     am=_web_relay_material_paths(agent_material)
     q=json.dumps
-    routes=scope['routes']
-    agent=['serverAddr = '+q(host),'serverPort = %d'%port,
-           'clientID = '+q(scope['owner_id']),
-           'transport.tls.enable = true','transport.tls.serverName = '+q(tls_name),
+    agent=['serverAddr = '+q(connection['control_host']),
+           'serverPort = %d'%connection['control_port'],
+           'clientID = '+q(owner_id),
+           'loginFailExit = true',
+           'transport.tls.enable = true',
+           'transport.tls.serverName = '+q(connection['control_tls_name']),
            'transport.heartbeatInterval = 30','transport.heartbeatTimeout = 90',
            *_web_relay_auth_tls(am)]
-    for proxy,r in sorted(routes.items()):
-        agent+=['[[proxies]]','name = '+q(proxy),'type = "tcp"',
+    for r in connection['routes']:
+        agent+=['[[proxies]]','name = '+q(r['proxy_name']),'type = "tcp"',
                 'localIP = '+q(r['target_host']),'localPort = %d'%r['target_port'],
                 'remotePort = %d'%r['relay_port']]
     return '\n'.join(agent)+'\n'
+
+
+def render_web_relay_agent_config(scope, *, control_host,control_public_port,control_tls_name,agent_material):
+    """Render the matching Agent lane; caller supplies authenticated endpoint and scope."""
+    connection=web_relay_agent_connection(scope,control_host=control_host,
+        control_public_port=control_public_port,control_tls_name=control_tls_name)
+    return render_web_relay_agent_connection(connection,owner_id=scope['owner_id'],agent_material=agent_material)
 
 
 def render_web_relay_session_configs(scope, *, control_host, control_public_port,
