@@ -542,6 +542,18 @@ class HsiServiceHostnames(unittest.TestCase):
                 mock.patch.object(frp_frontend,"_web_relay_port_unoccupied",return_value=True), \
                 mock.patch.object(sync,"_authenticate_mgmt_api",return_value=auth), \
                 mock.patch.object(sync,"_commit_auth_nonce"):
+            # A durable TLS issuance receipt blocks review/admission without
+            # consuming the managed sequence or allocating any private ports.
+            receipt=drlink_mcp_tls._issuance_receipt_path(self.tmp)
+            receipt.parent.mkdir(parents=True,exist_ok=True)
+            receipt.write_text("{}")
+            reply=frp_frontend.review_authenticated_web_relay_plan(self.plane,verifier,{},
+                json.dumps({"protocol_version":3}).encode(),private_ports=pool,available=True)
+            self.assertEqual(reply["state"],"NOT_READY")
+            with self.assertRaisesRegex(ValueError,"TLS issuance"):
+                reserve(body(1,"a"))
+            self.assertFalse(frp_frontend.web_relay_leased_ports(self.plane))
+            receipt.unlink()
             # Cancel before delayed reservation. No port or lease was granted.
             first=body(1,"a")
             self.assertFalse(cancel(first)["lease_retained"])

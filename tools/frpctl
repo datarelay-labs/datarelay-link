@@ -1416,12 +1416,18 @@ frpctl_nav_workflow() {
       frpctl_dispatch system certificate remote-service status || return $?
       id="$(frpctl_nav_prompt_id "Assigned HTTPS FQDN (0 cancels): " true)" || return 1
       [[ -n "$id" ]] || return 0
+      local auto_renew=""
+      local answer=""
+      read -r -p "Enable automatic renewal for this exact certificate scope? [y/N] " answer || return 1
+      if [[ "$answer" == y || "$answer" == Y || "$answer" == yes ]]; then
+        auto_renew=auto-renew
+      fi
       if [[ "$1" == renew_remote_service_certificate ]]; then
         value="$(frpctl_nav_prompt_id "Reviewed certificate revision (0 cancels): " true)" || return 1
         [[ -n "$value" ]] || return 0
-        frpctl_dispatch system certificate remote-service renew "$id" "$value"
+        frpctl_dispatch system certificate remote-service renew "$id" "$value" ${auto_renew:+"$auto_renew"}
       else
-        frpctl_dispatch system certificate remote-service issue "$id"
+        frpctl_dispatch system certificate remote-service issue "$id" ${auto_renew:+"$auto_renew"}
       fi
       ;;
     rollback_remote_service_certificate|revoke_remote_service_certificate)

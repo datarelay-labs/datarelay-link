@@ -2224,8 +2224,8 @@
       "system certificate preflight",
       "system certificate remote-service status",
       "system certificate remote-service preflight",
-      "system certificate remote-service issue <FQDN>",
-      "system certificate remote-service renew <FQDN> <REVISION>",
+      "system certificate remote-service issue <FQDN> [auto-renew]",
+      "system certificate remote-service renew <FQDN> <REVISION> [auto-renew]",
       "system certificate remote-service import <CERT> <KEY> [CHAIN]",
       "system certificate remote-service import-origin-trust <NAME> <CA>",
       "system certificate remote-service rollback <SCOPE> <REVISION>",
@@ -2483,15 +2483,22 @@
     "roles": "server",
     "category": "System",
     "summary": "Issue an exact Remote Service certificate",
-    "detail": "Confirmed HTTP-01 issuance for an assigned enabled HTTPS publication on a quiescent public single443 candidate. Staged only; no automatic activation. Renewal requires the observed revision.",
+    "detail": "Confirmed HTTP-01 issuance for an assigned enabled HTTPS publication on a quiescent public single443 candidate. Staged only; no automatic activation. Renewal requires the observed revision. Optional auto-renew authorizes bounded scheduled renewal for this exact ACME scope only while the frontend is quiescent.",
     "examples": [
-      "system certificate remote-service issue <FQDN>"
+      "system certificate remote-service issue <FQDN> [auto-renew]"
     ],
     "args": [
       {
         "name": "<FQDN>",
         "complete": null,
         "required": true
+      },
+      {
+        "name": "auto-renew",
+        "complete": [
+          "auto-renew"
+        ],
+        "required": false
       }
     ],
     "tail": null,
@@ -2514,9 +2521,9 @@
     "roles": "server",
     "category": "System",
     "summary": "Renew an exact Remote Service certificate",
-    "detail": "Confirmed HTTP-01 issuance for an assigned enabled HTTPS publication on a quiescent public single443 candidate. Staged only; no automatic activation. Renewal requires the observed revision.",
+    "detail": "Confirmed HTTP-01 issuance for an assigned enabled HTTPS publication on a quiescent public single443 candidate. Staged only; no automatic activation. Renewal requires the observed revision. Optional auto-renew authorizes bounded scheduled renewal for this exact ACME scope only while the frontend is quiescent.",
     "examples": [
-      "system certificate remote-service renew <FQDN> <REVISION>"
+      "system certificate remote-service renew <FQDN> <REVISION> [auto-renew]"
     ],
     "args": [
       {
@@ -2528,6 +2535,13 @@
         "name": "<REVISION>",
         "complete": null,
         "required": true
+      },
+      {
+        "name": "auto-renew",
+        "complete": [
+          "auto-renew"
+        ],
+        "required": false
       }
     ],
     "tail": null,

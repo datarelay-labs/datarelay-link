@@ -150,6 +150,89 @@ class ScopeTests(unittest.TestCase):
                 finally:
                     plane.close()
 
+    def test_automatic_acme_renewal_scope_backoff_and_manual_override(self):
+        from drlink_control_plane import ControlPlane
+        import frp_frontend as frontend
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/"etc/drlink").mkdir(parents=True)
+            config={"role":"server","public_ip":"control.example.com","publication_domain":"example.com",
+                    "deployment_mode":"single443","frp_control_public_port":443,
+                    "web_relay_port_start":18000,"web_relay_port_end":18009,"web_relay_public_ingress":True}
+            (root/"etc/drlink/config.json").write_text(json.dumps(config))
+            conf=root/"etc/drlink/frontend.conf"
+            conf.write_text("# prior frontend\n")
+            with patch.dict(os.environ,{"FRP_DEPLOY_TEST_ROOT":tmp,"DRLINK_SKIP_ACTIVATION":"1"}):
+                plane=ControlPlane(tmp)
+                try:
+                    owner="a"*32
+                    plane.upsert_client(owner,label="one",hostname="one")
+                    plane.reserve_pending_web_publication(owner,"portal",destination="this-host",
+                        service="https",enabled=True,tls_mode="server")
+                    host="portal.example.com"
+                    review=tls.review_remote_service_acme(plane,host,auto_renew=True)
+                    cert,key,chain=self.material((host,))
+                    with patch.object(tls,"preflight_hostname",return_value={"ok":True}), \
+                            patch.object(tls,"_validate_frontend_candidate"), \
+                            patch.object(tls,"issue_acme_certificate",return_value={
+                                "fullchain_pem":cert+chain,"key_pem":key}) as issue:
+                        view=tls.issue_reviewed_remote_service_acme(plane,review,reload=False)
+                    self.assertEqual(view["renewal_mode"],"AUTO_ACME")
+                    original_revision=view["revision"]
+                    now=int(time.time())
+                    with patch.object(tls,"RENEWAL_DAYS_BEFORE_EXPIRY",100), \
+                            patch.object(tls,"issue_reviewed_remote_service_acme",
+                                         side_effect=tls.McpTlsError("fixture failure")) as issue:
+                        with patch.object(frontend,"assert_web_relay_quiescent",side_effect=ValueError("retained")):
+                            result=tls.renew_remote_service_acme_if_due(plane,reload=False,now=now)
+                            self.assertEqual(result["attempted"],0)
+                            issue.assert_not_called()
+                        result=tls.renew_remote_service_acme_if_due(plane,reload=False,now=now)
+                        self.assertEqual(result["failed"],1)
+                        issue.assert_called_once()
+                        failed=tls.remote_service_certificate_status(root)[0]
+                        self.assertEqual(failed["revision"],original_revision)
+                        self.assertEqual(failed["fingerprint_sha256"],view["fingerprint_sha256"])
+                        self.assertGreater(failed["renewal_retry_after"],now)
+                        result=tls.renew_remote_service_acme_if_due(plane,reload=False,now=now)
+                        self.assertEqual(result["attempted"],0)
+                        issue.assert_called_once()
+                    cert2,key2,chain2=self.material((host,))
+                    with patch.object(tls,"RENEWAL_DAYS_BEFORE_EXPIRY",100), \
+                            patch.object(tls,"preflight_hostname",return_value={"ok":True}), \
+                            patch.object(tls,"_validate_frontend_candidate"), \
+                            patch.object(tls,"issue_acme_certificate",return_value={
+                                "fullchain_pem":cert2+chain2,"key_pem":key2}):
+                        result=tls.renew_remote_service_acme_if_due(plane,reload=False,
+                            now=failed["renewal_retry_after"])
+                    self.assertEqual(result["renewed"],1)
+                    renewed=tls.remote_service_certificate_status(root)[0]
+                    self.assertNotEqual(renewed["revision"],original_revision)
+                    self.assertEqual(renewed["renewal_mode"],"AUTO_ACME")
+                    self.assertEqual(renewed["renewal_failures"],0)
+                    state=tls.load_state(plane)
+                    state["acme_environment"]=tls.ACME_ENV_STAGING
+                    tls.save_state(plane,state)
+                    with patch.object(tls,"RENEWAL_DAYS_BEFORE_EXPIRY",100), \
+                            patch.object(tls,"issue_reviewed_remote_service_acme") as issue:
+                        result=tls.renew_remote_service_acme_if_due(plane,reload=False,now=now)
+                        self.assertEqual(result["attempted"],0)
+                        self.assertEqual(result["deferred"],1)
+                        issue.assert_not_called()
+                    # Manual import of the same material explicitly removes
+                    # scheduled authority without changing the certificate leaf.
+                    manual=tls._stage_remote_service_material(root,cert2,key2,chain2)
+                    self.assertEqual(manual["renewal_mode"],"MANUAL_IMPORT")
+                    self.assertEqual(manual["fingerprint_sha256"],renewed["fingerprint_sha256"])
+                    self.assertNotEqual(manual["revision"],renewed["revision"])
+                    with patch.object(tls,"RENEWAL_DAYS_BEFORE_EXPIRY",100), \
+                            patch.object(tls,"issue_reviewed_remote_service_acme") as issue:
+                        self.assertEqual(tls.renew_remote_service_acme_if_due(plane,reload=False,now=now)["attempted"],0)
+                        issue.assert_not_called()
+                finally:
+                    plane.close()
+
     def test_acme_failure_restores_frontend_without_staging(self):
         from drlink_control_plane import ControlPlane
         with tempfile.TemporaryDirectory() as tmp:
@@ -193,12 +276,14 @@ class ScopeTests(unittest.TestCase):
             with patch.dict(os.environ,{"FRP_DEPLOY_TEST_ROOT":tmp,"DRLINK_SKIP_ACTIVATION":"1"}):
                 plane=ControlPlane(tmp)
                 try:
-                    for op,args in (("issue",["portal.example.com"]),("renew",["portal.example.com","a"*64])):
+                    for op,args in (("issue",["portal.example.com"]),("renew",["portal.example.com","a"*64]),
+                                    ("issue",["portal.example.com","auto-renew"]),
+                                    ("renew",["portal.example.com","a"*64,"auto-renew"])):
                         cmd=["system","certificate","remote-service",op,*args]
                         self.assertEqual(grammar.match(cmd,"server")["action"],"control_plane")
                         self.assertNotEqual(grammar.match(cmd,"agent")["status"],"ok")
                         review={"hostname":"portal.example.com"}
-                        with patch.object(tls,"review_remote_service_acme",return_value=review), \
+                        with patch.object(tls,"review_remote_service_acme",return_value=review) as checked, \
                                 patch.object(tls,"issue_reviewed_remote_service_acme",return_value={"activation":"NOT_ACTIVE"}) as issue:
                             with patch("sys.stdin",io.StringIO("n\n")),redirect_stdout(io.StringIO()):
                                 self.assertEqual(dispatch(cmd,plane=plane),1)
@@ -206,6 +291,7 @@ class ScopeTests(unittest.TestCase):
                             with patch("sys.stdin",io.StringIO("y\n")),redirect_stdout(io.StringIO()):
                                 self.assertEqual(dispatch(cmd,plane=plane),0)
                             issue.assert_called_once_with(plane,review)
+                            self.assertEqual(checked.call_args.kwargs["auto_renew"],args[-1]=="auto-renew")
                 finally:
                     plane.close()
 

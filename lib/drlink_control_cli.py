@@ -1553,11 +1553,16 @@ def _remote_service_certificate(plane: ControlPlane, rest):
             report = mcp_tls.remote_service_certificate_preflight(plane.root, plane=plane)
             sys.stdout.write(json.dumps(report, indent=2) + "\n")
             return 1
-        if (len(rest)==2 and rest[0]=="issue") or (len(rest)==3 and rest[0]=="renew"):
+        if rest and rest[0] in ("issue","renew"):
+            required=2 if rest[0]=="issue" else 3
+            auto_renew=len(rest)==required+1 and rest[-1]=="auto-renew"
+            if len(rest)!=required and not auto_renew:
+                raise SystemExit("Usage: system certificate remote-service issue <FQDN> [auto-renew] | renew <FQDN> <REVISION> [auto-renew]")
             revision=rest[2] if rest[0]=="renew" else None
-            review=mcp_tls.review_remote_service_acme(plane,rest[1],expected_revision=revision)
+            review=mcp_tls.review_remote_service_acme(plane,rest[1],expected_revision=revision,auto_renew=auto_renew)
             if not _confirm_from_stdin(
-                    "Request ACME certificate for %s using temporary HTTP-01 routing? Existing Relay must be retired; certificate remains staged. [y/N]" % review["hostname"]):
+                    "Request ACME certificate for %s using temporary HTTP-01 routing (%s)? Existing Relay must be retired; certificate remains staged. [y/N]" %
+                    (review["hostname"],"automatic renewal enabled" if auto_renew else "manual renewal only")):
                 sys.stdout.write("Cancelled. No changes applied.\n")
                 return 1
             view=mcp_tls.issue_reviewed_remote_service_acme(plane,review)
@@ -1596,7 +1601,7 @@ def _remote_service_certificate(plane: ControlPlane, rest):
             sys.stdout.write("Certificate staged; NOT ACTIVE. No frontend or MCP change.\n")
             sys.stdout.write(json.dumps(view, indent=2) + "\n")
             return 0
-        raise SystemExit("Usage: system certificate remote-service status | preflight | issue <FQDN> | renew <FQDN> <REVISION> | import <CERT> <KEY> [CHAIN] | rollback <SCOPE> <REVISION> | revoke <SCOPE> <REVISION> | import-origin-trust <NAME> <CA>")
+        raise SystemExit("Usage: system certificate remote-service status | preflight | issue <FQDN> [auto-renew] | renew <FQDN> <REVISION> [auto-renew] | import <CERT> <KEY> [CHAIN] | rollback <SCOPE> <REVISION> | revoke <SCOPE> <REVISION> | import-origin-trust <NAME> <CA>")
     except McpTlsError as exc:
         raise SystemExit("%s (%s)" % (exc, exc.failure_class)) from exc
 
@@ -1613,8 +1618,8 @@ def _system_certificate(plane: ControlPlane, rest):
             "  system certificate preflight\n"
             "  system certificate remote-service status\n"
             "  system certificate remote-service preflight\n"
-            "  system certificate remote-service issue <FQDN>\n"
-            "  system certificate remote-service renew <FQDN> <REVISION>\n"
+            "  system certificate remote-service issue <FQDN> [auto-renew]\n"
+            "  system certificate remote-service renew <FQDN> <REVISION> [auto-renew]\n"
             "  system certificate remote-service import <CERT> <KEY> [CHAIN]\n"
             "  system certificate remote-service import-origin-trust <NAME> <CA>\n"
             "  system certificate remote-service rollback <SCOPE> <REVISION>\n"

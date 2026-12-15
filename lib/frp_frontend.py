@@ -1363,6 +1363,9 @@ def _allocate_web_relay_lease(plane,auth,plan,*,private_ports,lease_seconds,shar
     with auth.allocator.registry_lock():
         state=auth.allocator.load_registry()
         def writer():
+            from drlink_mcp_tls import _issuance_receipt_path
+            if os.path.lexists(_issuance_receipt_path(plane.root)):
+                raise ValueError('TLS issuance owns temporary frontend; relay admission unavailable')
             records,used=_web_relay_leases_locked(plane)
             if any(r['scope']['owner_id']==auth.machine_id for r in records.values()):
                 raise ValueError('owner already holds relay lease; retire it before reprovisioning')
@@ -1464,7 +1467,9 @@ def review_authenticated_web_relay_plan(plane,verifier,headers,raw,*,private_por
                 and other.get('mgmt_status')=='enrolled'
                 and other.get('mgmt_fingerprint')==auth.client['mgmt_fingerprint']
                 for mid,other in state.get('clients',{}).items())
-            ready=(available and configured and unique_identity and bool(selected) and
+            from drlink_mcp_tls import _issuance_receipt_path
+            ready=(available and not os.path.lexists(_issuance_receipt_path(plane.root))
+                and configured and unique_identity and bool(selected) and
                 all(r['state']=='REVIEWED_INTENT' and not r['blockers'] for r in selected) and
                 len(pool-used)>=len(selected)+3)
             existing=next((r for r in records.values() if r['scope']['owner_id']==auth.machine_id),None)

@@ -778,6 +778,24 @@ def _remote_service_cert_identity(material, scope, *, revoked=False):
     return names, host, cert
 
 
+def _validate_remote_acme_renewal(policy,names):
+    """Optional exact-scope opt-in, never inferred from an imported CA leaf."""
+    fields={"hostname","publication_id","server_epoch","directory","contact_email",
+            "failures","retry_after"}
+    if (not isinstance(policy,dict) or set(policy)!=fields or names!=[policy["hostname"]]
+            or any(not isinstance(policy[k],str) or not policy[k] or len(policy[k])>2048
+                   for k in ("hostname","publication_id","server_epoch","directory"))
+            or not isinstance(policy["contact_email"],str) or len(policy["contact_email"])>320
+            or type(policy["failures"]) is not int or not 0<=policy["failures"]<=100
+            or type(policy["retry_after"]) is not int or not 0<=policy["retry_after"]<=2**63-1):
+        raise ValueError("invalid exact-host ACME renewal policy")
+    from urllib.parse import urlsplit
+    url=urlsplit(policy["directory"])
+    if url.scheme!="https" or not url.hostname or url.username or url.password or url.fragment:
+        raise ValueError("invalid ACME renewal directory")
+    return policy
+
+
 def _read_remote_service_record(path):
     raw = _read_remote_service_material(path, secret=True, nofollow=True,
                                         limit=_REMOTE_SERVICE_RECORD_LIMIT)
@@ -794,14 +812,18 @@ def _read_remote_service_record(path):
             revision = hashlib.sha256(current["fullchain_pem"].encode("ascii")).hexdigest()
             return {"version": 2, "revision": revision, "state": "STAGED",
                     "current": current, "previous": None}
-        if (record["version"] != 2 or set(record) != {
+        if (record["version"] != 2 or set(record)-{"acme_renewal"} != {
                 "version", "revision", "state", "current", "previous"}
                 or not isinstance(record["revision"], str)
                 or not re.fullmatch(r"[0-9a-f]{64}", record["revision"])
                 or record["state"] not in ("STAGED", "REVOKED")):
             raise ValueError("invalid record version or lifecycle state")
         revoked = record["state"] == "REVOKED"
-        _remote_service_cert_identity(record["current"], scope, revoked=revoked)
+        names,_,_=_remote_service_cert_identity(record["current"], scope, revoked=revoked)
+        if "acme_renewal" in record:
+            if revoked:
+                raise ValueError("withdrawn scope retains renewal authority")
+            _validate_remote_acme_renewal(record["acme_renewal"],names)
         if record["previous"] is not None:
             if revoked:
                 raise ValueError("revoked scope retains private history")
@@ -847,6 +869,10 @@ def _remote_service_record_view(scope, record):
                else "NOT_DUE")
     view.update(revision=record["revision"], rollback_candidate=rollback,
                 renewal=renewal, renewal_mode="MANUAL_IMPORT")
+    if "acme_renewal" in record:
+        policy=record["acme_renewal"]
+        view.update(renewal_mode="AUTO_ACME",renewal_retry_after=policy["retry_after"],
+                    renewal_failures=policy["failures"])
     return view
 
 
@@ -1280,7 +1306,7 @@ def stage_remote_service_certificate(root, *, cert_path, key_path, chain_path=No
 _UNREVIEWED_REMOTE_CERT_REVISION=object()
 
 
-def _stage_remote_service_material(root,cert,key,chain=None,*,expected_revision=_UNREVIEWED_REMOTE_CERT_REVISION):
+def _stage_remote_service_material(root,cert,key,chain=None,*,expected_revision=_UNREVIEWED_REMOTE_CERT_REVISION,renewal_policy=None):
     """One canonical scope writer for operator import and reviewed issuance."""
     try:
         scope, names, host = _remote_service_scope(_pem_first_cert(cert))
@@ -1296,6 +1322,8 @@ def _stage_remote_service_material(root,cert,key,chain=None,*,expected_revision=
         serialization.NoEncryption())
     current_material = {"fullchain_pem": meta["fullchain_pem"].decode("ascii"),
                         "key_pem": key.decode("ascii")}
+    if renewal_policy is not None:
+        _validate_remote_acme_renewal(renewal_policy,names)
     store = _remote_service_store(root)
     # Share the lifecycle boundary with Server backup/restore and settings.
     try:
@@ -1325,10 +1353,15 @@ def _stage_remote_service_material(root,cert,key,chain=None,*,expected_revision=
                                           failure_class="CERT_REVOKED")
                 else:
                     if old["current"] == current_material:
-                        return _remote_service_record_view(scope, old)
-                    previous = old["current"]
+                        if old.get("acme_renewal")==renewal_policy:
+                            return _remote_service_record_view(scope, old)
+                        previous=old["previous"]
+                    else:
+                        previous = old["current"]
             updated = {"version": 2, "revision": secrets.token_hex(32), "state": "STAGED",
                        "current": current_material, "previous": previous}
+            if renewal_policy is not None:
+                updated["acme_renewal"]=renewal_policy
             view = _remote_service_record_view(scope, updated)
             _write_remote_service_record(path, updated)
             return view
@@ -1337,12 +1370,14 @@ def _stage_remote_service_material(root,cert,key,chain=None,*,expected_revision=
                           failure_class="STAGING_FAILED") from exc
 
 
-def review_remote_service_acme(plane,hostname,*,expected_revision=None):
+def review_remote_service_acme(plane,hostname,*,expected_revision=None,auto_renew=False):
     """Review one enabled exact HTTPS publication; never claim active TLS."""
     from frp_hostname import normalize_public_hostname
     from frp_frontend import plan_pending_web_ingress,relay_installed_http_port,_web_ingress_digest
     from frp_server_config import load_config
     try:
+        if type(auto_renew) is not bool:
+            raise ValueError("invalid automatic renewal selection")
         host=normalize_public_hostname(hostname)
         if not host or host!=hostname:
             raise ValueError("canonical exact hostname required")
@@ -1383,6 +1418,7 @@ def review_remote_service_acme(plane,hostname,*,expected_revision=None):
         return {"hostname":host,"publication_id":route["id"],"plan_digest":plan["digest"],
                 "server_epoch":plan["server_epoch"],"expected_revision":expected_revision,
                 "config_digest":_web_ingress_digest(cfg),
+                "auto_renew":auto_renew,
                 "acme_environment":state.get("acme_environment") or ACME_ENV_PRODUCTION,
                 "acme_directory_url":state.get("acme_directory_url") or "",
                 "contact_email":state.get("contact_email") or ""}
@@ -1390,21 +1426,25 @@ def review_remote_service_acme(plane,hostname,*,expected_revision=None):
         raise McpTlsError(str(exc),failure_class="REMOTE_SERVICE_ACME_NOT_READY") from exc
 
 
-def issue_reviewed_remote_service_acme(plane,review,*,reload=True):
-    """Issue/stage only in a quiescent public candidate, using existing HTTP-01 recovery.
+def _remote_acme_policy(review):
+    policy={k:review[k] for k in ("hostname","publication_id","server_epoch","contact_email")}
+    policy.update(directory=acme_directory_for_env(review["acme_environment"],review["acme_directory_url"]),
+                  failures=0,retry_after=0)
+    return _validate_remote_acme_renewal(policy,[review["hostname"]])
 
-    The same external issuance lock and generic frontend receipt prevent
-    concurrent MCP issuance and recover temporary routes after interruption.
-    The external order runs outside the lifecycle lock; an exact re-review
-    and scope revision CAS are mandatory before staging.
-    """
+
+def issue_reviewed_remote_service_acme(plane,review,*,reload=True):
+    """Stage exact-name issuance. Existing receipt fences new Relay admission."""
     from frp_frontend import assert_web_relay_quiescent
+    from frp_control_locks import registry_lock_path
+    from frp_server_config import load_config
     root=_root(plane.root)
     def assert_current():
         if review_remote_service_acme(plane,review["hostname"],
-                expected_revision=review["expected_revision"])!=review:
+                expected_revision=review["expected_revision"],auto_renew=review["auto_renew"])!=review:
             raise McpTlsError("Remote Service issuance review changed",failure_class="CERT_SCOPE_CONFLICT")
         assert_web_relay_quiescent(root)
+    policy=_remote_acme_policy(review) if review["auto_renew"] else None
     try:
         with acquire_tls_issuance_lock(root):
             with acquire_lifecycle_lock(root):
@@ -1415,47 +1455,130 @@ def issue_reviewed_remote_service_acme(plane,review,*,reload=True):
             if not pre["ok"]:
                 raise McpTlsError("Remote Service ACME DNS preflight failed",failure_class="ACME_PREFLIGHT_FAILED")
             with acquire_lifecycle_lock(root):
-                assert_current()
-                receipt={"schema":1,"attempt_id":secrets.token_hex(16),
-                         "active":_issuance_active_digests(root),
-                         "frontend":[_issuance_digest(root/"etc/drlink/frontend.conf")]}
-                if receipt["frontend"][0] is None:
-                    raise McpTlsError("installed frontend required",failure_class="PROXY_CONFIG_INVALID")
-                _store_issuance_receipt(root,receipt)
+                cfg=load_config(root/"etc/drlink/config.json")
+                registry=Path(cfg.get("registry_file") or root/"var/lib/drlink/runtime/client-inventory.json")
+                if not registry.is_absolute() or root!=Path("/") and root.resolve() not in registry.resolve().parents:
+                    raise ValueError("invalid issuance registry authority")
+                # Same registry lock as reservation, so receipt creation and
+                # no-lease proof are atomic with admission, not a check/race.
+                with ExclusiveFileLock(registry_lock_path(root,registry)):
+                    assert_current()
+                    receipt={"schema":1,"attempt_id":secrets.token_hex(16),
+                             "active":_issuance_active_digests(root),
+                             "frontend":[_issuance_digest(root/"etc/drlink/frontend.conf")]}
+                    if receipt["frontend"][0] is None:
+                        raise McpTlsError("installed frontend required",failure_class="PROXY_CONFIG_INVALID")
+                    _store_issuance_receipt(root,receipt)
                 def before_write(old,candidate):
                     receipt["frontend"]=[hashlib.sha256(old).hexdigest(),hashlib.sha256(candidate).hexdigest()]
                     _store_issuance_receipt(root,receipt)
                 snapshot=prepare_acme_http01_frontend(root,review["hostname"],reload=reload,_before_write=before_write)
                 if snapshot is None:
                     raise McpTlsError("HTTP-01 frontend unavailable",failure_class="PROXY_CONFIG_INVALID")
+            compensated=False
             try:
-                directory=acme_directory_for_env(review["acme_environment"],review["acme_directory_url"])
-                material=issue_acme_certificate(root,hostname=review["hostname"],directory_url=directory,
-                                                 contact_email=review["contact_email"])
-            finally:
+                try:
+                    directory=acme_directory_for_env(review["acme_environment"],review["acme_directory_url"])
+                    material=issue_acme_certificate(root,hostname=review["hostname"],directory_url=directory,
+                                                     contact_email=review["contact_email"])
+                finally:
+                    with acquire_lifecycle_lock(root):
+                        restore_acme_http01_frontend(root,snapshot,reload=reload)
+                        if _issuance_active_digests(root)!=receipt["active"]:
+                            raise McpTlsError("MCP material changed during issuance",
+                                              failure_class="TLS_ISSUANCE_RECOVERY_REQUIRED")
+                        _clear_http01_challenges(root)
+                        compensated=True
                 with acquire_lifecycle_lock(root):
-                    # An unrelated writer must not be overwritten. Keep the
-                    # durable receipt if exact compensation cannot be proven.
-                    restore_acme_http01_frontend(root,snapshot,reload=reload)
-                    if _issuance_active_digests(root)!=receipt["active"]:
-                        raise McpTlsError("MCP material changed during issuance",
-                                          failure_class="TLS_ISSUANCE_RECOVERY_REQUIRED")
-                    _clear_http01_challenges(root)
-                    _clear_issuance_receipt(root)
-            with acquire_lifecycle_lock(root):
-                assert_current()
-                _,names,_=_remote_service_scope(_pem_first_cert(material["fullchain_pem"]))
-                if names!=[review["hostname"]]:
-                    raise McpTlsError("issued certificate SAN differs from review",failure_class="HOSTNAME_MISMATCH")
-                view=_stage_remote_service_material(root,material["fullchain_pem"],material["key_pem"],
-                                                    expected_revision=review["expected_revision"])
-                _audit(plane,"remote_service_acme_staged",hostname=review["hostname"],mode=MODE_AUTO_ACME,
-                       extra={"revision":view["revision"],"fingerprint":view["fingerprint_sha256"]},
-                       purpose="remote-service")
-                return view
+                    assert_current()
+                    _,names,_=_remote_service_scope(_pem_first_cert(material["fullchain_pem"]))
+                    if names!=[review["hostname"]]:
+                        raise McpTlsError("issued certificate SAN differs from review",failure_class="HOSTNAME_MISMATCH")
+                    view=_stage_remote_service_material(root,material["fullchain_pem"],material["key_pem"],
+                        expected_revision=review["expected_revision"],renewal_policy=policy)
+                    _audit(plane,"remote_service_acme_staged",hostname=review["hostname"],mode=MODE_AUTO_ACME,
+                           extra={"revision":view["revision"],"fingerprint":view["fingerprint_sha256"]},
+                           purpose="remote-service")
+                    return view
+            finally:
+                # Keep admission fenced through the complete cert commit,
+                # even after successful temporary frontend compensation.
+                if compensated:
+                    with acquire_lifecycle_lock(root):
+                        _clear_issuance_receipt(root)
     except (OSError,ValueError,LockTimeout) as exc:
         raise McpTlsError("Remote Service ACME requires quiescent reviewed frontend",
                           failure_class="REMOTE_SERVICE_ACME_NOT_READY") from exc
+
+
+def renew_remote_service_acme_if_due(plane,*,reload=True,now=None,max_orders=4):
+    """Bounded timer batch, only explicitly opted-in exact ACME scopes.
+
+    Never retire active Relay routes to renew, and never silently change CA,
+    owner publication, epoch or opt-in. A failure retains the certificate.
+    """
+    from frp_frontend import assert_web_relay_quiescent
+    root=_root(plane.root)
+    timestamp=int(time.time() if now is None else now)
+    if type(max_orders) is not int or not 1<=max_orders<=16:
+        raise ValueError("invalid renewal batch bound")
+    result={"renewed":0,"failed":0,"deferred":0,"attempted":0}
+    try:
+        store=_remote_service_store(root)
+        records=remote_service_certificate_status(root)
+        if any(r["state"]=="INVALID" for r in records):
+            raise ValueError("certificate inventory invalid")
+        due=[r for r in records if r.get("renewal_mode")=="AUTO_ACME"
+             and r["state"] in ("STAGED","EXPIRED") and r["days_remaining"]<=RENEWAL_DAYS_BEFORE_EXPIRY
+             and r["renewal_retry_after"]<=timestamp]
+        if not due:
+            return result
+        assert_web_relay_quiescent(root)
+    except (OSError,ValueError,McpTlsError):
+        result["deferred"]+=1
+        return result
+    for view in sorted(due,key=lambda r:(r["not_after"],r["scope_id"])):
+        if result["attempted"]>=max_orders:
+            result["deferred"]+=1
+            continue
+        path=store/(view["scope_id"]+".json")
+        try:
+            record=_read_remote_service_record(path)
+            if record["revision"]!=view["revision"]:
+                result["deferred"]+=1
+                continue
+            policy=record.get("acme_renewal")
+            if not policy or policy["retry_after"]>timestamp:
+                result["deferred"]+=1
+                continue
+            review=review_remote_service_acme(plane,policy["hostname"],
+                expected_revision=record["revision"],auto_renew=True)
+            desired=_remote_acme_policy(review)
+            if any(policy[k]!=desired[k] for k in desired if k not in ("failures","retry_after")):
+                result["deferred"]+=1
+                continue
+        except (OSError,ValueError,KeyError,McpTlsError):
+            result["deferred"]+=1
+            continue
+        result["attempted"]+=1
+        try:
+            issue_reviewed_remote_service_acme(plane,review,reload=reload)
+            result["renewed"]+=1
+        except (OSError,ValueError,McpTlsError):
+            result["failed"]+=1
+            # Only the exact still-current scope and policy may receive
+            # backoff. No certificate revision change or material mutation.
+            try:
+                with acquire_lifecycle_lock(root):
+                    latest=_read_remote_service_record(path)
+                    if latest["revision"]==record["revision"] and latest.get("acme_renewal")==policy:
+                        failures=min(policy["failures"]+1,100)
+                        delay=RENEWAL_BACKOFF_SCHEDULE[min(failures-1,len(RENEWAL_BACKOFF_SCHEDULE)-1)]
+                        latest["acme_renewal"]={**policy,"failures":failures,"retry_after":timestamp+delay}
+                        _write_remote_service_record(path,latest)
+            except (OSError,ValueError,KeyError,McpTlsError,LockTimeout):
+                _LOG.warning("Remote Service renewal backoff could not be recorded")
+    return result
 
 
 def _write_secret_file(path: Path, data: bytes | str, mode: int = 0o600) -> None:
