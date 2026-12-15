@@ -89,6 +89,69 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
             self.assertEqual(lifecycle.reconcile_once(self.root)["status"], "HEARTBEAT")
             reconcile.assert_called_once_with(self.root)
 
+    def test_private_relay_excludes_existing_agent_writers_until_teardown(self):
+        import drlink_frpc_supervisor as supervisor
+        import drlink_mgmt_sync as mgmt
+        from frp_control_locks import ExclusiveFileLock, LockTimeout
+        root=Path(self.root)
+        state=root/'etc/frp'
+        state.mkdir(parents=True)
+        workspace=root/'private'
+        workspace.mkdir()
+        agent=mock.Mock(root=root,workspace=workspace)
+        review={'state':'REVIEWED_INTENT','server_epoch':'epoch','plan_digest':'a'*64}
+        lease={'lease_id':'b'*32}
+        locks=[state/'client-software-upgrade.lock',state/'client-synchronize.lock',
+               workspace/'relay-owner.lock']
+        def assert_owned(*args,**kwargs):
+            for lock in locks:
+                with self.assertRaises(LockTimeout):
+                    with ExclusiveFileLock(lock,timeout=0):
+                        self.fail('private relay lost Agent writer barrier')
+        agent.start.side_effect=assert_owned
+        agent.reconcile.return_value={'state':'RETIRE_REQUIRED'}
+        agent.stop.side_effect=assert_owned
+        with mock.patch.object(supervisor,'PrivateWebRelayAgent',return_value=agent), mock.patch.object(mgmt,'request_private_web_relay_review',return_value=review), mock.patch.object(mgmt,'request_private_web_relay_reservation',return_value=lease), mock.patch.object(mgmt,'request_private_web_relay_lease_action',side_effect=assert_owned) as revoke:
+            result=lifecycle.private_relay_worker(self.root,workspace=workspace,binary='/fixture/frpc',
+                epoch='epoch',digest='a'*64)
+        self.assertEqual(result['state'],'RETIRE_REQUIRED')
+        agent.stop.assert_called_once()
+        revoke.assert_called_once_with(root=self.root,lease=lease,action='revoke')
+        for lock in locks:
+            with ExclusiveFileLock(lock,timeout=0):
+                pass
+
+    def test_private_relay_refuses_busy_or_pending_agent_before_reservation(self):
+        import drlink_frpc_supervisor as supervisor
+        import drlink_mgmt_sync as mgmt
+        from frp_control_locks import ExclusiveFileLock, LockTimeout
+        root=Path(self.root)
+        state=root/'etc/frp'
+        state.mkdir(parents=True)
+        workspace=root/'private'
+        workspace.mkdir()
+        agent=mock.Mock(root=root,workspace=workspace)
+        args=dict(workspace=workspace,binary='/fixture/frpc',epoch='epoch',digest='a'*64)
+        with mock.patch.object(supervisor,'PrivateWebRelayAgent',return_value=agent), mock.patch.object(mgmt,'request_private_web_relay_review',return_value={'retained_lease':None}) as review, mock.patch.object(mgmt,'request_private_web_relay_reservation') as reserve:
+            for name in ('client-software-upgrade.lock','client-synchronize.lock'):
+                with ExclusiveFileLock(state/name,timeout=0), self.assertRaises(LockTimeout):
+                    lifecycle.private_relay_worker(self.root,**args)
+            for name in ('apply-pending.json','enroll-pending.json'):
+                pending=state/name
+                pending.write_text('unresolved')
+                with self.assertRaisesRegex(ValueError,'pending Agent transaction'):
+                    lifecycle.private_relay_worker(self.root,**args)
+                self.assertEqual(pending.read_text(),'unresolved')
+                pending.unlink()
+            review.assert_not_called()
+            reserve.assert_not_called()
+            # Recovery of a retained lease is not a new start.
+            (state/'apply-pending.json').write_text('unresolved')
+            result=lifecycle.private_relay_worker(self.root,retire_only=True,**args)
+            self.assertEqual(result['state'],'NO_RETAINED_LEASE')
+            reserve.assert_not_called()
+        self.assertFalse((workspace/'relay-attempt.json').exists())
+
     def test_heartbeat_applies_typed_remote_service_requests(self):
         requests = [{"id": "request"}]
         with mock.patch.object(v24, "apply_managed_remote_service_requests",

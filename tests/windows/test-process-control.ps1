@@ -2,6 +2,31 @@
 . (Join-Path $PSScriptRoot 'common.ps1')
 . (Join-Path $PSScriptRoot '_import.ps1')
 try {
+    # New private starts obey the ordinary Agent intent and recovery markers.
+    # No real private Relay request or process is issued by this test.
+    Assert-FrpEqual 'unknown' (Get-FrpClientRuntimeIntent) 'missing intent is not active'
+    $refused=$false
+    try { Assert-FrpPrivateRelayStartReady } catch { $refused=$true }
+    Assert-FrpTrue $refused 'unknown intent refuses private start'
+    Set-FrpClientRuntimeIntent -Intent paused
+    $refused=$false
+    try { Assert-FrpPrivateRelayStartReady } catch { $refused=$true }
+    Assert-FrpTrue $refused 'paused intent refuses private start'
+    Set-FrpClientRuntimeIntent -Intent active
+    Assert-FrpPrivateRelayStartReady
+    foreach($journal in @((Get-FrpRuntimeReconcileJournalPath),(Get-FrpEngineUpdateJournalPath),(Get-FrpPendingEnrollPath))) {
+        [IO.File]::WriteAllText($journal,'unresolved')
+        try {
+            $refused=$false
+            try { Assert-FrpPrivateRelayStartReady } catch { $refused=$true }
+            Assert-FrpTrue $refused 'retained transaction refuses private start'
+            Assert-FrpEqual 'unresolved' ([IO.File]::ReadAllText($journal)) 'retained journal preserved'
+        } finally { Remove-Item -LiteralPath $journal -Force }
+    }
+    $refused=$false
+    try { Invoke-FrpPrivateRelayWorkerLocked -Base 'fixture' -ReviewOnly | Out-Null } catch { $refused=$true }
+    Assert-FrpTrue $refused 'private worker cannot bypass canonical Agent lock'
+    Remove-Item -LiteralPath (Join-Path (Get-FrpStateDir) 'runtime-intent.json') -Force
     Clear-FrpStalePid
     $st = Get-FrpClientStatus
     Assert-FrpTrue (-not $st.Running) 'not running'

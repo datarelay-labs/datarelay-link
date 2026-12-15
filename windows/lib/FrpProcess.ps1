@@ -446,6 +446,21 @@ function Invoke-FrpPrivateRelayWorker {
     param([string]$Workspace,[string]$ServerEpoch,[string]$PlanDigest,[switch]$RetireOnly,[switch]$ReviewOnly)
     if ($ReviewOnly -and $RetireOnly) { throw 'ERROR: conflicting Relay modes' }
     $base=Get-FrpPrivateRelayWorkspace $Workspace
+    # Explicit isolated owner holds the existing Agent mutation lock for
+    # its entire child lifetime. No installed lifecycle task selects this
+    # exclusive qualification mode. Never race Apply, sync or engine update.
+    if (-not (Enter-FrpClientLock)) { throw 'ERROR: Agent management operation is running' }
+    try {
+        return Invoke-FrpPrivateRelayWorkerLocked -Base $base -ServerEpoch $ServerEpoch `
+            -PlanDigest $PlanDigest -RetireOnly:$RetireOnly -ReviewOnly:$ReviewOnly
+    } finally { Exit-FrpClientLock }
+}
+function Invoke-FrpPrivateRelayWorkerLocked {
+    param([string]$Base,[string]$ServerEpoch,[string]$PlanDigest,[switch]$RetireOnly,[switch]$ReviewOnly)
+    if ($script:FrpClientLockDepth -le 0 -or [string]$script:FrpClientLockOwner -ne [string]$PID) {
+        throw 'ERROR: private Relay requires Agent management lock'
+    }
+    $base=Get-FrpPrivateRelayWorkspace $Base
     $lockPath=Join-Path $base 'relay-owner.lock'
     if (Test-Path -LiteralPath $lockPath) {
         $item=Get-Item -LiteralPath $lockPath -ErrorAction Stop
@@ -462,6 +477,7 @@ function Invoke-FrpPrivateRelayWorker {
             if ($null -eq $review.retained_lease) { return @{state='NO_RETAINED_LEASE';activation='NOT_ACTIVE'} }
             return Request-FrpPrivateRelayAction $review.retained_lease revoke
         }
+        Assert-FrpPrivateRelayStartReady
         if ($review.state -cne 'REVIEWED_INTENT' -or $review.server_epoch -cne $ServerEpoch -or
             $review.plan_digest -cne $PlanDigest -or -not $ServerEpoch -or $PlanDigest -cnotmatch '^[0-9a-f]{64}$') {
             throw 'ERROR: explicit private Relay plan is not current'
@@ -471,8 +487,10 @@ function Invoke-FrpPrivateRelayWorker {
         $null=Write-FrpPrivateRelayFile (Join-Path $base 'relay-attempt.json') (Get-FrpCanonicalJson $review)
         $lease=Request-FrpPrivateRelayLease $ServerEpoch $PlanDigest
         $null=Write-FrpPrivateRelayFile (Join-Path $base 'relay-receipt.json') (Get-FrpCanonicalJson $lease)
+        Assert-FrpPrivateRelayStartReady
         $session=Start-FrpPrivateRelay $lease $base
         do {
+            if ((Get-FrpClientRuntimeIntent) -cne 'active') { break }
             $result=Invoke-FrpPrivateRelayReconcile $session
             if ($result.state -cne 'CHILD_STARTED') { break }
             Start-Sleep -Seconds 1
@@ -488,9 +506,22 @@ function Invoke-FrpPrivateRelayWorker {
         } finally { $lock.Dispose() }
     }
 }
+function Assert-FrpPrivateRelayStartReady {
+    # Recovery operations are still allowed when new starts are forbidden.
+    if ((Get-FrpClientRuntimeIntent) -cne 'active' -or
+        (Test-Path -LiteralPath (Get-FrpRuntimeReconcileJournalPath)) -or
+        (Test-Path -LiteralPath (Get-FrpEngineUpdateJournalPath)) -or
+        (Test-FrpPendingEnrollExists)) {
+        throw 'ERROR: private Relay start requires active, reconciled Agent intent'
+    }
+}
 function Start-FrpPrivateRelay {
     param($Lease,[string]$Workspace)
     # Explicit native fixture only. No installed worker invokes this yet.
+    if ($script:FrpClientLockDepth -le 0 -or [string]$script:FrpClientLockOwner -ne [string]$PID) {
+        throw 'ERROR: private Relay requires Agent management lock'
+    }
+    Assert-FrpPrivateRelayStartReady
     if ((Test-Path variable:script:FrpPrivateRelayRecovery) -and $null -ne $script:FrpPrivateRelayRecovery) {
         throw 'ERROR: private Relay owner requires retirement recovery'
     }
@@ -799,6 +830,23 @@ function Set-FrpClientRuntimeIntent {
     }
 }
 
+function Get-FrpClientRuntimeIntent {
+    # Absence on older installations is unknown. Read only; do not clear
+    # PID files, inspect unrelated processes, or mutate operator intent.
+    try {
+        $intentPath = Join-Path (Get-FrpStateDir) 'runtime-intent.json'
+        if (Test-Path -LiteralPath $intentPath) {
+            $item=Get-Item -LiteralPath $intentPath -ErrorAction Stop
+            if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                return 'unknown'
+            }
+            $saved = Get-Content -LiteralPath $intentPath -Raw | ConvertFrom-Json
+            if ($saved.intent -is [string] -and $saved.intent -cin @('active','paused')) { return $saved.intent }
+        }
+    } catch { }
+    return 'unknown'
+}
+
 function Get-FrpClientStatus {
     Clear-FrpStalePid
     $meta = Read-FrpPidMetadata
@@ -812,16 +860,7 @@ function Get-FrpClientStatus {
     if (Test-Path -LiteralPath (Get-FrpStatePath)) {
         try { $state = Read-FrpClientState } catch { }
     }
-    # Absence on an older installation is unknown, never an inferred pause.
-    # The marker is operator intent only; process/task observations stay separate.
-    $intent = 'unknown'
-    try {
-        $intentPath = Join-Path (Get-FrpStateDir) 'runtime-intent.json'
-        if (Test-Path -LiteralPath $intentPath) {
-            $saved = Get-Content -LiteralPath $intentPath -Raw | ConvertFrom-Json
-            if ($saved.intent -is [string] -and $saved.intent -in @('active','paused')) { $intent = $saved.intent }
-        }
-    } catch { }
+    $intent = Get-FrpClientRuntimeIntent
     $noRelay = $false
     if ($enrolled -and $state -and (Test-FrpObjectHasProperty -Object $state -Name 'services') -and $null -ne $state.services) {
         try { $noRelay = (Get-FrpEnabledServiceCount -Services $state.services) -eq 0 } catch { }
