@@ -740,15 +740,21 @@ class PrivateWebRelaySupervisor:
         elif installed_observer is not None or qualification_http_port is not None:
             raise ValueError("isolated relay cannot use installed service authority")
         if qualification_http_port is not None:
-            from frp_frontend import _web_relay_forbidden_ports
+            from frp_frontend import _web_relay_forbidden_ports, relay_installed_http_port, installed_relay_selection
             from frp_infrastructure_ports import web_relay_port_pool
-            if (type(qualification_http_port) is not int or not 1024<qualification_http_port<=65535
+            public=(root==Path('/') and qualification_http_port==80
+                    and relay_installed_http_port(allocator.cfg)==80 and installed_relay_selection()==80)
+            if (type(qualification_http_port) is not int or not (public or 1024<qualification_http_port<=65535)
                     or qualification_http_port in {6443,6103}
                     or not web_relay_port_pool(allocator.cfg)):
                 raise ValueError("installed relay qualification HTTP port unavailable")
             with allocator.registry_lock():
-                if qualification_http_port in (_web_relay_forbidden_ports(plane,registry=allocator.load_registry())
-                                              |web_relay_port_pool(allocator.cfg)):
+                state=allocator.load_registry()
+                if public:
+                    from frp_frontend import assert_public_web_ports_available
+                    assert_public_web_ports_available(plane,state)
+                elif qualification_http_port in (_web_relay_forbidden_ports(plane,registry=state)
+                                                |web_relay_port_pool(allocator.cfg)):
                     raise ValueError("installed relay qualification HTTP port conflicts")
         self._qualification_http_port=qualification_http_port
         if (sys.platform!="linux" or not runtime.is_absolute()
@@ -2048,11 +2054,17 @@ class SharedRelayFrontendOwner:
             return None
         port=supervisor._qualification_http_port
         with supervisor._allocator.registry_lock():
-            if port in (frontend._web_relay_forbidden_ports(supervisor._plane,
-                            registry=supervisor._allocator.load_registry())
-                        |web_relay_port_pool(supervisor._allocator.cfg)):
+            state=supervisor._allocator.load_registry()
+            if port==80:
+                frontend.assert_public_web_ports_available(supervisor._plane,state)
+            elif port in (frontend._web_relay_forbidden_ports(supervisor._plane,registry=state)
+                          |web_relay_port_pool(supervisor._allocator.cfg)):
                 raise ValueError('qualification HTTP port now conflicts with Server authority')
-        if not frontend._web_relay_port_unoccupied(port):
+        if port==80:
+            import drlink_mcp_tls as tls
+            if not tls._installed_http_listener_owned(self.generation):
+                raise ValueError('public HTTP listener is not owned by current frontend')
+        elif not frontend._web_relay_port_unoccupied(port):
             raise ValueError('qualification HTTP port is occupied')
         self.stage_web_ingress(http_port=port)
         return self.apply_staged_web_ingress()

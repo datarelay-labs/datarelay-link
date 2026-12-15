@@ -2374,7 +2374,7 @@ class Allocator:
         # allocator registry projection. Hold the existing registry transaction
         # while choosing/reserving a port. Do not infer free from corrupt state.
         try:
-            from frp_frontend import read_web_relay_leased_ports,relay_qualification_port
+            from frp_frontend import read_web_relay_leased_ports,relay_installed_http_port
             if RP is None:
                 raise ValueError("SQLite authority unavailable")
             root=RP.root_from_cfg(self.cfg)
@@ -2385,7 +2385,7 @@ class Allocator:
             try:
                 current=load_config(path)
                 protected.update(INFRA.web_relay_port_pool(current))
-                selected=relay_qualification_port(current)
+                selected=relay_installed_http_port(current)
                 if selected is not None:
                     protected.add(selected)
             except FileNotFoundError:
@@ -5806,8 +5806,11 @@ class _InstalledRelayRecoveryFactory:
         self.observer=observer
         self.contract=contract
         if qualification_http_port is not None:
-            if type(qualification_http_port) is not int or not 1024<qualification_http_port<=65535:
-                raise ValueError('native relay qualification requires explicit high HTTP port')
+            from frp_frontend import relay_installed_http_port, installed_relay_selection
+            public=(qualification_http_port==80 and relay_installed_http_port(allocator.cfg)==80
+                    and installed_relay_selection()==80)
+            if type(qualification_http_port) is not int or not (public or 1024<qualification_http_port<=65535):
+                raise ValueError('native relay requires exact installed HTTP selection')
             from frp_infrastructure_ports import web_relay_port_pool
             from frp_frontend import _external_reserved_ports
             if (not web_relay_port_pool(allocator.cfg)
@@ -6183,8 +6186,8 @@ def main():
     factory=None
     # Only the canonical installed unit consumes the same explicit selection
     # as MCP and boot preparation. Existing fixture flags retain their scope.
-    from frp_frontend import relay_qualification_port
-    selected=relay_qualification_port(allocator.cfg)
+    from frp_frontend import relay_installed_http_port
+    selected=relay_installed_http_port(allocator.cfg)
     if selected is not None:
         from frp_frontend import installed_relay_selection
         if (Path(args.config)!=Path('/etc/drlink/config.json')

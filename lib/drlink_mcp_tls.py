@@ -2260,7 +2260,7 @@ def _web_frontend_review(web,control_reviews):
     """Durable non-secret identity; no PEMs or caller material paths."""
     import frp_frontend as frontend
     fields={'plan','relay_bindings','certificate_files','origin_trust_files','http_port','ipv6'}
-    if not isinstance(web,dict) or set(web) not in (fields,fields|{'destinations'}):
+    if not isinstance(web,dict) or set(web) not in (fields,fields|{'destinations'},fields|{'public_http'}):
         raise ValueError('invalid shared web generation input')
     plan=web['plan']
     selected=frontend.validate_web_ingress_relay_bindings(plan,web['relay_bindings'])
@@ -2281,6 +2281,10 @@ def _web_frontend_review(web,control_reviews):
             'origin_trust_sha256':r.get('origin_trust_sha256')})
     result={'schema_version':1,'plan_digest':plan['digest'],'server_epoch':plan['server_epoch'],
             'http_port':web['http_port'],'ipv6':web['ipv6'],'routes':routes}
+    if (web.get('public_http') is True)!=(plan['topology'].get('public_http') is True):
+        raise ValueError('public Web review differs from canonical plan topology')
+    if 'public_http' in web:
+        result['public_http']=web['public_http']
     if 'destinations' in web:
         result['destinations']=frontend.validate_isolated_web_destinations(web['destinations'],web['ipv6'])
     _web_frontend_review_digest(result)
@@ -2292,11 +2296,14 @@ def _web_frontend_review_digest(review):
     if review is None:
         return None
     fields={'schema_version','plan_digest','server_epoch','http_port','ipv6','routes'}
-    if (not isinstance(review,dict) or set(review) not in (fields,fields|{'destinations'}) or type(review['schema_version']) is not int
+    public=isinstance(review,dict) and review.get('public_http') is True
+    if (not isinstance(review,dict) or set(review) not in (fields,fields|{'destinations'},fields|{'public_http'})
+            or ('public_http' in review and not (public and review['http_port']==80 and review['ipv6'] is False))
+            or type(review['schema_version']) is not int
             or review['schema_version']!=1 or not isinstance(review['plan_digest'],str)
             or not re.fullmatch(r'[0-9a-f]{64}',review['plan_digest'])
             or not isinstance(review['server_epoch'],str) or not review['server_epoch']
-            or type(review['http_port']) is not int or not 1024<review['http_port']<=65535
+            or type(review['http_port']) is not int or not (public or 1024<review['http_port']<=65535)
             or type(review['ipv6']) is not bool or not isinstance(review['routes'],list)
             or not 1<=len(review['routes'])<=256):
         raise ValueError('invalid durable web generation review')
@@ -2813,7 +2820,8 @@ def _read_private_relay_frontend_journal(base):
                     or web is None or resources['plan_digest']!=web['plan_digest']):
                 raise ValueError('web journal/resource generation mismatch')
         retired=record['retired_web_reviews']
-        if not isinstance(retired,list) or len(retired)>2 or retired!=_retired_web_reviews(*retired):
+        if (not isinstance(retired,list) or len(retired)>2 or retired!=_retired_web_reviews(*retired)
+                or any(w.get('public_http') and (base!=Path('/') or version!=3) for w in retired)):
             raise ValueError('invalid retired web generation reviews')
     for name,reviews in (('previous','previous_reviews'),('candidate','current_reviews')):
         content=base64.b64decode(record[name],validate=True)
@@ -2826,6 +2834,8 @@ def _read_private_relay_frontend_journal(base):
                 or web is not None and not record[reviews]):
             raise ValueError('private web frontend recovery journal identity mismatch')
         if web is not None:
+            if web.get('public_http') and (base!=Path('/') or version!=3):
+                raise ValueError('public Web review requires installed resource journal')
             owners={(r['owner_id'],r['lease_id'],r['server_epoch']) for r in record[reviews]}
             if owners!={(r['owner_id'],r['lease_id'],web['server_epoch']) for r in web['routes']}:
                 raise ValueError('private web frontend journal lease mismatch')
@@ -3745,6 +3755,12 @@ class NativeWebRouteProof:
             if ((info.st_dev,info.st_ino)!=self.peer.identity or info.st_uid!=self.peer.uid
                     or stat.S_IMODE(info.st_mode)!=0o700 or not stat.S_ISDIR(info.st_mode)):
                 return False
+            if review.get('public_http') and (
+                    self.generation.base!=Path('/') or self.port!=443
+                    or frontend.installed_relay_selection()!=80
+                    or not _installed_http_listener_owned(self.generation,
+                        require_listener=any(r['public_scheme']=='http' for r in review['routes']))):
+                return False
             workers=self.generation._workers()
             if not workers or self.generation.previous_workers&workers:
                 return False
@@ -3773,11 +3789,85 @@ class NativeWebRouteProof:
             return False
 
 
+def _installed_http_listener_owned(generation, *, require_listener=False):
+    """Only the canonical nginx master may already own shared TCP/80.
+
+    A free port is acceptable before apply, never evidence of a running
+    HTTP generation. This is a point-in-time check; actual bind/reload and
+    independent route proof remain mandatory.
+    """
+    try:
+        if (type(generation) is not NativeInstalledRelayFrontendGeneration
+                or not generation._master_current()):
+            return False
+        def listeners():
+            result=set()
+            for table in ('/proc/net/tcp','/proc/net/tcp6'):
+                with open(table,encoding='ascii') as stream:
+                    next(stream)
+                    for line in stream:
+                        parts=line.split()
+                        if len(parts)<10:
+                            raise ValueError('invalid listener inventory')
+                        if parts[3]=='0A' and int(parts[1].rsplit(':',1)[1],16)==80:
+                            result.add('socket:['+str(int(parts[9]))+']')
+            return result
+        before=listeners()
+        if require_listener and not before:
+            return False
+        owned=set()
+        with os.scandir('/proc/%d/fd'%generation.owner.pid) as entries:
+            for entry in entries:
+                try:
+                    target=os.readlink(entry.path)
+                except FileNotFoundError:
+                    continue
+                if target in before:
+                    owned.add(target)
+        return (owned==before and listeners()==before and generation._master_current())
+    except (OSError,ValueError,AttributeError,TypeError,StopIteration):
+        return False
+
+
+def _retired_public_http_route_absent(generation,hostname,address,*,deadline=None):
+    """After worker retirement, preserve ACME while proving a retired Host
+    cannot reach an old Web route. Never issue an ACME token request.
+    """
+    import errno
+    try:
+        if not _installed_http_listener_owned(generation):
+            return False
+        own_deadline=_native_probe_deadline(2,deadline)
+        try:
+            conn=socket.create_connection((address,80),timeout=_native_probe_remaining(own_deadline))
+        except OSError as exc:
+            return exc.errno==errno.ECONNREFUSED and _installed_http_listener_owned(generation)
+        with conn:
+            if not _installed_http_listener_owned(generation,require_listener=True):
+                return False
+            conn.settimeout(_native_probe_remaining(own_deadline))
+            conn.sendall(('GET /__drlink_retired/'+secrets.token_hex(16)+' HTTP/1.1\r\nHost: '+hostname+
+                          '\r\nConnection: close\r\n\r\n').encode('ascii'))
+            status=bytearray()
+            while len(status)<256 and not status.endswith(b'\r\n'):
+                conn.settimeout(_native_probe_remaining(own_deadline))
+                chunk=conn.recv(1)
+                if not chunk:
+                    return False
+                status.extend(chunk)
+            return (re.fullmatch(rb'HTTP/1\.[01] (404|421) [^\r\n]*\r\n',bytes(status)) is not None
+                    and _installed_http_listener_owned(generation,require_listener=True)
+                    and _native_probe_remaining(own_deadline)>0)
+    except (OSError,ValueError,TypeError):
+        return False
+
+
 def _retired_web_routes_absent(generation,expected,management,port,*,deadline=None):
     """Cold retirement proof: no old owned socket path or kernel listener.
 
-    HTTP listener must be gone; HTTPS must reject SNI or present the exact
-    pre-existing management peer without sending application data.
+    High-port HTTP must be gone; a shared public HTTP listener may retain
+    ACME but must reject retired Hosts. HTTPS must reject SNI or present
+    the exact pre-existing management peer without sending application data.
     """
     import errno
     import frp_frontend as frontend
@@ -3840,12 +3930,17 @@ def _retired_web_routes_absent(generation,expected,management,port,*,deadline=No
                                 port,route['hostname'],management,address=address,timeout=budget(),deadline=deadline)):
                         return False
             for address in addresses:
-                try:
-                    with socket.create_connection((address,review['http_port']),timeout=budget()):
+                if review.get('public_http'):
+                    if not installed or any(not _retired_public_http_route_absent(
+                            generation,r['hostname'],address,deadline=deadline) for r in review['routes']):
                         return False
-                except OSError as exc:
-                    if exc.errno!=errno.ECONNREFUSED:
-                        return False
+                else:
+                    try:
+                        with socket.create_connection((address,review['http_port']),timeout=budget()):
+                            return False
+                    except OSError as exc:
+                        if exc.errno!=errno.ECONNREFUSED:
+                            return False
         for path in paths:
             try:
                 Path(path).lstat()

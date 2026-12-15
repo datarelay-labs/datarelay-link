@@ -601,16 +601,16 @@ def assert_private_web_relay_config_change(path,cfg):
     path=Path(path)
     root=path.resolve().parent.parent.parent
     old=load_config(path) if path.is_file() else {}
-    fields=("web_relay_port_start","web_relay_port_end","web_relay_qualification_http_port")
+    fields=("web_relay_port_start","web_relay_port_end","web_relay_qualification_http_port","web_relay_public_ingress")
     if not any(k in old or k in cfg for k in fields):
         return
     from frp_infrastructure_ports import (web_relay_port_pool,coerce_port,infrastructure_ports,
                                           service_port_range,tcp_relay_port_range)
     from frp_frontend import (read_web_relay_port_inventory,load_external_vhosts,
-                              _external_reserved_ports,relay_qualification_port,
+                              _external_reserved_ports,relay_installed_http_port,
                               assert_web_relay_quiescent)
-    selected=relay_qualification_port(cfg)
-    if old.get('web_relay_qualification_http_port')!=selected:
+    selected=relay_installed_http_port(cfg)
+    if relay_installed_http_port(old)!=selected:
         assert_web_relay_quiescent(str(root))
     pool=web_relay_port_pool(cfg)
     leased,direct=read_web_relay_port_inventory(str(root))
@@ -628,6 +628,8 @@ def assert_private_web_relay_config_change(path,cfg):
     if not pool:
         return
     reserved=pool|direct|({selected} if selected is not None else set())
+    if selected==80:
+        reserved.add(443)
     registry=Path(cfg.get("registry_file") or root/"var/lib/drlink/runtime/client-inventory.json")
     if not registry.is_absolute() or (root!=Path("/") and root not in registry.resolve().parents):
         raise ConfigError("private relay registry path differs from Server root")
@@ -660,7 +662,7 @@ def assert_private_web_relay_config_change(path,cfg):
 def atomic_write_config(path, cfg):
     path=Path(path)
     old=load_config(path) if path.name=="config.json" and path.parent.name=="drlink" and path.is_file() else {}
-    fields=("web_relay_port_start","web_relay_port_end","web_relay_qualification_http_port")
+    fields=("web_relay_port_start","web_relay_port_end","web_relay_qualification_http_port","web_relay_public_ingress")
     if path.name!="config.json" or path.parent.name!="drlink" or not any(k in old or k in cfg for k in fields):
         return _atomic_write_config_unlocked(path,cfg)
     # The existing caller owns the lifecycle lock. Serialize the check and

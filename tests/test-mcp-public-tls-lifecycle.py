@@ -2290,6 +2290,40 @@ class TestInstalledRelayFrontendGeneration(unittest.TestCase):
             fe.main(['--prepare-selected-installed-source-topology'])
             provision.assert_called_once_with(create_account=False)
 
+    def test_public_http_selection_is_distinct_and_never_default(self):
+        fe=self.fe
+        base={'deployment_mode':'single443','web_relay_port_start':18000,
+              'web_relay_port_end':18099}
+        self.assertIsNone(fe.relay_installed_http_port(base))
+        selected=dict(base,web_relay_public_ingress=True)
+        self.assertEqual(fe.relay_installed_http_port(selected),80)
+        for override in ({'deployment_mode':'direct'},{'frp_control_public_port':8443},
+                         {'web_relay_qualification_http_port':18480},
+                         {'port_start':80,'port_end':99},{'web_relay_public_ingress':'true'},
+                         {'remote_service_sni_enabled':True}):
+            with self.subTest(override=override),self.assertRaises(ValueError):
+                fe.relay_installed_http_port(dict(selected,**override))
+
+    def test_public_http_retirement_probe_accepts_only_owned_rejection(self):
+        generation=self.generation
+        for response,expected in ((b'HTTP/1.1 404 Not Found\r\n',True),
+                                  (b'HTTP/1.1 421 Misdirected Request\r\n',True),
+                                  (b'HTTP/1.1 200 OK\r\n',False),
+                                  (b'HTTP/1.1 502 Bad Gateway\r\n',False)):
+            connection=mock.MagicMock()
+            connection.__enter__.return_value=connection
+            connection.recv.side_effect=[bytes([byte]) for byte in response]
+            with mock.patch.object(mcp_tls,'_installed_http_listener_owned',return_value=True), \
+                    mock.patch.object(mcp_tls.socket,'create_connection',return_value=connection):
+                self.assertEqual(mcp_tls._retired_public_http_route_absent(
+                    generation,'portal.example.com','127.0.0.1'),expected)
+                self.assertIn(b'Host: portal.example.com',connection.sendall.call_args.args[0])
+        with mock.patch.object(mcp_tls,'_installed_http_listener_owned',return_value=False), \
+                mock.patch.object(mcp_tls.socket,'create_connection') as connect:
+            self.assertFalse(mcp_tls._retired_public_http_route_absent(
+                generation,'portal.example.com','127.0.0.1'))
+            connect.assert_not_called()
+
     def test_topology_identity_replacement_is_not_current(self):
         with mock.patch.object(self.topology,'_observe',return_value=self.topology.identity), \
                 mock.patch.object(self.topology,'_observe_temp',return_value=self.topology.temp_identity):
@@ -2464,6 +2498,30 @@ class TestInstalledRelayFrontendGeneration(unittest.TestCase):
                     owner._review_owned_resources.return_value=candidate
                     with self.subTest(port=port),self.assertRaises(ValueError):
                         fe.render_nginx_conf(**dict(args,reviewed_web_ingress=candidate))
+                public_plan=dict(plan,topology=dict(plan['topology'],public_http=True))
+                public_plan['digest']=fe._web_ingress_digest({k:v for k,v in public_plan.items() if k!='digest'})
+                public=dict(web,plan=public_plan,http_port=80,public_http=True)
+                owner._review_owned_resources.return_value=public
+                public_args=dict(args,reviewed_web_ingress=public,acme_webroot='/var/lib/drlink/acme',
+                                 acme_http_hostname='control.example.com')
+                with mock.patch.object(fe,'installed_relay_selection',return_value=80):
+                    rendered=fe.render_nginx_conf(**public_args)
+                    self.assertIn('listen 0.0.0.0:80 default_server;',rendered)
+                    self.assertIn('listen 0.0.0.0:80;',rendered)
+                    self.assertIn('location ^~ /.well-known/acme-challenge/',rendered)
+                    self.assertIn('server_name control.example.com;',rendered)
+                    self.assertIn('return 421;',rendered)
+                    self.assertIn('listen unix:/run/drlink-frontend-source/management.sock ssl proxy_protocol;',rendered)
+                    review=mcp_tls._web_frontend_review(public,[control])
+                    self.assertTrue(review['public_http'])
+                    self.assertEqual(review['http_port'],80)
+                    with self.assertRaises(ValueError):
+                        mcp_tls._web_frontend_review_digest(dict(review,public_http=False))
+                    with self.assertRaises(ValueError):
+                        fe.render_nginx_conf(**dict(public_args,frontend_port=8443))
+                with mock.patch.object(fe,'installed_relay_selection',return_value=18480):
+                    with self.assertRaises(ValueError):
+                        fe.render_nginx_conf(**public_args)
                 owner._review_owned_resources.return_value=web
                 for overrides in ({'installed_web_resources':None},
                                   {'installed_web_resources':object()},

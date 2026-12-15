@@ -56,6 +56,32 @@ def relay_qualification_port(cfg):
     return port
 
 
+def relay_installed_http_port(cfg):
+    """Explicit single443 product candidate selection, distinct from fixture.
+
+    This setting is internal to the installed lifecycle. It is not a
+    default, CLI activation command, or permission to bypass route proof.
+    """
+    from frp_infrastructure_ports import (web_relay_port_pool, service_port_range,
+        tcp_relay_port_range, infrastructure_ports, cfg_frontend_listen_port)
+    public=cfg.get('web_relay_public_ingress',False)
+    if type(public) is not bool:
+        raise ValueError('invalid installed public Web selection')
+    qualification=relay_qualification_port(cfg)
+    if not public:
+        return qualification
+    if (qualification is not None or normalize_deployment_mode(cfg.get('deployment_mode'))!='single443'
+            or cfg_frontend_listen_port(cfg)!=443
+            or cfg.get('frp_control_public_port',443)!=443
+            or not web_relay_port_pool(cfg)
+            or any(lo<=80<=hi or lo<=443<=hi for lo,hi in
+                   (service_port_range(cfg),tcp_relay_port_range(cfg)))
+            or 80 in infrastructure_ports(cfg)
+            or cfg.get('remote_service_sni_enabled') is True):
+        raise ValueError('public Web ingress requires disjoint canonical single443 topology')
+    return 80
+
+
 def installed_relay_selection():
     """Read one canonical Server selection without deriving a new authority."""
     if sys.platform!='linux' or os.geteuid()!=0:
@@ -75,7 +101,7 @@ def installed_relay_selection():
         cfg=json.loads(stream.read(1024*1024+1),object_pairs_hook=_unique_json)
     if not isinstance(cfg,dict):
         raise ValueError('invalid installed Server configuration')
-    return relay_qualification_port(cfg)
+    return relay_installed_http_port(cfg)
 
 
 class InstalledNativeSourceTopology:
@@ -429,6 +455,10 @@ def plan_pending_web_ingress(plane, *, records=_UNREAD_WEB_INGRESS_CERTS):
         topology = {'deployment_mode': normalize_deployment_mode(cfg.get('deployment_mode')),
                     'reserved_authorities': sorted(reserved),
                     'idle_timeout_seconds': remote_service_idle_timeout_seconds(cfg)}
+        if cfg.get('web_relay_public_ingress') is True:
+            if relay_installed_http_port(cfg)!=80:
+                raise ValueError('public Web topology unavailable')
+            topology['public_http']=True
         if records is _UNREAD_WEB_INGRESS_CERTS:
             try:
                 records = tls.remote_service_certificate_status(plane.root)
@@ -594,7 +624,7 @@ def validate_isolated_web_destinations(value,ipv6):
 def _render_web_ingress_fragments(selected, *, relay_bindings, certificate_files,
                                   origin_trust_files, http_port, internal_listen,
                                   tls_socket, tls_internal_port, native_socket_dir,
-                                  http_v6, idle):
+                                  http_v6, idle, public_http=False):
     """One route renderer for both isolated candidate and shared frontend.
 
     The callers own listener topology, exact reviewed binding validation,
@@ -623,7 +653,7 @@ def _render_web_ingress_fragments(selected, *, relay_bindings, certificate_files
             'origin_tls_name':route.get('origin_tls_name'),'origin_trust_ref':route.get('origin_trust_ref')},
             application=app,tls_mode=mode)
         cert_config = ''
-        listen = '127.0.0.1:%d' % http_port
+        listen = '0.0.0.0:80' if public_http else '127.0.0.1:%d' % http_port
         if scheme == 'https':
             stream_routes.append('        %s %s;' % (hostname,
                 'unix:'+tls_socket if native else '127.0.0.1:%d'%tls_internal_port))
@@ -884,6 +914,34 @@ def _web_relay_forbidden_ports(plane, *, registry=None):
     external=load_external_vhosts(Path(plane.root or '/'))
     forbidden.update(entry['backend_port'] for entry in external)
     return forbidden
+
+
+def assert_public_web_ports_available(plane,registry):
+    from frp_server_config import load_config
+    from frp_infrastructure_ports import coerce_port
+    if Path(plane.root or '/').resolve()!=Path('/') or installed_relay_selection()!=80:
+        raise ValueError('public Web requires exact installed selection')
+    cfg=load_config(Path('/etc/drlink/config.json'))
+    if relay_installed_http_port(cfg)!=80:
+        raise ValueError('public Web selection changed')
+    occupied=set()
+    def add(value):
+        port=coerce_port(value)
+        if port is None:
+            raise ValueError('invalid registry public port inventory')
+        occupied.add(port)
+    for p in registry.get('reserved') or []:
+        add(p)
+    for client in registry['clients'].values():
+        for service in client.get('services',{}).values():
+            if service.get('remote_port') is not None:
+                add(service['remote_port'])
+    for table in ('port_reservations','published_services'):
+        occupied.update(row[0] for row in plane.conn.execute(
+            'SELECT public_port FROM '+table+' WHERE released=0 AND public_port IS NOT NULL'))
+    occupied.update(v['backend_port'] for v in load_external_vhosts('/'))
+    if occupied & {80,443}:
+        raise ValueError('public Web listener overlaps existing publication authority')
 
 
 def _review_web_relay_scope_locked(plane,auth,plan,*,state,relay_bindings,
@@ -2566,12 +2624,17 @@ class NativeWebIngressResources:
                 raise ValueError('installed web resources require exact prior running generation')
         elif installed_generation is not None:
             raise ValueError('installed web resources cannot bind isolated root')
+        public_http=(root==Path('/') and http_port==80 and installed_relay_selection()==80)
+        if public_http!=(plan.get('topology',{}).get('public_http') is True):
+            raise ValueError('Web resource listener selection differs from reviewed plan')
+        if public_http and (ipv6 or destinations is not None):
+            raise ValueError('installed public Web candidate supports IPv4 only')
         if (sys.platform!='linux' or not workspace.is_absolute()
                 or workspace.resolve(strict=True)!=workspace or root not in workspace.parents
                 or not directory.is_absolute() or directory.resolve(strict=True)!=directory
                 or root not in directory.parents or type(worker_uid) is not int or worker_uid<=0
                 or os.geteuid() not in (0,worker_uid)
-                or type(http_port) is not int or not 1024<http_port<=65535 or type(ipv6) is not bool):
+                or type(http_port) is not int or not (public_http or 1024<http_port<=65535) or type(ipv6) is not bool):
             raise ValueError('isolated web resource ownership unavailable')
         info=workspace.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.geteuid() or stat.S_IMODE(info.st_mode)!=0o700:
@@ -2598,6 +2661,7 @@ class NativeWebIngressResources:
         self.plan=deepcopy(plan)
         self.bindings=deepcopy(relay_bindings)
         self.http_port=http_port
+        self.public_http=public_http
         self.ipv6=ipv6
         self.destinations=validate_isolated_web_destinations(destinations,ipv6) if destinations is not None else None
         self.transaction_id=secrets.token_hex(16)
@@ -2763,6 +2827,10 @@ class NativeWebIngressResources:
         result={'plan':self.plan,'relay_bindings':self.bindings,
             'certificate_files':self.cert_files,'origin_trust_files':self.trust_files,
             'http_port':self.http_port,'ipv6':self.ipv6}
+        if getattr(self,'public_http',False):
+            if installed_relay_selection()!=80:
+                raise ValueError('installed public Web selection changed')
+            result['public_http']=True
         if self.destinations is not None:
             result['destinations']=self.destinations
         return deepcopy(result)
@@ -4606,20 +4674,32 @@ def render_nginx_conf(
         # Public plan/bindings must be re-read by the lifecycle owner.
         web=reviewed_web_ingress
         web_fields={'plan','relay_bindings','certificate_files','origin_trust_files','http_port','ipv6'}
-        if (not isinstance(web,dict) or set(web) not in (web_fields,web_fields|{'destinations'})
+        public_http=isinstance(web,dict) and web.get('public_http') is True
+        if (not isinstance(web,dict) or set(web) not in (web_fields,web_fields|{'destinations'},web_fields|{'public_http'})
+                or ('public_http' in web and not (public_http and installed_web
+                    and installed_relay_selection()==80 and web['http_port']==80
+                    and web['plan']['topology'].get('public_http') is True
+                    and frontend_port==443 and http_port==80 and web['ipv6'] is False))
                 or type(web['ipv6']) is not bool
                 or not isinstance(web['certificate_files'],dict)
                 or not isinstance(web['origin_trust_files'],dict)
-                or type(web['http_port']) is not int or not 1024<web['http_port']<=65535):
+                or type(web['http_port']) is not int or not (public_http or 1024<web['http_port']<=65535)):
             raise ValueError('invalid isolated shared web ingress review')
         destinations=validate_isolated_web_destinations(web['destinations'],web['ipv6']) if 'destinations' in web else {}
         web_port=web['http_port']
         reserved={frontend_port,allocator_listen_port,control_listen_port,mcp_bridge_port,
                   http_port,sni_http_port,*routes.values(),*external_reserved_ports}
-        if web_port in reserved:
+        if public_http:
+            # Only the existing ACME listener may share public HTTP.
+            if web_port in {frontend_port,allocator_listen_port,control_listen_port,
+                            mcp_bridge_port,sni_http_port,*routes.values(),*external_reserved_ports}:
+                raise ValueError('public Web HTTP port conflicts with another authority')
+        elif web_port in reserved:
             raise ValueError('shared web HTTP port conflicts with reserved listener')
         selected=validate_web_ingress_relay_bindings(web['plan'],web['relay_bindings'],
                                                      reserved_ports=reserved|{web_port})
+        if public_http!=(web['plan']['topology'].get('public_http') is True):
+            raise ValueError('Web listener scope differs from reviewed plan')
         if web['plan']['topology']['deployment_mode']!='single443':
             raise ValueError('shared web ingress requires single443 plan')
         reviewed_owners={r['owner_id'] for r in relay_control_reviews
@@ -4670,14 +4750,15 @@ def render_nginx_conf(
             relay_bindings=web['relay_bindings'],certificate_files=web['certificate_files'],
             origin_trust_files=web['origin_trust_files'],http_port=web_port,
             internal_listen=listen,tls_socket=web_tls_socket,tls_internal_port=None,
-            native_socket_dir=source_dir,http_v6=http_v6,
+            native_socket_dir=source_dir,http_v6=http_v6,public_http=public_http,
             idle=remote_service_idle_timeout_seconds({
                 'remote_service_idle_timeout_seconds':web['plan']['topology']['idle_timeout_seconds']}))
         web_http=''.join(blocks)
         if any(r['public_scheme']=='http' for r in selected):
-            web_http=('\n    server {\n        listen 127.0.0.1:%d default_server;\n%s'
+            web_http=('\n    server {\n        listen %s default_server;\n%s'
                       '        server_name _;\n        return 421;\n    }\n'
-                      %(web_port,''.join('        listen %s default_server%s;\n'%(
+                      %('0.0.0.0:80' if public_http else '127.0.0.1:%d'%web_port,
+                        ''.join('        listen %s default_server%s;\n'%(
                           endpoint,' ipv6only=on' if endpoint.startswith('[') else '')
                           for endpoint in extra_http)))+web_http
         if any(r['tls_mode']=='server' for r in selected):
