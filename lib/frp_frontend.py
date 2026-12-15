@@ -441,6 +441,188 @@ def web_ingress_reserved_hosts(plane, *, config=None):
     return reserved
 
 
+def choose_web_publication_hostname(plane,owner_id,name,*,config,hostname=None,existing=None):
+    """Canonical pending assignment. Migration preview must not exclude the old port row."""
+    from frp_hostname import normalize_public_hostname
+    from frp_server_config import publication_domain
+    reserved=web_ingress_reserved_hosts(plane,config=config)
+    domain=publication_domain(config)
+    def unavailable(candidate):
+        return candidate in reserved or plane.conn.execute(
+            "SELECT 1 FROM published_services WHERE public_hostname=? COLLATE NOCASE "
+            "AND released=0 AND id<>? LIMIT 1",(candidate,existing or "")).fetchone() is not None
+    if hostname is None or hostname=="auto":
+        if not domain:
+            raise ValueError("Set Server publication-domain before automatic FQDN allocation")
+        label=re.sub(r"[^a-z0-9-]+","-",name.lower()).strip("-") or "service"
+        room=min(63,252-len(domain))
+        if room<16:
+            raise ValueError("Publication domain leaves insufficient room for a DNS label")
+        for attempt in range(17):
+            suffix="" if attempt==0 else "-"+hashlib.sha256(
+                ("%s:%s:%d"%(owner_id,name.casefold(),attempt)).encode()).hexdigest()[:12]
+            candidate=normalize_public_hostname(label[:room-len(suffix)].rstrip("-")+suffix+"."+domain)
+            if not unavailable(candidate):
+                return candidate,"auto"
+        raise ValueError("Unable to reserve a unique automatic FQDN")
+    candidate=normalize_public_hostname(hostname)
+    if not candidate or unavailable(candidate):
+        raise ValueError("Public hostname is reserved or already assigned")
+    return candidate,"explicit"
+
+
+def review_port_web_migration(plane,owner_id,name,*,hostname="auto"):
+    """Non-mutating replacement review. Never retire or reassign the old port.
+
+    The same registry snapshot and SQLite read transaction bind the old
+    endpoint, exact selector and candidate hostname. No candidate reservation
+    or policy mutation is implied by the review digest.
+    """
+    from frp_control_locks import ExclusiveFileLock,registry_lock_path,LockTimeout
+    from frp_server_config import load_config
+    from drlink_control_db import ControlPlaneError
+    from drlink_mgmt_sync import (_require_managed_host,pending_web_service_review,
+        pending_web_destination_review,conflicting_remote_service_binding)
+    from drlink_upgrade_reconcile import resolve_authoritative_remote_target
+    from drlink_v24_runtime import remote_service_proxy_id
+    from drlink_runtime_policy import expected_proxy_name,build_proxy_map
+    from drlink_mcp_tls import select_remote_service_certificate,McpTlsError
+    from frp_infrastructure_ports import web_relay_port_pool,coerce_port
+    root=Path(plane.root or "/").resolve()
+    config_path=root/"etc/drlink/config.json"
+    try:
+        if plane.conn.in_transaction:
+            raise ValueError("migration review requires an independent snapshot")
+        cfg=load_config(config_path)
+        registry=Path(cfg["registry_file"])
+        if not registry.is_absolute() or root!=Path("/") and root not in registry.resolve().parents:
+            raise ValueError("invalid authoritative registry path")
+        with ExclusiveFileLock(registry_lock_path(root,registry)):
+            if load_config(config_path)!=cfg:
+                raise ValueError("Server configuration changed during migration review")
+            state=json.loads(registry.read_text(encoding="utf-8"),object_pairs_hook=_unique_json)
+            if not isinstance(state,dict) or state.get("schema_version")!=2 or not isinstance(state.get("clients"),dict):
+                raise ValueError("invalid authoritative registry inventory")
+            plane.conn.execute("BEGIN")
+            try:
+                owner=_require_managed_host(plane,owner_id)
+                row=plane.conn.execute(
+                    "SELECT p.*,m.destination_name,m.destination_client_id,m.service_object_id,m.pool_class,"
+                    "m.pending_allocation,m.delete_pending,m.runtime_verified,m.status AS runtime_status,"
+                    "o.name AS object_name FROM published_services p JOIN remote_service_meta m ON m.service_id=p.id "
+                    "JOIN service_objects o ON o.id=m.service_object_id "
+                    "WHERE p.client_id=? AND p.name=? COLLATE NOCASE AND p.released=0",
+                    (owner_id,name)).fetchone()
+                if row is None or row["publication_mode"]!="port" or row["public_port"] is None:
+                    raise ValueError("existing Port Remote Service required")
+                if row["pending_allocation"] or row["delete_pending"] or row["pool_class"]!="normal":
+                    raise ValueError("Port service is pending, deleting or Fixed TCP")
+                if plane.conn.execute("SELECT 1 FROM managed_remote_service_requests WHERE client_id=? "
+                        "AND name=? COLLATE NOCASE AND status='PENDING'",(owner_id,row["name"])).fetchone():
+                    raise ValueError("pending managed request conflicts with migration")
+                port=row["public_port"]
+                claim=plane.conn.execute("SELECT client_id,service_id,service_name FROM port_reservations "
+                    "WHERE public_port=? AND released=0",(port,)).fetchall()
+                if len(claim)!=1 or (claim[0]["client_id"],claim[0]["service_id"],
+                        str(claim[0]["service_name"]).casefold())!=(owner_id,row["id"],row["name"].casefold()):
+                    raise ValueError("exact existing port reservation unavailable")
+                proxy_id=remote_service_proxy_id(row["name"])
+                matches=[]
+                for client_id,client in state["clients"].items():
+                    if not isinstance(client,dict) or not isinstance(client.get("services"),dict):
+                        raise ValueError("invalid registry service inventory")
+                    for sid,service in client["services"].items():
+                        if not isinstance(service,dict):
+                            raise ValueError("invalid registry service record")
+                        if coerce_port(service.get("remote_port"))==port:
+                            matches.append((client_id,sid,service))
+                if len(matches)!=1 or matches[0][:2]!=(owner_id,proxy_id):
+                    raise ValueError("exact existing registry ownership unavailable")
+                legacy=matches[0][2]
+                expected={"name":row["name"],"protocol":"tcp","local_ip":row["target_host"],
+                    "local_port":row["target_port"],"remote_port":port,"enabled":bool(row["enabled"]),
+                    "v24_remote_service":True,"pool_class":"normal"}
+                if any(legacy.get(k)!=v for k,v in expected.items()) or type(legacy.get("enabled")) is not bool:
+                    raise ValueError("existing registry endpoint differs from publication")
+                target=resolve_authoritative_remote_target(plane,destination=row["destination_name"],
+                    owner_client_id=owner_id,service_name=row["object_name"])
+                service=target["service_object"]
+                if (service["type"]!="tcp" or service["application"] not in ("http","https")
+                        or (target["target_host"],target["target_port"],target["target_mode"],
+                            target.get("destination_client_id"),service["id"])!=(
+                            row["target_host"],row["target_port"],row["target_mode"],
+                            row["destination_client_id"],row["service_object_id"])):
+                    raise ValueError("explicit HTTP/HTTPS object and unchanged effective target required")
+                duplicate=conflicting_remote_service_binding(plane,owner_id=owner_id,name=row["name"],
+                    destination=row["destination_name"],service=row["object_name"],
+                    service_object_id=service["id"],target=target)
+                if duplicate:
+                    raise ValueError("duplicate effective binding: "+duplicate)
+                proxy=expected_proxy_name(owner["hostname"] or "",owner_id,proxy_id)
+                mapped=build_proxy_map(plane).get(proxy)
+                if not mapped or mapped["published_id"]!=row["id"] or mapped["client_id"]!=owner_id:
+                    raise ValueError("canonical policy proxy ownership unavailable")
+                assigned,host_intent=choose_web_publication_hostname(plane,owner_id,row["name"],
+                    config=cfg,hostname=hostname)
+                app=service["application"]
+                blockers=[]
+                try:
+                    if relay_installed_http_port(cfg)!=80:
+                        blockers.append("PUBLIC_INGRESS_NOT_SELECTED")
+                    if not web_relay_port_pool(cfg):
+                        blockers.append("PRIVATE_RELAY_POOL_NOT_CONFIGURED")
+                except ValueError:
+                    blockers.append("INVALID_INGRESS_TOPOLOGY")
+                cert=None
+                if app=="https":
+                    try:
+                        cert=select_remote_service_certificate(root,assigned)
+                    except McpTlsError:
+                        blockers.append("CERTIFICATE_SCOPE_INVALID")
+                    if cert is None:
+                        blockers.append("CERTIFICATE_REQUIRED")
+                epoch=plane.conn.execute("SELECT epoch FROM server_epoch WHERE id=1").fetchone()
+                if not epoch or not epoch[0]:
+                    raise ValueError("Server epoch unavailable")
+                review={"schema_version":1,"state":"REVIEW_ONLY","activation":"NOT_ACTIVE",
+                    "server_epoch":epoch[0],"revision":plane.current_revision(),
+                    "config_digest":_web_ingress_digest(cfg),"owner_id":owner_id,
+                    "source":{"id":row["id"],"generation":row["row_version"],"name":row["name"],
+                        "port":port,"hostname":row["public_hostname"],"enabled":bool(row["enabled"]),
+                        "runtime_verified":bool(row["runtime_verified"]),"status":row["runtime_status"],
+                        "proxy_name":proxy,"registry_digest":_web_ingress_digest(expected)},
+                    "candidate":{"hostname":assigned,"hostname_intent":host_intent,
+                        "application":app,"public_scheme":app,"tls_mode":"server" if app=="https" else None,
+                        "desired_enabled":bool(row["enabled"]),"public_port":None,
+                        "origin_host":assigned,"origin_tls_name":assigned if app=="https" else None,
+                        "origin_trust":"CANDIDATE_MATERIAL_REQUIRED" if app=="https" else "NOT_REQUIRED",
+                        "certificate":None if cert is None else {k:cert[k] for k in
+                            ("scope_id","revision","fingerprint_sha256","chain_sha256","not_after")}},
+                    "selector":{"service":pending_web_service_review(service),
+                        "destination":pending_web_destination_review(plane,owner_id,row["destination_name"],resolved=target)},
+                    "blockers":blockers+["REPLACEMENT_RUNTIME_AND_CUTOVER_NOT_QUALIFIED"]}
+                if load_config(config_path)!=cfg:
+                    raise ValueError("Server configuration changed during migration review")
+                review["digest"]=_web_ingress_digest(review)
+                return review
+            finally:
+                plane.conn.execute("ROLLBACK")
+    except (OSError,ValueError,TypeError,KeyError,LockTimeout) as exc:
+        raise ControlPlaneError("Migration review failed: "+str(exc)) from exc
+
+
+def assert_port_web_migration_review_current(plane,review):
+    """A read-only stale-review detector for a future verified cutover writer."""
+    if not isinstance(review,dict) or review.get("state")!="REVIEW_ONLY":
+        raise ValueError("invalid migration review")
+    candidate=review["candidate"]
+    current=review_port_web_migration(plane,review["owner_id"],review["source"]["name"],
+        hostname="auto" if candidate["hostname_intent"]=="auto" else candidate["hostname"])
+    if current!=review:
+        raise ValueError("Port to FQDN review is stale")
+    return current
+
+
 _UNREAD_WEB_INGRESS_CERTS = object()
 
 

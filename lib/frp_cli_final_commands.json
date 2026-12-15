@@ -3464,6 +3464,7 @@
     "examples": [
       "show managed-host <HOST>",
       "show managed-host <HOST> remote-services",
+      "show managed-host <HOST> remote-services migration <NAME> [FQDN|auto]",
       "show managed-host <HOST> agent",
       "show managed-host <HOST> addresses"
     ],

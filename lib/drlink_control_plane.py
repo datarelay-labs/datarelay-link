@@ -3357,32 +3357,13 @@ class ControlPlane:
                 assigned, host_intent = old["public_hostname"], prior["hostname_intent"]
                 if unavailable(assigned):
                     raise ControlPlaneError("Existing FQDN now conflicts with Server control identity")
-            elif hostname is None or hostname == "auto":
-                if not domain:
-                    raise ControlPlaneError("Set Server publication-domain before automatic FQDN allocation")
-                label = re.sub(r"[^a-z0-9-]+", "-", name.lower()).strip("-") or "service"
-                # DNS label and full-name limits both apply. Keep the first
-                # candidate human-readable; a stable owner/name digest resolves
-                # collisions without moving a previous reservation.
-                room = min(63, 252-len(domain))
-                if room < 16:
-                    raise ControlPlaneError("Publication domain leaves insufficient room for a DNS label")
-                assigned = None
-                for attempt in range(17):
-                    suffix = "" if attempt == 0 else "-" + hashlib.sha256(
-                        ("%s:%s:%d" % (owner_id,name.casefold(),attempt)).encode()).hexdigest()[:12]
-                    candidate = canonical(label[:room-len(suffix)].rstrip("-") + suffix + "." + domain)
-                    if not unavailable(candidate):
-                        assigned = candidate
-                        break
-                if not assigned:
-                    raise ControlPlaneError("Unable to reserve a unique automatic FQDN")
-                host_intent = "auto"
             else:
-                assigned = canonical(hostname)
-                if not assigned or unavailable(assigned):
-                    raise ControlPlaneError("Public hostname is reserved or already assigned")
-                host_intent = "explicit"
+                from frp_frontend import choose_web_publication_hostname
+                try:
+                    assigned,host_intent=choose_web_publication_hostname(self,owner_id,name,
+                        config=cfg,hostname=hostname,existing=old["id"] if old else None)
+                except ValueError as exc:
+                    raise ControlPlaneError(str(exc)) from exc
             try:
                 origin = normalize_web_origin_fields({**old_origin,**(origin_fields or {})},
                     application=app,tls_mode=tls)

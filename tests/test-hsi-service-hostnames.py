@@ -153,6 +153,63 @@ class HsiServiceHostnames(unittest.TestCase):
         self.assertEqual(result["state"],"PENDING_INGRESS")
         self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM port_reservations").fetchone()[0],1)
 
+    def test_port_fqdn_migration_review_preserves_exact_endpoint(self):
+        import drlink_mgmt_sync as mgmt
+        import drlink_runtime_policy as policy
+        root=Path(self.tmp)
+        registry=root/"var/lib/drlink/runtime/client-inventory.json"
+        registry.parent.mkdir(parents=True,exist_ok=True)
+        cfg=root/"etc/drlink/config.json"
+        cfg.write_text(json.dumps({"role":"server","public_ip":"control.example.com",
+            "publication_domain":"web.example.com","deployment_mode":"single443",
+            "frp_control_public_port":443,"web_relay_port_start":18000,"web_relay_port_end":18009,
+            "web_relay_public_ingress":True,"registry_file":str(registry)}))
+        v24.set_service_object(self.plane,"web-origin",type="tcp",port=8080,application="http",oneshot=True)
+        auth=mgmt.MgmtAuthContext(OWNER_A,{},"fixture",1)
+        mgmt.server_upsert_remote_service(self.plane,auth,{"name":"portal",
+            "destination":"this-host","service":"web-origin","enabled":True,
+            "public_hostname":"old.web.example.com","runtime_verified":True})
+        row=self.plane.conn.execute("SELECT * FROM published_services WHERE name='portal'").fetchone()
+        state={"schema_version":2,"clients":{OWNER_A:{"services":{"rs-portal":{
+            "name":"portal","protocol":"tcp","local_ip":row["target_host"],"local_port":8080,
+            "remote_port":row["public_port"],"enabled":True,"v24_remote_service":True,
+            "pool_class":"normal"}}},OWNER_B:{"services":{}}}}
+        registry.write_text(json.dumps(state))
+        before=registry.read_bytes()
+        revision=self.plane.current_revision()
+        mapping=policy.build_proxy_map(self.plane)
+        review=frp_frontend.review_port_web_migration(self.plane,OWNER_A,"portal")
+        self.assertEqual(review["source"]["id"],row["id"])
+        self.assertEqual(review["source"]["port"],row["public_port"])
+        self.assertEqual(review["candidate"]["hostname"],"portal.web.example.com")
+        self.assertEqual(review["candidate"]["public_scheme"],"http")
+        self.assertIsNone(review["candidate"]["public_port"])
+        self.assertEqual(review["blockers"],["REPLACEMENT_RUNTIME_AND_CUTOVER_NOT_QUALIFIED"])
+        self.assertEqual(frp_frontend.assert_port_web_migration_review_current(self.plane,review),review)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(cli.handle_show(self.plane,["managed-host",OWNER_A,"remote-services","migration","portal"]),0)
+        self.assertEqual(json.loads(out.getvalue()),review)
+        for hostname in ("old.web.example.com","control.example.com"):
+            with self.assertRaisesRegex(ControlPlaneError,"reserved"):
+                frp_frontend.review_port_web_migration(self.plane,OWNER_A,"portal",hostname=hostname)
+        self.assertEqual(registry.read_bytes(),before)
+        self.assertEqual(self.plane.current_revision(),revision)
+        self.assertEqual(policy.build_proxy_map(self.plane),mapping)
+        self.assertEqual(dict(self.plane.conn.execute("SELECT * FROM published_services WHERE id=?",(row["id"],)).fetchone()),dict(row))
+        # A different publication can take the proposed name: the review is
+        # not a reservation. Cutover must re-review, never reuse stale intent.
+        self.plane.reserve_pending_web_publication(OWNER_B,"other",destination="this-host",
+            service="http",enabled=True,hostname=review["candidate"]["hostname"])
+        with self.assertRaisesRegex(ValueError,"stale"):
+            frp_frontend.assert_port_web_migration_review_current(self.plane,review)
+        self.assertNotEqual(frp_frontend.review_port_web_migration(self.plane,OWNER_A,"portal")["candidate"]["hostname"],
+                            review["candidate"]["hostname"])
+        # Registry drift is not silently accepted or repaired.
+        state["clients"][OWNER_A]["services"]["rs-portal"]["local_port"]=8081
+        registry.write_text(json.dumps(state))
+        with self.assertRaisesRegex(ControlPlaneError,"registry endpoint differs"):
+            frp_frontend.review_port_web_migration(self.plane,OWNER_A,"portal")
+
     def test_pending_reservation_uses_same_authorities_as_ingress_review(self):
         root=Path(self.tmp)
         cfg=root/"etc/drlink/config.json"
