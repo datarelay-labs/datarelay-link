@@ -722,6 +722,25 @@ class HsiServiceHostnames(unittest.TestCase):
             for previous in (lease,claimed):
                 with self.assertRaisesRegex(ValueError,"runtime claim conflict"):
                     frp_frontend.claim_web_relay_runtime(self.plane,allocator,previous)
+            action_body={k:body[k] for k in ("protocol_version","lease_id","server_epoch","scope_digest")}
+            action_raw=json.dumps(action_body).encode()
+            action=frp_frontend.authenticated_web_relay_lease_action
+            with mock.patch.object(sync,"_authenticate_mgmt_api",return_value=auth), \
+                 mock.patch.object(sync,"_commit_auth_nonce"):
+                observed=action(self.plane,verifier,{},action_raw,action="status")
+                self.assertTrue(observed["authority_current"])
+                self.assertTrue(observed["runtime_claimed"])
+                self.assertNotIn("token",observed)
+                self.assertNotIn("routes",observed)
+                with self.assertRaises(ValueError):
+                    action(self.plane,verifier,{},json.dumps({**action_body,
+                        "scope_digest":"0"*64}).encode(),action="revoke")
+                self.assertTrue(frp_frontend.web_relay_lease_current(self.plane,allocator,claimed))
+                revoked=action(self.plane,verifier,{},action_raw,action="revoke")
+                self.assertEqual(revoked["phase"],"RETIRING")
+                self.assertFalse(revoked["authority_current"])
+                self.assertFalse(frp_frontend.web_relay_lease_current(self.plane,allocator,claimed))
+                self.assertEqual(frp_frontend.web_relay_leased_ports(self.plane),ports)
             retired=frp_frontend.recover_web_relay_leases(self.plane,allocator)[0]
             self.assertEqual(retired["runtime_claim"],claimed["runtime_claim"])
             self.assertEqual(retired["phase"],"RETIRING")

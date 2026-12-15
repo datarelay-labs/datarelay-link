@@ -592,6 +592,43 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
                                             supervisor_absence=proof)
             self.assertNotIn("lease",supervisor._lanes)
 
+    def test_private_relay_dispatch_withholds_material_until_child_ready(self):
+        from unittest import mock
+        from threading import RLock
+        from pathlib import Path
+        import frp_frontend as frontend
+        import drlink_mgmt_sync as mgmt
+        supervisor=object.__new__(self.plugin.PrivateWebRelaySupervisor)
+        supervisor._plane=mock.Mock()
+        supervisor._plane.root="/isolated-fixture"
+        supervisor._allocator=mock.Mock()
+        supervisor._lock=RLock()
+        supervisor._lanes={}
+        verifier=mgmt.AllocatorMgmtVerifier(supervisor._allocator)
+        lease={"lease_id":"lease","scope":{"digest":"scope"}}
+        issued={"lease":lease,"agent_response":{"token":"fixture-secret"},"server_material":{}}
+        kwargs=dict(verifier=verifier,private_ports=range(18000,18010),transport_check=lambda:True)
+        with mock.patch.object(frontend,"issue_authenticated_web_relay_material",return_value=issued) as issue, \
+             mock.patch.object(frontend,"retire_web_relay_lease") as retire, \
+             mock.patch.object(supervisor,"start",side_effect=ValueError("fixture-secret")) as start:
+            code,reply=supervisor.handle_private_management("POST","/v1/web-relay/material",{},b"{}",**kwargs)
+            self.assertEqual(code,409)
+            self.assertNotIn("fixture-secret",str(reply))
+            retire.assert_called_once()
+            self.assertEqual(issue.call_args.kwargs["control_tls_name"],"127.0.0.1")
+            self.assertTrue(issue.call_args.kwargs["isolated_control"])
+        supervisor._lanes={"lease":{}}
+        ready={"lease_id":"lease","scope_digest":"scope","state":"PRIVATE_READY","activation":"NOT_ACTIVE"}
+        with mock.patch.object(frontend,"issue_authenticated_web_relay_material",return_value=issued) as issue, \
+             mock.patch.object(supervisor,"start",return_value=ready), \
+             mock.patch.object(supervisor,"_authority_current",return_value=True):
+            code,reply=supervisor.handle_private_management("POST","/v1/web-relay/material",{},b"{}",**kwargs)
+            self.assertEqual((code,reply),(200,issued["agent_response"]))
+            code,reply=supervisor.handle_private_management("POST","/v1/web-relay/material",{},b"{}",
+                **dict(kwargs,transport_check=lambda:False))
+            self.assertEqual(code,403)
+            issue.assert_called_once()
+
     def test_healthz_503_when_policy_missing(self):
         from http.client import HTTPConnection
         from threading import Thread

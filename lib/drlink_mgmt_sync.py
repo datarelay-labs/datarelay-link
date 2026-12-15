@@ -557,6 +557,10 @@ def _canonical_operation(method: str, path: str) -> Optional[tuple[str, str]]:
         return MGMT.MGMT_OP_WEB_RELAY_RESERVE, parsed
     if method_u == "POST" and parsed == "/v1/web-relay/material":
         return MGMT.MGMT_OP_WEB_RELAY_MATERIAL, parsed
+    if method_u == "POST" and parsed == "/v1/web-relay/status":
+        return MGMT.MGMT_OP_WEB_RELAY_STATUS, parsed
+    if method_u == "POST" and parsed == "/v1/web-relay/revoke":
+        return MGMT.MGMT_OP_WEB_RELAY_REVOKE, parsed
     if method_u == "POST" and parsed == "/v1/agent-lifecycle":
         return MGMT.MGMT_OP_AGENT_LIFECYCLE, parsed
     if method_u == "DELETE" and parsed.startswith(("/v1/remote-services/", "/v1/web-publications/")):
@@ -913,7 +917,7 @@ def _request_json(
 ) -> dict:
     parsed_url = urlparse(url)
     path = parsed_url.path
-    relay_write = method.upper()=="POST" and path in ("/v1/web-relay/session","/v1/web-relay/material")
+    relay_write = method.upper()=="POST" and path in ("/v1/web-relay/session","/v1/web-relay/material","/v1/web-relay/status","/v1/web-relay/revoke")
     if relay_write:
         # Credential delivery must never use a lab insecure override, HTTP,
         # redirects or unsigned test-root compatibility responses.
@@ -1112,6 +1116,39 @@ def _request_json(
 
 
 
+
+def request_private_web_relay_reservation(*,root,server_epoch,plan_digest):
+    """Reserve an already reviewed plan once through signed management.
+
+    The caller supplies the reviewed epoch/digest. No automatic re-review,
+    fallback, or retry after uncertain delivery.
+    """
+    import re
+    if (not isinstance(server_epoch,str) or not server_epoch
+            or not isinstance(plan_digest,str) or not re.fullmatch(r"[0-9a-f]{64}",plan_digest)):
+        raise MgmtSyncError("Private relay reviewed plan scope invalid.")
+    base=resolve_mgmt_base_url(root)
+    parsed=urlparse(base or "")
+    if (parsed.scheme!="https" or not parsed.hostname or parsed.path not in ("","/")
+            or parsed.username is not None or parsed.password is not None
+            or parsed.params or parsed.query or parsed.fragment):
+        raise MgmtSyncError("Private relay requires an exact verified HTTPS management origin.")
+    owner=_agent_identity(root).get("machine_id")
+    if not isinstance(owner,str) or not re.fullmatch(r"[0-9a-f]{32}",owner):
+        raise MgmtSyncError("Private relay owner identity unavailable.")
+    response=_request_json("POST",base.rstrip("/")+"/v1/web-relay/session",
+        {"protocol_version":1,"server_epoch":server_epoch,"plan_digest":plan_digest},root=root)
+    if (not isinstance(response,dict) or set(response)!={
+            "lease_id","state","expires_at","server_epoch","owner_id","scope_digest"}
+            or response["state"]!="NOT_ACTIVE" or response["owner_id"]!=owner
+            or response["server_epoch"]!=server_epoch
+            or not isinstance(response["lease_id"],str) or not re.fullmatch(r"[0-9a-f]{32}",response["lease_id"])
+            or not isinstance(response["scope_digest"],str) or not re.fullmatch(r"[0-9a-f]{64}",response["scope_digest"])
+            or type(response["expires_at"]) is not int or not int(time.time())<response["expires_at"]<=int(time.time())+3600):
+        raise MgmtAmbiguousWriteError("Private relay reservation response invalid; reconcile lease.")
+    return response
+
+
 def request_private_web_relay_material(*,root,lease,control_tls_name):
     """Internal Agent-side acquisition; no disk writes, startup or automatic retry.
 
@@ -1156,6 +1193,40 @@ def request_private_web_relay_material(*,root,lease,control_tls_name):
             control_tls_name=control_tls_name,now=int(time.time()))
     except Exception:
         raise MgmtAmbiguousWriteError("Private relay material could not be validated; retire the lease.") from None
+
+
+
+def request_private_web_relay_lease_action(*,root,lease,action):
+    """Use the existing authenticated transport; never infer current from cache."""
+    import re
+    if action not in ("status","revoke"):
+        raise MgmtSyncError("Unknown private relay lease action.")
+    base=resolve_mgmt_base_url(root)
+    parsed=urlparse(base or "")
+    if (parsed.scheme!="https" or not parsed.hostname or parsed.path not in ("","/")
+            or parsed.username is not None or parsed.password is not None
+            or parsed.params or parsed.query or parsed.fragment):
+        raise MgmtSyncError("Private relay requires an exact verified HTTPS management origin.")
+    owner=_agent_identity(root).get("machine_id")
+    if (not isinstance(lease,dict) or lease.get("owner_id")!=owner
+            or not isinstance(lease.get("lease_id"),str) or not re.fullmatch(r"[0-9a-f]{32}",lease["lease_id"])
+            or not isinstance(lease.get("scope_digest"),str) or not re.fullmatch(r"[0-9a-f]{64}",lease["scope_digest"])
+            or not isinstance(lease.get("server_epoch"),str) or type(lease.get("expires_at")) is not int):
+        raise MgmtSyncError("Private relay lease scope mismatch.")
+    body={"protocol_version":1,**{k:lease[k] for k in ("lease_id","server_epoch","scope_digest")}}
+    response=_request_json("POST",base.rstrip("/")+"/v1/web-relay/"+action,body,root=root)
+    expected={k:lease[k] for k in ("lease_id","owner_id","server_epoch","scope_digest","expires_at")}
+    if (not isinstance(response,dict) or set(response)!=set(expected)|{
+            "phase","authority_current","runtime_claimed","activation"}
+            or any(response[k]!=v for k,v in expected.items())
+            or type(response["authority_current"]) is not bool
+            or type(response["runtime_claimed"]) is not bool
+            or response["phase"] not in ("RESERVED","RETIRING")
+            or response["activation"]!="NOT_ACTIVE"
+            or (response["phase"]=="RETIRING" and response["authority_current"])
+            or (action=="revoke" and response["phase"]!="RETIRING")):
+        raise MgmtAmbiguousWriteError("Private relay lease response scope mismatch.")
+    return response
 
 
 def fetch_server_catalog(root: Optional[str] = None) -> dict:
@@ -3822,7 +3893,7 @@ def handle_allocator_http(
     # Reserve the signing operation names without exposing an installed API.
     # The qualified relay lifecycle must own dispatch, confidential delivery,
     # process staging and cleanup together before these routes are registered.
-    if parsed in ("/v1/web-relay/session","/v1/web-relay/material"):
+    if parsed in ("/v1/web-relay/session","/v1/web-relay/material","/v1/web-relay/status","/v1/web-relay/revoke"):
         return None
     bound = _canonical_operation(method, parsed)
     if bound is None:

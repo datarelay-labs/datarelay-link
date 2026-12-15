@@ -129,6 +129,7 @@ class PrivateWebRelayAgent:
         self._binary_identity=(info.st_dev,info.st_ino)
         self._attempted=False
         self._lease_id=None
+        self._lease_receipt=None
         self._deadline=None
         self._expires_at=None
         self._directory=None
@@ -153,6 +154,7 @@ class PrivateWebRelayAgent:
             if not 0<remaining<=3600:
                 raise ValueError('private Agent relay lease expired')
             self._deadline=time.monotonic()+remaining
+            self._lease_receipt=dict(lease)
             issued=mgmt.request_private_web_relay_material(root=str(self.root),
                 lease=lease,control_tls_name=control_tls_name)
             connection=issued.pop('connection')
@@ -205,8 +207,14 @@ class PrivateWebRelayAgent:
             self._directory=None
         return {'lease_id':self._lease_id,'state':'RETIRE_REQUIRED','activation':'NOT_ACTIVE'}
 
-    def reconcile(self,*,authority_current):
-        """Caller-provided authenticated lease observation, never a local allow flag."""
+    def reconcile(self,*,authority_current=None):
+        """Observe authenticated Server lease authority; fail closed on loss."""
+        if authority_current is None:
+            import drlink_mgmt_sync as mgmt
+            def authority_current(_):
+                receipt=mgmt.request_private_web_relay_lease_action(root=str(self.root),
+                    lease=self._lease_receipt,action='status')
+                return receipt['authority_current'] and receipt['runtime_claimed']
         if not callable(authority_current):
             raise ValueError('private Agent relay authority observation required')
         try:
@@ -218,6 +226,20 @@ class PrivateWebRelayAgent:
         if not valid:
             return self.stop()
         return {'lease_id':self._lease_id,'state':'CHILD_STARTED','activation':'NOT_ACTIVE'}
+
+
+    def revoke(self):
+        """Stop locally even if the authenticated Server revocation fails.
+
+        No retry or replacement grant. An uncertain Server result keeps
+        retirement required and the Server's lease quarantined.
+        """
+        import drlink_mgmt_sync as mgmt
+        self.stop()
+        if self._lease_receipt is None:
+            raise ValueError('private Agent relay receipt unavailable')
+        return mgmt.request_private_web_relay_lease_action(root=str(self.root),
+            lease=self._lease_receipt,action='revoke')
 
 
 class ConfigWatch:

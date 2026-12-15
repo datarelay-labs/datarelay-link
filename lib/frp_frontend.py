@@ -976,6 +976,74 @@ def retire_web_relay_lease(plane,allocator,lease_id,*,expected_scope_digest):
         return plane.operate('web-relay-retire','Retiring private relay; ports quarantined',writer)
 
 
+
+def authenticated_web_relay_lease_action(plane,verifier,headers,raw,*,action):
+    """Signed, owner-scoped status or durable revocation.
+
+    Status never returns credentials or a public traffic grant. Revocation
+    may retire an expired/stale scope but never release its reserved ports.
+    Both operations consume the existing management nonce before effects.
+    """
+    import drlink_mgmt_sync as mgmt
+    import frp_mgmt_auth as identity
+    if action not in ('status','revoke'):
+        raise ValueError('unknown relay lease action')
+    if not isinstance(verifier,mgmt.AllocatorMgmtVerifier) or plane.conn.in_transaction:
+        raise ValueError('relay lease action requires enrolled management verifier')
+    if not isinstance(raw,bytes) or not 0<len(raw)<=4096:
+        raise ValueError('invalid relay lease action request')
+    request=json.loads(raw.decode('utf-8'),object_pairs_hook=_unique_json)
+    if (not isinstance(request,dict) or set(request)!={
+            'protocol_version','lease_id','server_epoch','scope_digest'}
+            or type(request['protocol_version']) is not int or request['protocol_version']!=1
+            or not isinstance(request['lease_id'],str) or not re.fullmatch(r'[0-9a-f]{32}',request['lease_id'])
+            or not isinstance(request['scope_digest'],str) or not re.fullmatch(r'[0-9a-f]{64}',request['scope_digest'])
+            or not isinstance(request['server_epoch'],str)):
+        raise ValueError('invalid relay lease action scope')
+    op=identity.MGMT_OP_WEB_RELAY_STATUS if action=='status' else identity.MGMT_OP_WEB_RELAY_REVOKE
+    auth=mgmt._authenticate_mgmt_api(verifier,headers,raw,op=op,method='POST',
+                                      path='/v1/web-relay/'+action)
+    mgmt._require_managed_host(plane,auth.machine_id)
+    mgmt._commit_auth_nonce(verifier,auth)
+    with auth.allocator.registry_lock():
+        state=auth.allocator.load_registry()
+        def evaluate():
+            current=state.get('clients',{}).get(auth.machine_id)
+            if _relay_management_identity(current)!=_relay_management_identity(auth.client):
+                raise ValueError('relay enrollment changed after authentication')
+            records,_=_web_relay_leases_locked(plane)
+            lease=records.get(request['lease_id'])
+            if (lease is None or lease['scope']['owner_id']!=auth.machine_id
+                    or lease['scope']['server_epoch']!=request['server_epoch']
+                    or lease['scope']['digest']!=request['scope_digest']):
+                raise ValueError('relay lease action scope conflict')
+            if action=='revoke':
+                if lease['phase']!='RETIRING':
+                    lease={**lease,'phase':'RETIRING'}
+                    _web_relay_store_lease(plane,lease)
+                current_authority=False
+            else:
+                try:
+                    _review_current_web_relay_scope_locked(plane,auth,lease,state)
+                    current_authority=True
+                except Exception:
+                    current_authority=False
+            return mgmt._with_response_mac({
+                'lease_id':lease['lease_id'],'owner_id':auth.machine_id,
+                'server_epoch':request['server_epoch'],'scope_digest':request['scope_digest'],
+                'expires_at':lease['expires_at'],'phase':lease['phase'],
+                'authority_current':current_authority,
+                'runtime_claimed':'runtime_claim' in lease,
+                'activation':'NOT_ACTIVE'},auth)
+        if action=='revoke':
+            return plane.operate('web-relay-owner-revoke','Owner retired private relay; ports quarantined',evaluate)
+        plane.conn.execute('BEGIN')
+        try:
+            return evaluate()
+        finally:
+            plane.conn.execute('ROLLBACK')
+
+
 def release_retired_web_relay_lease(plane,allocator,lease,*,supervisor_absence):
     """Reclaim only after trusted supervisor confirms the exact lane is gone.
 
@@ -1234,7 +1302,7 @@ def _review_current_web_relay_scope_locked(plane,auth,lease,state):
         raise ValueError('relay lease authority changed')
 
 
-def issue_authenticated_web_relay_material(plane,verifier,headers,raw,*,control_tls_name,control_endpoint=None):
+def issue_authenticated_web_relay_material(plane,verifier,headers,raw,*,control_tls_name,control_endpoint=None,isolated_control=False):
     """Internal lifecycle entry; no installed listener or API registration.
 
     A future qualified supervisor supplies the Server-owned TLS identity and
@@ -1259,6 +1327,9 @@ def issue_authenticated_web_relay_material(plane,verifier,headers,raw,*,control_
             or not re.fullmatch(r'[0-9a-f]{64}',request['scope_digest'])
             or not isinstance(request['server_epoch'],str)):
         raise ValueError('invalid relay material request')
+    if isolated_control:
+        if Path(plane.root or '/').resolve()==Path('/') or control_endpoint is not None or control_tls_name!='127.0.0.1':
+            raise ValueError('isolated relay endpoint requires private native fixture root')
     _web_relay_tls_name(control_tls_name)
     auth=mgmt._authenticate_mgmt_api(verifier,headers,raw,op=identity.MGMT_OP_WEB_RELAY_MATERIAL,
                                       method='POST',path=_WEB_RELAY_MATERIAL_PATH)
@@ -1279,11 +1350,13 @@ def issue_authenticated_web_relay_material(plane,verifier,headers,raw,*,control_
                 raise ValueError('relay material already issued; retire lease before reprovisioning')
             server,agent,receipt=_build_web_relay_session_material(lease,csr,
                 control_tls_name=control_tls_name,now=int(time.time()))
-            if control_endpoint is not None:
-                if not isinstance(control_endpoint,dict) or set(control_endpoint)!={'host','port'}:
+            endpoint=({'host':'127.0.0.1','port':lease['scope']['control_port']}
+                      if isolated_control else control_endpoint)
+            if endpoint is not None:
+                if not isinstance(endpoint,dict) or set(endpoint)!={'host','port'}:
                     raise ValueError('invalid reviewed relay control endpoint')
                 agent['connection']=web_relay_agent_connection(lease['scope'],
-                    control_host=control_endpoint['host'],control_public_port=control_endpoint['port'],
+                    control_host=endpoint['host'],control_public_port=endpoint['port'],
                     control_tls_name=control_tls_name)
             lease={**lease,'material_receipt':receipt}
             _web_relay_store_lease(plane,lease)

@@ -839,6 +839,16 @@ class PrivateWebRelaySupervisor:
                         continue
                     if inventory:
                         raise ValueError("private native relay not empty before delivery")
+                    # Check the control listener belongs to this exact child,
+                    # not merely that its inventory HTTP port is available.
+                    import socket
+                    try:
+                        with socket.create_connection(("127.0.0.1",scope["control_port"]),timeout=0.5) as conn:
+                            if not lane["peer"].owns(conn,peer_port=scope["control_port"]):
+                                raise ValueError("private relay control listener identity mismatch")
+                    except OSError:
+                        time.sleep(0.05)
+                        continue
                     if not self._authority_current(lane):
                         raise ValueError("private relay authority changed during startup")
                     return {"lease_id":lease_id,"scope_digest":scope["digest"],
@@ -937,6 +947,68 @@ class PrivateWebRelaySupervisor:
                 supervisor_absence=ingress_absence)
             del self._lanes[lease_id]
             return result
+
+
+    def handle_private_management(self,method,path,headers,raw,*,verifier,private_ports,transport_check):
+        """Isolated lifecycle dispatch; installed allocator does not call this.
+
+        The native harness must own the HTTPS transport check (not HTTP
+        headers or a request flag). No public mapping is inferred. The
+        delivered control endpoint is the exact private loopback child,
+        usable only within the isolated topology.
+        """
+        import drlink_mgmt_sync as mgmt
+        import frp_frontend as frontend
+        if (method!='POST' or path not in ('/v1/web-relay/session','/v1/web-relay/material',
+                                           '/v1/web-relay/status','/v1/web-relay/revoke')):
+            return None
+        try:
+            trusted=(Path(self._plane.root or '/').resolve()!=Path('/')
+                and isinstance(verifier,mgmt.AllocatorMgmtVerifier)
+                and verifier.allocator is self._allocator
+                and callable(transport_check) and transport_check() is True)
+        except Exception:
+            trusted=False
+        if not trusted:
+            return 403,{'error':'private relay transport unavailable'}
+        with self._lock:
+            issued=None
+            try:
+                if path=='/v1/web-relay/session':
+                    plan=frontend.plan_pending_web_ingress(self._plane)
+                    _,reply=frontend.reserve_authenticated_web_relay_lease(self._plane,
+                        verifier,headers,raw,plan=plan,private_ports=private_ports)
+                    return 200,reply
+                if path=='/v1/web-relay/material':
+                    issued=frontend.issue_authenticated_web_relay_material(self._plane,
+                        verifier,headers,raw,control_tls_name='127.0.0.1',isolated_control=True)
+                    lease=issued['lease']
+                    ready=self.start(issued)
+                    if (ready!={'lease_id':lease['lease_id'],'scope_digest':lease['scope']['digest'],
+                                'state':'PRIVATE_READY','activation':'NOT_ACTIVE'}
+                            or not self._authority_current(self._lanes[lease['lease_id']])):
+                        raise ValueError('private relay delivery readiness changed')
+                    return 200,issued['agent_response']
+                action=path.rsplit('/',1)[1]
+                reply=frontend.authenticated_web_relay_lease_action(self._plane,verifier,headers,raw,
+                                                                    action=action)
+                if action=='revoke' and reply['lease_id'] in self._lanes:
+                    self.stop(reply['lease_id'])
+                return 200,reply
+            except Exception:
+                if issued is not None:
+                    lease=issued['lease']
+                    try:
+                        if lease['lease_id'] in self._lanes:
+                            self.stop(lease['lease_id'])
+                        else:
+                            frontend.retire_web_relay_lease(self._plane,self._allocator,
+                                lease['lease_id'],expected_scope_digest=lease['scope']['digest'])
+                    except Exception:
+                        _LOG.warning('private relay delivery cleanup incomplete; ports quarantined')
+                # Do not return exceptions containing transport or key material.
+                return 409,{'error':'private relay request rejected or retirement required'}
+
 
     def recover(self):
         """Cold start: persisted claims are quarantined, never resumed or reaped blindly."""
