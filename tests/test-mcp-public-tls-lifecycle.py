@@ -1393,7 +1393,7 @@ spec:
             return ("challenge:" + acme_challenge_hostname if acme_challenge_hostname
                     else "current:" + current["hostname"], 443)
 
-        def prepare(base, hostname, *, reload):
+        def prepare(base, hostname, *, reload, _before_write=None):
             return mcp_tls.refresh_frontend_config(base, acme_challenge_hostname=hostname)
 
         def late_failure(*args, **kwargs):
@@ -1422,7 +1422,7 @@ spec:
         path.write_bytes(b"prior")
         mcp_tls.configure_intent(self.plane, mode=mcp_tls.MODE_AUTO_ACME, hostname=host)
 
-        def prepare(base, hostname, *, reload):
+        def prepare(base, hostname, *, reload, _before_write=None):
             path.write_bytes(b"challenge")
             return {"path": path, "candidate": b"challenge", "previous": b"prior", "port": 443}
 
@@ -1452,7 +1452,7 @@ spec:
         path.write_bytes(b"prior")
         mcp_tls.configure_intent(self.plane, mode=mcp_tls.MODE_AUTO_ACME, hostname=host)
 
-        def prepare(base, hostname, *, reload):
+        def prepare(base, hostname, *, reload, _before_write=None):
             path.write_bytes(b"challenge")
             return {"path": path, "candidate": b"challenge", "previous": b"prior", "port": 443}
 
@@ -1476,6 +1476,107 @@ spec:
         self.assertEqual(state["hostname"], "replacement.example.test")
         self.assertIsNone(state["pending_intent"])
         self.assertEqual(state["last_failure_class"], "")
+
+    def test_abandoned_http01_recovery_uses_current_intent_before_retry(self):
+        root = Path(self.tmp)
+        host = "mcp.example.test"
+        path = root / "etc/drlink/frontend.conf"
+        path.write_bytes(b"prior")
+        mcp_tls.configure_intent(self.plane, mode=mcp_tls.MODE_AUTO_ACME, hostname=host)
+        def render(base, *, enabled=None, acme_challenge_hostname=None):
+            state = mcp_tls.load_state(self.plane)
+            return ("challenge:" + acme_challenge_hostname if acme_challenge_hostname
+                    else "current:" + state["hostname"], 443)
+        # BaseException bypasses the ordinary exception/compensation path,
+        # like a killed issuer. The OS lock is released, not the journal.
+        with (mock.patch.object(mcp_tls, "preflight_hostname", return_value={"ok": True}),
+              mock.patch.object(mcp_tls, "ensure_http01_publish_permissions"),
+              mock.patch.object(mcp_tls, "_render_current_frontend_config", side_effect=render),
+              mock.patch.object(mcp_tls, "_validate_frontend_candidate"),
+              mock.patch.object(mcp_tls, "issue_acme_certificate", side_effect=SystemExit(137))):
+            with self.assertRaises(SystemExit):
+                mcp_tls.issue_and_activate(self.plane, root, reload=False)
+        self.assertEqual(path.read_bytes(), b"challenge:mcp.example.test")
+        # Even if the pending DB owner was invalidated, the previous
+        # temporary frontend receipt must survive and be reconciled.
+        mcp_tls.configure_intent(self.plane, hostname="replacement.example.test")
+        self.assertIsNone(mcp_tls.load_state(self.plane)["pending_intent"])
+        with (mock.patch.object(mcp_tls, "_render_current_frontend_config", side_effect=render),
+              mock.patch.object(mcp_tls, "_validate_frontend_candidate"),
+              mock.patch.object(mcp_tls, "preflight_hostname", return_value={"ok": False, "errors": ["DNS unavailable"]})):
+            with self.assertRaises(mcp_tls.McpTlsError) as ctx:
+                mcp_tls.issue_and_activate(self.plane, root, reload=False)
+        self.assertEqual(ctx.exception.failure_class, "ACME_PREFLIGHT_FAILED")
+        self.assertEqual(path.read_bytes(), b"current:replacement.example.test")
+
+    def test_abandoned_activation_refuses_unknown_material(self):
+        root = Path(self.tmp)
+        host = "mcp.example.test"
+        mcp_tls.configure_intent(self.plane, mode=mcp_tls.MODE_PRIVATE_CA, hostname=host)
+        def interrupted_activate(*args, **kwargs):
+            mcp_tls.ensure_tree(root)
+            (mcp_tls.active_dir(root) / "fullchain.pem").write_bytes(b"partial")
+            raise SystemExit(137)
+        with mock.patch.object(mcp_tls, "activate_material", side_effect=interrupted_activate):
+            with self.assertRaises(SystemExit):
+                mcp_tls.issue_and_activate(self.plane, root, reload=False)
+        pending = mcp_tls.load_state(self.plane)
+        with mock.patch.object(mcp_tls, "issue_private_ca_certificate") as issue:
+            with self.assertRaises(mcp_tls.McpTlsError) as ctx:
+                mcp_tls.issue_and_activate(self.plane, root, reload=False)
+        self.assertEqual(ctx.exception.failure_class, "TLS_ISSUANCE_RECOVERY_REQUIRED")
+        issue.assert_not_called()
+        self.assertEqual(mcp_tls.load_state(self.plane), pending)
+        self.assertEqual((mcp_tls.active_dir(root) / "fullchain.pem").read_bytes(), b"partial")
+
+    def test_renewal_recovers_abandoned_issue_even_when_disabled(self):
+        root = Path(self.tmp)
+        path = root / "etc/drlink/frontend.conf"
+        path.write_bytes(b"prior")
+        mcp_tls.configure_intent(self.plane, mode=mcp_tls.MODE_AUTO_ACME, hostname="mcp.example.test")
+        def render(base, *, enabled=None, acme_challenge_hostname=None):
+            return ("challenge" if acme_challenge_hostname else "current", 443)
+        with (mock.patch.object(mcp_tls, "preflight_hostname", return_value={"ok": True}),
+              mock.patch.object(mcp_tls, "ensure_http01_publish_permissions"),
+              mock.patch.object(mcp_tls, "_render_current_frontend_config", side_effect=render),
+              mock.patch.object(mcp_tls, "_validate_frontend_candidate"),
+              mock.patch.object(mcp_tls, "issue_acme_certificate", side_effect=SystemExit(137))):
+            with self.assertRaises(SystemExit):
+                mcp_tls.issue_and_activate(self.plane, root, reload=False)
+        mcp_tls.configure_intent(self.plane, mode=mcp_tls.MODE_USER_CERTIFICATE)
+        with (mock.patch.object(mcp_tls, "_render_current_frontend_config", side_effect=render),
+              mock.patch.object(mcp_tls, "_validate_frontend_candidate"),
+              mock.patch.object(mcp_tls, "issue_acme_certificate") as issue):
+            result = mcp_tls.renew_if_due(self.plane, root, reload=False)
+        self.assertEqual(result["reason"], "renewal_not_applicable")
+        self.assertEqual(path.read_bytes(), b"current")
+        issue.assert_not_called()
+        self.assertFalse(mcp_tls._issuance_receipt_path(root).exists())
+
+    def test_abandoned_issuance_refuses_foreign_frontend(self):
+        root = Path(self.tmp)
+        path = root / "etc/drlink/frontend.conf"
+        path.write_bytes(b"prior")
+        mcp_tls.configure_intent(self.plane, mode=mcp_tls.MODE_AUTO_ACME, hostname="mcp.example.test")
+        def render(base, *, enabled=None, acme_challenge_hostname=None):
+            return ("challenge" if acme_challenge_hostname else "current", 443)
+        with (mock.patch.object(mcp_tls, "preflight_hostname", return_value={"ok": True}),
+              mock.patch.object(mcp_tls, "ensure_http01_publish_permissions"),
+              mock.patch.object(mcp_tls, "_render_current_frontend_config", side_effect=render),
+              mock.patch.object(mcp_tls, "_validate_frontend_candidate"),
+              mock.patch.object(mcp_tls, "issue_acme_certificate", side_effect=SystemExit(137))):
+            with self.assertRaises(SystemExit):
+                mcp_tls.issue_and_activate(self.plane, root, reload=False)
+        path.write_bytes(b"foreign")
+        receipt = mcp_tls._issuance_receipt_path(root)
+        evidence = receipt.read_bytes()
+        with (mock.patch.object(mcp_tls, "_render_current_frontend_config", side_effect=render),
+              mock.patch.object(mcp_tls, "issue_acme_certificate") as issue):
+            result = mcp_tls.renew_if_due(self.plane, root, reload=False)
+        self.assertEqual(result["failure_class"], "TLS_ISSUANCE_RECOVERY_REQUIRED")
+        self.assertEqual(path.read_bytes(), b"foreign")
+        self.assertEqual(receipt.read_bytes(), evidence)
+        issue.assert_not_called()
 
     def test_renewal_uses_same_acme_runtime_path(self):
         host = "mcp.example.test"

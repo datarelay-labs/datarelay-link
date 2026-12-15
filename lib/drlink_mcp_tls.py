@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from frp_control_locks import (ExclusiveFileLock, LockTimeout, durable_replace,
-                               acquire_lifecycle_lock, acquire_tls_issuance_lock)
+                               acquire_lifecycle_lock, acquire_tls_issuance_lock, fsync_dir)
 
 _LOG = logging.getLogger(__name__)
 
@@ -2076,7 +2076,8 @@ def _ordinary_frontend_bytes(base,path):
 
 
 def refresh_frontend_config(root, *, enabled: Optional[bool] = None,
-                            acme_challenge_hostname: Optional[str] = None) -> Optional[dict]:
+                            acme_challenge_hostname: Optional[str] = None,
+                            _before_write=None) -> Optional[dict]:
     """Converge the installed derived frontend using the canonical renderer.
 
     Isolated material-only fixtures have no installed frontend. Live activation
@@ -2087,12 +2088,12 @@ def refresh_frontend_config(root, *, enabled: Optional[bool] = None,
     try:
         with acquire_lifecycle_lock(base):
             return _refresh_frontend_config_locked(base, enabled=enabled,
-                acme_challenge_hostname=acme_challenge_hostname)
+                acme_challenge_hostname=acme_challenge_hostname, before_write=_before_write)
     except LockTimeout as exc:
         raise McpTlsError('frontend lifecycle busy',failure_class='TLS_LOCK_TIMEOUT') from exc
 
 
-def _refresh_frontend_config_locked(base, *, enabled, acme_challenge_hostname):
+def _refresh_frontend_config_locked(base, *, enabled, acme_challenge_hostname, before_write=None):
     path = base / 'etc/drlink/frontend.conf'
     if not path.is_file():
         if base == Path('/'):
@@ -2105,6 +2106,11 @@ def _refresh_frontend_config_locked(base, *, enabled, acme_challenge_hostname):
     if _ordinary_frontend_bytes(base,path)!=old:
         raise McpTlsError('frontend configuration changed during review',failure_class='PROXY_CONFIG_INVALID')
     candidate=rendered.encode('utf-8')
+    if before_write is not None:
+        before_write(old, candidate)
+        if _ordinary_frontend_bytes(base,path)!=old:
+            raise McpTlsError('frontend configuration changed during receipt commit',
+                              failure_class='PROXY_CONFIG_INVALID')
     _write_public_file(path,candidate,0o600)
     return {'path':path,'previous':old,'candidate':candidate,'port':port}
 
@@ -4453,7 +4459,7 @@ def restore_acme_http01_frontend(root, snapshot: Optional[dict], *, reload: bool
                           failure_class='PROXY_ROLLBACK_FAILED') from exc
 
 
-def prepare_acme_http01_frontend(root, hostname: str, *, reload: bool = True) -> Optional[dict]:
+def prepare_acme_http01_frontend(root, hostname: str, *, reload: bool = True, _before_write=None) -> Optional[dict]:
     """Serve HTTP-01 BEFORE a first certificate exists, retaining FRP/WSS SNI.
 
     The public hostname's TCP/80 route is challenge-only and requires neither
@@ -4462,15 +4468,15 @@ def prepare_acme_http01_frontend(root, hostname: str, *, reload: bool = True) ->
     """
     try:
         with acquire_lifecycle_lock(_root(root)):
-            return _prepare_acme_http01_frontend_locked(root,hostname,reload=reload)
+            return _prepare_acme_http01_frontend_locked(root,hostname,reload=reload,before_write=_before_write)
     except LockTimeout as exc:
         raise McpTlsError('frontend lifecycle busy',failure_class='TLS_LOCK_TIMEOUT') from exc
 
 
-def _prepare_acme_http01_frontend_locked(root,hostname,*,reload):
+def _prepare_acme_http01_frontend_locked(root,hostname,*,reload,before_write=None):
     host = canonicalize_hostname(hostname)
     ensure_http01_publish_permissions(root)
-    snapshot = refresh_frontend_config(root, acme_challenge_hostname=host)
+    snapshot = refresh_frontend_config(root, acme_challenge_hostname=host, _before_write=before_write)
     try:
         if reload and snapshot:
             _assert_ordinary_frontend_candidate(root,snapshot)
@@ -4817,6 +4823,128 @@ def activate_material(plane, root, meta: dict, *, reload: bool = True, health_po
     return _with_tls_lock(root, _do)
 
 
+def _issuance_receipt_path(root):
+    return tls_tree(root) / "issuance-attempt.json"
+
+
+def _issuance_digest(path):
+    if path.is_symlink():
+        raise McpTlsError("TLS recovery file ownership unavailable",
+                          failure_class="TLS_ISSUANCE_RECOVERY_REQUIRED")
+    if not path.exists():
+        return None
+    if not path.is_file():
+        raise McpTlsError("TLS recovery file ownership unavailable",
+                          failure_class="TLS_ISSUANCE_RECOVERY_REQUIRED")
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _issuance_active_digests(root):
+    return {name: _issuance_digest(active_dir(root) / name)
+            for name in ("meta.json", "fullchain.pem", "privkey.pem")}
+
+
+def _store_issuance_receipt(root, receipt):
+    ensure_tree(root)
+    path = _issuance_receipt_path(root)
+    if path.is_symlink():
+        raise McpTlsError("TLS issuance receipt ownership unavailable",
+                          failure_class="TLS_ISSUANCE_RECOVERY_REQUIRED")
+    # Non-secret digests only. Fsync data before the atomic rename.
+    fd, tmp = tempfile.mkstemp(prefix=".issuance-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(receipt, handle, sort_keys=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        durable_replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def _clear_issuance_receipt(root):
+    path = _issuance_receipt_path(root)
+    path.unlink(missing_ok=True)
+    if path.parent.exists():
+        fsync_dir(path.parent)
+
+
+def _recover_abandoned_issuance(plane, root, *, reload):
+    """Recover only known temporary frontend bytes and unchanged material.
+
+    With the external lock held there is no live issuer. A changed/partial
+    active key set cannot be reconstructed from digests: retain evidence
+    and refuse a new issuance rather than overwrite an unproven generation.
+    """
+    path = _issuance_receipt_path(root)
+    state = load_state(plane)
+    if not path.exists() and not path.is_symlink():
+        if state.get("pending_intent"):
+            raise McpTlsError("pending TLS issuance has no recovery receipt",
+                              failure_class="TLS_ISSUANCE_RECOVERY_REQUIRED")
+        return
+    try:
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("invalid receipt path")
+        receipt = json.loads(path.read_text(encoding="utf-8"))
+        def digest(value):
+            return value is None or (isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value))
+        if (not isinstance(receipt, dict) or set(receipt) != {"schema", "attempt_id", "active", "frontend"}
+                or type(receipt["schema"]) is not int or receipt["schema"] != 1
+                or not isinstance(receipt["attempt_id"], str)
+                or not re.fullmatch("[0-9a-f]{32}", receipt["attempt_id"])
+                or not isinstance(receipt["active"], dict)
+                or set(receipt["active"]) != {"meta.json", "fullchain.pem", "privkey.pem"}
+                or not all(digest(v) for v in receipt["active"].values())
+                or not isinstance(receipt["frontend"], list) or len(receipt["frontend"]) not in (1, 2)
+                or not all(digest(v) for v in receipt["frontend"])):
+            raise ValueError("invalid issuance receipt")
+        pending = state.get("pending_intent")
+        if pending is not None and (not isinstance(pending, dict)
+                                    or pending.get("attempt_id") != receipt["attempt_id"]):
+            raise ValueError("pending issuance ownership changed")
+        if _issuance_active_digests(root) != receipt["active"]:
+            raise ValueError("active material changed during interrupted issuance")
+        conf = root / "etc/drlink/frontend.conf"
+        observed = _issuance_digest(conf)
+        if observed not in receipt["frontend"]:
+            # A completed clear or ordinary frontend refresh may have
+            # superseded the temporary route. Accept only exact canonical
+            # bytes, never an arbitrary foreign generation.
+            if observed is None:
+                raise ValueError("frontend generation disappeared")
+            raw = _ordinary_frontend_bytes(root, conf)
+            canonical, _port = _render_current_frontend_config(root)
+            if raw != canonical.encode("utf-8"):
+                raise ValueError("frontend generation changed during interrupted issuance")
+        if observed is not None:
+            # Keep the recovery write itself restartable. Never restore old
+            # bytes: current canonical intent may have superseded the attempt.
+            def before_write(old, candidate):
+                receipt["frontend"] = [hashlib.sha256(old).hexdigest(),
+                                       hashlib.sha256(candidate).hexdigest()]
+                _store_issuance_receipt(root, receipt)
+            snapshot = refresh_frontend_config(root, _before_write=before_write)
+            if snapshot and reload:
+                _assert_ordinary_frontend_candidate(root, snapshot)
+                reload_frontend(root)
+                _assert_ordinary_frontend_candidate(root, snapshot)
+        _clear_http01_challenges(root)
+        if pending is not None:
+            state["pending_intent"] = None
+            state["last_failure_class"] = "TLS_ISSUANCE_INTERRUPTED"
+            state["last_failure_at"] = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+            state["status"] = compute_status(state)
+            save_state(plane, state)
+        _clear_issuance_receipt(root)
+        _audit(plane, "tls_issuance_recovered", hostname=state.get("hostname") or "",
+               mode=state.get("mode") or "")
+    except (OSError, ValueError, TypeError, KeyError, McpTlsError) as exc:
+        raise McpTlsError("interrupted TLS issuance requires verified recovery; previous evidence retained",
+                          failure_class="TLS_ISSUANCE_RECOVERY_REQUIRED") from exc
+
+
 def _assert_issuance_owner(plane, expected):
     current = load_state(plane)
     if current != expected:
@@ -4876,6 +5004,7 @@ def _issue_and_activate_owned(plane, root, *, reload, health_port, health_ca,
     with acquire_lifecycle_lock(root):
         if expected_state is not None:
             _assert_issuance_owner(plane, expected_state)
+        _recover_abandoned_issuance(plane, root, reload=reload)
         state = load_state(plane)
         mode = state.get("mode") or ""
         host = state.get("hostname") or ""
@@ -4902,6 +5031,10 @@ def _issue_and_activate_owned(plane, root, *, reload, health_port, health_ca,
             "requested_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
         }
         state["status"] = STATUS_PENDING
+        receipt = {"schema": 1, "attempt_id": state["pending_intent"]["attempt_id"],
+                   "active": _issuance_active_digests(root),
+                   "frontend": [_issuance_digest(root / "etc/drlink/frontend.conf")]}
+        _store_issuance_receipt(root, receipt)
         save_state(plane, state)
         if renewal_now is not None:
             _audit(plane, "renewal_attempted", hostname=host, mode=mode)
@@ -4922,7 +5055,12 @@ def _issue_and_activate_owned(plane, root, *, reload, health_port, health_ca,
                 directory = LE_STAGING_DIRECTORY
             with acquire_lifecycle_lock(root):
                 _assert_issuance_owner(plane, state)
-                acme_frontend_snapshot = prepare_acme_http01_frontend(root, host, reload=reload)
+                def before_write(old, candidate):
+                    receipt["frontend"] = [hashlib.sha256(old).hexdigest(),
+                                           hashlib.sha256(candidate).hexdigest()]
+                    _store_issuance_receipt(root, receipt)
+                acme_frontend_snapshot = prepare_acme_http01_frontend(
+                    root, host, reload=reload, _before_write=before_write)
             meta = issue_acme_certificate(
                 root, hostname=host, directory_url=directory,
                 contact_email=state.get("contact_email") or "",
@@ -4947,6 +5085,7 @@ def _issue_and_activate_owned(plane, root, *, reload, health_port, health_ca,
             _audit(plane, "acme_issuance_succeeded" if mode == MODE_AUTO_ACME else "certificate_issuance_succeeded",
                    hostname=host, mode=mode,
                    extra={"fingerprint": result.get("fingerprint_sha256"), "issuer": result.get("issuer")})
+            _clear_issuance_receipt(root)
             return result
     except Exception as exc:
         with acquire_lifecycle_lock(root):
@@ -4964,6 +5103,7 @@ def _issue_and_activate_owned(plane, root, *, reload, health_port, health_ca,
                            failure_class="TLS_ISSUANCE_RECOVERY_REQUIRED")
                     raise McpTlsError("obsolete issuance discarded; current frontend reconciliation required",
                                       failure_class="TLS_ISSUANCE_RECOVERY_REQUIRED") from recovery_exc
+                _clear_issuance_receipt(root)
                 raise superseded
             rollback_error = None
             if acme_frontend_snapshot:
@@ -4993,6 +5133,11 @@ def _issue_and_activate_owned(plane, root, *, reload, health_port, health_ca,
                 delay = RENEWAL_BACKOFF_SCHEDULE[min(attempt - 1, len(RENEWAL_BACKOFF_SCHEDULE) - 1)]
                 failed["next_renewal_after"] = (renewal_now + timedelta(seconds=delay)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
             save_state(plane, failed)
+            # Preserve evidence when material compensation or frontend
+            # compensation could not be confirmed.
+            if not rollback_error and getattr(exc, "failure_class", "") != "PROXY_ROLLBACK_FAILED":
+                if _issuance_active_digests(root) == receipt["active"]:
+                    _clear_issuance_receipt(root)
             _audit(plane, "acme_issuance_failed" if mode == MODE_AUTO_ACME else "certificate_issuance_failed",
                    hostname=host, mode=mode, result="failed", failure_class=failure_class)
             if renewal_now is not None:
@@ -5084,6 +5229,19 @@ def renew_if_due(
     """Renew before expiry. On failure keep current valid certificate."""
     root = _root(root)
     state = load_state(plane)
+    # Recovery precedes renewal eligibility/backoff. An interrupted first
+    # issue or changed mode must not strand a challenge route indefinitely.
+    receipt_path = _issuance_receipt_path(root)
+    if receipt_path.exists() or receipt_path.is_symlink() or state.get("pending_intent"):
+        try:
+            with acquire_tls_issuance_lock(root):
+                with acquire_lifecycle_lock(root):
+                    _recover_abandoned_issuance(plane, root, reload=reload)
+                    state = load_state(plane)
+        except (LockTimeout, McpTlsError) as exc:
+            return {"renewed": False, "reason": "failed",
+                    "failure_class": getattr(exc, "failure_class", "TLS_LOCK_TIMEOUT"),
+                    "state": load_state(plane)}
     deployment_mode = explicit_deployment_mode(root)
     if deployment_mode is None:
         return {
