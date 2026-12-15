@@ -124,7 +124,7 @@ class HsiServiceHostnames(unittest.TestCase):
                 self.assertEqual(cli.handle_show(self.plane,args),0)
             self.assertIn("https://"+record["public_hostname"],output.getvalue())
             self.assertIn("PENDING_INGRESS",output.getvalue())
-            self.assertIn("not exposed",output.getvalue())
+            self.assertIn("not live ingress verification",output.getvalue())
             self.assertNotIn(":443",output.getvalue().split("https://"+record["public_hostname"],1)[0])
         self.assertEqual(self.plane.current_revision(),revision)
         row=self.plane.conn.execute("SELECT enabled,public_port FROM published_services WHERE id=?",(record["id"],)).fetchone()
@@ -792,6 +792,22 @@ class HsiServiceHostnames(unittest.TestCase):
                 json.dumps(body).encode(),shared_control=True)
             claimed=frp_frontend.claim_web_relay_runtime(self.plane,allocator,issued["lease"])
             ports=frp_frontend.web_relay_leased_ports(self.plane)
+            status_request={k:body[k] for k in ("protocol_version","lease_id","server_epoch","scope_digest")}
+            status_request["protocol_version"]=2
+            def status(observed):
+                return frp_frontend.authenticated_web_relay_lease_action(self.plane,verifier,{},
+                    json.dumps(status_request).encode(),action="status",
+                    observe_ingress=lambda owner,request:observed)
+            ready=status(claimed)
+            self.assertEqual(ready["ingress_state"],"INGRESS_READY")
+            self.assertEqual(ready["ready_routes"],[
+                {"publication_id":route["publication_id"],"generation":route["generation"]}
+                for route in claimed["scope"]["routes"].values()])
+            self.assertEqual(status(issued["lease"])["ready_routes"],[])
+            self.assertEqual(status(None)["ingress_state"],"UNVERIFIED")
+            self.assertEqual(status({**claimed,"phase":"RETIRING"})["ready_routes"],[])
+            with mock.patch("time.time",return_value=claimed["renew_until"]):
+                self.assertEqual(status(claimed)["ready_routes"],[])
             request={k:body[k] for k in ("protocol_version","lease_id","server_epoch","scope_digest")}
             request["expected_until"]=claimed["renew_until"]
             def renew(request,observed=claimed):
@@ -831,6 +847,43 @@ class HsiServiceHostnames(unittest.TestCase):
                 self.assertFalse(frp_frontend.web_relay_lease_current(self.plane,allocator,updated))
             self.assertEqual(frp_frontend.web_relay_leased_ports(self.plane),ports)
             self.assertEqual(self.plane.current_revision(),rev)
+
+    def test_live_ingress_display_matches_exact_generation_and_epoch(self):
+        record={"id":"service-a","generation":2,"server_epoch":"epoch","name":"portal",
+                "public_hostname":"portal.example.com","public_scheme":"https","tls_mode":"server",
+                "desired_enabled":True}
+        observation={"ingress_state":"INGRESS_READY","server_epoch":"epoch",
+                     "ready_routes":[{"publication_id":"service-a","generation":2}]}
+        for observed,expected in ((observation,"INGRESS_READY"),
+                ({**observation,"server_epoch":"other"},"PENDING_INGRESS"),
+                ({**observation,"ready_routes":[{"publication_id":"service-a","generation":1}]},"PENDING_INGRESS"),
+                (None,"PENDING_INGRESS")):
+            out=io.StringIO()
+            with contextlib.redirect_stdout(out):
+                cli._print_pending_web(record,observed=observed)
+            self.assertIn("Status: "+expected,out.getvalue())
+            if expected=="INGRESS_READY":
+                self.assertIn("target health not verified",out.getvalue())
+                self.assertIn("Remote Access policy applies",out.getvalue())
+            else:
+                self.assertIn("live ingress unverified",out.getvalue())
+
+    @unittest.skipUnless(sys.platform=="linux","native Linux listener proof")
+    def test_native_relay_listener_observation_requires_exact_process(self):
+        import socket,os
+        peer=object.__new__(frp_frontend.LinuxRelayProcessPeer)
+        peer._pid=os.getpid()
+        peer._uid=os.geteuid()
+        with socket.socket() as listener, socket.socket() as unbound:
+            listener.bind(("127.0.0.1",0))
+            listener.listen()
+            unbound.bind(("127.0.0.1",0))
+            port=listener.getsockname()[1]
+            with mock.patch.object(peer,"_current",return_value=True):
+                self.assertTrue(peer.listening_ports_current([port]))
+                self.assertFalse(peer.listening_ports_current([port,unbound.getsockname()[1]]))
+                listener.close()
+                self.assertFalse(peer.listening_ports_current([port]))
 
     def test_private_relay_kernel_socket_identity_contract(self):
         import socket
@@ -950,7 +1003,13 @@ class HsiServiceHostnames(unittest.TestCase):
         fence.review_login({"client_id":OWNER_A})
         with self.assertRaises(ValueError):
             fence.review_login({"client_id":OWNER_A,"run_id":"run-1"})
-        fence.bind_native_control([{"online":True,"user":"","clientID":OWNER_A,"runID":"run-1"}])
+        online=[{"online":True,"user":"","clientID":OWNER_A,"runID":"run-1"}]
+        self.assertFalse(fence.online_control_current(online))
+        fence.bind_native_control(online)
+        self.assertTrue(fence.online_control_current(online))
+        self.assertFalse(fence.online_control_current([{**online[0],"runID":"other"}]))
+        self.assertFalse(fence.online_control_current([]))
+        self.assertFalse(fence.retired)
         self.assertEqual(fence.callback_binding("NewProxy",callback)["publication_id"],first["id"])
         for op,bad in (("NewProxy",dict(callback,remote_port=16002)),
                        ("NewProxy",dict(callback,group="other")),

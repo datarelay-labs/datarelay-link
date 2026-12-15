@@ -358,7 +358,7 @@ def _agent_connection_display(plane, row):
 _CONNECTION_DISPLAY_NOTE = (
     "Replace <username> with your SSH login name. Legacy unclassified TCP "
     "standard-port hints are not application verification. "
-    "PENDING_INGRESS endpoints are reserved, not exposed. "
+    "PENDING_INGRESS is a reservation view, not live ingress verification. "
     "Status does not verify target application availability.\n"
 )
 
@@ -913,8 +913,10 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                 protocol = _connection_protocol(service_type=s["service_type"],
                     object_type=s["object_type"], application=s["object_application"],
                     object_name=s["object_name"], target_port=s["target_port"])
-                endpoint = _connection_display(_public_endpoint_host(plane),
-                    s["public_port"], protocol, pending=bool(s["pending_allocation"]))
+                endpoint = (_fqdn_connection_display(s["public_hostname"], s["publication_intent_json"])
+                    if s["publication_mode"] == "fqdn" else
+                    _connection_display(_public_endpoint_host(plane),
+                        s["public_port"], protocol, pending=bool(s["pending_allocation"])))
                 try:
                     verified = bool(s["runtime_verified"])
                 except (KeyError, IndexError, TypeError):
@@ -927,7 +929,6 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                     runtime_verified=verified,
                 )
                 if s["publication_mode"] == "fqdn":
-                    endpoint = _fqdn_connection_display(s["public_hostname"], s["publication_intent_json"])
                     status = "PENDING_INGRESS"
                 sys.stdout.write(
                     "%-18s %-14s %-10s %-24s %-32s %s\n"
@@ -1097,8 +1098,10 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         _require_agent(plane)
         from drlink_mgmt_sync import cached_pending_web_publications
         pending = cached_pending_web_publications(plane)
+        from drlink_agent_lifecycle import observe_installed_managed_ingress
+        observed=observe_installed_managed_ingress(plane.root) if pending else None
         for record in pending:
-            _print_pending_web(record)
+            _print_pending_web(record,observed=observed)
 
         rows = list(
             plane.conn.execute(
@@ -1136,7 +1139,8 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             raise ControlPlaneError("Usage: show remote-service <NAME>\nFind an identifier: show remote-services")
         pending = v24.pending_web_agent_record(plane,rest[1])
         if pending:
-            _print_pending_web(pending)
+            from drlink_agent_lifecycle import observe_installed_managed_ingress
+            _print_pending_web(pending,observed=observe_installed_managed_ingress(plane.root))
             return 0
         row = plane.conn.execute(
             "SELECT * FROM agent_remote_services WHERE name = ? COLLATE NOCASE", (rest[1],)
@@ -1554,17 +1558,26 @@ def _show_ai_log(plane: ControlPlane, args: list[str]) -> int:
     return 0
 
 
-def _print_pending_web(record):
-    sys.stdout.write("Remote Service: %s\nHostname: %s\nStatus: PENDING_INGRESS (not exposed; last observed Server reservation)\n"
+def _print_pending_web(record,*,observed=None):
+    ready=(isinstance(observed,dict) and observed.get("ingress_state")=="INGRESS_READY"
+           and observed.get("server_epoch")==record.get("server_epoch")
+           and record["desired_enabled"] is True
+           and {"publication_id":record["id"],"generation":record["generation"]}
+                in observed.get("ready_routes",[]))
+    status=("INGRESS_READY (live Server observation; target health not verified)" if ready else
+            "PENDING_INGRESS (last observed reservation; live ingress unverified)")
+    sys.stdout.write("Remote Service: %s\nHostname: %s\nStatus: %s\n"
                      "Publication: FQDN\nPublic Scheme: %s\nTLS Mode: %s\nDesired State: %s\n"
-                     % (record["name"],record["public_hostname"],record["public_scheme"],
+                     % (record["name"],record["public_hostname"],status,record["public_scheme"],
                         record["tls_mode"] or "-", "Enabled" if record["desired_enabled"] else "Disabled"))
     from frp_hostname import WEB_ORIGIN_CLI_FIELDS
     for key,label in WEB_ORIGIN_CLI_FIELDS.items():
         if record.get(key):
             sys.stdout.write("%s: %s\n" % (label,record[key]))
-    sys.stdout.write("Proposed endpoint: %s (not exposed)\n" %
-                     _fqdn_connection_display(record["public_hostname"], record))
+    sys.stdout.write("%s: %s (%s)\n" %
+                     ("Endpoint" if ready else "Proposed endpoint",
+                      _fqdn_connection_display(record["public_hostname"], record),
+                      "Remote Access policy applies" if ready else "live ingress unverified"))
 
 
 def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:

@@ -531,6 +531,53 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
             with self.assertRaises(mgmt.MgmtAmbiguousWriteError):
                 mgmt.cancel_managed_web_relay_attempt(**options,expected_owner=owner)
 
+    def test_installed_ingress_observation_does_not_cache_or_revive_stopped_attempt(self):
+        import drlink_mgmt_sync as mgmt
+        from drlink_frpc_supervisor import PrivateWebRelayAgent
+        attempt=Path(self.root)/"attempt-fixture"
+        attempt.mkdir()
+        lease={"server_epoch":"epoch"}
+        reply={"ingress_state":"INGRESS_READY"}
+        with mock.patch.object(lifecycle,"_normal_installed_managed_state",return_value=Path("/etc/frp/client-state.json")), \
+                mock.patch.object(lifecycle,"load_lifecycle_intent",return_value="running"), \
+                mock.patch.object(lifecycle,"_managed_relay_attempts",return_value=[(attempt,{"server_epoch":"epoch"})]), \
+                mock.patch.object(lifecycle,"_managed_receipt",return_value=lease), \
+                mock.patch.object(mgmt,"request_private_web_relay_lease_action",return_value=reply) as query:
+            self.assertEqual(lifecycle.observe_installed_managed_ingress(self.root),reply)
+            query.assert_called_once_with(root=self.root,lease=lease,action="status",observe_ingress=True)
+            query.side_effect=mgmt.MgmtSyncError("offline")
+            self.assertIsNone(lifecycle.observe_installed_managed_ingress(self.root))
+            def stopped(**kwargs):
+                (attempt/"relay-local-stopped.json").write_text("{}")
+                return reply
+            query.side_effect=stopped
+            self.assertIsNone(lifecycle.observe_installed_managed_ingress(self.root))
+            count=query.call_count
+            self.assertIsNone(lifecycle.observe_installed_managed_ingress(self.root))
+            self.assertEqual(query.call_count,count)
+
+    def test_live_ingress_status_receipt_rejects_unbound_routes(self):
+        import drlink_mgmt_sync as mgmt
+        import time
+        owner="a"*32
+        lease={"lease_id":"b"*32,"owner_id":owner,"server_epoch":"epoch",
+               "scope_digest":"c"*64,"expires_at":int(time.time())+600}
+        reply={**lease,"phase":"RESERVED","authority_current":True,"runtime_claimed":True,
+               "activation":"NOT_ACTIVE","protocol_version":2,"ingress_state":"INGRESS_READY",
+               "ready_routes":[{"publication_id":"pub-one","generation":1}]}
+        with mock.patch.object(mgmt,"resolve_mgmt_base_url",return_value="https://control.example.com"), \
+                mock.patch.object(mgmt,"_agent_identity",return_value={"machine_id":owner}), \
+                mock.patch.object(mgmt,"_request_json",return_value=reply) as request:
+            args=dict(root=self.root,lease=lease,action="status",observe_ingress=True)
+            self.assertEqual(mgmt.request_private_web_relay_lease_action(**args),reply)
+            self.assertEqual(request.call_args.args[2]["protocol_version"],2)
+            for bad in ({"authority_current":False},{"ready_routes":[]},
+                        {"ready_routes":[{"publication_id":"pub-one","generation":True}]},
+                        {"ready_routes":reply["ready_routes"]*2},{"server_epoch":"foreign"}):
+                request.return_value={**reply,**bad}
+                with self.assertRaises(mgmt.MgmtSyncError):
+                    mgmt.request_private_web_relay_lease_action(**args)
+
     def test_renewal_receipt_is_exact_and_agent_preserves_live_child(self):
         import drlink_mgmt_sync as mgmt
         from drlink_frpc_supervisor import PrivateWebRelayAgent

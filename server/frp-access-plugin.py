@@ -1250,8 +1250,11 @@ class PrivateWebRelaySupervisor:
     def _verified_public_web_lease(self,lane,route):
         """Only the current, proven installed public scheduler can enter policy.
 
-        Called after one-use source correlation, never from request headers,
-        ordinary callbacks, isolated fixtures or high-port qualification.
+        The policy caller must separately consume one-use source correlation.
+        Read-only owner status and renewal can observe the same proof, but
+        never derive policy admission from that observation. Request headers,
+        ordinary callbacks, isolated fixtures and high-port qualification
+        cannot supply this proof.
         """
         import frp_frontend as frontend
         import drlink_mcp_tls as tls
@@ -1280,6 +1283,34 @@ class PrivateWebRelaySupervisor:
                     or review["server_epoch"]!=lease["scope"]["server_epoch"]):
                 raise ValueError("installed public Web generation review changed")
             return deepcopy(lease)
+
+    def _observe_public_ingress(self,owner_id,request):
+        """One live owner-scoped observation, never an access grant or target health check."""
+        with self._lock:
+            lane=self._lanes.get(request['lease_id'])
+            if lane is None:
+                return None
+            lease=lane['lease']
+            scope=lease['scope']
+            if (scope['owner_id']!=owner_id or scope['server_epoch']!=request['server_epoch']
+                    or scope['digest']!=request['scope_digest']):
+                return None
+            try:
+                routes=list(scope['routes'].values())
+                if not routes or not lane['fence'].online_control_current(self._inventory(lane)):
+                    return None
+                self._verified_public_web_lease(lane,routes[0])
+                scheduler=self._ingress
+                for route in routes:
+                    item=scheduler.routes.get(route['publication_id'])
+                    if (item is None or item['lease_id']!=lease['lease_id']
+                            or item['route']!=route or not scheduler.peer._route_listener_current(route)):
+                        return None
+                if not lane['peer'].listening_ports_current([r['relay_port'] for r in routes]):
+                    return None
+                return self._verified_public_web_lease(lane,routes[0])
+            except Exception:
+                return None
 
     def relay_frontend_ingress(self,lease_id,*,listener,proxy_name,frontend_peer,mode,accepted,scheduler):
         """Only a reviewed, isolated Unix worker can supply a source frame."""
@@ -1547,7 +1578,8 @@ class PrivateWebRelaySupervisor:
                     return 200,reply
                 action=path.rsplit('/',1)[1]
                 reply=frontend.authenticated_web_relay_lease_action(self._plane,verifier,headers,raw,
-                                                                    action=action)
+                    action=action,observe_ingress=self._observe_public_ingress if installed and
+                    shared_frontend is not None and not shared_frontend.blocked else None)
                 if action=='revoke' and reply['lease_id'] in self._lanes:
                     # The signed reply acknowledges durable retirement, not
                     # listener absence or port release. An owned Web stage

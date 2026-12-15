@@ -2043,7 +2043,7 @@ def renew_authenticated_web_relay_lease(plane,verifier,headers,raw,*,owned_lease
         return plane.operate('web-relay-renew','Extended existing private relay operational deadline',writer)
 
 
-def authenticated_web_relay_lease_action(plane,verifier,headers,raw,*,action):
+def authenticated_web_relay_lease_action(plane,verifier,headers,raw,*,action,observe_ingress=None):
     """Signed, owner-scoped status or durable revocation.
 
     Status never returns credentials or a public traffic grant. Revocation
@@ -2059,7 +2059,7 @@ def authenticated_web_relay_lease_action(plane,verifier,headers,raw,*,action):
     if not isinstance(raw,bytes) or not 0<len(raw)<=4096:
         raise ValueError('invalid relay lease action request')
     request=json.loads(raw.decode('utf-8'),object_pairs_hook=_unique_json)
-    if isinstance(request,dict) and request.get('protocol_version')==2:
+    if action=='revoke' and isinstance(request,dict) and request.get('protocol_version')==2:
         if (action!='revoke' or type(request['protocol_version']) is not int
                 or set(request)!={'protocol_version','server_epoch','plan_digest','managed_attempt'}
                 or not isinstance(request['server_epoch'],str) or not request['server_epoch']
@@ -2073,7 +2073,7 @@ def authenticated_web_relay_lease_action(plane,verifier,headers,raw,*,action):
         return mgmt._with_response_mac(_cancel_managed_relay_attempt(plane,auth,request),auth)
     if (not isinstance(request,dict) or set(request)!={
             'protocol_version','lease_id','server_epoch','scope_digest'}
-            or type(request['protocol_version']) is not int or request['protocol_version']!=1
+            or type(request['protocol_version']) is not int or request['protocol_version'] not in ((1,2) if action=='status' else (1,))
             or not isinstance(request['lease_id'],str) or not re.fullmatch(r'[0-9a-f]{32}',request['lease_id'])
             or not isinstance(request['scope_digest'],str) or not re.fullmatch(r'[0-9a-f]{64}',request['scope_digest'])
             or not isinstance(request['server_epoch'],str)):
@@ -2083,6 +2083,14 @@ def authenticated_web_relay_lease_action(plane,verifier,headers,raw,*,action):
                                       path='/v1/web-relay/'+action)
     mgmt._require_managed_host(plane,auth.machine_id)
     mgmt._commit_auth_nonce(verifier,auth)
+    observed=None
+    if request['protocol_version']==2 and callable(observe_ingress):
+        try:
+            # The native observer runs outside the registry/SQLite snapshot.
+            # It must match the authenticated owner before looking at a lane.
+            observed=observe_ingress(auth.machine_id,request)
+        except Exception:
+            observed=None
     with auth.allocator.registry_lock():
         state=auth.allocator.load_registry()
         def evaluate():
@@ -2106,13 +2114,23 @@ def authenticated_web_relay_lease_action(plane,verifier,headers,raw,*,action):
                     current_authority=True
                 except Exception:
                     current_authority=False
-            return mgmt._with_response_mac({
+            reply={
                 'lease_id':lease['lease_id'],'owner_id':auth.machine_id,
                 'server_epoch':request['server_epoch'],'scope_digest':request['scope_digest'],
                 'expires_at':lease['expires_at'],'phase':lease['phase'],
                 'authority_current':current_authority,
                 'runtime_claimed':'runtime_claim' in lease,
-                'activation':'NOT_ACTIVE'},auth)
+                'activation':'NOT_ACTIVE'}
+            if request['protocol_version']==2:
+                ready=[]
+                if (current_authority and 'runtime_claim' in lease and observed is not None
+                        and _web_relay_runtime_same(lease,observed)):
+                    ready=[{'publication_id':r['publication_id'],'generation':r['generation']}
+                           for r in sorted(lease['scope']['routes'].values(),
+                                           key=lambda r:r['publication_id'])]
+                reply.update(protocol_version=2,ingress_state='INGRESS_READY' if ready else 'UNVERIFIED',
+                             ready_routes=ready)
+            return mgmt._with_response_mac(reply,auth)
         if action=='revoke':
             return plane.operate('web-relay-owner-revoke','Owner retired private relay; ports quarantined',evaluate)
         plane.conn.execute('BEGIN')
@@ -3061,6 +3079,51 @@ class LinuxRelayProcessPeer:
             return (found and self._current()
                 and _linux_tcp_socket_identity(remote,local)==identity)
         except (OSError,ValueError,TypeError,IndexError,AttributeError):
+            return False
+
+    def listening_ports_current(self,ports):
+        """Observe exact loopback TCP listeners of this native child; no probe connection."""
+        try:
+            if (not self._current() or not isinstance(ports,(list,tuple,set))
+                    or not ports or len(ports)>256
+                    or any(type(port) is not int or not 1024<port<=65535 for port in ports)):
+                return False
+            wanted=set(ports)
+            def snapshot():
+                found={}
+                for table in ('/proc/net/tcp','/proc/net/tcp6'):
+                    with open(table,encoding='ascii') as stream:
+                        next(stream)
+                        for index,line in enumerate(stream):
+                            if index>=262144:
+                                raise ValueError('listener inventory exceeds bound')
+                            parts=line.split()
+                            if len(parts)<10:
+                                raise ValueError('invalid listener inventory')
+                            address,port=parts[1].rsplit(':',1)
+                            port=int(port,16)
+                            if parts[3]!='0A' or port not in wanted:
+                                continue
+                            if (table!='/proc/net/tcp' or address!='0100007F'
+                                    or int(parts[7])!=self._uid or port in found
+                                    or int(parts[9])<=0):
+                                raise ValueError('ambiguous or foreign Relay listener')
+                            found[port]='socket:[%d]'%int(parts[9])
+                return found
+            before=snapshot()
+            if set(before)!=wanted:
+                return False
+            owned=set()
+            with os.scandir('/proc/%d/fd'%self._pid) as entries:
+                for entry in entries:
+                    try:
+                        target=os.readlink(entry.path)
+                    except FileNotFoundError:
+                        continue
+                    if target in before.values():
+                        owned.add(target)
+            return owned==set(before.values()) and snapshot()==before and self._current()
+        except (OSError,ValueError,TypeError,IndexError,StopIteration):
             return False
 
     def callback(self,connection,*,callback_port):
@@ -4297,6 +4360,17 @@ class WebRelaySessionFence:
                 self._retired=True
                 raise ValueError('native relay control identity changed')
             self._run_id=run_id
+
+    def online_control_current(self,inventory):
+        """Read-only status; never bind or retire a session from a display query."""
+        with self._lock:
+            if (self._retired or not self._login_seen or not self._run_id
+                    or not isinstance(inventory,list)
+                    or any(not isinstance(row,dict) for row in inventory)):
+                return False
+            online=[row for row in inventory if row.get('online') is True]
+            return (len(online)==1 and online[0].get('clientID')==self._scope['owner_id']
+                    and online[0].get('user')=='' and online[0].get('runID')==self._run_id)
 
     def callback_binding(self,op,content):
         with self._lock:

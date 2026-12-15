@@ -3721,12 +3721,12 @@ class ControlPlane:
         if "publication_mode" in svc.keys() and svc["publication_mode"] == "fqdn":
             intent = json.loads(svc["publication_intent_json"])
             lines.extend([
-                "Publication      : FQDN (pending ingress)",
+                "Publication      : FQDN (reservation)",
                 "Application      : %s" % intent["application"],
                 "Public Scheme    : %s" % intent["public_scheme"],
                 "TLS Mode         : %s" % (intent["tls_mode"] or "-"),
                 "Desired State    : %s" % ("Enabled" if intent["desired_enabled"] else "Disabled"),
-                "Status           : PENDING_INGRESS (not exposed)",
+                "Status           : PENDING_INGRESS (live ingress unverified)",
             ])
         else:
             lines.append("Status           : %s" % ("Enabled" if svc["enabled"] else "Disabled"))

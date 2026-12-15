@@ -711,6 +711,33 @@ def _normal_installed_managed_state(root):
     return state
 
 
+def observe_installed_managed_ingress(root):
+    """One live signed status query for the current local attempt; never cache readiness."""
+    from drlink_frpc_supervisor import PrivateWebRelayAgent
+    import drlink_mgmt_sync as mgmt
+    try:
+        if _normal_installed_managed_state(root) is None or load_lifecycle_intent(root)!='running':
+            return None
+        attempts=list(_managed_relay_attempts(PrivateWebRelayAgent.INSTALLED_WORKSPACE))
+        if len(attempts)!=1:
+            return None
+        attempt,intent=attempts[0]
+        if os.path.lexists(attempt/'relay-local-stopped.json'):
+            return None
+        lease=_managed_receipt(attempt/'relay-receipt.json')
+        if lease.get('server_epoch')!=intent['server_epoch']:
+            return None
+        status=mgmt.request_private_web_relay_lease_action(root=root,lease=lease,
+                                                          action='status',observe_ingress=True)
+        if (load_lifecycle_intent(root)!='running' or not attempt.is_dir()
+                or os.path.lexists(attempt/'relay-local-stopped.json')
+                or os.path.lexists(attempt/'relay-retired.json')):
+            return None
+        return status
+    except (OSError,ValueError,TypeError,KeyError,mgmt.MgmtSyncError):
+        return None
+
+
 def _normal_installed_managed_relay(root):
     """Lazy normal-worker integration; no new service, unit flag or policy."""
     state=_normal_installed_managed_state(root)
