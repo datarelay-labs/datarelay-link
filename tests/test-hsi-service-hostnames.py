@@ -1750,7 +1750,7 @@ class HsiServiceHostnames(unittest.TestCase):
             state="REVIEWED_INTENT",blockers=[],application="http",public_scheme="http",
             tls_mode=None)
         plan=dict(schema_version=1,activation="NOT_ACTIVE",transport="LOOPBACK_QUALIFICATION_ONLY",
-            server_epoch="epoch",routes=[route])
+            server_epoch="epoch",topology={},routes=[route])
         plan["digest"]=frp_frontend._web_ingress_digest(plan)
         bindings={"pub":dict(owner_id=owner,generation=1,proxy_name="proxy",
             selector_digest="b"*64,address="127.0.0.1",port=18001)}
@@ -2298,6 +2298,42 @@ class HsiServiceHostnames(unittest.TestCase):
                 self.assertEqual(tls._read_web_resource_record(root),snapshot)
                 self.assertEqual(old.getsockopt(socket.SOL_SOCKET,socket.SO_ACCEPTCONN),1)
                 self.assertFalse(successor.material_dir.exists())
+
+                # Cold recovery must not reload or drop evidence while a
+                # successor still has a live socket. Retry after exact
+                # closure reduces it, then retires the predecessor normally.
+                successor=frp_frontend.NativeWebIngressResources(self.plane,plan,
+                    workspace=workspace,relay_bindings=bindings,directory=directory,
+                    worker_uid=os.geteuid(),http_port=18480,prior_sha256=sha(active),
+                    predecessor=predecessor)
+                successor.provision(self.plane)
+                successor.prepare_peer(generation,sha(b"replacement"))
+                class RecoveryGeneration(tls.NativeRelayFrontendGeneration):
+                    def reload_exact(self):
+                        old.close()
+                    def verify_exact(self,expected):
+                        return sha(self.path.read_bytes())==expected["config_sha256"]
+                recovery=object.__new__(RecoveryGeneration)
+                recovery.base=root
+                recovery.path=path
+                quarantine=mock.Mock(return_value=True)
+                args=dict(quarantine=quarantine,reload_exact=recovery.reload_exact,
+                    verify_exact=recovery.verify_exact)
+                pair=tls._read_web_resource_inventory(root)
+                with self.assertRaisesRegex(ValueError,"kernel listener still live"):
+                    tls.recover_private_relay_frontend(root,**args)
+                self.assertEqual(tls._read_web_resource_inventory(root),pair)
+                self.assertEqual(path.read_bytes(),active)
+                self.assertEqual(old.getsockopt(socket.SOL_SOCKET,socket.SO_ACCEPTCONN),1)
+                successor.close_untransferred()
+                result=tls.recover_private_relay_frontend(root,**args)
+                self.assertEqual(result["activation"],"NOT_ACTIVE")
+                self.assertEqual(quarantine.call_count,2)
+                self.assertEqual(path.read_bytes(),prior)
+                self.assertEqual(tls._read_web_resource_inventory(root),{})
+                self.assertIsNone(tls._read_private_relay_frontend_journal(root))
+                self.assertFalse(successor.material_dir.exists())
+                self.assertFalse(Path(first["material_dir"]).exists())
 
     @unittest.skipUnless(sys.platform=="linux","Linux generation socket namespace")
     def test_same_publication_can_own_distinct_generation_socket_paths(self):

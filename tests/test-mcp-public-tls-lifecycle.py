@@ -2948,6 +2948,7 @@ class TestInstalledRelayFrontendGeneration(unittest.TestCase):
                     mock.patch('frp_control_locks.acquire_maintenance_locks',return_value=nullcontext()), \
                     mock.patch.object(mcp_tls,'_private_relay_frontend_journal_path',return_value=journal), \
                     mock.patch.object(mcp_tls,'_read_web_resource_record',return_value=resources), \
+                    mock.patch.object(mcp_tls,'_read_web_resource_inventory',return_value={resources['transaction_id']:resources}), \
                     mock.patch.object(mcp_tls,'_installed_reboot_resources_absent',return_value=True), \
                     mock.patch.object(Path,'read_bytes',autospec=True,side_effect=read), \
                     mock.patch.object(Path,'resolve',autospec=True,side_effect=resolve), \
@@ -2977,6 +2978,94 @@ class TestInstalledRelayFrontendGeneration(unittest.TestCase):
                 self.assertEqual(plane.return_value.close.call_count,3)
                 clear.assert_not_called()
                 self.assertTrue(journal.exists())
+
+    def test_prestart_recovers_unpublished_successor_without_adopting_old_inodes(self):
+        import base64
+        import hashlib
+        from contextlib import nullcontext,ExitStack
+        from copy import deepcopy
+        record,resources=self._reboot_web_record_fixture()
+        fe=self.fe
+        directory=Path(resources["directory"])
+        resources["socket_generation"]=resources["transaction_id"]
+        resources["sockets"]={fe.native_ingress_socket_path(directory,{"publication_id":"pub"},
+            socket_generation=resources["transaction_id"]):[1,5]}
+        record["current_web_review"]["socket_generation"]=resources["transaction_id"]
+        record["candidate"]=(mcp_tls._PRIVATE_WEB_FRONTEND_MARKER+
+            mcp_tls._web_frontend_review_digest(record["current_web_review"]).encode()+b"\n"+record["previous"])
+        resources["candidate_sha256"]=record["candidate_sha256"]=hashlib.sha256(record["candidate"]).hexdigest()
+        resources.pop("digest")
+        resources["digest"]=fe._web_ingress_digest(resources)
+        record["resource_phase"]="ACTIVE"
+        successor=deepcopy(resources)
+        successor.update(transaction_id="b"*32,socket_generation="b"*32,
+            prior_sha256=resources["candidate_sha256"],candidate_sha256="f"*64,
+            material_dir="/run/drlink/allocator/shared-web-"+"b"*32,material_identity=[1,8],
+            sockets={fe.native_ingress_socket_path(directory,{"publication_id":"pub"},
+                socket_generation="b"*32):[1,9]})
+        successor.pop("digest")
+        successor["digest"]=fe._web_ingress_digest(successor)
+        pair={resources["transaction_id"]:resources,successor["transaction_id"]:successor}
+        config=Path("/etc/drlink/config.json")
+        db=Path("/var/lib/drlink/drlink.db")
+        original_read=Path.read_bytes
+        original_resolve=Path.resolve
+        original_write=mcp_tls._write_private_relay_frontend_file
+        for same_boot in (False,True):
+            with self.subTest(same_boot=same_boot),tempfile.TemporaryDirectory() as tmp:
+                path=Path(tmp)/"frontend.conf"
+                journal=Path(tmp)/"journal.json"
+                ledger=Path(tmp)/"ownership.json"
+                path.write_bytes(record["candidate"])
+                disk={**record,"previous":base64.b64encode(record["previous"]).decode(),
+                    "candidate":base64.b64encode(record["candidate"]).decode()}
+                original_write(journal,json.dumps(disk).encode())
+                boot=resources["boot_id"] if same_boot else "22222222-2222-2222-2222-222222222222"
+                with ExitStack() as stack:
+                    stack.enter_context(mock.patch.object(mcp_tls.NativeSystemdFrontendIdentity,"CONFIG",path))
+                    stack.enter_context(mock.patch.object(mcp_tls,"_installed_frontend_prestart_identity",return_value=("fixture",)))
+                    stack.enter_context(mock.patch.object(mcp_tls,"_native_boot_id",return_value=boot))
+                    stack.enter_context(mock.patch("frp_control_locks.acquire_maintenance_locks",return_value=nullcontext()))
+                    stack.enter_context(mock.patch.object(mcp_tls,"_private_relay_frontend_journal_path",return_value=journal))
+                    stack.enter_context(mock.patch.object(mcp_tls,"_web_resource_record_path",return_value=ledger))
+                    reboot_absence=stack.enter_context(mock.patch.object(mcp_tls,"_installed_reboot_resources_absent",return_value=False))
+                    absence=stack.enter_context(mock.patch.object(mcp_tls,"_web_resource_paths_absent",return_value=False))
+                    remove=stack.enter_context(mock.patch.object(mcp_tls,"_remove_retired_web_resources"))
+                    stack.enter_context(mock.patch.object(Path,"read_bytes",autospec=True,side_effect=lambda p:b"cfg" if p==config else original_read(p)))
+                    stack.enter_context(mock.patch.object(Path,"resolve",autospec=True,side_effect=lambda p,*a,**kw:db if p==db else original_resolve(p,*a,**kw)))
+                    stack.enter_context(mock.patch("frp_server_config.load_config",return_value={"registry_file":"/var/lib/drlink/runtime/client-inventory.json","deployment_mode":"single443"}))
+                    stack.enter_context(mock.patch("drlink_control_db.db_path",return_value=db))
+                    stack.enter_context(mock.patch("drlink_control_plane.ControlPlane"))
+                    quarantine=stack.enter_context(mock.patch.object(fe,"_recover_web_relay_leases_locked"))
+                    stack.enter_context(mock.patch.object(mcp_tls,"_render_current_frontend_config",return_value=("ordinary",443)))
+                    stack.enter_context(mock.patch.object(mcp_tls,"_validate_frontend_candidate"))
+                    mcp_tls._write_web_resource_inventory(Path("/"),pair)
+                    with self.assertRaisesRegex(ValueError,"absence unconfirmed"):
+                        mcp_tls.prepare_installed_reboot_web_frontend()
+                    self.assertTrue(quarantine.called)
+                    self.assertEqual(mcp_tls._read_web_resource_inventory(Path("/")),pair)
+                    self.assertEqual(path.read_bytes(),record["candidate"])
+                    self.assertEqual(mcp_tls._read_private_relay_frontend_journal(Path("/"))["resource_phase"],"ACTIVE")
+                    reboot_absence.return_value=True
+                    absence.return_value=True
+                    def interrupt(p,raw):
+                        if p==journal:
+                            raise SystemExit(137)
+                        return original_write(p,raw)
+                    with mock.patch.object(mcp_tls,"_write_private_relay_frontend_file",side_effect=interrupt):
+                        with self.assertRaises(SystemExit):
+                            mcp_tls.prepare_installed_reboot_web_frontend()
+                    self.assertEqual(mcp_tls._read_web_resource_inventory(Path("/")),{resources["transaction_id"]:resources})
+                    self.assertEqual(path.read_bytes(),record["candidate"])
+                    self.assertEqual(mcp_tls.prepare_installed_reboot_web_frontend()["state"],"PREPARED_RETIREMENT")
+                    self.assertEqual(path.read_bytes(),b"ordinary")
+                    self.assertEqual(mcp_tls._read_private_relay_frontend_journal(Path("/"))["resource_phase"],"RETIRING")
+                    self.assertEqual(mcp_tls._read_web_resource_record(Path("/")),resources)
+                    if same_boot:
+                        self.assertEqual(remove.call_count,2)
+                        self.assertTrue(all(call.args[1]==successor for call in remove.call_args_list))
+                    else:
+                        remove.assert_not_called()
 
     def test_frontend_service_entrypoint_only_recovers_retained_evidence(self):
         fe=self.fe

@@ -3016,13 +3016,7 @@ def _clear_web_resource_record(base,expected_digest,*,generation_id=None,install
             # transaction model. Do not clear the serving predecessor.
             _assert_web_candidate_predecessor(base,predecessor,record,predecessor['digest'],
                                              installed_generation=installed_generation)
-            paths={record['material_dir'],*record['files'],*record['sockets'],
-                   _record_web_tls_socket(record)}
-            if record['pending'] is not None:
-                paths.add(record['pending']['path'])
-            with open('/proc/net/unix',encoding='ascii') as table:
-                live={parts[7] for parts in (line.split() for line in table) if len(parts)==8}
-            if paths&live or any(os.path.lexists(path) for path in paths):
+            if not _web_resource_paths_absent(record):
                 raise ValueError('unpublished successor resource absence unconfirmed')
         _write_web_resource_inventory(base,remaining)
 
@@ -3050,6 +3044,90 @@ def _discard_unpublished_web_candidate(base,record,observed,*,installed_generati
             raise ValueError('unpublished successor cleanup ownership changed')
         _clear_web_resource_record(base,record['digest'],generation_id=record['transaction_id'],
                                    installed_generation=installed_generation)
+
+
+def _recovery_web_resource_pair(base,journal,inventory,observed):
+    """Select a journal-owned predecessor and at most one unpublished stage."""
+    if len(inventory)<=1:
+        return next(iter(inventory.values()),None),None
+    if (journal is None or journal['schema_version']!=3
+            or journal['resource_phase']!='ACTIVE'
+            or observed!=journal['candidate']):
+        raise ValueError('overlapping Web recovery lacks exact ACTIVE predecessor')
+    predecessor=journal['resource_record']
+    if inventory.get(predecessor['transaction_id'])!=predecessor:
+        raise ValueError('overlapping Web recovery predecessor changed')
+    successor=next(r for key,r in inventory.items() if key!=predecessor['transaction_id'])
+    if (successor['prior_sha256']!=journal['candidate_sha256']
+            or successor['candidate_sha256']==journal['candidate_sha256']
+            or any(os.fsencode(p) in observed for p in _web_resource_paths(successor))):
+        raise ValueError('overlapping Web recovery successor is not proven unpublished')
+    return predecessor,successor
+
+
+def _web_resource_paths(record):
+    paths={record['material_dir'],*record['files'],*record['sockets'],
+           _record_web_tls_socket(record)}
+    if record['pending'] is not None:
+        paths.add(record['pending']['path'])
+    return paths
+
+
+def _web_resource_paths_absent(record):
+    paths=_web_resource_paths(record)
+    with open('/proc/net/unix',encoding='ascii') as table:
+        live={parts[7] for parts in (line.split() for line in table) if len(parts)==8}
+    return not paths&live and not any(os.path.lexists(p) for p in paths)
+
+
+def _recover_unpublished_web_successor_locked(base,journal,inventory,observed,*,
+                                                installed_generation=None,prestart_identity=None):
+    """Reduce an interrupted unpublished stage under the existing lifecycle lock.
+
+    This does not resume the predecessor or release any lease. Installed
+    prestart may discard a proven unpublished stage before the master starts;
+    live recovery requires the exact current native owner. Across reboot,
+    absence is evidence only: never unlink a newly created resource.
+    """
+    from frp_control_locks import ExclusiveFileLock
+    predecessor,successor=_recovery_web_resource_pair(base,journal,inventory,observed)
+    if successor is None:
+        return inventory
+    path=(NativeSystemdFrontendIdentity.CONFIG if base==Path('/') else
+          base/'etc/drlink/frontend.conf')
+    prior_boot=base==Path('/') and successor.get('boot_id')!=_native_boot_id()
+    def current():
+        if (_read_web_resource_inventory(base)!=inventory
+                or _read_private_relay_frontend_journal(base)!=journal
+                or path.read_bytes()!=observed):
+            raise ValueError('overlapping Web recovery evidence changed')
+        if base==Path('/'):
+            if prestart_identity is not None:
+                if installed_generation is not None or _installed_frontend_prestart_identity()!=prestart_identity:
+                    raise ValueError('overlapping Web prestart identity changed')
+            else:
+                if type(installed_generation) is not NativeInstalledRelayFrontendGeneration:
+                    raise ValueError('overlapping Web recovery requires native owner')
+                _installed_control_transaction_owner(base,installed_generation.reload_exact,
+                                                     installed_generation.verify_exact)
+            if prior_boot:
+                if not _installed_reboot_resources_absent(successor):
+                    raise ValueError('prior-boot successor absence unconfirmed')
+            elif installed_generation is not None:
+                _installed_web_resource_owner(base,successor,installed_generation)
+        elif prestart_identity is not None or installed_generation is not None:
+            raise ValueError('isolated Web recovery cannot use installed authority')
+    # Serialize the complete cleanup and ledger CAS against resource writers.
+    with ExclusiveFileLock(_web_resource_record_path(base).with_suffix('.json.lock')):
+        current()
+        if not prior_boot:
+            _remove_retired_web_resources(base,successor,observed)
+        current()
+        if not _web_resource_paths_absent(successor):
+            raise ValueError('unpublished successor resource absence unconfirmed')
+        remaining={predecessor['transaction_id']:predecessor}
+        _write_web_resource_inventory(base,remaining)
+    return remaining
 
 
 def _record_web_tls_socket(record):
@@ -5342,10 +5420,10 @@ def recover_installed_web_before_start():
 def prepare_installed_reboot_web_frontend():
     """Internal prestart recovery for an exact retained Relay generation.
 
-    No listener start, reload, ACL change, journal clearance or port release.
+    No listener start, reload, ACL change, active journal clearance or port release.
     The subsequent live owner must independently prove retirement. Ordinary
-    installs are unaffected. Resource absence and cleanup are deliberately
-    deferred to the existing exact running-generation retirement proof.
+    installs are unaffected. Active resource cleanup is deferred to the existing running-generation
+    retirement proof. Only an unpublished successor may be reduced here.
     """
     from drlink_control_plane import ControlPlane
     from frp_control_locks import acquire_maintenance_locks
@@ -5358,7 +5436,8 @@ def prepare_installed_reboot_web_frontend():
         path=NativeSystemdFrontendIdentity.CONFIG
         observed=path.read_bytes()
         record=_read_private_relay_frontend_journal(base)
-        resources=_read_web_resource_record(base)
+        inventory=_read_web_resource_inventory(base)
+        resources,successor=_recovery_web_resource_pair(base,record,inventory,observed)
         if record is None and resources is None and _relay_frontend_marker(observed) is None and _web_frontend_marker(observed) is None:
             return {'state':'NO_JOURNAL','activation':'NOT_ACTIVE'}
         if record is not None and record['schema_version'] not in (1,3):
@@ -5376,7 +5455,7 @@ def prepare_installed_reboot_web_frontend():
         def current():
             return (_installed_frontend_prestart_identity()==identity
                     and cfg_path.read_bytes()==before and path.read_bytes()==observed
-                    and _read_web_resource_record(base)==resources)
+                    and _read_web_resource_inventory(base)==inventory)
         if not current() or _read_private_relay_frontend_journal(base)!=record:
             raise ValueError('cold recovery authority changed before quarantine')
         plane=ControlPlane('/')
@@ -5395,6 +5474,11 @@ def prepare_installed_reboot_web_frontend():
             plane.close()
         if not current() or _read_private_relay_frontend_journal(base)!=record:
             raise ValueError('cold recovery authority changed after quarantine')
+        if successor is not None:
+            inventory=_recover_unpublished_web_successor_locked(base,record,inventory,observed,
+                                                                prestart_identity=identity)
+            if not current() or _read_private_relay_frontend_journal(base)!=record:
+                raise ValueError('cold successor recovery authority changed')
         # Persist the exact two-generation evidence before replacing bytes.
         _store_private_relay_frontend_journal(base,journal)
         written=_read_private_relay_frontend_journal(base)
@@ -5431,18 +5515,24 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
                           failure_class='PROXY_CONFIG_INVALID')
     installed = _installed_control_transaction_owner(base,reload_exact,verify_exact)
     if installed is not None:
-        _require_installed_web_transaction(installed,
-            _read_private_relay_frontend_journal(base),_read_web_resource_record(base))
+        record=_read_private_relay_frontend_journal(base)
+        resources,_=_recovery_web_resource_pair(base,record,_read_web_resource_inventory(base),
+                                                installed.path.read_bytes())
+        _require_installed_web_transaction(installed,record,resources)
     if quarantine() is not True:
         raise McpTlsError('private relay quarantine unconfirmed',failure_class='PROXY_CONFIG_INVALID')
     with ExclusiveFileLock(lifecycle_lock_path(base),timeout=30):
         record=_read_private_relay_frontend_journal(base)
-        resources=_read_web_resource_record(base)
-        _require_installed_web_transaction(installed,record,resources)
+        inventory=_read_web_resource_inventory(base)
         path=base/'etc/drlink/frontend.conf'
         if not path.is_file() or path.is_symlink() or path.resolve()!=path:
             raise McpTlsError('private relay recovery frontend unavailable',failure_class='PROXY_CONFIG_INVALID')
         observed=path.read_bytes()
+        resources,successor=_recovery_web_resource_pair(base,record,inventory,observed)
+        _require_installed_web_transaction(installed,record,resources)
+        if successor is not None:
+            _recover_unpublished_web_successor_locked(base,record,inventory,observed,
+                                                       installed_generation=installed)
         if resources is not None and record is None:
             _recover_unapplied_web_resource_record(base,resources,observed,installed_generation=installed)
             resources=None
