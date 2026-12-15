@@ -1288,7 +1288,7 @@ class PrivateWebRelaySupervisor:
         """
         import drlink_mgmt_sync as mgmt
         import frp_frontend as frontend
-        if (method!='POST' or path not in ('/v1/web-relay/session','/v1/web-relay/material',
+        if (method!='POST' or path not in ('/v1/web-relay/review','/v1/web-relay/session','/v1/web-relay/material',
                                            '/v1/web-relay/status','/v1/web-relay/revoke')):
             return None
         try:
@@ -1306,16 +1306,23 @@ class PrivateWebRelaySupervisor:
             issued=None
             try:
                 import drlink_mcp_tls as tls
-                if (path in ('/v1/web-relay/session','/v1/web-relay/material')
+                unavailable=(path in ('/v1/web-relay/review','/v1/web-relay/session','/v1/web-relay/material')
                         and shared_frontend is not None and (shared_frontend.blocked
                         or getattr(shared_frontend,"_web_stage",None) is not None
-                        or tls._read_web_resource_record(shared_frontend.generation.base) is not None)):
+                        or tls._read_web_resource_record(shared_frontend.generation.base) is not None))
+                if path=='/v1/web-relay/review':
+                    return 200,frontend.review_authenticated_web_relay_plan(self._plane,
+                        verifier,headers,raw,private_ports=private_ports,
+                        available=shared_frontend is not None and not unavailable)
+                if path in ('/v1/web-relay/session','/v1/web-relay/material') and unavailable:
                     raise ValueError('shared relay frontend requires recovery')
                 if path=='/v1/web-relay/session':
                     plan=frontend.plan_pending_web_ingress(self._plane)
-                    _,reply=frontend.reserve_authenticated_web_relay_lease(self._plane,
-                        verifier,headers,raw,plan=plan,private_ports=private_ports,
-                        shared_control=shared_frontend is not None)
+                    from frp_control_locks import ExclusiveFileLock,lifecycle_lock_path
+                    with ExclusiveFileLock(lifecycle_lock_path(self._plane.root),timeout=0):
+                        _,reply=frontend.reserve_authenticated_web_relay_lease(self._plane,
+                            verifier,headers,raw,plan=plan,private_ports=private_ports,
+                            shared_control=shared_frontend is not None)
                     return 200,reply
                 if path=='/v1/web-relay/material':
                     options=({'control_tls_name':'127.0.0.1','isolated_control':True}
@@ -1700,6 +1707,47 @@ class SharedRelayFrontendOwner:
                 raise ValueError("native relay shutdown incomplete; leases quarantined")
             return {"state":"RETIRE_REQUIRED","activation":"NOT_ACTIVE"}
 
+    def _retire_unissued_reservations(self):
+        """Reclaim only expired/revoked reservations that never issued material.
+
+        Every child, Direct listener and frontend mapping requires the
+        durable material/runtime receipt first. A missing local lane alone
+        is insufficient: issued or uncertain records remain quarantined.
+        """
+        import time
+        import frp_frontend as frontend
+        import drlink_mcp_tls as tls
+        supervisor=self.supervisor
+        if (self.blocked or self._web_stage is not None or
+                tls._read_web_resource_record(self.generation.base) is not None or
+                tls._read_private_relay_frontend_journal(self.generation.base) is not None):
+            return 0
+        with supervisor._allocator.registry_lock():
+            records,_=frontend._web_relay_leases_locked(supervisor._plane)
+        def never_issued(lease):
+            lease_id=lease["lease_id"]
+            return (not any(k in lease for k in ("material_receipt","runtime_claim","direct_ingress"))
+                    and lease_id not in supervisor._lanes
+                    and not any(key[0]==lease_id for key in supervisor._direct_ingress)
+                    and not any(review["lease_id"]==lease_id for review in self.reviews))
+        released=0
+        for lease in records.values():
+            if not never_issued(lease) or (lease["phase"]!="RETIRING" and time.time()<lease["expires_at"]):
+                continue
+            retired=frontend.retire_web_relay_lease(supervisor._plane,supervisor._allocator,
+                lease["lease_id"],expected_scope_digest=lease["scope"]["digest"])
+            if not never_issued(retired):
+                continue
+            try:
+                frontend.release_retired_web_relay_lease(supervisor._plane,supervisor._allocator,retired,
+                    supervisor_absence=never_issued)
+                released+=1
+            except ValueError:
+                # The exact compare-and-release or port absence proof
+                # failed; retain the reservation without guessing.
+                continue
+        return released
+
     def reconcile_lifecycle(self):
         """One supervised operational pass; never reissue a lease or replay a stage.
 
@@ -1750,7 +1798,9 @@ class SharedRelayFrontendOwner:
             finally:
                 if stale:
                     self.supervisor.reconcile()
-            return {"state":"RECONCILED","activation":"NOT_ACTIVE","retired":len(stale)}
+            released=self._retire_unissued_reservations()
+            return {"state":"RECONCILED","activation":"NOT_ACTIVE","retired":len(stale),
+                    "released_unissued":released}
 
     def stage_web_ingress(self,*,http_port,ipv6_source=None,destinations=None):
         """Derive all resources from current supervised leases, not request data.

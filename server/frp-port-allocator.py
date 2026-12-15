@@ -5467,7 +5467,7 @@ def make_handler(allocator,*,native_source_observer=None):
                     return
                 length = self._content_length(required=True)
                 # AI job completion may carry bounded file payloads (content_b64).
-                relay_path=path in ('/v1/web-relay/session','/v1/web-relay/material',
+                relay_path=path in ('/v1/web-relay/review','/v1/web-relay/session','/v1/web-relay/material',
                                     '/v1/web-relay/status','/v1/web-relay/revoke')
                 max_len = (4096 if relay_path and native_source_observer is not None else
                            1200 * 1024 if path == '/v1/ai-jobs/complete' else 65536)

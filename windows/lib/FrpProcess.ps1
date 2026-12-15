@@ -421,12 +421,8 @@ function Write-FrpPrivateRelayFile {
     Restrict-FrpFileAcl -Path $Path
     return (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash
 }
-function Start-FrpPrivateRelay {
-    param($Lease,[string]$Workspace)
-    # Explicit native fixture only. No installed worker invokes this yet.
-    if ((Test-Path variable:script:FrpPrivateRelayRecovery) -and $null -ne $script:FrpPrivateRelayRecovery) {
-        throw 'ERROR: private Relay owner requires retirement recovery'
-    }
+function Get-FrpPrivateRelayWorkspace {
+    param([string]$Workspace)
     if (-not (Test-FrpIsWindowsHost) -or -not $env:FRP_WINDOWS_ROOT) {
         throw 'ERROR: isolated native Windows Relay workspace required'
     }
@@ -444,6 +440,61 @@ function Start-FrpPrivateRelay {
         if ($parent -ieq $root) { break }
     }
     Assert-FrpPrivateRelayDirectory $workspacePath
+    return $workspacePath
+}
+function Invoke-FrpPrivateRelayWorker {
+    param([string]$Workspace,[string]$ServerEpoch,[string]$PlanDigest,[switch]$RetireOnly,[switch]$ReviewOnly)
+    if ($ReviewOnly -and $RetireOnly) { throw 'ERROR: conflicting Relay modes' }
+    $base=Get-FrpPrivateRelayWorkspace $Workspace
+    $lockPath=Join-Path $base 'relay-owner.lock'
+    if (Test-Path -LiteralPath $lockPath) {
+        $item=Get-Item -LiteralPath $lockPath -ErrorAction Stop
+        if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'ERROR: private Relay owner lock path invalid'
+        }
+    }
+    $lock=[IO.File]::Open($lockPath,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::Write,[IO.FileShare]::None)
+    $lease=$null; $session=$null
+    try {
+        $review=Request-FrpPrivateRelayReview
+        if ($ReviewOnly) { return $review }
+        if ($RetireOnly) {
+            if ($null -eq $review.retained_lease) { return @{state='NO_RETAINED_LEASE';activation='NOT_ACTIVE'} }
+            return Request-FrpPrivateRelayAction $review.retained_lease revoke
+        }
+        if ($review.state -cne 'REVIEWED_INTENT' -or $review.server_epoch -cne $ServerEpoch -or
+            $review.plan_digest -cne $PlanDigest -or -not $ServerEpoch -or $PlanDigest -cnotmatch '^[0-9a-f]{64}$') {
+            throw 'ERROR: explicit private Relay plan is not current'
+        }
+        # Exclusive creation consumes this workspace before sending a reserve.
+        # Keep receipt on ambiguous delivery; never restart from it.
+        $null=Write-FrpPrivateRelayFile (Join-Path $base 'relay-attempt.json') (Get-FrpCanonicalJson $review)
+        $lease=Request-FrpPrivateRelayLease $ServerEpoch $PlanDigest
+        $null=Write-FrpPrivateRelayFile (Join-Path $base 'relay-receipt.json') (Get-FrpCanonicalJson $lease)
+        $session=Start-FrpPrivateRelay $lease $base
+        do {
+            $result=Invoke-FrpPrivateRelayReconcile $session
+            if ($result.state -cne 'CHILD_STARTED') { break }
+            Start-Sleep -Seconds 1
+        } while ($true)
+        return @{state='RETIRE_REQUIRED';activation='NOT_ACTIVE';lease_id=$lease.lease_id}
+    } finally {
+        try {
+            try {
+                if ($null -ne $session) { Stop-FrpPrivateRelay $session | Out-Null }
+            } finally {
+                if ($null -ne $lease) { Request-FrpPrivateRelayAction $lease revoke | Out-Null }
+            }
+        } finally { $lock.Dispose() }
+    }
+}
+function Start-FrpPrivateRelay {
+    param($Lease,[string]$Workspace)
+    # Explicit native fixture only. No installed worker invokes this yet.
+    if ((Test-Path variable:script:FrpPrivateRelayRecovery) -and $null -ne $script:FrpPrivateRelayRecovery) {
+        throw 'ERROR: private Relay owner requires retirement recovery'
+    }
+    $workspacePath=Get-FrpPrivateRelayWorkspace $Workspace
     $owner=[string](Read-FrpClientState).machine_id
     Assert-FrpRelayLease $Lease $owner $Lease.server_epoch
     $binary=[IO.Path]::GetFullPath((Get-FrpFrpcPath))

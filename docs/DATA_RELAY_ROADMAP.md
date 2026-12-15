@@ -814,6 +814,8 @@ WP1 current source checkpoint: native allocator can attach an exact verified iso
 
 WP1 continuation: Windows signed Relay reservation/material/status/revoke, scoped native CSR and certificate validation, protected staging and exact owned Job lifecycle source are implemented for an explicit isolated workspace. Server upgrade and restore now guard retained lease/frontend ownership evidence; staged backup Relay leases are not replayable. Source-only; embedded C# has not been compiled and Windows/upgrade/restore native regressions remain unexecuted. Installed service selection, approved live admission and full recovery still require integration and qualification.
 
+WP1 lifecycle checkpoint: signed owner-only review and explicit isolated POSIX/Windows lifecycle selection, one-shot workspace receipt and cold Server retirement are wired. No default installed activation or replay. Complete Server-side operational lease retirement/release and installed service integration/qualification gates before marking WP1 complete.
+
 ## 19. Stable non-goals
 
 Data Relay Link is not being expanded into:

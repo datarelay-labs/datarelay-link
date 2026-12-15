@@ -227,6 +227,79 @@ def _worker_loop(root: Optional[str] = None) -> int:
             backoff = min(MAX_RETRY_SECONDS, max(retry, backoff * 2))
 
 
+def private_relay_worker(root, *, workspace, binary, epoch=None, digest=None, retire_only=False, review_only=False):
+    """Explicit isolated one-shot mode of the existing portable lifecycle worker.
+
+    Readiness is not authorization to start. No automatic re-reservation,
+    startup on the installed root, or cleanup of unknown cold material.
+    """
+    import signal
+    from frp_control_locks import ExclusiveFileLock,fsync_dir
+    from drlink_frpc_supervisor import PrivateWebRelayAgent
+    import drlink_mgmt_sync as mgmt
+    agent=PrivateWebRelayAgent(root,workspace=workspace,binary=binary)
+    base=agent.workspace
+    with ExclusiveFileLock(base/'relay-owner.lock',timeout=0):
+        receipt=mgmt.request_private_web_relay_review(root=str(agent.root))
+        if review_only:
+            return receipt
+        if retire_only:
+            retained=receipt['retained_lease']
+            # No local process identity is reconstructed from a stale file.
+            # This only asks Server authority to fence the exact old lease.
+            if retained is None:
+                return {"state":"NO_RETAINED_LEASE","activation":"NOT_ACTIVE"}
+            return mgmt.request_private_web_relay_lease_action(root=str(agent.root),
+                lease=retained,action='revoke')
+        if (receipt['state']!='REVIEWED_INTENT' or receipt['server_epoch']!=epoch
+                or receipt['plan_digest']!=digest or load_lifecycle_intent(str(agent.root))!='running'):
+            raise ValueError('explicit private Relay plan is not current')
+        marker=base/'relay-attempt.json'
+        def store(value,*,initial=False):
+            path=marker if initial else base/'relay-receipt.json'
+            fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+            with os.fdopen(fd,'w',encoding='utf-8') as stream:
+                json.dump(value,stream,sort_keys=True,separators=(',',':'))
+                stream.flush()
+                os.fsync(stream.fileno())
+            if not fsync_dir(base):
+                raise ValueError('private Relay attempt durability unavailable')
+        # Before a potentially ambiguous reserve, consume this workspace.
+        # Recovery never removes the marker or guesses that a child is gone.
+        store(receipt,initial=True)
+        stopping=False
+        def stop(*_):
+            nonlocal stopping
+            stopping=True
+        previous={sig:signal.signal(sig,stop) for sig in (signal.SIGINT,signal.SIGTERM)}
+        lease=None
+        try:
+            if stopping:
+                raise ValueError('private Relay worker stopping')
+            lease=mgmt.request_private_web_relay_reservation(root=str(agent.root),
+                server_epoch=epoch,plan_digest=digest)
+            store(lease)
+            if stopping or load_lifecycle_intent(str(agent.root))!='running':
+                raise ValueError('private Relay worker stopping')
+            result=agent.start(lease)
+            while not stopping and load_lifecycle_intent(str(agent.root))=='running':
+                result=agent.reconcile()
+                if result['state']!='CHILD_STARTED':
+                    break
+                time.sleep(1)
+            return {"state":"RETIRE_REQUIRED","activation":"NOT_ACTIVE","lease_id":lease["lease_id"]}
+        finally:
+            try:
+                try:
+                    agent.stop()
+                finally:
+                    if lease is not None:
+                        mgmt.request_private_web_relay_lease_action(root=str(agent.root),lease=lease,action='revoke')
+            finally:
+                for sig,handler in previous.items():
+                    signal.signal(sig,handler)
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)
@@ -234,10 +307,30 @@ def main(argv=None) -> int:
     once_cmd = sub.add_parser("once")
     disconnect_cmd = sub.add_parser("disconnect")
     intent_cmd = sub.add_parser("set-intent")
+    relay_cmd = sub.add_parser("private-relay")
+    relay_cmd.add_argument("--root",required=True)
+    relay_cmd.add_argument("--workspace",required=True)
+    relay_cmd.add_argument("--binary",required=True)
+    relay_cmd.add_argument("--epoch")
+    relay_cmd.add_argument("--digest")
+    relay_mode=relay_cmd.add_mutually_exclusive_group()
+    relay_mode.add_argument("--retire-only",action="store_true")
+    relay_mode.add_argument("--review-only",action="store_true")
     for item in (worker_cmd, once_cmd, disconnect_cmd, intent_cmd):
         item.add_argument("--root", default=None)
     intent_cmd.add_argument("intent", choices=sorted(VALID_INTENTS))
     args = parser.parse_args(argv)
+    if args.command == "private-relay":
+        if not (args.retire_only or args.review_only) and (not args.epoch or not args.digest):
+            parser.error("private-relay requires the explicitly reviewed epoch and digest")
+        try:
+            result=private_relay_worker(args.root,workspace=args.workspace,binary=args.binary,
+                epoch=args.epoch,digest=args.digest,retire_only=args.retire_only,review_only=args.review_only)
+        except Exception:
+            print("Private Relay retirement or review required.",file=__import__('sys').stderr)
+            return 1
+        print(json.dumps(result,sort_keys=True))
+        return 0
     if args.command == "worker":
         return worker(args.root)
     if args.command == "once":

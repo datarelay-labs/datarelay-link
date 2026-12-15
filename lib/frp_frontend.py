@@ -1065,6 +1065,66 @@ def _allocate_web_relay_lease(plane,auth,plan,*,private_ports,lease_seconds,shar
         return plane.operate('web-relay-reserve','Reserved private relay ports; not active',writer)
 
 
+def review_authenticated_web_relay_plan(plane,verifier,headers,raw,*,private_ports,available):
+    """Authenticated owner-only readiness for the existing reserve CAS.
+
+    No route details, credentials, other-owner readiness or public activation.
+    The digest is an opaque exact global plan binding, not a new authority.
+    """
+    import drlink_mgmt_sync as mgmt
+    import frp_mgmt_auth as identity
+    from frp_infrastructure_ports import web_relay_port_pool
+    from frp_server_config import load_config
+    if (not isinstance(verifier,mgmt.AllocatorMgmtVerifier) or
+            not isinstance(raw,bytes) or len(raw)>4096 or type(available) is not bool):
+        raise ValueError('invalid private relay review')
+    request=json.loads(raw.decode('utf-8'),object_pairs_hook=_unique_json)
+    if (not isinstance(request,dict) or request!={'protocol_version':1}
+            or type(request['protocol_version']) is not int):
+        raise ValueError('invalid private relay review request')
+    auth=mgmt._authenticate_mgmt_api(verifier,headers,raw,op=identity.MGMT_OP_WEB_RELAY_REVIEW,
+                                    method='POST',path='/v1/web-relay/review')
+    mgmt._require_managed_host(plane,auth.machine_id)
+    mgmt._commit_auth_nonce(verifier,auth)
+    with auth.allocator.registry_lock():
+        state=auth.allocator.load_registry()
+        plane.conn.execute('BEGIN')
+        try:
+            if _relay_management_identity(state.get('clients',{}).get(auth.machine_id))!=_relay_management_identity(auth.client):
+                raise ValueError('relay enrollment changed after authentication')
+            plan=plan_pending_web_ingress(plane)
+            records,used=_web_relay_leases_locked(plane)
+            selected=[r for r in plan['routes'] if r['owner_id']==auth.machine_id
+                      and r['state']!='DESIRED_DISABLED']
+            if len(selected)>256:
+                raise ValueError('private relay route bound exceeded')
+            cfg=load_config(Path(plane.root or '/')/'etc/drlink/config.json')
+            pool=web_relay_port_pool(cfg)
+            forbidden=_web_relay_forbidden_ports(plane,registry=state)
+            configured=bool(pool and set(private_ports)==pool and not pool&forbidden
+                            and normalize_deployment_mode(cfg.get('deployment_mode'))=='single443')
+            unique_identity=not any(mid!=auth.machine_id and isinstance(other,dict)
+                and other.get('mgmt_status')=='enrolled'
+                and other.get('mgmt_fingerprint')==auth.client['mgmt_fingerprint']
+                for mid,other in state.get('clients',{}).items())
+            ready=(available and configured and unique_identity and bool(selected) and
+                all(r['state']=='REVIEWED_INTENT' and not r['blockers'] for r in selected) and
+                len(pool-used)>=len(selected)+3)
+            existing=next((r for r in records.values() if r['scope']['owner_id']==auth.machine_id),None)
+            result='RETIRE_REQUIRED' if existing else 'REVIEWED_INTENT' if ready else 'NOT_READY'
+            retained=None
+            if existing is not None:
+                scope=existing['scope']
+                retained={'lease_id':existing['lease_id'],'owner_id':auth.machine_id,
+                    'server_epoch':scope['server_epoch'],'scope_digest':scope['digest'],
+                    'expires_at':existing['expires_at']}
+            return mgmt._with_response_mac({'protocol_version':1,'owner_id':auth.machine_id,
+                'server_epoch':plan['server_epoch'],'plan_digest':plan['digest'],'state':result,
+                'route_count':len(selected),'activation':'NOT_ACTIVE','retained_lease':retained},auth)
+        finally:
+            plane.conn.execute('ROLLBACK')
+
+
 def reserve_authenticated_web_relay_lease(plane,verifier,headers,raw,*,plan,private_ports,lease_seconds=900,shared_control=False):
     """Internal signed request entry point, not registered on the installed API.
 

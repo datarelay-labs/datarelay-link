@@ -553,6 +553,8 @@ def _canonical_operation(method: str, path: str) -> Optional[tuple[str, str]]:
         return MGMT.MGMT_OP_REMOTE_SERVICE_SET, parsed
     if method_u == "POST" and parsed == "/v1/remote-services-status":
         return MGMT.MGMT_OP_REMOTE_SERVICE_STATUS, parsed
+    if method_u == "POST" and parsed == "/v1/web-relay/review":
+        return MGMT.MGMT_OP_WEB_RELAY_REVIEW, parsed
     if method_u == "POST" and parsed == "/v1/web-relay/session":
         return MGMT.MGMT_OP_WEB_RELAY_RESERVE, parsed
     if method_u == "POST" and parsed == "/v1/web-relay/material":
@@ -917,7 +919,7 @@ def _request_json(
 ) -> dict:
     parsed_url = urlparse(url)
     path = parsed_url.path
-    relay_write = method.upper()=="POST" and path in ("/v1/web-relay/session","/v1/web-relay/material","/v1/web-relay/status","/v1/web-relay/revoke")
+    relay_write = method.upper()=="POST" and path in ("/v1/web-relay/review","/v1/web-relay/session","/v1/web-relay/material","/v1/web-relay/status","/v1/web-relay/revoke")
     if relay_write:
         # Credential delivery must never use a lab insecure override, HTTP,
         # redirects or unsigned test-root compatibility responses.
@@ -1132,6 +1134,44 @@ def _validate_shared_relay_reservation_endpoint(lease):
             or not re.fullmatch(r'[0-9a-f]{64}',endpoint['review_digest'])):
         raise ValueError('invalid shared relay reservation endpoint')
     return endpoint
+
+
+def request_private_web_relay_review(*,root):
+    """Read the exact signed owner readiness; never reserve or activate."""
+    import re
+    base=resolve_mgmt_base_url(root)
+    parsed=urlparse(base or "")
+    if (parsed.scheme!="https" or not parsed.hostname or parsed.path not in ("","/")
+            or parsed.username is not None or parsed.password is not None
+            or parsed.params or parsed.query or parsed.fragment):
+        raise MgmtSyncError("Private relay requires an exact verified HTTPS management origin.")
+    owner=_agent_identity(root).get("machine_id")
+    if not isinstance(owner,str) or not re.fullmatch(r"[0-9a-f]{32}",owner):
+        raise MgmtSyncError("Private relay owner identity unavailable.")
+    reply=_request_json("POST",base.rstrip("/")+"/v1/web-relay/review",
+                        {"protocol_version":1},root=root)
+    if (not isinstance(reply,dict) or set(reply)!={"protocol_version","owner_id","server_epoch",
+            "plan_digest","state","activation","route_count","retained_lease"} or
+            type(reply["protocol_version"]) is not int or reply["protocol_version"]!=1 or
+            reply["owner_id"]!=owner or not isinstance(reply["server_epoch"],str) or not reply["server_epoch"] or
+            not isinstance(reply["plan_digest"],str) or not re.fullmatch(r"[0-9a-f]{64}",reply["plan_digest"]) or
+            reply["state"] not in ("REVIEWED_INTENT","NOT_READY","RETIRE_REQUIRED") or
+            reply["activation"]!="NOT_ACTIVE" or type(reply["route_count"]) is not int or
+            not 0<=reply["route_count"]<=256 or
+            (reply["state"]=="REVIEWED_INTENT" and reply["route_count"]==0)):
+        raise MgmtSyncError("Private relay review receipt differs from owner scope.")
+    retained=reply["retained_lease"]
+    if reply["state"]=="RETIRE_REQUIRED":
+        if (not isinstance(retained,dict) or set(retained)!={"lease_id","owner_id","server_epoch","scope_digest","expires_at"}
+                or retained["owner_id"]!=owner or not isinstance(retained["lease_id"],str)
+                or not re.fullmatch(r"[0-9a-f]{32}",retained["lease_id"])
+                or not isinstance(retained["scope_digest"],str) or not re.fullmatch(r"[0-9a-f]{64}",retained["scope_digest"])
+                or not isinstance(retained["server_epoch"],str) or not retained["server_epoch"]
+                or type(retained["expires_at"]) is not int or retained["expires_at"]<=0):
+            raise MgmtSyncError("Private relay retained lease scope invalid.")
+    elif retained is not None:
+        raise MgmtSyncError("Unexpected retained private relay lease.")
+    return reply
 
 
 def request_private_web_relay_reservation(*,root,server_epoch,plan_digest):

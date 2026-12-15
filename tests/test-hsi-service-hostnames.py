@@ -686,9 +686,32 @@ class HsiServiceHostnames(unittest.TestCase):
         del registry["clients"][OWNER_B]
         # No real socket binding is needed in this deterministic lifecycle test.
         pool=range(18000,18010)
+        verifier=sync.AllocatorMgmtVerifier(allocator)
+        def review(available=True):
+            with mock.patch.object(sync,"_authenticate_mgmt_api",return_value=auth), \
+                 mock.patch.object(sync,"_commit_auth_nonce") as nonce:
+                reply=frp_frontend.review_authenticated_web_relay_plan(self.plane,verifier,{},
+                    b'{"protocol_version":1}',private_ports=pool,available=available)
+                nonce.assert_called_once()
+                mac=reply.pop("response_hmac")
+                self.assertEqual(mac,mgmt.hmac_hex(identity["mgmt_mac_key"],mgmt.canonical_json(reply)))
+                self.assertEqual(reply["request_nonce"],auth.nonce)
+                self.assertNotIn(foreign["id"],json.dumps(reply))
+                self.assertEqual(reply["route_count"],2)
+                return reply
+        reviewed=review()
+        self.assertEqual(reviewed["state"],"REVIEWED_INTENT")
+        self.assertEqual(reviewed["plan_digest"],plan["digest"])
+        self.assertIsNone(reviewed["retained_lease"])
+        self.assertEqual(review(False)["state"],"NOT_READY")
+        self.assertEqual(self.plane.current_revision(),revision)
         with mock.patch.object(frp_frontend,"_web_relay_port_unoccupied",return_value=True):
             lease=frp_frontend._allocate_web_relay_lease(self.plane,auth,plan,
                 private_ports=pool,lease_seconds=900)
+            retained=review()
+            self.assertEqual(retained["state"],"RETIRE_REQUIRED")
+            self.assertEqual(retained["retained_lease"]["lease_id"],lease["lease_id"])
+            self.assertEqual(retained["retained_lease"]["scope_digest"],lease["scope"]["digest"])
             ports=set(frp_frontend._web_relay_scope_ports(lease["scope"]))
             self.assertEqual(ports,set(range(18000,18005)))
             control=frp_frontend.review_web_relay_control_endpoint(self.plane,lease)
