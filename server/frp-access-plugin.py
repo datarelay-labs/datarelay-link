@@ -1012,6 +1012,8 @@ class PrivateWebRelaySupervisor:
                     or not self._authority_current(lane)):
                 raise ValueError("isolated frontend ingress authority unavailable")
             plan=frontend.plan_pending_web_ingress(self._plane)
+            if plan["digest"]!=frontend_peer.plan_digest:
+                raise ValueError("frontend ingress plan no longer current")
             candidates=[r for r in plan["routes"] if r.get("proxy_name")==proxy_name
                         and r["owner_id"]==lane["lease"]["scope"]["owner_id"]
                         and r["state"]=="REVIEWED_INTENT"]

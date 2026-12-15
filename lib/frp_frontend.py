@@ -371,8 +371,8 @@ def validate_web_ingress_relay_bindings(plan, relay_bindings, *, reserved_ports=
 def render_web_ingress_candidate(plan, *, relay_bindings, certificate_files=None,
                                  origin_trust_files=None, http_port, https_port,
                                  tls_internal_port, stream_module_path,
-                                 pid_path, temp_root, error_log='stderr', native_socket_dir=None):
-    """Pure nginx renderer for an isolated IPv4 loopback qualification lane.
+                                 pid_path, temp_root, error_log='stderr', native_socket_dir=None, native_ipv6=False):
+    """Pure nginx renderer for an isolated loopback qualification lane.
 
     Explicit candidate bindings represent separately provisioned test TCP
     relays, not allocation authority. No public listener, transparent/nonlocal
@@ -400,6 +400,11 @@ def render_web_ingress_candidate(plan, *, relay_bindings, certificate_files=None
     stream_routes, blocks = [], []
     names = set()
     native=native_socket_dir is not None
+    if type(native_ipv6) is not bool or (native_ipv6 and not native):
+        raise ValueError('IPv6 candidate requires native source transport')
+    http_v6='        listen [::1]:%d;\n'%http_port if native_ipv6 else ''
+    default_http_v6='        listen [::1]:%d default_server ipv6only=on;\n'%http_port if native_ipv6 else ''
+    https_v6='        listen [::1]:%d ipv6only=on;\n'%https_port if native_ipv6 else ''
     if native:
         native_socket_dir=_candidate_path(str(native_socket_dir),'native ingress directory')
         # This renderer remains a fixture candidate. The runtime separately
@@ -474,7 +479,7 @@ def render_web_ingress_candidate(plan, *, relay_bindings, certificate_files=None
         blocks.append('''
     server {
         listen %(listen)s;
-        server_name %(host)s;
+%(http_v6)s        server_name %(host)s;
 %(source_restore)s%(cert)s\
         if ($host != %(host)s) { return 421; }
         if ($http_host !~* "^%(host_regex)s(?::[0-9]{1,5})?$") { return 421; }
@@ -499,6 +504,7 @@ def render_web_ingress_candidate(plan, *, relay_bindings, certificate_files=None
     }
 ''' % {'listen':listen,'host':hostname,'host_regex':re.escape(hostname),'cert':cert_config,
        'application':app,'endpoint':endpoint+(':' if native else ''),'scheme':scheme,'origin_tls':origin_tls,'idle':idle,
+       'http_v6':http_v6 if scheme=='http' else '',
        'proxy_bind':'' if native else '            proxy_bind $remote_addr;',
        'source_restore':('        set_real_ip_from unix:;\n        real_ip_header proxy_protocol;\n' if native and scheme=='https' else ''),
        'origin_host':origin['origin_host']})
@@ -518,7 +524,7 @@ stream {
     }
     server {
         listen 127.0.0.1:%(https)d;
-        ssl_preread on;
+%(https_v6)s        ssl_preread on;
 %(stream_protocol)s        proxy_pass $web_upstream;
         proxy_connect_timeout 5s;
         proxy_timeout %(idle)ds;
@@ -535,7 +541,7 @@ http {
     proxy_temp_path %(temp)s/proxy;
     server {
         listen 127.0.0.1:%(http)d default_server;
-        server_name _;
+%(default_http_v6)s        server_name _;
         return 421;
     }
     server {
@@ -546,7 +552,7 @@ http {
 }
 ''' % {'module':module,'pid':pid_path,'error':error_log,'stream':'\n'.join(stream_routes),
        'https':https_port,'http':http_port,'internal_listen':internal_listen,
-       'stream_protocol':stream_protocol,
+       'stream_protocol':stream_protocol,'https_v6':https_v6,'default_http_v6':default_http_v6,
        'temp':temp_root,'blocks':''.join(blocks),'idle':idle}
 
 
@@ -1940,7 +1946,7 @@ def native_ingress_socket_path(directory,route):
 
 class NativeWebIngressFrontendPeer:
     """A dedicated isolated Unix listener, restricted to owned nginx workers."""
-    def __init__(self,generation,directory,*,config_sha256,worker_uid):
+    def __init__(self,generation,directory,*,plan,relay_bindings,config_sha256,worker_uid,route_listeners):
         import drlink_mcp_tls as tls
         self.directory=Path(directory)
         if (not isinstance(generation,tls.NativeRelayFrontendGeneration)
@@ -1961,6 +1967,57 @@ class NativeWebIngressFrontendPeer:
             if info.st_uid not in (0,worker_uid) or (
                     info.st_mode&0o022 and not (info.st_uid==0 and info.st_mode&stat.S_ISVTX)):
                 raise ValueError('native ingress socket ancestry unavailable')
+        selected=validate_web_ingress_relay_bindings(plan,relay_bindings)
+        if not isinstance(route_listeners,dict) or set(route_listeners)!={r['id'] for r in selected}:
+            raise ValueError('native ingress requires exact reviewed route listener set')
+        self.plan_digest=plan['digest']
+        self.routes={r['id']:(r['owner_id'],r['proxy_name'],r['generation'],
+                            r['selector_digest'],relay_bindings[r['id']]['port'],plan['server_epoch'])
+                     for r in selected}
+        self.listeners={}
+        for publication_id,listener in route_listeners.items():
+            if not isinstance(publication_id,str) or not publication_id:
+                raise ValueError('invalid native ingress publication identity')
+            path=native_ingress_socket_path(self.directory,{'publication_id':publication_id})
+            identity=self._listener_identity(listener,path)
+            if identity in [entry[2] for entry in self.listeners.values()]:
+                raise ValueError('duplicate native ingress listener identity')
+            self.listeners[publication_id]=(listener,path,identity)
+
+    def _listener_identity(self,listener,path):
+        import socket
+        if (not isinstance(listener,socket.socket) or listener.family!=socket.AF_UNIX
+                or listener.getsockopt(socket.SOL_SOCKET,socket.SO_TYPE)!=socket.SOCK_STREAM
+                or listener.getsockopt(socket.SOL_SOCKET,socket.SO_ACCEPTCONN)!=1
+                or listener.getsockname()!=path):
+            raise ValueError('native ingress listener mismatch')
+        info=Path(path).lstat()
+        if not stat.S_ISSOCK(info.st_mode) or info.st_uid not in (0,self.uid):
+            raise ValueError('native ingress listener ownership unavailable')
+        kernel=os.fstat(listener.fileno())
+        # Refuse path replacement or ambiguous kernel listeners. A UNIX
+        # filesystem inode is distinct from the kernel socket inode.
+        matches=[]
+        with open('/proc/net/unix',encoding='ascii') as table:
+            for line in table:
+                parts=line.split()
+                if len(parts)==8 and parts[7]==path and parts[4]=='0001' and int(parts[3],16)&0x10000:
+                    matches.append(int(parts[6]))
+        if matches!=[kernel.st_ino]:
+            raise ValueError('native ingress listener kernel identity unavailable')
+        return (info.st_dev,info.st_ino,kernel.st_dev,kernel.st_ino)
+
+    def _route_listener_current(self,route,listener=None):
+        try:
+            publication_id=route['publication_id']
+            owned,path,identity=self.listeners[publication_id]
+            expected=(route['owner_id'],route['proxy_name'],route['generation'],
+                      route['selector_digest'],route['relay_port'],route['server_epoch'])
+            return (self.routes[publication_id]==expected
+                    and (listener is None or listener is owned)
+                    and self._listener_identity(owned,path)==identity)
+        except (OSError,ValueError,KeyError,TypeError):
+            return False
 
     def current(self):
         info=self.directory.lstat()
@@ -1975,7 +2032,7 @@ class NativeWebIngressFrontendPeer:
         import socket
         import struct
         from drlink_frpc_supervisor import process_start
-        if (not self.current() or connection.family!=socket.AF_UNIX
+        if (not self.current() or not self._route_listener_current(route) or connection.family!=socket.AF_UNIX
                 or connection.getsockname()!=native_ingress_socket_path(self.directory,route)):
             raise ValueError('native ingress peer route mismatch')
         pid,uid,_=struct.unpack('3i',connection.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
@@ -1985,15 +2042,8 @@ class NativeWebIngressFrontendPeer:
         return pid,uid,start
 
     def accept(self,listener,route):
-        import socket
-        if (not self.current() or listener.family!=socket.AF_UNIX
-                or listener.getsockopt(socket.SOL_SOCKET,socket.SO_TYPE)!=socket.SOCK_STREAM
-                or listener.getsockopt(socket.SOL_SOCKET,socket.SO_ACCEPTCONN)!=1
-                or listener.getsockname()!=native_ingress_socket_path(self.directory,route)):
-            raise ValueError('native ingress listener mismatch')
-        info=Path(listener.getsockname()).lstat()
-        if not stat.S_ISSOCK(info.st_mode) or info.st_uid not in (0,self.uid):
-            raise ValueError('native ingress listener ownership unavailable')
+        if not self.current() or not self._route_listener_current(route,listener):
+            raise ValueError('native ingress listener ownership changed')
         connection,_=listener.accept()
         try:
             return connection,self.receipt(connection,route)
@@ -2577,7 +2627,7 @@ def prepare_web_relay_fixture(plane, plan, *, workspace, relay_bindings, control
 
 def prepare_web_ingress_candidate(plane, plan, *, workspace, relay_bindings,
                                   origin_trust_files=None, http_port, https_port,
-                                  tls_internal_port, stream_module_path):
+                                  tls_internal_port, stream_module_path, native_socket_dir=None, native_ipv6=False):
     """Materialize an isolated candidate under an explicit native fixture root.
 
     The returned TemporaryDirectory owns every derived file and must stay
@@ -2596,6 +2646,15 @@ def prepare_web_ingress_candidate(plane, plan, *, workspace, relay_bindings,
     info = workspace.stat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
         raise ValueError('candidate workspace must be owner-only')
+    if native_socket_dir is not None:
+        native_socket_dir=Path(native_socket_dir)
+        if (not native_socket_dir.is_absolute()
+                or native_socket_dir.resolve(strict=True)!=native_socket_dir
+                or root not in native_socket_dir.parents):
+            raise ValueError('native ingress directory must belong to the fixture root')
+        info=native_socket_dir.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid==0 or stat.S_IMODE(info.st_mode)!=0o700:
+            raise ValueError('native ingress requires pre-provisioned worker-only directory')
     assert_pending_web_ingress_plan_current(plane,plan)
     directory = tempfile.TemporaryDirectory(prefix='web-ingress-',dir=str(workspace))
     base = Path(directory.name)
@@ -2644,7 +2703,8 @@ def prepare_web_ingress_candidate(plane, plan, *, workspace, relay_bindings,
         rendered = render_web_ingress_candidate(plan,relay_bindings=relay_bindings,
             certificate_files=cert_files,origin_trust_files=trust_files,
             http_port=http_port,https_port=https_port,tls_internal_port=tls_internal_port,
-            stream_module_path=stream_module_path,pid_path=str(base/'nginx.pid'),temp_root=str(base/'nginx'))
+            stream_module_path=stream_module_path,pid_path=str(base/'nginx.pid'),temp_root=str(base/'nginx'),
+            native_socket_dir=native_socket_dir,native_ipv6=native_ipv6)
         # Recheck all selectors, topology, and staged cert selection after the
         # candidate copies. A concurrent rotation cannot silently replace them.
         assert_pending_web_ingress_plan_current(plane,plan)
@@ -2652,7 +2712,8 @@ def prepare_web_ingress_candidate(plane, plan, *, workspace, relay_bindings,
         manifest = {'state':'NOT_ACTIVE','transport':plan['transport'],'plan_digest':plan['digest'],
                     'config_sha256':hashlib.sha256(rendered.encode('utf-8')).hexdigest(),
                     'relay_bindings_digest':_web_ingress_digest(relay_bindings),
-                    'origin_trust_sha256':trust_digests}
+                    'origin_trust_sha256':trust_digests,
+                    'native_source_transport':native_socket_dir is not None,'native_ipv6':native_ipv6}
         write('manifest.json',json.dumps(manifest,sort_keys=True,indent=2).encode('utf-8'))
         return directory, config_path, manifest
     except Exception:

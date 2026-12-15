@@ -461,6 +461,16 @@ class HsiServiceHostnames(unittest.TestCase):
         self.assertNotIn("proxy_bind $remote_addr;",native)
         self.assertNotIn("listen 127.0.0.1:18443 proxy_protocol;",native)
         self.assertIn("proxy_set_header X-Real-IP $remote_addr;",native)
+        dual=frp_frontend.render_web_ingress_candidate(plan,relay_bindings=bindings,
+            native_socket_dir=directory,native_ipv6=True,**args)
+        self.assertIn("listen [::1]:18443 ipv6only=on;",dual)
+        self.assertIn("listen [::1]:18080 default_server ipv6only=on;",dual)
+        self.assertIn("listen [::1]:18080;",dual)
+        self.assertNotIn("listen [::]:",dual)
+        self.assertNotIn("listen [::1]:",native)
+        with self.assertRaisesRegex(ValueError,"IPv6 candidate"):
+            frp_frontend.render_web_ingress_candidate(plan,relay_bindings=bindings,
+                native_ipv6=True,**args)
         for invalid in ({"owner_id":"other"},{"generation":0},{"address":"0.0.0.0"},
                         {"port":18080},{"port":16002},{"proxy_name":"other"},{"selector_digest":"stale"}):
             bad=dict(bindings)
@@ -1186,6 +1196,33 @@ class HsiServiceHostnames(unittest.TestCase):
         self.assertEqual(result["state"],"REMOVED_PRIVATE_ROUTES")
         self.assertEqual(path.read_bytes(),b"canonical empty")
         self.assertFalse(tls._private_relay_frontend_journal_path(root).exists())
+
+    @unittest.skipUnless(sys.platform=="linux","Linux Unix listener identity contract")
+    def test_native_ingress_listener_rejects_path_replacement_and_wrong_route(self):
+        import socket
+        peer=frp_frontend.NativeWebIngressFrontendPeer.__new__(frp_frontend.NativeWebIngressFrontendPeer)
+        peer.uid=os.geteuid()
+        directory=Path(self.tmp)
+        route={"publication_id":"publication-a","owner_id":"owner-a","proxy_name":"proxy-a",
+               "generation":1,"selector_digest":"digest-a","relay_port":16001,"server_epoch":"epoch-a"}
+        path=frp_frontend.native_ingress_socket_path(directory,route)
+        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as original:
+            original.bind(path)
+            original.listen(1)
+            identity=peer._listener_identity(original,path)
+            peer.listeners={route["publication_id"]:(original,path,identity)}
+            peer.routes={route["publication_id"]:("owner-a","proxy-a",1,"digest-a",16001,"epoch-a")}
+            self.assertTrue(peer._route_listener_current(route,original))
+            self.assertFalse(peer._route_listener_current(dict(route,generation=2),original))
+            self.assertFalse(peer._route_listener_current(dict(route,owner_id="owner-b"),original))
+            os.unlink(path)
+            self.assertFalse(peer._route_listener_current(route,original))
+            with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as replacement:
+                replacement.bind(path)
+                replacement.listen(1)
+                self.assertFalse(peer._route_listener_current(route,original))
+                self.assertFalse(peer._route_listener_current(route,replacement))
+            os.unlink(path)
 
     def test_native_frontend_source_frames_preserve_application_payload(self):
         from unittest import mock
