@@ -13,6 +13,136 @@ function Initialize-FrpCryptoTypes {
         return
     }
 
+    $relayMethods = @'
+    // Scoped PKCS#10 and certificate checks for the signed private Relay protocol.
+    static byte[] RelayJoin(params byte[][] items)
+    {
+        using (MemoryStream ms = new MemoryStream())
+        {
+            foreach (byte[] item in items) ms.Write(item, 0, item.Length);
+            return ms.ToArray();
+        }
+    }
+    static byte[] RelayDer(byte tag, byte[] body)
+    {
+        if (body.Length > 65535) throw new InvalidOperationException("Relay DER bound exceeded");
+        byte[] length = body.Length < 128 ? new byte[]{(byte)body.Length} :
+            body.Length < 256 ? new byte[]{0x81,(byte)body.Length} :
+            new byte[]{0x82,(byte)(body.Length >> 8),(byte)body.Length};
+        return RelayJoin(new byte[]{tag}, length, body);
+    }
+    static byte[] RelayName(string owner, string lease)
+    {
+        if (!System.Text.RegularExpressions.Regex.IsMatch(owner ?? "", @"\A[0-9a-f]{32}\z") ||
+            !System.Text.RegularExpressions.Regex.IsMatch(lease ?? "", @"\A[0-9a-f]{32}\z"))
+            throw new InvalidOperationException("Invalid relay subject");
+        return RelayDer(0x30, RelayDer(0x31, RelayDer(0x30, RelayJoin(
+            new byte[]{0x06,0x03,0x55,0x04,0x03},
+            RelayDer(0x0c, Encoding.UTF8.GetBytes(owner + "-" + lease.Substring(0,16)))))));
+    }
+    static readonly byte[] RelaySignatureAlgorithm = new byte[]{0x30,0x0a,0x06,0x08,0x2a,0x86,0x48,0xce,0x3d,0x04,0x03,0x02};
+    public static string RelayCsr(string privatePem, string owner, string lease)
+    {
+        byte[] info = RelayDer(0x30, RelayJoin(new byte[]{0x02,0x01,0x00}, RelayName(owner,lease),
+            PemToBytes(ExportPublicKeyPemFromPem(privatePem)), new byte[]{0xa0,0x00}));
+        byte[] sig = Convert.FromBase64String(SignMessageDerBase64(privatePem,info));
+        return ToPem("CERTIFICATE REQUEST", RelayDer(0x30, RelayJoin(info,RelaySignatureAlgorithm,
+            RelayDer(0x03,RelayJoin(new byte[]{0},sig)))));
+    }
+    static bool RelayEqual(byte[] a, byte[] b)
+    {
+        if(a.Length!=b.Length) return false;
+        int delta=0; for(int i=0;i<a.Length;i++) delta|=a[i]^b[i]; return delta==0;
+    }
+    static byte[] RelayRead(byte[] data, ref int pos, byte tag)
+    {
+        int begin=pos;
+        if(pos+2>data.Length || data[pos++]!=tag) throw new InvalidOperationException("Invalid relay certificate DER");
+        int n=data[pos++], len=n;
+        if((n&128)!=0)
+        {
+            n&=127; if(n<1 || n>2 || pos+n>data.Length || data[pos]==0) throw new InvalidOperationException("Invalid DER length");
+            len=0; for(int i=0;i<n;i++) len=(len<<8)|data[pos++];
+            if(len<128) throw new InvalidOperationException("Noncanonical DER length");
+        }
+        if(len>data.Length-pos) throw new InvalidOperationException("Truncated DER");
+        pos+=len;
+        byte[] result=new byte[pos-begin]; Buffer.BlockCopy(data,begin,result,0,result.Length); return result;
+    }
+    static byte[] RelayContent(byte[] data)
+    {
+        int offset=2+((data[1]&128)!=0 ? data[1]&127 : 0);
+        byte[] result=new byte[data.Length-offset]; Buffer.BlockCopy(data,offset,result,0,result.Length); return result;
+    }
+    static byte[] RelaySpki(System.Security.Cryptography.X509Certificates.X509Certificate2 cert)
+    {
+        if(cert.PublicKey.Oid.Value!="1.2.840.10045.2.1" ||
+            !RelayEqual(cert.PublicKey.EncodedParameters.RawData,new byte[]{0x06,0x08,0x2a,0x86,0x48,0xce,0x3d,0x03,0x01,0x07}))
+            throw new InvalidOperationException("Relay requires P-256");
+        byte[] point=cert.GetPublicKey();
+        if(point.Length!=65 || point[0]!=4) throw new InvalidOperationException("Invalid relay public key");
+        return RelayDer(0x30,RelayJoin(new byte[]{0x30,0x13,0x06,0x07,0x2a,0x86,0x48,0xce,0x3d,0x02,0x01,
+            0x06,0x08,0x2a,0x86,0x48,0xce,0x3d,0x03,0x01,0x07},RelayDer(0x03,RelayJoin(new byte[]{0},point))));
+    }
+    static void RelayVerifySignature(System.Security.Cryptography.X509Certificates.X509Certificate2 cert,
+        System.Security.Cryptography.X509Certificates.X509Certificate2 issuer)
+    {
+        int pos=0; byte[] raw=cert.RawData;
+        byte[] outer=RelayContent(RelayRead(raw,ref pos,0x30));
+        if(pos!=raw.Length) throw new InvalidOperationException("Trailing certificate content");
+        pos=0; byte[] tbs=RelayRead(outer,ref pos,0x30), alg=RelayRead(outer,ref pos,0x30);
+        byte[] bits=RelayContent(RelayRead(outer,ref pos,0x03));
+        if(pos!=outer.Length || bits.Length<2 || bits[0]!=0 || !RelayEqual(alg,RelaySignatureAlgorithm))
+            throw new InvalidOperationException("Invalid relay certificate signature");
+        byte[] sig=new byte[bits.Length-1]; Buffer.BlockCopy(bits,1,sig,0,sig.Length);
+        if(!VerifyMessageDerBase64(ToPem("PUBLIC KEY",RelaySpki(issuer)),tbs,Convert.ToBase64String(sig)))
+            throw new InvalidOperationException("Invalid relay certificate signature");
+    }
+    static System.Security.Cryptography.X509Certificates.X509Certificate2 RelayCertificate(string pem)
+    {
+        if(pem==null || pem.Length>8192 ||
+            !System.Text.RegularExpressions.Regex.IsMatch(pem,@"\A-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----\s*\z"))
+            throw new InvalidOperationException("Invalid relay certificate PEM");
+        return new System.Security.Cryptography.X509Certificates.X509Certificate2(PemToBytes(pem));
+    }
+    static void RelayCheckCA(System.Security.Cryptography.X509Certificates.X509Certificate2 ca)
+    {
+        var bc=new System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension(ca.Extensions["2.5.29.19"],true);
+        var ku=new System.Security.Cryptography.X509Certificates.X509KeyUsageExtension(ca.Extensions["2.5.29.15"],true);
+        if(!RelayEqual(ca.SubjectName.RawData,ca.IssuerName.RawData) || !bc.CertificateAuthority ||
+            !bc.HasPathLengthConstraint || bc.PathLengthConstraint!=0 ||
+            (ku.KeyUsages&System.Security.Cryptography.X509Certificates.X509KeyUsageFlags.KeyCertSign)==0)
+            throw new InvalidOperationException("Invalid exclusive relay CA");
+        RelayVerifySignature(ca,ca);
+    }
+    public static void ValidateRelayMaterial(string privatePem,string owner,string lease,long expiry,
+        string certPem,string issuerPem,string peerPem)
+    {
+        using(var leaf=RelayCertificate(certPem))
+        using(var issuer=RelayCertificate(issuerPem))
+        using(var peer=RelayCertificate(peerPem))
+        {
+            long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            foreach(var cert in new[]{leaf,issuer,peer})
+                if(new DateTimeOffset(cert.NotBefore.ToUniversalTime()).ToUnixTimeSeconds()>now ||
+                    new DateTimeOffset(cert.NotAfter.ToUniversalTime()).ToUnixTimeSeconds()!=expiry || expiry<=now)
+                    throw new InvalidOperationException("Relay certificate lifetime differs from lease");
+            RelayCheckCA(issuer); RelayCheckCA(peer);
+            var bc=new System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension(leaf.Extensions["2.5.29.19"],true);
+            var eku=new System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension(leaf.Extensions["2.5.29.37"],true);
+            if(RelayEqual(RelaySpki(issuer),RelaySpki(peer)) || bc.CertificateAuthority ||
+                eku.EnhancedKeyUsages.Count!=1 || eku.EnhancedKeyUsages[0].Value!="1.3.6.1.5.5.7.3.2" ||
+                !RelayEqual(leaf.SubjectName.RawData,RelayName(owner,lease)) ||
+                !RelayEqual(leaf.IssuerName.RawData,issuer.SubjectName.RawData) ||
+                !RelayEqual(RelaySpki(leaf),PemToBytes(ExportPublicKeyPemFromPem(privatePem))))
+                throw new InvalidOperationException("Relay client certificate identity mismatch");
+            RelayVerifySignature(leaf,issuer);
+        }
+    }
+
+
+'@
+
     $modern = @'
 using System;
 using System.Collections;
@@ -34,6 +164,8 @@ public static class FrpCryptoNative
     }
 
     public static string PrivateKeyToPem(byte[] pkcs8) { return ToPem("PRIVATE KEY", pkcs8); }
+
+    // RELAY_CRYPTO_METHODS
 
     public static string ExportPublicKeyPemFromPkcs8(byte[] pkcs8)
     {
@@ -268,7 +400,7 @@ public static class FrpCryptoNative
 '@
 
     try {
-        Add-Type -TypeDefinition $modern -Language CSharp -ErrorAction Stop | Out-Null
+        Add-Type -TypeDefinition ($modern.Replace("    // RELAY_CRYPTO_METHODS",$relayMethods)) -Language CSharp -ErrorAction Stop | Out-Null
         $script:FrpCryptoTypeReady = $true
         return
     } catch {
@@ -310,6 +442,8 @@ public static class FrpCryptoNative
     }
 
     public static string PrivateKeyToPem(byte[] pkcs8) { return ToPem("PRIVATE KEY", pkcs8); }
+
+    // RELAY_CRYPTO_METHODS
 
     public static string ExportPublicKeyPemFromPkcs8(byte[] pkcs8)
     {
@@ -603,7 +737,7 @@ public static class FrpCryptoNative
 '@
 
     try {
-        Add-Type -TypeDefinition $legacy -Language CSharp -ReferencedAssemblies @('System.Core') -ErrorAction Stop | Out-Null
+        Add-Type -TypeDefinition ($legacy.Replace("    // RELAY_CRYPTO_METHODS",$relayMethods)) -Language CSharp -ReferencedAssemblies @('System.Core') -ErrorAction Stop | Out-Null
         $script:FrpCryptoTypeReady = $true
     } catch {
         if ($_.Exception.Message -match 'FrpCryptoNative|already exists') {

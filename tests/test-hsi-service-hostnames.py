@@ -956,6 +956,28 @@ class HsiServiceHostnames(unittest.TestCase):
             request.assert_called_once()
             spawn.assert_not_called()
 
+    def test_relay_maintenance_refuses_retained_lease_and_frontend_evidence(self):
+        root=Path(self.tmp)
+        frp_frontend.assert_web_relay_quiescent(root)
+        directory=root/"etc/drlink"
+        for filename in ("private-relay-frontend-transition.json","private-web-resource-ownership.json"):
+            record=directory/filename
+            record.write_text("{}")
+            with self.assertRaisesRegex(ValueError,"recovery required"):
+                frp_frontend.assert_web_relay_quiescent(root)
+            record.unlink()
+        frontend=directory/"frontend.conf"
+        frontend.write_text("# DRLINK_PRIVATE_WEB_INGRESS_SHA256="+"a"*64)
+        with self.assertRaisesRegex(ValueError,"retirement required"):
+            frp_frontend.assert_web_relay_quiescent(root)
+        frontend.unlink()
+        # Even malformed retained evidence must not be discarded by restore.
+        self.plane.operate("fixture-relay","Synthetic retained lease",
+            lambda:self.plane.conn.execute("INSERT INTO system_meta(key,value) VALUES (?,?)",
+                ("web_relay_lease:"+"a"*32,"{}")))
+        with self.assertRaisesRegex(ValueError,"retired and released"):
+            frp_frontend.assert_web_relay_quiescent(root)
+
     def test_private_relay_pool_explicit_and_disjoint(self):
         from frp_infrastructure_ports import web_relay_port_pool,protected_listen_ports
         self.assertEqual(web_relay_port_pool({}),set())

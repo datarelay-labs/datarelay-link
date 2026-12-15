@@ -53,6 +53,24 @@ try {
     catch { $rejected = $_.Exception.Message -match 'HMAC verification' }
     Assert-FrpTrue $rejected 'tampered lifecycle response rejected'
 
+    # Relay CSR uses the same P-256 key implementation on both Windows CLR variants.
+    $relayKey=New-FrpEcdsaIdentity
+    $csr=[FrpCryptoNative]::RelayCsr($relayKey.PrivatePem,('a'*32),('b'*32))
+    Assert-FrpTrue ($csr -match 'BEGIN CERTIFICATE REQUEST') 'native Relay CSR PEM'
+    $rejected=$false
+    try { [FrpCryptoNative]::RelayCsr($relayKey.PrivatePem,'bad-owner',('b'*32)) | Out-Null }
+    catch { $rejected=$true }
+    Assert-FrpTrue $rejected 'Relay CSR rejects wrong scoped subject'
+    Assert-FrpEqual 'web-relay.reserve' (Get-FrpV24MgmtOperation -Method POST -Path '/v1/web-relay/session') 'Relay reserve signed operation'
+    foreach($action in @('material','status','revoke')) {
+        Assert-FrpEqual ("web-relay."+$action) (Get-FrpV24MgmtOperation -Method POST -Path ("/v1/web-relay/"+$action)) 'Relay signed operation'
+    }
+    $script:WireResponse = '{"state":"NOT_ACTIVE"}'
+    $rejected=$false
+    try { Invoke-FrpV24MgmtRequest -Method POST -Path '/v1/web-relay/session' -Body @{protocol_version=1} | Out-Null }
+    catch { $rejected=$true }
+    Assert-FrpTrue $rejected 'unsigned private Relay response rejected'
+
     # Job operations share the enrolled management signature contract and
     # must fail closed on unsigned, missing, or altered responses.
     Assert-FrpEqual 'ai-job.claim' (Get-FrpV24MgmtOperation -Method POST -Path '/v1/ai-jobs/claim') 'claim operation'

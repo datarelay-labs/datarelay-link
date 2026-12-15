@@ -621,6 +621,16 @@ def _load_allocator_validator():
     return None
 
 
+def assert_restore_relay_quiescent(root: Path,*,legacy_current=False) -> None:
+    frontend=_load_module("frp_frontend","frp_frontend.py")
+    if frontend is None:
+        raise RestoreError("private Relay maintenance validator unavailable")
+    try:
+        frontend.assert_web_relay_quiescent(root,allow_legacy_unreadable=legacy_current)
+    except (OSError,ValueError) as exc:
+        raise RestoreError(str(exc)) from exc
+
+
 def validate_staged_control_payload(extracted: Path) -> None:
     """Semantic preflight on staged backup payload before replacing live files."""
     payload = extracted / "payload"
@@ -647,11 +657,13 @@ def validate_staged_control_payload(extracted: Path) -> None:
     if not db_path.is_file():
         raise RestoreError(f"backup is missing required file: {CONTROL_DB_REL}")
     validate_staged_control_db(db_path, extracted / "manifest.json")
+    assert_restore_relay_quiescent(payload)
 
     infra = _load_module("frp_infrastructure_ports", "frp_infrastructure_ports.py")
     if infra is not None:
         try:
             colliding = infra.infrastructure_ports_in_service_range(cfg)
+            infra.web_relay_port_pool(cfg)
         except Exception as exc:
             raise RestoreError("staged infrastructure port check failed: %s" % exc) from exc
         if colliding:
@@ -1583,6 +1595,7 @@ def main() -> int:
             candidate_temp, candidate = validate_to_temp(archive, require_semantic=True)
             manifest = json.loads((candidate / "manifest.json").read_text(encoding="utf-8"))
             assert_same_version_restore(root, manifest)
+            assert_restore_relay_quiescent(root,legacy_current=True)
             validate_restore_external_frontend(root, candidate)
             # Read-only validate: report security impact but never mutate / confirm.
             try:
@@ -1640,6 +1653,7 @@ def main() -> int:
         lock_cm = locks.acquire_control_locks(root, timeout=timeout)
         lock_cm.__enter__()
         try:
+            assert_restore_relay_quiescent(root,legacy_current=True)
             # Recalculate against live authoritative state immediately before cutover.
             # Cancel / missing confirmation must not create snapshots or mutate state.
             gate = enforce_restore_access_security_impact(

@@ -906,6 +906,67 @@ def read_web_relay_leased_ports(root):
     return private|direct
 
 
+def assert_web_relay_quiescent(root,*,allow_legacy_unreadable=False):
+    """Maintenance must never erase a retained lease or frontend journal.
+
+    Read-only guard for the existing upgrade/restore lifecycle. A pool alone
+    is not activation. Legacy corrupt-current restore remains available only
+    when the readable configuration has no private pool and there is no
+    durable frontend ownership evidence. Never replay an archived lease.
+    """
+    import sqlite3
+    from contextlib import closing
+    from drlink_control_db import db_path
+    from frp_server_config import load_config
+    base=Path(root).resolve()
+    directory=base/'etc/drlink'
+    for name in ('private-relay-frontend-transition.json','private-web-resource-ownership.json'):
+        try:
+            (directory/name).lstat()
+        except FileNotFoundError:
+            continue
+        raise ValueError('private Relay recovery required before maintenance')
+    frontend=directory/'frontend.conf'
+    try:
+        with frontend.open('rb') as stream:
+            for line in stream:
+                if (b'DRLINK_PRIVATE_RELAY_CONTROL_SHA256=' in line
+                        or b'DRLINK_PRIVATE_WEB_INGRESS_SHA256=' in line):
+                    raise ValueError('private Relay frontend retirement required before maintenance')
+    except FileNotFoundError:
+        pass
+    legacy=False
+    try:
+        cfg=load_config(directory/'config.json')
+        legacy=not any(k in cfg for k in ('web_relay_port_start','web_relay_port_end'))
+    except FileNotFoundError:
+        legacy=True
+    except (OSError,ValueError):
+        pass
+    path=db_path(str(base))
+    try:
+        path.stat()
+    except FileNotFoundError:
+        if not legacy:
+            raise ValueError('private Relay lease inventory unavailable before maintenance')
+        return
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True,timeout=2)) as conn:
+            found=conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='system_meta'").fetchone()
+            if found is None:
+                if legacy:
+                    return
+                raise ValueError('private Relay lease inventory unavailable before maintenance')
+            retained=conn.execute("SELECT 1 FROM system_meta WHERE key GLOB ? LIMIT 1",
+                                  (_WEB_RELAY_LEASE_PREFIX+'*',)).fetchone()
+    except sqlite3.Error as exc:
+        if allow_legacy_unreadable and legacy:
+            return
+        raise ValueError('private Relay lease inventory unavailable before maintenance') from exc
+    if retained is not None:
+        raise ValueError('private Relay leases must be retired and released before maintenance')
+
+
 def _web_relay_store_lease(plane,lease):
     plane.conn.execute("INSERT INTO system_meta(key,value) VALUES (?,?) "
                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -4557,8 +4618,17 @@ def main(argv=None):
     parser.add_argument('--acme-http-port', type=int, default=80)
     parser.add_argument('--external-root', default=None)
     parser.add_argument('--external-intent-digest', action='store_true')
+    parser.add_argument('--assert-web-relay-quiescent', action='store_true')
     parser.add_argument('--service-routes-root', default='')
     args = parser.parse_args(argv)
+    if args.assert_web_relay_quiescent:
+        if args.external_root is None:
+            parser.error('--external-root is required for Relay maintenance validation')
+        try:
+            assert_web_relay_quiescent(args.external_root)
+        except (OSError,ValueError) as exc:
+            parser.exit(1,'ERROR: %s\n'%exc)
+        return
     if args.external_intent_digest:
         if args.external_root is None:
             parser.error('--external-root is required for external intent validation')

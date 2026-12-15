@@ -812,6 +812,8 @@ Source-first sequence (owner direction 2026-12-15): implement the remaining admi
 WP1 current source checkpoint: native allocator can attach an exact verified isolated generation owner after backend startup and dispatch the existing signed Relay lifecycle on actual TLS. Reconcile runs outside the accept loop with one outstanding pass; revoke and shutdown preserve quarantine and uncertain recovery evidence. The existing Server CLI/config writer now supports explicit private Relay pool set/unset, status, help, menu and completion. Pool scope and auxiliary Direct reservations are checked separately while the allocator protects both. Regression source is written but not executed. The installed service does not select the isolated attachment; native Windows, upgrade/restore, production-ready service wiring with the activation guard, and actual qualification remain open. Do not claim a deployed or active FQDN service.
 
 
+WP1 continuation: Windows signed Relay reservation/material/status/revoke, scoped native CSR and certificate validation, protected staging and exact owned Job lifecycle source are implemented for an explicit isolated workspace. Server upgrade and restore now guard retained lease/frontend ownership evidence; staged backup Relay leases are not replayable. Source-only; embedded C# has not been compiled and Windows/upgrade/restore native regressions remain unexecuted. Installed service selection, approved live admission and full recovery still require integration and qualification.
+
 ## 19. Stable non-goals
 
 Data Relay Link is not being expanded into:

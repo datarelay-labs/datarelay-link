@@ -1798,6 +1798,13 @@ frp_server_apply_project_upgrade() {
     return 1
   fi
 
+  if ! python3 "$staged/usr/local/lib/drlink/frp_frontend.py" \
+      --external-root "$(frp_server_fs /)" --assert-web-relay-quiescent; then
+    echo "State mutation             : NO"
+    frp_emit_failure_class STAGING_FAILED
+    return 1
+  fi
+
   # Before mutation: adopt legacy shared marker into the server path when
   # unambiguous. Never inspect or clear the client marker.
   frp_txn_adopt_legacy_marker server || return 1
@@ -1856,6 +1863,13 @@ frp_server_apply_project_upgrade() {
   trap 'if [[ "${_FRP_UPGRADE_ERRTRACE_WAS}" != "1" ]]; then set +E; fi; trap - ERR; frp_server_upgrade_release_locks; rm -rf "'"$staged"'"' RETURN
 
   frp_server_upgrade_acquire_db_guard || return 1
+  if ! python3 "$staged/usr/local/lib/drlink/frp_frontend.py" \
+      --external-root "$(frp_server_fs /)" --assert-web-relay-quiescent; then
+    echo "State mutation             : NO"
+    frp_emit_failure_class STAGING_FAILED
+    return 1
+  fi
+
   preserved_before="$(frp_server_upgrade_preserved_digest)"
 
   FRP_TXN_RELEASE_CHANNEL="$target_channel" \

@@ -27,6 +27,10 @@ function Get-FrpV24MgmtOperation {
     if ($m -eq 'GET' -and $Path -eq '/v1/catalog') { return 'catalog.read' }
     if ($m -eq 'POST' -and $Path -in @('/v1/remote-services','/v1/web-publications')) { return 'remote-service.set' }
     if ($m -eq 'POST' -and $Path -eq '/v1/remote-services-status') { return 'remote-service.status' }
+    if ($m -eq 'POST' -and $Path -match '^/v1/web-relay/(session|material|status|revoke)$') {
+        if ($Path.EndsWith('/session')) { return 'web-relay.reserve' }
+        return ('web-relay.' + ($Path -split '/')[-1])
+    }
     if ($m -eq 'POST' -and $Path -eq '/v1/agent-lifecycle') { return 'agent.lifecycle' }
     if ($m -eq 'POST' -and $Path -eq '/v1/ai-jobs/claim') { return 'ai-job.claim' }
     if ($m -eq 'POST' -and $Path -eq '/v1/ai-jobs/complete') { return 'ai-job.complete' }
@@ -82,9 +86,10 @@ function Invoke-FrpV24MgmtRequest {
     $aiJob = $op -in @('ai-job.claim', 'ai-job.complete')
     $webWrite = $Path -match '^/v1/web-publications(?:/|$)'
     $epochWrite = Test-FrpObjectHasProperty -Object $Body -Name 'expected_server_epoch'
-    $boundWrite = $webWrite -or $epochWrite
+    $relayWrite = $Path -match '^/v1/web-relay/(session|material|status|revoke)$'
+    $boundWrite = $webWrite -or $epochWrite -or $relayWrite
     # A job response must never use the unsigned local fixture adapter.
-    if (-not $aiJob) {
+    if (-not $aiJob -and -not $relayWrite) {
         $fixture = Get-FrpV24FixtureResponse -Method $Method -Path $Path -Body $Body
         if ($null -ne $fixture) {
             if ($boundWrite) { throw 'ERROR: versioned publication requires a dedicated signed protocol fixture' }
@@ -94,6 +99,13 @@ function Invoke-FrpV24MgmtRequest {
     if (-not (Test-FrpIsEnrolled)) { throw 'ERROR: Agent is not enrolled' }
     $base = Get-FrpV24MgmtBaseUrl
     if (-not $base) { throw 'ERROR: Server management URL is not configured' }
+    if ($relayWrite) {
+        $origin = [Uri]$base
+        if (-not $origin.IsAbsoluteUri -or $origin.Scheme -ne 'https' -or $origin.UserInfo -or
+            $origin.AbsolutePath -ne '/' -or $origin.Query -or $origin.Fragment) {
+            throw 'ERROR: private Relay requires exact verified HTTPS origin'
+        }
+    }
     $state = Read-FrpClientState
     $machineId = [string]$state.machine_id
     if (-not $machineId) { throw 'ERROR: management identity is incomplete' }
@@ -116,14 +128,19 @@ function Invoke-FrpV24MgmtRequest {
     $wireBody = $bodyText
     if ($Method -eq 'GET') { $wireBody = $null }
     if ($boundWrite -and -not (Read-FrpIdentityMac)) { throw 'ERROR: pending FQDN requires enrolled response key' }
-    $raw = Invoke-FrpHttpsJson -Method $Method -Url $url -Body $wireBody -Headers $headers -TimeoutSec $TimeoutSec
+    $transportArgs=@{}
+    if ($relayWrite) { $transportArgs.PrivateRelay=$true }
+    $raw = Invoke-FrpHttpsJson -Method $Method -Url $url -Body $wireBody -Headers $headers -TimeoutSec $TimeoutSec @transportArgs
     if (-not $raw) {
         if ($aiJob) { throw 'ERROR: missing signed AI job response' }
         if ($boundWrite) { throw 'ERROR: missing signed versioned publication response' }
         return [pscustomobject]@{}
     }
     $data = ConvertFrom-FrpJson -Json $raw
-    if ($data.error) { throw ('ERROR: Server management request failed: {0}' -f [string]$data.error) }
+    if ($data.error) {
+        if ($relayWrite) { throw 'ERROR: private Relay request rejected; reconcile the lease' }
+        throw ('ERROR: Server management request failed: {0}' -f [string]$data.error)
+    }
     $props = @($data.PSObject.Properties.Name)
     $webCatalog = $op -eq 'catalog.read' -and ($props -contains 'pendingWebPublicationCAS' -or
         $props -contains 'pendingWebPublicationEpoch' -or $props -contains 'ownedPendingWebPublications' -or
@@ -156,6 +173,133 @@ function Invoke-FrpV24MgmtRequest {
     }
     if ($webCatalog) { @(Get-FrpV24PendingWebRecords -Catalog $data) | Out-Null }
     return $data
+}
+
+function Assert-FrpRelayFields {
+    param($Object,[string[]]$Fields)
+    if ($null -eq $Object -or @($Object.PSObject.Properties.Name).Count -ne $Fields.Count) {
+        throw 'ERROR: private Relay response fields differ from contract'
+    }
+    foreach ($field in $Fields) {
+        if (@($Object.PSObject.Properties.Name) -cnotcontains $field) {
+            throw 'ERROR: private Relay response fields differ from contract'
+        }
+    }
+}
+function Test-FrpRelayPort {
+    param($Value,[int]$Minimum=1)
+    return (($Value -is [int] -or $Value -is [long]) -and $Value -ge $Minimum -and $Value -le 65535)
+}
+function Test-FrpRelayDns {
+    param($Name)
+    if ($Name -isnot [string] -or $Name.Length -gt 253 -or $Name -cnotmatch '^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$') { return $false }
+    $labels=$Name.Split('.')
+    if ($labels.Count -lt 2) { return $false }
+    foreach($label in $labels) {
+        if ($label -cnotmatch '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$') { return $false }
+    }
+    return $labels[-1] -cmatch '[a-z]'
+}
+function Assert-FrpRelayLease {
+    param($Lease,[string]$Owner,[string]$Epoch,[switch]$AllowExpired)
+    Assert-FrpRelayFields $Lease @('lease_id','state','expires_at','server_epoch','owner_id','scope_digest','control_endpoint')
+    $now=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    if ($Lease.state -cne 'NOT_ACTIVE' -or $Lease.owner_id -cne $Owner -or $Owner -cnotmatch '^[0-9a-f]{32}$' -or
+        $Lease.server_epoch -cne $Epoch -or -not $Epoch -or $Lease.lease_id -isnot [string] -or
+        $Lease.lease_id -cnotmatch '^[0-9a-f]{32}$' -or $Lease.scope_digest -isnot [string] -or
+        $Lease.scope_digest -cnotmatch '^[0-9a-f]{64}$' -or
+        ($Lease.expires_at -isnot [int] -and $Lease.expires_at -isnot [long]) -or
+        $Lease.expires_at -gt ($now+3600) -or (-not $AllowExpired -and $Lease.expires_at -le $now)) {
+        throw 'ERROR: private Relay lease scope differs from signed reservation'
+    }
+    $endpoint=$Lease.control_endpoint
+    Assert-FrpRelayFields $endpoint @('control_host','control_port','control_tls_name','review_digest')
+    if (-not (Test-FrpRelayDns $endpoint.control_host) -or -not (Test-FrpRelayDns $endpoint.control_tls_name) -or
+        -not (Test-FrpRelayPort $endpoint.control_port) -or
+        $endpoint.control_tls_name -cne ('drlink-relay-'+$Lease.lease_id+'.'+$endpoint.control_host) -or
+        $endpoint.review_digest -isnot [string] -or $endpoint.review_digest -cnotmatch '^[0-9a-f]{64}$') {
+        throw 'ERROR: invalid private Relay control endpoint'
+    }
+}
+function Request-FrpPrivateRelayLease {
+    param([string]$ServerEpoch,[string]$PlanDigest)
+    if (-not $ServerEpoch -or $PlanDigest -cnotmatch '^[0-9a-f]{64}$') { throw 'ERROR: reviewed Relay plan required' }
+    $owner=[string](Read-FrpClientState).machine_id
+    $lease=Invoke-FrpV24MgmtRequest -Method POST -Path '/v1/web-relay/session' -Body @{
+        protocol_version=1;server_epoch=$ServerEpoch;plan_digest=$PlanDigest}
+    Assert-FrpRelayLease $lease $owner $ServerEpoch
+    return $lease
+}
+function Assert-FrpRelayConnection {
+    param($Connection,$Endpoint)
+    Assert-FrpRelayFields $Connection @('control_host','control_port','control_tls_name','routes')
+    foreach($k in @('control_host','control_port','control_tls_name')) {
+        if ($Connection.$k -cne $Endpoint.$k) { throw 'ERROR: private Relay connection differs from reservation' }
+    }
+    if (-not (Test-FrpRelayPort $Connection.control_port) -or
+        $Connection.routes -isnot [System.Collections.IList] -or $Connection.routes.Count -lt 1 -or $Connection.routes.Count -gt 256) {
+        throw 'ERROR: invalid private Relay route count or port'
+    }
+    $names=@{}; $ports=@{}
+    foreach($route in $Connection.routes) {
+        Assert-FrpRelayFields $route @('proxy_name','target_host','target_port','relay_port')
+        if ($route.proxy_name -isnot [string] -or $route.proxy_name -cnotmatch '^[A-Za-z0-9._-]{1,128}$' -or
+            $route.target_host -isnot [string] -or $route.target_host -cnotmatch '^[A-Za-z0-9._:\[\]-]+$' -or
+            -not (Test-FrpRelayPort $route.target_port) -or -not (Test-FrpRelayPort $route.relay_port 1025) -or
+            $names.ContainsKey($route.proxy_name) -or $ports.ContainsKey([int]$route.relay_port)) {
+            throw 'ERROR: invalid or duplicate private Relay route'
+        }
+        $names[$route.proxy_name]=$true; $ports[[int]$route.relay_port]=$true
+    }
+}
+function Request-FrpPrivateRelayMaterial {
+    param($Lease)
+    $owner=[string](Read-FrpClientState).machine_id
+    Assert-FrpRelayLease $Lease $owner $Lease.server_epoch
+    $key=New-FrpEcdsaIdentity
+    try {
+        $csr=[FrpCryptoNative]::RelayCsr($key.PrivatePem,$owner,$Lease.lease_id)
+        $reply=Invoke-FrpV24MgmtRequest -Method POST -Path '/v1/web-relay/material' -Body @{
+            protocol_version=1;lease_id=$Lease.lease_id;server_epoch=$Lease.server_epoch;
+            scope_digest=$Lease.scope_digest;csr_pem=$csr;control_review_digest=$Lease.control_endpoint.review_digest}
+        Assert-FrpRelayFields $reply @('protocol_version','lease_id','owner_id','server_epoch','scope_digest',
+            'expires_at','control_tls_name','token','certificate','peer_ca','certificate_issuer','connection')
+        foreach($k in @('lease_id','owner_id','server_epoch','scope_digest','expires_at')) {
+            if ($reply.$k -cne $Lease.$k) { throw 'ERROR: private Relay material scope changed' }
+        }
+        if (-not (Test-FrpV24PositiveInteger $reply.protocol_version) -or $reply.protocol_version -ne 1 -or
+            ($reply.expires_at -isnot [int] -and $reply.expires_at -isnot [long]) -or
+            $reply.control_tls_name -cne $Lease.control_endpoint.control_tls_name -or
+            $reply.token -isnot [string] -or $reply.token -cnotmatch '^[0-9a-f]{64}$') {
+            throw 'ERROR: private Relay material scope changed'
+        }
+        Assert-FrpRelayConnection $reply.connection $Lease.control_endpoint
+        [FrpCryptoNative]::ValidateRelayMaterial($key.PrivatePem,$owner,$Lease.lease_id,[long]$Lease.expires_at,
+            $reply.certificate,$reply.certificate_issuer,$reply.peer_ca)
+        return @{token=$reply.token;certificate=$reply.certificate;peer_ca=$reply.peer_ca;
+                 private_key=$key.PrivatePem;connection=$reply.connection}
+    } catch {
+        # Never retry an ambiguous material delivery or disclose response text.
+        throw 'ERROR: private Relay material unavailable; retire or reconcile the lease'
+    } finally { $key=$null }
+}
+function Request-FrpPrivateRelayAction {
+    param($Lease,[ValidateSet('status','revoke')][string]$Action)
+    Assert-FrpRelayLease $Lease ([string](Read-FrpClientState).machine_id) $Lease.server_epoch -AllowExpired
+    $reply=Invoke-FrpV24MgmtRequest -Method POST -Path ('/v1/web-relay/'+$Action) -Body @{
+        protocol_version=1;lease_id=$Lease.lease_id;server_epoch=$Lease.server_epoch;scope_digest=$Lease.scope_digest}
+    Assert-FrpRelayFields $reply @('lease_id','owner_id','server_epoch','scope_digest','expires_at','phase',
+        'authority_current','runtime_claimed','activation')
+    foreach($k in @('lease_id','owner_id','server_epoch','scope_digest','expires_at')) {
+        if ($reply.$k -cne $Lease.$k) { throw 'ERROR: private Relay status scope changed' }
+    }
+    if ($reply.authority_current -isnot [bool] -or $reply.runtime_claimed -isnot [bool] -or
+        $reply.phase -cnotin @('RESERVED','RETIRING') -or $reply.activation -cne 'NOT_ACTIVE' -or
+        ($reply.phase -ceq 'RETIRING' -and $reply.authority_current) -or
+        ($Action -ceq 'revoke' -and $reply.phase -cne 'RETIRING')) {
+        throw 'ERROR: private Relay status scope changed'
+    }
+    return $reply
 }
 
 function Get-FrpV24CatalogCachePath {
