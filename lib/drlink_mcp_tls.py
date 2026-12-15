@@ -2316,11 +2316,26 @@ def _read_web_resource_record(base):
     return _validate_web_resource_record(base,record)
 
 
+def _native_boot_id():
+    value=Path('/proc/sys/kernel/random/boot_id').read_text(encoding='ascii').strip()
+    if not re.fullmatch(r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}',value) or value=='00000000-0000-0000-0000-000000000000':
+        raise ValueError('native boot identity unavailable')
+    return value
+
+
 def _validate_web_resource_record(base,record):
     from frp_frontend import _web_ingress_digest
     fields={'schema_version','transaction_id','plan_digest','prior_sha256','candidate_sha256',
             'phase','directory','directory_identity','material_dir','material_identity',
             'worker_uid','files','sockets','pending','digest'}
+    # Old installed receipts remain readable for quarantine, but cannot
+    # establish reboot absence. New installed writers must bind a boot ID.
+    if base==Path('/') and isinstance(record,dict) and 'boot_id' in record:
+        fields.add('boot_id')
+        if (not isinstance(record['boot_id'],str) or not re.fullmatch(
+                r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}',record['boot_id'])
+                or record['boot_id']=='00000000-0000-0000-0000-000000000000'):
+            raise ValueError('invalid installed web resource boot identity')
     if (not isinstance(record,dict) or set(record)!=fields or type(record['schema_version']) is not int
             or record['schema_version']!=1
             or record['digest']!=_web_ingress_digest({k:v for k,v in record.items() if k!='digest'})
@@ -2387,6 +2402,8 @@ def _installed_web_resource_owner(base,record,generation):
     if type(generation) is not NativeInstalledRelayFrontendGeneration:
         raise ValueError('installed web resources require exact native owner')
     _installed_control_transaction_owner(base,generation.reload_exact,generation.verify_exact)
+    if 'boot_id' in record and record['boot_id']!=_native_boot_id():
+        raise ValueError('installed web resource belongs to prior boot')
     directory,uid,inode=generation._source_topology()
     if (Path(record['directory'])!=directory or record['worker_uid']!=uid
             or record['directory_identity']!=list(inode)):
@@ -2402,6 +2419,8 @@ def _store_web_resource_record(base,record,*,previous_digest,installed_generatio
         raise ValueError('unsafe web resource record path')
     record=dict(record)
     record.pop('digest',None)
+    if base==Path('/') and record.get('boot_id')!=_native_boot_id():
+        raise ValueError('installed web resource receipt requires current boot identity')
     record['digest']=_web_ingress_digest(record)
     _validate_web_resource_record(base,record)
     _installed_web_resource_owner(base,record,installed_generation)
@@ -2413,7 +2432,8 @@ def _store_web_resource_record(base,record,*,previous_digest,installed_generatio
         # a different transaction or rewrite already captured inodes.
         immutable=('transaction_id','plan_digest','prior_sha256','directory',
                    'directory_identity','material_dir','worker_uid')
-        if (any(record[k]!=existing[k] for k in immutable)
+        if (record.get('boot_id')!=existing.get('boot_id')
+                or any(record[k]!=existing[k] for k in immutable)
                 or existing['material_identity'] is not None
                     and record['material_identity']!=existing['material_identity']
                 or existing['candidate_sha256'] is not None
@@ -2440,6 +2460,36 @@ def _clear_web_resource_record(base,expected_digest):
     _web_resource_record_path(base).unlink()
     if not fsync_dir(_web_resource_record_path(base).parent):
         raise OSError('web resource record clearance durability unavailable')
+
+
+def _installed_reboot_resources_absent(record):
+    """Only prior-boot ephemeral resources with independently proven absence.
+
+    Missing old inodes are not sufficient on the same boot. Never remove a
+    path to manufacture absence, even if the new inode resembles the old one.
+    """
+    _validate_web_resource_record(Path('/'),record)
+    boot=_native_boot_id()
+    if not record.get('boot_id') or record['boot_id']==boot:
+        return False
+    directory=Path(record['directory'])
+    material=Path(record['material_dir'])
+    paths={material,*(Path(name) for name in record['files']),
+           *(Path(name) for name in record['sockets']),directory/'web-tls.sock'}
+    if record['pending'] is not None:
+        paths.add(Path(record['pending']['path']))
+    for path in paths:
+        if path.resolve(strict=False)!=path:
+            return False
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            return False
+    with open('/proc/net/unix',encoding='ascii') as table:
+        live={parts[7] for parts in (line.split() for line in table) if len(parts)==8}
+    return not ({str(p) for p in paths}&live) and _native_boot_id()==boot
 
 
 def _recover_unapplied_web_resource_record(base,record,observed,*,installed_generation=None):
@@ -3606,7 +3656,7 @@ def _retired_web_routes_absent(generation,expected,management,port,*,deadline=No
                     or expected!=_expected_relay_generation(record['candidate'],
                         record['current_reviews'],retired_web=record['retired_web_reviews'])):
                 return False
-            _installed_web_resource_owner(generation.base,record['resource_record'],generation)
+            _require_installed_web_transaction(generation,record,_read_web_resource_record(generation.base))
             directory,uid,identity=generation._source_topology()
             if port!=generation.verify_routes.management_contract.port:
                 return False
@@ -4332,6 +4382,12 @@ def _retire_bound_web_resources(base,record,target,generation,reviews):
         _require_installed_web_transaction(generation,record,_read_web_resource_record(base))
     if _read_web_resource_record(base) not in (None,resources):
         raise ValueError('retired resource record changed')
+    if base==Path('/') and _installed_retiring_web_resources(generation,record):
+        # Reboot evidence is absence, not ownership of the new directory.
+        # No filesystem cleanup is needed or permitted on this path.
+        if generation.path.read_bytes()!=target:
+            raise ValueError('frontend changed during reboot retirement')
+        return
     directory=Path(resources['directory'])
     info=directory.lstat()
     if (directory.resolve(strict=True)!=directory or not stat.S_ISDIR(info.st_mode)
@@ -4393,6 +4449,16 @@ def _require_installed_control_only(owner, record=None, resources=None):
                           failure_class='PROXY_CONFIG_INVALID')
 
 
+def _installed_retiring_web_resources(owner,record):
+    """Only RETIRING journal snapshots can use prior-boot absence proof."""
+    snapshot=record['resource_record']
+    if (record['resource_phase']=='RETIRING' and snapshot.get('boot_id')
+            and _installed_reboot_resources_absent(snapshot)):
+        _installed_control_transaction_owner(owner.base,owner.reload_exact,owner.verify_exact)
+        return True
+    return False
+
+
 def _require_installed_web_transaction(owner,record=None,resources=None,stage=None):
     if owner is None:
         return
@@ -4409,7 +4475,9 @@ def _require_installed_web_transaction(owner,record=None,resources=None,stage=No
                 raise ValueError('installed Web journal resource binding changed')
         else:
             snapshot=resources
-        _installed_web_resource_owner(owner.base,snapshot,owner)
+        if not (record is not None and stage is None and
+                _installed_retiring_web_resources(owner,record)):
+            _installed_web_resource_owner(owner.base,snapshot,owner)
         if stage is not None:
             from frp_frontend import NativeWebIngressResources
             if (type(stage) is not NativeWebIngressResources
@@ -4420,6 +4488,140 @@ def _require_installed_web_transaction(owner,record=None,resources=None,stage=No
     except (OSError,ValueError,TypeError,KeyError,AttributeError,McpTlsError) as exc:
         raise McpTlsError('installed Web transaction ownership unconfirmed',
                           failure_class='PROXY_CONFIG_INVALID') from exc
+
+
+def _installed_frontend_prestart_identity():
+    """Observe the exact systemd ExecStartPre process, before any master."""
+    from drlink_frpc_supervisor import process_start
+    if sys.platform!='linux' or os.geteuid()!=0:
+        raise ValueError('installed frontend prestart requires service identity')
+    cls=NativeSystemdFrontendIdentity
+    fields=('Id','ActiveState','SubState','Type','MainPID','ControlPID','InvocationID','ControlGroup')
+    result=subprocess.run(['/usr/bin/systemctl','--system','show',cls.UNIT,
+        '--no-pager',*['--property='+key for key in fields]],
+        check=True,capture_output=True,text=True,timeout=5)
+    values={}
+    for line in result.stdout.splitlines():
+        key,sep,value=line.partition('=')
+        if not sep or key not in fields or key in values:
+            raise ValueError('invalid frontend prestart identity response')
+        values[key]=value
+    pid=os.getpid()
+    group='/system.slice/'+cls.UNIT
+    start=process_start(pid)
+    if (set(values)!=set(fields) or values['Id']!=cls.UNIT
+            or values['ActiveState']!='activating' or values['SubState']!='start-pre'
+            or values['Type']!='simple' or values['MainPID']!='0'
+            or values['ControlPID']!=str(pid) or not start
+            or not re.fullmatch(r'[0-9a-f]{32}',values['InvocationID'])
+            or values['InvocationID']=='0'*32 or values['ControlGroup']!=group
+            or not cls._root_master(pid) or not cls._cgroup_matches(pid,group)):
+        raise ValueError('frontend is not in canonical prestart')
+    return (pid,start,values['InvocationID'],_native_boot_id(),cls._installed_files())
+
+
+def _plan_installed_reboot_web_retirement(observed,target,record,resources):
+    """Convert a validated schema-3 journal to a recoverable clean target.
+
+    This is not a running-generation receipt and never clears lease or
+    resource evidence. Repeated prestart after interruption is idempotent.
+    """
+    import base64
+    if (record is None or record['schema_version']!=3
+            or resources!=record['resource_record'] and not (
+                resources is None and record['resource_phase']=='RETIRING')):
+        raise ValueError('cold Web recovery requires exact bound journal')
+    snapshot=record['resource_record']
+    if not _installed_reboot_resources_absent(snapshot):
+        raise ValueError('prior-boot Web resource absence unconfirmed')
+    if observed==record['previous']:
+        reviews=record['previous_reviews']
+        web=record['previous_web_review']
+    elif observed==record['candidate']:
+        reviews=record['current_reviews']
+        web=record['current_web_review']
+    else:
+        raise ValueError('cold frontend configuration changed independently')
+    retired=_retired_web_reviews(record['previous_web_review'],
+        record['current_web_review'],*record['retired_web_reviews'])
+    if (not retired or _relay_frontend_marker(target) is not None
+            or _web_frontend_marker(target) is not None
+            or any(os.fsencode(p) in target for p in (
+                snapshot['material_dir'],*snapshot['sockets'],
+                str(Path(snapshot['directory'])/'web-tls.sock')))):
+        raise ValueError('cold recovery target is not clean')
+    return {'schema_version':3,'previous':base64.b64encode(observed).decode('ascii'),
+        'candidate':base64.b64encode(target).decode('ascii'),
+        'previous_sha256':hashlib.sha256(observed).hexdigest(),
+        'candidate_sha256':hashlib.sha256(target).hexdigest(),
+        'previous_reviews':reviews,'current_reviews':[],
+        'previous_web_review':web,'current_web_review':None,'retired_web_reviews':retired,
+        'resource_record':snapshot,'resource_phase':'RETIRING',
+        'termination_identity':record['termination_identity']}
+
+
+def prepare_installed_reboot_web_frontend():
+    """Internal prestart recovery for a prior-boot bound Web generation.
+
+    No listener start, reload, ACL change, journal clearance or port release.
+    The subsequent live owner must independently prove retirement. Ordinary
+    installs are unaffected; same-boot or legacy uncertain state is rejected.
+    """
+    from drlink_control_plane import ControlPlane
+    from frp_control_locks import acquire_maintenance_locks
+    from drlink_control_db import db_path
+    import frp_frontend as frontend
+    import frp_server_config as config
+    base=Path('/')
+    identity=_installed_frontend_prestart_identity()
+    with acquire_maintenance_locks(base,timeout=30):
+        path=NativeSystemdFrontendIdentity.CONFIG
+        observed=path.read_bytes()
+        record=_read_private_relay_frontend_journal(base)
+        resources=_read_web_resource_record(base)
+        if record is None and resources is None and _relay_frontend_marker(observed) is None and _web_frontend_marker(observed) is None:
+            return {'state':'NO_JOURNAL','activation':'NOT_ACTIVE'}
+        if record is None or record['schema_version']!=3:
+            raise ValueError('cold frontend state requires separate recovery')
+        cfg_path=base/'etc/drlink/config.json'
+        before=cfg_path.read_bytes()
+        cfg=config.load_config(cfg_path)
+        if (cfg.get('registry_file')!='/var/lib/drlink/runtime/client-inventory.json'
+                or frontend.normalize_deployment_mode(cfg.get('deployment_mode'))!='single443'
+                or Path(db_path('/')).resolve(strict=True)!=Path('/var/lib/drlink/drlink.db')):
+            raise ValueError('cold recovery authority is not canonical')
+        target,_=_render_current_frontend_config(base,relay_control_reviews=[])
+        _validate_frontend_candidate(path,target)
+        target=target.encode('utf-8')
+        journal=_plan_installed_reboot_web_retirement(observed,target,record,resources)
+        def current():
+            return (_installed_frontend_prestart_identity()==identity
+                    and cfg_path.read_bytes()==before and path.read_bytes()==observed
+                    and _read_web_resource_record(base)==resources
+                    and _installed_reboot_resources_absent(journal['resource_record']))
+        if not current() or _read_private_relay_frontend_journal(base)!=record:
+            raise ValueError('cold recovery authority changed before quarantine')
+        plane=ControlPlane('/')
+        try:
+            frontend._recover_web_relay_leases_locked(plane)
+        finally:
+            plane.close()
+        if not current() or _read_private_relay_frontend_journal(base)!=record:
+            raise ValueError('cold recovery authority changed after quarantine')
+        # Persist the exact two-generation evidence before replacing bytes.
+        _store_private_relay_frontend_journal(base,journal)
+        written=_read_private_relay_frontend_journal(base)
+        expected={**journal,'previous':observed,'candidate':target}
+        if (not current() or written!=expected
+                or _render_current_frontend_config(base,relay_control_reviews=[])[0].encode('utf-8')!=target
+                or not current()):
+            raise ValueError('cold recovery journal commit unconfirmed')
+        if observed!=target:
+            _write_private_relay_frontend_file(path,target)
+        if path.read_bytes()!=target or _installed_frontend_prestart_identity()!=identity:
+            raise ValueError('cold recovery target commit unconfirmed')
+        return {'state':'PREPARED_RETIREMENT','config_sha256':journal['candidate_sha256'],
+                'activation':'NOT_ACTIVE'}
 
 
 def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,

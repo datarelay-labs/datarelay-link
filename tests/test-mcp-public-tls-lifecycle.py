@@ -2462,12 +2462,14 @@ class TestInstalledRelayFrontendGeneration(unittest.TestCase):
         material=Path('/run/drlink/allocator')/('shared-web-'+'a'*32)
         record=dict(schema_version=1,transaction_id='a'*32,plan_digest='b'*64,
             prior_sha256='c'*64,candidate_sha256=None,phase='STAGING',
+            boot_id='11111111-1111-1111-1111-111111111111',
             directory=str(directory),directory_identity=[1,2],material_dir=str(material),
             material_identity=[1,3],worker_uid=1234,
             files={str(material/('e'*64+'.crt')):[1,4,'f'*64]},
             sockets={},pending=None)
         # Use real atomic writes only in an isolated temporary directory.
         with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(mcp_tls,'_native_boot_id',return_value=record['boot_id']), \
                 mock.patch.object(mcp_tls,'_web_resource_record_path',
                                   return_value=Path(tmp)/'ownership.json'), \
                 mock.patch.object(mcp_tls,'_installed_control_transaction_owner'), \
@@ -2628,6 +2630,185 @@ class TestInstalledRelayFrontendGeneration(unittest.TestCase):
                 cls(generation,owner.directory,**dict(kwargs,route_listeners=dict(owner.listeners)),
                     installed_resources=owner)
             stat_call.assert_not_called()
+
+    def _reboot_web_record_fixture(self):
+        import base64
+        directory=self.topology.DIRECTORY
+        material=Path('/run/drlink/allocator')/('shared-web-'+'a'*32)
+        resources=dict(schema_version=1,transaction_id='a'*32,plan_digest='b'*64,
+            prior_sha256='c'*64,candidate_sha256='d'*64,phase='STAGED',
+            boot_id='11111111-1111-1111-1111-111111111111',
+            directory=str(directory),directory_identity=[1,2],material_dir=str(material),
+            material_identity=[1,3],worker_uid=1234,files={},
+            sockets={self.fe.native_ingress_socket_path(directory,{'publication_id':'pub'}):[1,5]},
+            pending=None)
+        review={'lease_id':'a'*32,'owner_id':'b'*32,'server_epoch':'epoch'}
+        web={'schema_version':1,'plan_digest':resources['plan_digest'],'server_epoch':'epoch',
+             'http_port':18480,'ipv6':False,'routes':[{'publication_id':'pub',
+                 'hostname':'portal.example.com','owner_id':'b'*32,'proxy_name':'proxy',
+                 'generation':1,'selector_digest':'e'*64,'relay_port':18001,
+                 'lease_id':'a'*32,'public_scheme':'http','application':'http','tls_mode':None,
+                 'certificate':None,'origin_tls_name':None,'origin_trust_sha256':None}]}
+        prior=mcp_tls._PRIVATE_RELAY_FRONTEND_MARKER+mcp_tls._relay_frontend_review_digest([review]).encode()+b'\nprior'
+        candidate=mcp_tls._PRIVATE_WEB_FRONTEND_MARKER+mcp_tls._web_frontend_review_digest(web).encode()+b'\n'+prior
+        resources['prior_sha256']=hashlib.sha256(prior).hexdigest()
+        resources['candidate_sha256']=hashlib.sha256(candidate).hexdigest()
+        resources['digest']=self.fe._web_ingress_digest(resources)
+        record=dict(schema_version=3,previous=prior,candidate=candidate,
+            previous_sha256=resources['prior_sha256'],candidate_sha256=resources['candidate_sha256'],
+            previous_reviews=[review],current_reviews=[review],previous_web_review=None,
+            current_web_review=web,retired_web_reviews=[],resource_record=resources,
+            resource_phase='APPLYING',termination_identity=None)
+        return record,resources
+
+    def test_reboot_web_absence_requires_boot_change_and_no_recreated_path(self):
+        import io
+        record,resources=self._reboot_web_record_fixture()
+        boot='22222222-2222-2222-2222-222222222222'
+        with mock.patch.object(mcp_tls,'_native_boot_id',return_value=boot), \
+                mock.patch.object(Path,'resolve',autospec=True,side_effect=lambda p,**kw:p), \
+                mock.patch.object(Path,'lstat',side_effect=FileNotFoundError), \
+                mock.patch('builtins.open',return_value=io.StringIO('')) as table:
+            self.assertTrue(mcp_tls._installed_reboot_resources_absent(resources))
+            table.assert_called_once_with('/proc/net/unix',encoding='ascii')
+        with mock.patch.object(mcp_tls,'_native_boot_id',return_value=resources['boot_id']), \
+                mock.patch.object(Path,'lstat') as lookup:
+            self.assertFalse(mcp_tls._installed_reboot_resources_absent(resources))
+            lookup.assert_not_called()
+            legacy=dict(resources)
+            legacy.pop('boot_id'); legacy.pop('digest')
+            legacy['digest']=self.fe._web_ingress_digest(legacy)
+            self.assertFalse(mcp_tls._installed_reboot_resources_absent(legacy))
+        with mock.patch.object(mcp_tls,'_native_boot_id',return_value=boot), \
+                mock.patch.object(Path,'resolve',autospec=True,side_effect=lambda p,**kw:p), \
+                mock.patch.object(Path,'lstat',return_value=mock.Mock()):
+            self.assertFalse(mcp_tls._installed_reboot_resources_absent(resources))
+        path=next(iter(resources['sockets']))
+        with mock.patch.object(mcp_tls,'_native_boot_id',return_value=boot), \
+                mock.patch.object(Path,'resolve',autospec=True,side_effect=lambda p,**kw:p), \
+                mock.patch.object(Path,'lstat',side_effect=FileNotFoundError), \
+                mock.patch('builtins.open',return_value=io.StringIO('0 0 0 0 0001 0 999 '+path+'\n')):
+            self.assertFalse(mcp_tls._installed_reboot_resources_absent(resources))
+
+    def test_reboot_plan_keeps_bound_journal_across_interruption(self):
+        import base64
+        record,resources=self._reboot_web_record_fixture()
+        target=b'canonical ordinary frontend'
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(mcp_tls,'_installed_reboot_resources_absent',return_value=True), \
+                mock.patch.object(mcp_tls,'_private_relay_frontend_journal_path',
+                                  return_value=Path(tmp)/'journal.json'), \
+                mock.patch.object(mcp_tls,'_read_web_resource_record',return_value=resources):
+            for observed in (record['previous'],record['candidate']):
+                journal=mcp_tls._plan_installed_reboot_web_retirement(observed,target,record,resources)
+                mcp_tls._store_private_relay_frontend_journal(Path('/'),journal)
+                persisted=mcp_tls._read_private_relay_frontend_journal(Path('/'))
+                self.assertEqual(persisted['previous'],observed)
+                self.assertEqual(persisted['candidate'],target)
+                self.assertEqual(persisted['resource_record'],resources)
+                self.assertEqual(persisted['resource_phase'],'RETIRING')
+                self.assertEqual(persisted['retired_web_reviews'],[record['current_web_review']])
+                again=mcp_tls._plan_installed_reboot_web_retirement(target,target,persisted,resources)
+                self.assertEqual(base64.b64decode(again['candidate']),target)
+                self.assertEqual(again['resource_record'],resources)
+            with self.assertRaisesRegex(ValueError,'changed independently'):
+                mcp_tls._plan_installed_reboot_web_retirement(b'foreign',target,record,resources)
+            with self.assertRaisesRegex(ValueError,'not clean'):
+                mcp_tls._plan_installed_reboot_web_retirement(record['candidate'],record['candidate'],record,resources)
+            with self.assertRaisesRegex(ValueError,'exact bound journal'):
+                mcp_tls._plan_installed_reboot_web_retirement(record['candidate'],target,record,None)
+
+    def test_reboot_prestart_persists_recovery_before_replace_and_retries(self):
+        import base64
+        from contextlib import nullcontext
+        record,resources=self._reboot_web_record_fixture()
+        canonical='canonical ordinary frontend'
+        original_write=mcp_tls._write_private_relay_frontend_file
+        original_read=Path.read_bytes
+        original_resolve=Path.resolve
+        config=Path('/etc/drlink/config.json')
+        db=Path('/var/lib/drlink/drlink.db')
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/'frontend.conf'
+            journal=Path(tmp)/'journal.json'
+            path.write_bytes(record['candidate'])
+            disk={**record,'previous':base64.b64encode(record['previous']).decode(),
+                  'candidate':base64.b64encode(record['candidate']).decode()}
+            original_write(journal,json.dumps(disk).encode())
+            def read(p):
+                return b'canonical cfg' if p==config else original_read(p)
+            def resolve(p,*args,**kwargs):
+                return db if p==db else original_resolve(p,*args,**kwargs)
+            with mock.patch.object(mcp_tls.NativeSystemdFrontendIdentity,'CONFIG',path), \
+                    mock.patch.object(mcp_tls,'_installed_frontend_prestart_identity',return_value=('fixture',)), \
+                    mock.patch('frp_control_locks.acquire_maintenance_locks',return_value=nullcontext()), \
+                    mock.patch.object(mcp_tls,'_private_relay_frontend_journal_path',return_value=journal), \
+                    mock.patch.object(mcp_tls,'_read_web_resource_record',return_value=resources), \
+                    mock.patch.object(mcp_tls,'_installed_reboot_resources_absent',return_value=True), \
+                    mock.patch.object(Path,'read_bytes',autospec=True,side_effect=read), \
+                    mock.patch.object(Path,'resolve',autospec=True,side_effect=resolve), \
+                    mock.patch('frp_server_config.load_config',return_value={
+                        'registry_file':'/var/lib/drlink/runtime/client-inventory.json','deployment_mode':'single443'}), \
+                    mock.patch('drlink_control_db.db_path',return_value=db), \
+                    mock.patch('drlink_control_plane.ControlPlane') as plane, \
+                    mock.patch.object(self.fe,'_recover_web_relay_leases_locked') as quarantine, \
+                    mock.patch.object(mcp_tls,'_render_current_frontend_config',return_value=(canonical,443)), \
+                    mock.patch.object(mcp_tls,'_validate_frontend_candidate'), \
+                    mock.patch.object(mcp_tls,'_clear_private_relay_frontend_journal') as clear:
+                def interrupt(p,raw):
+                    if p==path:
+                        self.assertTrue(quarantine.called)
+                        self.assertEqual(mcp_tls._read_private_relay_frontend_journal(Path('/'))['resource_phase'],'RETIRING')
+                        raise SystemExit(137)
+                    return original_write(p,raw)
+                with mock.patch.object(mcp_tls,'_write_private_relay_frontend_file',side_effect=interrupt):
+                    with self.assertRaises(SystemExit):
+                        mcp_tls.prepare_installed_reboot_web_frontend()
+                self.assertEqual(path.read_bytes(),record['candidate'])
+                self.assertEqual(mcp_tls._read_private_relay_frontend_journal(Path('/'))['resource_record'],resources)
+                self.assertEqual(mcp_tls.prepare_installed_reboot_web_frontend()['state'],'PREPARED_RETIREMENT')
+                self.assertEqual(path.read_bytes(),canonical.encode())
+                self.assertEqual(mcp_tls.prepare_installed_reboot_web_frontend()['activation'],'NOT_ACTIVE')
+                self.assertEqual(quarantine.call_count,3)
+                self.assertEqual(plane.return_value.close.call_count,3)
+                clear.assert_not_called()
+                self.assertTrue(journal.exists())
+
+    def test_frontend_prestart_refuses_wrong_process_and_live_master(self):
+        cls=mcp_tls.NativeSystemdFrontendIdentity
+        values={'Id':cls.UNIT,'ActiveState':'activating','SubState':'start-pre',
+            'Type':'simple','MainPID':'0','ControlPID':'123','InvocationID':'a'*32,
+            'ControlGroup':'/system.slice/'+cls.UNIT}
+        def result():
+            return mock.Mock(stdout='\n'.join(k+'='+v for k,v in values.items()))
+        with mock.patch.object(mcp_tls.os,'geteuid',return_value=0), \
+                mock.patch.object(mcp_tls.os,'getpid',return_value=123), \
+                mock.patch('drlink_frpc_supervisor.process_start',return_value='456'), \
+                mock.patch.object(cls,'_root_master',return_value=True), \
+                mock.patch.object(cls,'_cgroup_matches',return_value=True), \
+                mock.patch.object(cls,'_installed_files',return_value=(1,2)), \
+                mock.patch.object(mcp_tls,'_native_boot_id',return_value='fixture-boot'), \
+                mock.patch.object(mcp_tls.subprocess,'run',side_effect=lambda *a,**kw:result()):
+            self.assertEqual(mcp_tls._installed_frontend_prestart_identity(),(123,'456','a'*32,'fixture-boot',(1,2)))
+            for name,bad in (('MainPID','124'),('ControlPID','124'),('SubState','running'),
+                             ('ActiveState','active'),('ControlGroup','/user.slice')):
+                old=values[name]; values[name]=bad
+                with self.subTest(name=name),self.assertRaisesRegex(ValueError,'canonical prestart'):
+                    mcp_tls._installed_frontend_prestart_identity()
+                values[name]=old
+
+    def test_reboot_retiring_owner_never_adopts_prior_inode(self):
+        record,resources=self._reboot_web_record_fixture()
+        record['resource_phase']='RETIRING'
+        with mock.patch.object(mcp_tls,'_installed_reboot_resources_absent',return_value=True), \
+                mock.patch.object(mcp_tls,'_installed_control_transaction_owner') as service, \
+                mock.patch.object(mcp_tls,'_installed_web_resource_owner') as live:
+            mcp_tls._require_installed_web_transaction(self.generation,record,resources)
+            live.assert_not_called()
+            service.assert_called_once()
+            record['resource_phase']='APPLYING'
+            mcp_tls._require_installed_web_transaction(self.generation,record,resources)
+            live.assert_called_once_with(Path('/'),resources,self.generation)
 
     def test_installed_web_transaction_binds_exact_journal_and_stage(self):
         peer,stage=self._installed_web_peer_fixture()

@@ -1519,15 +1519,22 @@ def recover_web_relay_leases(plane,allocator):
     if plane.conn.in_transaction:
         raise ValueError('relay recovery requires independent transaction')
     with allocator.registry_lock():
-        def writer():
-            records,_=_web_relay_leases_locked(plane)
-            retired=[]
-            for lease in records.values():
-                lease={**lease,'phase':'RETIRING'}
-                _web_relay_store_lease(plane,lease)
-                retired.append(lease)
-            return retired
-        return plane.operate('web-relay-recover','Quarantined recovered private relay leases',writer)
+        return _recover_web_relay_leases_locked(plane)
+
+
+def _recover_web_relay_leases_locked(plane):
+    """The caller owns the canonical registry lock; never release a port."""
+    if plane.conn.in_transaction:
+        raise ValueError('relay recovery requires independent transaction')
+    def writer():
+        records,_=_web_relay_leases_locked(plane)
+        retired=[]
+        for lease in records.values():
+            lease={**lease,'phase':'RETIRING'}
+            _web_relay_store_lease(plane,lease)
+            retired.append(lease)
+        return retired
+    return plane.operate('web-relay-recover','Quarantined recovered private relay leases',writer)
 
 
 
@@ -2461,6 +2468,7 @@ class NativeWebIngressResources:
         assert_pending_web_ingress_plan_current(plane,plan)
         self.root=root
         self.installed_generation=installed_generation
+        self.boot_id=tls._native_boot_id() if root==Path('/') else None
         self.directory=directory
         self.directory_identity=(info.st_dev,info.st_ino)
         self.uid=worker_uid
@@ -2497,7 +2505,7 @@ class NativeWebIngressResources:
         self._complete_creation(self.material_dir.parent)
 
     def _record(self):
-        return {'schema_version':1,'transaction_id':self.transaction_id,
+        result={'schema_version':1,'transaction_id':self.transaction_id,
             'plan_digest':self.plan['digest'],'prior_sha256':self.prior_sha256,
             'candidate_sha256':self.candidate_sha256,
             'phase':'STAGED' if self.candidate_sha256 is not None else 'STAGING',
@@ -2506,6 +2514,9 @@ class NativeWebIngressResources:
             'material_identity':list(self.material_identity) if self.material_identity is not None else None,
             'worker_uid':self.uid,'files':{str(k):list(v) for k,v in self.files.items()},
             'sockets':{str(k):list(v) for k,v in self.socket_paths.items()},'pending':self.pending}
+        if self.root==Path('/'):
+            result['boot_id']=self.boot_id
+        return result
 
     def _persist(self):
         import drlink_mcp_tls as tls
