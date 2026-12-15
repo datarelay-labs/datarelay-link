@@ -371,6 +371,16 @@ class ScopeTests(unittest.TestCase):
                         self.assertIn("proxy_ssl_verify on;",rendered)
                         self.assertEqual(manifest["origin_trust_sha256"][receipt["id"]],first["sha256"])
                         self.assertEqual(manifest["state"],"NOT_ACTIVE")
+                        native=frontend.render_web_ingress_candidate(plan,relay_bindings=bindings,
+                            origin_trust_files={receipt["id"]:str(Path(directory.name)/(
+                                "trust-"+__import__("hashlib").sha256(receipt["id"].encode()).hexdigest()+".pem"))},
+                            http_port=18080,https_port=18443,tls_internal_port=16443,
+                            stream_module_path=str(module),pid_path=str(root/"candidate.pid"),
+                            temp_root=str(root/"nginx"),native_socket_dir=root/"source")
+                        self.assertIn("proxy_pass http://unix:",native)
+                        self.assertIn("proxy_set_header X-Real-IP $remote_addr;",native)
+                        self.assertNotIn("proxy_ssl_verify",native)
+
                     finally:
                         directory.cleanup()
                     for ref in ("../outside","none","/absolute"):
@@ -390,6 +400,88 @@ class ScopeTests(unittest.TestCase):
                     self.assertFalse(tls.active_dir(root).exists())
                 finally:
                     plane.close()
+
+    def test_native_origin_tls_relay_verified_and_denied(self):
+        import socket
+        import ssl
+        import threading
+        import frp_frontend as frontend
+        import frp_egress_control as policy
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            cert,key,chain=self.material(("backend.internal",))
+            paths=[root/name for name in ("leaf.pem","key.pem","ca.pem")]
+            for path,data in zip(paths,(cert,key,chain)):
+                path.write_bytes(data)
+                path.chmod(0o600)
+            trust=tls.stage_remote_service_origin_trust(root,reference="private-origin",ca_path=paths[2])
+            route=dict(state="REVIEWED_INTENT",application="https",tls_mode="server",
+                origin_tls_name="backend.internal",origin_trust="SERVER_MANAGED",
+                origin_trust_ref="private-origin",origin_trust_sha256=trust["sha256"])
+            server_context=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            server_context.load_cert_chain(str(paths[0]),str(paths[1]))
+            request=b"GET / HTTP/1.1\r\nHost: backend.internal\r\nConnection: close\r\n\r\n"
+            response=b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"
+            for name,allowed,expected in (("backend.internal",True,policy.AUDIT_UPSTREAM_CLOSED),
+                    ("wrong.internal",True,policy.AUDIT_RELAY_FAILURE),
+                    ("backend.internal",False,policy.AUDIT_POLICY_REVOKED)):
+                with self.subTest(name=name,allowed=allowed):
+                    context,hostname=frontend.native_origin_tls_context(root,dict(route,origin_tls_name=name))
+                    self.assertEqual(context.verify_mode,ssl.CERT_REQUIRED)
+                    self.assertTrue(context.check_hostname)
+                    received=[]
+                    outcomes=[]
+                    client,ingress=socket.socketpair()
+                    upstream,origin=socket.socketpair()
+                    with client,ingress,upstream,origin:
+                        client.settimeout(8)
+                        origin.settimeout(8)
+                        def serve():
+                            try:
+                                with server_context.wrap_socket(origin,server_side=True) as secured:
+                                    data=b""
+                                    while b"\r\n\r\n" not in data:
+                                        chunk=secured.recv(4096)
+                                        if not chunk:
+                                            break
+                                        data+=chunk
+                                    if data:
+                                        received.append(data)
+                                        secured.sendall(response)
+                                        try:
+                                            secured.unwrap().close()
+                                        except OSError:
+                                            pass
+                            except (OSError,ssl.SSLError):
+                                pass
+                        def relay():
+                            outcomes.append(frontend.relay_verified_https_origin(ingress,upstream,
+                                context=context,hostname=hostname,authorize_fn=lambda:allowed,idle_timeout=5))
+                        server=threading.Thread(target=serve,daemon=True)
+                        worker=threading.Thread(target=relay,daemon=True)
+                        client.sendall(request)
+                        server.start()
+                        worker.start()
+                        output=b""
+                        try:
+                            while True:
+                                data=client.recv(4096)
+                                if not data:
+                                    break
+                                output+=data
+                        except ConnectionResetError:
+                            pass
+                        worker.join(8)
+                        server.join(8)
+                        self.assertFalse(worker.is_alive())
+                        self.assertFalse(server.is_alive())
+                        self.assertEqual(outcomes,[expected])
+                        self.assertEqual(received,[request] if expected==policy.AUDIT_UPSTREAM_CLOSED else [])
+                        self.assertEqual(output,response if expected==policy.AUDIT_UPSTREAM_CLOSED else b"")
+            with self.assertRaises(ValueError):
+                frontend.native_origin_tls_context(root,dict(route,origin_trust_sha256="missing"))
+            with self.assertRaises(ValueError):
+                frontend.native_origin_tls_context(root,dict(route,origin_trust="CANDIDATE_MATERIAL_REQUIRED"))
 
     def test_public_dispatch_and_read_only_status(self):
         from drlink_control_cli import dispatch, _public_command_is_read_only

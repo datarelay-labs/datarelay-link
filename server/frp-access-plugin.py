@@ -1011,7 +1011,14 @@ class PrivateWebRelaySupervisor:
                     or frontend_peer.generation.base!=Path(self._plane.root).resolve()
                     or not self._authority_current(lane)):
                 raise ValueError("isolated frontend ingress authority unavailable")
-            plan=frontend.plan_pending_web_ingress(self._plane)
+            plane,error,_=self._cache.open_isolated()
+            try:
+                if error is not None or plane is None or Path(plane.root or "/").resolve()!=Path(self._plane.root).resolve():
+                    raise ValueError("isolated frontend plan unavailable")
+                plan=frontend.plan_pending_web_ingress(plane)
+            finally:
+                if plane is not None:
+                    self._cache.release_isolated(plane,False)
             if plan["digest"]!=frontend_peer.plan_digest:
                 raise ValueError("frontend ingress plan no longer current")
             candidates=[r for r in plan["routes"] if r.get("proxy_name")==proxy_name
@@ -1021,13 +1028,16 @@ class PrivateWebRelaySupervisor:
                 raise ValueError("frontend ingress route no longer reviewed")
             route=candidates[0]
             expected=("TLS_PASSTHROUGH" if route["tls_mode"]=="passthrough" else
-                      "HTTP" if route["application"]=="http" else None)
+                      "HTTP" if route["application"] in ("http","https") else None)
             if mode!=expected or expected is None:
                 raise ValueError("frontend ingress protocol mismatch")
+            tls_origin=(route if expected=="HTTP" and route["application"]=="https" else None)
         accepted=bindings.accept_frontend(listener,proxy_name,frontend_peer=frontend_peer,mode=mode)
-        return self._relay_admitted_ingress(lane,bindings,accepted)
+        return self._relay_admitted_ingress(lane,bindings,accepted,
+            frontend_peer=frontend_peer,tls_origin=tls_origin,
+            idle_timeout=plan["topology"]["idle_timeout_seconds"])
 
-    def _relay_admitted_ingress(self,lane,bindings,accepted):
+    def _relay_admitted_ingress(self,lane,bindings,accepted,*,frontend_peer=None,tls_origin=None,idle_timeout=None):
         import frp_frontend as frontend
         import frp_egress_runtime as runtime
         key,ingress,upstream=accepted
@@ -1037,9 +1047,19 @@ class PrivateWebRelaySupervisor:
             # Reuse the existing bounded transport (native implementation
             # when selected); not the Egress policy evaluator. The canonical
             # Remote Access decision was made above by the native callback.
-            outcome=runtime.relay_bidirectional(ingress,upstream,
-                authorize_fn=lambda:self._authority_current(lane),
-                idle_timeout=frontend.DEFAULT_REMOTE_SERVICE_IDLE_TIMEOUT_SECONDS)
+            def authorized():
+                return (self._authority_current(lane) and
+                        (frontend_peer is None or frontend_peer.current()))
+            if not authorized():
+                return {"state":"DENIED","activation":"NOT_ACTIVE"}
+            timeout=idle_timeout if idle_timeout is not None else frontend.DEFAULT_REMOTE_SERVICE_IDLE_TIMEOUT_SECONDS
+            if tls_origin is not None:
+                context,hostname=frontend.native_origin_tls_context(self._plane.root,tls_origin)
+                outcome=frontend.relay_verified_https_origin(ingress,upstream,
+                    context=context,hostname=hostname,authorize_fn=authorized,idle_timeout=timeout)
+            else:
+                outcome=runtime.relay_bidirectional(ingress,upstream,
+                    authorize_fn=authorized,idle_timeout=timeout)
             return {"state":"CLOSED","outcome":outcome,"activation":"NOT_ACTIVE"}
         finally:
             bindings.close_connection(key,ingress,upstream)

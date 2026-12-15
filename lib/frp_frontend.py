@@ -409,8 +409,11 @@ def render_web_ingress_candidate(plan, *, relay_bindings, certificate_files=None
         native_socket_dir=_candidate_path(str(native_socket_dir),'native ingress directory')
         # This renderer remains a fixture candidate. The runtime separately
         # verifies the dedicated worker directory and exact generation.
-        if any(r['application']=='https' and r['tls_mode']!='passthrough' for r in selected):
-            raise ValueError('native HTTPS origin transport not yet qualified')
+        if any(r['application']=='https' and r['tls_mode']!='passthrough'
+               and (r.get('origin_trust')!='SERVER_MANAGED'
+                    or not r.get('origin_trust_ref')
+                    or not r.get('origin_trust_sha256')) for r in selected):
+            raise ValueError('native HTTPS origin requires reviewed Server-managed trust')
         tls_socket=_candidate_path(str(Path(native_socket_dir)/'web-tls.sock'),'native TLS termination socket')
         if len(os.fsencode(tls_socket))>100:
             raise ValueError('native TLS termination socket path too long')
@@ -469,11 +472,15 @@ def render_web_ingress_candidate(plan, *, relay_bindings, certificate_files=None
                 if view['sha256']!=route.get('origin_trust_sha256'):
                     raise ValueError('candidate named origin trust does not match reviewed fingerprint')
             tls_name = origin['origin_tls_name']
-            origin_tls = ('            proxy_ssl_server_name on;\n'
-                          '            proxy_ssl_name %s;\n'
-                          '            proxy_ssl_verify on;\n'
-                          '            proxy_ssl_trusted_certificate %s;\n'
-                          '            proxy_ssl_verify_depth 5;\n' % (tls_name,trust))
+            if not native:
+                origin_tls = ('            proxy_ssl_server_name on;\n'
+                              '            proxy_ssl_name %s;\n'
+                              '            proxy_ssl_verify on;\n'
+                              '            proxy_ssl_trusted_certificate %s;\n'
+                              '            proxy_ssl_verify_depth 5;\n' % (tls_name,trust))
+            # Native Unix transport carries HTTP and the trusted source
+            # header to the admission broker. Only that broker initiates
+            # verified origin TLS after the canonical policy decision.
         elif app != 'http':
             raise ValueError('invalid candidate origin application')
         blocks.append('''
@@ -503,7 +510,7 @@ def render_web_ingress_candidate(plan, *, relay_bindings, certificate_files=None
         }
     }
 ''' % {'listen':listen,'host':hostname,'host_regex':re.escape(hostname),'cert':cert_config,
-       'application':app,'endpoint':endpoint+(':' if native else ''),'scheme':scheme,'origin_tls':origin_tls,'idle':idle,
+       'application':'http' if native else app,'endpoint':endpoint+(':' if native else ''),'scheme':scheme,'origin_tls':origin_tls,'idle':idle,
        'http_v6':http_v6 if scheme=='http' else '',
        'proxy_bind':'' if native else '            proxy_bind $remote_addr;',
        'source_restore':('        set_real_ip_from unix:;\n        real_ip_header proxy_protocol;\n' if native and scheme=='https' else ''),
@@ -2062,8 +2069,9 @@ def _read_native_ingress_source(connection,mode):
     """Source framing only after exact Unix peer authentication.
 
     Strip the stream PROXY v1 envelope; HTTP uses the worker-generated
-    X-Real-IP header, read without consuming request bytes. No HTTPS-origin
-    HTTP proxy or upstream connection pool is eligible for this adapter.
+    X-Real-IP header, read without consuming request bytes. HTTPS-origin
+    routes use the same framing, then a separate verified TLS transport.
+    No upstream connection pool is eligible for this adapter.
     """
     import socket
     import time
@@ -2126,6 +2134,177 @@ def _read_native_ingress_source(connection,mode):
         return str(source)
     finally:
         connection.settimeout(previous)
+
+
+def native_origin_tls_context(root, route):
+    """Build exact reviewed origin trust, not a public/system-CA fallback."""
+    import ssl
+    import drlink_mcp_tls as tls
+    from frp_hostname import normalize_web_origin_fields
+    if (not root or Path(root).resolve()==Path('/')
+            or route.get('state')!='REVIEWED_INTENT'
+            or route.get('application')!='https'
+            or route.get('tls_mode')=='passthrough'
+            or route.get('origin_trust')!='SERVER_MANAGED'
+            or not isinstance(route.get('origin_trust_sha256'),str)
+            or not re.fullmatch(r'[0-9a-f]{64}',route['origin_trust_sha256'])):
+        raise ValueError('native HTTPS origin review unavailable')
+    fields=normalize_web_origin_fields({
+        'origin_tls_name':route.get('origin_tls_name'),
+        'origin_trust_ref':route.get('origin_trust_ref')},
+        application='https',tls_mode=route.get('tls_mode'))
+    if set(fields)!={'origin_tls_name','origin_trust_ref'}:
+        raise ValueError('native HTTPS origin identity unavailable')
+    raw,_=tls._read_reviewed_origin_trust(root,fields['origin_trust_ref'],
+                                         expected_sha256=route['origin_trust_sha256'])
+    context=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version=ssl.TLSVersion.TLSv1_2
+    context.check_hostname=True
+    context.verify_mode=ssl.CERT_REQUIRED
+    if hasattr(context,'hostname_checks_common_name'):
+        context.hostname_checks_common_name=False
+    context.load_verify_locations(cadata=raw.decode('ascii'))
+    context.set_alpn_protocols(['http/1.1'])
+    return context,fields['origin_tls_name']
+
+
+def relay_verified_https_origin(ingress, upstream, *, context, hostname,
+                                authorize_fn, idle_timeout):
+    """Explicit TLS-aware transport for an already admitted HTTP stream.
+
+    No TLS socket is passed to the raw-FD relay. asyncio owns only the two
+    exact connected sockets, performs the authenticated TLS handshake, then
+    copies bounded chunks with backpressure and independent revocation/idle
+    checks. No DNS lookup, extra connection, pool, or plaintext fallback.
+    """
+    import asyncio
+    import ssl
+    import time
+    import frp_egress_runtime as runtime
+    from frp_egress_control import (AUDIT_UPSTREAM_CLOSED,
+        AUDIT_POLICY_REVOKED,AUDIT_IDLE_TIMEOUT,AUDIT_RELAY_FAILURE)
+    if (not isinstance(context,ssl.SSLContext) or not context.check_hostname
+            or context.verify_mode!=ssl.CERT_REQUIRED
+            or context.minimum_version<ssl.TLSVersion.TLSv1_2
+            or not isinstance(hostname,str) or not hostname
+            or not callable(authorize_fn)
+            or not isinstance(idle_timeout,(int,float)) or not 0<idle_timeout<=86400):
+        raise ValueError('verified origin TLS transport requires strict admission')
+
+    async def run():
+        writers=[]
+        tasks=set()
+        outcome=AUDIT_RELAY_FAILURE
+        last_activity=time.monotonic()
+
+        def allowed():
+            try:
+                return authorize_fn() is True
+            except Exception:
+                return False
+
+        async def copy(reader,writer):
+            nonlocal last_activity
+            while True:
+                data=await reader.read(runtime.RELAY_BUF)
+                if not data:
+                    return
+                writer.write(data)
+                await writer.drain()
+                last_activity=time.monotonic()
+
+        async def monitor():
+            while True:
+                if not allowed():
+                    return AUDIT_POLICY_REVOKED
+                if time.monotonic()-last_activity>=idle_timeout:
+                    return AUDIT_IDLE_TIMEOUT
+                await asyncio.sleep(min(runtime.SESSION_REVALIDATE_INTERVAL,idle_timeout))
+
+        try:
+            if not allowed():
+                return AUDIT_POLICY_REVOKED
+            upstream.setblocking(False)
+            # A deadline bounds the handshake; there is no application data
+            # until verification succeeds and authority is checked again.
+            upstream_reader,upstream_writer=await asyncio.wait_for(
+                asyncio.open_connection(sock=upstream,ssl=context,server_hostname=hostname,
+                                        ssl_handshake_timeout=5.0,limit=runtime.RELAY_BUF),5.0)
+            writers.append(upstream_writer)
+            if not allowed():
+                return AUDIT_POLICY_REVOKED
+            ssl_object=upstream_writer.get_extra_info('ssl_object')
+            if (ssl_object is None or ssl_object.selected_alpn_protocol() not in (None,'http/1.1')
+                    or not any(kind=='DNS' for kind,_ in ssl_object.getpeercert().get('subjectAltName',()))):
+                return AUDIT_RELAY_FAILURE
+            ingress.setblocking(False)
+            ingress_reader,ingress_writer=await asyncio.open_connection(
+                sock=ingress,limit=runtime.RELAY_BUF)
+            writers.append(ingress_writer)
+            for writer in writers:
+                writer.transport.set_write_buffer_limits(high=runtime.RELAY_MAX_BUFFER,
+                                                         low=runtime.RELAY_BUF)
+            if not allowed():
+                return AUDIT_POLICY_REVOKED
+            last_activity=time.monotonic()
+            request=asyncio.ensure_future(copy(ingress_reader,upstream_writer))
+            response=asyncio.ensure_future(copy(upstream_reader,ingress_writer))
+            watch=asyncio.ensure_future(monitor())
+            tasks={request,response,watch}
+            while tasks:
+                done,_=await asyncio.wait(tasks,return_when=asyncio.FIRST_COMPLETED)
+                if watch in done:
+                    outcome=watch.result()
+                    return outcome
+                if response in done:
+                    response.result()
+                    if not allowed():
+                        return AUDIT_POLICY_REVOKED
+                    if not request.done():
+                        request.cancel()
+                    # drain() alone only reaches the low water mark. Close
+                    # the plaintext response stream gracefully so the final
+                    # buffered bytes are not discarded; keep the monitor
+                    # active and impose a finite close deadline.
+                    ingress_writer.close()
+                    closing=asyncio.ensure_future(ingress_writer.wait_closed())
+                    tasks.add(closing)
+                    finished,_=await asyncio.wait({closing,watch},timeout=5.0,
+                                                  return_when=asyncio.FIRST_COMPLETED)
+                    if watch in finished:
+                        return watch.result()
+                    if closing not in finished:
+                        return AUDIT_RELAY_FAILURE
+                    closing.result()
+                    return AUDIT_UPSTREAM_CLOSED
+                if request in done:
+                    request.result()
+                    # TLS transports cannot safely half-close the raw FD.
+                    # HTTP framing completes the request; await the response
+                    # or the bounded idle/revocation monitor.
+                    tasks.remove(request)
+            return outcome
+        except (OSError,ValueError,asyncio.TimeoutError):
+            return AUDIT_RELAY_FAILURE
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks,return_exceptions=True)
+            # Abort instead of flushing queued application bytes after
+            # revocation or an uncertain TLS/transport failure.
+            for writer in writers:
+                writer.transport.abort()
+            for conn in (ingress,upstream):
+                conn.close()
+
+    try:
+        return asyncio.run(run())
+    finally:
+        # Includes loop-creation/handshake errors before writer ownership.
+        ingress.close()
+        upstream.close()
 
 
 class NativeWebIngressSourceBindings:
