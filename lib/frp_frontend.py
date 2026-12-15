@@ -301,6 +301,7 @@ def plan_pending_web_ingress(plane, *, records=_UNREAD_WEB_INGRESS_CERTS):
         epoch_row = plane.conn.execute("SELECT epoch FROM server_epoch WHERE id=1").fetchone()
         if not epoch_row or not epoch_row[0]:
             raise ValueError('Server epoch unavailable for web ingress review')
+        epoch = epoch_row[0]
         revision = plane.current_revision()
         cfg = server_config.load_config(Path(plane.root or '/') / 'etc/drlink/config.json')
         reserved = web_ingress_reserved_hosts(plane,config=cfg)
@@ -2596,13 +2597,16 @@ class NativeWebIngressResources:
         assert_pending_web_ingress_plan_current(plane,self.plan)
 
     def review(self,plane):
-        from copy import deepcopy
         if Path(plane.root or '/').resolve()!=self.root:
             raise ValueError('web resource control plane changed')
+        assert_pending_web_ingress_plan_current(plane,self.plan)
+        return self._review_owned_resources()
+
+    def _review_owned_resources(self):
+        from copy import deepcopy
         self.assert_record_current()
         if self.pending is not None:
             raise ValueError('web resource creation remains uncertain')
-        assert_pending_web_ingress_plan_current(plane,self.plan)
         if not self._directory_current() or not self._material_current():
             raise ValueError('web resource directory changed')
         for path,(dev,ino,digest) in self.files.items():
@@ -2616,6 +2620,7 @@ class NativeWebIngressResources:
         # Re-use the exact kernel/filesystem listener verification.
         checker=NativeWebIngressFrontendPeer.__new__(NativeWebIngressFrontendPeer)
         checker.uid=self.uid
+        checker.installed_resources=self if self.root==Path('/') else None
         for rid,listener in self.listeners.items():
             path=native_ingress_socket_path(self.directory,{'publication_id':rid})
             identity=checker._listener_identity(listener,path)
@@ -2627,6 +2632,22 @@ class NativeWebIngressResources:
         if self.destinations is not None:
             result['destinations']=self.destinations
         return deepcopy(result)
+
+    def assert_installed_render_input(self,topology,web):
+        # Only this resource owner supplies the reviewed paths and receipts.
+        import drlink_mcp_tls as tls
+        if (self.root!=Path('/') or type(self.installed_generation) is not tls.NativeInstalledRelayFrontendGeneration
+                or self.installed_generation.topology is not topology
+                or self.transferred or self._review_owned_resources()!=web):
+            raise ValueError('installed Web render input differs from owned resources')
+        material_paths=set(web['origin_trust_files'].values())
+        for files in web['certificate_files'].values():
+            if not isinstance(files,dict) or set(files)!={'certificate','private_key'}:
+                raise ValueError('installed Web certificate paths unavailable')
+            material_paths.update(files.values())
+        if material_paths!={str(path) for path in self.files}:
+            raise ValueError('installed Web material paths differ from receipted files')
+        return True
 
     def prepare_peer(self,generation,digest):
         if self.root==Path('/') and generation is not self.installed_generation:
@@ -4296,6 +4317,7 @@ def render_nginx_conf(
     isolated_source_worker=None,
     installed_source_topology=None,
     reviewed_web_ingress=None,
+    installed_web_resources=None,
     stream_module_path='',
     sni_http_port=DEFAULT_SNI_HTTP_PORT,
     service_idle_timeout_seconds=DEFAULT_REMOTE_SERVICE_IDLE_TIMEOUT_SECONDS,
@@ -4367,17 +4389,26 @@ def render_nginx_conf(
     web_stream=[]
     web_http=''
     web_tls_socket=None
+    installed_web=installed_web_resources is not None
+    if installed_web and (
+            type(installed_web_resources) is not NativeWebIngressResources
+            or external_root is None or Path(external_root).resolve()!=Path('/')
+            or type(installed_source_topology) is not InstalledNativeSourceTopology
+            or reviewed_web_ingress is None):
+        raise ValueError('installed Web render requires exact resource and topology owner')
     if reviewed_web_ingress is not None and (
-            external_root is None or Path(external_root).resolve()==Path('/')
-            or not relay_control_reviews or not isolated_source_socket_dir
-            or not isolated_source_worker or service_sni_routes or external):
-        raise ValueError('reviewed web ingress requires isolated shared source topology')
+            external_root is None or not relay_control_reviews or service_sni_routes or external
+            or (not installed_web and (Path(external_root).resolve()==Path('/')
+                or not isolated_source_socket_dir or not isolated_source_worker))):
+        raise ValueError('reviewed web ingress requires exact shared source topology')
+    if installed_web:
+        installed_web_resources.assert_installed_render_input(installed_source_topology,reviewed_web_ingress)
     if installed_source_topology is not None:
         # This internal typed input cannot be selected by ordinary config,
         # CLI or a request. Existing installed web/activation gates remain.
         if (type(installed_source_topology) is not InstalledNativeSourceTopology
                 or external_root is None or Path(external_root).resolve()!=Path('/')
-                or not relay_control_reviews or reviewed_web_ingress is not None
+                or not relay_control_reviews or (reviewed_web_ingress is not None and not installed_web)
                 or service_sni_routes or external
                 or isolated_source_socket_dir is not None or isolated_source_worker is not None
                 or not installed_source_topology.current()):
@@ -4475,11 +4506,12 @@ def render_nginx_conf(
             if not isinstance(files,dict):
                 raise ValueError('invalid shared web certificate material')
             material.extend(files.values())
+        material_root=installed_web_resources.material_dir if installed_web else root
         for value in material:
             path=Path(value)
             if (not path.is_absolute() or path.resolve(strict=True)!=path
-                    or root not in path.parents or not path.is_file()):
-                raise ValueError('shared web material must belong to isolated fixture')
+                    or material_root not in path.parents or not path.is_file()):
+                raise ValueError('shared web material must belong to exact owned workspace')
         listen='unix:'+web_tls_socket+' ssl proxy_protocol'
         # Keep the legacy loopback listeners. Add only explicit fixture
         # destinations, never an extra IPv4 wildcard or dual-stack wildcard.
@@ -4675,6 +4707,8 @@ stream {
     # prefix/exact locations; quoting still keeps the config unambiguous.
     # Allocator endpoints are an anchored allowlist so arbitrary paths are not
     # proxied to localhost services. Exact '=' locations outrank this regex.
+    if installed_web:
+        installed_web_resources.assert_installed_render_input(installed_source_topology,reviewed_web_ingress)
     return '''\
 %s\
 pid %s;

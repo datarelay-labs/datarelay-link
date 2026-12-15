@@ -784,7 +784,7 @@ class HsiServiceHostnames(unittest.TestCase):
                 self.assertIn("proxy_set_header X-Real-IP $remote_addr;",combined)
                 self.assertIn("proxy_pass http://unix:",combined)
                 self.assertIn(control["control_tls_name"]+" 127.0.0.1:18000;",combined)
-                self.assertEqual(combined.count("stream {"),1)
+                self.assertEqual(combined.count("\nstream {"),1)
                 self.assertEqual(combined.count("\nhttp {"),1)
                 for port in (443,18000,6099):
                     with self.assertRaises(ValueError):

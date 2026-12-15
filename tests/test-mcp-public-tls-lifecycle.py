@@ -2302,6 +2302,85 @@ class TestInstalledRelayFrontendGeneration(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     fe.render_nginx_conf(**args)
 
+    def test_installed_web_render_reuses_owned_stage_and_rejects_unreviewed_paths(self):
+        fe=self.fe
+        owner=object.__new__(fe.NativeWebIngressResources)
+        owner.root=Path('/')
+        owner.installed_generation=self.generation
+        owner.transferred=False
+        owner.material_dir=Path('/run/drlink/allocator/shared-web-'+ 'a'*32)
+        owner.files={}
+        control=dict(schema_version=1,activation='NOT_ACTIVE',
+            deployment_mode='single443',lease_id='a'*32,owner_id='b'*32,
+            server_epoch='fixture',scope_digest='c'*64,
+            control_host='control.example.com',control_port=443,
+            control_tls_name='drlink-relay-'+'a'*32+'.control.example.com',
+            private_port=18000)
+        control['digest']=fe._web_ingress_digest(control)
+        route=dict(id='pub',hostname='portal.example.com',owner_id='b'*32,
+            proxy_name='proxy',generation=1,selector_digest='d'*64,
+            state='REVIEWED_INTENT',blockers=[],public_scheme='http',
+            application='http',tls_mode=None,origin_host='portal.example.com')
+        plan=dict(schema_version=1,activation='NOT_ACTIVE',
+            transport='LOOPBACK_QUALIFICATION_ONLY',server_epoch='fixture',
+            topology={'deployment_mode':'single443','idle_timeout_seconds':3600},
+            routes=[route])
+        plan['digest']=fe._web_ingress_digest(plan)
+        web=dict(plan=plan,relay_bindings={'pub':dict(owner_id='b'*32,generation=1,
+            proxy_name='proxy',selector_digest='d'*64,address='127.0.0.1',port=18001)},
+            certificate_files={},origin_trust_files={},http_port=18480,ipv6=False)
+        owner._review_owned_resources=mock.Mock(return_value=web)
+        with tempfile.TemporaryDirectory() as tmp:
+            module=Path(tmp)/'ngx_stream_module.so'
+            module.touch()
+            args=dict(public_host=control['control_host'],frontend_port=443,
+                allocator_listen_port=6099,control_listen_port=7000,
+                ca_cert='/etc/drlink/pki/ca.crt',server_cert='/etc/drlink/pki/server.crt',
+                server_key='/etc/drlink/pki/server.key',external_root=Path('/'),
+                relay_control_reviews=[control],stream_module_path=str(module),
+                installed_source_topology=self.topology,reviewed_web_ingress=web,
+                installed_web_resources=owner)
+            with mock.patch.object(fe,'load_external_vhosts',return_value=[]), \
+                    mock.patch.object(self.topology,'current',return_value=True):
+                rendered=fe.render_nginx_conf(**args)
+                self.assertIn('listen 127.0.0.1:18480 default_server;',rendered)
+                self.assertIn('proxy_pass http://unix:'+str(self.topology.DIRECTORY),rendered)
+                self.assertIn('listen unix:/run/drlink-frontend-source/management.sock ssl proxy_protocol;',rendered)
+                self.assertNotIn('listen 18480;',rendered)
+                self.assertNotIn('listen 18000;',rendered)
+                self.assertNotIn('listen 18001;',rendered)
+                for port in (80,443,6099,7000,18000,18001):
+                    candidate=dict(web,http_port=port)
+                    owner._review_owned_resources.return_value=candidate
+                    with self.subTest(port=port),self.assertRaises(ValueError):
+                        fe.render_nginx_conf(**dict(args,reviewed_web_ingress=candidate))
+                owner._review_owned_resources.return_value=web
+                for overrides in ({'installed_web_resources':None},
+                                  {'installed_web_resources':object()},
+                                  {'reviewed_web_ingress':dict(web,http_port=18481)}):
+                    with self.subTest(overrides=overrides),self.assertRaises(ValueError):
+                        fe.render_nginx_conf(**dict(args,**overrides))
+                candidate=dict(web,origin_trust_files={'pub':'/etc/drlink/pki/ca.crt'})
+                owner._review_owned_resources.return_value=candidate
+                with self.assertRaisesRegex(ValueError,'material paths differ'):
+                    fe.render_nginx_conf(**dict(args,reviewed_web_ingress=candidate))
+
+    def test_installed_web_generation_renderer_receives_exact_owner(self):
+        owner=object.__new__(self.fe.NativeWebIngressResources)
+        owner.installed_generation=self.generation
+        owner.assert_installed_render_input=mock.Mock()
+        web={'plan':{}}
+        with mock.patch.object(self.generation,'_master_current',return_value=True), \
+                mock.patch.object(mcp_tls,'render_reviewed_relay_generation',
+                                  return_value=(b'candidate',443)) as render:
+            self.assertEqual(self.generation.render_candidate([],web,web_resources=owner),(b'candidate',443))
+            owner.assert_installed_render_input.assert_called_once_with(self.topology,web)
+            render.assert_called_once_with(Path('/'),[],installed_source_topology=self.topology,
+                installed_web_resources=owner,web_input=web)
+            owner.installed_generation=object()
+            with self.assertRaisesRegex(ValueError,'exact resource owner'):
+                self.generation.render_candidate([],web,web_resources=owner)
+
     def test_installed_web_and_transition_remain_unavailable(self):
         with self.assertRaises(ValueError):
             self.generation.prepare_web_probe(None)

@@ -1948,14 +1948,15 @@ def reload_frontend(root: Optional[str | Path] = None) -> None:
 
 def _render_current_frontend_config(base, *, enabled=None, acme_challenge_hostname=None,
                                     relay_control_reviews=None, reviewed_web_ingress=None,
-                                    installed_source_topology=None):
+                                    installed_source_topology=None,installed_web_resources=None):
     """Canonical frontend rendering; no file replacement or reload.
 
-    The optional web review is internal isolated candidate input. No
-    installed config or ordinary refresh selects it.
+    The installed Web review is internal resource-owner input only.
+    No installed config or ordinary refresh selects it.
     """
-    if reviewed_web_ingress is not None and (base==Path('/') or not relay_control_reviews):
-        raise McpTlsError('shared web candidate requires isolated relay control reviews',
+    if reviewed_web_ingress is not None and (not relay_control_reviews
+            or base==Path('/') and installed_web_resources is None):
+        raise McpTlsError('shared web candidate requires exact relay control reviews and resource owner',
                           failure_class='PROXY_CONFIG_INVALID')
     import frp_frontend as frontend
     import frp_server_config as server_config
@@ -1995,7 +1996,8 @@ def _render_current_frontend_config(base, *, enabled=None, acme_challenge_hostna
     source_options={}
     if installed_source_topology is not None:
         if (base!=Path('/') or type(installed_source_topology) is not frontend.InstalledNativeSourceTopology
-                or not installed_source_topology.current() or reviewed_web_ingress is not None):
+                or not installed_source_topology.current()
+                or reviewed_web_ingress is not None and installed_web_resources is None):
             raise McpTlsError('installed control generation topology unavailable',
                               failure_class='PROXY_CONFIG_INVALID')
         if relay_control_reviews:
@@ -2030,6 +2032,7 @@ def _render_current_frontend_config(base, *, enabled=None, acme_challenge_hostna
             service_sni_routes=service_sni_routes,
             relay_control_reviews=relay_control_reviews,
             reviewed_web_ingress=reviewed_web_ingress,
+            installed_web_resources=installed_web_resources,
             **source_options,
             stream_module_path=stream_module_path,
             service_idle_timeout_seconds=(
@@ -4219,11 +4222,19 @@ class NativeInstalledRelayFrontendGeneration(NativeRelayFrontendGeneration):
             raise ValueError('installed relay source topology changed')
         return (self.topology.DIRECTORY,self.topology.uid,self.topology.identity[2:])
 
-    def render_candidate(self,control_reviews):
+    def render_candidate(self,control_reviews,web_input=None,*,web_resources=None):
         if not self._master_current():
             raise ValueError('installed relay frontend owner changed')
+        options={}
+        if web_input is not None or web_resources is not None:
+            import frp_frontend as frontend
+            if (web_input is None or type(web_resources) is not frontend.NativeWebIngressResources
+                    or web_resources.installed_generation is not self):
+                raise ValueError('installed Web candidate requires exact resource owner')
+            web_resources.assert_installed_render_input(self.topology,web_input)
+            options={'installed_web_resources':web_resources,'web_input':web_input}
         result=render_reviewed_relay_generation(self.base,control_reviews,
-                                               installed_source_topology=self.topology)
+                                               installed_source_topology=self.topology,**options)
         if not self._master_current():
             raise ValueError('installed relay frontend owner changed during render')
         return result
@@ -4456,18 +4467,25 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
         return {'state':state,'config_sha256':digest,'activation':'NOT_ACTIVE'}
 
 
-def render_reviewed_relay_generation(base,control_reviews,web_input=None,*,installed_source_topology=None):
+def render_reviewed_relay_generation(base,control_reviews,web_input=None,*,installed_source_topology=None,
+                                     installed_web_resources=None):
     """Canonical marked candidate bytes shared by staging and transaction."""
-    if installed_source_topology is not None and web_input is not None:
-        raise ValueError('installed web generation not yet qualified')
+    if (base==Path('/') and web_input is not None and
+            (installed_source_topology is None or installed_web_resources is None)
+            or installed_web_resources is not None and
+            (base!=Path('/') or web_input is None or installed_source_topology is None)):
+        raise ValueError('installed Web generation requires exact resource owner')
     web=_web_frontend_review(web_input,control_reviews) if web_input is not None else None
     if web is None:
         options=({'installed_source_topology':installed_source_topology}
                  if installed_source_topology is not None else {})
         rendered,port=_render_current_frontend_config(base,relay_control_reviews=control_reviews,**options)
     else:
+        options=({'installed_source_topology':installed_source_topology,
+                  'installed_web_resources':installed_web_resources}
+                 if installed_web_resources is not None else {})
         rendered,port=_render_current_frontend_config(base,relay_control_reviews=control_reviews,
-                                                       reviewed_web_ingress=web_input)
+                                                       reviewed_web_ingress=web_input,**options)
     candidate=rendered.encode('utf-8')
     if control_reviews:
         candidate=(_PRIVATE_RELAY_FRONTEND_MARKER+

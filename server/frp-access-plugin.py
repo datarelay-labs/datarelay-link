@@ -2033,18 +2033,32 @@ class SharedRelayFrontendOwner:
             if destinations is not None:
                 destinations=frontend.validate_isolated_web_destinations(destinations,ipv6_source is not None)
             cfg=load_config(self.generation.base/"etc/drlink/config.json")
+            installed=self.generation.base==Path("/")
+            if installed:
+                tls._installed_control_transaction_owner(self.generation.base,
+                    self.generation.reload_exact,self.generation.verify_exact)
+                directory,uid,_=self.generation._source_topology()
+                tls._assert_local_web_destinations(destinations or {})
+                resource_options={"installed_generation":self.generation}
+            else:
+                directory=cfg["isolated_source_socket_dir"]
+                uid=pwd.getpwnam(cfg["isolated_source_worker"]).pw_uid
+                resource_options={}
             resources=frontend.NativeWebIngressResources(plane,plan,
                 workspace=self.supervisor._workspace,relay_bindings=bindings,
-                directory=cfg["isolated_source_socket_dir"],
-                worker_uid=pwd.getpwnam(cfg["isolated_source_worker"]).pw_uid,http_port=http_port,
-                prior_sha256=self.sha256,ipv6=ipv6_source is not None,destinations=destinations)
+                directory=directory,worker_uid=uid,http_port=http_port,
+                prior_sha256=self.sha256,ipv6=ipv6_source is not None,destinations=destinations,
+                **resource_options)
             self._web_stage={"resources":resources,"prior_sha256":self.sha256,
                              "candidate_sha256":None,"peer":None}
             self.supervisor._web_resources=resources
             try:
                 resources.provision(plane)
                 web=resources.review(plane)
-                candidate,port=tls.render_reviewed_relay_generation(self.generation.base,reviews,web)
+                if installed:
+                    candidate,port=self.generation.render_candidate(reviews,web,web_resources=resources)
+                else:
+                    candidate,port=tls.render_reviewed_relay_generation(self.generation.base,reviews,web)
                 digest=hashlib.sha256(candidate).hexdigest()
                 peer=resources.prepare_peer(self.generation,digest)
                 self._web_stage.update(candidate_sha256=digest,peer=peer)
