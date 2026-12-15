@@ -813,7 +813,7 @@ class PrivateWebRelaySupervisor:
             material=issued["server_material"]
             lane={"lease":claimed,"fence":frontend.WebRelaySessionFence(scope),
                   "stopping":threading.Event(),"peer":None,"process":None,
-                  "server":None,"thread":None,"directory":None,"inventory_password":None,
+                  "server":None,"thread":None,"closed_callback":None,"directory":None,"inventory_password":None,
                   "server_ca_pem":issued["agent_response"].get("peer_ca"),"source_bindings":None}
             if "control_review" in claimed["material_receipt"]:
                 lane["source_bindings"]=frontend.NativeWebIngressSourceBindings(scope,
@@ -945,8 +945,17 @@ class PrivateWebRelaySupervisor:
                     if thread.is_alive():
                         raise ValueError("private relay callback teardown unconfirmed")
                 server.server_close()
+                lane["closed_callback"]=server
                 lane["server"]=None
                 lane["thread"]=None
+            callback=lane.get("closed_callback")
+            if callback is not None:
+                if not callback.closed_requests_drained():
+                    # The caller may hold the supervisor lock that a worker
+                    # needs for its final authority check. Reap on a later
+                    # pass, never block or discard its receipt here.
+                    return {"lease_id":lease_id,"state":"DRAINING","activation":"NOT_ACTIVE"}
+                lane["closed_callback"]=None
             directory=lane["directory"]
             if directory is not None:
                 directory.cleanup()
@@ -966,6 +975,7 @@ class PrivateWebRelaySupervisor:
             for lease_id,lane in list(self._lanes.items()):
                 if (lane["lease"]["phase"]=="RETIRING" and lane["stopping"].is_set()
                         and lane["server"] is None and lane["directory"] is None
+                        and lane.get("closed_callback") is None
                         and (lane["process"] is None or lane["process"].poll() is not None)):
                     continue
                 if lane["stopping"].is_set() or not self._authority_current(lane):
@@ -990,6 +1000,7 @@ class PrivateWebRelaySupervisor:
             if (lane is None or not lane["stopping"].is_set()
                     or lane["lease"]["phase"]!="RETIRING"
                     or lane["server"] is not None or lane["directory"] is not None
+                    or lane.get("closed_callback") is not None or lane.get("thread") is not None
                     or (lane.get("source_bindings") is not None and not lane["source_bindings"].empty())
                     or (lane["process"] is not None and lane["process"].poll() is None)):
                 raise ValueError("private relay teardown is not confirmed")
@@ -1277,6 +1288,21 @@ class PrivateWebRelaySupervisor:
             return tls.recover_private_relay_frontend(self._plane.root,
                 quarantine=quarantine,reload_exact=generation.reload_exact,
                 verify_exact=generation.verify_exact,retained_reviews=reviews)
+
+    def open_recovered_frontend_owner(self,*,generation):
+        """Explicit isolated startup seam; quarantine before attaching dispatch.
+
+        Recovery may remove an exact old frontend mapping but may not
+        infer that an old FRPS child or its session material is absent.
+        """
+        import frp_frontend as frontend
+        with self._lock:
+            self.recover_shared_control_frontend(generation=generation)
+            with self._allocator.registry_lock():
+                records,_=frontend._web_relay_leases_locked(self._plane)
+                if any(lease["phase"]!="RETIRING" for lease in records.values()):
+                    raise ValueError("native relay cold reservation quarantine unconfirmed")
+            return SharedRelayFrontendOwner(self,generation)
 
     def handle_private_management(self,method,path,headers,raw,*,verifier,private_ports,transport_check,shared_frontend=None):
         """Isolated lifecycle dispatch; installed allocator does not call this.
@@ -1594,6 +1620,7 @@ class SharedRelayIngressScheduler:
     def reaped(self):
         with self._lock:
             return (self._closed and not self._active and not self._thread.is_alive()
+                    and self._pool.drained()
                     and all(listener.fileno()==-1 for listener,_,_ in self._web_listeners.values())
                     and all(owner.listener.fileno()==-1 for owner in self.direct.values()))
 
@@ -1700,7 +1727,8 @@ class SharedRelayFrontendOwner:
             errors=[]
             for lease_id in list(self.supervisor._lanes):
                 try:
-                    self.supervisor.stop(lease_id)
+                    if self.supervisor.stop(lease_id)["state"]=="DRAINING":
+                        errors.append(lease_id)
                 except Exception:
                     errors.append(lease_id)
             if errors:
@@ -1745,6 +1773,68 @@ class SharedRelayFrontendOwner:
             except ValueError:
                 # The exact compare-and-release or port absence proof
                 # failed; retain the reservation without guessing.
+                continue
+        return released
+
+    def _release_retired_lanes(self):
+        """Only this exact running owner may authorize issued lease release.
+
+        Route proof runs outside the allocator transaction: its negative
+        probe reads the durable retired-name inventory. The CAS callback
+        only rechecks the same receipt and local identities, never performs
+        another registry read or trusts request-supplied absence.
+        """
+        import hashlib
+        import drlink_mcp_tls as tls
+        supervisor=self.supervisor
+        if (self.blocked or self._web_stage is not None
+                or getattr(supervisor,"_web_resources",None) is not None
+                or tls._read_web_resource_record(self.generation.base) is not None
+                or tls._read_private_relay_frontend_journal(self.generation.base) is not None):
+            return 0
+        retired=[lane["lease"] for lane in supervisor._lanes.values()
+                 if lane["lease"]["phase"]=="RETIRING"]
+        if not retired:
+            return 0
+        scheduler=getattr(supervisor,"_ingress",None)
+        if scheduler is not None:
+            if not scheduler.reaped() or not scheduler.paths_absent():
+                return 0
+            if scheduler.peer is None:
+                supervisor.reap_direct_ingress()
+            else:
+                # A shared scheduler must have its explicit Web resource
+                # owner retire the generation; no orphan peer is forgotten.
+                return 0
+        expected=self._expected()
+        if not self.generation.verify_exact(expected):
+            self.blocked=True
+            raise ValueError("retired relay generation proof unavailable")
+        receipt=self.generation.verified_generation
+        def absence(lease):
+            review=lease.get("material_receipt",{}).get("control_review")
+            lane=supervisor._lanes.get(lease["lease_id"])
+            if (lane is None or lane["lease"]!=lease or review is None
+                    or any(r["lease_id"]==lease["lease_id"] for r in self.reviews)
+                    or self.blocked or self.generation.reload_pending
+                    or self.generation.verified_generation!=receipt or receipt is None):
+                return False
+            raw=self.generation.path.read_bytes()
+            return (hashlib.sha256(raw).hexdigest()==self.sha256==receipt[0]
+                    and tls._web_frontend_marker(raw) is None
+                    and tls._relay_frontend_marker(raw)==(
+                        expected["review_digest"] if self.reviews else None)
+                    and tls._read_web_resource_record(self.generation.base) is None
+                    and tls._read_private_relay_frontend_journal(self.generation.base) is None
+                    and frozenset(self.generation._workers())==receipt[1]
+                    and self.generation._source_boundary_current(receipt[1],expected))
+        released=0
+        for lease in retired:
+            try:
+                supervisor.release(lease["lease_id"],ingress_absence=absence)
+                released+=1
+            except ValueError:
+                # Exact process/callback/port/route absence still pending.
                 continue
         return released
 
@@ -1798,9 +1888,10 @@ class SharedRelayFrontendOwner:
             finally:
                 if stale:
                     self.supervisor.reconcile()
+            released_issued=self._release_retired_lanes()
             released=self._retire_unissued_reservations()
             return {"state":"RECONCILED","activation":"NOT_ACTIVE","retired":len(stale),
-                    "released_unissued":released}
+                    "released_unissued":released,"released_issued":released_issued}
 
     def stage_web_ingress(self,*,http_port,ipv6_source=None,destinations=None):
         """Derive all resources from current supervised leases, not request data.
@@ -1976,11 +2067,12 @@ class SharedRelayFrontendOwner:
                 return {"state":"DRAINING","activation":"NOT_ACTIVE"}
             if not stage["resources"].transferred:
                 stage["resources"].close_untransferred()
+            for lease_id in list(self.supervisor._lanes):
+                if self.supervisor.stop(lease_id)["state"]=="DRAINING":
+                    return {"state":"DRAINING","activation":"NOT_ACTIVE"}
             self.generation.web_probe=None
             retained=[]
             def quarantine():
-                for lease_id in list(self.supervisor._lanes):
-                    self.supervisor.stop(lease_id)
                 retained.extend(frontend.recover_web_relay_leases(
                     self.supervisor._plane,self.supervisor._allocator))
                 return True
@@ -1999,6 +2091,11 @@ class SharedRelayFrontendOwner:
             self._web_stage=None
             self.sha256=result.get("config_sha256",self.sha256)
             self.reviews=[]
+            # A verified empty frontend can serve future reviewed reservations.
+            # No cold, unowned issued lane is reclaimed by this owner.
+            if not self.generation.verify_exact(self._expected()):
+                raise ValueError("clean relay generation verification failed")
+            self.blocked=False
             return result
 
     def retire_web_resources(self):

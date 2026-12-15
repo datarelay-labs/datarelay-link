@@ -343,6 +343,26 @@ class NativeIngressTests(unittest.TestCase):
             pool.close()
         self.assertFalse(pool.submit(run))
 
+    def test_closed_pool_is_not_drained_until_admitted_work_finishes(self):
+        pool=BOUNDED.IngressWorkers(1)
+        entered,release=threading.Event(),threading.Event()
+        def work():
+            entered.set()
+            release.wait(2)
+        try:
+            self.assertTrue(pool.submit(work))
+            self.assertTrue(entered.wait(1))
+            pool.close()
+            self.assertFalse(pool.drained())
+            self.assertFalse(pool.submit(lambda:None))
+        finally:
+            release.set()
+            pool.close()
+        deadline=time.monotonic()+2
+        while not pool.drained() and time.monotonic()<deadline:
+            time.sleep(.01)
+        self.assertTrue(pool.drained())
+
     def test_pool_start_failure_releases_reservation(self):
         pool=BOUNDED.IngressWorkers(1)
         try:

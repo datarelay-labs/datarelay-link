@@ -816,6 +816,8 @@ WP1 continuation: Windows signed Relay reservation/material/status/revoke, scope
 
 WP1 lifecycle checkpoint: signed owner-only review and explicit isolated POSIX/Windows lifecycle selection, one-shot workspace receipt and cold Server retirement are wired. No default installed activation or replay. Complete Server-side operational lease retirement/release and installed service integration/qualification gates before marking WP1 complete.
 
+WP1 local retirement checkpoint: issued owned lanes now use current-generation negative control proof, bounded callback/ingress drain and existing compare-and-release. Explicit cold startup quarantines retained records before constructing a recovered owner; unowned issued records remain quarantined. Native functional qualification and installed activation design/wiring are still open.
+
 ## 19. Stable non-goals
 
 Data Relay Link is not being expanded into:

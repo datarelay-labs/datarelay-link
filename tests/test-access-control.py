@@ -592,6 +592,80 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
                                             supervisor_absence=proof)
             self.assertNotIn("lease",supervisor._lanes)
 
+    def test_private_relay_closed_callback_must_drain_before_material_removal(self):
+        from unittest import mock
+        from threading import Event,RLock
+        import frp_frontend as frontend
+        import drlink_mcp_tls as tls
+        supervisor=object.__new__(self.plugin.PrivateWebRelaySupervisor)
+        supervisor._plane=mock.Mock(root=str(self.root))
+        supervisor._allocator=mock.Mock()
+        supervisor._lock=RLock()
+        supervisor._direct_ingress={}
+        callback=mock.Mock()
+        callback.closed_requests_drained.return_value=False
+        material=mock.Mock(name="material")
+        material.name=str(self.root/"absent-material")
+        lease={"lease_id":"lease","phase":"RETIRING","scope":{"digest":"scope"}}
+        lane={"lease":lease,"fence":mock.Mock(),"stopping":Event(),"process":None,
+              "server":None,"thread":None,"closed_callback":callback,"directory":material,
+              "peer":None,"inventory_password":"fixture"}
+        supervisor._lanes={"lease":lane}
+        with mock.patch.object(frontend,"retire_web_relay_lease",return_value=lease), \
+             mock.patch.object(tls,"_read_web_resource_record",return_value=None), \
+             mock.patch.object(frontend,"release_retired_web_relay_lease") as release:
+            self.assertEqual(supervisor.stop("lease")["state"],"DRAINING")
+            self.assertIs(lane["closed_callback"],callback)
+            material.cleanup.assert_not_called()
+            with self.assertRaisesRegex(ValueError,"teardown"):
+                supervisor.release("lease",ingress_absence=lambda _:True)
+            release.assert_not_called()
+            callback.closed_requests_drained.return_value=True
+            self.assertEqual(supervisor.stop("lease")["state"],"RETIRING")
+            material.cleanup.assert_called_once()
+            self.assertIsNone(lane["closed_callback"])
+
+    def test_issued_relay_release_requires_current_negative_generation_receipt(self):
+        from unittest import mock
+        import hashlib
+        import drlink_mcp_tls as tls
+        owner=object.__new__(self.plugin.SharedRelayFrontendOwner)
+        supervisor=mock.Mock()
+        owner.supervisor=supervisor
+        owner.blocked=False
+        owner._web_stage=None
+        owner.reviews=[]
+        supervisor._web_resources=None
+        supervisor._ingress=None
+        lease={"lease_id":"lease","phase":"RETIRING",
+               "material_receipt":{"control_review":{"lease_id":"lease"}}}
+        supervisor._lanes={"lease":{"lease":lease}}
+        owner.generation=mock.Mock()
+        owner.generation.base=self.root
+        raw=b"clean frontend"
+        owner.sha256=hashlib.sha256(raw).hexdigest()
+        owner.generation.path.read_bytes.return_value=raw
+        workers=frozenset({(123,456)})
+        owner.generation.verified_generation=(owner.sha256,workers)
+        owner.generation.reload_pending=False
+        owner.generation.verify_exact.return_value=True
+        owner.generation._workers.return_value=workers
+        owner.generation._source_boundary_current.return_value=True
+        def release(lease_id,*,ingress_absence):
+            self.assertEqual(lease_id,"lease")
+            if not ingress_absence(lease):
+                raise ValueError("receipt changed")
+        supervisor.release.side_effect=release
+        with mock.patch.object(tls,"_read_web_resource_record",return_value=None), \
+             mock.patch.object(tls,"_read_private_relay_frontend_journal",return_value=None):
+            self.assertEqual(owner._release_retired_lanes(),1)
+            owner.generation._workers.return_value={(789,123)}
+            self.assertEqual(owner._release_retired_lanes(),0)
+            owner.generation.verify_exact.return_value=False
+            with self.assertRaisesRegex(ValueError,"generation proof"):
+                owner._release_retired_lanes()
+            self.assertTrue(owner.blocked)
+
     def test_private_relay_dispatch_withholds_material_until_child_ready(self):
         from unittest import mock
         from threading import RLock
