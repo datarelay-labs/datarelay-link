@@ -1553,6 +1553,20 @@ def _remote_service_certificate(plane: ControlPlane, rest):
             report = mcp_tls.remote_service_certificate_preflight(plane.root, plane=plane)
             sys.stdout.write(json.dumps(report, indent=2) + "\n")
             return 1
+        if len(rest) == 3 and rest[0] in ("rollback", "revoke"):
+            operation, scope, revision = rest
+            if not _confirm_from_stdin(
+                    "Confirm staged certificate %s for scope %s revision %s? This may retire current web Relay routes; no MCP change. [y/N]"
+                    % (operation, scope, revision)):
+                sys.stdout.write("Cancelled. No changes applied.\n")
+                return 1
+            view = mcp_tls.change_remote_service_certificate(
+                plane.root, scope=scope, revision=revision, operation=operation)
+            mcp_tls._audit(plane, "remote_service_certificate_" + operation,
+                           hostname=view["scope_id"], extra={"revision": view["revision"],
+                           "fingerprint": view["fingerprint_sha256"]}, purpose="remote-service")
+            sys.stdout.write(json.dumps(view, indent=2) + "\n")
+            return 0
         if len(rest) == 3 and rest[0] == "import-origin-trust" and not any(arg.startswith("-") for arg in rest[1:]):
             view=mcp_tls.stage_remote_service_origin_trust(plane.root,reference=rest[1],ca_path=rest[2])
             mcp_tls._audit(plane,"remote_service_origin_trust_staged",hostname=view["reference"],
@@ -1571,7 +1585,7 @@ def _remote_service_certificate(plane: ControlPlane, rest):
             sys.stdout.write("Certificate staged; NOT ACTIVE. No frontend or MCP change.\n")
             sys.stdout.write(json.dumps(view, indent=2) + "\n")
             return 0
-        raise SystemExit("Usage: system certificate remote-service status | preflight | import <CERT> <KEY> [CHAIN] | import-origin-trust <NAME> <CA>")
+        raise SystemExit("Usage: system certificate remote-service status | preflight | import <CERT> <KEY> [CHAIN] | rollback <SCOPE> <REVISION> | revoke <SCOPE> <REVISION> | import-origin-trust <NAME> <CA>")
     except McpTlsError as exc:
         raise SystemExit("%s (%s)" % (exc, exc.failure_class)) from exc
 
@@ -1590,6 +1604,8 @@ def _system_certificate(plane: ControlPlane, rest):
             "  system certificate remote-service preflight\n"
             "  system certificate remote-service import <CERT> <KEY> [CHAIN]\n"
             "  system certificate remote-service import-origin-trust <NAME> <CA>\n"
+            "  system certificate remote-service rollback <SCOPE> <REVISION>\n"
+            "  system certificate remote-service revoke <SCOPE> <REVISION>\n"
         )
     op = rest[0]
     root = plane.root

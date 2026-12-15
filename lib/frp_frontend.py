@@ -507,6 +507,9 @@ def plan_pending_web_ingress(plane, *, records=_UNREAD_WEB_INGRESS_CERTS):
                     if not selected:
                         raise ValueError('covering staged certificate missing')
                     route['certificate'] = {key:selected[key] for key in ('scope_id','fingerprint_sha256','chain_sha256','not_after')}
+                    # Fence ABA: a rollback to the identical certificate must
+                    # not make a previously retired reviewed lease current.
+                    route['certificate_revision'] = selected.get('revision') or selected['fingerprint_sha256']
                 # Origin identity is independent of the public hostname and
                 # transport selector. Overrides never choose another relay.
                 route['origin_host'] = origin.get('origin_host',host) if mode!='passthrough' else None

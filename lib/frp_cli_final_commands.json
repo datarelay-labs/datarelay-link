@@ -2225,7 +2225,9 @@
       "system certificate remote-service status",
       "system certificate remote-service preflight",
       "system certificate remote-service import <CERT> <KEY> [CHAIN]",
-      "system certificate remote-service import-origin-trust <NAME> <CA>"
+      "system certificate remote-service import-origin-trust <NAME> <CA>",
+      "system certificate remote-service rollback <SCOPE> <REVISION>",
+      "system certificate remote-service revoke <SCOPE> <REVISION>"
     ],
     "args": [
       {
@@ -2466,6 +2468,78 @@
     "hidden": false,
     "risk": "none",
     "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "system",
+      "certificate",
+      "remote-service",
+      "rollback"
+    ],
+    "roles": "server",
+    "category": "System",
+    "summary": "Rollback a staged Remote Service certificate",
+    "detail": "Restore one prior validated staged certificate using exact scope/revision CAS; no live activation claim.",
+    "examples": [
+      "system certificate remote-service rollback <SCOPE> <REVISION>"
+    ],
+    "args": [
+      {
+        "name": "<SCOPE>",
+        "complete": null,
+        "required": true
+      },
+      {
+        "name": "<REVISION>",
+        "complete": null,
+        "required": true
+      }
+    ],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "outage",
+    "confirmation": "y_n",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "system",
+      "certificate",
+      "remote-service",
+      "revoke"
+    ],
+    "roles": "server",
+    "category": "System",
+    "summary": "Revoke a staged Remote Service certificate",
+    "detail": "Withdraw a staged scope locally, remove retained private material from its record and prohibit silent wildcard fallback. Not CA revocation.",
+    "examples": [
+      "system certificate remote-service revoke <SCOPE> <REVISION>"
+    ],
+    "args": [
+      {
+        "name": "<SCOPE>",
+        "complete": null,
+        "required": true
+      },
+      {
+        "name": "<REVISION>",
+        "complete": null,
+        "required": true
+      }
+    ],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": true,
+    "hidden": false,
+    "risk": "irreversible",
+    "confirmation": "y_n",
     "surface": "",
     "flags": []
   },

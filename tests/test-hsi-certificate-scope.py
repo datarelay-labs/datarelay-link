@@ -137,6 +137,76 @@ class ScopeTests(unittest.TestCase):
                 stage()
             self.assertEqual(tls.remote_service_certificate_status(root),status)
 
+    def test_rotation_rollback_and_revoke_compare_and_swap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            cert_path,key_path,chain_path=(root/n for n in ("cert.pem","key.pem","chain.pem"))
+            def stage(names, material=None):
+                for path,data in zip((cert_path,key_path,chain_path),material or self.material(names)):
+                    path.write_bytes(data)
+                    path.chmod(0o600)
+                return tls.stage_remote_service_certificate(root,cert_path=cert_path,
+                    key_path=key_path,chain_path=chain_path)
+            stage(("*.example.com",))
+            original=self.material(("portal.example.com",))
+            first=stage(("portal.example.com",),original)
+            second=stage(("portal.example.com",))
+            self.assertEqual(second["rollback_candidate"]["fingerprint_sha256"],first["fingerprint_sha256"])
+            scope=first["scope_id"]
+            def change(op, revision):
+                return tls.change_remote_service_certificate(root,scope=scope,revision=revision,operation=op)
+            with self.assertRaisesRegex(tls.McpTlsError,"revision changed"):
+                change("rollback",first["revision"])
+            restored=change("rollback",second["revision"])
+            self.assertEqual(restored["fingerprint_sha256"],first["fingerprint_sha256"])
+            self.assertNotEqual(restored["revision"],first["revision"])
+            self.assertIsNone(restored["rollback_candidate"])
+            with self.assertRaises(tls.McpTlsError):
+                change("rollback",restored["revision"])
+            revoked=change("revoke",restored["revision"])
+            self.assertEqual(revoked["state"],"REVOKED")
+            with self.assertRaises(tls.McpTlsError) as error:
+                tls.select_remote_service_certificate(root,"portal.example.com")
+            self.assertEqual(error.exception.failure_class,"CERT_REVOKED")
+            record=tls._remote_service_store(root)/(scope+".json")
+            self.assertNotIn("PRIVATE KEY",record.read_text())
+            self.assertEqual(tls.select_remote_service_certificate(root,"other.example.com")["state"],"STAGED")
+            with self.assertRaises(tls.McpTlsError):
+                stage(("portal.example.com",),original)
+            replacement=stage(("portal.example.com",))
+            self.assertEqual(replacement["state"],"STAGED")
+            self.assertIsNone(replacement["rollback_candidate"])
+
+    def test_withdrawal_cli_requires_confirmation_and_server_role(self):
+        from drlink_control_cli import dispatch
+        from drlink_control_plane import ControlPlane
+        import frp_ctl_grammar as grammar
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/"etc/drlink").mkdir(parents=True)
+            (root/"etc/drlink/config.json").write_text('{"role":"server"}')
+            cert_path,key_path,chain_path=(root/n for n in ("cert.pem","key.pem","chain.pem"))
+            for path,data in zip((cert_path,key_path,chain_path),self.material(("portal.example.com",))):
+                path.write_bytes(data)
+                path.chmod(0o600)
+            first=tls.stage_remote_service_certificate(root,cert_path=cert_path,key_path=key_path,
+                                                       chain_path=chain_path)
+            cmd=["system","certificate","remote-service","revoke",first["scope_id"],first["revision"]]
+            self.assertEqual(grammar.match(cmd,"server")["action"],"control_plane")
+            self.assertNotEqual(grammar.match(cmd,"agent")["status"],"ok")
+            with patch.dict(os.environ,{"FRP_DEPLOY_TEST_ROOT":tmp,"DRLINK_SKIP_ACTIVATION":"1"}):
+                plane=ControlPlane(tmp)
+                try:
+                    with patch("sys.stdin",io.StringIO("n\n")),redirect_stdout(io.StringIO()):
+                        self.assertEqual(dispatch(cmd,plane=plane),1)
+                    self.assertEqual(tls.remote_service_certificate_status(root),[first])
+                    with patch("sys.stdin",io.StringIO("y\n")),redirect_stdout(io.StringIO()) as output:
+                        self.assertEqual(dispatch(cmd,plane=plane),0)
+                    self.assertNotIn("PRIVATE KEY",output.getvalue())
+                    self.assertEqual(tls.remote_service_certificate_status(root)[0]["state"],"REVOKED")
+                finally:
+                    plane.close()
+
     def test_ambiguous_scope_rejected_and_invalid_record_not_ready(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
@@ -220,7 +290,7 @@ class ScopeTests(unittest.TestCase):
                 report = tls.remote_service_certificate_scope_coverage(plane)
                 status.assert_called_once_with(tmp)
             views = {row["name"]: row for row in report["publications"]}
-            self.assertEqual(report["counts"], {"STAGED": 2, "MISSING": 1, "EXPIRED": 0, "INVALID": 1, "NOT_REQUIRED": 2})
+            self.assertEqual(report["counts"], {"STAGED": 2, "MISSING": 1, "EXPIRED": 0, "REVOKED": 0, "INVALID": 1, "NOT_REQUIRED": 2})
             self.assertEqual(views["wild"]["scope_id"], "wild")
             self.assertEqual(views["exact"]["scope_id"], "exact")
             self.assertNotIn("legacy", views)
@@ -266,6 +336,7 @@ class ScopeTests(unittest.TestCase):
                     route=plan["routes"][0]
                     self.assertEqual(route["state"],"REVIEWED_INTENT")
                     self.assertEqual(route["certificate"]["fingerprint_sha256"],staged["fingerprint_sha256"])
+                    self.assertEqual(route["certificate_revision"],staged["revision"])
                     self.assertNotIn("PRIVATE KEY",json.dumps(plan))
                     module=root/"ngx_stream_module.so"
                     module.write_bytes(b"module path sentinel")
@@ -310,6 +381,12 @@ class ScopeTests(unittest.TestCase):
                         frontend.assert_pending_web_ingress_plan_current(plane,plan)
                     with self.assertRaisesRegex(ValueError,"fingerprint"):
                         frontend.render_web_ingress_candidate(plan,**args)
+                    restored=tls.change_remote_service_certificate(root,scope=staged["scope_id"],
+                        revision=new["revision"],operation="rollback")
+                    self.assertEqual(restored["fingerprint_sha256"],staged["fingerprint_sha256"])
+                    self.assertNotEqual(frontend.plan_pending_web_ingress(plane)["digest"],plan["digest"])
+                    with self.assertRaisesRegex(ValueError,"stale"):
+                        frontend.assert_pending_web_ingress_plan_current(plane,plan)
                     self.assertFalse(tls.active_dir(root).exists())
                 finally:
                     plane.close()

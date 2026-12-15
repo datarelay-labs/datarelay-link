@@ -763,30 +763,158 @@ def _check_remote_service_store(path: Path) -> None:
         raise McpTlsError("unsafe Remote Service certificate store", failure_class="UNSAFE_KEY_PERMISSIONS")
 
 
-def _remote_service_record_material(path: Path):
-    raw = _read_remote_service_material(path, secret=True, nofollow=True, limit=4*1024*1024)
+_REMOTE_SERVICE_RECORD_LIMIT = 4 * 1024 * 1024
+
+
+def _remote_service_cert_identity(material, scope, *, revoked=False):
+    fields = {"fullchain_pem"} if revoked else {"fullchain_pem", "key_pem"}
+    if not isinstance(material, dict) or set(material) != fields or not all(
+            isinstance(material[k], str) for k in fields):
+        raise ValueError("invalid certificate material record")
+    cert = material["fullchain_pem"]
+    actual, names, host = _remote_service_scope(_pem_first_cert(cert))
+    if actual != scope:
+        raise ValueError("certificate scope mismatch")
+    return names, host, cert
+
+
+def _read_remote_service_record(path):
+    raw = _read_remote_service_material(path, secret=True, nofollow=True,
+                                        limit=_REMOTE_SERVICE_RECORD_LIMIT)
+    scope = path.stem
     try:
-        record = json.loads(raw)
-        cert = record["fullchain_pem"]
-        key = record["key_pem"]
-        scope, names, host = _remote_service_scope(_pem_first_cert(cert))
-        if scope + ".json" != path.name or type(record["version"]) is not int or record["version"] != 1:
-            raise ValueError("scope mismatch")
+        from frp_frontend import _unique_json
+        record = json.loads(raw, object_pairs_hook=_unique_json)
+        if not isinstance(record, dict) or type(record.get("version")) is not int:
+            raise ValueError("invalid record version")
+        if record["version"] == 1 and set(record) == {"version", "fullchain_pem", "key_pem"}:
+            current = {k: record[k] for k in ("fullchain_pem", "key_pem")}
+            _remote_service_cert_identity(current, scope)
+            # Deterministic migration token for the legacy single-generation record.
+            revision = hashlib.sha256(current["fullchain_pem"].encode("ascii")).hexdigest()
+            return {"version": 2, "revision": revision, "state": "STAGED",
+                    "current": current, "previous": None}
+        if (record["version"] != 2 or set(record) != {
+                "version", "revision", "state", "current", "previous"}
+                or not isinstance(record["revision"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", record["revision"])
+                or record["state"] not in ("STAGED", "REVOKED")):
+            raise ValueError("invalid record version or lifecycle state")
+        revoked = record["state"] == "REVOKED"
+        _remote_service_cert_identity(record["current"], scope, revoked=revoked)
+        if record["previous"] is not None:
+            if revoked:
+                raise ValueError("revoked scope retains private history")
+            _remote_service_cert_identity(record["previous"], scope)
+        return record
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         raise McpTlsError("invalid staged certificate record", failure_class="INVALID_CERT") from exc
-    return scope, names, host, cert, key
+
+
+def _remote_service_record_material(path: Path):
+    record = _read_remote_service_record(path)
+    if record["state"] == "REVOKED":
+        raise McpTlsError("Remote Service certificate scope withdrawn",
+                          failure_class="CERT_REVOKED")
+    scope = path.stem
+    names, host, cert = _remote_service_cert_identity(record["current"], scope)
+    return scope, names, host, cert, record["current"]["key_pem"]
+
+
+def _remote_service_record_view(scope, record):
+    revoked = record["state"] == "REVOKED"
+    material = record["current"]
+    names, host, cert = _remote_service_cert_identity(material, scope, revoked=revoked)
+    meta = parse_cert_meta(_pem_first_cert(cert))
+    if revoked:
+        state = "REVOKED"
+    elif meta["expired"] or meta["not_yet_valid"]:
+        state = "EXPIRED" if meta["expired"] else "INVALID"
+    else:
+        meta = validate_remote_service_certificate(cert, material["key_pem"], hostname=host)
+        state = "STAGED"
+    meta["chain_sha256"] = hashlib.sha256(b"".join(_strict_remote_service_chain(cert))).hexdigest()
+    view = _remote_service_public_view(scope, names, meta, state)
+    previous = record["previous"]
+    # Status describes the retained candidate, not permission to use it.
+    rollback = None
+    if previous is not None:
+        prior = parse_cert_meta(_pem_first_cert(previous["fullchain_pem"]))
+        rollback = {"fingerprint_sha256": prior["fingerprint_sha256"],
+                    "not_after": prior["not_after"]}
+    renewal = ("REPLACEMENT_REQUIRED" if state in ("REVOKED", "EXPIRED", "INVALID")
+               else "DUE" if int(meta["days_remaining"]) <= RENEWAL_DAYS_BEFORE_EXPIRY
+               else "NOT_DUE")
+    view.update(revision=record["revision"], rollback_candidate=rollback,
+                renewal=renewal, renewal_mode="MANUAL_IMPORT")
+    return view
 
 
 def _remote_service_record(path: Path) -> dict:
-    scope, names, host, cert, key = _remote_service_record_material(path)
-    meta = parse_cert_meta(_pem_first_cert(cert))
-    if meta["expired"] or meta["not_yet_valid"]:
-        state = "EXPIRED" if meta["expired"] else "INVALID"
-    else:
-        meta = validate_remote_service_certificate(cert, key, hostname=host)
-        state = "STAGED"
-    meta["chain_sha256"] = hashlib.sha256(b"".join(_strict_remote_service_chain(cert))).hexdigest()
-    return _remote_service_public_view(scope, names, meta, state)
+    return _remote_service_record_view(path.stem, _read_remote_service_record(path))
+
+
+def _write_remote_service_record(path, record):
+    raw = json.dumps(record, sort_keys=True).encode("ascii")
+    if len(raw) > _REMOTE_SERVICE_RECORD_LIMIT:
+        raise McpTlsError("Remote Service certificate history exceeds storage bound",
+                          failure_class="STAGING_FAILED")
+    fd, tmp = tempfile.mkstemp(prefix=".stage-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        durable_replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def change_remote_service_certificate(root, *, scope, revision, operation):
+    """CAS one staged SAN scope. Withdrawal is local, not CA revocation.
+
+    The current plan/lease verifier sees a changed or unavailable certificate
+    on the next authority check. Never claim live ingress or seamless reload.
+    """
+    if (not isinstance(scope, str) or not re.fullmatch(r"[0-9a-f]{64}", scope)
+            or not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{64}", revision)
+            or operation not in ("rollback", "revoke")):
+        raise McpTlsError("invalid certificate scope, revision or operation",
+                          failure_class="INVALID_CERT")
+    store = _remote_service_store(root)
+    try:
+        from frp_control_locks import lifecycle_lock_path
+        with ExclusiveFileLock(lifecycle_lock_path(_root(root)), timeout=30):
+            _check_remote_service_store(store)
+            path = store / (scope + ".json")
+            record = _read_remote_service_record(path)
+            if record["revision"] != revision:
+                raise McpTlsError("certificate revision changed; review status again",
+                                  failure_class="CERT_SCOPE_CONFLICT")
+            if operation == "revoke":
+                if record["state"] == "REVOKED":
+                    return _remote_service_record_view(scope, record)
+                # Keep a public tombstone for exact-SAN precedence. Never
+                # fall back to a wildcard or keep a rollback key after revoke.
+                updated = {"state": "REVOKED", "current": {
+                    "fullchain_pem": record["current"]["fullchain_pem"]}, "previous": None}
+            else:
+                previous = record["previous"]
+                if record["state"] != "STAGED" or previous is None:
+                    raise McpTlsError("no retained certificate rollback candidate",
+                                      failure_class="CERT_SCOPE_CONFLICT")
+                _, host, cert = _remote_service_cert_identity(previous, scope)
+                validate_remote_service_certificate(cert, previous["key_pem"], hostname=host)
+                updated = {"state": "STAGED", "current": previous, "previous": None}
+            updated.update(version=2, revision=secrets.token_hex(32))
+            view = _remote_service_record_view(scope, updated)
+            _write_remote_service_record(path, updated)
+            return view
+    except (OSError, LockTimeout) as exc:
+        raise McpTlsError("unable to change staged Remote Service certificate",
+                          failure_class="STAGING_FAILED") from exc
+
 
 
 def _reviewed_remote_service_material(root, hostname, expected):
@@ -865,7 +993,8 @@ def _select_remote_service_certificate_from_records(host: str, records: list[dic
     selected = matches[0]
     if selected["state"] != "STAGED":
         raise McpTlsError("selected Remote Service certificate is not valid",
-                          failure_class="CERT_EXPIRED" if selected["state"] == "EXPIRED" else "INVALID_CERT")
+                          failure_class={"EXPIRED": "CERT_EXPIRED", "REVOKED": "CERT_REVOKED"}.get(
+                              selected["state"], "INVALID_CERT"))
     return selected
 
 
@@ -914,12 +1043,13 @@ def remote_service_certificate_scope_coverage(plane, *, records=_UNREAD_CERTIFIC
             else:
                 raise ValueError("invalid publication scheme or TLS mode")
         except McpTlsError as exc:
-            entry["coverage"] = "EXPIRED" if exc.failure_class == "CERT_EXPIRED" else "INVALID"
+            entry["coverage"] = {"CERT_EXPIRED": "EXPIRED", "CERT_REVOKED": "REVOKED"}.get(
+                exc.failure_class, "INVALID")
         except (KeyError, TypeError, ValueError):
             entry["coverage"] = "INVALID"
         entries.append(entry)
     counts = {state: sum(e["coverage"] == state for e in entries)
-              for state in ("STAGED", "MISSING", "EXPIRED", "INVALID", "NOT_REQUIRED")}
+              for state in ("STAGED", "MISSING", "EXPIRED", "REVOKED", "INVALID", "NOT_REQUIRED")}
     return {"publications": entries, "counts": counts,
             "inventory": "INVALID" if records is None or any(r["state"] == "INVALID" for r in records) else "READABLE"}
 
@@ -1113,9 +1243,10 @@ def stage_remote_service_origin_trust(root, *, reference, ca_path):
 def stage_remote_service_certificate(root, *, cert_path, key_path, chain_path=None) -> dict:
     """Validate and atomically replace one *staged* SAN scope, never activate it.
 
-    A single secret record makes key/chain replacement atomic. Exact SAN set
-    equality permits rotation; overlapping identical SANs in distinct sets
-    reject instead of silently replacing another certificate's scope.
+    A single secret record makes current and previous key/chain replacement
+    atomic. Exact SAN equality permits manual renewal/rotation; overlapping
+    identical SANs in distinct sets reject. A withdrawn exact scope is a
+    tombstone and cannot silently fall back to a covering wildcard.
     """
     cert = _read_remote_service_material(cert_path)
     key = _read_remote_service_material(key_path, secret=True)
@@ -1126,15 +1257,14 @@ def stage_remote_service_certificate(root, *, cert_path, key_path, chain_path=No
         raise McpTlsError("invalid Remote Service certificate", failure_class="INVALID_CERT") from exc
     meta = validate_remote_service_certificate(cert, key, hostname=host, chain_pem=chain)
     meta["chain_sha256"] = hashlib.sha256(meta["fullchain_pem"]).hexdigest()
-    view = _remote_service_public_view(scope, names, meta)
     # Serialize the validated key rather than storing arbitrary trailing input.
     # Encrypted keys are already rejected by the common material validator.
     _, _, serialization, *_rest = _load_cryptography()
     key = serialization.load_pem_private_key(key, password=None).private_bytes(
         serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
         serialization.NoEncryption())
-    record = json.dumps({"version": 1, "fullchain_pem": meta["fullchain_pem"].decode("ascii"),
-                         "key_pem": key.decode("ascii")}, sort_keys=True).encode()
+    current_material = {"fullchain_pem": meta["fullchain_pem"].decode("ascii"),
+                        "key_pem": key.decode("ascii")}
     store = _remote_service_store(root)
     # Share the lifecycle boundary with Server backup/restore and settings.
     from frp_control_locks import lifecycle_lock_path, fsync_dir
@@ -1151,19 +1281,22 @@ def stage_remote_service_certificate(root, *, cert_path, key_path, chain_path=No
                     raise McpTlsError("conflicting or invalid staged certificate scope",
                                       failure_class="CERT_SCOPE_CONFLICT")
             path = store / (scope + ".json")
+            previous = None
             if path.exists() or path.is_symlink():
-                if _read_remote_service_material(path, secret=True, nofollow=True, limit=4*1024*1024) == record:
-                    return view
-            fd, tmp = tempfile.mkstemp(prefix=".stage-", dir=store)
-            try:
-                with os.fdopen(fd, "wb") as stream:
-                    stream.write(record)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                durable_replace(tmp, path)
-            finally:
-                if os.path.exists(tmp):
-                    os.unlink(tmp)
+                old = _read_remote_service_record(path)
+                if old["state"] == "REVOKED":
+                    old_meta = parse_cert_meta(_pem_first_cert(old["current"]["fullchain_pem"]))
+                    if old_meta["fingerprint_sha256"] == meta["fingerprint_sha256"]:
+                        raise McpTlsError("withdrawn certificate cannot be reimported",
+                                          failure_class="CERT_REVOKED")
+                else:
+                    if old["current"] == current_material:
+                        return _remote_service_record_view(scope, old)
+                    previous = old["current"]
+            updated = {"version": 2, "revision": secrets.token_hex(32), "state": "STAGED",
+                       "current": current_material, "previous": previous}
+            view = _remote_service_record_view(scope, updated)
+            _write_remote_service_record(path, updated)
             return view
     except (OSError, LockTimeout) as exc:
         raise McpTlsError("unable to store staged Remote Service certificate",

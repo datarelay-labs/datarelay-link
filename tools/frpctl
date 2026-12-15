@@ -1412,6 +1412,18 @@ frpctl_nav_workflow() {
     import_remote_service_certificate)
       frpctl_nav_import_certificate remote-service
       ;;
+    rollback_remote_service_certificate|revoke_remote_service_certificate)
+      frpctl_dispatch system certificate remote-service status || return $?
+      id="$(frpctl_nav_prompt_id "Certificate scope ID (0 cancels): " true)" || return 1
+      [[ -n "$id" ]] || return 0
+      value="$(frpctl_nav_prompt_id "Reviewed revision (0 cancels): " true)" || return 1
+      [[ -n "$value" ]] || return 0
+      if [[ "$1" == rollback_remote_service_certificate ]]; then
+        frpctl_dispatch system certificate remote-service rollback "$id" "$value"
+      else
+        frpctl_dispatch system certificate remote-service revoke "$id" "$value"
+      fi
+      ;;
     import_remote_service_origin_trust)
       id="$(frpctl_nav_prompt_id "Origin trust reference (0 cancels): " true)" || return 1
       [[ -n "$id" ]] || return 0
