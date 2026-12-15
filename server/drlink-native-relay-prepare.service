@@ -1,0 +1,20 @@
+[Unit]
+Description=Data Relay Link explicitly selected private Relay runtime preparation
+After=local-fs.target
+Before=drlink-allocator.service drlink-frontend.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=root
+Group=root
+ExecStartPre=/usr/bin/python3 /usr/local/lib/drlink/frp_doctor.py --require-role server
+ExecStart=/usr/bin/python3 /usr/local/lib/drlink/frp_frontend.py --provision-installed-source-topology
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+
+[Install]
+# Installed but never enabled by the ordinary installer. The separately
+# selected native qualification topology owns activation of this dependency.
+RequiredBy=drlink-allocator.service drlink-frontend.service

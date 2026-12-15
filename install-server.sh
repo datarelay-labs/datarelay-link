@@ -18,6 +18,7 @@ for f in \
   "$BASE_DIR/server/migrate_token.py" \
   "$BASE_DIR/server/drlink-server.service" \
   "$BASE_DIR/server/drlink-allocator.service" \
+  "$BASE_DIR/server/drlink-native-relay-prepare.service" \
   "$BASE_DIR/server/drlink-access.service" \
   "$BASE_DIR/server/drlink-egress.service" \
   "$BASE_DIR/server/drlink-tcp-egress.service" \
@@ -2973,6 +2974,9 @@ PY
   frp_write_compatible_systemd_unit \
     "$BASE_DIR/server/drlink-allocator.service" \
     "$unit_alloc"
+  frp_write_compatible_systemd_unit \
+    "$BASE_DIR/server/drlink-native-relay-prepare.service" \
+    "$(frp_server_fs /etc/systemd/system/drlink-native-relay-prepare.service)"
   frp_write_compatible_systemd_unit \
     "$BASE_DIR/server/drlink-access.service" \
     "$unit_access"

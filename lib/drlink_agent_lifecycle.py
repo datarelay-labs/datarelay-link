@@ -203,6 +203,28 @@ def worker(root: Optional[str] = None) -> int:
         return _worker_loop(root)
 
 
+def installed_private_relay_start(attempt_id, *, epoch, digest):
+    """Explicit reviewed startup on the existing lifecycle entrypoint.
+
+    Qualification only: ordinary heartbeat/reconciliation is unchanged.
+    Never infer a new reservation or attempt identity after a restart.
+    """
+    from drlink_frpc_supervisor import PrivateWebRelayAgent
+    from drlink_mgmt_sync import agent_management_transport
+    if not epoch or not digest:
+        raise ValueError('explicit private Relay plan required')
+    import re
+    if not re.fullmatch(r'[0-9a-f]{64}', digest):
+        raise ValueError('explicit private Relay digest invalid')
+    if load_lifecycle_intent('/') != 'running':
+        raise ValueError('private Relay Agent is paused')
+    workspace = PrivateWebRelayAgent.provision_installed_attempt(attempt_id)
+    with agent_management_transport():
+        return private_relay_worker('/', workspace=str(workspace),
+            binary=str(PrivateWebRelayAgent.INSTALLED_BINARY),
+            epoch=epoch, digest=digest, installed=True)
+
+
 def _worker_loop(root: Optional[str] = None) -> int:
     idle = max(5, int(os.environ.get("DRLINK_LIFECYCLE_IDLE_SECONDS") or DEFAULT_IDLE_SECONDS))
     retry = max(1, int(os.environ.get("DRLINK_LIFECYCLE_RETRY_SECONDS") or DEFAULT_RETRY_SECONDS))
@@ -334,6 +356,9 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)
     worker_cmd = sub.add_parser("worker")
+    worker_cmd.add_argument("--private-relay-attempt", help=argparse.SUPPRESS)
+    worker_cmd.add_argument("--epoch", help=argparse.SUPPRESS)
+    worker_cmd.add_argument("--digest", help=argparse.SUPPRESS)
     once_cmd = sub.add_parser("once")
     disconnect_cmd = sub.add_parser("disconnect")
     intent_cmd = sub.add_parser("set-intent")
@@ -364,6 +389,18 @@ def main(argv=None) -> int:
         print(json.dumps(result,sort_keys=True))
         return 0
     if args.command == "worker":
+        selected = (args.private_relay_attempt, args.epoch, args.digest)
+        if any(item is not None for item in selected):
+            if not all(selected) or args.root not in (None, '/'):
+                parser.error("installed Relay worker requires explicit attempt, epoch and digest")
+            try:
+                result = installed_private_relay_start(args.private_relay_attempt,
+                    epoch=args.epoch, digest=args.digest)
+            except Exception:
+                print("Private Relay retirement or review required.",file=__import__('sys').stderr)
+                return 1
+            print(json.dumps(result,sort_keys=True))
+            return 0
         return worker(args.root)
     if args.command == "once":
         print(json.dumps(reconcile_once(args.root), sort_keys=True))

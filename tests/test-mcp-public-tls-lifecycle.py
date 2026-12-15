@@ -2180,6 +2180,97 @@ class TestInstalledRelayFrontendGeneration(unittest.TestCase):
         self.generation.topology=self.topology
         self.generation._initialize_generation_state(mock.Mock(),15)
 
+    @unittest.skipUnless(sys.platform=='linux','native Linux preparation only')
+    def test_runtime_provision_does_not_repair_existing_directory(self):
+        cls=self.fe.InstalledNativeSourceTopology
+        with tempfile.TemporaryDirectory() as temp:
+            path=Path(temp)/'runtime'
+            uid,gid=os.geteuid(),os.getegid()
+            cls._provision_directory(path,uid,gid,0o700)
+            self.assertEqual(stat.S_IMODE(path.lstat().st_mode),0o700)
+            cls._provision_directory(path,uid,gid,0o700)
+            path.chmod(0o755)
+            with self.assertRaisesRegex(ValueError,'ownership mismatch'):
+                cls._provision_directory(path,uid,gid,0o700)
+            self.assertEqual(stat.S_IMODE(path.lstat().st_mode),0o755)
+            alias=Path(temp)/'alias'
+            alias.symlink_to(path)
+            with self.assertRaisesRegex(ValueError,'ownership mismatch'):
+                cls._provision_directory(alias,uid,gid,0o700)
+            self.assertTrue(alias.is_symlink())
+
+    @unittest.skipUnless(sys.platform=='linux','native Linux preparation only')
+    def test_source_account_provision_is_explicit_and_scope_checked(self):
+        from types import SimpleNamespace
+        import grp
+        import pwd
+        import frp_infrastructure_ports as ports
+        cls=self.fe.InstalledNativeSourceTopology
+        cfg=Path('/etc/drlink/config.json')
+        account=SimpleNamespace(pw_name=cls.ACCOUNT,pw_uid=1234,pw_gid=1234,
+                                pw_shell='/sbin/nologin')
+        group=SimpleNamespace(gr_name=cls.ACCOUNT,gr_mem=[])
+        def info(path):
+            return SimpleNamespace(st_mode=(stat.S_IFREG|0o600 if path==cfg
+                else stat.S_IFDIR|0o755),st_uid=0)
+        with mock.patch.object(self.fe.os,'geteuid',return_value=0), \
+                mock.patch.object(Path,'lstat',autospec=True,side_effect=info), \
+                mock.patch.object(Path,'resolve',autospec=True,side_effect=lambda p,**kw:p), \
+                mock.patch.object(Path,'read_text',return_value='{"deployment_mode":"single443"}') as read, \
+                mock.patch.object(ports,'web_relay_port_pool',return_value={6500,6501,6502,6503}), \
+                mock.patch.object(pwd,'getpwnam',side_effect=KeyError('missing')) as lookup, \
+                mock.patch.object(pwd,'getpwall',return_value=[account]), \
+                mock.patch.object(grp,'getgrnam',side_effect=KeyError('missing')), \
+                mock.patch.object(grp,'getgrgid',return_value=group), \
+                mock.patch.object(subprocess,'run') as create, \
+                mock.patch.object(cls,'_provision_directory') as provision, \
+                mock.patch.object(cls,'_observe',return_value=(1234,1234,1,2)), \
+                mock.patch.object(cls,'_observe_temp',return_value=()):
+            with self.assertRaisesRegex(ValueError,'not provisioned'):
+                cls.provision()
+            create.assert_not_called()
+            provision.assert_not_called()
+            read.return_value='{"deployment_mode":"direct"}'
+            with self.assertRaisesRegex(ValueError,'explicit single443'):
+                cls.provision(create_account=True)
+            create.assert_not_called()
+            read.return_value='{"deployment_mode":"single443"}'
+            lookup.side_effect=[KeyError('missing'),account]
+            cls.provision(create_account=True)
+            create.assert_called_once()
+            self.assertEqual(create.call_args.args[0][-1],cls.ACCOUNT)
+            self.assertEqual(provision.call_count,7)
+            self.assertEqual(provision.call_args_list[:2],[
+                mock.call(cls.DIRECTORY,1234,1234,0o700),
+                mock.call(cls.TEMP_DIRECTORY,0,1234,0o750)])
+            provision.reset_mock()
+            create.reset_mock()
+            lookup.side_effect=None
+            lookup.return_value=account
+            account.pw_shell='/bin/bash'
+            with self.assertRaisesRegex(ValueError,'non-login'):
+                cls.provision()
+            create.assert_not_called()
+            provision.assert_not_called()
+
+    def test_explicit_source_preparation_is_not_default_service_activation(self):
+        cls=self.fe.InstalledNativeSourceTopology
+        with mock.patch.object(cls,'provision') as provision:
+            self.fe.main(['--provision-installed-source-topology'])
+            provision.assert_called_once_with(create_account=False)
+            self.fe.main(['--provision-installed-source-topology','--create-source-account'])
+            self.assertEqual(provision.call_args, mock.call(create_account=True))
+            with self.assertRaises(SystemExit):
+                self.fe.main(['--create-source-account'])
+        source=ROOT/'server/drlink-native-relay-prepare.service'
+        unit=source.read_text()
+        self.assertIn('Before=drlink-allocator.service drlink-frontend.service',unit)
+        self.assertIn('--provision-installed-source-topology',unit)
+        self.assertNotIn('--create-source-account',unit)
+        install=(ROOT/'install-server.sh').read_text()
+        enable=install.split('frp_server_enable_units() {',1)[1].split('\n}',1)[0]
+        self.assertNotIn('drlink-native-relay-prepare',enable)
+
     def test_topology_identity_replacement_is_not_current(self):
         with mock.patch.object(self.topology,'_observe',return_value=self.topology.identity), \
                 mock.patch.object(self.topology,'_observe_temp',return_value=self.topology.temp_identity):

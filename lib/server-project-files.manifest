@@ -116,6 +116,7 @@ project usr/local/lib/drlink/release-manifest.json 0644 release-manifest.json no
 optional usr/local/lib/drlink/SHA256SUMS 0644 SHA256SUMS none
 unit etc/systemd/system/drlink-server.service 0644 server/drlink-server.service none
 unit etc/systemd/system/drlink-allocator.service 0644 server/drlink-allocator.service none
+unit etc/systemd/system/drlink-native-relay-prepare.service 0644 server/drlink-native-relay-prepare.service none
 unit etc/systemd/system/drlink-access.service 0644 server/drlink-access.service none
 unit etc/systemd/system/drlink-egress.service 0644 server/drlink-egress.service none
 unit etc/systemd/system/drlink-tcp-egress.service 0644 server/drlink-tcp-egress.service none

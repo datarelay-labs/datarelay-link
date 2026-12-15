@@ -103,11 +103,57 @@ class PrivateWebRelayAgent:
 
     Uses the existing signed management acquisition and stock frpc. Does not
     join the ordinary client's auto-restart supervisor: a lost private session
-    must be retired by the Server and receive a new lease. No installed entry
-    point invokes this class. Caller schedules reconcile and owns revocation.
+    must be retired by the Server and receive a new lease. Explicit installed
+    qualification uses this class; ordinary Agent selection is unchanged.
+    Caller schedules reconcile and owns revocation.
     """
     INSTALLED_WORKSPACE=Path('/var/lib/drlink/runtime/private-web-relay')
     INSTALLED_BINARY=Path('/usr/local/bin/frpc')
+
+    @classmethod
+    def provision_installed_attempt(cls, attempt_id):
+        """Create only new, canonical owner-only material; never repair or reuse it."""
+        import stat
+        import sys
+        from frp_control_locks import fsync_dir
+        if (sys.platform != 'linux' or os.geteuid() != 0
+                or not isinstance(attempt_id, str)
+                or not re.fullmatch(r'[0-9a-f]{32}', attempt_id)):
+            raise ValueError('installed private Relay attempt identity invalid')
+        base = cls.INSTALLED_WORKSPACE
+        # Validate every existing ancestor before creating a child. Never
+        # chmod/chown existing shared state or follow an alternate path.
+        for path in reversed(base.parents):
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                if path != base.parent:
+                    raise
+                path.mkdir(mode=0o700)
+                if not fsync_dir(path.parent):
+                    raise ValueError('private Relay runtime durability unavailable')
+                info = path.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != 0
+                    or info.st_mode & 0o022 or path.resolve(strict=True) != path):
+                raise ValueError('installed private Relay workspace ancestry unavailable')
+        try:
+            base.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        info = base.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != 0
+                or stat.S_IMODE(info.st_mode) != 0o700
+                or base.resolve(strict=True) != base):
+            raise ValueError('installed private Relay workspace parent must be owner-only')
+        if not fsync_dir(base.parent):
+            raise ValueError('private Relay runtime durability unavailable')
+        attempt = base / ('attempt-' + attempt_id)
+        # An existing attempt is permanently consumed, including after a
+        # crash before the signed reservation response. No retry or cleanup.
+        attempt.mkdir(mode=0o700)
+        if not fsync_dir(base):
+            raise ValueError('private Relay attempt durability unavailable')
+        return attempt
 
     def __init__(self,root,*,workspace,binary,installed=False):
         import stat

@@ -26,6 +26,7 @@ SNAPSHOT_RELS = tuple(snapshot_rels())
 UNIT_NAMES = (
     'drlink-server.service',
     'drlink-allocator.service',
+    'drlink-native-relay-prepare.service',
     'drlink-access.service',
     'drlink-egress.service',
     'drlink-tcp-egress.service',

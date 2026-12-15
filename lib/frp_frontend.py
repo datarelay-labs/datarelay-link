@@ -42,9 +42,9 @@ _SAFE_HOST = re.compile(r'^[A-Za-z0-9._:\[\]-]+$')
 class InstalledNativeSourceTopology:
     """Exact pre-provisioned source socket boundary for an installed owner.
 
-    This is an observation of a dedicated worker, not an installer or an
-    activation/permission decision. Never borrow the ordinary nginx account
-    or change the shared /run/drlink ancestry used by other services.
+    Observation never grants activation. Explicit preparation creates only
+    the dedicated account and runtime paths; never borrow the ordinary nginx
+    account or change shared /run/drlink ancestry used by other services.
     """
     DIRECTORY=Path('/run/drlink-frontend-source')
     TEMP_DIRECTORY=Path('/run/drlink-frontend-source-tmp')
@@ -54,6 +54,87 @@ class InstalledNativeSourceTopology:
     def __init__(self):
         self.identity=self._observe()
         self.temp_identity=self._observe_temp(self.identity[0],self.identity[1])
+
+    @staticmethod
+    def _provision_directory(path, uid, gid, mode):
+        """Create an exact new directory; do not repair a foreign one."""
+        try:
+            path.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        else:
+            fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+            try:
+                os.fchown(fd,uid,gid)
+                os.fchmod(fd,mode)
+            finally:
+                os.close(fd)
+        info=path.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or path.resolve(strict=True)!=path
+                or (info.st_uid,info.st_gid)!=(uid,gid)
+                or stat.S_IMODE(info.st_mode)!=mode):
+            raise ValueError('installed source runtime directory ownership mismatch')
+
+    @classmethod
+    def provision(cls, *, create_account=False):
+        """Explicit native Server preparation; no Relay admission or reload."""
+        import grp
+        import pwd
+        import subprocess
+        from frp_infrastructure_ports import web_relay_port_pool
+        if sys.platform!='linux' or os.geteuid()!=0:
+            raise ValueError('installed source preparation requires native Server root')
+        config=Path('/etc/drlink/config.json')
+        for path in config.parents:
+            info=path.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid!=0
+                    or info.st_mode&0o022 or path.resolve(strict=True)!=path):
+                raise ValueError('installed Server config ancestry untrusted')
+        info=config.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid!=0
+                or info.st_mode&0o022 or config.resolve(strict=True)!=config):
+            raise ValueError('installed Server config ownership unavailable')
+        cfg=json.loads(config.read_text(encoding='utf-8'),object_pairs_hook=_unique_json)
+        if (normalize_deployment_mode(cfg.get('deployment_mode'))!='single443'
+                or not web_relay_port_pool(cfg)):
+            raise ValueError('installed source preparation requires explicit single443 Relay pool')
+        for path in set(cls.DIRECTORY.parents)|set(cls.TEMP_DIRECTORY.parents):
+            info=path.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid!=0
+                    or info.st_mode&0o022 or path.resolve(strict=True)!=path):
+                raise ValueError('installed source runtime ancestry untrusted')
+        try:
+            account=pwd.getpwnam(cls.ACCOUNT)
+        except KeyError:
+            if not create_account:
+                raise ValueError('dedicated source account not provisioned') from None
+            try:
+                grp.getgrnam(cls.ACCOUNT)
+            except KeyError:
+                pass
+            else:
+                raise ValueError('unexpected existing source group')
+            # This is an explicitly selected installation operation, never
+            # performed by the boot/runtime preparation path.
+            subprocess.run(['/usr/sbin/useradd','--system','--user-group',
+                '--no-create-home','--home-dir','/nonexistent','--shell',
+                '/sbin/nologin',cls.ACCOUNT],check=True,timeout=30)
+            account=pwd.getpwnam(cls.ACCOUNT)
+        group=grp.getgrgid(account.pw_gid)
+        if (account.pw_name!=cls.ACCOUNT or group.gr_name!=cls.ACCOUNT
+                or account.pw_uid<=0 or account.pw_gid<=0
+                or account.pw_shell not in ('/sbin/nologin','/usr/sbin/nologin')
+                or any(member!=cls.ACCOUNT for member in group.gr_mem)
+                or any(other.pw_name!=cls.ACCOUNT and
+                    (other.pw_uid==account.pw_uid or other.pw_gid==account.pw_gid)
+                    for other in pwd.getpwall())):
+            raise ValueError('installed source account is not dedicated and non-login')
+        uid,gid=account.pw_uid,account.pw_gid
+        cls._provision_directory(cls.DIRECTORY,uid,gid,0o700)
+        cls._provision_directory(cls.TEMP_DIRECTORY,0,gid,0o750)
+        for name in cls.TEMP_SUBDIRS:
+            cls._provision_directory(cls.TEMP_DIRECTORY/name,uid,gid,0o700)
+        return cls()
 
     @classmethod
     def _observe(cls):
@@ -5034,8 +5115,21 @@ def main(argv=None):
     parser.add_argument('--external-intent-digest', action='store_true')
     parser.add_argument('--assert-web-relay-quiescent', action='store_true')
     parser.add_argument('--recover-installed-web-before-start', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--provision-installed-source-topology', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--create-source-account', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--service-routes-root', default='')
     args = parser.parse_args(argv)
+    if args.create_source_account and not args.provision_installed_source_topology:
+        parser.error('source account creation requires explicit topology preparation')
+    if args.provision_installed_source_topology:
+        if args.recover_installed_web_before_start:
+            parser.error('source preparation and frontend recovery are separate operations')
+        import subprocess
+        try:
+            InstalledNativeSourceTopology.provision(create_account=args.create_source_account)
+        except (OSError,ValueError,KeyError,subprocess.SubprocessError) as exc:
+            parser.exit(1,'ERROR: %s\n'%exc)
+        return
     if args.recover_installed_web_before_start:
         import drlink_mcp_tls as tls
         # Ordinary installs (including older systemd) do not need the

@@ -111,6 +111,75 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
             worker.assert_called_once_with('/',workspace=workspace,binary='/usr/local/bin/frpc',
                 epoch='fixture',digest='b'*64,retire_only=False,review_only=False,installed=True)
 
+    def test_worker_explicit_relay_start_selects_only_reviewed_attempt(self):
+        with mock.patch.object(lifecycle,'installed_private_relay_start',
+                return_value={'state':'RETIRE_REQUIRED'}) as start, \
+                mock.patch.object(lifecycle,'worker',return_value=0) as ordinary:
+            self.assertEqual(lifecycle.main(['worker']),0)
+            ordinary.assert_called_once_with(None)
+            start.assert_not_called()
+            with self.assertRaises(SystemExit):
+                lifecycle.main(['worker','--private-relay-attempt','a'*32])
+            start.assert_not_called()
+            self.assertEqual(lifecycle.main(['worker','--private-relay-attempt','a'*32,
+                '--epoch','reviewed','--digest','b'*64]),0)
+            start.assert_called_once_with('a'*32,epoch='reviewed',digest='b'*64)
+
+    def test_installed_relay_start_does_not_reserve_on_paused_or_reused_attempt(self):
+        from drlink_frpc_supervisor import PrivateWebRelayAgent
+        from contextlib import nullcontext
+        import drlink_mgmt_sync as mgmt
+        with mock.patch.object(lifecycle,'load_lifecycle_intent',return_value='paused') as intent, \
+                mock.patch.object(PrivateWebRelayAgent,'provision_installed_attempt') as provision, \
+                mock.patch.object(lifecycle,'private_relay_worker') as relay, \
+                mock.patch.object(mgmt,'agent_management_transport',side_effect=nullcontext):
+            with self.assertRaisesRegex(ValueError,'paused'):
+                lifecycle.installed_private_relay_start('a'*32,epoch='reviewed',digest='b'*64)
+            provision.assert_not_called()
+            relay.assert_not_called()
+            intent.return_value='running'
+            provision.side_effect=FileExistsError('retained attempt')
+            with self.assertRaises(FileExistsError):
+                lifecycle.installed_private_relay_start('a'*32,epoch='reviewed',digest='b'*64)
+            relay.assert_not_called()
+            provision.side_effect=None
+            provision.return_value=Path('/var/lib/drlink/runtime/private-web-relay/attempt-'+'a'*32)
+            lifecycle.installed_private_relay_start('a'*32,epoch='reviewed',digest='b'*64)
+            relay.assert_called_once_with('/',workspace=str(provision.return_value),
+                binary='/usr/local/bin/frpc',epoch='reviewed',digest='b'*64,installed=True)
+
+    @unittest.skipUnless(sys.platform=='linux','Linux installed runtime only')
+    def test_installed_relay_attempt_provisioning_never_reuses_or_repairs(self):
+        import stat
+        import drlink_frpc_supervisor as supervisor
+        from types import SimpleNamespace
+        cls=supervisor.PrivateWebRelayAgent
+        base=Path(self.root)/'runtime'/'private-web-relay'
+        original=Path.lstat
+        def fixture_lstat(path):
+            info=original(path)
+            mode=info.st_mode
+            # Simulate the canonical root-owned ancestry in a real temporary
+            # fixture, without changing host users, ACLs or /var/lib/drlink.
+            if path in base.parents:
+                mode &= ~0o022
+            return SimpleNamespace(st_mode=mode,st_uid=0)
+        with mock.patch.object(cls,'INSTALLED_WORKSPACE',base), \
+                mock.patch.object(supervisor.os,'geteuid',return_value=0), \
+                mock.patch.object(Path,'lstat',autospec=True,side_effect=fixture_lstat):
+            attempt=cls.provision_installed_attempt('a'*32)
+            self.assertEqual(stat.S_IMODE(original(attempt).st_mode),0o700)
+            self.assertEqual(stat.S_IMODE(original(base).st_mode),0o700)
+            with self.assertRaises(FileExistsError):
+                cls.provision_installed_attempt('a'*32)
+            with self.assertRaisesRegex(ValueError,'attempt identity'):
+                cls.provision_installed_attempt('../foreign')
+            base.chmod(0o755)
+            with self.assertRaisesRegex(ValueError,'owner-only'):
+                cls.provision_installed_attempt('b'*32)
+            self.assertEqual(stat.S_IMODE(original(base).st_mode),0o755)
+            self.assertFalse((base/('attempt-'+'b'*32)).exists())
+
     def test_private_relay_excludes_existing_agent_writers_until_teardown(self):
         import drlink_frpc_supervisor as supervisor
         import drlink_mgmt_sync as mgmt

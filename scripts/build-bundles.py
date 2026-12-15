@@ -122,6 +122,7 @@ files=[
  'server/migrate_token.py',
  'server/drlink-server.service',
  'server/drlink-allocator.service',
+ 'server/drlink-native-relay-prepare.service',
  'server/drlink-access.service',
  'server/drlink-egress.service',
  'server/drlink-tcp-egress.service',

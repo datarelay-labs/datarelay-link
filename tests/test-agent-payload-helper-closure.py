@@ -31,6 +31,12 @@ class AgentPayloadHelperClosureTest(unittest.TestCase):
         missing = sorted(names - set(AGENT_LIB_FILES) - SERVER_ONLY_OPTIONAL)
         self.assertEqual(missing, [], "Agent payload lacks helpers: %s" % missing)
 
+    def test_private_relay_runtime_import_is_in_install_and_lineage_manifest(self):
+        from drlink_agent_payload import AGENT_CRITICAL_LINEAGE_FILES
+        for name in ('frp_frontend.py','drlink_frpc_supervisor.py','drlink_mgmt_sync.py'):
+            self.assertIn(name,AGENT_LIB_FILES)
+            self.assertIn(name,AGENT_CRITICAL_LINEAGE_FILES)
+
     def test_install_transport_is_compiled_when_staged(self):
         text = (ROOT / "lib" / "frp-client-common.sh").read_text()
         self.assertIn(
