@@ -1287,6 +1287,98 @@ spec:
             )
         self.assertEqual(ctx.exception.failure_class, "ACME_UNAVAILABLE")
 
+    def test_issuance_cannot_resurrect_cleared_intent(self):
+        host = "mcp.example.test"
+        mcp_tls.configure_intent(self.plane, mode=mcp_tls.MODE_AUTO_ACME, hostname=host)
+        cert, key = _synth_leaf(host)
+        meta = mcp_tls.validate_cert_key_pair(cert, key, hostname=host)
+        meta.update(mode=mcp_tls.MODE_AUTO_ACME, hostname=host, fullchain_pem=cert, key_pem=key)
+
+        def late_issue(*args, **kwargs):
+            self.assertFalse(self.plane.conn.in_transaction)
+            mcp_tls.clear_tls(self.plane, self.tmp)
+            return meta
+
+        with (mock.patch.object(mcp_tls, "preflight_hostname", return_value={"ok": True}),
+              mock.patch.object(mcp_tls, "issue_acme_certificate", side_effect=late_issue)):
+            with self.assertRaises(mcp_tls.McpTlsError) as ctx:
+                mcp_tls.issue_and_activate(self.plane, self.tmp, reload=False)
+        self.assertEqual(ctx.exception.failure_class, "TLS_ISSUANCE_SUPERSEDED")
+        self.assertEqual(mcp_tls.load_state(self.plane), mcp_tls.default_state())
+        self.assertFalse((mcp_tls.active_dir(self.tmp) / "meta.json").exists())
+
+    def test_failed_renewal_cannot_overwrite_replaced_intent(self):
+        host = "mcp.example.test"
+        mcp_tls.configure_intent(self.plane, mode=mcp_tls.MODE_AUTO_ACME, hostname=host)
+        replacement = {}
+
+        def late_failure(*args, **kwargs):
+            replacement.update(mcp_tls.configure_intent(
+                self.plane, hostname="replacement.example.test"))
+            raise mcp_tls.McpTlsError("late failure", failure_class="ACME_UNAVAILABLE")
+
+        with (mock.patch.object(mcp_tls, "preflight_hostname", return_value={"ok": True}),
+              mock.patch.object(mcp_tls, "issue_acme_certificate", side_effect=late_failure)):
+            result = mcp_tls.renew_if_due(self.plane, self.tmp, force=True, reload=False)
+        self.assertFalse(result["renewed"])
+        self.assertEqual(result["failure_class"], "TLS_ISSUANCE_SUPERSEDED")
+        self.assertEqual(mcp_tls.load_state(self.plane), replacement)
+        self.assertIsNone(replacement["pending_intent"])
+
+    def test_issuance_rejects_concurrent_attempt_and_purge(self):
+        host = "mcp.example.test"
+        mcp_tls.configure_intent(self.plane, mode=mcp_tls.MODE_AUTO_ACME, hostname=host)
+        cert, key = _synth_leaf(host)
+        meta = mcp_tls.validate_cert_key_pair(cert, key, hostname=host)
+        meta.update(mode=mcp_tls.MODE_AUTO_ACME, hostname=host, fullchain_pem=cert, key_pem=key)
+
+        def first_issue(*args, **kwargs):
+            pending = mcp_tls.load_state(self.plane)
+            self.assertTrue(pending["pending_intent"]["attempt_id"])
+            self.assertFalse(self.plane.conn.in_transaction)
+            other = ControlPlane(self.tmp)
+            try:
+                with self.assertRaises(mcp_tls.McpTlsError) as ctx:
+                    mcp_tls.issue_and_activate(other, self.tmp, reload=False)
+                self.assertEqual(ctx.exception.failure_class, "TLS_LOCK_TIMEOUT")
+                with self.assertRaises(mcp_tls.McpTlsError) as ctx:
+                    mcp_tls.clear_tls(other, self.tmp, purge_secrets=True)
+                self.assertEqual(ctx.exception.failure_class, "TLS_LOCK_TIMEOUT")
+                self.assertEqual(mcp_tls.load_state(other), pending)
+            finally:
+                other.close()
+            return meta
+
+        with (mock.patch.object(mcp_tls, "preflight_hostname", return_value={"ok": True}),
+              mock.patch.object(mcp_tls, "issue_acme_certificate", side_effect=first_issue) as issue):
+            result = mcp_tls.issue_and_activate(self.plane, self.tmp, reload=False)
+        self.assertEqual(issue.call_count, 1)
+        self.assertIsNone(result["pending_intent"])
+        self.assertEqual(result["fingerprint_sha256"], meta["fingerprint_sha256"])
+        self.assertEqual(result["status"], mcp_tls.compute_status(result, meta))
+        self.assertNotEqual(result["status"], mcp_tls.STATUS_PENDING)
+
+    def test_issuance_intent_aba_does_not_restore_stale_frontend(self):
+        host = "mcp.example.test"
+        mcp_tls.configure_intent(self.plane, mode=mcp_tls.MODE_AUTO_ACME, hostname=host)
+        snapshot = {"candidate": b"temporary"}
+        def late_failure(*args, **kwargs):
+            mcp_tls.configure_intent(self.plane, hostname="replacement.example.test")
+            mcp_tls.configure_intent(self.plane, hostname=host)
+            raise mcp_tls.McpTlsError("late failure", failure_class="ACME_UNAVAILABLE")
+        with (mock.patch.object(mcp_tls, "preflight_hostname", return_value={"ok": True}),
+              mock.patch.object(mcp_tls, "prepare_acme_http01_frontend", return_value=snapshot),
+              mock.patch.object(mcp_tls, "restore_acme_http01_frontend") as restore,
+              mock.patch.object(mcp_tls, "issue_acme_certificate", side_effect=late_failure)):
+            with self.assertRaises(mcp_tls.McpTlsError) as ctx:
+                mcp_tls.issue_and_activate(self.plane, self.tmp, reload=False)
+        self.assertEqual(ctx.exception.failure_class, "TLS_ISSUANCE_SUPERSEDED")
+        restore.assert_not_called()
+        state = mcp_tls.load_state(self.plane)
+        self.assertEqual(state["hostname"], host)
+        self.assertIsNone(state["pending_intent"])
+        self.assertEqual(state["last_failure_class"], "")
+
     def test_renewal_uses_same_acme_runtime_path(self):
         host = "mcp.example.test"
         dispatch(["set", "mcp-server", "hostname", host], root=self.tmp)

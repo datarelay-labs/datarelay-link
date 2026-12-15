@@ -85,6 +85,7 @@ META_KEY = "mcp_tls"
 # The lock survives a purge of certificate/account material; unlinking a held
 # lock would let a concurrent renewal acquire a second inode.
 LOCK_REL = "var/lib/drlink/mcp-tls.lock"
+ISSUANCE_LOCK_REL = "var/lib/drlink/mcp-tls-issuance.lock"
 STATE_TREE_REL = "var/lib/drlink/tls/mcp"
 
 _HOSTNAME_RE = re.compile(
@@ -4593,6 +4594,7 @@ def _configure_intent(
 ) -> dict:
     """DB-only intent writer for real transactions and scratch previews."""
     state = load_state(plane)
+    prior = dict(state)
     if mode is not None:
         state["mode"] = normalize_mode(mode)
         if state["mode"] == MODE_AUTO_ACME:
@@ -4632,6 +4634,12 @@ def _configure_intent(
         state["renewal_enabled"] = True  # local reissue before expiry
     if state.get("hostname") and (hostname is not None or mode is not None):
         _validate_external_tls_role(getattr(plane, "root", None), state["hostname"])
+    # Invalidate an in-flight attempt even if a later edit restores the
+    # original values (ABA). Real writers share the lifecycle lock.
+    if prior.get("pending_intent") and any(state[k] != prior[k] for k in (
+            "mode", "hostname", "contact_email", "acme_environment", "acme_directory_url")):
+        state["pending_intent"] = None
+        state["status"] = compute_status(state)
     save_state(plane, state)
     _audit(
         plane,
@@ -4693,7 +4701,8 @@ def _validate_agent_tls_roles(root, hostname, mode):
 
 
 def activate_material(plane, root, meta: dict, *, reload: bool = True, health_port: Optional[int] = None,
-                      health_ca: Optional[str] = None, validate_proxy_cfg: Optional[Callable] = None) -> dict:
+                      health_ca: Optional[str] = None, validate_proxy_cfg: Optional[Callable] = None,
+                      _renewal: bool = False) -> dict:
     """Stage → validate → activate → reload → health. Preserves previous on failure."""
     if plane.conn.in_transaction:
         raise McpTlsError('TLS activation requires autonomous transaction',
@@ -4779,14 +4788,18 @@ def activate_material(plane, root, meta: dict, *, reload: bool = True, health_po
         state["not_before"] = meta.get("not_before") or ""
         state["not_after"] = meta.get("not_after") or ""
         state["days_remaining"] = meta.get("days_remaining")
-        state["status"] = compute_status(state, meta)
         state["last_success_at"] = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
         state["last_failure_class"] = ""
         state["pending_intent"] = None
+        state["status"] = compute_status(state, meta)
         state["cloud_compatible"] = cloud_compatible_for_mode(mode)
         state["private_ca_warning"] = mode == MODE_PRIVATE_CA
         if mode == MODE_AUTO_ACME:
             state["renewal_enabled"] = True
+        if _renewal:
+            state["last_renewal_at"] = state["last_success_at"]
+            state["renewal_attempt_count"] = 0
+            state["next_renewal_after"] = ""
         save_state(plane, state)
         _audit(
             plane,
@@ -4804,35 +4817,73 @@ def activate_material(plane, root, meta: dict, *, reload: bool = True, health_po
     return _with_tls_lock(root, _do)
 
 
+def _assert_issuance_owner(plane, expected):
+    current = load_state(plane)
+    if current != expected:
+        raise McpTlsError("TLS issuance intent was replaced; discarded obsolete result",
+                          failure_class="TLS_ISSUANCE_SUPERSEDED")
+
+
 def issue_and_activate(plane, root=None, *, reload: bool = True, health_port: Optional[int] = None,
                        health_ca: Optional[str] = None, validate_proxy_cfg: Optional[Callable] = None,
-                       directory_url_override: Optional[str] = None) -> dict:
-    """Issue (ACME / PRIVATE_CA) outside DB txn, then atomically activate."""
+                       directory_url_override: Optional[str] = None,
+                       _expected_state=None, _renewal_now=None) -> dict:
+    """One issuer owns shared ACME account/challenges; lifecycle locks are short."""
     root = _root(root)
-    state = load_state(plane)
-    mode = state.get("mode") or ""
-    host = state.get("hostname") or ""
-    if not mode:
-        raise McpTlsError("configure TLS mode before issuance", failure_class="TLS_MODE_REQUIRED")
-    if not host:
-        raise McpTlsError("configure MCP TLS hostname before issuance", failure_class="HOSTNAME_REQUIRED")
-    if mode == MODE_USER_CERTIFICATE:
-        raise McpTlsError(
-            "USER_CERTIFICATE mode requires system certificate import, not issue",
-            failure_class="TLS_MODE_INVALID",
-        )
+    if plane.conn.in_transaction:
+        raise McpTlsError("TLS issuance requires autonomous transaction",
+                          failure_class="PROXY_CONFIG_INVALID")
+    try:
+        # Separate process-death-released lock, never the SQLite writer,
+        # registry or lifecycle lock during external DNS/ACME polling.
+        with ExclusiveFileLock(root / ISSUANCE_LOCK_REL, timeout=0):
+            return _issue_and_activate_owned(
+                plane, root, reload=reload, health_port=health_port,
+                health_ca=health_ca, validate_proxy_cfg=validate_proxy_cfg,
+                directory_url_override=directory_url_override,
+                expected_state=_expected_state, renewal_now=_renewal_now)
+    except LockTimeout as exc:
+        raise McpTlsError("another TLS issuance or lifecycle operation is in progress",
+                          failure_class="TLS_LOCK_TIMEOUT") from exc
 
-    _validate_agent_tls_roles(root, host, mode)
-    # Record pending intent without holding ACME in a write txn.
-    state["pending_intent"] = {
-        "mode": mode,
-        "hostname": host,
-        "requested_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
-    }
-    state["status"] = STATUS_PENDING
-    save_state(plane, state)
-    _audit(plane, "acme_issuance_requested" if mode == MODE_AUTO_ACME else "private_ca_issuance_requested",
-           hostname=host, mode=mode)
+
+def _issue_and_activate_owned(plane, root, *, reload, health_port, health_ca,
+                              validate_proxy_cfg, directory_url_override,
+                              expected_state, renewal_now):
+    with acquire_lifecycle_lock(root):
+        if expected_state is not None:
+            _assert_issuance_owner(plane, expected_state)
+        state = load_state(plane)
+        mode = state.get("mode") or ""
+        host = state.get("hostname") or ""
+        if not mode:
+            raise McpTlsError("configure TLS mode before issuance", failure_class="TLS_MODE_REQUIRED")
+        if not host:
+            raise McpTlsError("configure MCP TLS hostname before issuance", failure_class="HOSTNAME_REQUIRED")
+        if mode == MODE_USER_CERTIFICATE:
+            raise McpTlsError(
+                "USER_CERTIFICATE mode requires system certificate import, not issue",
+                failure_class="TLS_MODE_INVALID",
+            )
+        _validate_agent_tls_roles(root, host, mode)
+        # Unique, durable pending owner. A dead issuer releases the file
+        # lock, so a subsequent explicit/automatic attempt can reclaim it.
+        if renewal_now is not None:
+            active = read_active_material(root)
+            if active:
+                state["days_remaining"] = active.get("days_remaining")
+        state["pending_intent"] = {
+            "attempt_id": secrets.token_hex(16),
+            "mode": mode,
+            "hostname": host,
+            "requested_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+        }
+        state["status"] = STATUS_PENDING
+        save_state(plane, state)
+        if renewal_now is not None:
+            _audit(plane, "renewal_attempted", hostname=host, mode=mode)
+        _audit(plane, "acme_issuance_requested" if mode == MODE_AUTO_ACME else "private_ca_issuance_requested",
+               hostname=host, mode=mode)
 
     acme_frontend_snapshot = None
     try:
@@ -4844,74 +4895,78 @@ def issue_and_activate(plane, root=None, *, reload: bool = True, health_port: Op
                 state.get("acme_environment") or ACME_ENV_PRODUCTION,
                 state.get("acme_directory_url") or "",
             )
-            # Guard: never let automated tests silently hit production if env says staging.
             if (state.get("acme_environment") or "").upper() == ACME_ENV_STAGING and "staging" not in directory and not directory_url_override:
                 directory = LE_STAGING_DIRECTORY
-            # Fresh certificates have no active MCP TLS leaf yet. Serve the
-            # HTTP-01 challenge on 80 before contacting the ACME CA, while
-            # preserving the existing FRP/WSS TLS identity on 443.
-            acme_frontend_snapshot = prepare_acme_http01_frontend(root, host, reload=reload)
+            with acquire_lifecycle_lock(root):
+                _assert_issuance_owner(plane, state)
+                acme_frontend_snapshot = prepare_acme_http01_frontend(root, host, reload=reload)
             meta = issue_acme_certificate(
-                root,
-                hostname=host,
-                directory_url=directory,
+                root, hostname=host, directory_url=directory,
                 contact_email=state.get("contact_email") or "",
             )
         elif mode == MODE_PRIVATE_CA:
             meta = issue_private_ca_certificate(root, hostname=host)
         else:
             raise McpTlsError("unsupported TLS mode for issue", failure_class="TLS_MODE_INVALID")
-    except McpTlsError as exc:
-        rollback_error = None
-        if acme_frontend_snapshot:
-            try:
-                restore_acme_http01_frontend(root, acme_frontend_snapshot, reload=reload)
-            except Exception as restore_exc:
-                rollback_error = restore_exc
-        state = load_state(plane)
-        state["pending_intent"] = None
-        state["last_failure_class"] = (
-            "PROXY_ROLLBACK_FAILED" if rollback_error else exc.failure_class
-        )
-        state["last_failure_at"] = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-        # Keep prior valid cert status if present
-        if state.get("fingerprint_sha256"):
-            state["status"] = compute_status(state)
-        else:
-            state["status"] = STATUS_INVALID
-        save_state(plane, state)
-        _audit(plane, "acme_issuance_failed" if mode == MODE_AUTO_ACME else "certificate_issuance_failed",
-               hostname=host, mode=mode, result="failed",
-               failure_class=state["last_failure_class"])
-        if rollback_error:
-            raise McpTlsError(
-                "ACME failed and the prior frontend could not be restored",
-                failure_class="PROXY_ROLLBACK_FAILED",
-            ) from rollback_error
-        raise
 
-    try:
-        state = activate_material(
-            plane,
-            root,
-            meta,
-            reload=reload,
-            health_port=health_port,
-            health_ca=health_ca,
-            validate_proxy_cfg=validate_proxy_cfg,
-        )
-    except Exception:
-        if acme_frontend_snapshot:
-            restore_acme_http01_frontend(root, acme_frontend_snapshot, reload=reload)
+        with acquire_lifecycle_lock(root):
+            _assert_issuance_owner(plane, state)
+            if acme_frontend_snapshot:
+                _assert_ordinary_frontend_candidate(root, acme_frontend_snapshot)
+            result = activate_material(
+                plane, root, meta, reload=reload, health_port=health_port,
+                health_ca=health_ca, validate_proxy_cfg=validate_proxy_cfg,
+                _renewal=renewal_now is not None,
+            )
+            if renewal_now is not None:
+                _audit(plane, "renewal_succeeded", hostname=host, mode=mode,
+                       extra={"fingerprint": result.get("fingerprint_sha256")})
+            _audit(plane, "acme_issuance_succeeded" if mode == MODE_AUTO_ACME else "certificate_issuance_succeeded",
+                   hostname=host, mode=mode,
+                   extra={"fingerprint": result.get("fingerprint_sha256"), "issuer": result.get("issuer")})
+            return result
+    except Exception as exc:
+        with acquire_lifecycle_lock(root):
+            # Both compensation and failure bookkeeping are owned writes.
+            # A clear/reconfigure/import or restore must never be overwritten.
+            _assert_issuance_owner(plane, state)
+            rollback_error = None
+            if acme_frontend_snapshot:
+                try:
+                    restore_acme_http01_frontend(root, acme_frontend_snapshot, reload=reload)
+                except Exception as restore_exc:
+                    rollback_error = restore_exc
+            failure_class = ("PROXY_ROLLBACK_FAILED" if rollback_error else
+                             getattr(exc, "failure_class", "ACTIVATION_FAILED"))
+            failed = dict(state)
+            failed["pending_intent"] = None
+            failed["last_failure_class"] = failure_class
+            failed["last_failure_at"] = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+            if failed.get("fingerprint_sha256"):
+                failed["status"] = compute_status(failed)
+            else:
+                failed["status"] = STATUS_INVALID
+            if renewal_now is not None:
+                active = read_active_material(root)
+                if failed.get("fingerprint_sha256") and active:
+                    failed["status"] = STATUS_RENEWAL_FAILED
+                else:
+                    days = failed.get("days_remaining")
+                    failed["status"] = STATUS_EXPIRED if days is not None and int(days) < 0 else STATUS_INVALID
+                attempt = int(failed.get("renewal_attempt_count") or 0) + 1
+                failed["renewal_attempt_count"] = attempt
+                delay = RENEWAL_BACKOFF_SCHEDULE[min(attempt - 1, len(RENEWAL_BACKOFF_SCHEDULE) - 1)]
+                failed["next_renewal_after"] = (renewal_now + timedelta(seconds=delay)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+            save_state(plane, failed)
+            _audit(plane, "acme_issuance_failed" if mode == MODE_AUTO_ACME else "certificate_issuance_failed",
+                   hostname=host, mode=mode, result="failed", failure_class=failure_class)
+            if renewal_now is not None:
+                _audit(plane, "renewal_failed", hostname=host, mode=mode,
+                       result="failed", failure_class=failure_class)
+            if rollback_error:
+                raise McpTlsError("issuance failed and prior frontend could not be restored",
+                                  failure_class="PROXY_ROLLBACK_FAILED") from rollback_error
         raise
-    _audit(
-        plane,
-        "acme_issuance_succeeded" if mode == MODE_AUTO_ACME else "certificate_issuance_succeeded",
-        hostname=host,
-        mode=mode,
-        extra={"fingerprint": state.get("fingerprint_sha256"), "issuer": state.get("issuer")},
-    )
-    return state
 
 
 def import_user_certificate(
@@ -5031,50 +5086,23 @@ def renew_if_due(
     active = read_active_material(root)
     if active:
         days = active.get("days_remaining")
-        state["days_remaining"] = days
     due = force or days is None or int(days) <= RENEWAL_DAYS_BEFORE_EXPIRY
     if not due:
         return {"renewed": False, "reason": "not_due", "state": state}
 
-    state["status"] = STATUS_RENEWING
-    save_state(plane, state)
-    _audit(plane, "renewal_attempted", hostname=state.get("hostname") or "", mode=mode)
-
-    prior_fp = state.get("fingerprint_sha256")
     try:
         new_state = issue_and_activate(
-            plane,
-            root,
-            reload=reload,
-            health_port=health_port,
+            plane, root, reload=reload, health_port=health_port,
             validate_proxy_cfg=validate_proxy_cfg,
             directory_url_override=directory_url_override,
+            _expected_state=state, _renewal_now=now,
         )
-        new_state["last_renewal_at"] = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-        new_state["renewal_attempt_count"] = 0
-        new_state["next_renewal_after"] = ""
-        save_state(plane, new_state)
-        _audit(plane, "renewal_succeeded", hostname=new_state.get("hostname") or "", mode=mode,
-               extra={"fingerprint": new_state.get("fingerprint_sha256")})
         return {"renewed": True, "state": new_state}
     except McpTlsError as exc:
-        state = load_state(plane)
-        # Preserve prior valid certificate identity
-        if prior_fp and read_active_material(root):
-            state["fingerprint_sha256"] = prior_fp
-            state["status"] = STATUS_RENEWAL_FAILED
-        else:
-            state["status"] = STATUS_EXPIRED if (days is not None and int(days) < 0) else STATUS_INVALID
-        attempt = int(state.get("renewal_attempt_count") or 0) + 1
-        state["renewal_attempt_count"] = attempt
-        delay = RENEWAL_BACKOFF_SCHEDULE[min(attempt - 1, len(RENEWAL_BACKOFF_SCHEDULE) - 1)]
-        state["next_renewal_after"] = (now + timedelta(seconds=delay)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-        state["last_failure_class"] = exc.failure_class
-        state["last_failure_at"] = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-        save_state(plane, state)
-        _audit(plane, "renewal_failed", hostname=state.get("hostname") or "", mode=mode,
-               result="failed", failure_class=exc.failure_class)
-        return {"renewed": False, "reason": "failed", "failure_class": exc.failure_class, "state": state}
+        # The attempt owner records its outcome before releasing lifecycle.
+        # A busy/superseded attempt must not write stale backoff or cert state.
+        return {"renewed": False, "reason": "failed", "failure_class": exc.failure_class,
+                "state": load_state(plane)}
 
 
 def _disable_tls_frontend(root):
@@ -5111,6 +5139,13 @@ def clear_tls(plane, root=None, *, purge_secrets: bool = False) -> dict:
                 shutil.rmtree(tree)
         _audit(plane, "certificate_removed", result="ok")
         return state
+    if purge_secrets:
+        try:
+            with ExclusiveFileLock(root / ISSUANCE_LOCK_REL, timeout=0):
+                return _with_tls_lock(root, clear)
+        except LockTimeout as exc:
+            raise McpTlsError("TLS issuance in progress; retry certificate purge",
+                              failure_class="TLS_LOCK_TIMEOUT") from exc
     return _with_tls_lock(root, clear)
 
 
