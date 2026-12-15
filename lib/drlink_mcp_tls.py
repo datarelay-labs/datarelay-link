@@ -2016,6 +2016,8 @@ def refresh_frontend_config(root, *, enabled: bool = True,
             raise McpTlsError('installed single-443 frontend configuration is missing', failure_class='PROXY_CONFIG_INVALID')
         return None
     old = path.read_bytes()
+    if _private_relay_frontend_journal_path(base).exists() or _private_relay_frontend_journal_path(base).is_symlink():
+        raise McpTlsError('private relay frontend recovery required',failure_class='PROXY_CONFIG_INVALID')
     if b'# DRLINK_PRIVATE_RELAY_CONTROL_SHA256=' in old:
         # Ordinary certificate/ACME regeneration cannot silently remove an
         # owned mapping. The relay lifecycle must retire it first.
@@ -2053,6 +2055,235 @@ def _relay_frontend_marker(raw):
     return value
 
 
+
+def _private_relay_frontend_journal_path(base):
+    # Non-secret derived config bytes and review metadata only. Same directory
+    # as the configuration so durability does not depend on ephemeral /run.
+    return base/'etc/drlink/private-relay-frontend-transition.json'
+
+
+def _write_private_relay_frontend_file(path,raw):
+    from frp_control_locks import fsync_dir
+    fd,tmp=tempfile.mkstemp(prefix='.relay-frontend-',dir=str(path.parent))
+    try:
+        with os.fdopen(fd,'wb') as handle:
+            handle.write(raw)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp,path)
+        if not fsync_dir(path.parent):
+            raise OSError('private relay frontend directory durability unavailable')
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def _store_private_relay_frontend_journal(base,record):
+    path=_private_relay_frontend_journal_path(base)
+    raw=json.dumps(record,sort_keys=True,separators=(',',':')).encode('utf-8')
+    if len(raw)>8*1024*1024:
+        raise ValueError('private relay frontend recovery journal exceeds bound')
+    if path.is_symlink():
+        raise ValueError('unsafe private relay frontend recovery journal')
+    _write_private_relay_frontend_file(path,raw)
+
+
+def _read_private_relay_frontend_journal(base):
+    import base64
+    from frp_frontend import _unique_json
+    path=_private_relay_frontend_journal_path(base)
+    try:
+        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd,'rb') as handle:
+        info=os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or stat.S_IMODE(info.st_mode)!=0o600:
+            raise ValueError('unsafe private relay frontend recovery journal')
+        raw=handle.read(8*1024*1024+1)
+    if len(raw)>8*1024*1024:
+        raise ValueError('private relay frontend recovery journal exceeds bound')
+    record=json.loads(raw,object_pairs_hook=_unique_json)
+    fields={'schema_version','previous','candidate','previous_sha256','candidate_sha256',
+            'previous_reviews','current_reviews'}
+    if not isinstance(record,dict) or set(record)!=fields or type(record['schema_version']) is not int or record['schema_version']!=1:
+        raise ValueError('invalid private relay frontend recovery journal')
+    for name,reviews in (('previous','previous_reviews'),('candidate','current_reviews')):
+        content=base64.b64decode(record[name],validate=True)
+        if (hashlib.sha256(content).hexdigest()!=record[name+'_sha256']
+                or _relay_frontend_marker(content)!=(
+                    _relay_frontend_review_digest(record[reviews]) if record[reviews] else None)):
+            raise ValueError('private relay frontend recovery journal identity mismatch')
+        record[name]=content
+    return record
+
+
+def _clear_private_relay_frontend_journal(base):
+    from frp_control_locks import fsync_dir
+    path=_private_relay_frontend_journal_path(base)
+    path.unlink()
+    if not fsync_dir(path.parent):
+        raise OSError('private relay journal deletion durability unavailable')
+
+
+
+class NativeRelayFrontendGeneration:
+    """Fence the exact isolated nginx master and worker generation.
+
+    verify_routes must independently observe native route behavior; a config
+    digest and successful HUP alone are never sufficient. The caller owns
+    the direct Popen child. No mutable PID file or production master is used.
+    """
+    def __init__(self,root,process,*,executable,verify_routes,timeout=15):
+        import signal
+        from drlink_frpc_supervisor import process_start
+        self.base=_root(root).resolve(strict=True)
+        self.path=self.base/'etc/drlink/frontend.conf'
+        if (sys.platform!='linux' or self.base==Path('/') or not isinstance(process,subprocess.Popen)
+                or not callable(verify_routes) or not hasattr(os,'pidfd_open')
+                or not hasattr(signal,'pidfd_send_signal')
+                or type(timeout) not in (int,float) or not 0<timeout<=60):
+            raise ValueError('isolated native frontend generation authority unavailable')
+        binary=Path(executable)
+        info=binary.stat()
+        if (not binary.is_absolute() or binary.resolve(strict=True)!=binary
+                or not stat.S_ISREG(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022
+                or process.poll() is not None):
+            raise ValueError('untrusted native frontend master')
+        self.process=process
+        self.binary_identity=(info.st_dev,info.st_ino)
+        self.start=process_start(process.pid)
+        self.verify_routes=verify_routes
+        self.timeout=timeout
+        self.previous_workers=set()
+        self.reload_pending=False
+        self.pidfd=os.pidfd_open(process.pid)
+        try:
+            if not self._master_current():
+                raise ValueError('native frontend master identity mismatch')
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        if self.pidfd is not None:
+            os.close(self.pidfd)
+            self.pidfd=None
+
+    def _master_current(self):
+        from drlink_frpc_supervisor import process_start
+        try:
+            proc=Path('/proc')/str(self.process.pid)
+            info=(proc/'exe').stat()
+            args=(proc/'cmdline').read_bytes().split(b'\0')
+            path=os.fsencode(self.path)
+            title=args[0].split(b' ')
+            config_matches=(b'-c' in args and args[args.index(b'-c')+1]==path
+                            or b'-c' in title and title[title.index(b'-c')+1]==path)
+            return (self.pidfd is not None and self.process.poll() is None
+                and bool(self.start) and process_start(self.process.pid)==self.start
+                and (info.st_dev,info.st_ino)==self.binary_identity
+                and (proc/'ns/net').stat().st_ino==Path('/proc/self/ns/net').stat().st_ino
+                and config_matches)
+        except (OSError,ValueError,IndexError):
+            return False
+
+    def _workers(self):
+        from drlink_frpc_supervisor import process_start
+        if not self._master_current():
+            raise ValueError('native frontend master no longer owned')
+        pid=self.process.pid
+        children=(Path('/proc')/str(pid)/'task'/str(pid)/'children').read_text().split()
+        workers=set()
+        for value in children:
+            child=int(value)
+            proc=Path('/proc')/value
+            try:
+                title=(proc/'cmdline').read_bytes().split(b'\0',1)[0]
+                info=(proc/'exe').stat()
+                start=process_start(child)
+                if ((info.st_dev,info.st_ino)==self.binary_identity
+                        and title.startswith(b'nginx: worker process') and start):
+                    workers.add((child,start))
+                else:
+                    raise ValueError('unrecognized native frontend child')
+            except FileNotFoundError:
+                continue
+        if not self._master_current():
+            raise ValueError('native frontend master changed during worker observation')
+        return workers
+
+    def reload_exact(self):
+        import signal
+        workers=self._workers()
+        if not workers:
+            raise ValueError('native frontend has no verified prior workers')
+        self.previous_workers.update(workers)
+        self.reload_pending=True
+        if not self._master_current():
+            raise ValueError('native frontend master changed before reload')
+        signal.pidfd_send_signal(self.pidfd,signal.SIGHUP)
+
+    def verify_exact(self,expected):
+        from drlink_frpc_supervisor import process_start
+        deadline=time.monotonic()+self.timeout
+        while time.monotonic()<deadline:
+            if hashlib.sha256(self.path.read_bytes()).hexdigest()!=expected['config_sha256']:
+                return False
+            workers=self._workers()
+            retired=not any(process_start(pid)==start for pid,start in self.previous_workers)
+            if workers and (not self.reload_pending or retired and not workers&self.previous_workers):
+                if (self.verify_routes(expected) is True and self._workers()==workers
+                        and hashlib.sha256(self.path.read_bytes()).hexdigest()==expected['config_sha256']):
+                    self.previous_workers.clear()
+                    self.reload_pending=False
+                    return True
+            time.sleep(0.05)
+        return False
+
+
+def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact):
+    """Recover an interrupted isolated transition without resuming any lease.
+
+    Quarantine is an internal durable retirement operation, called before
+    acquiring the lifecycle lock to retain registry/SQLite lock ordering.
+    Recovery deliberately restores only an empty prior mapping. A prior
+    generation with private routes needs a fresh supervised removal review;
+    do not restore routes to potentially dead or reassigned children.
+    """
+    from frp_control_locks import lifecycle_lock_path
+    base=_root(root).resolve(strict=True)
+    if base==Path('/') or not all(callable(fn) for fn in (quarantine,reload_exact,verify_exact)):
+        raise McpTlsError('private relay recovery requires isolated native authority',
+                          failure_class='PROXY_CONFIG_INVALID')
+    if quarantine() is not True:
+        raise McpTlsError('private relay quarantine unconfirmed',failure_class='PROXY_CONFIG_INVALID')
+    with ExclusiveFileLock(lifecycle_lock_path(base),timeout=30):
+        record=_read_private_relay_frontend_journal(base)
+        path=base/'etc/drlink/frontend.conf'
+        if record is None:
+            if path.is_file() and _relay_frontend_marker(path.read_bytes()) is not None:
+                raise McpTlsError('private relay mapping retained without recovery journal; quarantine required',
+                                  failure_class='PROXY_RELOAD_FAILED')
+            return {'state':'NO_JOURNAL','activation':'NOT_ACTIVE'}
+        if not path.is_file() or path.is_symlink() or path.resolve()!=path:
+            raise McpTlsError('private relay recovery frontend unavailable',failure_class='PROXY_CONFIG_INVALID')
+        observed=path.read_bytes()
+        if observed not in (record['previous'],record['candidate']) or record['previous_reviews']:
+            raise McpTlsError('private relay recovery requires explicit mapping removal review; quarantine retained',
+                              failure_class='PROXY_RELOAD_FAILED')
+        if observed!=record['previous']:
+            _write_private_relay_frontend_file(path,record['previous'])
+        reload_exact()
+        if path.read_bytes()!=record['previous'] or verify_exact({
+            'config_sha256':record['previous_sha256'],
+            'review_digest':_relay_frontend_review_digest([]),'reviews':[]}) is not True:
+            raise McpTlsError('private relay recovery generation unconfirmed; quarantine retained',
+                              failure_class='PROXY_RELOAD_FAILED')
+        _clear_private_relay_frontend_journal(base)
+        return {'state':'RESTORED_PRIOR','config_sha256':record['previous_sha256'],'activation':'NOT_ACTIVE'}
+
+
 def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,current_reviews,
                                       review_current,reload_exact,verify_exact):
     """Apply an isolated, reviewed frontend generation and compensate on failure.
@@ -2084,6 +2315,8 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
         return verify_exact({'config_sha256':hashlib.sha256(raw).hexdigest(),
             'review_digest':digest,'reviews':deepcopy(reviews)}) is True
     with ExclusiveFileLock(lifecycle_lock_path(base),timeout=30):
+        if _read_private_relay_frontend_journal(base) is not None:
+            raise McpTlsError('private relay frontend recovery required',failure_class='PROXY_CONFIG_INVALID')
         old=path.read_bytes()
         if (hashlib.sha256(old).hexdigest()!=expected_sha256
                 or _relay_frontend_marker(old)!=(previous_digest if previous else None)):
@@ -2101,8 +2334,15 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
         if path.read_bytes()!=old or _relay_frontend_review_digest(review_current())!=current_digest:
             raise McpTlsError('private relay frontend changed before replacement',
                               failure_class='PROXY_CONFIG_INVALID')
+        import base64
+        _store_private_relay_frontend_journal(base,{
+            'schema_version':1,'previous':base64.b64encode(old).decode('ascii'),
+            'candidate':base64.b64encode(candidate).decode('ascii'),
+            'previous_sha256':hashlib.sha256(old).hexdigest(),
+            'candidate_sha256':hashlib.sha256(candidate).hexdigest(),
+            'previous_reviews':previous,'current_reviews':current})
         try:
-            _write_public_file(path,candidate,0o600)
+            _write_private_relay_frontend_file(path,candidate)
             reload_exact()
             if (path.read_bytes()!=candidate or not confirm(candidate,current,current_digest)
                     or _relay_frontend_review_digest(review_current())!=current_digest):
@@ -2115,15 +2355,17 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                 if observed not in (old,candidate):
                     raise ValueError('frontend replaced by another writer')
                 if observed!=old:
-                    _write_public_file(path,old,0o600)
+                    _write_private_relay_frontend_file(path,old)
                 reload_exact()
                 if path.read_bytes()!=old or not confirm(old,previous,previous_digest):
                     raise ValueError('prior running frontend unconfirmed')
+                _clear_private_relay_frontend_journal(base)
             except Exception:
                 raise McpTlsError('private relay frontend rollback unconfirmed; quarantine required',
                                   failure_class='PROXY_RELOAD_FAILED') from None
             raise McpTlsError('private relay frontend transition failed; previous generation restored',
                               failure_class='PROXY_RELOAD_FAILED') from None
+        _clear_private_relay_frontend_journal(base)
         return {'config_sha256':hashlib.sha256(candidate).hexdigest(),
                 'review_digest':current_digest,'port':port,'activation':'NOT_ACTIVE'}
 
@@ -2132,7 +2374,9 @@ def restore_acme_http01_frontend(root, snapshot: Optional[dict], *, reload: bool
     """Roll back a temporary HTTP-01 nginx route; never touch TLS key material."""
     if not snapshot:
         return
-    if b'# DRLINK_PRIVATE_RELAY_CONTROL_SHA256=' in Path(snapshot['path']).read_bytes():
+    if (_private_relay_frontend_journal_path(_root(root)).exists()
+            or _private_relay_frontend_journal_path(_root(root)).is_symlink()
+            or b'# DRLINK_PRIVATE_RELAY_CONTROL_SHA256=' in Path(snapshot['path']).read_bytes()):
         raise McpTlsError('private relay frontend transition owns this mapping',
                           failure_class='PROXY_CONFIG_INVALID')
     _write_public_file(snapshot['path'], snapshot['previous'], 0o600)

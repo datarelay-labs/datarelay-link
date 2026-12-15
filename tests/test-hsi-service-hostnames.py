@@ -1050,6 +1050,40 @@ class HsiServiceHostnames(unittest.TestCase):
             tls.transition_private_relay_frontend(root,**removal)
             self.assertNotIn(b"DRLINK_PRIVATE_RELAY_CONTROL_SHA256=",path.read_bytes())
 
+    def test_private_relay_frontend_crash_journal_retains_uncertain_state(self):
+        import hashlib
+        root=Path(self.tmp).resolve()
+        path=root/"etc/drlink/frontend.conf"
+        original=b"prior frontend"
+        path.write_bytes(original)
+        tls=drlink_mcp_tls
+        review={"lease_id":"a"*32}
+        with mock.patch.object(tls,"_render_current_frontend_config",return_value=("candidate frontend",443)), \
+             mock.patch.object(tls,"_validate_frontend_candidate"):
+            with self.assertRaisesRegex(tls.McpTlsError,"rollback unconfirmed"):
+                tls.transition_private_relay_frontend(root,expected_sha256=hashlib.sha256(original).hexdigest(),
+                    previous_reviews=[],current_reviews=[review],review_current=lambda:[review],
+                    reload_exact=mock.Mock(),verify_exact=mock.Mock(side_effect=[True,False,False]))
+        journal=tls._private_relay_frontend_journal_path(root)
+        self.assertTrue(journal.exists())
+        record=tls._read_private_relay_frontend_journal(root)
+        self.assertEqual(record["previous"],original)
+        path.write_bytes(record["candidate"])
+        with self.assertRaisesRegex(tls.McpTlsError,"quarantine unconfirmed"):
+            tls.recover_private_relay_frontend(root,quarantine=lambda:False,
+                reload_exact=mock.Mock(),verify_exact=mock.Mock())
+        self.assertEqual(path.read_bytes(),record["candidate"])
+        reload=mock.Mock()
+        with self.assertRaisesRegex(tls.McpTlsError,"generation unconfirmed"):
+            tls.recover_private_relay_frontend(root,quarantine=lambda:True,
+                reload_exact=reload,verify_exact=lambda _:False)
+        self.assertTrue(journal.exists())
+        result=tls.recover_private_relay_frontend(root,quarantine=lambda:True,
+            reload_exact=reload,verify_exact=lambda _:True)
+        self.assertEqual(result["state"],"RESTORED_PRIOR")
+        self.assertEqual(path.read_bytes(),original)
+        self.assertFalse(journal.exists())
+
     def test_shared443_sni_rejects_module_and_hostname_conflicts(self):
         args = {
             "public_host": "control.example.test",

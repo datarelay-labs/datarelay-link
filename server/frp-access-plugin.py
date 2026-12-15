@@ -999,6 +999,20 @@ class PrivateWebRelaySupervisor:
                 current_reviews=current,review_current=self.shared_control_reviews,
                 reload_exact=reload_exact,verify_exact=verify_exact)
 
+    def recover_shared_control_frontend(self,*,generation):
+        """Cold isolated recovery, never resume old private children."""
+        import drlink_mcp_tls as tls
+        if (not isinstance(generation,tls.NativeRelayFrontendGeneration)
+                or generation.base!=Path(self._plane.root).resolve()):
+            raise ValueError("native frontend recovery authority mismatch")
+        with self._lock:
+            def quarantine():
+                self.recover()
+                return True
+            return tls.recover_private_relay_frontend(self._plane.root,
+                quarantine=quarantine,reload_exact=generation.reload_exact,
+                verify_exact=generation.verify_exact)
+
     def handle_private_management(self,method,path,headers,raw,*,verifier,private_ports,transport_check):
         """Isolated lifecycle dispatch; installed allocator does not call this.
 
