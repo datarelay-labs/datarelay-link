@@ -2629,6 +2629,90 @@ class TestInstalledRelayFrontendGeneration(unittest.TestCase):
                     installed_resources=owner)
             stat_call.assert_not_called()
 
+    def test_installed_web_transaction_binds_exact_journal_and_stage(self):
+        peer,stage=self._installed_web_peer_fixture()
+        owner=self.generation
+        stage.record_digest='e'*64
+        resources={'digest':stage.record_digest,'directory':str(peer.directory),
+                   'worker_uid':peer.uid,'directory_identity':list(peer.identity)}
+        record={'schema_version':3,'resource_record':resources,'resource_phase':'APPLYING'}
+        guard=mcp_tls._require_installed_web_transaction
+        with mock.patch.object(mcp_tls,'_installed_web_resource_owner') as authority:
+            guard(owner,resources=resources,stage=stage)
+            authority.assert_called_with(Path('/'),resources,owner)
+            guard(owner,record,resources,stage=stage)
+            with self.assertRaises(mcp_tls.McpTlsError):
+                guard(owner,dict(record,schema_version=2),resources)
+            with self.assertRaises(mcp_tls.McpTlsError):
+                guard(owner,record,dict(resources,digest='f'*64))
+            with self.assertRaises(mcp_tls.McpTlsError):
+                guard(owner,record,None)
+            guard(owner,dict(record,resource_phase='RETIRING'),None)
+            stage.transferred=True
+            with self.assertRaises(mcp_tls.McpTlsError):
+                guard(owner,record,resources,stage=stage)
+            stage.transferred=False
+            stage.record_digest='f'*64
+            with self.assertRaises(mcp_tls.McpTlsError):
+                guard(owner,record,resources,stage=stage)
+
+    def test_installed_web_proof_requires_exact_journal_target_and_owner(self):
+        generation=self.generation
+        peer,stage=self._installed_web_peer_fixture()
+        resources={'digest':'e'*64}
+        web={'plan_digest':peer.plan_digest}
+        record=dict(schema_version=3,resource_record=resources,resource_phase='APPLYING',
+            candidate=b'candidate',candidate_sha256=peer.digest,current_reviews=[],
+            current_web_review=web,retired_web_reviews=[])
+        expected={'web_review':web,'config_sha256':peer.digest}
+        generation.verified_web_peer=peer
+        with mock.patch.object(generation,'_master_current',return_value=True), \
+                mock.patch.object(mcp_tls,'_read_private_relay_frontend_journal',return_value=record), \
+                mock.patch.object(mcp_tls,'_read_web_resource_record',return_value=resources), \
+                mock.patch.object(mcp_tls,'_require_installed_web_transaction') as guard, \
+                mock.patch.object(mcp_tls,'_expected_relay_generation',return_value=expected), \
+                mock.patch.object(mcp_tls.NativeRelayFrontendGeneration,'verify_exact',return_value=True) as verify:
+            self.assertTrue(generation.verify_exact(expected))
+            guard.assert_called_with(generation,record=record,resources=resources)
+            self.assertEqual(guard.call_count,2)
+            verify.assert_called_once_with(expected)
+            self.assertFalse(generation.verify_exact(dict(expected,config_sha256='f'*64)))
+            verify.assert_called_once_with(expected)
+            generation.verified_web_peer=peer
+            stage.record_digest='f'*64
+            stage.assert_record_current.side_effect=ValueError('record changed')
+            self.assertFalse(generation.verify_exact(expected))
+            self.assertIsNone(generation.verified_web_peer)
+
+    def test_installed_web_proof_invalidates_receipt_if_journal_changes_during_probe(self):
+        generation=self.generation
+        generation.verified_generation=('a'*64,frozenset({(1,'2')}))
+        generation.verified_web_review={}
+        generation.verified_web_peer=mock.Mock()
+        expected={'web_review':{}}
+        with mock.patch.object(generation,'_web_generation_owned',side_effect=[True,False]) as owned, \
+                mock.patch.object(mcp_tls.NativeRelayFrontendGeneration,'verify_exact',return_value=True):
+            self.assertFalse(generation.verify_exact(expected))
+            self.assertEqual(owned.call_count,2)
+        self.assertIsNone(generation.verified_generation)
+        self.assertIsNone(generation.verified_web_peer)
+
+    def test_installed_retirement_proof_refuses_unbound_or_wrong_target(self):
+        generation=self.generation
+        expected={'retired_web_reviews':[{'plan_digest':'a'*64}]}
+        with mock.patch('frp_server_config.load_config',return_value={}), \
+                mock.patch.object(mcp_tls,'_read_private_relay_frontend_journal',
+                                  return_value=None), \
+                mock.patch.object(mcp_tls.socket,'create_connection') as connect:
+            self.assertFalse(mcp_tls._retired_web_routes_absent(generation,expected,{},443))
+            connect.assert_not_called()
+        record={'schema_version':3,'resource_phase':'APPLYING'}
+        with mock.patch('frp_server_config.load_config',return_value={}), \
+                mock.patch.object(mcp_tls,'_read_private_relay_frontend_journal',return_value=record), \
+                mock.patch.object(mcp_tls.socket,'create_connection') as connect:
+            self.assertFalse(mcp_tls._retired_web_routes_absent(generation,expected,{},443))
+            connect.assert_not_called()
+
     def test_installed_control_transaction_refuses_web_and_lost_owner(self):
         generation=self.generation
         guard=mcp_tls._require_installed_control_only

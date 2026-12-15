@@ -2442,7 +2442,7 @@ def _clear_web_resource_record(base,expected_digest):
         raise OSError('web resource record clearance durability unavailable')
 
 
-def _recover_unapplied_web_resource_record(base,record,observed):
+def _recover_unapplied_web_resource_record(base,record,observed,*,installed_generation=None):
     """Reap an unpublished stage only; never infer ownership of an intent.
 
     Called under the existing lifecycle lock after lease quarantine. A
@@ -2450,12 +2450,18 @@ def _recover_unapplied_web_resource_record(base,record,observed):
     safe to remove. Applied/unknown configurations remain quarantined.
     """
     from frp_control_locks import fsync_dir
-    if (base==Path('/') or _read_private_relay_frontend_journal(base) is not None
+    if base==Path('/'):
+        _installed_web_resource_owner(base,record,installed_generation)
+        if installed_generation.path.read_bytes()!=observed:
+            raise ValueError('installed unpublished generation changed')
+    if (_read_private_relay_frontend_journal(base) is not None
             or hashlib.sha256(observed).hexdigest()!=record['prior_sha256']
             or _web_frontend_marker(observed) is not None
             or _read_web_resource_record(base)!=record):
         raise ValueError('web resource generation is not proven unpublished')
     _remove_retired_web_resources(base,record,observed)
+    if base==Path('/'):
+        _installed_web_resource_owner(base,record,installed_generation)
     _clear_web_resource_record(base,record['digest'])
 
 
@@ -3587,13 +3593,28 @@ def _retired_web_routes_absent(generation,expected,management,port,*,deadline=No
         return remaining
     try:
         reviews=expected['retired_web_reviews']
-        if expected.get('web_review') is not None or not reviews or generation.base==Path('/'):
+        if expected.get('web_review') is not None or not reviews:
             return False
         cfg=load_config(generation.base/'etc/drlink/config.json')
-        directory=Path(cfg['isolated_source_socket_dir'])
-        import pwd
+        installed=generation.base==Path('/')
+        if installed:
+            if type(generation) is not NativeInstalledRelayFrontendGeneration:
+                return False
+            record=_read_private_relay_frontend_journal(generation.base)
+            if (record is None or record['schema_version']!=3
+                    or record['resource_phase']!='RETIRING'
+                    or expected!=_expected_relay_generation(record['candidate'],
+                        record['current_reviews'],retired_web=record['retired_web_reviews'])):
+                return False
+            _installed_web_resource_owner(generation.base,record['resource_record'],generation)
+            directory,uid,identity=generation._source_topology()
+            if port!=generation.verify_routes.management_contract.port:
+                return False
+        else:
+            directory=Path(cfg['isolated_source_socket_dir'])
+            import pwd
+            uid=pwd.getpwnam(cfg['isolated_source_worker']).pw_uid
         info=directory.lstat()
-        uid=pwd.getpwnam(cfg['isolated_source_worker']).pw_uid
         if (directory.resolve(strict=True)!=directory or generation.base not in directory.parents
                 or not stat.S_ISDIR(info.st_mode) or info.st_uid!=uid or uid==0
                 or stat.S_IMODE(info.st_mode)!=0o700
@@ -3640,8 +3661,8 @@ def _retired_web_routes_absent(generation,expected,management,port,*,deadline=No
                    for parts in (line.split() for line in table)):
                 return False
         budget()
-        return True
-    except (OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError):
+        return not installed or generation._source_topology()==(directory,uid,identity)
+    except (OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError,McpTlsError):
         return False
 
 
@@ -4171,7 +4192,7 @@ class NativeInstalledRelayFrontendGeneration(NativeRelayFrontendGeneration):
     Reuse the exact reload/worker retirement/route proof implementation, but
     capture the systemd-owned master instead of launching a second nginx.
     No service start, account/directory provisioning, or public admission.
-    Existing installed transition/recovery and web resource guards remain.
+    Installed Web apply and retirement require the exact durable resource journal.
     """
     def __init__(self,*,verify_routes,timeout=15):
         import signal
@@ -4240,14 +4261,47 @@ class NativeInstalledRelayFrontendGeneration(NativeRelayFrontendGeneration):
         return result
 
     def verify_exact(self,expected):
-        # Only the control-only generation can be qualified by this adapter
-        # until installed Web resource ownership and retirement are wired.
-        if expected.get('web_review') is not None or expected.get('retired_web_reviews'):
+        # A Web proof is eligible only when the exact durable generation
+        # journal owns this candidate (or the exact retirement target).
+        web_owned=expected.get('web_review') is not None or bool(expected.get('retired_web_reviews'))
+        if web_owned and not self._web_generation_owned(expected):
             self.verified_generation=None
             self.verified_web_review=None
             self.verified_web_peer=None
             return False
-        return super().verify_exact(expected)
+        confirmed=super().verify_exact(expected)
+        if confirmed and web_owned and not self._web_generation_owned(expected):
+            # A proof never survives loss of the exact journal authority
+            # while waiting for workers or testing the route behavior.
+            self.verified_generation=None
+            self.verified_web_review=None
+            self.verified_web_peer=None
+            return False
+        return confirmed
+
+    def _web_generation_owned(self,expected):
+        try:
+            if not self._master_current():
+                return False
+            record=_read_private_relay_frontend_journal(self.base)
+            resources=_read_web_resource_record(self.base)
+            if record is None or record['schema_version']!=3:
+                return False
+            _require_installed_web_transaction(self,record=record,resources=resources)
+            web=expected.get('web_review')
+            if web is not None:
+                peer=self.web_probe.peer if isinstance(self.web_probe,NativeWebRouteProof) else self.verified_web_peer
+                if (record['resource_phase']!='APPLYING' or resources is None
+                        or peer is None or peer.generation is not self
+                        or peer.digest!=record['candidate_sha256']
+                        or not peer._installed_receipt_current()):
+                    return False
+            elif record['resource_phase']!='RETIRING':
+                return False
+            return expected==_expected_relay_generation(record['candidate'],
+                record['current_reviews'],record['current_web_review'],record['retired_web_reviews'])
+        except (OSError,ValueError,TypeError,KeyError,AttributeError,McpTlsError):
+            return False
 
     def prepare_web_probe(self,peer,*,source_address=None,port=None,ipv6_source=None,destinations=None):
         import frp_frontend as frontend
@@ -4255,7 +4309,7 @@ class NativeInstalledRelayFrontendGeneration(NativeRelayFrontendGeneration):
                 or peer.generation is not self or not peer._installed_receipt_current()
                 or peer.installed_resources.transferred or not self._master_current()):
             raise ValueError('installed web probe requires exact staged resource owner')
-        # Read-only preparation; installed apply and retirement remain gated.
+        # Preparation alone does not authorize apply or retirement.
         return super().prepare_web_probe(peer,source_address=source_address,port=port,
             ipv6_source=ipv6_source,destinations=destinations)
 
@@ -4274,6 +4328,8 @@ def _retire_bound_web_resources(base,record,target,generation,reviews):
             or generation.verify_exact(_expected_relay_generation(target,reviews)) is not True):
         raise ValueError('clean native generation retirement unconfirmed')
     resources=record['resource_record']
+    if base==Path('/'):
+        _require_installed_web_transaction(generation,record,_read_web_resource_record(base))
     if _read_web_resource_record(base) not in (None,resources):
         raise ValueError('retired resource record changed')
     directory=Path(resources['directory'])
@@ -4337,6 +4393,35 @@ def _require_installed_control_only(owner, record=None, resources=None):
                           failure_class='PROXY_CONFIG_INVALID')
 
 
+def _require_installed_web_transaction(owner,record=None,resources=None,stage=None):
+    if owner is None:
+        return
+    if record is None and resources is None:
+        return _require_installed_control_only(owner)
+    if record is not None and record['schema_version']==1 and resources is None:
+        return _require_installed_control_only(owner,record)
+    try:
+        if record is not None:
+            if record['schema_version']!=3:
+                raise ValueError('installed Web transaction requires bound resource journal')
+            snapshot=record['resource_record']
+            if resources!=snapshot and not (resources is None and record['resource_phase']=='RETIRING'):
+                raise ValueError('installed Web journal resource binding changed')
+        else:
+            snapshot=resources
+        _installed_web_resource_owner(owner.base,snapshot,owner)
+        if stage is not None:
+            from frp_frontend import NativeWebIngressResources
+            if (type(stage) is not NativeWebIngressResources
+                    or stage.installed_generation is not owner
+                    or stage.transferred or stage.record_digest!=snapshot['digest']
+                    or stage.peer is None or not stage.peer._installed_receipt_current()):
+                raise ValueError('installed Web stage identity changed')
+    except (OSError,ValueError,TypeError,KeyError,AttributeError,McpTlsError) as exc:
+        raise McpTlsError('installed Web transaction ownership unconfirmed',
+                          failure_class='PROXY_CONFIG_INVALID') from exc
+
+
 def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
                                    retained_reviews=None):
     """Remove interrupted private control mappings without resuming leases.
@@ -4356,20 +4441,21 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
                           failure_class='PROXY_CONFIG_INVALID')
     installed = _installed_control_transaction_owner(base,reload_exact,verify_exact)
     if installed is not None:
-        _require_installed_control_only(installed,
+        _require_installed_web_transaction(installed,
             _read_private_relay_frontend_journal(base),_read_web_resource_record(base))
     if quarantine() is not True:
         raise McpTlsError('private relay quarantine unconfirmed',failure_class='PROXY_CONFIG_INVALID')
     with ExclusiveFileLock(lifecycle_lock_path(base),timeout=30):
         record=_read_private_relay_frontend_journal(base)
         resources=_read_web_resource_record(base)
-        _require_installed_control_only(installed,record,resources)
+        _require_installed_web_transaction(installed,record,resources)
         path=base/'etc/drlink/frontend.conf'
         if not path.is_file() or path.is_symlink() or path.resolve()!=path:
             raise McpTlsError('private relay recovery frontend unavailable',failure_class='PROXY_CONFIG_INVALID')
         observed=path.read_bytes()
         if resources is not None and record is None:
-            _recover_unapplied_web_resource_record(base,resources,observed)
+            _recover_unapplied_web_resource_record(base,resources,observed,installed_generation=installed)
+            resources=None
             if path.read_bytes()!=observed:
                 raise McpTlsError('frontend changed during resource recovery; quarantine retained',
                                   failure_class='PROXY_RELOAD_FAILED')
@@ -4444,9 +4530,9 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
                                   failure_class='PROXY_RELOAD_FAILED')
             journal.update(schema_version=3,resource_record=record['resource_record'],
                            resource_phase='RETIRING',termination_identity=record['termination_identity'])
-        _require_installed_control_only(installed,record,resources)
+        _require_installed_web_transaction(installed,record,resources)
         _store_private_relay_frontend_journal(base,journal)
-        _require_installed_control_only(installed,record,resources)
+        _require_installed_web_transaction(installed,journal,resources)
         if installed is not None and path.read_bytes()!=observed:
             raise McpTlsError('installed recovery frontend changed after journal commit',
                               failure_class='PROXY_RELOAD_FAILED')
@@ -4507,7 +4593,7 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
     verify_exact must establish the running generation and retired-worker
     absence, including unchanged management routes, not just a config hash
     or successful signal. Installed control requires the exact native owner.
-    No installed public Web transition or default activation is enabled.
+    Installed Web requires the exact staged resource owner; no default activation is enabled.
     This synchronous transaction cannot prove recovery after process crash;
     uncertainty must retain the lease/port quarantine.
     """
@@ -4522,8 +4608,13 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
     installed = _installed_control_transaction_owner(base,reload_exact,verify_exact)
     if installed is not None and (reviewed_web_ingress is not None
                                   or web_review_current is not None or web_resources is not None):
-        raise McpTlsError('installed Web transition not yet qualified',
-                          failure_class='PROXY_CONFIG_INVALID')
+        from frp_frontend import NativeWebIngressResources
+        if (reviewed_web_ingress is None or not callable(web_review_current)
+                or type(web_resources) is not NativeWebIngressResources
+                or web_resources.installed_generation is not installed
+                or web_resources.peer is None or not web_resources.peer._installed_receipt_current()):
+            raise McpTlsError('installed Web transition requires exact staged resource owner',
+                              failure_class='PROXY_CONFIG_INVALID')
     path=base/'etc/drlink/frontend.conf'
     if not path.is_file() or path.is_symlink() or path.resolve()!=path:
         raise McpTlsError('private relay frontend configuration unavailable',failure_class='PROXY_CONFIG_INVALID')
@@ -4588,9 +4679,9 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                               failure_class='PROXY_CONFIG_INVALID')
         if not current_matches():
             raise McpTlsError('private relay frontend review stale',failure_class='PROXY_CONFIG_INVALID')
-        _require_installed_control_only(installed,resources=resources)
+        _require_installed_web_transaction(installed,resources=resources,stage=web_resources)
         if installed is not None:
-            candidate,port=installed.render_candidate(current)
+            candidate,port=installed.render_candidate(current,web_input,web_resources=web_resources)
         else:
             candidate,port=render_reviewed_relay_generation(base,current,web_input)
         if resources is not None:
@@ -4626,10 +4717,10 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
         if resources is not None:
             journal.update(schema_version=3,resource_record=resources,
                            resource_phase='APPLYING',termination_identity=None)
-        _require_installed_control_only(installed,resources=resources)
+        _require_installed_web_transaction(installed,resources=resources,stage=web_resources)
         _store_private_relay_frontend_journal(base,journal)
         try:
-            _require_installed_control_only(installed,resources=resources)
+            _require_installed_web_transaction(installed,journal,resources,stage=web_resources)
             if installed is not None and path.read_bytes()!=old:
                 raise ValueError('installed frontend changed after journal commit')
             _write_private_relay_frontend_file(path,candidate)
@@ -4658,7 +4749,7 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                 observed=path.read_bytes()
                 if observed not in (old,candidate):
                     raise ValueError('frontend replaced by another writer')
-                _require_installed_control_only(installed,resources=resources)
+                _require_installed_web_transaction(installed,journal,resources)
                 if resources is not None:
                     # Stop local acceptance before rollback. Retain the
                     # original resource snapshot across journal rewrites.
