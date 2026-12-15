@@ -41,6 +41,16 @@ class NativeDirectUpgradeTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "not pinned"):
                 upgrade._unit_sha(content)
 
+    def test_pinned_unit_rejects_duplicate_executable_or_continuation(self):
+        pinned = Path("/opt/drlink-native-mcp-preview/releases") / ("a" * 40)
+        unit = upgrade.preview.unit_content(pinned)
+        executable = next(line for line in unit.splitlines() if line.startswith("ExecStart="))
+        duplicate = unit.replace(executable, executable + "\n" + executable, 1)
+        continued = unit.replace(executable, "# unexpected continuation" + chr(92) + "\n" + executable, 1)
+        for content in (duplicate, continued):
+            with self.subTest(content=content), self.assertRaisesRegex(RuntimeError, "not pinned"):
+                upgrade._unit_sha(content)
+
     def test_validates_expected_unit_root_ownership(self):
         with tempfile.TemporaryDirectory(prefix="drlink-preview-upgrade-") as t:
             unit = Path(t) / "preview.service"

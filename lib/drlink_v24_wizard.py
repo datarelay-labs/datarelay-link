@@ -1703,8 +1703,14 @@ def _configure_mcp_local_execution(plane, io):
         except KeyError:
             return "Execution account does not exist."
         return None
+    status = plane.native_mcp_runtime_status()
     previous = plane.native_mcp_local_accounts()
     configured = plane.native_mcp_configured_profile()
+    # An invalid or unreadable managed profile is not a fresh installation.
+    # Without a recoverable account snapshot, do not offer the fresh-install
+    # filesystem-wide default or silently replace the existing authority.
+    if not configured and status.get("profile_consistency") in ("MISMATCH","INVALID","UNVERIFIED"):
+        raise ControlPlaneError("Existing execution profile cannot be verified. Review system diagnostics mcp and repair the local profile before configuration. No changes were applied.")
     replace = False
     if configured and not previous:
         _emit(io, "Existing local execution profile is not ready. Review replacement; existing authority will not be inherited automatically.")

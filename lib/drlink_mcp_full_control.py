@@ -20,6 +20,8 @@ import platform
 import stat
 from pathlib import Path
 import pwd
+import re
+import stat
 import secrets
 import select
 import signal
@@ -99,6 +101,193 @@ class Account:
                 "LANG": "C.UTF-8", "SHELL": "/bin/sh", "GIT_TERMINAL_PROMPT": "0"}
 
 
+PROFILE_PREFIX = "DRLINK_MCP_SERVER_"
+PROFILE_KEYS = frozenset(PROFILE_PREFIX + key for key in (
+    "SELF_ENABLED", "LOCAL_EXEC_ENABLED", "FULL_CONTROL_ENABLED", "ADMIN_ENABLED",
+    "ALLOWED_ROOTS", "EXEC_USER", "DEFAULT_CWD", "EXEC_ACCOUNTS", "READ_USER",
+    "LEGACY_ACCOUNT", "LEGACY_RULE_IDS")) | {"DRLINK_MCP_OAUTH_OPERATOR_IDENTITY"}
+PROFILE_JSON_KEYS = {PROFILE_PREFIX + "EXEC_ACCOUNTS", PROFILE_PREFIX + "LEGACY_RULE_IDS"}
+PROFILE_DROPIN = "etc/systemd/system/drlink-mcp-bridge.service.d/zz-native-full-control.conf"
+
+
+def _strict_profile_json(value):
+    def pairs(items):
+        result = {}
+        for key, item in items:
+            if key in result:
+                raise ValueError("duplicate profile JSON key")
+            result[key] = item
+        return result
+    def invalid_constant(_value):
+        raise ValueError("non-JSON profile constant")
+    try:
+        return json.loads(value, object_pairs_hook=pairs, parse_constant=invalid_constant)
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise FullControlDenied("Invalid or duplicate execution profile JSON") from exc
+
+
+def canonical_profile_environment(values):
+    """Normalize JSON object ordering/spacing, never account scope or list order."""
+    result = {}
+    for key, value in values.items():
+        if key not in PROFILE_KEYS or not isinstance(value, str):
+            raise FullControlDenied("Unexpected execution profile setting")
+        if key in PROFILE_JSON_KEYS:
+            result[key] = json.dumps(_strict_profile_json(value), sort_keys=True,
+                                     separators=(",", ":"), ensure_ascii=True)
+        else:
+            result[key] = value
+    return result
+
+
+def running_profile_environment_values(raw: bytes) -> dict:
+    """Extract only exact allowlisted byte keys; reject malformed managed values."""
+    if len(raw) > 1024 * 1024:
+        raise FullControlDenied("Running execution profile exceeds size limit")
+    allowed = {key.encode("ascii"): key for key in PROFILE_KEYS}
+    values = {}
+    for item in raw.split(b"\0"):
+        key, sep, value = item.partition(b"=")
+        if not sep or key not in allowed:
+            continue
+        name = allowed[key]
+        if name in values:
+            raise FullControlDenied("Duplicate running execution profile setting")
+        try:
+            values[name] = value.decode("utf-8")
+        except UnicodeError as exc:
+            raise FullControlDenied("Invalid running execution profile encoding") from exc
+    return values
+
+
+def managed_profile_environment(raw: bytes) -> dict:
+    """Read the product-generated systemd subset, not arbitrary unit syntax.
+
+    Only a single Service section and unique allowlisted Environment assignments
+    are accepted. No reset, continuation, expansion, other directives or
+    last-wins duplicate handling. Values retain exact whitespace and ordering
+    where these affect execution semantics.
+    """
+    if len(raw) > 1024 * 1024:
+        raise FullControlDenied("Execution profile exceeds size limit")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeError as exc:
+        raise FullControlDenied("Invalid execution profile encoding") from exc
+    if any(ord(c) < 32 and c not in "\t\r\n" or ord(c) == 127 for c in text):
+        raise FullControlDenied("Invalid execution profile characters")
+    values = {}
+    section = False
+    for line in text.split("\n"):
+        line = line.strip(" \t\r")
+        if not line or line.startswith(("#", ";")):
+            # systemd joins continued lines before interpreting comments.
+            if line.endswith("\\"):
+                raise FullControlDenied("Unsupported execution profile continuation")
+            continue
+        if line == "[Service]" and not section:
+            section = True
+            continue
+        match = re.fullmatch(r"Environment[ \t]*=[ \t]*(.+)", line)
+        if not section or not match:
+            raise FullControlDenied("Unexpected execution profile directive")
+        word = match.group(1)
+        if word.startswith('"'):
+            if not re.fullmatch(r'"(?:[^"\\\r\n]|\\["\\])*"', word):
+                raise FullControlDenied("Unsupported execution profile quoting")
+            word = re.sub(r'\\(["\\])', r'\1', word[1:-1])
+        elif word.startswith("'"):
+            if not re.fullmatch(r"'[^'\\\r\n]*'", word):
+                raise FullControlDenied("Unsupported execution profile quoting")
+            word = word[1:-1]
+        elif not re.fullmatch(r'[^\s"\x27\\]+', word):
+            raise FullControlDenied("Unsupported execution profile assignment")
+        # systemd specifier expansion: only escaped literal percent is accepted.
+        if "%" in word.replace("%%", ""):
+            raise FullControlDenied("Unsupported execution profile specifier")
+        key, sep, value = word.replace("%%", "%").partition("=")
+        if not sep or key not in PROFILE_KEYS or key in values:
+            raise FullControlDenied("Unexpected or duplicate execution profile setting")
+        values[key] = value
+    if not section or not values:
+        raise FullControlDenied("Missing execution profile settings")
+    return canonical_profile_environment(values)
+
+
+def read_managed_profile(root="/"):
+    """Read a trusted regular profile, including its parent directory chain."""
+    base = Path(root or "/")
+    target = base / PROFILE_DROPIN
+    current = base
+    for part in Path(PROFILE_DROPIN).parts:
+        current = current / part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            return None
+        if info.st_uid != 0 or info.st_mode & 0o022:
+            raise FullControlDenied("Unsafe execution profile ownership or mode")
+        if current == target:
+            if not stat.S_ISREG(info.st_mode):
+                raise FullControlDenied("Execution profile is not a regular file")
+        elif not stat.S_ISDIR(info.st_mode):
+            raise FullControlDenied("Unsafe execution profile directory")
+    with target.open("rb") as stream:
+        return managed_profile_environment(stream.read(1024 * 1024 + 1))
+
+
+def validate_managed_full_control_environment(values):
+    """Validate the supported singleton/multi-account managed field contract."""
+    values = canonical_profile_environment(values)
+    p = PROFILE_PREFIX
+    if any(values.get(p+key) != "1" for key in
+           ("SELF_ENABLED","LOCAL_EXEC_ENABLED","FULL_CONTROL_ENABLED")):
+        raise FullControlDenied("Managed execution profile gates are invalid")
+    if values.get(p+"ADMIN_ENABLED") not in ("0","1"):
+        raise FullControlDenied("Invalid managed administrator gate")
+    if not values.get(p+"ALLOWED_ROOTS"):
+        raise FullControlDenied("Missing managed roots")
+    entries = _profile_accounts(values)
+    if p+"EXEC_ACCOUNTS" in values:
+        if values.get(p+"EXEC_USER") != "" or values.get(p+"DEFAULT_CWD") != "" or p+"READ_USER" not in values:
+            raise FullControlDenied("Conflicting singleton and multi-account profile settings")
+        if (p+"LEGACY_ACCOUNT" in values) != (p+"LEGACY_RULE_IDS" in values):
+            raise FullControlDenied("Incomplete legacy account binding")
+        if values.get(p+"LEGACY_ACCOUNT") and values[p+"LEGACY_ACCOUNT"] not in entries:
+            raise FullControlDenied("Legacy execution account is unavailable")
+        legacy_execution_rule_ids(values)
+        reader = values[p+"READ_USER"]
+        if reader and reader not in entries:
+            raise FullControlDenied("Read-only execution account is unavailable")
+    else:
+        if any(p+key in values for key in ("READ_USER","LEGACY_ACCOUNT","LEGACY_RULE_IDS")):
+            raise FullControlDenied("Unexpected singleton account binding")
+        if values.get(p+"DEFAULT_CWD") != values[p+"ALLOWED_ROOTS"].split(os.pathsep)[0]:
+            raise FullControlDenied("Invalid singleton default directory")
+    identity = values.get("DRLINK_MCP_OAUTH_OPERATOR_IDENTITY")
+    if identity is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}",identity):
+        raise FullControlDenied("Invalid managed approval identity")
+    return values
+
+
+def managed_profile_consistency(values, root="/"):
+    """Read-only diagnostic shared with operator migration semantics."""
+    try:
+        stored = read_managed_profile(root)
+        if stored is None:
+            if values is not None and values.get(PROFILE_PREFIX+"FULL_CONTROL_ENABLED") == "1":
+                return "MISMATCH", "Running full-control profile has no managed settings file"
+            return "NOT_CONFIGURED", "No managed full-control profile"
+        stored = validate_managed_full_control_environment(stored)
+        if values is None:
+            return "UNVERIFIED", "Managed profile present; running Bridge environment unavailable"
+        if stored != canonical_profile_environment(values):
+            return "MISMATCH", "Stored execution profile differs from running Bridge"
+        return "MATCH", "Stored and running execution settings match"
+    except (FullControlDenied, OSError, UnicodeError, ValueError):
+        return "INVALID", "Managed execution profile is invalid or cannot be read safely"
+
+
 def execution_profile_status(settings: dict | None) -> dict:
     """Non-mutating readiness projection. No account/path values are returned."""
     names = {"self": "SELF_ENABLED", "local": "LOCAL_EXEC_ENABLED",
@@ -159,7 +348,7 @@ def _profile_accounts(settings) -> dict:
             raise FullControlDenied("Native execution account is not configured")
         return {name: {"uid": None, "cwd": settings.get("DRLINK_MCP_SERVER_DEFAULT_CWD") or None}}
     try:
-        entries = json.loads(raw)
+        entries = _strict_profile_json(raw)
     except (ValueError, TypeError):
         raise FullControlDenied("Invalid local execution account profile") from None
     if not isinstance(entries, dict) or not entries or len(entries) > 128:
@@ -191,7 +380,7 @@ def legacy_execution_rule_ids(settings=None) -> dict[str, str] | None:
     if "DRLINK_MCP_SERVER_EXEC_ACCOUNTS" not in settings:
         return None
     try:
-        ids = json.loads(settings.get("DRLINK_MCP_SERVER_LEGACY_RULE_IDS", "{}") or "{}")
+        ids = _strict_profile_json(settings.get("DRLINK_MCP_SERVER_LEGACY_RULE_IDS", "{}") or "{}")
         if (not isinstance(ids, dict) or len(ids) > 256 or
                 any(not isinstance(key, str) or not key or not isinstance(value, str)
                     or (value and (len(value) != 64 or any(c not in "0123456789abcdef" for c in value)))

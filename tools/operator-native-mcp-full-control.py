@@ -564,31 +564,25 @@ def running_profile_environment():
         raw = stream.read(1024 * 1024 + 1)
     if len(raw) > 1024 * 1024 or pid() != current:
         raise RolloutError("Could not verify the active execution profile")
-    allowed = {"DRLINK_MCP_SERVER_" + key for key in (
-        "SELF_ENABLED", "LOCAL_EXEC_ENABLED", "FULL_CONTROL_ENABLED", "ADMIN_ENABLED",
-        "ALLOWED_ROOTS", "EXEC_USER", "DEFAULT_CWD", "EXEC_ACCOUNTS", "READ_USER",
-        "LEGACY_ACCOUNT", "LEGACY_RULE_IDS")}
-    allowed.add("DRLINK_MCP_OAUTH_OPERATOR_IDENTITY")
-    values = {}
-    for item in raw.split(b"\0"):
-        key, sep, value = item.partition(b"=")
-        if sep and key.decode("ascii", errors="ignore") in allowed:
-            values[key.decode("ascii")] = value.decode("utf-8")
-    return values
+    from drlink_mcp_full_control import running_profile_environment_values, FullControlDenied
+    try:
+        return running_profile_environment_values(raw)
+    except FullControlDenied as exc:
+        raise RolloutError(str(exc)) from exc
 
 
 def verify_installed_profile(settings):
+    from drlink_mcp_full_control import canonical_profile_environment, FullControlDenied
     actual = running_profile_environment()
     wanted = _profile_environment(settings)
     if settings.get("approval_identity"):
         wanted["DRLINK_MCP_OAUTH_OPERATOR_IDENTITY"] = settings["approval_identity"]
-    if any(actual.get(key) != value for key, value in wanted.items()):
+    try:
+        match = canonical_profile_environment(actual) == canonical_profile_environment(wanted)
+    except FullControlDenied as exc:
+        raise RolloutError("Running Bridge profile is invalid") from exc
+    if not match:
         raise RolloutError("Running Bridge profile differs from the approved profile; review existing local overrides")
-    if "exec_accounts" in settings:
-        for key in ("READ_USER", "LEGACY_ACCOUNT", "LEGACY_RULE_IDS"):
-            env = "DRLINK_MCP_SERVER_" + key
-            if actual.get(env, "") != wanted.get(env, ""):
-                raise RolloutError("Running Bridge account bindings differ from the approved profile")
 
 
 def read_legacy_rule_snapshot(layout):
@@ -608,7 +602,16 @@ def read_legacy_rule_snapshot(layout):
 
 
 def _existing_profile_settings(values, previous_bytes):
-    """Recognize only an exact product-managed profile, not arbitrary overrides."""
+    """Recognize only semantically identical product-managed settings."""
+    from drlink_mcp_full_control import (managed_profile_environment, canonical_profile_environment,
+                                         validate_managed_full_control_environment, FullControlDenied)
+    try:
+        stored = validate_managed_full_control_environment(managed_profile_environment(previous_bytes))
+        values = canonical_profile_environment(values)
+    except FullControlDenied as exc:
+        raise RolloutError("Invalid existing operator execution profile; preserve it and review locally") from exc
+    if stored != values:
+        raise RolloutError("Existing operator execution profile differs from its running managed settings; preserve it and review locally")
     prefix = "DRLINK_MCP_SERVER_"
     if any(values.get(prefix + key) != "1" for key in
            ("SELF_ENABLED", "LOCAL_EXEC_ENABLED", "FULL_CONTROL_ENABLED")):
@@ -617,8 +620,12 @@ def _existing_profile_settings(values, previous_bytes):
     admin = values.get(prefix + "ADMIN_ENABLED") == "1"
     identity = values.get("DRLINK_MCP_OAUTH_OPERATOR_IDENTITY")
     if prefix + "EXEC_ACCOUNTS" in values:
-        from drlink_mcp_full_control import _profile_accounts
-        accounts = _profile_accounts(values)
+        from drlink_mcp_full_control import _profile_accounts, legacy_execution_rule_ids
+        try:
+            accounts = _profile_accounts(values)
+            legacy_execution_rule_ids(values)
+        except FullControlDenied as exc:
+            raise RolloutError("Invalid existing execution account or legacy Rule profile") from exc
         previous = {"exec_accounts": accounts, "roots": roots, "admin": admin,
                     "reader": values.get(prefix + "READ_USER") or None}
         if prefix + "LEGACY_ACCOUNT" in values:
@@ -628,10 +635,13 @@ def _existing_profile_settings(values, previous_bytes):
             previous["approval_identity"] = identity
     else:
         previous = profile(values.get(prefix + "EXEC_USER"), roots, admin, approval_identity=identity)
-    if dropin(previous) != previous_bytes:
+    from drlink_mcp_full_control import execution_profile_status
+    if execution_profile_status(values)["readiness"] != "Configured":
+        raise RolloutError("Existing execution account or directory profile is not verified active")
+    if managed_profile_environment(dropin(previous)) != stored:
         raise RolloutError("Existing operator execution profile differs from its running managed settings; preserve it and review locally")
     wanted = _profile_environment(previous)
-    if any(values.get(key) != value for key, value in wanted.items()):
+    if any(values.get(key) != value for key, value in canonical_profile_environment(wanted).items()):
         raise RolloutError("Existing execution profile does not match the running Bridge")
     return previous
 
@@ -640,13 +650,17 @@ def prepare_profile_update(settings, layout=Layout(), *, replace=False):
     """Prepare a reviewed additive migration, retaining every old account's authority."""
     target = layout.target(TARGETS[-1])
     previous_state = state(target, layout)
-    if previous_state is None or previous_state["sha256"] == digest(dropin(settings)):
+    if previous_state is None:
         return {"settings": settings, "previous": previous_state, "migration": False}
-    if "exec_accounts" not in settings:
-        raise RolloutError("An existing operator execution profile differs; preserve it and review locally")
     previous_bytes = target.read_bytes()
     previous_values = running_profile_environment()
     previous = _existing_profile_settings(previous_values, previous_bytes)
+    from drlink_mcp_full_control import managed_profile_environment
+    if managed_profile_environment(previous_bytes) == managed_profile_environment(dropin(settings)):
+        return {"settings": settings, "previous": previous_state, "migration": False,
+                "previous_bytes": previous_bytes, "previous_values": previous_values}
+    if "exec_accounts" not in settings:
+        raise RolloutError("An existing operator execution profile differs; preserve it and review locally")
     proposed = json.loads(json.dumps(settings))
     if "exec_accounts" in previous:
         existing = previous["exec_accounts"]
@@ -698,12 +712,27 @@ def prepare_profile_update(settings, layout=Layout(), *, replace=False):
             "legacy_count": len(proposed.get("legacy_rules", {}))}
 
 
+def effective_profile_cwd(name, entry):
+    """Use the runtime's default-directory semantics without rewriting the profile."""
+    try:
+        account = pwd.getpwnam(name)
+    except KeyError as exc:
+        raise RolloutError("Execution account no longer exists") from exc
+    if account.pw_uid != entry["uid"]:
+        raise RolloutError("Execution account changed after review")
+    cwd = entry.get("cwd", account.pw_dir)
+    if not isinstance(cwd, str) or not Path(cwd).is_absolute():
+        raise RolloutError("Execution account default directory is invalid")
+    return cwd
+
+
 def verify_selected_worker(settings, layout=Layout()):
     """Verify the selected account can load code and enter each approved root."""
     if "exec_accounts" in settings:
         for name, entry in settings["exec_accounts"].items():
+            cwd = effective_profile_cwd(name, entry)
             verify_selected_worker({"exec_user":name, "uid":entry["uid"],
-                                    "roots":list(dict.fromkeys([*entry.get("roots", settings["roots"]),entry["cwd"]]))}, layout)
+                                    "roots":list(dict.fromkeys([*entry.get("roots", settings["roots"]),cwd]))}, layout)
         return
     account = pwd.getpwnam(settings["exec_user"])
     if account.pw_uid != settings["uid"]:
@@ -794,6 +823,14 @@ def selected_worker_code_access(settings, layout=Layout()):
         os.close(fd)
 
 
+def same_running_profile(left, right):
+    from drlink_mcp_full_control import canonical_profile_environment, FullControlDenied
+    try:
+        return canonical_profile_environment(left) == canonical_profile_environment(right)
+    except FullControlDenied:
+        return False
+
+
 def configure_installed(settings, layout=Layout(), *, reviewed=None):
     """Configure ONLY the existing local execution profile of installed code.
 
@@ -809,7 +846,16 @@ def configure_installed(settings, layout=Layout(), *, reviewed=None):
     previous = state(target, layout)
     # Reuse the existing profile format and location, not a second policy.
     proposed = dropin(settings)
-    if previous is not None and previous["sha256"] == digest(proposed):
+    unchanged = previous is not None and previous["sha256"] == digest(proposed)
+    if previous is not None and reviewed and not reviewed.get("migration"):
+        from drlink_mcp_full_control import managed_profile_environment, FullControlDenied
+        if reviewed["previous"] != previous or reviewed.get("previous_bytes") != target.read_bytes():
+            raise RolloutError("Existing execution profile changed after review")
+        try:
+            unchanged = managed_profile_environment(target.read_bytes()) == managed_profile_environment(proposed)
+        except FullControlDenied as exc:
+            raise RolloutError("Invalid existing operator execution profile") from exc
+    if unchanged:
         with selected_worker_code_access(settings, layout):
             verify_selected_worker(settings, layout)
             verify_installed_profile(settings)
@@ -818,7 +864,7 @@ def configure_installed(settings, layout=Layout(), *, reviewed=None):
     if replacing:
         if (not reviewed or not reviewed.get("migration") or reviewed["settings"] != settings
                 or reviewed["previous"] != previous or reviewed["previous_bytes"] != target.read_bytes()
-                or reviewed["previous_values"] != running_profile_environment()):
+                or not same_running_profile(reviewed["previous_values"], running_profile_environment())):
             raise RolloutError("An existing operator execution profile differs or changed after review; preserve it and review locally")
     with selected_worker_code_access(settings, layout):
         verify_selected_worker(settings, layout)
@@ -845,7 +891,7 @@ def configure_installed(settings, layout=Layout(), *, reviewed=None):
                 else:
                     target.unlink()
                 restart_bridge()
-                if replacing and running_profile_environment() != reviewed["previous_values"]:
+                if replacing and not same_running_profile(running_profile_environment(), reviewed["previous_values"]):
                     raise RolloutError("Restored profile is not confirmed active")
             except Exception as restore_failure:
                 raise RolloutError("Local execution setup failed; rollback requires local review") from restore_failure
@@ -913,7 +959,7 @@ def main(argv=None):
                     print("Previous approved local accounts:")
                     for name, entry in old_accounts.items():
                         print("  %s UID %s cwd %s roots %s" %
-                              (name, entry["uid"],entry.get("cwd"),", ".join(entry.get("roots",previous["roots"]))))
+                              (name, entry["uid"],effective_profile_cwd(name, entry),", ".join(entry.get("roots",previous["roots"]))))
                     print("Previous reader: " + str(previous.get("reader") or "not configured"))
                     print("Replacement can change effective authority for existing This Server Rules. Review both local settings and affected Rules. Removed accounts are denied; changed legacy grants require explicit Rule review.")
                 elif reviewed["migration"]:
@@ -922,7 +968,7 @@ def main(argv=None):
                 if "exec_accounts" in settings:
                     for account, entry in settings["exec_accounts"].items():
                         print("Eligible execution account: %s (UID %s; default cwd %s)" %
-                              (account, entry["uid"], entry["cwd"]))
+                              (account, entry["uid"], effective_profile_cwd(account, entry)))
                         print("  Approved roots: " + ", ".join(entry.get("roots", settings["roots"])))
                     print("Read-only executor: " + (settings.get("reader") or "not configured"))
                     print("AI Access Rules are unchanged. Changing local eligibility can change their effective authority.")

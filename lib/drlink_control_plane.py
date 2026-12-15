@@ -8683,17 +8683,12 @@ class ControlPlane:
                 with open("/proc/%d/environ" % pid, "rb") as stream:
                     data = stream.read(1024 * 1024 + 1)
                 if len(data) <= 1024 * 1024 and main_pid() == pid:
-                    values = {}
-                    allowed = {b"DRLINK_MCP_SERVER_" + suffix for suffix in (
-                        b"SELF_ENABLED", b"LOCAL_EXEC_ENABLED", b"FULL_CONTROL_ENABLED",
-                        b"ADMIN_ENABLED", b"EXEC_USER", b"ALLOWED_ROOTS",
-                        b"EXEC_ACCOUNTS", b"READ_USER", b"DEFAULT_CWD",
-                        b"LEGACY_ACCOUNT", b"LEGACY_RULE_IDS")}
-                    for item in data.split(b"\0"):
-                        key, sep, value = item.partition(b"=")
-                        if sep and key in allowed:
-                            values[key.decode("ascii")] = value.decode("utf-8")
-                    return values
+                    from drlink_mcp_full_control import running_profile_environment_values, FullControlDenied
+                    try:
+                        return running_profile_environment_values(data)
+                    except FullControlDenied:
+                        LOG.warning("Invalid running Native MCP execution settings")
+                        return None
         except (OSError, ValueError, UnicodeError, subprocess.SubprocessError) as exc:
             LOG.warning(
                 "unable to inspect running Native MCP environment (%s)", type(exc).__name__
@@ -8701,14 +8696,28 @@ class ControlPlane:
             pass
         return None
 
+    def _native_mcp_profile_status(self, values) -> dict:
+        """Use one running-settings snapshot for diagnostics and account discovery."""
+        from drlink_mcp_full_control import execution_profile_status, managed_profile_consistency
+        status = execution_profile_status(values)
+        consistency, reason = managed_profile_consistency(values, self.root or "/")
+        status["profile_consistency"] = consistency
+        status["profile_reason"] = reason
+        if consistency in ("MISMATCH", "INVALID"):
+            status.update(readiness="Not ready", reason=reason)
+        elif consistency == "UNVERIFIED":
+            status.update(readiness="Unknown", reason=reason)
+        return status
+
     def native_mcp_runtime_status(self) -> dict:
-        from drlink_mcp_full_control import execution_profile_status
-        return execution_profile_status(self._native_mcp_runtime_settings())
+        return self._native_mcp_profile_status(self._native_mcp_runtime_settings())
 
     def _native_mcp_verified_accounts(self, settings):
-        """Use the executor's own account and cwd validation for operator choices."""
+        """Offer only accounts from a consistent and locally launchable profile."""
         import drlink_mcp_full_control as full
-        if full.execution_profile_status(settings)["readiness"] != "Configured":
+        status = self._native_mcp_profile_status(settings)
+        if (status["readiness"] != "Configured" or
+                status["profile_consistency"] != "MATCH"):
             return {}
         try:
             return full.eligible_accounts(settings)
@@ -8753,6 +8762,7 @@ class ControlPlane:
         import drlink_v24 as v24
         import drlink_mcp_full_control as full
         settings = self._native_mcp_runtime_settings()
+        status = self._native_mcp_profile_status(settings)
         atoms = v24.expand_permissions(self, permission) if (
             v24.get_permission_object(self, permission) or v24.get_permission_group(self, permission)) else {permission}
         result = []
@@ -8763,8 +8773,9 @@ class ControlPlane:
                     "CONFIGURED" if settings.get("DRLINK_MCP_SERVER_SELF_ENABLED")=="1" else "DENY")
                 result.append({"permission":atom,"result":state,"reason":"Server-self endpoint; live call not tested"})
                 continue
-            if settings is None:
-                result.append({"permission":atom,"result":"NOT TESTED","reason":"Running Bridge configuration not verified"})
+            if (settings is None or status["profile_consistency"] != "MATCH"
+                    or status["readiness"] != "Configured"):
+                result.append({"permission":atom,"result":"NOT TESTED","reason":status["reason"]})
                 continue
             try:
                 accounts = full.eligible_accounts(settings)
@@ -8804,6 +8815,7 @@ class ControlPlane:
             value = status[key]
             text = "Unknown (not verified)" if value is None else ("Enabled" if value else "Disabled")
             lines.append("%-20s: %s" % (label, text))
+        lines.append("Profile consistency : %s" % status.get("profile_consistency", "UNVERIFIED"))
         lines.append("Executor readiness  : %s" % status["readiness"])
         lines.append("Reason              : %s" % status["reason"])
         for account in self.native_mcp_account_details():
