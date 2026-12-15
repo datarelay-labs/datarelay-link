@@ -2,6 +2,9 @@
 
 See [docs/WINDOWS_CLIENT.md](../docs/WINDOWS_CLIENT.md) for the full user guide.
 
+
+> **Native Runtime scope update (2026-12-14):** The [expanded NRA roadmap](../docs/DATA_RELAY_ROADMAP.md) adds compatible Agent transport/bounded helper work. Existing Windows Job Object and PowerShell installation/recovery stay authoritative; full native executor rewrite (NRA-4B) is conditional on actual evidence and separate scope. Native Windows installed qualification remains pending.
+
 ## Release identity
 
 Current development target: **Data Relay Link 2.4.0** with pinned Relay Engine **FRP 0.71.0**. The documented stable baseline is **v2.3.0**. **v2.2.1** is an older published release. **v2.3.1** was not manufactured. There is no stable **v2.4.0** tag yet, so this page does not claim a current stable Windows release.

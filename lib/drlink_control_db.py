@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import json
 import itertools
+import logging
 import os
 import sqlite3
-from contextlib import contextmanager
+import threading
+import time
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -814,6 +817,21 @@ def integrity_check(conn: sqlite3.Connection) -> None:
         raise DatabaseCorruptError("foreign key check failed (%s rows)" % len(fk))
 
 
+@contextmanager
+def _connection_setup(conn):
+    """Transfer connection ownership only after every setup check succeeds."""
+    try:
+        yield conn
+    except BaseException as failure:
+        try:
+            conn.close()
+        except sqlite3.Error as close_error:
+            # Preserve the original setup failure; make cleanup uncertainty
+            # visible without disclosing database contents or replacing it.
+            failure.add_note("SQLite connection close failed: " + type(close_error).__name__)
+        raise
+
+
 def connect(path: Optional[Path] = None, root: Optional[str] = None, *, create: bool = True) -> sqlite3.Connection:
     target = Path(path) if path else db_path(root)
     if create:
@@ -822,18 +840,18 @@ def connect(path: Optional[Path] = None, root: Optional[str] = None, *, create: 
         raise ControlPlaneError("Control DB does not exist: %s" % target)
     uri = "file:%s" % target
     conn = sqlite3.connect(
-        uri, uri=True, isolation_level=None, timeout=BUSY_TIMEOUT_MS / 1000.0, check_same_thread=False
+        uri, uri=True, isolation_level=None, timeout=BUSY_TIMEOUT_MS / 1000.0,
+        check_same_thread=False, factory=MarkableConnection
     )
-    conn.row_factory = sqlite3.Row
-    _apply_pragmas(conn)
-    try:
-        found = current_schema_version(conn) if target.exists() else 0
-    except sqlite3.DatabaseError as exc:
-        conn.close()
-        raise DatabaseCorruptError(str(exc)) from exc
-    if found > SCHEMA_VERSION:
-        conn.close()
-        raise SchemaTooNewError(found, SCHEMA_VERSION)
+    with _connection_setup(conn):
+        conn.row_factory = sqlite3.Row
+        _apply_pragmas(conn)
+        try:
+            found = current_schema_version(conn) if target.exists() else 0
+        except sqlite3.DatabaseError as exc:
+            raise DatabaseCorruptError(str(exc)) from exc
+        if found > SCHEMA_VERSION:
+            raise SchemaTooNewError(found, SCHEMA_VERSION)
     return conn
 
 
@@ -859,26 +877,118 @@ def connect_read_only(
         timeout=READ_BUSY_TIMEOUT_MS / 1000.0,
         check_same_thread=False,
     )
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA query_only = ON")
-    conn.execute("PRAGMA busy_timeout = %s" % READ_BUSY_TIMEOUT_MS)
-    _apply_trusted_schema_off(conn)
-    try:
-        found = current_schema_version(conn)
-    except sqlite3.DatabaseError as exc:
-        conn.close()
-        raise DatabaseCorruptError(str(exc)) from exc
-    if found > SCHEMA_VERSION:
-        conn.close()
-        raise SchemaTooNewError(found, SCHEMA_VERSION)
-    if found < SCHEMA_VERSION:
-        conn.close()
-        raise ControlPlaneError(
-            "Control DB schema %s requires migration before read-only access "
-            "(current schema %s)." % (found, SCHEMA_VERSION)
-        )
+    with _connection_setup(conn):
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA busy_timeout = %s" % READ_BUSY_TIMEOUT_MS)
+        _apply_trusted_schema_off(conn)
+        try:
+            found = current_schema_version(conn)
+        except sqlite3.DatabaseError as exc:
+            raise DatabaseCorruptError(str(exc)) from exc
+        if found > SCHEMA_VERSION:
+            raise SchemaTooNewError(found, SCHEMA_VERSION)
+        if found < SCHEMA_VERSION:
+            raise ControlPlaneError(
+                "Control DB schema %s requires migration before read-only access "
+                "(current schema %s)." % (found, SCHEMA_VERSION)
+            )
     return conn
+
+
+class IdleClaimProbeReader:
+    """Server-owned exclusive idle hint reader; no cached authorization or result.
+
+    A contended reader uses the original fresh-connection path. No cursor
+    or transaction survives the probe. Only a mode=ro query-only connection
+    can be retained, and replacement or validation failure discards it.
+    """
+    IDLE_SECONDS = 2.0
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.entry = None
+        self.closed = False
+        self._last_used = 0.0
+
+    def _discard(self):
+        entry, self.entry = self.entry, None
+        if entry is not None:
+            try:
+                entry[2].close()
+            except sqlite3.Error as exc:
+                logging.getLogger(__name__).warning(
+                    'idle claim reader close failed (%s)', type(exc).__name__)
+
+    @staticmethod
+    def _identity(path):
+        st = path.stat()
+        return st.st_dev, st.st_ino
+
+    @staticmethod
+    def _scalar(conn, sql, args=()):
+        with closing(conn.execute(sql, args)) as cursor:
+            return cursor.fetchone()
+
+    def probe(self, path, expected_path, identity, machine_id, fallback):
+        if not self.lock.acquire(blocking=False):
+            return fallback()
+        try:
+            if self.closed:
+                return False
+            if (self.entry is not None and
+                    (self.entry[:2] != (path, identity)
+                     or self._identity(self.entry[0]) != self.entry[1])):
+                self._discard()
+            if (path != expected_path or identity is None
+                    or self._identity(path) != identity):
+                return False
+            if self.entry is None:
+                conn = connect_read_only(path=path)
+                self.entry = (path, identity, conn)
+            conn = self.entry[2]
+            cookie = self._scalar(conn, "PRAGMA schema_version")
+            if (conn.in_transaction or cookie is None
+                    or self._scalar(conn, "PRAGMA query_only")[0] != 1
+                    or current_schema_version(conn) != SCHEMA_VERSION):
+                self._discard()
+                return False
+            row = self._scalar(conn,
+                "SELECT 1 FROM ai_jobs WHERE status='queued' AND client_id=? LIMIT 1",
+                (machine_id,))
+            if (conn.in_transaction or self._identity(path) != identity
+                    or self._scalar(conn, "PRAGMA schema_version") != cookie
+                    or current_schema_version(conn) != SCHEMA_VERSION):
+                self._discard()
+                return False
+            self._last_used = time.monotonic()
+            return row is None
+        except (OSError, sqlite3.Error, ControlPlaneError):
+            self._discard()
+            return False
+        finally:
+            self.lock.release()
+
+    def retire_idle(self):
+        """Called by the server loop; never wait behind a probe."""
+        if not self.lock.acquire(blocking=False):
+            return
+        try:
+            if self.entry is not None:
+                if time.monotonic() - self._last_used >= self.IDLE_SECONDS:
+                    self._discard()
+                elif self._identity(self.entry[0]) != self.entry[1]:
+                    self._discard()
+        except OSError:
+            self._discard()
+        finally:
+            self.lock.release()
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            self._discard()
 
 
 AI_AUTH_SQL = r"""
@@ -1215,10 +1325,23 @@ def initialize(conn: sqlite3.Connection) -> None:
     if found > SCHEMA_VERSION:
         raise SchemaTooNewError(found, SCHEMA_VERSION)
     if found == SCHEMA_VERSION:
-        ensure_ai_auth_schema(conn)
-        ensure_v2_schema(conn)
-        ensure_agent_lifecycle_schema(conn)
+        # Every open still runs the full additive schema repair and integrity
+        # checks. One writer admission replaces three competing admissions.
+        # Reuse only the existing *connection-local* safety mark after a
+        # successful committed pass; never skip migrations on a new connection.
+        owns = not conn.in_transaction
+        cookie = None
+        with ConnectionWriter(conn).batch():
+            ensure_ai_auth_schema(conn)
+            ensure_v2_schema(conn)
+            ensure_agent_lifecycle_schema(conn)
+            if owns and isinstance(conn, MarkableConnection) and conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_jobs'"
+            ).fetchone():
+                cookie = _schema_cookie(conn)
         integrity_check(conn)
+        if owns and cookie is not None:
+            setattr(conn, _AI_JOBS_SCHEMA_MARK, cookie)
         return
     if found == 0:
         execute_schema_script(conn, SCHEMA_SQL)
@@ -1293,17 +1416,19 @@ def connect_worker(path: Optional[Path] = None, root: Optional[str] = None) -> s
         check_same_thread=False,
         factory=MarkableConnection,
     )
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA synchronous = FULL")
-    conn.execute("PRAGMA busy_timeout = %s" % BUSY_TIMEOUT_MS)
-    _apply_trusted_schema_off(conn)
+    with _connection_setup(conn):
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA synchronous = FULL")
+        conn.execute("PRAGMA busy_timeout = %s" % BUSY_TIMEOUT_MS)
+        _apply_trusted_schema_off(conn)
     return conn
 
 
 def open_control_db(root: Optional[str] = None, *, create: bool = True) -> sqlite3.Connection:
     conn = connect(root=root, create=create)
-    initialize(conn)
+    with _connection_setup(conn):
+        initialize(conn)
     return conn
 
 

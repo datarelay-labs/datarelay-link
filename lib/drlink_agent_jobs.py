@@ -14,6 +14,7 @@ removed after a retention TTL. Windows ConPTY/PTY are not implemented here.
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import json
 import logging
@@ -27,6 +28,8 @@ import threading
 import time
 from pathlib import Path
 from typing import Dict, Optional
+
+from drlink_mcp_runtime import write_bounded_input
 
 _LOG = logging.getLogger("drlink.agent.jobs")
 _KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -158,6 +161,8 @@ class JobSupervisor:
         self.page_limit = int(page_limit)
         self.max_execution_seconds = int(max_execution_seconds)
         self._lock = threading.RLock()
+        # One condition per currently observed job, shared by its long polls.
+        self._poll_waiters = {}
         self._procs: Dict[str, subprocess.Popen] = {}
         self._stdin_open: Dict[str, bool] = {}
         self._stop_evt = threading.Event()
@@ -187,6 +192,30 @@ class JobSupervisor:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(str(tmp), str(path))
+        with self._lock:
+            self._notify_pollers(meta["job_key"])
+
+    def _notify_pollers(self, key):
+        waiter = self._poll_waiters.get(key)
+        if waiter is not None:
+            waiter["condition"].notify_all()
+
+    def _notify_output_change(self, key):
+        # Only observe jobs with waiting consumers. Output is still persisted
+        # and read via canonical cursors; no secondary data cache.
+        waiter = self._poll_waiters.get(key)
+        if waiter is None:
+            return
+        try:
+            sizes = tuple(min((self._dir(key) / name).stat().st_size, self.output_limit)
+                          for name in ("stdout", "stderr"))
+        except OSError:
+            self._notify_pollers(key)
+            return
+        if sizes != waiter["sizes"]:
+            waiter["sizes"] = sizes
+            self._notify_pollers(key)
+
 
     @staticmethod
     def _check_key(key) -> str:
@@ -423,11 +452,16 @@ class JobSupervisor:
                 with self._lock:
                     keys = [m["job_key"] for m in self._all_meta() if m.get("state") in ACTIVE_STATES]
                 for key in keys:
-                    self._refresh(key)
+                    with self._lock:
+                        self._refresh(key)
+                        self._notify_output_change(key)
             except Exception as exc:  # noqa: BLE001 - monitor must survive a bad job; keep it visible
                 self.monitor_errors += 1
                 self.last_monitor_error = "%s: %s" % (type(exc).__name__, exc)
                 _LOG.error("job monitor iteration failed: %s", self.last_monitor_error)
+                with self._lock:
+                    for key in self._poll_waiters:
+                        self._notify_pollers(key)
 
     # ---- poll / input / stop -----------------------------------------
     def _page(self, key: str, name: str, cursor) -> dict:
@@ -448,19 +482,39 @@ class JobSupervisor:
 
     def poll(self, job_key, owner, *, stdout_cursor=0, stderr_cursor=0, wait_ms=0) -> dict:
         key = self._check_key(job_key)
-        self._owned(key, owner)
         wait = max(0, min(int(wait_ms or 0), MAX_POLL_WAIT_MS)) / 1000.0
         end = time.monotonic() + wait
-        while True:
-            with self._lock:
-                self._refresh(key)
-                meta = self._owned(key, owner)
-                out = self._page(key, "stdout", stdout_cursor)
-                err = self._page(key, "stderr", stderr_cursor)
-            fresh = out["data_b64"] or err["data_b64"]
-            if meta["state"] in TERMINAL_STATES or fresh or time.monotonic() >= end:
-                break
-            time.sleep(0.05)
+        waiter = None
+        with self._lock:
+            self._owned(key, owner)
+            try:
+                while True:
+                    self._refresh(key)
+                    meta = self._owned(key, owner)
+                    out = self._page(key, "stdout", stdout_cursor)
+                    err = self._page(key, "stderr", stderr_cursor)
+                    remaining = end - time.monotonic()
+                    if (meta["state"] in TERMINAL_STATES or out["data_b64"]
+                            or err["data_b64"] or remaining <= 0):
+                        break
+                    if waiter is None:
+                        waiter = self._poll_waiters.get(key)
+                        if waiter is None:
+                            waiter = {"condition": threading.Condition(self._lock),
+                                      "count": 0, "sizes": (out["size"], err["size"])}
+                            self._poll_waiters[key] = waiter
+                        waiter["count"] += 1
+                    # Monitor already enforces deadline/output limits. It
+                    # signals output changes; durable state transitions
+                    # signal in _save. Keep a bounded deadline and a fallback
+                    # for a detached monitor, and recheck ownership on wake.
+                    waiter["condition"].wait(
+                        min(remaining, 0.05) if self._stop_evt.is_set() else remaining)
+            finally:
+                if waiter is not None:
+                    waiter["count"] -= 1
+                    if not waiter["count"]:
+                        self._poll_waiters.pop(key, None)
         res = self._public(meta)
         res.update(stdout=out, stderr=err)
         return res
@@ -480,24 +534,77 @@ class JobSupervisor:
             if len(data) > MAX_INPUT_CHUNK or meta["input_total"] + len(data) > MAX_INPUT_TOTAL:
                 raise JobError("too_large", "input exceeds the bounded stdin quota")
             fd = proc.stdin.fileno()
-            view = memoryview(bytes(data))
-            deadline = time.monotonic() + 5
+            raw = bytes(data)
+            os.set_blocking(fd, False)
+            # Use one bounded native write when available; the compatibility
+            # path has the same deadline and exact partial-byte accounting.
+            written = 0
+            status = 0
             try:
-                while view:
-                    _, ready, _ = select.select([], [fd], [], 0.2)
-                    if ready:
-                        n = os.write(fd, view[:4096])
-                        view = view[n:]
-                    elif time.monotonic() > deadline:
-                        raise JobError("timeout", "job stdin is not draining")
-            except BrokenPipeError as exc:
-                self._close_stdin(key)
-                raise JobError("closed", "job closed its stdin") from exc
-            meta["input_total"] += len(data)
+                receipt = write_bounded_input(fd, raw)
+                if receipt is not None:
+                    status, written = receipt
+                else:
+                    deadline = time.monotonic() + 5
+                    while written < len(raw):
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            status = 1
+                            break
+                        _, ready, _ = select.select([], [fd], [], min(.2, remaining))
+                        if ready:
+                            try:
+                                n = os.write(fd, raw[written:written+4096])
+                            except BlockingIOError as exc:
+                                # Readiness can change before a nonblocking
+                                # write. Retry only an explicit would-block.
+                                if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
+                                    raise
+                                n = None
+                            if n is None:
+                                continue
+                            if not n:
+                                status = 2
+                                break
+                            written += n
+            except BrokenPipeError:
+                status = 3
+            except (OSError, RuntimeError):
+                # No fallback after an uncertain or failed native exchange.
+                status = 2
+            meta["input_total"] += written
+            if status != 0:
+                # A failed input must never invite blind replay or evade the
+                # cumulative quota. Persist the accepted count and revoke
+                # this stdin stream before returning the existing error.
+                self._stdin_open[key] = False
+                try:
+                    self._close_stdin(key)
+                finally:
+                    # Logical revocation even if physical closure fails.
+                    meta["stdin_open"] = False
+                    self._save(meta)
+                if status == 1:
+                    raise JobError("timeout", "job stdin is not draining")
+                if status == 3:
+                    raise JobError("closed", "job closed its stdin")
+                raise JobError("recovery_required", "job stdin write could not be confirmed")
             if eof:
-                self._close_stdin(key)
+                try:
+                    self._close_stdin(key)
+                except JobError:
+                    # Preserve accepted input accounting, but do not claim
+                    # that an unconfirmed EOF succeeded.
+                    self._stdin_open[key] = False
+                    self._save(meta)
+                    raise
                 meta["stdin_open"] = False
-            self._save(meta)
+            try:
+                self._save(meta)
+            except BaseException:
+                self._stdin_open[key] = False
+                self._close_stdin(key)
+                raise
             return self._public(meta)
 
     def stop(self, job_key, owner, *, grace_seconds: float = 5.0) -> dict:
@@ -560,6 +667,9 @@ class JobSupervisor:
     def detach(self) -> None:
         """Simulate/perform Agent exit: stop supervising without killing jobs."""
         self._stop_evt.set()
+        with self._lock:
+            for key in self._poll_waiters:
+                self._notify_pollers(key)
         if self._monitor.is_alive():
             self._monitor.join(timeout=2)
         with self._lock:
@@ -570,6 +680,9 @@ class JobSupervisor:
     def shutdown_children(self) -> None:
         """Kill every still-active job of this root (tests/service shutdown) and stop monitoring."""
         self._stop_evt.set()
+        with self._lock:
+            for key in self._poll_waiters:
+                self._notify_pollers(key)
         if self._monitor.is_alive():
             self._monitor.join(timeout=2)
         with self._lock:

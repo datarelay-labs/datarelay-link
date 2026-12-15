@@ -1969,6 +1969,16 @@ def _note_conn_log_failure(path: Path, detail: str) -> None:
     )
 
 
+def _write_all(fd: int, data: bytes) -> None:
+    """Complete a locked record or rotation chunk, including short writes."""
+    remaining = memoryview(data)
+    while remaining:
+        written = os.write(fd, remaining)
+        if written <= 0:
+            raise OSError("connection audit write made no progress")
+        remaining = remaining[written:]
+
+
 def emit_conn_log(event: dict, path: Optional[Path] = None, cfg: Optional[dict] = None) -> None:
     """Best-effort connection log. Never raises. Never logs secrets/payloads.
 
@@ -2032,7 +2042,14 @@ def emit_conn_log(event: dict, path: Optional[Path] = None, cfg: Optional[dict] 
                     pass
             if os.fstat(fd).st_size >= CONN_LOG_MAX_BYTES:
                 _rotate_conn_log_locked(path, fd)
-            os.write(fd, line.encode("utf-8"))
+            # Roll back a partially appended record on a terminal write
+            # error. The same inode lock excludes other product writers.
+            start_size = os.fstat(fd).st_size
+            try:
+                _write_all(fd, line.encode("utf-8"))
+            except OSError:
+                os.ftruncate(fd, start_size)
+                raise
         finally:
             _unlock_close(fd)
     except Exception as exc:
@@ -2078,7 +2095,8 @@ def _open_conn_log_locked(path: Path, attempts: int = 8) -> tuple[Optional[int],
                 continue
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
-            if os.fstat(fd).st_ino == os.stat(str(path)).st_ino:
+            actual, named = os.fstat(fd), os.stat(str(path))
+            if (actual.st_dev, actual.st_ino) == (named.st_dev, named.st_ino):
                 return fd, created
         except OSError:
             _unlock_close(fd)
@@ -2115,7 +2133,7 @@ def _rotate_conn_log_locked(path: Path, fd: int) -> None:
                     chunk = src_file.read(256 * 1024)
                     if not chunk:
                         break
-                    os.write(out, chunk)
+                    _write_all(out, chunk)
         finally:
             os.close(out)
         os.replace(tmp, Path("%s.1" % path))
@@ -2124,7 +2142,8 @@ def _rotate_conn_log_locked(path: Path, fd: int) -> None:
             reapply_egress_runtime_permissions(conn_log_path=path, parents=False)
         except OSError:
             pass
-    except OSError:
+    except OSError as exc:
+        _note_conn_log_failure(path, "rotation failed: " + type(exc).__name__)
         return
 
 

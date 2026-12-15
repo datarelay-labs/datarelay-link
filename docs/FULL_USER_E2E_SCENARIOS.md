@@ -20,6 +20,10 @@
 > **Current owner execution override (2026-10-16):** The explicit owner-selected runtime executes the test; `CHATGPT_CHAT` is the default repository execution profile. Older Issue #165 Codex-only handoffs do not prohibit ChatGPT from an independent, isolated run. Preserve a **live** Codex actor's own worktree/RUN_ID without interference. Keep distinct Direct and AI/MCP user evidence where a scenario requires real AI/MCP product behavior; O-013 and O-014 are direct CLI/Bundle workflows and have no AI configuration-adviser or mirror substep. Full 116-ID coverage, real traffic and two same-HEAD release PASS runs remain mandatory. For the independent 102-ID CLI-only test, use `docs/CLI_ONLY_E2E_SCENARIOS.md`; full MCP readiness gates cannot block it.
 
 
+## NRA qualification scheduling
+
+For the planned [NRA-0–6 architecture batch](DATA_RELAY_ROADMAP.md), full User E2E qualification is scheduled after all admitted changes are integrated and the candidate is frozen. This does not change the 116 scenario IDs, persona roles, evidence requirements or separately requested E2E execution. Release still requires two complete Full Real E2E PASS runs on the same exact HEAD.
+
 ### Continuous execution and finding accumulation
 
 A single finding, mismatch, scenario failure, or test failure MUST NOT stop the suite. Record the finding and its evidence, then continue every remaining check that is safe and independent. Exhaust all executable checks before the suite reports its aggregate result.
@@ -31,6 +35,8 @@ Stop or skip only the specific downstream check when continuing it would be unsa
 The documentation-only method proposal is [E2E_TEST_METHOD_POLICY.md](E2E_TEST_METHOD_POLICY.md), with the 116-ID [application matrix draft](FULL_USER_E2E_APPLICATION_MATRIX_DRAFT.md). It separates Smoke, Qualification and Exploratory scheduling, proposes assertion×platform cell events, deterministic 116-row aggregation, independent oracles, per-lane Preflight, global-resource locks, Waves and Delta reruns. **These are not currently authorized changes to scenario applicability, release scope or product behavior.** Apply the existing stricter scenario and release contract unless and until the owner signs a complete revision/matrix. Do not change the evidence/state of an already running E2E.
 
 All mandatory platform-native and previously discovered major regression checks, real Direct/AI actors, allow/deny traffic, full applicable 3,600-second Soak and **two complete same-exact-HEAD Full Real E2E PASS** remain required. Do not mark missing DNS/TLS/AI/MCP lab capabilities PASS or NOT_APPLICABLE by inference; record the dependent blocker and reconcile release scope explicitly. New harness results are supporting evidence, never an acting User persona. A proposed Smoke/Delta checkpoint cannot issue a release qualification PASS.
+
+**2026-12-14 expanded inventory:** NRA-1A/2A/2B/4A/3A must be implemented and wired, conditional NRA-5A/4B disposition recorded and canonical assets/package refreshed before final integrated qualification. First-batch `c1414072` results remain exact-candidate evidence only. Targeted compile/contract/security tests during the additional source batch; consolidated tests, tuning, native OS lifecycle, mixed load/soak and actual user/client acceptance after freeze. No existing scenario, release gate, real-host requirement or independently requested E2E lane is changed. The [roadmap](DATA_RELAY_ROADMAP.md) is the single scope inventory.
 
 ## 1. Purpose and execution trigger
 

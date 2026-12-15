@@ -7,6 +7,11 @@
 `Data Relay Link` **2.4.0**
 Pinned FRP version: **0.71.0**
 
+
+## Native Runtime trust boundary (expanded NRA architecture)
+
+The [integrated NRA roadmap](DATA_RELAY_ROADMAP.md) changes runtime ownership, not security authority. Native Egress/MCP/Management/Agent/FRP Access transport and bounded File/Process Worker must preserve authenticated versioned private IPC, existing public endpoint/TLS/CA/SNI and proxy contracts, signed request/response MAC, fresh nonce/replay checks, exact validated peer, policy revision/revalidation, revocation and fail-closed state. Async held claims and completions must retain durable ownership and prevent duplicate attempts; disconnected waiters are not authority to cancel or replay jobs. Reuse one Python OAuth/AI Identity/AI Access/Remote Access/policy/SQLite/nonce/audit authority; no parallel policy, stale grants, weaker durability or permission changes. File/Process Worker retains selected OS account, path/symlink/traversal controls, bounded output and actual cleanup. No automatic fallback after authorization/transport failure. Grant Relay TLS and full Windows executor are conditional; no trust weakening or privilege expansion. Focused security/negative contracts during implementation, full applicable security verification after integrated freeze.
+
 ## 1. Security principle
 
 Data Relay Link fails closed on invalid, ambiguous, or unsafe state. Remote Access retains the v2.4 BLACKLIST / WHITELIST compatibility model, while Internet Access and AI Access are WHITELIST-only and deny-by-default.

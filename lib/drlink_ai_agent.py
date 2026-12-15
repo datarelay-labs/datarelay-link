@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import locale
 import os
 import signal
 import stat
@@ -24,7 +25,7 @@ from datetime import datetime, timezone
 
 from drlink_control_plane import ControlPlaneError, path_allowed, validate_safe_path
 from drlink_agent_jobs import JOB_OPERATIONS, JobError, default_supervisor
-from drlink_mcp_runtime import capture_process
+from drlink_mcp_runtime import capture_process, open_native_file_ops
 
 
 def _deadline_passed(deadline_at: Optional[str]) -> bool:
@@ -46,6 +47,8 @@ def _deadline_passed(deadline_at: Optional[str]) -> bool:
 MAX_STDOUT_BYTES = 64 * 1024
 MAX_STDERR_BYTES = 16 * 1024
 MAX_FILE_BYTES = 1024 * 1024
+MAX_PROCESS_LIST_BYTES = 2 * MAX_FILE_BYTES
+MAX_PROCESS_LIST_LINES = 200
 DEFAULT_EXEC_TIMEOUT = 30
 
 
@@ -103,7 +106,53 @@ def _open_regular_single_link(path: Path) -> int:
         raise
 
 
+def prepare_native_file_path(action, path, patterns):
+    """Retain canonical Python policy; Rust receives only an authorized path."""
+    if action in ("write_file", "upload_file"):
+        raw = Path(path)
+        if not path_allowed(str(raw), patterns):
+            raise ControlPlaneError("path is outside allowed scope")
+        dest_dir = Path(os.path.realpath(str(raw.parent)))
+        target = dest_dir / raw.name
+        # Recheck the actual lexical target, not a differently decoded alias.
+        if not path_allowed(str(target), patterns):
+            raise ControlPlaneError("path is outside allowed scope")
+        if validate_safe_path(str(target), patterns) != target:
+            raise ControlPlaneError("ambiguous write operand denied")
+        return target
+    resolved = validate_safe_path(path, patterns)
+    if resolved.is_symlink() or Path(path).is_symlink():
+        raise ControlPlaneError("symlink escape denied")
+    return resolved
+
+
+def native_file_result(action, path, payload, status, data, truncated):
+    if status == -2 and action in ("read_file","download_file","delete_file"):
+        raise LocalFileNotFound("File does not exist")
+    if status:
+        reason = {-3:"file too large",-4:"not a regular file",
+                  -5:"file or directory changed while validating operation",
+                  -6:"hard-linked file denied",-7:"unsafe overwrite denied"}.get(
+                      status,"file cannot be opened safely")
+        raise ControlPlaneError(reason)
+    if action in ("read_file","download_file"):
+        return {"path":str(path),"bytes":len(data),"truncated":truncated,"content_b64":_b64(data)}
+    if action in ("write_file","upload_file"):
+        return {"path":str(path),"bytes":len(payload)}
+    return {"path":str(path),"deleted":True}
+
+
+def native_file_action(native, action, path, patterns, data=b""):
+    target = prepare_native_file_path(action,path,patterns)
+    op = 1 if action in ("read_file","download_file") else 2 if action in ("write_file","upload_file") else 3
+    status, output, truncated = native.operate(op,target,data)
+    return native_file_result(action,target,data,status,output,truncated)
+
+
 def read_file(path: str, patterns: list[str]) -> dict:
+    native = open_native_file_ops()
+    if native is not None:
+        return native_file_action(native, "read_file", path, patterns)
     resolved = validate_safe_path(path, patterns)
     if resolved.is_symlink() or Path(path).is_symlink():
         raise ControlPlaneError("symlink escape denied")
@@ -129,6 +178,9 @@ def write_file(path: str, content: bytes, patterns: list[str]) -> dict:
         raise ControlPlaneError("content must be bytes")
     if len(content) > MAX_FILE_BYTES:
         raise ControlPlaneError("payload too large")
+    native = open_native_file_ops()
+    if native is not None:
+        return native_file_action(native, "write_file", path, patterns, bytes(content))
     raw = Path(path)
     # Authorize the exact target, then the target as seen through its real
     # parent, before the filesystem is touched in any way. A directory scope
@@ -192,6 +244,9 @@ def write_file(path: str, content: bytes, patterns: list[str]) -> dict:
 
 
 def delete_file(path: str, patterns: list[str]) -> dict:
+    native = open_native_file_ops()
+    if native is not None:
+        return native_file_action(native, "delete_file", path, patterns)
     resolved = validate_safe_path(path, patterns)
     raw = Path(path)
     if raw.is_symlink() or resolved.is_symlink():
@@ -261,13 +316,47 @@ def _fingerprint(command: str) -> str:
     return hashlib.sha256(command.encode("utf-8")).hexdigest()[:16]
 
 
+def process_list_result(raw, truncated, *, encoding=None):
+    """Keep the public 200-line prefix, never publish a partial row."""
+    if truncated:
+        # ps emits newline-delimited rows. A byte cap can cut a multibyte
+        # character or a row; discard the incomplete tail before decoding.
+        raw = raw[:raw.rfind(b"\n") + 1]
+    lines = raw.decode(encoding or locale.getpreferredencoding(False)).splitlines()
+    if truncated and len(lines) < MAX_PROCESS_LIST_LINES:
+        raise ControlPlaneError("process list response too large")
+    lines = lines[:MAX_PROCESS_LIST_LINES]
+    return {"lines": lines, "count": len(lines)}
+
+
 def list_processes() -> dict:
     try:
-        out = subprocess.check_output(["ps", "-eo", "pid,user,comm"], text=True, timeout=5)
+        proc = subprocess.Popen(["ps", "-eo", "pid,user,comm"],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                start_new_session=True)
+        native = capture_process(proc, input_data=None, timeout_seconds=5,
+                                 stdout_limit=MAX_PROCESS_LIST_BYTES,
+                                 stderr_limit=0)
+        if native is not None:
+            if native["timed_out"] or native["exit_status"] != 0:
+                raise ControlPlaneError("process list failed or timed out")
+            return process_list_result(native["stdout"], native["stdout_truncated"])
+        # Existing explicit rollback/unsupported platform path. The native
+        # helper returns None only before taking ownership of child I/O.
+        try:
+            raw, _ = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            # The fixed ps command is not a shell or process supervisor.
+            # Preserve subprocess.check_output's kill-and-reap semantics.
+            proc.kill()
+            proc.communicate()
+            raise
+        if proc.returncode:
+            raise ControlPlaneError("process list failed")
+        raw, truncated = _bound(raw, MAX_PROCESS_LIST_BYTES)
+        return process_list_result(raw, truncated)
     except Exception as exc:
         raise ControlPlaneError("process list failed: %s" % exc) from exc
-    lines = out.splitlines()[:200]
-    return {"lines": lines, "count": len(lines)}
 
 
 def get_system_info() -> dict:
@@ -287,6 +376,22 @@ def _dispatch_job(op: str, arguments: dict) -> dict:
         raise ControlPlaneError("%s rejected: %s" % (op, exc.code)) from exc
 
 
+def decode_file_content(arguments):
+    content = arguments.get("content")
+    if isinstance(content, (bytes, bytearray)):
+        payload = bytes(content)
+    elif isinstance(content, str) and arguments.get("encoding") == "base64":
+        try:
+            payload = base64.b64decode(content, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ControlPlaneError("content is not valid base64") from exc
+    elif isinstance(content, str):
+        payload = content.encode("utf-8")
+    else:
+        raise ControlPlaneError("content must be text or bytes")
+    return payload
+
+
 def execute_local(capability: str, arguments: dict, *, patterns: list[str], timeout: Optional[int]) -> dict:
     cap = capability
     if cap == "get_system_info":
@@ -296,18 +401,7 @@ def execute_local(capability: str, arguments: dict, *, patterns: list[str], time
     if cap == "read_file":
         return read_file(arguments.get("path") or arguments.get("operand") or "", patterns)
     if cap in ("write_file", "upload_file"):
-        content = arguments.get("content")
-        if isinstance(content, (bytes, bytearray)):
-            payload = bytes(content)
-        elif isinstance(content, str) and arguments.get("encoding") == "base64":
-            try:
-                payload = base64.b64decode(content, validate=True)
-            except (binascii.Error, ValueError) as exc:
-                raise ControlPlaneError("content is not valid base64") from exc
-        elif isinstance(content, str):
-            payload = content.encode("utf-8")
-        else:
-            raise ControlPlaneError("content must be text or bytes")
+        payload = decode_file_content(arguments)
         return write_file(arguments.get("path") or "", payload, patterns)
     if cap == "delete_file":
         return delete_file(arguments.get("path") or arguments.get("operand") or "", patterns)
@@ -533,6 +627,15 @@ class AgentLoop:
         return len(jobs)
 
     def run(self) -> None:
+        if self.agent_root:
+            from drlink_mgmt_sync import agent_management_transport
+            with agent_management_transport():
+                self._run_loop()
+        else:
+            self._run_loop()
+
+    def _run_loop(self) -> None:
+        from drlink_mcp_runtime import publish_runtime_metrics
         while not self.stop_event.is_set():
             found = 0
             failed = False
@@ -542,6 +645,7 @@ class AgentLoop:
             except Exception:
                 found = 0
                 failed = True
+            publish_runtime_metrics()
             delay = self._next_delay(found, failed, time.monotonic() - started)
             if delay > 0:
                 self.stop_event.wait(delay)

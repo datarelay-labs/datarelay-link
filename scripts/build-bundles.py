@@ -81,9 +81,11 @@ files=[
  'lib/native/aarch64-unknown-linux-gnu/libdrlink_egress.so',
  'lib/native/aarch64-unknown-linux-gnu/libdrlink_mcp_runtime.so',
  'lib/native/aarch64-unknown-linux-gnu/runtime-build.json',
+ 'lib/native/aarch64-unknown-linux-gnu/drlink-egress-worker',
  'lib/native/x86_64-unknown-linux-gnu/libdrlink_egress.so',
  'lib/native/x86_64-unknown-linux-gnu/libdrlink_mcp_runtime.so',
  'lib/native/x86_64-unknown-linux-gnu/runtime-build.json',
+ 'lib/native/x86_64-unknown-linux-gnu/drlink-egress-worker',
  'lib/drlink_mcp_bridge.py',
  'lib/drlink_mcp_control.py',
  'lib/drlink_mcp_server_executor.py',
@@ -96,6 +98,9 @@ files=[
  'lib/frp_egress_control.py',
  'lib/drlink_install_grant.py',
  'lib/frp_egress_runtime.py',
+ 'lib/drlink_egress_handoff.py',
+ 'lib/drlink_egress_broker.py',
+ 'lib/drlink_egress_worker.py',
  'lib/frp_state_paths.py',
  'lib/frp_infrastructure_ports.py',
  'lib/frp_health_check.py',
@@ -207,7 +212,7 @@ def write_server_bundle(rels):
         for i in range(0,len(data),76): out.append(data[i:i+76])
         out.append('B64')
     for rel in rels:
-        if rel.endswith('.sh') or rel.startswith('tools/') or rel.endswith('.py'):
+        if rel.endswith('.sh') or rel.startswith('tools/') or rel.endswith('.py') or rel.endswith('/drlink-egress-worker'):
             out.append(f'chmod +x "$TMP/{rel}"')
     out.append('_drlink_stop_progress')
     out.append('echo "Installer files received and restored."')
@@ -399,7 +404,7 @@ template = (root / 'scripts/bootstrap-server-online.sh').read_text()
 online = template.replace('@BUNDLE_SHA256@', file_sha(dist / 'bootstrap-server.sh'))
 mcp_rels = [f'lib/native/{target}/{name}'
             for target in ('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu')
-            for name in ('drlink-mcp-server', 'mcp-server-build.json')]
+            for name in ('drlink-mcp-server', 'mcp-server-build.json', 'drlink-egress-worker')]
 download_rels = [rel for rel in server_rels
                  if '/binaries/' in rel or rel in mcp_rels]
 segments = []

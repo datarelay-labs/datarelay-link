@@ -5,15 +5,20 @@ Canonical TOML stays authoritative. Derived private files reuse existing auth;
 there is no management listener or credential. Only changed proxies restart.
 """
 from __future__ import annotations
+import ctypes
 import hashlib
 import json
+import logging
 import os
 import re
 import selectors
 import signal
 import subprocess
+import struct
 import time
 from pathlib import Path
+
+LOG = logging.getLogger(__name__)
 
 
 def digest(text):
@@ -92,7 +97,70 @@ class Child:
         if len(self.buffer)>65536:self.buffer=b''  # Never persist raw FRP output.
 
 
+class ConfigWatch:
+    """Linux directory watch handles atomic config replacement.
+
+    Periodic stat reconciliation remains the recovery path for overflow,
+    lost watches, unavailable inotify or changes to the parent directory.
+    """
+    MASK = 0x00000FCC  # ATTRIB, CLOSE_WRITE, MOVED_FROM/TO, CREATE, DELETE, DELETE_SELF, MOVE_SELF
+
+    def __init__(self, config):
+        self.config = config
+        self.fd = None
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            init = libc.inotify_init1
+            init.argtypes = [ctypes.c_int]
+            init.restype = ctypes.c_int
+            add = libc.inotify_add_watch
+            add.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+            add.restype = ctypes.c_int
+            fd = init(os.O_NONBLOCK | os.O_CLOEXEC)
+            if fd >= 0:
+                if add(fd, os.fsencode(config.parent), self.MASK) >= 0:
+                    self.fd = fd
+                else:
+                    os.close(fd)
+        except (AttributeError, OSError) as exc:
+            LOG.debug("configuration event watch unavailable; using stat reconciliation (%s)", type(exc).__name__)
+
+    def drain(self):
+        changed = False
+        lost = False
+        # Bound work per turn during unrelated directory activity.
+        for _ in range(4):
+            try:
+                data = os.read(self.fd, 65536)
+            except BlockingIOError:
+                break
+            except OSError:
+                return True, True
+            if not data:
+                return True, True
+            offset = 0
+            while offset + 16 <= len(data):
+                _, mask, _, length = struct.unpack_from("=iIII", data, offset)
+                offset += 16
+                name = data[offset:offset + length].split(b"\0", 1)[0]
+                offset += length
+                if mask & (0x4000 | 0x8000 | 0x400 | 0x800):
+                    changed = True
+                    lost = lost or bool(mask & (0x8000 | 0x400 | 0x800))
+                elif name == os.fsencode(self.config.name):
+                    changed = True
+        return changed, lost
+
+    def close(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+
 class Supervisor:
+    HEARTBEAT = 1.0  # live_status requires a fresh (<3 second) receipt.
+    RESTART_DELAY = 5.0
+
     def __init__(self, config, directory, binary='/usr/local/bin/frpc'):
         self.config=Path(config);self.directory=Path(directory);self.binary=binary
         self.directory.mkdir(mode=0o700,parents=True,exist_ok=True)
@@ -100,24 +168,126 @@ class Supervisor:
             raise ValueError('unsafe runtime directory')
         os.chmod(self.directory,0o700)
         self.children={};self.config_hash='';self.selector=selectors.DefaultSelector();self.retry_after={}
+        self._watch = ConfigWatch(self.config)
+        if self._watch.fd is not None:
+            self.selector.register(self._watch.fd, selectors.EVENT_READ, self._watch)
+        self._fingerprint = None
+        self._reconcile_needed = True
+        self._last_status = None
+        self._next_status = 0.0
+        self._next_check = 0.0
+
+    def _stat_config(self):
+        try:
+            st = self.config.stat()
+            return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+        except OSError:
+            return None
+
+    def _unregister(self, fileobj):
+        try:
+            self.selector.unregister(fileobj)
+        except KeyError:
+            return False  # EOF already removed the registration.
+        return True
+
     def reconcile(self):
+        # Save the pre-read fingerprint so a racing replacement is detected.
+        fingerprint = self._stat_config()
         text=self.config.read_text();desired=split_config(text)
         # Parse the entire generation before changing any live child.
+        for name in set(self.retry_after) - set(desired):
+            self.retry_after.pop(name)
         for name,c in list(self.children.items()):
-            if name not in desired or desired[name]!=c.text or c.process.poll() is not None:
-                dead=c.process.poll() is not None
-                self.selector.unregister(c.process.stdout);c.stop();del self.children[name]
-                if dead:self.retry_after[name]=time.monotonic()+5
+            dead = c.process.poll() is not None
+            if name not in desired or desired[name]!=c.text or dead:
+                self._unregister(c.process.stdout);c.stop();del self.children[name]
+                if dead and name in desired:
+                    self.retry_after[name]=time.monotonic()+self.RESTART_DELAY
         for name,text_child in desired.items():
             if name not in self.children and time.monotonic()>=self.retry_after.get(name,0):
                 c=Child(name,text_child,self.directory,self.binary)
-                self.children[name]=c;self.selector.register(c.process.stdout,selectors.EVENT_READ,c)
+                try:
+                    self.selector.register(c.process.stdout,selectors.EVENT_READ,c)
+                except BaseException:
+                    c.stop()
+                    raise
+                self.children[name]=c
+                self.retry_after.pop(name, None)
         self.config_hash=digest(text) if set(self.children)==set(desired) else ''
+        self._fingerprint = fingerprint
+        self._reconcile_needed = False
+
     def snapshot(self):
         return dict(pid=os.getpid(),start=process_start(os.getpid()),invocation=os.environ.get('INVOCATION_ID',''),config_hash=self.config_hash,updated=time.time(),children={name:dict(pid=c.process.pid,start=c.start,ready=bool(c.connected and c.ready and c.process.poll() is None)) for name,c in self.children.items()})
+
+    def _publish(self):
+        snap = self.snapshot()
+        # Compare semantic state, not the timestamp. A bounded heartbeat
+        # preserves the existing fresh-status contract even during idle.
+        state = {k: v for k, v in snap.items() if k != "updated"}
+        now = time.monotonic()
+        if state != self._last_status or now >= self._next_status:
+            private_write(self.directory/'status.json',json.dumps(snap))
+            self._last_status = state
+            self._next_status = now + self.HEARTBEAT
+        return snap
+
+    def _tick(self):
+        now = time.monotonic()
+        if now >= self._next_check:
+            self._next_check = now + self.HEARTBEAT
+            if self._stat_config() != self._fingerprint:
+                self._reconcile_needed = True
+            if any(c.process.poll() is not None for c in self.children.values()):
+                self._reconcile_needed = True
+        if self._reconcile_needed or any(t <= now for t in self.retry_after.values()):
+            try:
+                self.reconcile()
+            except (OSError, ValueError):
+                # Preserve existing children but never announce invalid config
+                # as ready. Retry at the next bounded timer or config event.
+                self.config_hash = ''
+                self._reconcile_needed = False
+                self._fingerprint = None
+                for name, t in list(self.retry_after.items()):
+                    if t <= now:
+                        self.retry_after[name] = now + self.HEARTBEAT
+        snap = self._publish()
+        return snap
+
+    def _wait(self):
+        now = time.monotonic()
+        deadline = min(self._next_check, self._next_status,
+                       min(self.retry_after.values(), default=float("inf")))
+        for key,_ in self.selector.select(max(0.0, deadline - now)):
+            if key.data is self._watch:
+                changed, lost = self._watch.drain()
+                self._reconcile_needed |= changed
+                if lost:
+                    self._unregister(self._watch.fd)
+                    self._watch.close()
+                continue
+            child = key.data
+            try:
+                data=os.read(key.fileobj.fileno(),65536)
+            except BlockingIOError:
+                LOG.debug("FRP child readiness consumed without data")
+                continue
+            if data:
+                child.consume(data)
+            else:
+                # EOF stays readable forever. Unregister immediately rather
+                # than spin; the next timer observes the actual child exit.
+                self._unregister(key.fileobj)
+                child.connected = child.ready = False
+                self._reconcile_needed = True
+
     def close(self):
         for c in self.children.values():c.stop()
         self.children.clear();self.selector.close()
+        self._watch.close()
+
     def run(self):
         stopping=False
         def stop(*_):
@@ -127,15 +297,9 @@ class Supervisor:
         announced=''
         try:
             while not stopping:
-                try:self.reconcile()
-                except (OSError,ValueError):pass  # Retain last valid generation, fail readiness by hash.
-                for key,_ in self.selector.select(.2):
-                    try:data=os.read(key.fileobj.fileno(),65536)
-                    except BlockingIOError:continue
-                    if data:key.data.consume(data)
-                snap=self.snapshot();private_write(self.directory/'status.json',json.dumps(snap))
+                snap=self._tick()
                 # Existing installer journal readers retain their startup contract.
-                if snap['children'] and all(c['ready'] for c in snap['children'].values()):
+                if snap['config_hash'] and snap['children'] and all(c['ready'] for c in snap['children'].values()):
                     epoch=digest(json.dumps(snap['children'],sort_keys=True)+self.config_hash)
                     if epoch!=announced:
                         print('login to server success',flush=True)
@@ -143,6 +307,7 @@ class Supervisor:
                             if name:print('[%s] start proxy success' % name,flush=True)
                         announced=epoch
                 else:announced=''
+                self._wait()
         finally:
             self.close();(self.directory/'status.json').unlink(missing_ok=True)
 

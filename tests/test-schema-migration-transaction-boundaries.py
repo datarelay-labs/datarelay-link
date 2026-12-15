@@ -72,6 +72,56 @@ class SchemaTransactionBoundaryTests(unittest.TestCase):
             ("published_services_public_hostname_unique",),
         ).fetchone())
 
+    def test_current_schema_initialization_groups_writer_admission_and_keeps_integrity(self):
+        from unittest import mock
+        conn = cdb.connect(root=self.tmp)
+        self.addCleanup(conn.close)
+        statements = []
+        conn.set_trace_callback(statements.append)
+        with mock.patch.object(cdb,"integrity_check",wraps=cdb.integrity_check) as check:
+            cdb.initialize(conn)
+            check.assert_called_once_with(conn)
+        self.assertEqual(statements.count("BEGIN IMMEDIATE"),1)
+        self.assertEqual(statements.count("COMMIT"),1)
+        self.assertIn("PRAGMA integrity_check",statements)
+        self.assertIn("PRAGMA foreign_key_check",statements)
+        self.assertFalse(conn.in_transaction)
+        statements.clear()
+        cdb.ensure_ai_jobs_safety_schema_once(conn)
+        self.assertFalse(any("table_info(ai_jobs)" in sql for sql in statements))
+        conn.execute("DROP INDEX idx_ai_jobs_claim")
+        cdb.ensure_ai_jobs_safety_schema_once(conn)
+        self.assertIsNotNone(conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='idx_ai_jobs_claim'").fetchone())
+
+    def test_current_schema_init_failure_rolls_back_earlier_repairs(self):
+        from unittest import mock
+        conn = cdb.connect(root=self.tmp)
+        self.addCleanup(conn.close)
+        conn.execute("DROP INDEX idx_ai_jobs_claim")
+        with mock.patch.object(v24,"ensure_v2_schema",side_effect=sqlite3.OperationalError("fixture")):
+            with self.assertRaisesRegex(sqlite3.OperationalError,"fixture"):
+                cdb.initialize(conn)
+        self.assertFalse(conn.in_transaction)
+        self.assertIsNone(conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='idx_ai_jobs_claim'").fetchone())
+        self.assertIsNone(getattr(conn,cdb._AI_JOBS_SCHEMA_MARK,None))
+        cdb.initialize(conn)
+        self.assertIsNotNone(conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='idx_ai_jobs_claim'").fetchone())
+
+    def test_current_schema_init_joins_outer_transaction_without_mark(self):
+        conn = cdb.connect(root=self.tmp)
+        self.addCleanup(conn.close)
+        conn.execute("DROP INDEX idx_ai_jobs_claim")
+        conn.execute("BEGIN IMMEDIATE")
+        cdb.initialize(conn)
+        self.assertTrue(conn.in_transaction)
+        self.assertIsNone(getattr(conn,cdb._AI_JOBS_SCHEMA_MARK,None))
+        conn.execute("ROLLBACK")
+        self.assertIsNone(conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='idx_ai_jobs_claim'").fetchone())
+
     def test_initial_schema_migration_preserves_outer_transaction(self):
         conn = sqlite3.connect(":memory:", isolation_level=None)
         self.addCleanup(conn.close)

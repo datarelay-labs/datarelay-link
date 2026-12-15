@@ -52,6 +52,20 @@ missing_mcp = sorted(native_mcp - set(bundle_files))
 if missing_mcp:
     raise SystemExit("Native MCP server bundle missing %s" % missing_mcp)
 print("NATIVE_MCP_BUNDLE_MANIFEST_PARITY=PASS")
+worker_sources = {"lib/drlink_egress_" + suffix + ".py" for suffix in ("worker", "broker", "handoff")}
+worker_sources.update("lib/native/" + target + "/drlink-egress-worker"
+                      for target in ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"))
+entries = {entry.source: entry for entry in frp_project_files.load_entries() if entry.cls == "project"}
+if not worker_sources <= set(entries) or not worker_sources <= set(bundle_files):
+    raise SystemExit("Native Egress Worker manifest/bundle drift")
+for name in worker_sources:
+    if name.endswith("/drlink-egress-worker") and entries[name].mode != "0755":
+        raise SystemExit("Native Egress Worker missing executable mode")
+from drlink_agent_payload import AGENT_LIB_FILES
+if any(name.endswith("/drlink-egress-worker") for name in AGENT_LIB_FILES):
+    raise SystemExit("Server worker leaked into Agent payload")
+print("NATIVE_EGRESS_BUNDLE_MANIFEST_PARITY=PASS")
+
 
 required = {
     "usr/local/lib/drlink/frp_audit.py",

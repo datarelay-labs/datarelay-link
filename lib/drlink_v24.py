@@ -5381,17 +5381,16 @@ def _ai_rule_permissions(plane_db, row) -> set:
                 (row["permission_ref_id"],),
             )
         }
-    perms: set = set()
-    for mid in plane_db.conn.execute(
-        "SELECT permission_object_id FROM permission_group_members WHERE group_id = ?",
-        (row["permission_ref_id"],),
-    ):
+    # The same permission union, read with a single statement even when a
+    # group has many members. Dangling members contribute no permissions.
+    return {
+        r["permission"]
         for r in plane_db.conn.execute(
-            "SELECT permission FROM permission_object_members WHERE permission_object_id = ?",
-            (mid["permission_object_id"],),
-        ):
-            perms.add(r["permission"])
-    return perms
+            "SELECT p.permission FROM permission_group_members g "
+            "JOIN permission_object_members p ON p.permission_object_id=g.permission_object_id "
+            "WHERE g.group_id=?", (row["permission_ref_id"],)
+        )
+    }
 
 
 def ai_authorization_valid_until(plane_db, decision) -> Optional[str]:
@@ -5575,6 +5574,33 @@ def _rule_expiry_in_effect(row) -> bool:
     return drlink_rule_expiry.rule_in_effect(row)
 
 
+def _ai_candidate_rule_rows(plane_db, identity_id, destination):
+    """Limit Python rule materialization without replacing the matcher.
+
+    Direct Object destinations can be ruled out by their current names.
+    SQLite NOCASE is ASCII-only; imported non-ASCII names and selectors
+    still reach the Python matcher, as do all group and special selectors.
+    This is a read-time candidate filter, not an authorization decision.
+    """
+    sql = "SELECT r.* FROM ai_policy_rules r WHERE r.enabled=1 AND r.source_identity_id=?"
+    args = [identity_id]
+    if destination == SERVER_SELF_TARGET:
+        sql += " AND r.destination_ref_kind='server' AND r.destination_ref_id=?"
+        args.append(SERVER_SELF_REF_ID)
+    elif destination.isascii():
+        # Keep non-ASCII names (and embedded NULs) for the existing Python
+        # Unicode comparison. Do not treat a missing Object as a group.
+        sql += (
+            " AND r.destination_ref_kind IS NOT 'server'"
+            " AND (r.destination_ref_kind IS NOT 'object' OR EXISTS ("
+            "SELECT 1 FROM objects o WHERE o.id=r.destination_ref_id"
+            " AND (o.name=? COLLATE NOCASE"
+            " OR length(CAST(o.name AS BLOB)) != length(o.name))))"
+        )
+        args.append(destination)
+    return plane_db.conn.execute(sql + " ORDER BY r.name", args)
+
+
 def evaluate_ai_access_v24(
     plane_db,
     *,
@@ -5583,8 +5609,12 @@ def evaluate_ai_access_v24(
     permission: str,
     _include_reference_versions: bool = False,
 ) -> dict:
-    policy_row = plane_db.conn.execute("SELECT row_version FROM access_policies WHERE plane='ai'").fetchone()
-    pol = get_access_policy(plane_db, "ai")
+    # Bind the policy mode and its version to the very same database read.
+    policy_row = plane_db.conn.execute(
+        "SELECT mode,enforcement,row_version FROM access_policies WHERE plane='ai'"
+    ).fetchone()
+    pol = {"mode": policy_row["mode"] if policy_row else None,
+           "enforcement": (policy_row["enforcement"] or "enabled") if policy_row else "enabled"}
     principal = plane_db.get_principal(identity)
     if not principal:
         result = {
@@ -5619,8 +5649,8 @@ def evaluate_ai_access_v24(
     # evaluation are shared between its rules; nothing is kept for later calls.
     mine = [
         row
-        for row in plane_db.conn.execute("SELECT * FROM ai_policy_rules WHERE enabled = 1 ORDER BY name")
-        if row["source_identity_id"] == principal["id"] and _rule_expiry_in_effect(row)
+        for row in _ai_candidate_rule_rows(plane_db, principal["id"], destination)
+        if _rule_expiry_in_effect(row)
     ]
     matcher = None if destination == SERVER_SELF_TARGET else _AiDestinationMatcher(plane_db, mine, destination)
     perms_by_ref: dict = {}

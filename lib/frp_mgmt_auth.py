@@ -64,9 +64,11 @@ from functools import lru_cache
 
 try:
     from cryptography.exceptions import InvalidSignature as _NativeInvalidSignature
+    from cryptography.exceptions import UnsupportedAlgorithm as _NativeUnsupportedAlgorithm
     from cryptography.hazmat.backends import default_backend as _native_default_backend
     from cryptography.hazmat.primitives import hashes as _NATIVE_HASHES
     from cryptography.hazmat.primitives.asymmetric import ec as _NATIVE_EC
+    from cryptography.hazmat.primitives.serialization import Encoding as _NativeEncoding, PublicFormat as _NativePublicFormat
     from cryptography.hazmat.primitives.serialization import load_pem_public_key as _native_load_public_key
     from cryptography.hazmat.primitives.serialization import load_pem_private_key as _native_load_private_key
 except ImportError:
@@ -499,6 +501,25 @@ def _validated_verification_public_key(pem):
     or private key material. A replaced key uses a different cache key; invalid
     keys are not cached. ECDSA still verifies every message below.
     """
+    # The registry normally contains the canonical named-curve SPKI emitted
+    # by enrollment. Validate it with the same native crypto backend used for
+    # ECDSA verification, requiring an exact canonical serialization. This
+    # avoids two OpenSSL child processes for a cold, already-canonical key.
+    # Noncanonical, unsupported or invalid inputs retain the legacy parser
+    # and its error behavior. No authentication decision is cached.
+    if (_NATIVE_EC is not None and len(pem) <= MAX_PUBKEY_PEM_LEN
+            and PUBKEY_PEM_RE.fullmatch(pem)):
+        try:
+            key = _native_load_public_key(
+                pem.encode("ascii"), backend=_native_default_backend())
+            if (isinstance(key, _NATIVE_EC.EllipticCurvePublicKey)
+                    and isinstance(key.curve, _NATIVE_EC.SECP256R1)
+                    and key.public_bytes(_NativeEncoding.PEM, _NativePublicFormat.SubjectPublicKeyInfo)
+                    == pem.encode("ascii")):
+                return pem
+        except (ValueError, TypeError, _NativeUnsupportedAlgorithm):
+            # Compatibility parser must independently validate or reject.
+            return canonicalize_pubkey_pem(pem)
     return canonicalize_pubkey_pem(pem)
 
 

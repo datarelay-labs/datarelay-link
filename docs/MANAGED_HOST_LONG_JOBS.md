@@ -3,6 +3,19 @@
 Long-running commands on a Managed Host run as durable Agent-owned jobs instead of one
 synchronous `exec`. `exec` itself is unchanged (same schema, same 30 s behaviour).
 
+## NRA lifecycle follow-up (development candidate)
+
+The POSIX Agent supervisor now shares a per-job condition for waiting poll
+requests. Output-size changes and durable metadata transitions notify waiters;
+the existing monitor still enforces deadlines, output limits and process
+lifecycle. The public tool, cursor, timeout and ownership contracts below stay
+unchanged. Windows retains its existing Job Object executor. Actual native
+host restart, cancellation, handle and working-set qualification remains
+required; the Python and PowerShell fixture results do not establish installed
+Windows or macOS behavior.
+
+The first-batch `c1414072` also integrates Linux pidfd exit observation (older-kernel fallback), native bounded stdin/child output pump and partial-write accounting. Additional NRA-2A/2B move transport admission, held claim waiting and Agent communication into bounded native runtime; NRA-4A adds bounded file/process helpers without replacing this durable supervisor. Preserve current job IDs, identity/attempt ownership, signed claim/complete, nonce/MAC, timeout, cursors, no replay and restart metadata. Complete the [expanded roadmap](DATA_RELAY_ROADMAP.md) before integrated testing; Windows Job Object remains, full port conditional.
+
 ## MCP tools (Managed Hosts only)
 
 | Tool | Purpose | Notes |

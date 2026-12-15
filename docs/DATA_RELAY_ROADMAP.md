@@ -4,6 +4,109 @@
 > **Product Master:** `PRODUCT_MASTER.md`
 > **Public model:** `DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`
 
+## Current owner decision — integrated Native Runtime Architecture (NRA-0–6; expanded 2026-12-14 KST)
+
+**Status: ACTIVE — owner-approved Rust implementation scope CLOSED at final source audit (2026-12-14); integrated development package, performance, platform and installed acceptance remain open. NOT installed-qualified or released.** Canonical tracker [#302 / original NRA-0–6](https://github.com/datarelay-labs/datarelay-link/issues/302#issuecomment-7672280146), [ACTIVE Work Packet](https://github.com/datarelay-labs/datarelay-link/issues/302#issuecomment-7672563312), existing draft PR #349. Preserve independent #347/#339/#342/#331/#332/#328/#329 work and frozen candidates. No competing implementation lane.
+
+**Verified first-batch checkpoint:** development package `c1414072dbe1afc73020c6787142e511454d540e`, native source `b4ddff2d`, native CI [49180188173](https://github.com/datarelay-labs/datarelay-link/actions/runs/49180188173) Linux x86_64/ARM64 and macOS ARM64 successful; GLIBC 2.28 ABI 8/8; package/provenance/SHA256/SBOM verification passed. Native Egress relay, accept registry and bounded HTTP framing/body I/O; existing Rust MCP HTTP/OAuth plus bounded private control exchange; POSIX process/pipe/pidfd/input lifecycle; Python FRP Supervisor and job condition improvements are implemented in the candidate. Preserve these implementations and evidence. Egress worker remains opt-in, not the installed default. First-batch implementation/package completion is not completion of the expanded inventory, performance or product qualification.
+
+### Final owner-approved Rust source scope closure (2026-12-14 KST)
+
+The owner selected the final disposition before the remaining qualification:
+complete all implementation omissions within the existing selected Rust scope,
+then close the porting inventory rather than reopening migrations during
+performance tuning. The final source re-audit is recorded in
+[`NRA_FINAL_RUST_SOURCE_AUDIT_20261214.md`](NRA_FINAL_RUST_SOURCE_AUDIT_20261214.md).
+The only additional implementation omission identified in this review was the
+Agent process listing still using unbounded Python capture; `b88bc6de` integrates
+the existing Rust bounded child I/O and shares the 200-line result contract with
+the Server-self worker. Native Egress, MCP, Management/Agent transport, FRP
+Access transport and selected File/Process execution are source-complete at
+their approved hybrid boundaries. No new crate or duplicate authority.
+
+**Final retention decisions for this development cycle:** keep Python
+Port Allocator control logic, SQLite transaction/schema authority (SQLite
+native C), Claim/Completion state and policy, nonce management, CLI/configuration,
+audit and existing native crypto backend. Keep official Go FRP; keep the
+existing TLS Installation Grant Relay and Windows PowerShell/C# Job Object
+executor, installer/recovery and account-sensitive compatibility paths.
+NRA-5A and NRA-4B are CLOSED/RETAIN, not deferred Rust implementation backlog.
+The Egress Worker implementation is complete but remains explicit opt-in;
+existing FFI default and approved rollback/unsupported-platform compatibility
+remain until the separate qualification/activation decision. Do not interpret
+the hybrid transport as a complete Rust rewrite of the TLS/HTTP parser or
+Python policy. No new porting target without a new explicit scope decision.
+
+Continue the integrated correctness, development bundle/provenance, measured
+performance and installed acceptance work. A test-discovered defect in an
+admitted path remains a required fix, not a new migration project.
+The 500/550ms MCP latency gates and -30% Egress Worker CPU target remain
+unchanged. No final performance, installed acceptance or release PASS is
+claimed by source scope closure.
+
+### Owner sequencing refresh — four large work packages (2026-12-14 KST)
+
+1. **Remaining structural implementation:** complete admitted Rust integrations and known source-level correctness/lifecycle defects, request-owned DB handling and shared bounded spool maintenance, result-state CAS, and nonsecret load diagnostic instrumentation. Keep Python authority, full live DB validation and durable nonce semantics; no speculative capacity change, whole-product rewrite or new policy store. Add regression code but defer running it until the implementation inventory is closed; perform syntax/compile/static checks only during this owner-requested batch.
+2. **Integrated build and correctness campaign:** audit the complete implementation, reuse unchanged verified native artifacts, regenerate development package/SHA/SBOM, then run affected/full functional, security, protocol and compatibility checks once. Fix actual failures without weakening gates.
+3. **Performance campaign and measured tuning:** actual Allocator TLS 30/100-Agent and real-policy mixed load, 25s held claims, Egress CPU/throughput/RSS and bottleneck attribution; preserve latency and CPU thresholds. Tune only from measured findings and requalify affected checks.
+4. **Installed acceptance:** exact frozen candidate on authorized native hosts, install/upgrade/rollback, actual client interop, overload/reconnect and 3600s/planned 24h soak, surface reconciliation and two same-HEAD Full Real E2E passes. Release remains separately authorized.
+
+The owner explicitly requests completing the implementation batch before tests and tuning. Prior package `15a23bed`, 200 passed checks/1 skip and the three-target asset CI remain historical exact-candidate evidence. Prior load returned 82 payloads but failed durable completion assertion and missed the 550ms ceiling; spool CAS fix `96d8592d` has five focused passes. No new performance PASS or package qualification is implied by source edits.
+
+### Completeness re-audit implementation closure (2026-12-14 KST)
+
+The read-only re-audit at a52dde3e identified missing native path observability
+and a missing explicit shared Claim work bound. Implement both before tuning.
+The new Egress Worker private readiness contract is DRNE4 READY and its
+telemetry reports actual queued payload bytes (not RSS, allocator capacity,
+or kernel buffers), peak pending payload, and active relay tasks. The broker
+also reports effective mode, active/peak admitted sessions and actual native
+accept/connect/ClientHello/HTTP operation counts. Non-native selection and
+account-alias compatibility remain explicit. No new public health endpoint,
+sensitive log values or telemetry-dependent authorization/forwarding.
+Native Claim admission and continuation use one claim-specific bound;
+a full gate returns SERVER_BUSY before DB/nonce mutation, with the original
+global connection limit and bounded TLS/parser ingress retained. A native
+two-slot TLS fixture verifies Completion, signed Heartbeat and Health while
+initial Claim work and resumed Claim work are held, verifies unused refused
+nonces and exact signed responses. This is application-work isolation, not
+guaranteed transport admission during arbitrary unauthenticated ingress
+saturation. Retain explicit legacy compatibility and delayed Egress Worker
+default activation pending installed qualification and owner scope.
+Old package a52dde3e cannot be used with the new Worker readiness contract:
+rebuild canonical native assets and derived development package together.
+
+### Reconciled Claude/ChatGPT audit and additional implementation scope
+
+The Claude audit of 2026-12-13 examined `17645af6afd228a014ad19914b2af47bd0d645af` (#339), supplementary `c1e5864bba7e88c824310df19194b54502634f91` (#347). Original read-only report SHA256 `5e33ef67ffb4a68d44b62ffe75f51167f4daa990b3b1ce4843ce7e66be7a55cb`, verified against the actual report on dev-drlink on 2026-12-14. The report's AF_UNIX relay and SQLite measurements are historical, not installed TCP/TLS qualification. It explicitly did not deeply analyze Inbound Access Plugin or Port Allocator; #332 already provided the MCP Rust front end. The supplemental ChatGPT source audit at `c1414072` identifies the remaining runtime paths below. Preserve the shared conclusion: native data-plane transport and bounded execution helpers, not a wholesale rewrite or duplicate Python authority.
+
+| ID | Priority | Current disposition / implementation and acceptance contract |
+|---|---|---|
+| NRA-0 | P0 | SOURCE INTEGRATED: added fixed-cardinality selection/usage and fallback-reason counters for file/framing/listener/deadline, actual selected-account file-worker path, bounded service-log snapshots, Egress effective mode, broker and Worker active sessions and actual pending payload/high-water bytes via private DRNM v1 metrics channel. No new public endpoint or payload logging. Exact-source assets and installed resource/traffic qualification remain. |
+| NRA-1 | P0 | First-batch async Egress worker, native accept and HTTP body I/O wired; **NRA-1A source integrated**. Preserve HTTP/CONNECT/Fixed TCP semantics and explicit legacy rollback. |
+| NRA-1A | P0 | SOURCE INTEGRATED (2026-12-14; focused tests, not installed/qualified). Native Egress connection setup: replace Python per-candidate Happy Eyeballs threads/10ms polling with bounded async validated-IP dial, loser closure, timeout/cancellation and exact connected peer binding. Move bounded CONNECT ClientHello framing/parsing and avoidable buffer copies into the existing native runtime where appropriate; canonical hostname/SNI binding, DNS/SSRF, policy/revision/revocation and audit remain Python-owned. No DNS re-resolution, extra public listener, TLS termination or policy bypass. Integrate both HTTP and Fixed TCP setup; test address family racing, caps, failure, cancellation, malformed/fragmented ClientHello and fail-closed semantics. |
+| NRA-2 | P0 | Reuse #331/#332 Native MCP and I2 control transport, no second MCP HTTP/OAuth implementation. Four-client and actual parity/rollback/recovery qualification remain open. **NRA-2A/2B source integrated at the TLS-preserving hybrid boundary; qualification OPEN**. |
+| NRA-2A | P0 | SOURCE INTEGRATED (2026-12-14): Linux native accept, bounded ingress and continuation pools, native Held Claim for both close/keep-alive request forms and native exact decrypted frame read/write. A held response explicitly closes; ordinary short HTTPS requests may keep alive. Retain one existing TLS/HTTP parser and Python signed authority; no second TLS implementation. Native Management Server transport: inspect and reuse current authenticated management endpoints in `server/frp-port-allocator.py` and bounded listener; async ingress, bounded framing/dispatch and event-driven Held Claim wait, claim-specific work gate shared by new and resumed claims, reserving four non-claim application slots in the existing 32-slot limit (scaled for small fixtures); preclassification TLS ingress remains shared and bounded, not an arbitrary flood guarantee; single authoritative Python handler for identity, signed request/response MAC, nonce/replay, policy and durable job/state/audit. Preserve actual Direct/single-443 paths, TLS roles, CA/SNI, timeouts, existing endpoint/body/error contracts, cancellation/recovery and old supported Agent compatibility. No new public port, route, credential or state authority. Test saturated claims with completions, disconnect, exact one execution, replay, revoke and trust negatives. |
+| NRA-2B | P0 | SOURCE INTEGRATED (2026-12-14, hybrid TLS-preserving transport): actual AI Agent and Lifecycle worker scopes, native bounded decrypted framing, one reusable HTTPS connection/context for unchanged pinned CA/identity/proxy, short idle retirement; fresh context for platform default/lab trust, compatibility for non-native platforms and one-shot CLI. Existing stdlib TLS/CONNECT/HTTP parser remains authoritative; no full Rust TLS rewrite. Native Agent communication transport: replace repeated urllib opener/TLS-context creation and avoidable connection churn in `lib/drlink_mgmt_sync.py` and Agent loop with bounded reusable native transport and event-based receive/wait. Reuse supported platform trust and customer proxy selection, explicit Direct no-ambient-proxy behavior, request signatures and response MAC, fresh auth, nonce and attempt ownership. No automatic mutation replay, direct upstream/download fallback, TLS bypass, credential exposure or OS-wide proxy change. Connection reuse is allowed only under identical trust/proxy/identity context; invalidate on changes. Preserve rollback and supported native platforms; test signed Claim/Completion/heartbeat, reconnect, CA/proxy changes and fault/negative cases. |
+| NRA-3 | P1 | Python FRP Supervisor and POSIX job notification improvements implemented; retain official Go FRP, fresh heartbeat, durable recovery and no blanket supervisor rewrite. **NRA-3A source integrated; qualification OPEN**. |
+| NRA-3A | P1 | SOURCE INTEGRATED (2026-12-14): existing loopback AccessServer selects native accept, reusable bounded ingress, exact native request/response frame transfer. Existing HTTP/JSON parser, DB readers, full integrity/revision and policy/audit authority retained. Native FRP Access Plugin transport: bounded HTTP reception, concurrency and request transfer for existing FRP callbacks (including NewUserConn) in `server/frp-access-plugin.py`; reuse current transport/security boundaries and one authoritative Remote Access policy decision. Preserve BLACKLIST/WHITELIST semantics, exact allowed/denied result and audit correlation, configured endpoints, FRP callback protocol and failure behavior. No FRP fork, additional public port or native policy copy. Test real callback shape, saturation, timeout, malformed data and current policy changes. |
+| NRA-4 | P1 | Existing POSIX native process I/O and durable JobSupervisor integrated; retain Windows Job Object, account selection, process tree and metadata authority. **NRA-4A selected Full Control/Agent source integrated; qualification OPEN**. |
+| NRA-4A | P1 | SOURCE INTEGRATED (2026-12-14): shared native descriptor file operations on Agent and approved Server-self Full Control account child; native one-shot mode in the existing MCP binary, direct bounded ps for process query. Retain the separate restricted Server-local policy worker and account-sensitive rule aliases for explicit compatibility; no blanket executor rewrite. Native File/Process Worker: replace repeated Python interpreter startup for approved bounded file/read/write/list and process query helpers in `lib/drlink_mcp_full_control.py` / existing Executor. Reuse existing child/stream runtime, approved OS identity and scoped file path checks. Preserve exact operation/error taxonomy, symlink/traversal protections, byte/page quotas, audit, cancellation, timeout, cleanup and no privilege expansion; no parallel policy engine, persistent privileged shell or full executor rewrite. Integrate existing Server/Agent paths where applicable; verify allowed/denied/missing paths, process identity, bounds and OS permissions. |
+| NRA-5 | P2 | SOURCE STRUCTURAL CHECKPOINT (2026-12-14): AI Claim/Completion share a single request-owned nonce snapshot inside the existing registry lock; ordinary unexpired admission reads and persists once. Existing expiry, cap, replay horizon and durable JSON schema remain. Startup expiry skips a busy registry lock and defers to authenticated traffic; missing response MAC is rejected before AI mutation, restoring the existing signed-response contract. Python SQLite, DNS validation, policy, nonce and audit remain authoritative. Remaining transaction/scheduling/DB contention tuning follows measured qualification. No database replacement, parallel state store or durability relaxation. |
+| NRA-5A | Final retain | CLOSED / RETAIN — existing management TLS Installation Grant Relay for this development cycle. Existing CONNECT, CA/SNI verification, HTTP Upgrade, grant/session/revocation checks and idle/byte handling operate on the actual TLS objects; raw socket handoff is not equivalent. No open migration task in this cycle. Existing Direct/Single-443 and enrollment/Agent/repository contracts remain in NRA-6 qualification; no new proxy, public port, fallback or trust change. |
+| NRA-4B | Final retain | CLOSED / RETAIN — existing Windows PowerShell/C# executor and Job Object (KILL_ON_JOB_CLOSE), bounded capture, signed claim/completion and existing unsupported asynchronous-operation contract. No measured Windows startup/working-set/handle evidence justifies full rewrite in this batch. Actual Windows qualification remains required; no open migration task in this cycle. No installer/recovery port or Windows feature change. |
+| NRA-6 | Mandatory | After additional implementation inventory closure and conditional dispositions, cross-component audit/fix, rebuild canonical native assets/package once, freeze exact candidate, then one integrated functional/security/performance/compatibility campaign, bug fixes and tuning, actual native OS install/update/rollback, 3600s and planned 24h stability, real-policy mixed load, overload/FD/handle/reconnect and actual four MCP clients. Retain mandatory two complete same-HEAD Full Real E2E PASS release gate. No synthetic/historical substitute. |
+
+**Owner sequencing:** additional five areas (NRA-1A, NRA-2A, NRA-2B, NRA-4A, NRA-3A) form one source implementation batch in the existing NRA worktree. Resolve shared interface and conditional scope early. Compile and run minimum affected deterministic interface/security regression tests and incremental source commits during implementation; no repetitive performance benchmarks, complete regression/soak, package regeneration or manual full CI before the integrated source freeze. Existing in-flight CI may finish; triage genuine findings without duplicate dispatch. Completed first-batch evidence stays scoped to its exact SHA. Do not treat latency or CPU as a gate to begin the next port; after all selected paths are wired, audit, regenerate assets/provenance/package, run consolidated tests and tune verified defects. Independent owner-selected E2E lanes remain independent.
+
+**Architecture boundary:** Python retains CLI/configuration, identity/authentication, policy/AI Access, durable jobs, nonces, SQLite and audit as sole authority. Rust owns selected asynchronous Egress, MCP, Management/Agent and FRP Access transport and bounded file/process execution runtime. Existing authorized OS account selection, TLS/CA/signature/MAC, versioned authenticated local IPC, exact peer/revision binding, fail-closed, no replay and rollback remain unchanged. Official FRP is Go; Shell/PowerShell install/recovery and existing Windows Job Objects remain. No external infrastructure or redundant runtime/policy implementation.
+
+**Measurement context:** at first-batch `c1414072`, signed isolated 30/100-Agent fixtures each completed 82/82 reads; 30-call p95 2.162–2.582s / 5.202–6.086s, queue p95 143.65 / 1534.5ms. Test Identity Store and 1s Held Claim are not the production allocator. This supports prioritizing management/Agent runtime but does not prove a specific causal bottleneck. Connected TCP 32×8MiB×3 per mode: Python/FFI/worker CPU 6.2766/3.7704/3.5633 s/GiB; worker 43.2% below Python and 5.5% below FFI, not the 30% FFI target. Isolated data-plane measurements, not actual-policy full-path gains. Preserve original #302 p95 500ms preferred, 550ms ceiling and conditional 600ms only under prior owner conditions; no threshold relaxation. Prior Claude AF_UNIX and SQLite tail evidence and #304 soak/#331 parity remain historical evidence, not qualification of the expanded candidate. No schedule commitment from the original 11–13 week estimate.
+
+**Performance fixture correction:** Managed MCP benchmarking now defaults to the actual isolated Allocator HTTPS path with pinned fixture CA, production registry/durable nonce/MAC verification, native accept and deferred claims. Preserve the prior in-memory HTTP fixture via `--management-path legacy_http`; compare only like-for-like scope and never equate these disposable tests with installed mixed-load qualification.
+
+**한국어 실행 원칙 (2026-12-14):** 기존 1차 Rust 구현·패키징 결과는 해당 HEAD의 증거로 보존한다. 추가 전환 대상 5개(Egress 연결 설정, Management API, Agent 통신, File/Process Worker, FRP Access Transport)를 기존 NRA 작업에 통합하여 먼저 모두 구현한다. Grant Relay와 Windows 전체 재작성은 조건부 검토이며 보안/권한/TLS 변경은 승인된 범위를 넘지 않는다. 구현 중 필수 컴파일·집중 계약/보안 검증만 수행한다. 통합 감사·패키징 이후 전체 기능·성능 테스트와 튜닝, 실제 플랫폼 및 장시간 E2E를 일괄 수행한다. 기존 Python 단일 권위와 Go FRP, 보안 및 동일 HEAD 2회 Full Real E2E 조건은 유지한다.
+
 ## 1. Roadmap principle
 
 Finish foundations that would be expensive to replace after stable release. Defer features that can be added later without changing those foundations.
@@ -674,6 +777,8 @@ These additions should reuse, not replace, the v2.4 identity/Object/policy/datab
   Full User E2E.
 
 **Delivery / acceptance:** UX-02 → UX-03 → UX-06; only missing work, no repeated completed tests. Before implementation align affected existing CLI Master, reference and scenario contracts with the minimal design. Use focused regressions, then applicable canonical Surface Reconciliation / Full User E2E and exact-HEAD CI under AGENTS.md; preserve existing release/production authorization boundaries. No new release designation or stable claim. Record remaining blockers with evidence. Do not invent a separate roadmap or broaden scope.
+
+**Integrated compatibility fixes (PR #352):** Python and Windows Agent Bundle explicit hostname clear, exact rollback, import/export and offline synchronization, including authenticated Server Catalog projection. Native Windows acceptance remains open. Future HSI publication design remains in its independent PR.
 
 ## 19. Stable non-goals
 

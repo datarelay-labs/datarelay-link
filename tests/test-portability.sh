@@ -309,9 +309,19 @@ grep -q 'frp_write_compatible_systemd_unit' "$ROOT/install-server.sh" || fail "s
 pass "SERVER_INSTALL_LAYOUT"
 pass "CLIENT_INSTALL_LAYOUT"
 
-grep -qE 'bootstrap-client\.sh \| sudo bash -s -- --upgrade|bash -s -- --upgrade|bootstrap-client\.sh --upgrade' \
-  "$ROOT/install-client.sh" \
-  || fail "upgrade path documented"
+# Installer help must direct existing Agents to the supported product update;
+# the legacy bridge documentation must preserve exact-source digest verification.
+grep -qF 'Use --upgrade / drlink system update product' "$ROOT/install-client.sh" \
+  || fail "supported upgrade path documented"
+grep -qF 'An Enrollment Code is not required for a software update.' "$ROOT/install-client.sh" \
+  || fail "software update does not re-enroll"
+for required in 'immutable full 40-character commit SHA' \
+  '"$expected" == "$actual"' \
+  'FRP_EXPECTED_SOURCE_REF="$COMMIT" FRP_EXPECTED_SOURCE_HEAD="$COMMIT"' \
+  'FRP_BUNDLE_SHA256="$actual" bash bootstrap-client.sh --upgrade'; do
+  grep -qF "$required" "$ROOT/docs/FRP_UPGRADE.md" \
+    || fail "verified legacy upgrade path documented: $required"
+done
 grep -q 'Enrollment Code : NOT REQUIRED' "$ROOT/tests/test-client-upgrade.sh" \
   || fail "upgrade tests"
 pass "CLIENT_SAFE_UPGRADE_PORTABILITY"

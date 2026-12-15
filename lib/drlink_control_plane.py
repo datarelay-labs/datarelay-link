@@ -35,6 +35,7 @@ from drlink_references import assert_unreferenced
 from drlink_control_db import (
     SCHEMA_VERSION,
     ControlPlaneError,
+    ConnectionWriter,
     NoOpMutation,
     DatabaseCorruptError,
     SchemaTooNewError,
@@ -507,6 +508,46 @@ def _is_operation_result(result) -> bool:
     return isinstance(result, dict) and result.get("kind") == "operation"
 
 
+class _BatchState:
+    """Transaction bookkeeping follows the same owner as the SQLite connection."""
+    def __init__(self):
+        self.mode = False
+        self.results = []
+        self.sni_refresh_pending = False
+
+
+class RequestSpoolMaintenance:
+    """Bound recovery to a service-owned schedule without sharing DB connections."""
+
+    INTERVAL_SECONDS = 60.0
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._identity = None
+        self._last = None
+
+    def maintain(self, plane):
+        # Do not take the service maintenance lock from inside a write
+        # transaction: another request may hold it while waiting for SQLite.
+        if plane.conn.in_transaction or not plane._ai_spool_retention_valid():
+            return
+        # The schedule tracks the configured root and actual DB identity.
+        # Recovery itself resolves/checks spool paths and handles errors.
+        identity = (str(plane.db_file), plane._db_ident,
+                    str(plane.root), ai_job_spool_retention_seconds())
+        with self._lock:
+            now = time.monotonic()
+            startup = identity != self._identity or plane._db_ident is None
+            if not startup and self._last is not None and now - self._last < self.INTERVAL_SECONDS:
+                return
+            if startup:
+                plane._recover_ai_spool_startup()
+            else:
+                plane._run_ai_spool_periodic()
+            self._identity = identity
+            self._last = time.monotonic()
+
+
 class ControlPlane:
     # Idle pooled request connections kept for reuse (opening one costs ~1.7 ms).
     WORKER_POOL_IDLE_MAX = 32
@@ -518,6 +559,7 @@ class ControlPlane:
         *,
         read_only: bool = False,
         expiry_relay: Optional[str] = None,
+        spool_maintenance: Optional[RequestSpoolMaintenance] = None,
     ):
         self.root = root
         # Unprivileged enforcement points cannot write the Control DB; they hand the first observation of a
@@ -542,53 +584,76 @@ class ControlPlane:
             else open_control_db(root)
         )
         self._db_ident = self._db_file_ident()
-        self._batch_mode = False
-        self._batch_results: list = []
+        self._primary_batch_state = _BatchState()
+        self._sni_refresh_retry = threading.Event()
         self._public_revision_guard_consumed = False
         # Serialize threaded MCP Bridge access to the shared SQLite connection.
         self._db_lock = threading.RLock()
         # Agent Bundle / nested Apply: Server-side Remote Service creates to
         # reverse if the local transaction rolls back. Not a distributed txn.
         self._agent_mgmt_side_effects: list = []
-        self._service_sni_refresh_pending = False
         self._ai_spool_sweep_lock = threading.Lock()
         self._ai_spool_sweep_at = 0.0
-        if not self._read_only and self.conn is not None and self._ai_spool_retention_valid():
-            # Recovery is bounded to committed done rows. It is safe to repeat
-            # after a crash and keeps a committed result from silently becoming
-            # a summary-only result on the next Server open.
+        self._request_spool_maintenance = spool_maintenance
+        if not self._read_only and self.conn is not None:
+            if spool_maintenance is not None:
+                spool_maintenance.maintain(self)
+            elif self._ai_spool_retention_valid():
+                self._recover_ai_spool_startup()
+
+    def _recover_ai_spool_startup(self):
+        # Only a proven invalid spool directory justifies marking every
+        # unavailable output lost. A transient SQLite/I/O error is not proof
+        # that otherwise valid immutable results have disappeared.
+        try:
+            if not self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_jobs'"
+            ).fetchone():
+                return
+            ensure_ai_jobs_safety_schema_once(self.conn)
+        except (ControlPlaneError, OSError, sqlite3.Error, ValueError) as exc:
+            logging.getLogger(__name__).warning(
+                "AI_RESULT_SPOOL_STARTUP_RECOVERY_FAILED error=%s", type(exc).__name__
+            )
+            return
+        try:
+            self._check_spool_path_components(
+                self._ai_job_spool_dir(), allow_missing_leaf=True)
+        except ControlPlaneError:
+            logging.getLogger(__name__).warning("AI_RESULT_SPOOL_STARTUP_INVALID_DIRECTORY")
             try:
-                if self.conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_jobs'"
-                ).fetchone():
-                    ensure_ai_jobs_safety_schema_once(self.conn)
-                    self.recover_ai_job_result_spools()
-                    self.sweep_ai_job_result_spools()
-                    self._ai_spool_sweep_at = time.monotonic()
-            except (ControlPlaneError, OSError, sqlite3.Error, ValueError) as exc:
-                # A broken or unavailable spool must not prevent the control
-                # plane from starting. Fail closed for stored output: callers
-                # see explicit loss instead of the short SQLite summary.
-                logging.getLogger(__name__).warning(
-                    "AI_RESULT_SPOOL_STARTUP_RECOVERY_FAILED error=%s",
-                    type(exc).__name__,
-                )
-                try:
-                    with self.batch():
-                        marked = self.conn.execute(
-                            "UPDATE ai_jobs SET output_state='output_lost',"
-                            "output_stage_name=NULL,output_cleanup_pending=0 "
-                            "WHERE status='done' AND (output_state='available' "
-                            "OR COALESCE(output_state,'')='')"
-                        )
-                    if marked.rowcount == 0:
-                        logging.getLogger(__name__).info(
-                            "AI_RESULT_SPOOL_STARTUP_NO_AVAILABLE_ROWS"
-                        )
-                except sqlite3.Error:
-                    logging.getLogger(__name__).warning(
-                        "AI_RESULT_SPOOL_STARTUP_LOSS_MARK_FAILED"
+                with self.batch():
+                    marked = self.conn.execute(
+                        "UPDATE ai_jobs SET output_state='output_lost',"
+                        "output_stage_name=NULL,output_cleanup_pending=0 "
+                        "WHERE status='done' AND (output_state='available' "
+                        "OR COALESCE(output_state,'')='')"
                     )
+                if marked.rowcount == 0:
+                    logging.getLogger(__name__).info(
+                        "AI_RESULT_SPOOL_STARTUP_NO_AVAILABLE_ROWS"
+                    )
+            except sqlite3.Error:
+                logging.getLogger(__name__).warning(
+                    "AI_RESULT_SPOOL_STARTUP_LOSS_MARK_FAILED"
+                )
+            return
+        except (OSError, ValueError, RuntimeError) as exc:
+            logging.getLogger(__name__).warning(
+                "AI_RESULT_SPOOL_STARTUP_PATH_CHECK_FAILED error=%s", type(exc).__name__
+            )
+            return
+        try:
+            self.recover_ai_job_result_spools()
+            self.sweep_ai_job_result_spools()
+            self._ai_spool_sweep_at = time.monotonic()
+        except (ControlPlaneError, OSError, sqlite3.Error, ValueError) as exc:
+            # Keep committed output metadata for a later bounded recovery.
+            # Consumers still verify the exact spool and never return summary
+            # data in place of a missing/corrupt full result.
+            logging.getLogger(__name__).warning(
+                "AI_RESULT_SPOOL_STARTUP_RECOVERY_FAILED error=%s", type(exc).__name__
+            )
 
     # --- connection ownership ---------------------------------------------
     # One sqlite3 connection must never be used by two threads at once: that
@@ -606,6 +671,33 @@ class ControlPlane:
     @conn.setter
     def conn(self, value) -> None:
         self.__dict__["_primary_conn"] = value
+
+    def _current_batch_state(self):
+        return getattr(self._tls, "batch_state", None) or self._primary_batch_state
+
+    @property
+    def _batch_mode(self):
+        return self._current_batch_state().mode
+
+    @_batch_mode.setter
+    def _batch_mode(self, value):
+        self._current_batch_state().mode = value
+
+    @property
+    def _batch_results(self):
+        return self._current_batch_state().results
+
+    @_batch_results.setter
+    def _batch_results(self, value):
+        self._current_batch_state().results = value
+
+    @property
+    def _service_sni_refresh_pending(self):
+        return self._current_batch_state().sni_refresh_pending
+
+    @_service_sni_refresh_pending.setter
+    def _service_sni_refresh_pending(self, value):
+        self._current_batch_state().sni_refresh_pending = value
 
     @staticmethod
     def _close_quietly(conn) -> None:
@@ -689,6 +781,7 @@ class ControlPlane:
         conn, generation = self._borrow_worker_conn()
         tls.conn = conn
         tls.generation = generation
+        tls.batch_state = _BatchState()
         try:
             yield self
         finally:
@@ -697,6 +790,7 @@ class ControlPlane:
             generation_now = getattr(tls, "generation", generation)
             tls.conn = None
             tls.generation = None
+            tls.batch_state = None
             self._return_worker_conn(conn_now, generation_now)
 
     def close(self) -> None:
@@ -711,6 +805,23 @@ class ControlPlane:
         finally:
             if releaser is not None:
                 releaser()
+
+    def owns_live_request_connection(self) -> bool:
+        """True only for this thread's current private worker connection.
+
+        Shared/injected connections still need the caller's serialization.
+        A retired generation must not enqueue an operation authorized on an
+        older database. Do not silently reopen and reuse that authorization.
+        """
+        tls = self._tls
+        if getattr(tls, "conn", None) is None:
+            return False
+        with self._worker_pool_lock:
+            if (tls.generation != self._worker_generation
+                    or self._db_ident is None
+                    or self._db_file_ident() != self._db_ident):
+                raise ControlPlaneError("Control DB changed during request")
+        return True
 
     def _db_file_ident(self):
         try:
@@ -1306,13 +1417,19 @@ class ControlPlane:
             ) from exc
 
     def _flush_service_sni_refresh(self) -> None:
-        if not self._service_sni_refresh_pending or self._batch_mode or self.conn.in_transaction:
+        if self._batch_mode or self.conn.in_transaction:
+            return
+        if not (self._service_sni_refresh_pending or self._sni_refresh_retry.is_set()):
             return
         self._service_sni_refresh_pending = False
+        self._sni_refresh_retry.clear()
         try:
             self._refresh_service_sni_routes()
         except BaseException:
+            # A committed route refresh failure must remain retryable even
+            # after the request-local transaction context is discarded.
             self._service_sni_refresh_pending = True
+            self._sni_refresh_retry.set()
             raise
 
     @contextlib.contextmanager
@@ -4233,6 +4350,7 @@ class ControlPlane:
         )
         return "\n".join(lines) + "\n"
 
+    @coherent_read
     def evaluate_internet_access(
         self,
         source_ip: str,
@@ -4346,23 +4464,34 @@ class ControlPlane:
                     return True
             return False
 
+        # Reuse only within this evaluation, never across policy revisions or
+        # admission/expiry decisions. Both aggregate explanations and the
+        # candidate decisions consume exactly the same rule facts.
+        facts = [(row, _rule_src_svc(row)) for row in rule_rows]
+        destination_matches = {}
+
+        def matches_destination(row, candidate):
+            key = (row["id"], candidate)
+            if key not in destination_matches:
+                destination_matches[key] = _dest_ok(row, candidate)
+            return destination_matches[key]
+
         # Aggregate traces use hostname-level destination match (any candidate).
         traces = []
         matched = []
         ambiguous_managed_source_rules = []
-        for rule_row in rule_rows:
-            view, src_ok, svc_ok, managed_source = _rule_src_svc(rule_row)
+        for rule_row, (view, src_ok, svc_ok, managed_source) in facts:
             if normalized_candidates is None:
-                dst_ok = _dest_ok(rule_row, None)
+                dst_ok = matches_destination(rule_row, None)
             else:
                 dst_ok = False
                 for cand in normalized_candidates:
-                    if _dest_ok(rule_row, cand):
+                    if matches_destination(rule_row, cand):
                         dst_ok = True
                         break
                 # FQDN selectors match hostname without needing a candidate IP.
                 if not dst_ok and not is_ip_literal:
-                    dst_ok = _dest_ok(rule_row, None)
+                    dst_ok = matches_destination(rule_row, None)
             hit = bool(src_ok and dst_ok and svc_ok)
             managed_source_ambiguous = bool(
                 managed_source and not src_ok and dst_ok and svc_ok
@@ -4389,12 +4518,11 @@ class ControlPlane:
             for cand in normalized_candidates:
                 cand_matched = []
                 cand_ambiguous_managed_source = []
-                for rule_row in rule_rows:
-                    view, src_ok, svc_ok, managed_source = _rule_src_svc(rule_row)
+                for rule_row, (view, src_ok, svc_ok, managed_source) in facts:
                     # Per-candidate: Host/CIDR vs cand, or FQDN vs hostname (non-literal).
-                    dst_ok = _dest_ok(rule_row, cand)
+                    dst_ok = matches_destination(rule_row, cand)
                     if not dst_ok and not is_ip_literal:
-                        dst_ok = _dest_ok(rule_row, None)
+                        dst_ok = matches_destination(rule_row, None)
                     if src_ok and dst_ok and svc_ok:
                         cand_matched.append(view)
                     elif managed_source and dst_ok and svc_ok:
@@ -4762,10 +4890,16 @@ class ControlPlane:
         self.conn.execute("DELETE FROM ai_oauth_codes WHERE principal_id = ?", (principal_id,))
         self.conn.execute("DELETE FROM ai_oauth_pending WHERE principal_id = ?", (principal_id,))
 
-    def _touch_principal(self, principal_id: str) -> None:
+    def _touch_principal(self, principal_id: str, observed_last_seen=None) -> None:
+        # Authentication has already read the current credential row. Do not
+        # compete for a SQLite writer to repeat the exact same second-resolution
+        # activity value. This is metadata, never a cached auth decision.
+        stamp = utc_now_iso()
+        if observed_last_seen == stamp:
+            return
         self.conn.execute(
-            "UPDATE ai_principals SET last_seen = ? WHERE id = ?",
-            (utc_now_iso(), principal_id),
+            "UPDATE ai_principals SET last_seen = ? WHERE id = ? AND last_seen IS NOT ?",
+            (stamp, principal_id, stamp),
         )
 
     def _iso_plus_seconds(self, seconds: int) -> str:
@@ -4916,6 +5050,17 @@ class ControlPlane:
         return self.conn.execute(
             "SELECT * FROM ai_oauth_dcr_clients WHERE client_id = ?", (client_id,)
         ).fetchone()
+
+    def is_legacy_oauth_binding(self, client_id: str, identity_name: str) -> bool:
+        """A previously bound dynamic request is not fresh operator consent.
+
+        Identity names are case-insensitive; registered OAuth client IDs are
+        still looked up and exchanged exactly, without case normalization.
+        """
+        return identity_name != OAUTH_UNBOUND_PRINCIPAL and (
+            self._lookup_dcr_client(client_id) is not None
+            or client_id.lower() != identity_name.lower()
+        )
 
     def _oauth_redirect_uri_matches(self, registered_uri: str, requested_uri: str) -> bool:
         """Match exact redirects, plus RFC 8252 dynamic loopback ports.
@@ -5223,8 +5368,13 @@ class ControlPlane:
     def resolve_oauth_authorize_client(self, client_id: str, redirect_uri: str, *, _cimd_doc: Optional[dict] = None) -> dict:
         """Resolve static, DCR, or CIMD client for authorization."""
         redirect_uri = self._validate_oauth_redirect_uri(redirect_uri)
+        # A DCR/CIMD registration identifies the application, not its user.
+        # Older releases also wrote a principal-bound alias for the same ID.
+        # The independent registration takes precedence without touching old
+        # grants, codes, tokens or identity-owned static registrations.
+        dcr = self._lookup_dcr_client(client_id)
         static = self._lookup_oauth_client(client_id)
-        if static is not None:
+        if static is not None and dcr is None and not str(client_id).startswith("https://"):
             allowed = self._redirect_uris_list(static["redirect_uris"])
             if not self._redirect_uri_registered(redirect_uri, allowed):
                 raise ControlPlaneError("redirect_uri is not registered")
@@ -5233,6 +5383,8 @@ class ControlPlane:
             ).fetchone()
             if principal is None:
                 raise ControlPlaneError("AI Identity disabled or missing")
+            if client_id.lower() != principal["name"].lower():
+                raise ControlPlaneError("OAuth application registration missing; reconnect the client")
             return {
                 "client_id": client_id,
                 "principal_id": principal["id"],
@@ -5242,7 +5394,6 @@ class ControlPlane:
                 "unbound": False,
                 "source": "static",
             }
-        dcr = self._lookup_dcr_client(client_id)
         if dcr is not None:
             allowed = self._redirect_uris_list(dcr["redirect_uris"])
             if not self._redirect_uri_registered(redirect_uri, allowed):
@@ -5383,9 +5534,8 @@ class ControlPlane:
         # CIMD metadata is fetched before the DB lock so a slow peer cannot stall admission.
         cimd_doc = None
         with self._db_lock:
-            static_known = self._lookup_oauth_client(client_id) is not None
             dcr_known = self._lookup_dcr_client(client_id) is not None
-        if not static_known and not dcr_known and str(client_id).startswith("https://"):
+        if not dcr_known and str(client_id).startswith("https://"):
             cimd_doc = self._fetch_cimd_document(client_id)
         pending_id = _new_id("oap")
         completion_token = secrets.token_urlsafe(32)
@@ -5553,7 +5703,17 @@ class ControlPlane:
         ).fetchone()
         unbound = principal is not None and principal["name"] == OAUTH_UNBOUND_PRINCIPAL
         first_identity_approval = False
+        if principal is not None and self.is_legacy_oauth_binding(row["client_id"], principal["name"]):
+            # A pre-upgrade pending application request may already have been
+            # attributed to the first account. Never rebind or approve it on
+            # ambiguous evidence; the browser must initiate a fresh request.
+            raise ControlPlaneError(
+                "Legacy OAuth application request was bound before approval; "
+                "start a new OAuth request and approve it for the intended AI Identity"
+            )
         if unbound:
+            if self._lookup_dcr_client(row["client_id"]) is None:
+                raise ControlPlaneError("OAuth application registration missing; reconnect the client")
             if not principal_name:
                 raise ControlPlaneError(
                     "DCR/CIMD OAuth approval requires an AI Identity: "
@@ -5590,16 +5750,10 @@ class ControlPlane:
                 if str(target["credential_status"] or "").lower() != "pending" or marker is None:
                     raise self._oauth_approval_lifecycle_error(target["name"])
                 first_identity_approval = True
-            # Bind DCR/CIMD client to the approved principal for future static lookups.
+            # Bind this authorization transaction to the approved principal,
+            # never the reusable DCR/CIMD application identifier. Codes and
+            # tokens below already carry the immutable principal_id.
             now = utc_now_iso()
-            dcr = self._lookup_dcr_client(row["client_id"])
-            redirects = dcr["redirect_uris"] if dcr is not None else row["redirect_uri"]
-            allowed_scope = str(dcr["scope"] if dcr is not None else row["scope"] or "drlink.ai")
-            self.conn.execute(
-                "INSERT OR REPLACE INTO ai_oauth_clients(client_id, principal_id, redirect_uris, scope, created_at) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (row["client_id"], target["id"], redirects, allowed_scope, now),
-            )
             self.conn.execute(
                 "UPDATE ai_principals SET auth_mode = 'oauth', oauth_subject = COALESCE(NULLIF(oauth_subject, ''), ?), "
                 "row_version = row_version + 1, updated_at = ? WHERE id = ?",
@@ -6029,7 +6183,7 @@ class ControlPlane:
             if row is None and not text.startswith("drk_"):
                 row = self.authenticate_oauth_token(text, resource=resource)
         if row is not None:
-            self._touch_principal(row["id"])
+            self._touch_principal(row["id"], row["last_seen"])
         return row
 
     def _ai_agent_credential_key(self, client_id: str) -> str:
@@ -6382,14 +6536,8 @@ class ControlPlane:
             return False
         if str(row["status"] or "").lower() in ("retired", "removed", "deleted"):
             return False
-        seen = _parse_ai_job_ts(row["last_seen"])
-        now_dt = datetime.now(timezone.utc)
-        if seen is not None:
-            if seen.tzinfo is None:
-                seen = seen.replace(tzinfo=timezone.utc)
-            age = (now_dt - seen).total_seconds()
-            if 0 <= age < MANAGED_HOST_LIVENESS_REFRESH_SECONDS:
-                return True
+        if self._liveness_refresh_not_due(row["last_seen"]):
+            return True
         now = utc_now_iso()
         self.conn.execute(
             "UPDATE clients SET last_seen = ?, row_version = row_version + 1, updated_at = ? WHERE id = ?",
@@ -6397,6 +6545,58 @@ class ControlPlane:
         )
         self.commit_if_autonomous()
         return True
+
+    @staticmethod
+    def _liveness_refresh_not_due(last_seen) -> bool:
+        seen = _parse_ai_job_ts(last_seen)
+        if seen is None:
+            return False
+        if seen.tzinfo is None:
+            seen = seen.replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - seen).total_seconds()
+        return 0 <= age < MANAGED_HOST_LIVENESS_REFRESH_SECONDS
+
+    def _assert_request_db_identity(self) -> None:
+        """Reject known replaced DBs on allocator-owned request planes.
+
+        Do not reopen and reuse an admission on a different database.
+        Caller-injected/shared planes retain their existing ownership rules.
+        """
+        if (self._request_spool_maintenance is not None
+                and not self._injected_conn and not self._read_only
+                and (self._db_ident is None
+                     or self._db_file_ident() != self._db_ident)):
+            raise ControlPlaneError("Control DB changed during request")
+
+    def _claim_snapshot_is_idle(self, client_id: str, limit: int) -> bool:
+        """Prove no claim-side mutation is needed using one fresh SQL snapshot.
+
+        Only request-local allocator planes qualify. All nonempty, uncertain,
+        stale or caller-owned paths retain the complete transactional claim.
+        A later enqueue is handled by the existing register-before-look hold
+        protocol, or by the next ordinary claim. Never claim a job here.
+        """
+        if (self._request_spool_maintenance is None or self._injected_conn
+                or self._read_only or self._batch_mode or self.conn.in_transaction
+                or getattr(self._tls, "conn", None) is not None
+                or self._service_sni_refresh_pending or self._sni_refresh_retry.is_set()
+                or type(limit) is not int):
+            return False
+        self._assert_request_db_identity()
+        now = utc_now_iso()
+        with contextlib.closing(self.conn.execute(
+            "SELECT c.trust_status,c.status,c.last_seen,"
+            "EXISTS(SELECT 1 FROM ai_jobs j WHERE j.client_id=c.id AND j.status='queued') AS queued,"
+            "EXISTS(SELECT 1 FROM ai_jobs j WHERE j.client_id=c.id AND j.status='running' "
+            "AND j.deadline_at IS NOT NULL AND j.deadline_at<=?) AS stale_running "
+            "FROM clients c WHERE c.id=?", (now, client_id))) as cursor:
+            row = cursor.fetchone()
+        self._assert_request_db_identity()
+        return bool(row is not None
+                    and str(row["trust_status"] or "") == "trusted"
+                    and str(row["status"] or "").lower() not in ("retired", "removed", "deleted")
+                    and not row["queued"] and not row["stale_running"]
+                    and self._liveness_refresh_not_due(row["last_seen"]))
 
     def record_ai_executor_platform(self, client_id: str, platform: str) -> None:
         """Signed Agent claim metadata is a path dialect, never a permission grant."""
@@ -6413,9 +6613,13 @@ class ControlPlane:
         self.commit_if_autonomous()
 
     def claim_ai_jobs(self, client_id: str, limit: int = 4) -> list[dict]:
+        self._assert_request_db_identity()
         ensure_ai_jobs_safety_schema_once(self.conn)
         self._maybe_sweep_ai_job_result_spools()
+        if self._claim_snapshot_is_idle(client_id, limit):
+            return []
         with self.batch():
+            self._assert_request_db_identity()
             return self._claim_ai_jobs_in_batch(client_id, limit)
 
     def _claim_ai_jobs_in_batch(self, client_id: str, limit: int = 4) -> list[dict]:
@@ -6621,7 +6825,7 @@ class ControlPlane:
             sub.close()
             self._return_probe_conn(probe, probe_generation)
 
-    def _stage_ai_job_result_blob(self, job_id: str, result: dict) -> Path:
+    def _stage_ai_job_result_blob(self, job_id: str, raw: bytes) -> Path:
         """Stage full output privately; publish only after the job CAS commits."""
         spool_dir = self._ai_job_spool_dir()
         spool_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -6633,7 +6837,6 @@ class ControlPlane:
             os.chmod(str(spool_dir), 0o700)
         safe_job_id = re.sub(r"[^A-Za-z0-9._-]", "_", str(job_id or ""))
         tmp = spool_dir / (safe_job_id + "." + secrets.token_hex(12) + ".tmp")
-        raw = json.dumps(result or {}, sort_keys=True).encode("utf-8")
         try:
             fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
             try:
@@ -6774,6 +6977,18 @@ class ControlPlane:
                     if stat.S_ISREG(info.st_mode) and info.st_size == int(row["output_size"]):
                         digest = hashlib.sha256(self._read_ai_job_spool_file(candidate)).hexdigest()
                         valid = secrets.compare_digest(digest, str(row["output_sha256"] or ""))
+                except FileNotFoundError:
+                    # The completing writer can rename the immutable stage
+                    # after our path selection or stat, without clearing its
+                    # committed stage name. A missing stage in that window is
+                    # not evidence of lost output. Recheck the published
+                    # file against the exact committed size and digest.
+                    if candidate == stage:
+                        valid = self._ai_job_spool_file_matches(
+                            final, int(row["output_size"]),
+                            str(row["output_sha256"] or ""))
+                        if valid:
+                            self._fsync_directory(directory)
                 except (OSError, ControlPlaneError):
                     valid = False
             if valid:
@@ -6824,8 +7039,10 @@ class ControlPlane:
                 with self.batch():
                     cleared = self.conn.execute(
                         "UPDATE ai_jobs SET output_stage_name=NULL WHERE id=? "
-                        "AND status='done' AND output_state='available'",
-                        (row["id"],),
+                        "AND status='done' AND output_state='available' "
+                        "AND output_stage_name=? AND output_size=? AND output_sha256=?",
+                        (row["id"], row["output_stage_name"], row["output_size"],
+                         row["output_sha256"]),
                     )
                 if cleared.rowcount == 0:
                     logging.getLogger(__name__).info(
@@ -6842,10 +7059,12 @@ class ControlPlane:
                     marked = self.conn.execute(
                         "UPDATE ai_jobs SET output_state='output_lost',"
                         "output_cleanup_pending=?,output_stage_name=? "
-                        "WHERE id=? AND status='done' AND output_size=? AND output_sha256=?",
+                        "WHERE id=? AND status='done' AND output_state='available' "
+                        "AND output_stage_name=? AND output_size=? AND output_sha256=?",
                         (1 if has_final or stage is not None else 0,
                          stage_name if stage is not None else None,
-                         row["id"], row["output_size"], row["output_sha256"]),
+                         row["id"], row["output_stage_name"],
+                         row["output_size"], row["output_sha256"]),
                     )
                 if marked.rowcount == 1:
                     lost += 1
@@ -6957,6 +7176,9 @@ class ControlPlane:
         return {"removed": removed, "deferred": deferred}
 
     def _maybe_sweep_ai_job_result_spools(self) -> None:
+        if self._request_spool_maintenance is not None:
+            self._request_spool_maintenance.maintain(self)
+            return
         now = time.monotonic()
         if now - self._ai_spool_sweep_at < 60:
             return
@@ -6965,14 +7187,17 @@ class ControlPlane:
             if now - self._ai_spool_sweep_at < 60:
                 return
             self._ai_spool_sweep_at = now
-            try:
-                self.recover_ai_job_result_spools(max_rows=4, max_bytes=16 * 1024 * 1024)
-                self.sweep_ai_job_result_spools()
-            except (ControlPlaneError, OSError, sqlite3.Error, ValueError) as exc:
-                logging.getLogger(__name__).warning(
-                    "AI_RESULT_SPOOL_PERIODIC_RECOVERY_FAILED error=%s",
-                    type(exc).__name__,
-                )
+            self._run_ai_spool_periodic()
+
+    def _run_ai_spool_periodic(self) -> None:
+        try:
+            self.recover_ai_job_result_spools(max_rows=4, max_bytes=16 * 1024 * 1024)
+            self.sweep_ai_job_result_spools()
+        except (ControlPlaneError, OSError, sqlite3.Error, ValueError) as exc:
+            logging.getLogger(__name__).warning(
+                "AI_RESULT_SPOOL_PERIODIC_RECOVERY_FAILED error=%s",
+                type(exc).__name__,
+            )
 
     def ai_job_spool_status(self) -> dict:
         """Durable spool counters; no output content or paths are returned."""
@@ -7101,6 +7326,7 @@ class ControlPlane:
         claim_token: Optional[str] = None,
         attempt_id: Optional[str] = None,
     ) -> None:
+        self._assert_request_db_identity()
         ensure_ai_jobs_safety_schema_once(self.conn)
         self.assert_ai_job_claimant(client_id)
         self.refresh_managed_host_liveness(client_id)
@@ -7158,6 +7384,7 @@ class ControlPlane:
         )
         try:
             with self.batch():
+                self._assert_request_db_identity()
                 current = self.conn.execute(
                     "SELECT status,client_id,claim_token FROM ai_jobs WHERE id=?",
                     (job_id,),
@@ -7186,7 +7413,10 @@ class ControlPlane:
                         # across SQLite connections and processes. Stage only
                         # after the reservation point so concurrent writers
                         # cannot fill the spool with unpublished temporary files.
-                        staged = self._stage_ai_job_result_blob(job_id, full)
+                        # Stage the identical immutable bytes used for the
+                        # capacity reservation and digest, without serializing
+                        # the full result again while owning SQLite's writer.
+                        staged = self._stage_ai_job_result_blob(job_id, raw_spool)
                         output_stage_name = staged.name
                 _transitions.transition(
                     self.conn, "ai_jobs", job_id, frm="running", to="done",
@@ -7762,40 +7992,42 @@ class ControlPlane:
             self.current_revision(),
             summary,
         )
-        # Only dispatched calls carry a correlation id (AUD-21 D4); every other
-        # audit row keeps the original statement.
-        if correlation_id is None:
+        # Commit both audit ledgers together; no second fsync or partial intent.
+        with ConnectionWriter(self.conn).batch():
+            # Only dispatched calls carry a correlation id (AUD-21 D4); every other
+            # audit row keeps the original statement.
+            if correlation_id is None:
+                self.conn.execute(
+                    "INSERT INTO ai_activity(timestamp, principal_id, principal_name, endpoint_id, endpoint_name, "
+                    "capability, matched_rule, result, duration_ms, revision, operand_summary) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    values,
+                )
+            else:
+                self.conn.execute(
+                    "INSERT INTO ai_activity(timestamp, principal_id, principal_name, endpoint_id, endpoint_name, "
+                    "capability, matched_rule, result, duration_ms, revision, operand_summary, correlation_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    values + (correlation_id,),
+                )
             self.conn.execute(
-                "INSERT INTO ai_activity(timestamp, principal_id, principal_name, endpoint_id, endpoint_name, "
-                "capability, matched_rule, result, duration_ms, revision, operand_summary) "
+                "INSERT INTO audit_events(timestamp, revision, actor, action, entity_type, "
+                "entity_id, operation, before_summary, after_summary, impact_summary, result) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                values,
+                (
+                    utc_now_iso(),
+                    self.current_revision(),
+                    principal,
+                    "ai %s" % capability,
+                    "ai-principal",
+                    principal,
+                    capability,
+                    "",
+                    "%s %s" % (endpoint, summary[:80]),
+                    rule or "",
+                    result,
+                ),
             )
-        else:
-            self.conn.execute(
-                "INSERT INTO ai_activity(timestamp, principal_id, principal_name, endpoint_id, endpoint_name, "
-                "capability, matched_rule, result, duration_ms, revision, operand_summary, correlation_id) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                values + (correlation_id,),
-            )
-        self.conn.execute(
-            "INSERT INTO audit_events(timestamp, revision, actor, action, entity_type, "
-            "entity_id, operation, before_summary, after_summary, impact_summary, result) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                utc_now_iso(),
-                self.current_revision(),
-                principal,
-                "ai %s" % capability,
-                "ai-principal",
-                principal,
-                capability,
-                "",
-                "%s %s" % (endpoint, summary[:80]),
-                rule or "",
-                result,
-            ),
-        )
 
     def list_ai_activity(self, *, principal: Optional[str] = None, endpoint: Optional[str] = None) -> list[dict]:
         sql = "SELECT * FROM ai_activity WHERE 1=1"

@@ -15,6 +15,7 @@ python3 tests/test-umcp-python-baseline.py
 python3 tests/test-umcp-python-server-retired.py
 python3 tests/test-e2e-isolated-env.py
 python3 tests/test-umcp-oauth-adapter.py
+python3 tests/test-umcp-agent-completion.py
 # Rust endpoint tests replace the retired Python public HTTP/OAuth suite.
 
 echo "=== structural ratchet and retro-detection manifest ==="
@@ -39,10 +40,14 @@ cargo +1.75.0 build --release --locked --manifest-path native/drlink-egress/Carg
 cargo +1.75.0 test --locked --manifest-path native/drlink-mcp-runtime/Cargo.toml
 cargo +1.75.0 build --release --locked --manifest-path native/drlink-mcp-runtime/Cargo.toml
 python3 scripts/verify-native-runtime-assets.py
+python3 scripts/verify-native-mcp-server-assets.py
+python3 scripts/check-native-linux-abi.py
 cargo +1.75.0 test --locked --manifest-path native/drlink-mcp-server/Cargo.toml
 cargo +1.75.0 build --release --locked --manifest-path native/drlink-mcp-server/Cargo.toml
 python3 tests/test-umcp-rust-server.py
 python3 tests/test-native-runtime-package-selection.py
+python3 tests/test-nra-allocator-tls-fixture.py
+python3 tests/test-native-linux-abi.py
 DRLINK_EGRESS_RUNTIME=rust \
 DRLINK_EGRESS_NATIVE_LIBRARY="$ROOT/native/drlink-egress/target/release/libdrlink_egress.so" \
 python3 tests/test-egress-rust-relay.py
@@ -61,9 +66,6 @@ python3 tests/test-mcp-server-full-control.py
 DRLINK_MCP_RUNTIME=rust \
 DRLINK_MCP_NATIVE_LIBRARY="$ROOT/native/drlink-mcp-runtime/target/release/libdrlink_mcp_runtime.so" \
 python3 tests/test-mcp-server-local-executor.py
-DRLINK_MCP_RUNTIME=rust \
-DRLINK_MCP_NATIVE_LIBRARY="$ROOT/native/drlink-mcp-runtime/target/release/libdrlink_mcp_runtime.so" \
-
 echo "=== human E2E finding → fast regression links (supporting only) ==="
 python3 tests/test_persona_findings.py
 python3 tools/persona_findings.py

@@ -3,6 +3,9 @@
 > **Status:** v2.4 development operator guide
 > **Authority:** Product semantics are defined by `PRODUCT_MASTER.md` and the CLI Master. Release provenance rules are defined by `VERSION_POLICY.md`.
 
+
+> **Native Runtime scope update (2026-12-14):** The [expanded NRA roadmap](DATA_RELAY_ROADMAP.md) adds native Management/Agent transport and bounded helpers to the existing candidate; preserve supported OS, Server-mediated artifact/dependency flow, existing Direct/single-443 endpoint, enrollment trust and managed-file verification. Grant Relay stays on its existing management TLS path unless conditional NRA-5A is resolved without changing this contract. Additional source work precedes one integrated asset/package rebuild and actual install/update/rollback qualification. No current installation completion or new public port is inferred.
+
 ## 1. Installation model
 
 Data Relay Link has two runtime roles:

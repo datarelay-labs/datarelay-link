@@ -3,6 +3,32 @@
 This repository follows the canonical Engineering System:
 https://github.com/datarelay-labs/engineering-system
 
+
+## Integrated Native Runtime architecture execution (owner decision 2026-12-13)
+
+For the Link NRA-0–6 roadmap in `docs/DATA_RELAY_ROADMAP.md` and #302, treat NRA-0–5 as one integrated improvement batch, not separate full-test or release cycles. At a safe checkpoint, reconcile existing #347/#339/#332/#328 work and architecture boundaries once; preserve current workers and frozen candidates. Resolve conditional scope early, implement all admitted improvements, run targeted deterministic tests and affected security/contract regressions during development, and retain incremental commits. Complete one consolidated audit/fix pass before freezing the integrated candidate for NRA-6. Do not rerun whole-product regression, soak or Full User E2E after each NRA subtask. Required exact-HEAD, native-host, security, release and two same-HEAD complete Full Real E2E PASS gates remain mandatory; candidate changes require applicable requalification. No scope/permission/production/release expansion. Existing explicitly requested independent E2E tasks remain governed by their own contracts; this scheduling rule is for NRA development, not a reason to block them.
+
+## Rust implementation-first execution (owner decision 2026-12-14)
+
+For the admitted NRA workstream, complete all outstanding selected Rust runtime implementation and integration before entering performance tuning or the consolidated qualification campaign. Do not alternate small performance experiments, full regression, artifact rebuilds and new porting work. During implementation, use incremental source commits, compilation and the minimum affected deterministic interface/security tests needed to establish correctness. Existing in-flight CI may finish; triage and record its results, fix blocking defects in the implementation batch, and defer expensive reruns until the integrated candidate. Once the native implementation inventory is closed, reconcile packaging/provenance once, run consolidated functional/security/compatibility/performance tests, fix and tune from measured failures, then execute exact-HEAD platform, soak and public acceptance. Retain existing rollback paths and Python authority; this changes sequencing, not permission, release, security or scope boundaries. Do not claim native completion from a library or unintegrated PoC.
+
+**Expanded inventory (owner 2026-12-14):** NRA-1A/2A/2B/4A/3A in the canonical roadmap are now the additional implementation batch in the existing NRA worktree. First-batch package c1414072 is prior exact-source evidence. Do not start performance tuning before the selected additional Egress setup, Management/Agent transport, File/Process Worker and FRP Access transport are wired; resolve conditional NRA-5A/4B scope without automatic Windows/TLS rewrite. Use focused compile/contract/security tests and source commits, one integrated audit and package/provenance refresh at freeze, then consolidated qualification. Python single authority, Go FRP, existing rollback and separate owner approval boundaries remain.
+
+## Final Rust scope decision (owner 2026-12-14)
+
+The final Rust source inventory is closed after the additional completeness
+audit and fixes. See `docs/NRA_FINAL_RUST_SOURCE_AUDIT_20261214.md` and the
+canonical roadmap. Do not reopen Port Allocator control logic, SQLite,
+Claim/Completion state, native crypto, nonce management, Grant Relay,
+Windows Executor, official Go FRP or CLI/configuration/install/recovery as
+porting tasks in this cycle. Keep Python as sole control authority and the
+approved existing hybrid transport/compatibility paths. Egress Worker
+activation remains separately qualified; do not silently change defaults.
+Continue integration, development artifacts, correctness/performance and
+installed qualification; fix actual defects within the admitted scope.
+A new migration scope requires an explicit owner decision. Rust source
+closure does not imply latency, CPU, installed or release qualification.
+
 ## Context budget
 
 Always read:

@@ -106,6 +106,61 @@ class EgressConnLogRotation(unittest.TestCase):
         self.assertGreater(self.log_path.stat().st_size, before)
         self.assertIn("after-rotate", self.log_path.read_text(encoding="utf-8"))
 
+    def test_short_writes_preserve_complete_append_and_rotation(self):
+        import json
+        real_write = os.write
+        def short_write(fd, data):
+            return real_write(fd, data[:17])
+        with mock.patch.object(EG.os, "write", side_effect=short_write):
+            self._emit("first")
+            original = self.log_path.read_bytes()
+            self.assertEqual(json.loads(original)["connection_id"], "first")
+            self._emit("second")
+        self.assertEqual(Path(str(self.log_path) + ".1").read_bytes(), original)
+        self.assertEqual(json.loads(self.log_path.read_bytes())["connection_id"], "second")
+
+    def test_append_error_after_partial_write_preserves_existing_records(self):
+        self._emit("before")
+        original = self.log_path.read_bytes()
+        EG.CONN_LOG_MAX_BYTES = 1024 * 1024
+        real_write = os.write
+        calls = 0
+        def failed_write(fd, data):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return real_write(fd, data[:17])
+            raise OSError("fixture write failure")
+        with mock.patch.object(EG.os, "write", side_effect=failed_write), \
+                mock.patch.object(EG, "_note_conn_log_failure") as failure:
+            self._emit("incomplete")
+            failure.assert_called_once()
+        self.assertEqual(self.log_path.read_bytes(), original)
+        self._emit("after")
+        self.assertIn(b"after", self.log_path.read_bytes())
+
+    def test_failed_rotation_copy_does_not_truncate_active_log(self):
+        self._emit("before")
+        original = self.log_path.read_bytes()
+        real_write = os.write
+        calls = 0
+        def failed_copy(fd, data):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return real_write(fd, data[:17])
+            if calls == 2:
+                raise OSError("fixture copy failure")
+            return real_write(fd, data)
+        with mock.patch.object(EG.os, "write", side_effect=failed_copy), \
+                mock.patch.object(EG, "_note_conn_log_failure") as failure:
+            self._emit("after")
+            failure.assert_called_once()
+        active = self.log_path.read_bytes()
+        self.assertTrue(active.startswith(original))
+        self.assertIn(b"after", active)
+        self.assertFalse(Path(str(self.log_path) + ".1").exists())
+
     def test_rotation_keeps_bound(self):
         for i in range(40):
             self._emit("k-%d" % i, pad=50)

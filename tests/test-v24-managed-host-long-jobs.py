@@ -118,6 +118,55 @@ class LongJobTests(unittest.TestCase):
         self.assertLessEqual(len(base64.b64decode(first["stdout"]["data_b64"])), 1024)
         self.assertEqual(first["stdout"]["next_cursor"], 1024)
 
+
+    def test_long_poll_waits_on_shared_job_notification(self):
+        import threading
+        import queue
+        self.sup.start("j-notify", "read line; printf '%s' \"$line\"; sleep 2",
+                       owner="p1", host_id="h1", execution_timeout=20)
+        outcomes = queue.Queue()
+        def poll():
+            try:
+                outcomes.put(self.sup.poll("j-notify", "p1", wait_ms=3000))
+            except BaseException as exc:
+                outcomes.put(exc)
+        threads = [threading.Thread(target=poll) for _ in range(2)]
+        with mock.patch.object(self.sup, "_page", wraps=self.sup._page) as pages:
+            for thread in threads:
+                thread.start()
+            try:
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline:
+                    with self.sup._lock:
+                        waiter = self.sup._poll_waiters.get("j-notify")
+                        if waiter is not None and waiter["count"] == 2:
+                            break
+                    time.sleep(0.01)
+                else:
+                    self.fail("long polls did not register")
+                time.sleep(0.25)
+                self.assertEqual(pages.call_count, 4)
+                self.sup.input("j-notify", "p1", data=b"hello\n")
+                for _ in threads:
+                    response = outcomes.get(timeout=2)
+                    if isinstance(response, BaseException):
+                        raise response
+                    self.assertEqual(base64.b64decode(response["stdout"]["data_b64"]), b"hello")
+            finally:
+                for thread in threads:
+                    thread.join(timeout=4)
+            self.assertFalse(any(thread.is_alive() for thread in threads))
+            self.assertNotIn("j-notify", self.sup._poll_waiters)
+
+    def test_long_poll_timeout_releases_waiter(self):
+        self.sup.start("j-poll-timeout", "sleep 3", owner="p1", host_id="h1",
+                       execution_timeout=20)
+        start = time.monotonic()
+        response = self.sup.poll("j-poll-timeout", "p1", wait_ms=180)
+        self.assertEqual(response["state"], "RUNNING")
+        self.assertGreaterEqual(time.monotonic() - start, 0.16)
+        self.assertNotIn("j-poll-timeout", self.sup._poll_waiters)
+
     def test_start_is_idempotent_by_job_key(self):
         marker = self.root.parent / "count"
         cmd = "echo run >> %s; sleep 1" % marker
@@ -326,6 +375,48 @@ class LongJobTests(unittest.TestCase):
             self.sup.input("j-in", "p1", data=b"late", eof=False)
         self.assertEqual(ctx.exception.code, "closed")
 
+    def test_python_input_retries_only_would_block_and_accounts_bytes(self):
+        import errno
+        import drlink_agent_jobs
+        self.sup.start("j-backpressure","cat",owner="p1",host_id="h1",execution_timeout=20)
+        original_write = os.write
+        input_fd = self.sup._procs["j-backpressure"].stdin.fileno()
+        attempted = []
+        def write(fd,data):
+            if fd == input_fd:
+                attempted.append(bytes(data))
+                if len(attempted) == 1:
+                    raise BlockingIOError(errno.EAGAIN,"fixture pipe backpressure")
+            return original_write(fd,data)
+        with mock.patch.object(drlink_agent_jobs,"write_bounded_input",return_value=None), \
+                mock.patch.object(drlink_agent_jobs.os,"write",side_effect=write):
+            self.sup.input("j-backpressure","p1",data=b"hello",eof=True)
+        self.assertEqual(attempted,[b"hello",b"hello"])
+        self.assertEqual(self.sup._load("j-backpressure")["input_total"],5)
+        res,out,_=drain(self.sup,"j-backpressure","p1")
+        self.assertEqual(res["state"],"DONE")
+        self.assertEqual(out,b"hello")
+
+    def test_partial_native_input_is_accounted_and_never_replayed(self):
+        import drlink_agent_jobs
+        self.sup.start("j-partial","cat",owner="p1",host_id="h1",execution_timeout=20)
+        def partial(fd,data):
+            self.assertEqual(os.write(fd,data[:3]),3)
+            return 1,3
+        with mock.patch.object(drlink_agent_jobs,"write_bounded_input",side_effect=partial):
+            with self.assertRaises(JobError) as ctx:
+                self.sup.input("j-partial","p1",data=b"abcdef")
+        self.assertEqual(ctx.exception.code,"timeout")
+        meta = self.sup._load("j-partial")
+        self.assertEqual(meta["input_total"],3)
+        self.assertFalse(meta["stdin_open"])
+        with self.assertRaises(JobError) as ctx:
+            self.sup.input("j-partial","p1",data=b"abcdef")
+        self.assertEqual(ctx.exception.code,"closed")
+        res,out,_=drain(self.sup,"j-partial","p1")
+        self.assertEqual(res["state"],"DONE")
+        self.assertEqual(out,b"abc")
+
     def test_stdin_eof_close_failure_is_not_acknowledged(self):
         from unittest import mock
 
@@ -344,6 +435,8 @@ class LongJobTests(unittest.TestCase):
     def test_restart_adopts_running_job_and_reports_done(self):
         self.sup.start("j-re", "sleep 1; echo survived", owner="p1", host_id="h1",
                        execution_timeout=30)
+        original = self.sup._procs["j-re"]
+        self.addCleanup(original.wait, timeout=5)
         self.sup.detach()
         reborn = JobSupervisor(str(self.root), max_concurrent=3, output_limit=4096,
                                page_limit=1024, max_execution_seconds=60)
@@ -357,6 +450,8 @@ class LongJobTests(unittest.TestCase):
 
     def test_restart_with_unconfirmed_death_is_unknown_never_guessed(self):
         rec = self.sup.start("j-unk", "sleep 300", owner="p1", host_id="h1", execution_timeout=50)
+        original = self.sup._procs["j-unk"]
+        self.addCleanup(original.wait, timeout=5)
         self.sup.detach()  # the Agent dies first; nobody reaps or records the outcome
         os.killpg(rec["pgid"], signal.SIGKILL)
         time.sleep(0.3)
@@ -376,6 +471,8 @@ class LongJobTests(unittest.TestCase):
         pgid = meta["pgid"]
         meta["pid_start_ticks"] = "0"
         meta_path.write_text(json.dumps(meta))
+        original = self.sup._procs["j-reuse"]
+        self.addCleanup(original.wait, timeout=5)
         self.sup.detach()
         reborn = JobSupervisor(str(self.root), max_concurrent=3, output_limit=4096,
                                page_limit=1024, max_execution_seconds=60)
