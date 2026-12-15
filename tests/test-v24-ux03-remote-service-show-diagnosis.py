@@ -41,6 +41,8 @@ class _Conn:
 
     def execute(self, sql, params=()):
         self.statements.append(sql)
+        if "FROM agent_object_catalog" in sql:
+            return iter(())  # No pending web reservation in this legacy-service fixture.
         return SimpleNamespace(fetchone=lambda: self.row)
 
 

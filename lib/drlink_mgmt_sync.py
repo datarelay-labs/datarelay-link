@@ -1572,12 +1572,72 @@ def build_catalog_payload(plane, *, machine_id: Optional[str] = None) -> dict:
     return payload
 
 
+def cached_pending_web_publications(plane_db) -> list[dict]:
+    """Last observed Server reservations, never Agent runtime definitions."""
+    return [json.loads(row["payload"]) for row in plane_db.conn.execute(
+        "SELECT payload FROM agent_object_catalog WHERE kind='pending-web-publication' ORDER BY name")]
+
+
+def pending_web_catalog_records(catalog):
+    if type(catalog.get("pendingWebPublicationCAS")) is not int or catalog["pendingWebPublicationCAS"] != 1:
+        raise MgmtSyncError("Server does not support pending FQDN publication protocol")
+    epoch = catalog.get("pendingWebPublicationEpoch")
+    records = catalog.get("ownedPendingWebPublications")
+    if not isinstance(epoch,str) or not epoch or not isinstance(records,list):
+        raise MgmtSyncError("Invalid pending FQDN catalog")
+    seen = set()
+    for row in records:
+        if (not isinstance(row,dict) or not isinstance(row.get("name"),str)
+                or not row["name"] or row["name"].casefold() in seen
+                or not isinstance(row.get("id"),str) or not row["id"]
+                or type(row.get("generation")) is not int or row["generation"] < 1
+                or row.get("server_epoch") != epoch or row.get("state") != "PENDING_INGRESS"
+                or row.get("publication_mode") != "fqdn" or "public_port" not in row
+                or row["public_port"] is not None or type(row.get("desired_enabled")) is not bool
+                or not isinstance(row.get("public_hostname"),str) or not row["public_hostname"]
+                or row.get("application") not in ("http","https")
+                or row.get("public_scheme") not in ("http","https")
+                or row.get("hostname_intent") not in ("auto","explicit")
+                or "tls_mode" not in row
+                or (row["public_scheme"] == "http" and row["tls_mode"] is not None)
+                or (row["public_scheme"] == "https" and row["tls_mode"] not in ("server","passthrough"))
+                or (row["tls_mode"] == "passthrough" and row["application"] != "https")
+                or any(key not in row or (row[key] is not None and not isinstance(row[key],str))
+                       for key in ("destination","service"))):
+            raise MgmtSyncError("Invalid pending FQDN catalog record")
+        seen.add(row["name"].casefold())
+    fields = ("id","name","generation","server_epoch","state","publication_mode",
+              "public_port","public_hostname","application","public_scheme","tls_mode",
+              "hostname_intent","desired_enabled","destination","service")
+    return epoch,[{key:row[key] for key in fields} for row in records]
+
+
+def _replace_pending_web_projection(plane_db, catalog, now):
+    # An old Server or older catalog is not evidence of deletion.
+    if "pendingWebPublicationCAS" not in catalog:
+        return 0
+    _,records = pending_web_catalog_records(catalog)
+    with plane_db.batch():
+        plane_db.conn.execute("DELETE FROM agent_object_catalog WHERE kind='pending-web-publication'")
+        for row in records:
+            plane_db.conn.execute(
+                "INSERT INTO agent_object_catalog(kind,name,payload,synced_at) VALUES(?,?,?,?)",
+                ("pending-web-publication",row["name"],json.dumps(row,sort_keys=True),now))
+    return len(records)
+
+
+def refresh_pending_web_projection(plane_db, catalog):
+    with plane_db.batch():
+        _replace_pending_web_projection(plane_db,catalog,utc_now_iso())
+    plane_db.commit_if_autonomous()
+
+
 def apply_catalog_to_agent(plane_db, catalog: dict) -> int:
     """Replace Agent local synchronized catalog from Server payload."""
     now = utc_now_iso()
     with plane_db.batch():
-        plane_db.conn.execute("DELETE FROM agent_object_catalog")
-        count = 0
+        plane_db.conn.execute("DELETE FROM agent_object_catalog WHERE kind<>'pending-web-publication'")
+        count = _replace_pending_web_projection(plane_db,catalog,now)
         for obj in catalog.get("networkObjects") or []:
             if not isinstance(obj, dict) or not obj.get("name"):
                 continue

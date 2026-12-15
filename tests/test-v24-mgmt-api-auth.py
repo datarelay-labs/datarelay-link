@@ -747,6 +747,49 @@ class MgmtApiAuthTests(unittest.TestCase):
         self.assertEqual(self._snapshot(), before)
         self.assertEqual(self.server.conn.execute("SELECT public_port FROM published_services WHERE id=?", (recreated["publication_id"],)).fetchone()[0], recreated["endpoint_port"])
 
+    def test_agent_cli_pending_fqdn_projection_and_no_legacy_runtime(self):
+        import io
+        from contextlib import redirect_stdout
+        from unittest import mock
+        import drlink_v24_cli as cli
+        import frp_ctl_grammar as grammar
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        agent=ControlPlane(self.agent_tmp)
+        self.addCleanup(agent.close)
+        command=["set","remote-service","portal","destination","this-host",
+                 "service","https","publication","fqdn","tls","passthrough","enabled"]
+        self.assertEqual(grammar.match(command,"client")["status"],"ok")
+        output=io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(cli.handle_set(agent,command[1:]),0)
+            self.assertEqual(cli.handle_show(agent,["remote-service","portal"]),0)
+            self.assertEqual(cli.handle_show(agent,["remote-services"]),0)
+        self.assertIn("PENDING_INGRESS",output.getvalue())
+        self.assertIn("portal.web.example.com",output.getvalue())
+        self.assertNotIn("HEALTHY",output.getvalue())
+        self.assertEqual(agent.conn.execute("SELECT COUNT(*) FROM agent_remote_services").fetchone()[0],0)
+        before=self._snapshot()
+        with self.assertRaisesRegex(ControlPlaneError,"migration"):
+            cli.handle_set(agent,["remote-service","portal","publication","port"])
+        self.assertEqual(self._snapshot(),before)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.handle_set(agent,["remote-service","portal","disabled"]),0)
+        pending=mgmt.fetch_server_catalog(root=self.agent_tmp)["ownedPendingWebPublications"][0]
+        self.assertFalse(pending["desired_enabled"])
+        self.assertEqual(pending["tls_mode"],"passthrough")
+        mgmt.apply_catalog_to_agent(agent,{"serviceObjects":[]})
+        self.assertTrue(mgmt.cached_pending_web_publications(agent))
+        with mock.patch.object(mgmt,"fetch_server_catalog",side_effect=mgmt.MgmtSyncError("offline")):
+            with self.assertRaises(mgmt.MgmtSyncError):
+                cli.handle_set(agent,["remote-service","portal","enabled"])
+        self.assertEqual(agent.conn.execute("SELECT COUNT(*) FROM agent_remote_services").fetchone()[0],0)
+        with mock.patch("drlink_control_cli._stdin_is_interactive",return_value=True), \
+             mock.patch("drlink_control_cli._confirm_from_stdin",return_value=True), redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.handle_unset(agent,["remote-service","portal"]),0)
+        self.assertEqual(mgmt.cached_pending_web_publications(agent),[])
+        self.assertEqual(self._snapshot()["ports"],0)
+
     def test_signed_pending_web_protocol_cas_and_cancellation(self):
         Path(self.server_tmp,"etc/drlink/config.json").write_text(
             '{"role":"server","publication_domain":"web.example.com"}')

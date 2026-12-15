@@ -8696,6 +8696,64 @@ def allocate_endpoint_port(plane_db, client_id: str, service_name: str, pool_cla
         )
 
 
+def pending_web_agent_record(plane_db, name):
+    from drlink_mgmt_sync import cached_pending_web_publications
+    return next((row for row in cached_pending_web_publications(plane_db)
+                 if row["name"].casefold() == name.casefold()),None)
+
+
+def change_pending_web_agent(plane_db, name, fields, *, cancel=False, observed=None):
+    """Online-only reservation changes, isolated from legacy Agent runtime."""
+    import drlink_mgmt_sync as mgmt
+    import drlink_v24_runtime as runtime
+    from frp_control_locks import ExclusiveFileLock, LockTimeout
+    name = validate_public_name(name,"Remote Service name")
+    root = plane_db.root
+    try:
+        with ExclusiveFileLock(runtime._client_state_path(root).with_name("client-synchronize.lock"),
+                               timeout=float(os.environ.get("DRLINK_SYNCHRONIZE_LOCK_TIMEOUT") or 180)):
+            if plane_db.conn.execute("SELECT 1 FROM agent_remote_services WHERE name=? COLLATE NOCASE",(name,)).fetchone():
+                raise ControlPlaneError("Existing port Remote Service requires reviewed migration")
+            catalog = mgmt.fetch_server_catalog(root=root)
+            epoch,records = mgmt.pending_web_catalog_records(catalog)
+            current = next((row for row in records if row["name"].casefold()==name.casefold()),None)
+            cached = observed if cancel else pending_web_agent_record(plane_db,name)
+            if cached and (current is None or any(cached[key]!=current[key] for key in ("id","generation","server_epoch"))):
+                mgmt.refresh_pending_web_projection(plane_db,catalog)
+                raise ControlPlaneError("PUBLICATION_CONFLICT: pending FQDN changed; review show remote-service before retry")
+            if any(str(row.get("name","")).casefold()==name.casefold()
+                   for row in catalog.get("ownedRemoteServices",[])):
+                raise ControlPlaneError("Existing port Remote Service requires reviewed migration")
+            expected = {"id":current["id"],"generation":current["generation"]} if current else {"id":None,"generation":None}
+            if cancel:
+                if not current or not cached:
+                    raise ControlPlaneError("No observed pending FQDN reservation to cancel")
+                result = mgmt.cancel_pending_web_on_server(root=root,name=name,
+                    expected_publication_version=expected,expected_server_epoch=epoch)
+            else:
+                prior = current or {}
+                if not current and any(key not in fields for key in ("destination","service","enabled")):
+                    raise ControlPlaneError("New FQDN requires destination, service and enabled|disabled")
+                if fields.get("publication","fqdn") != "fqdn":
+                    raise ControlPlaneError("FQDN to port migration is not implemented; no changes applied")
+                result = mgmt.reserve_pending_web_on_server(root=root,name=name,
+                    destination=fields.get("destination",prior.get("destination")),
+                    service=fields.get("service",prior.get("service")),
+                    enabled=(fields["enabled"]=="yes") if "enabled" in fields else prior["desired_enabled"],
+                    expected_publication_version=expected,expected_server_epoch=epoch,
+                    **{wire:fields[key] for key,wire in (("application","application"),("hostname","hostname"),
+                       ("public-scheme","public_scheme"),("tls","tls_mode")) if key in fields})
+            try:
+                refreshed = mgmt.fetch_server_catalog(root=root)
+                mgmt.pending_web_catalog_records(refreshed)
+                mgmt.refresh_pending_web_projection(plane_db,refreshed)
+            except (ControlPlaneError,OSError,ValueError) as exc:
+                raise ControlPlaneError("Server acknowledged the pending FQDN change; local projection refresh failed. Synchronize before retrying.") from exc
+            return result
+    except LockTimeout as exc:
+        raise ControlPlaneError("Another Agent synchronization is in progress. Retry after it finishes.") from exc
+
+
 def set_remote_service_agent(
     plane_db,
     name: str,
@@ -8754,6 +8812,8 @@ def set_remote_service_agent(
                 "Retry after it finishes.\n\nNo changes were applied."
             ) from exc
 
+    if pending_web_agent_record(plane_db,name):
+        raise ControlPlaneError("Pending FQDN must use the online web publication workflow")
     identity = load_agent_identity(root)
     host_name = identity.get("hostname") or identity.get("label") or "this-host"
     existing = plane_db.conn.execute(
@@ -8831,6 +8891,9 @@ def set_remote_service_agent(
             server_reachable = False
         except mgmt.MgmtAuthError:
             raise
+
+    if pending_web_agent_record(plane_db,name):
+        raise ControlPlaneError("Pending FQDN must use the online web publication workflow")
 
     if managed_request is not None and (not server_reachable or not mgmt.use_live_mgmt_path(root)):
         raise ControlPlaneError("Managed request requires current Server confirmation. No changes were applied.")
@@ -9764,6 +9827,8 @@ def unset_remote_service_agent(plane_db, name: str, *, root: Optional[str] = Non
                     _agent_synchronize_lock_restore(depth)
         except LockTimeout as exc:
             raise ControlPlaneError("Another Agent synchronization is in progress. Retry after it finishes.") from exc
+    if pending_web_agent_record(plane_db,name):
+        raise ControlPlaneError("Pending FQDN must use the online web publication workflow")
     existing = plane_db.conn.execute(
         "SELECT * FROM agent_remote_services WHERE name = ? COLLATE NOCASE", (name,)
     ).fetchone()

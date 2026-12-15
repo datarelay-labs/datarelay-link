@@ -1620,6 +1620,8 @@ def domain_help(topic, role):
             "  show remote-service <NAME>\n"
             "  set remote-service <NAME>   (reviewed create/edit wizard)\n"
             "  set remote-service <NAME> destination <DEST|this-host> service <SERVICE> hostname <FQDN|none> enabled|disabled\n"
+            "  set remote-service <NAME> destination <DEST|this-host> service <SERVICE> publication fqdn hostname <auto|FQDN> enabled|disabled\n"
+            "  FQDN is a pending Server reservation only; online changes require authenticated Server support.\n"
             "  unset remote-service <NAME>   (interactive y/N confirmation required)\n"
         )
     if topic == "internet-access":

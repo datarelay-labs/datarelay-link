@@ -967,13 +967,19 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         return _show_ai_log(plane, rest[1:])
     if res in ("remote-services",):
         _require_agent(plane)
+        from drlink_mgmt_sync import cached_pending_web_publications
+        pending = cached_pending_web_publications(plane)
+        for record in pending:
+            _print_pending_web(record)
+
         rows = list(
             plane.conn.execute(
                 "SELECT * FROM agent_remote_services WHERE delete_pending = 0 ORDER BY name"
             )
         )
         if not rows:
-            sys.stdout.write("No Remote Services configured.\n")
+            if not pending:
+                sys.stdout.write("No Remote Services configured.\n")
             return 0
         sys.stdout.write("%-18s %-14s %-10s %-24s %-28s %s\n" % (
             "NAME", "DESTINATION", "SERVICE", "ENDPOINT", "HOSTNAME", "STATUS"))
@@ -1003,6 +1009,10 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         _require_agent(plane)
         if len(rest) < 2:
             raise ControlPlaneError("Usage: show remote-service <NAME>\nFind an identifier: show remote-services")
+        pending = v24.pending_web_agent_record(plane,rest[1])
+        if pending:
+            _print_pending_web(pending)
+            return 0
         row = plane.conn.execute(
             "SELECT * FROM agent_remote_services WHERE name = ? COLLATE NOCASE", (rest[1],)
         ).fetchone()
@@ -1421,6 +1431,13 @@ def _show_ai_log(plane: ControlPlane, args: list[str]) -> int:
     return 0
 
 
+def _print_pending_web(record):
+    sys.stdout.write("Remote Service: %s\nHostname: %s\nStatus: PENDING_INGRESS (not exposed; last observed Server reservation)\n"
+                     "Publication: FQDN\nPublic Scheme: %s\nTLS Mode: %s\nDesired State: %s\n"
+                     % (record["name"],record["public_hostname"],record["public_scheme"],
+                        record["tls_mode"] or "-", "Enabled" if record["desired_enabled"] else "Disabled"))
+
+
 def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
     if not rest:
         return None
@@ -1790,16 +1807,29 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         if len(rest) < 2:
             raise ControlPlaneError("Usage: set remote-service <NAME> ...")
         name = rest[1]
+        pending = v24.pending_web_agent_record(plane,name)
         if not rest[2:]:
+            if pending:
+                raise ControlPlaneError("Pending FQDN edit: specify publication fqdn and the fields to change")
             from drlink_v24_wizard import run_wizard
 
             return run_wizard(plane, "remote-service", name)
         kv = v24.parse_kv_tokens(
             rest[2:],
-            allowed={"destination", "service", "enabled", "hostname"},
+            allowed={"destination", "service", "enabled", "hostname", "publication", "application", "public-scheme", "tls"},
             resource="Remote Service",
-            allowed_hint="destination, service, hostname <FQDN|none>, enabled|disabled",
+            allowed_hint="destination, service, publication fqdn|port, application http|https, hostname auto|FQDN|none, public-scheme http|https, tls server|passthrough, enabled|disabled",
         )
+        if kv.get("publication","port") not in ("port","fqdn"):
+            raise ControlPlaneError("Publication must be fqdn or port")
+        if pending or kv.get("publication") == "fqdn":
+            if kv.get("publication","fqdn") != "fqdn":
+                raise ControlPlaneError("FQDN to port migration is not implemented")
+            result = v24.change_pending_web_agent(plane,name,kv)
+            _print_pending_web(result)
+            return 0
+        if set(kv) & {"application","public-scheme","tls"} or kv.get("hostname") == "auto":
+            raise ControlPlaneError("Web publication fields require explicit publication fqdn in this development candidate")
         enabled = None
         if "enabled" in kv:
             enabled = str(kv["enabled"]).lower() in ("yes", "true", "1", "enabled")
@@ -2000,6 +2030,16 @@ def handle_unset(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         from drlink_control_cli import _confirm_from_stdin, _stdin_is_interactive
 
         name = v24.validate_public_name(rest[1], "Remote Service name")
+        pending = v24.pending_web_agent_record(plane,name)
+        if pending:
+            if not _stdin_is_interactive():
+                raise ControlPlaneError("Cancel pending FQDN requires interactive y/N confirmation")
+            sys.stdout.write("Cancel unexposed FQDN reservation: %s (%s)\n" % (name,pending["public_hostname"]))
+            if not _confirm_from_stdin("Continue? [y/N]:"):
+                return 1
+            v24.change_pending_web_agent(plane,name,{},cancel=True,observed=pending)
+            sys.stdout.write("Pending FQDN reservation cancelled: %s\n" % name)
+            return 0
         if not plane.conn.execute(
             "SELECT 1 FROM agent_remote_services WHERE name = ? COLLATE NOCASE", (name,)
         ).fetchone():

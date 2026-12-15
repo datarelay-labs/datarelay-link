@@ -124,7 +124,8 @@ def read_only_completion_inventory(role, root=""):
                 "SELECT name FROM service_objects WHERE type IN ('tcp','fixed-tcp') ORDER BY name")]
         if client:
             result["local_services"] = [str(row["name"]) for row in conn.execute(
-                "SELECT name FROM agent_remote_services WHERE delete_pending = 0 ORDER BY name")]
+                "SELECT name FROM agent_remote_services WHERE delete_pending = 0 "
+                "UNION SELECT name FROM agent_object_catalog WHERE kind='pending-web-publication' ORDER BY name")]
         result["names"] = sorted(set(result["names"]))
         return result
     finally:
