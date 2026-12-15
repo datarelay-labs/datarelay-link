@@ -2403,20 +2403,39 @@ def native_ingress_socket_path(directory,route):
 
 
 class NativeWebIngressResources:
-    """Explicit isolated owner of newly allocated socket and material inodes.
+    """Explicit native owner of newly allocated socket and material inodes.
 
     No auto-finalizer: uncertainty must preserve exact recovery evidence.
     Only a caller holding the generation lifecycle can clean these resources.
     The pre-existing dedicated worker account/directory is never modified.
     """
-    def __init__(self,plane,plan,*,workspace,relay_bindings,directory,worker_uid,http_port,prior_sha256,ipv6=False,destinations=None):
+    def __init__(self,plane,plan,*,workspace,relay_bindings,directory,worker_uid,http_port,prior_sha256,ipv6=False,destinations=None,installed_generation=None):
         import secrets
         import drlink_mcp_tls as tls
         from copy import deepcopy
         root=Path(plane.root or '/').resolve(strict=True)
         workspace=Path(workspace)
         directory=Path(directory)
-        if (sys.platform!='linux' or root==Path('/') or not workspace.is_absolute()
+        if root==Path('/'):
+            if (type(installed_generation) is not tls.NativeInstalledRelayFrontendGeneration
+                    or workspace!=Path('/run/drlink/allocator')
+                    or directory!=InstalledNativeSourceTopology.DIRECTORY):
+                raise ValueError('installed web resources require canonical native owner')
+            tls._installed_control_transaction_owner(root,installed_generation.reload_exact,
+                                                     installed_generation.verify_exact)
+            owned_directory,owned_uid,_=installed_generation._source_topology()
+            if directory!=owned_directory or worker_uid!=owned_uid:
+                raise ValueError('installed web resources require exact worker topology')
+            receipt=installed_generation.verified_generation
+            if (installed_generation.reload_pending or receipt is None
+                    or receipt!=(prior_sha256,frozenset(installed_generation._workers()))
+                    or not receipt[1]
+                    or hashlib.sha256(installed_generation.path.read_bytes()).hexdigest()!=prior_sha256
+                    or not installed_generation._master_current()):
+                raise ValueError('installed web resources require exact prior running generation')
+        elif installed_generation is not None:
+            raise ValueError('installed web resources cannot bind isolated root')
+        if (sys.platform!='linux' or not workspace.is_absolute()
                 or workspace.resolve(strict=True)!=workspace or root not in workspace.parents
                 or not directory.is_absolute() or directory.resolve(strict=True)!=directory
                 or root not in directory.parents or type(worker_uid) is not int or worker_uid<=0
@@ -2440,6 +2459,7 @@ class NativeWebIngressResources:
             raise ValueError('native web resource scope unavailable')
         assert_pending_web_ingress_plan_current(plane,plan)
         self.root=root
+        self.installed_generation=installed_generation
         self.directory=directory
         self.directory_identity=(info.st_dev,info.st_ino)
         self.uid=worker_uid
@@ -2489,7 +2509,7 @@ class NativeWebIngressResources:
     def _persist(self):
         import drlink_mcp_tls as tls
         self.record_digest=tls._store_web_resource_record(self.root,self._record(),
-            previous_digest=self.record_digest)
+            previous_digest=self.record_digest,installed_generation=getattr(self,'installed_generation',None))
 
     def _complete_creation(self,parent):
         from frp_control_locks import fsync_dir
@@ -2512,6 +2532,12 @@ class NativeWebIngressResources:
             raise ValueError('durable web resource ownership changed')
 
     def _directory_current(self):
+        if self.root==Path('/'):
+            try:
+                import drlink_mcp_tls as tls
+                tls._installed_web_resource_owner(self.root,self._record(),self.installed_generation)
+            except (OSError,ValueError,TypeError,AttributeError,tls.McpTlsError):
+                return False
         info=self.directory.lstat()
         return (self.directory.resolve(strict=True)==self.directory and stat.S_ISDIR(info.st_mode)
                 and (info.st_dev,info.st_ino)==self.directory_identity and info.st_uid==self.uid
@@ -2603,6 +2629,8 @@ class NativeWebIngressResources:
         return deepcopy(result)
 
     def prepare_peer(self,generation,digest):
+        if self.root==Path('/') and generation is not self.installed_generation:
+            raise ValueError('installed web resource generation changed')
         if self.peer is not None or self.transferred:
             raise ValueError('web resources already assigned')
         self.assert_record_current()

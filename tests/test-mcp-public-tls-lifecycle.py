@@ -2342,6 +2342,117 @@ class TestInstalledRelayFrontendGeneration(unittest.TestCase):
                 gate(Path('/'),generation.reload_exact,generation.verify_exact)
         self.assertIsNone(gate(Path('/isolated'),lambda:None,lambda _:True))
 
+    def test_installed_web_resource_record_restricts_exact_paths_without_live_topology(self):
+        from copy import deepcopy
+        directory=self.topology.DIRECTORY
+        material=Path('/run/drlink/allocator')/('shared-web-'+'a'*32)
+        record=dict(schema_version=1,transaction_id='a'*32,plan_digest='b'*64,
+            prior_sha256='c'*64,candidate_sha256='d'*64,phase='STAGED',
+            directory=str(directory),directory_identity=[1,2],
+            material_dir=str(material),material_identity=[1,3],worker_uid=1234,
+            files={str(material/('e'*64+'.crt')):[1,4,'f'*64]},
+            sockets={str(directory/('web-'+'1'*24+'.sock')):[1,5]},pending=None)
+        def validate(value):
+            value=dict(value)
+            value.pop('digest',None)
+            value['digest']=self.fe._web_ingress_digest(value)
+            return mcp_tls._validate_web_resource_record(Path('/'),value)
+        self.assertEqual(validate(record)['directory'],str(directory))
+        for overrides in ({'directory':'/tmp/other'},
+                          {'material_dir':'/etc/drlink'},
+                          {'material_dir':str(material)+'-other'},
+                          {'files':{str(material/'config.json'):[1,4,'f'*64]}},
+                          {'sockets':{str(directory/'management.sock'):[1,5]}},
+                          {'phase':'STAGING','pending':{'kind':'socket',
+                                    'path':str(directory/'relay.sock')}}):
+            with self.subTest(overrides=overrides),self.assertRaises(ValueError):
+                validate(dict(record,**overrides))
+        # Absence of runtime topology must not hide the retained ledger.
+        with mock.patch.object(self.topology,'current',return_value=False):
+            self.assertEqual(validate(record)['worker_uid'],1234)
+        with mock.patch.object(mcp_tls,'_read_web_resource_record') as read, \
+                mock.patch.object(mcp_tls,'_write_private_relay_frontend_file') as write:
+            with self.assertRaisesRegex(ValueError,'exact native owner'):
+                mcp_tls._store_web_resource_record(Path('/'),record,previous_digest=None)
+            read.assert_not_called()
+            write.assert_not_called()
+
+    def test_installed_web_receipts_are_monotonic_and_compare_and_swap(self):
+        from copy import deepcopy
+        directory=self.topology.DIRECTORY
+        material=Path('/run/drlink/allocator')/('shared-web-'+'a'*32)
+        record=dict(schema_version=1,transaction_id='a'*32,plan_digest='b'*64,
+            prior_sha256='c'*64,candidate_sha256=None,phase='STAGING',
+            directory=str(directory),directory_identity=[1,2],material_dir=str(material),
+            material_identity=[1,3],worker_uid=1234,
+            files={str(material/('e'*64+'.crt')):[1,4,'f'*64]},
+            sockets={},pending=None)
+        # Use real atomic writes only in an isolated temporary directory.
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(mcp_tls,'_web_resource_record_path',
+                                  return_value=Path(tmp)/'ownership.json'), \
+                mock.patch.object(mcp_tls,'_installed_control_transaction_owner'), \
+                mock.patch.object(self.generation,'_source_topology',
+                                  return_value=(directory,1234,(1,2))):
+            def store(value,digest):
+                return mcp_tls._store_web_resource_record(Path('/'),value,
+                    previous_digest=digest,installed_generation=self.generation)
+            digest=store(record,None)
+            initial=mcp_tls._read_web_resource_record(Path('/'))
+            self.assertEqual(initial['digest'],digest)
+            for override in ({'plan_digest':'1'*64},{'material_identity':[1,9]},
+                             {'files':{}},
+                             {'files':{str(material/('e'*64+'.crt')):[1,99,'f'*64]}}):
+                with self.subTest(override=override),self.assertRaisesRegex(ValueError,'cannot change ownership'):
+                    store(dict(record,**override),digest)
+                self.assertEqual(mcp_tls._read_web_resource_record(Path('/')),initial)
+            staged=dict(record,phase='STAGED',candidate_sha256='d'*64,
+                sockets={str(directory/('web-'+'1'*24+'.sock')):[1,5]})
+            sealed=store(staged,digest)
+            with self.assertRaisesRegex(ValueError,'changed independently'):
+                store(staged,digest)
+            with self.assertRaisesRegex(ValueError,'cannot change ownership'):
+                store(dict(staged,candidate_sha256='2'*64),sealed)
+            self.assertEqual(mcp_tls._read_web_resource_record(Path('/'))['digest'],sealed)
+
+    def test_installed_web_resource_owner_fences_worker_and_directory_generation(self):
+        generation=self.generation
+        record={'directory':str(self.topology.DIRECTORY),'worker_uid':1234,
+                'directory_identity':[1,2]}
+        with mock.patch.object(mcp_tls,'_installed_control_transaction_owner') as gate, \
+                mock.patch.object(generation,'_source_topology',
+                                  return_value=(self.topology.DIRECTORY,1234,(1,2))):
+            mcp_tls._installed_web_resource_owner(Path('/'),record,generation)
+            gate.assert_called_once_with(Path('/'),generation.reload_exact,generation.verify_exact)
+            for override in ({'worker_uid':4321},{'directory_identity':[1,3]},
+                             {'directory':'/tmp/foreign'}):
+                with self.assertRaisesRegex(ValueError,'directory identity changed'):
+                    mcp_tls._installed_web_resource_owner(Path('/'),dict(record,**override),generation)
+        with self.assertRaisesRegex(ValueError,'exact native owner'):
+            mcp_tls._installed_web_resource_owner(Path('/'),record,object())
+        with self.assertRaisesRegex(ValueError,'cannot bind isolated'):
+            mcp_tls._installed_web_resource_owner(Path('/tmp/fixture'),record,generation)
+
+    def test_installed_web_stage_constructor_refuses_unqualified_resources(self):
+        plane=mock.Mock()
+        plane.root='/'
+        args=dict(workspace='/run/drlink/allocator',
+                  directory=self.topology.DIRECTORY,worker_uid=1234,
+                  relay_bindings={},http_port=18080,prior_sha256='a'*64)
+        with mock.patch.object(mcp_tls,'_store_web_resource_record') as write:
+            with self.assertRaisesRegex(ValueError,'canonical native owner'):
+                self.fe.NativeWebIngressResources(plane,{},**args)
+            with self.assertRaisesRegex(ValueError,'canonical native owner'):
+                self.fe.NativeWebIngressResources(plane,{},**dict(args,workspace='/tmp'),
+                    installed_generation=self.generation)
+            with mock.patch.object(mcp_tls,'_installed_control_transaction_owner'), \
+                    mock.patch.object(self.generation,'_source_topology',
+                        return_value=(self.topology.DIRECTORY,4321,(1,2))):
+                with self.assertRaisesRegex(ValueError,'exact worker topology'):
+                    self.fe.NativeWebIngressResources(plane,{},**args,
+                        installed_generation=self.generation)
+            write.assert_not_called()
+
     def test_installed_control_transaction_refuses_web_and_lost_owner(self):
         generation=self.generation
         guard=mcp_tls._require_installed_control_only

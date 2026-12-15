@@ -2335,12 +2335,21 @@ def _validate_web_resource_record(base,record):
             raise ValueError('web resource path outside isolated root')
     directory=Path(record['directory'])
     material=Path(record['material_dir'])
+    if base==Path('/'):
+        from frp_frontend import InstalledNativeSourceTopology
+        if (directory!=InstalledNativeSourceTopology.DIRECTORY
+                or material!=Path('/run/drlink/allocator')/('shared-web-'+record['transaction_id'])):
+            raise ValueError('installed web resource path is not canonical')
     if (not identity(record['directory_identity'],2)
             or record['material_identity'] is not None and not identity(record['material_identity'],2)
             or not isinstance(record['files'],dict) or not isinstance(record['sockets'],dict)
             or len(record['files'])>768 or len(record['sockets'])>256):
         raise ValueError('invalid web resource identity')
+    def installed_file_name(name):
+        return bool(re.fullmatch(r'(?:[0-9a-f]{64}\.(?:crt|key)|trust-[0-9a-f]{64}\.pem)',Path(name).name))
     for name,value in record['files'].items():
+        if (base==Path('/') and not installed_file_name(name)):
+            raise ValueError('installed web resource file name is not canonical')
         if (Path(name).parent!=material or not isinstance(value,list) or len(value)!=3
                 or not identity(value[:2],2) or not re.fullmatch(r'[0-9a-f]{64}',value[2])):
             raise ValueError('invalid web resource file identity')
@@ -2353,23 +2362,64 @@ def _validate_web_resource_record(base,record):
             or (Path(pending['path'])!=material if pending['kind']=='directory' else
                 Path(pending['path']).parent!=(material if pending['kind']=='file' else directory))):
         raise ValueError('invalid web resource creation intent')
+    if base==Path('/') and pending is not None:
+        if (pending['kind']=='file' and not installed_file_name(pending['path'])
+                or pending['kind']=='socket' and not re.fullmatch(
+                    r'web-[0-9a-f]{24}\.sock',Path(pending['path']).name)):
+            raise ValueError('installed web resource creation path is not canonical')
     if record['phase']=='STAGED' and (pending is not None or record['material_identity'] is None
             or record['candidate_sha256'] is None or not record['sockets']):
         raise ValueError('incomplete staged web resource record')
     return record
 
 
-def _store_web_resource_record(base,record,*,previous_digest):
+def _installed_web_resource_owner(base,record,generation):
+    # Installed writes require the same captured generation as the
+    # allocator. Reading durable records must still work when the
+    # runtime/account has disappeared, to preserve maintenance quarantine.
+    if base!=Path('/'):
+        if generation is not None:
+            raise ValueError('installed web owner cannot bind isolated resources')
+        return
+    if type(generation) is not NativeInstalledRelayFrontendGeneration:
+        raise ValueError('installed web resources require exact native owner')
+    _installed_control_transaction_owner(base,generation.reload_exact,generation.verify_exact)
+    directory,uid,inode=generation._source_topology()
+    if (Path(record['directory'])!=directory or record['worker_uid']!=uid
+            or record['directory_identity']!=list(inode)):
+        raise ValueError('installed web resource directory identity changed')
+
+
+def _store_web_resource_record(base,record,*,previous_digest,installed_generation=None):
     from frp_frontend import _web_ingress_digest
+    if base==Path('/') and type(installed_generation) is not NativeInstalledRelayFrontendGeneration:
+        raise ValueError('installed web resources require exact native owner')
     path=_web_resource_record_path(base)
-    if base==Path('/') or path.is_symlink():
-        raise ValueError('isolated web resource record required')
-    existing=_read_web_resource_record(base)
-    if (existing['digest'] if existing else None)!=previous_digest:
-        raise ValueError('web resource record changed independently')
+    if path.is_symlink():
+        raise ValueError('unsafe web resource record path')
     record=dict(record)
     record.pop('digest',None)
     record['digest']=_web_ingress_digest(record)
+    _validate_web_resource_record(base,record)
+    _installed_web_resource_owner(base,record,installed_generation)
+    existing=_read_web_resource_record(base)
+    if (existing['digest'] if existing else None)!=previous_digest:
+        raise ValueError('web resource record changed independently')
+    if base==Path('/') and existing is not None:
+        # The stage advances its own receipt; it cannot take ownership of
+        # a different transaction or rewrite already captured inodes.
+        immutable=('transaction_id','plan_digest','prior_sha256','directory',
+                   'directory_identity','material_dir','worker_uid')
+        if (any(record[k]!=existing[k] for k in immutable)
+                or existing['material_identity'] is not None
+                    and record['material_identity']!=existing['material_identity']
+                or existing['candidate_sha256'] is not None
+                    and record['candidate_sha256']!=existing['candidate_sha256']
+                or any(record[k].get(name)!=value
+                       for k in ('files','sockets') for name,value in existing[k].items())
+                or existing['phase']=='STAGED' and record!=existing):
+            raise ValueError('installed web resource receipt cannot change ownership')
+    _installed_web_resource_owner(base,record,installed_generation)
     raw=json.dumps(record,sort_keys=True,separators=(',',':')).encode('ascii')
     if len(raw)>1024*1024:
         raise ValueError('web resource ownership record exceeds bound')

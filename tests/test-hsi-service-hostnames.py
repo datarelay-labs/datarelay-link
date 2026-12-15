@@ -1364,7 +1364,7 @@ class HsiServiceHostnames(unittest.TestCase):
         review={"lease_id":"c"*32,"owner_id":"a"*32,"server_epoch":"epoch"}
         web={"schema_version":1,"plan_digest":"b"*64,"server_epoch":"epoch",
              "http_port":18480,"ipv6":False,"routes":[
-                 {"publication_id":"pub","hostname":"portal.example.test","owner_id":"a"*32,
+                 {"publication_id":"pub","hostname":"portal.example.com","owner_id":"a"*32,
                   "proxy_name":"proxy","generation":1,"selector_digest":"d"*64,
                   "relay_port":18001,"lease_id":"c"*32,"public_scheme":"http",
                   "application":"http","tls_mode":None,"certificate":None,
