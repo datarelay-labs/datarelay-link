@@ -4676,6 +4676,7 @@ def render_nginx_conf(
     acme_webroot='',
     acme_http_port=80,
     acme_http_hostname='',
+    acme_http_preserve_hostname='',
     external_root=None,
     external_reserved_hosts=(),
     external_reserved_ports=(),
@@ -4712,6 +4713,11 @@ def render_nginx_conf(
     challenge_host = str(acme_http_hostname or '').strip()
     if challenge_host:
         challenge_host = _require_host(challenge_host, 'acme_http_hostname')
+    preserve_host=str(acme_http_preserve_hostname or '').strip()
+    if preserve_host:
+        preserve_host=_require_host(preserve_host,'acme_http_preserve_hostname')
+        if not webroot or preserve_host!=mcp_host:
+            raise ValueError('preserved HTTP-01 authority must be the existing MCP hostname')
     if mcp_host:
         mcp_host = _require_host(mcp_host, 'mcp_tls_hostname')
     if mcp_cert:
@@ -5077,7 +5083,7 @@ stream {
             return 404;
         }
     }
-''' % (http_port, challenge_host or mcp_host or host, webroot)
+''' % (http_port, ' '.join(dict.fromkeys(n for n in (challenge_host or mcp_host or host,preserve_host) if n)), webroot)
 
     tls_listen_suffix='ssl proxy_protocol' if source_dir is not None else 'ssl'
     if entries:

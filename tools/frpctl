@@ -1412,6 +1412,18 @@ frpctl_nav_workflow() {
     import_remote_service_certificate)
       frpctl_nav_import_certificate remote-service
       ;;
+    issue_remote_service_certificate|renew_remote_service_certificate)
+      frpctl_dispatch system certificate remote-service status || return $?
+      id="$(frpctl_nav_prompt_id "Assigned HTTPS FQDN (0 cancels): " true)" || return 1
+      [[ -n "$id" ]] || return 0
+      if [[ "$1" == renew_remote_service_certificate ]]; then
+        value="$(frpctl_nav_prompt_id "Reviewed certificate revision (0 cancels): " true)" || return 1
+        [[ -n "$value" ]] || return 0
+        frpctl_dispatch system certificate remote-service renew "$id" "$value"
+      else
+        frpctl_dispatch system certificate remote-service issue "$id"
+      fi
+      ;;
     rollback_remote_service_certificate|revoke_remote_service_certificate)
       frpctl_dispatch system certificate remote-service status || return $?
       id="$(frpctl_nav_prompt_id "Certificate scope ID (0 cancels): " true)" || return 1

@@ -2224,6 +2224,8 @@
       "system certificate preflight",
       "system certificate remote-service status",
       "system certificate remote-service preflight",
+      "system certificate remote-service issue <FQDN>",
+      "system certificate remote-service renew <FQDN> <REVISION>",
       "system certificate remote-service import <CERT> <KEY> [CHAIN]",
       "system certificate remote-service import-origin-trust <NAME> <CA>",
       "system certificate remote-service rollback <SCOPE> <REVISION>",
@@ -2468,6 +2470,73 @@
     "hidden": false,
     "risk": "none",
     "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "system",
+      "certificate",
+      "remote-service",
+      "issue"
+    ],
+    "roles": "server",
+    "category": "System",
+    "summary": "Issue an exact Remote Service certificate",
+    "detail": "Confirmed HTTP-01 issuance for an assigned enabled HTTPS publication on a quiescent public single443 candidate. Staged only; no automatic activation. Renewal requires the observed revision.",
+    "examples": [
+      "system certificate remote-service issue <FQDN>"
+    ],
+    "args": [
+      {
+        "name": "<FQDN>",
+        "complete": null,
+        "required": true
+      }
+    ],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "outage",
+    "confirmation": "y_n",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "system",
+      "certificate",
+      "remote-service",
+      "renew"
+    ],
+    "roles": "server",
+    "category": "System",
+    "summary": "Renew an exact Remote Service certificate",
+    "detail": "Confirmed HTTP-01 issuance for an assigned enabled HTTPS publication on a quiescent public single443 candidate. Staged only; no automatic activation. Renewal requires the observed revision.",
+    "examples": [
+      "system certificate remote-service renew <FQDN> <REVISION>"
+    ],
+    "args": [
+      {
+        "name": "<FQDN>",
+        "complete": null,
+        "required": true
+      },
+      {
+        "name": "<REVISION>",
+        "complete": null,
+        "required": true
+      }
+    ],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "outage",
+    "confirmation": "y_n",
     "surface": "",
     "flags": []
   },

@@ -1274,6 +1274,14 @@ def stage_remote_service_certificate(root, *, cert_path, key_path, chain_path=No
     cert = _read_remote_service_material(cert_path)
     key = _read_remote_service_material(key_path, secret=True)
     chain = _read_remote_service_material(chain_path) if chain_path is not None else None
+    return _stage_remote_service_material(root,cert,key,chain)
+
+
+_UNREVIEWED_REMOTE_CERT_REVISION=object()
+
+
+def _stage_remote_service_material(root,cert,key,chain=None,*,expected_revision=_UNREVIEWED_REMOTE_CERT_REVISION):
+    """One canonical scope writer for operator import and reviewed issuance."""
     try:
         scope, names, host = _remote_service_scope(_pem_first_cert(cert))
     except ValueError as exc:
@@ -1290,10 +1298,8 @@ def stage_remote_service_certificate(root, *, cert_path, key_path, chain_path=No
                         "key_pem": key.decode("ascii")}
     store = _remote_service_store(root)
     # Share the lifecycle boundary with Server backup/restore and settings.
-    from frp_control_locks import lifecycle_lock_path, fsync_dir
-    lock = lifecycle_lock_path(_root(root))
     try:
-        with ExclusiveFileLock(lock, timeout=30):
+        with acquire_lifecycle_lock(_root(root),timeout=30):
             store.mkdir(mode=0o700, parents=True, exist_ok=True)
             _check_remote_service_store(store)
             fsync_dir(store.parent)
@@ -1305,8 +1311,13 @@ def stage_remote_service_certificate(root, *, cert_path, key_path, chain_path=No
                                       failure_class="CERT_SCOPE_CONFLICT")
             path = store / (scope + ".json")
             previous = None
-            if path.exists() or path.is_symlink():
-                old = _read_remote_service_record(path)
+            exists=path.exists() or path.is_symlink()
+            old=_read_remote_service_record(path) if exists else None
+            if (expected_revision is not _UNREVIEWED_REMOTE_CERT_REVISION
+                    and (old['revision'] if old else None)!=expected_revision):
+                raise McpTlsError("Remote Service certificate changed during issuance",
+                                  failure_class="CERT_SCOPE_CONFLICT")
+            if old is not None:
                 if old["state"] == "REVOKED":
                     old_meta = parse_cert_meta(_pem_first_cert(old["current"]["fullchain_pem"]))
                     if old_meta["fingerprint_sha256"] == meta["fingerprint_sha256"]:
@@ -1324,6 +1335,127 @@ def stage_remote_service_certificate(root, *, cert_path, key_path, chain_path=No
     except (OSError, LockTimeout) as exc:
         raise McpTlsError("unable to store staged Remote Service certificate",
                           failure_class="STAGING_FAILED") from exc
+
+
+def review_remote_service_acme(plane,hostname,*,expected_revision=None):
+    """Review one enabled exact HTTPS publication; never claim active TLS."""
+    from frp_hostname import normalize_public_hostname
+    from frp_frontend import plan_pending_web_ingress,relay_installed_http_port,_web_ingress_digest
+    from frp_server_config import load_config
+    try:
+        host=normalize_public_hostname(hostname)
+        if not host or host!=hostname:
+            raise ValueError("canonical exact hostname required")
+        if plane.conn.in_transaction:
+            raise ValueError("independent review required")
+        cfg=load_config(_root(plane.root)/"etc/drlink/config.json")
+        if relay_installed_http_port(cfg)!=80:
+            raise ValueError("explicit public single443 selection required")
+        records=remote_service_certificate_status(plane.root)
+        if any(r["state"]=="INVALID" for r in records):
+            raise ValueError("invalid certificate inventory")
+        plan=plan_pending_web_ingress(plane,records=records)
+        routes=[r for r in plan["routes"] if r["hostname"]==host]
+        if len(routes)!=1:
+            raise ValueError("unique assigned publication required")
+        route=routes[0]
+        if (route.get("public_scheme")!="https" or route.get("tls_mode")!="server"
+                or route.get("desired_enabled") is not True or not route.get("selector_digest")
+                or route["state"]!="REVIEWED_INTENT" and route["blockers"] not in (
+                    ["covering staged certificate missing"],["selected Remote Service certificate is not valid"])):
+            raise ValueError("publication not eligible for HTTP-01")
+        matches=[r for r in records if any(_remote_service_san_matches(host,n) for n in r.get("sans",()))]
+        exact=[r for r in matches if host in r["sans"]]
+        selected=exact or matches
+        if len(selected)>1:
+            raise ValueError("ambiguous certificate coverage")
+        current=selected[0] if selected else None
+        if current is not None and (current["sans"]!=[host] or current["state"] not in ("STAGED","EXPIRED")
+                or expected_revision is None or current["revision"]!=expected_revision):
+            raise ValueError("existing scope requires exact-name renewal with observed revision; wildcard/multi-SAN/revoked scope requires manual management")
+        if current is None and expected_revision is not None:
+            raise ValueError("reviewed certificate scope no longer exists")
+        state=load_state(plane)
+        # Use the established ACME configuration/account and issuance lock,
+        # but never replace the MCP certificate intent or active material.
+        if state.get("pending_intent"):
+            raise ValueError("MCP issuance recovery required")
+        return {"hostname":host,"publication_id":route["id"],"plan_digest":plan["digest"],
+                "server_epoch":plan["server_epoch"],"expected_revision":expected_revision,
+                "config_digest":_web_ingress_digest(cfg),
+                "acme_environment":state.get("acme_environment") or ACME_ENV_PRODUCTION,
+                "acme_directory_url":state.get("acme_directory_url") or "",
+                "contact_email":state.get("contact_email") or ""}
+    except (OSError,ValueError,TypeError,KeyError) as exc:
+        raise McpTlsError(str(exc),failure_class="REMOTE_SERVICE_ACME_NOT_READY") from exc
+
+
+def issue_reviewed_remote_service_acme(plane,review,*,reload=True):
+    """Issue/stage only in a quiescent public candidate, using existing HTTP-01 recovery.
+
+    The same external issuance lock and generic frontend receipt prevent
+    concurrent MCP issuance and recover temporary routes after interruption.
+    The external order runs outside the lifecycle lock; an exact re-review
+    and scope revision CAS are mandatory before staging.
+    """
+    from frp_frontend import assert_web_relay_quiescent
+    root=_root(plane.root)
+    def assert_current():
+        if review_remote_service_acme(plane,review["hostname"],
+                expected_revision=review["expected_revision"])!=review:
+            raise McpTlsError("Remote Service issuance review changed",failure_class="CERT_SCOPE_CONFLICT")
+        assert_web_relay_quiescent(root)
+    try:
+        with acquire_tls_issuance_lock(root):
+            with acquire_lifecycle_lock(root):
+                assert_current()
+                _recover_abandoned_issuance(plane,root,reload=reload)
+                assert_current()
+            pre=preflight_hostname(review["hostname"],require_public_dns=True)
+            if not pre["ok"]:
+                raise McpTlsError("Remote Service ACME DNS preflight failed",failure_class="ACME_PREFLIGHT_FAILED")
+            with acquire_lifecycle_lock(root):
+                assert_current()
+                receipt={"schema":1,"attempt_id":secrets.token_hex(16),
+                         "active":_issuance_active_digests(root),
+                         "frontend":[_issuance_digest(root/"etc/drlink/frontend.conf")]}
+                if receipt["frontend"][0] is None:
+                    raise McpTlsError("installed frontend required",failure_class="PROXY_CONFIG_INVALID")
+                _store_issuance_receipt(root,receipt)
+                def before_write(old,candidate):
+                    receipt["frontend"]=[hashlib.sha256(old).hexdigest(),hashlib.sha256(candidate).hexdigest()]
+                    _store_issuance_receipt(root,receipt)
+                snapshot=prepare_acme_http01_frontend(root,review["hostname"],reload=reload,_before_write=before_write)
+                if snapshot is None:
+                    raise McpTlsError("HTTP-01 frontend unavailable",failure_class="PROXY_CONFIG_INVALID")
+            try:
+                directory=acme_directory_for_env(review["acme_environment"],review["acme_directory_url"])
+                material=issue_acme_certificate(root,hostname=review["hostname"],directory_url=directory,
+                                                 contact_email=review["contact_email"])
+            finally:
+                with acquire_lifecycle_lock(root):
+                    # An unrelated writer must not be overwritten. Keep the
+                    # durable receipt if exact compensation cannot be proven.
+                    restore_acme_http01_frontend(root,snapshot,reload=reload)
+                    if _issuance_active_digests(root)!=receipt["active"]:
+                        raise McpTlsError("MCP material changed during issuance",
+                                          failure_class="TLS_ISSUANCE_RECOVERY_REQUIRED")
+                    _clear_http01_challenges(root)
+                    _clear_issuance_receipt(root)
+            with acquire_lifecycle_lock(root):
+                assert_current()
+                _,names,_=_remote_service_scope(_pem_first_cert(material["fullchain_pem"]))
+                if names!=[review["hostname"]]:
+                    raise McpTlsError("issued certificate SAN differs from review",failure_class="HOSTNAME_MISMATCH")
+                view=_stage_remote_service_material(root,material["fullchain_pem"],material["key_pem"],
+                                                    expected_revision=review["expected_revision"])
+                _audit(plane,"remote_service_acme_staged",hostname=review["hostname"],mode=MODE_AUTO_ACME,
+                       extra={"revision":view["revision"],"fingerprint":view["fingerprint_sha256"]},
+                       purpose="remote-service")
+                return view
+    except (OSError,ValueError,LockTimeout) as exc:
+        raise McpTlsError("Remote Service ACME requires quiescent reviewed frontend",
+                          failure_class="REMOTE_SERVICE_ACME_NOT_READY") from exc
 
 
 def _write_secret_file(path: Path, data: bytes | str, mode: int = 0o600) -> None:
@@ -2184,6 +2316,7 @@ def _render_current_frontend_config(base, *, enabled=None, acme_challenge_hostna
                 meta.get('mode') == MODE_AUTO_ACME or acme_challenge_hostname
             ) else '',
             acme_http_hostname=acme_challenge_hostname or '',
+            acme_http_preserve_hostname=host if meta.get('mode')==MODE_AUTO_ACME and acme_challenge_hostname else '',
             external_root=base, external_reserved_hosts=roles[0], external_reserved_ports=roles[1],
             service_sni_routes=service_sni_routes,
             relay_control_reviews=relay_control_reviews,

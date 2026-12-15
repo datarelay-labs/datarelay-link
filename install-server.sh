@@ -1481,7 +1481,7 @@ write_server_config() {
     "$pki" \
     "${FRP_PUBLIC_HOSTNAME:-}" \
     "${FRP_BOOTSTRAP_HOSTNAME:-}" \
-    "${FRP_PUBLIC_URL_HOST:-${FRP_ENROLLMENT_PUBLIC_HOST:-}}" <<'PY'
+    "${FRP_PUBLIC_URL_HOST:-${FRP_ENROLLMENT_PUBLIC_HOST:-}}" "$BASE_DIR/lib" <<'PY' || return 1
 import json, os, sys, tempfile
 from pathlib import Path
 path = Path(sys.argv[1])
@@ -1490,14 +1490,11 @@ host = sys.argv[2]
 hostname = (sys.argv[13] if len(sys.argv) > 13 else '').strip()
 bootstrap_hostname = (sys.argv[14] if len(sys.argv) > 14 else '').strip()
 public_url_host = (sys.argv[15] if len(sys.argv) > 15 else '').strip()
-existing = {}
-if path.is_file():
-    try:
-        raw = json.loads(path.read_text(encoding='utf-8'))
-        if isinstance(raw, dict):
-            existing = raw
-    except (OSError, json.JSONDecodeError):
-        existing = {}
+sys.path.insert(0, sys.argv[16])
+from frp_server_config import load_config, preserve_reinstall_web_config, atomic_write_config
+existing = load_config(path) if path.is_file() else {}
+if path.is_symlink():
+    raise ValueError("Server configuration ownership unavailable")
 
 def _preserved(key, env_name, default):
     env_val = os.environ.get(env_name)
@@ -1561,6 +1558,16 @@ if bootstrap_hostname:
     cfg['bootstrap_hostname'] = bootstrap_hostname.lower()
 if public_url_host:
     cfg['public_url_host'] = public_url_host
+cfg = preserve_reinstall_web_config(existing,cfg)
+if path == Path('/etc/drlink/config.json'):
+    from frp_control_locks import acquire_lifecycle_lock
+    from frp_frontend import assert_web_relay_quiescent
+    with acquire_lifecycle_lock(Path('/')):
+        if path.is_file() and load_config(path)!=existing:
+            raise ValueError("Server configuration changed during reinstall review")
+        assert_web_relay_quiescent('/')
+        atomic_write_config(path,cfg)
+    raise SystemExit(0)
 payload = json.dumps(cfg, indent=2, sort_keys=True) + '\n'
 path.parent.mkdir(parents=True, exist_ok=True)
 fd, tmp = tempfile.mkstemp(prefix=path.name + '.', suffix='.tmp', dir=str(path.parent))
@@ -2694,6 +2701,19 @@ frp_server_main() {
   if [[ -f "$(frp_server_config_path)" || -s "$token_file" || -f "$registry_file" || -f "$legacy_registry" || -f "$control_db_file" ]]; then
     existing_install=1
   fi
+  if [[ "$existing_install" == 1 ]] && ! frp_server_test_mode; then
+    if ! python3 - "$BASE_DIR/lib" <<'PYGUARD'
+import sys
+sys.path.insert(0,sys.argv[1])
+from frp_frontend import assert_web_relay_quiescent
+assert_web_relay_quiescent('/')
+PYGUARD
+    then
+      frp_emit_failure_class INSTALL_PRECHECK_FAILED
+      echo "ERROR: retire existing Web Relay state before reinstall." >&2
+      return 1
+    fi
+  fi
   local previous_project
   previous_project="$(frp_read_kv_file "$version_file" PROJECT_VERSION)"
   if [[ -n "$previous_project" ]]; then
@@ -2807,7 +2827,10 @@ frp_server_main() {
     return 1
   }
 
-  write_server_config
+  write_server_config || {
+    frp_server_fail_after_mutation STAGING_FAILED "retained Server publication configuration is invalid or requires Relay retirement"
+    return 1
+  }
   pki_out="$(frp_ensure_server_pki)"
   CA_FINGERPRINT=""
   PKI_ACTION=""

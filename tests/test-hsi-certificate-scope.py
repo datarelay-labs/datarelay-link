@@ -97,6 +97,130 @@ class ScopeTests(unittest.TestCase):
                 self.validate("portal.example.com",material)
 
 
+    def test_reviewed_acme_stages_exact_publication_without_changing_mcp(self):
+        from drlink_control_plane import ControlPlane
+        import frp_frontend as frontend
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/"etc/drlink").mkdir(parents=True)
+            config={"role":"server","public_ip":"control.example.com","publication_domain":"example.com",
+                    "deployment_mode":"single443","frp_control_public_port":443,
+                    "web_relay_port_start":18000,"web_relay_port_end":18009,"web_relay_public_ingress":True}
+            (root/"etc/drlink/config.json").write_text(json.dumps(config))
+            conf=root/"etc/drlink/frontend.conf"
+            conf.write_text("# prior frontend\n")
+            with patch.dict(os.environ,{"FRP_DEPLOY_TEST_ROOT":tmp,"DRLINK_SKIP_ACTIVATION":"1"}):
+                plane=ControlPlane(tmp)
+                try:
+                    owner="a"*32
+                    plane.upsert_client(owner,label="one",hostname="one")
+                    plane.reserve_pending_web_publication(owner,"portal",destination="this-host",
+                        service="https",enabled=True,tls_mode="server")
+                    host="portal.example.com"
+                    original=tls.load_state(plane)
+                    review=tls.review_remote_service_acme(plane,host)
+                    cert,key,chain=self.material((host,))
+                    with patch.object(tls,"preflight_hostname",return_value={"ok":True}), \
+                            patch.object(tls,"_validate_frontend_candidate"), \
+                            patch.object(tls,"issue_acme_certificate",return_value={
+                                "fullchain_pem":cert+chain,"key_pem":key}) as issue:
+                        view=tls.issue_reviewed_remote_service_acme(plane,review,reload=False)
+                        self.assertEqual(view["sans"],[host])
+                        self.assertEqual(view["activation"],"NOT_ACTIVE")
+                        issue.assert_called_once()
+                    self.assertEqual(conf.read_text(),"# prior frontend\n")
+                    self.assertEqual(tls.load_state(plane),original)
+                    self.assertFalse(tls._issuance_receipt_path(root).exists())
+                    with self.assertRaises(tls.McpTlsError):
+                        tls.review_remote_service_acme(plane,host)
+                    renewal=tls.review_remote_service_acme(plane,host,expected_revision=view["revision"])
+                    cert2,key2,chain2=self.material((host,))
+                    with patch.object(tls,"preflight_hostname",return_value={"ok":True}), \
+                            patch.object(tls,"_validate_frontend_candidate"), \
+                            patch.object(tls,"issue_acme_certificate",return_value={
+                                "fullchain_pem":cert2+chain2,"key_pem":key2}):
+                        rotated=tls.issue_reviewed_remote_service_acme(plane,renewal,reload=False)
+                    self.assertNotEqual(rotated["revision"],view["revision"])
+                    self.assertEqual(rotated["rollback_candidate"]["fingerprint_sha256"],view["fingerprint_sha256"])
+                    with self.assertRaises(tls.McpTlsError):
+                        tls.issue_reviewed_remote_service_acme(plane,renewal,reload=False)
+                    with self.assertRaises(tls.McpTlsError):
+                        tls.review_remote_service_acme(plane,"control.example.com")
+                    self.assertEqual(tls.load_state(plane),original)
+                finally:
+                    plane.close()
+
+    def test_acme_failure_restores_frontend_without_staging(self):
+        from drlink_control_plane import ControlPlane
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/"etc/drlink").mkdir(parents=True)
+            config={"role":"server","public_ip":"control.example.com","publication_domain":"example.com",
+                    "deployment_mode":"single443","frp_control_public_port":443,
+                    "web_relay_port_start":18000,"web_relay_port_end":18009,"web_relay_public_ingress":True}
+            (root/"etc/drlink/config.json").write_text(json.dumps(config))
+            conf=root/"etc/drlink/frontend.conf"
+            conf.write_text("# prior frontend\n")
+            with patch.dict(os.environ,{"FRP_DEPLOY_TEST_ROOT":tmp,"DRLINK_SKIP_ACTIVATION":"1"}):
+                plane=ControlPlane(tmp)
+                try:
+                    owner="a"*32
+                    plane.upsert_client(owner,label="one",hostname="one")
+                    plane.reserve_pending_web_publication(owner,"portal",destination="this-host",
+                        service="https",enabled=True,tls_mode="server")
+                    review=tls.review_remote_service_acme(plane,"portal.example.com")
+                    original=tls.load_state(plane)
+                    with patch.object(tls,"preflight_hostname",return_value={"ok":True}), \
+                            patch.object(tls,"_validate_frontend_candidate"), \
+                            patch.object(tls,"issue_acme_certificate",side_effect=tls.McpTlsError("fixture failure")):
+                        with self.assertRaises(tls.McpTlsError):
+                            tls.issue_reviewed_remote_service_acme(plane,review,reload=False)
+                    self.assertEqual(conf.read_text(),"# prior frontend\n")
+                    self.assertEqual(tls.remote_service_certificate_status(root),[])
+                    self.assertEqual(tls.load_state(plane),original)
+                    self.assertFalse(tls._issuance_receipt_path(root).exists())
+                finally:
+                    plane.close()
+
+    def test_acme_cli_scope_confirmation(self):
+        from drlink_control_cli import dispatch
+        import frp_ctl_grammar as grammar
+        from drlink_control_plane import ControlPlane
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/"etc/drlink").mkdir(parents=True)
+            (root/"etc/drlink/config.json").write_text('{"role":"server"}')
+            with patch.dict(os.environ,{"FRP_DEPLOY_TEST_ROOT":tmp,"DRLINK_SKIP_ACTIVATION":"1"}):
+                plane=ControlPlane(tmp)
+                try:
+                    for op,args in (("issue",["portal.example.com"]),("renew",["portal.example.com","a"*64])):
+                        cmd=["system","certificate","remote-service",op,*args]
+                        self.assertEqual(grammar.match(cmd,"server")["action"],"control_plane")
+                        self.assertNotEqual(grammar.match(cmd,"agent")["status"],"ok")
+                        review={"hostname":"portal.example.com"}
+                        with patch.object(tls,"review_remote_service_acme",return_value=review), \
+                                patch.object(tls,"issue_reviewed_remote_service_acme",return_value={"activation":"NOT_ACTIVE"}) as issue:
+                            with patch("sys.stdin",io.StringIO("n\n")),redirect_stdout(io.StringIO()):
+                                self.assertEqual(dispatch(cmd,plane=plane),1)
+                            issue.assert_not_called()
+                            with patch("sys.stdin",io.StringIO("y\n")),redirect_stdout(io.StringIO()):
+                                self.assertEqual(dispatch(cmd,plane=plane),0)
+                            issue.assert_called_once_with(plane,review)
+                finally:
+                    plane.close()
+
+    def test_acme_renderer_preserves_existing_mcp_challenge_hostname(self):
+        import frp_frontend as frontend
+        rendered=frontend.render_nginx_conf(public_host="control.example.com",frontend_port=443,
+            allocator_listen_port=6099,control_listen_port=7000,ca_cert="/etc/drlink/pki/ca.crt",
+            server_cert="/etc/drlink/pki/server.crt",server_key="/etc/drlink/pki/server.key",
+            mcp_tls_hostname="mcp.example.com",mcp_tls_cert="/fixture/cert.pem",
+            mcp_tls_key="/fixture/key.pem",acme_webroot="/fixture/www",
+            acme_http_hostname="portal.example.com",acme_http_preserve_hostname="mcp.example.com")
+        self.assertIn("server_name portal.example.com mcp.example.com;",rendered)
+        self.assertIn("server_name mcp.example.com;",rendered)
+        self.assertIn("location ^~ /.well-known/acme-challenge/",rendered)
+
     def test_atomic_staging_rotation_and_public_status(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

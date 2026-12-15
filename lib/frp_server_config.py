@@ -590,6 +590,31 @@ def _reapply_config_egress_permissions(path):
         return
 
 
+_REINSTALL_WEB_FIELDS=(
+    "publication_domain","remote_service_sni_enabled","remote_service_idle_timeout_seconds",
+    "tcp_relay_port_start","tcp_relay_port_end","web_relay_port_start","web_relay_port_end",
+    "web_relay_qualification_http_port","web_relay_public_ingress",
+)
+
+
+def preserve_reinstall_web_config(existing,candidate):
+    """Preserve explicit publication intent and reject incompatible reinstall."""
+    from frp_frontend import relay_installed_http_port,remote_service_idle_timeout_seconds
+    from frp_infrastructure_ports import web_relay_port_pool,assert_service_range_not_overlapping_tcp_relay_pool
+    result=dict(candidate)
+    for key in _REINSTALL_WEB_FIELDS:
+        if key in existing:
+            result[key]=existing[key]
+    publication_domain(result)
+    if "remote_service_sni_enabled" in result and type(result["remote_service_sni_enabled"]) is not bool:
+        raise ConfigError("invalid retained Remote Service SNI setting")
+    remote_service_idle_timeout_seconds(result)
+    assert_service_range_not_overlapping_tcp_relay_pool(result)
+    web_relay_port_pool(result)
+    relay_installed_http_port(result)
+    return result
+
+
 def assert_private_web_relay_config_change(path,cfg):
     """Validate the configured pool before canonical Server config replacement.
 
