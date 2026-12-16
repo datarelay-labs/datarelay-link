@@ -2629,7 +2629,7 @@ def authenticated_web_relay_promotion(plane,verifier,headers,raw,*,promote=None,
                     'promotion_state':status,'selection_digest':digest,'ready_routes':routes,
                     'activation':'NOT_ACTIVE'},auth)
             finally:
-                plane.conn.execute('ROLLBACK')
+                plane._rollback_open_transaction()
     if promote is not None:
         lease=snapshot(admit=True)
         promote(lease)
