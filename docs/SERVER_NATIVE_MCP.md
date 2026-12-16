@@ -150,3 +150,16 @@ preview unit:
   item `NOT_RUN` until the owner completes it) and `--teardown [--purge-state]`.
 
 The owner-run authentication of the three clients is not performed by this tool.
+
+## UEI target tool contract (not advertised by the existing executable)
+
+| Existing tool family | UEI target input/behavior |
+|---|---|
+| get_server / get_host / list_hosts | Identity-filtered effective approved account names, default and readiness; no grant internals. |
+| exec / server_exec / server_run / server_git | Existing required command or argv, optional run_as and cwd. Omitted account uses complete-rule-approved default, no root retry. |
+| read_file / write_file / delete_file / upload_file / download_file and server aliases | Existing required path/content, optional run_as where authorized. I/O as approved account, not management owner. |
+| list_processes | Existing target and optional run_as only when permitted; read-only has no arbitrary account switch. |
+| job_start | Existing endpoint/command/execution_timeout, optional run_as and cwd; identity frozen at admission. |
+| job_poll / job_input / job_stop and server aliases | Original job identity and existing bounded cursor/input/stop fields, no run_as or cwd override. |
+
+Preserve existing public names, compatibility and actual metadata annotations; deny unknown or forged internal fields. A global tool schema must not imply every target supports the operation: discovery and execution readiness must distinguish qualified from incompatible targets. Keep actual current-version signature examples until the implemented schema is verified.

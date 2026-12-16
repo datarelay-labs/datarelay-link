@@ -702,3 +702,7 @@ direct runtime JSON editing
 ## 24. Authority rule
 
 When this document conflicts with the current CLI Master or actual canonical v2.4 parser contract, the conflict must be fixed here. Do not revive legacy development schemas or intermediate public nouns as an alternate supported ConfigurationBundle format.
+
+## UEI target account-binding shape (design, not current Bundle input)
+
+Preserve the existing `execution: {default: NAME, accounts: [...]}` representation for explicit target-account choices. A new explicit `execution: {mode: host-default}` form is the selected design for a rule referencing the reviewed nonadministrative host default. It is distinct from a missing legacy field and cannot authorize an alternate or administrator. These two forms are mutually exclusive; reject unknown keys, null, ambiguous defaults and mixed shapes. Each target resolves its own approved default; explicit target account names do not become cross-host identities. Existing rule edits preserve omitted execution intent only if destination and authority stay valid; retargeting needs a complete review. Export, test, diff and apply must round-trip the selected representation and report verified readiness separately from stored intent. Import or restore never creates local OS eligibility. Do not use this new shape with the current installed schema before UEI implementation.

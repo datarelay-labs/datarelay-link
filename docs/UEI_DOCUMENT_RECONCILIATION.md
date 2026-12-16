@@ -1,8 +1,8 @@
 # UEI document reconciliation and pre-implementation gate
 
-**2026-12-16 — UEI-1 IN_PROGRESS; design not frozen; feature implementation NOT STARTED.**
+**2026-12-16 — UEI-1 architecture and pre-implementation document design baseline established; UEI-2 implementation NOT STARTED. Final candidate reconciliation remains mandatory.**
 
-Product base `3c720e80a6f2228e264d499f2e542eb803b68f6a`, existing integration lane. Public docs base `3beda8eb12303d6682b24d7a120633807a136986`, local docs-only commit `44bfc54e07c0292d98bda89702c714730689135a` (not published).
+Product base `3c720e80a6f2228e264d499f2e542eb803b68f6a`, existing integration lane. Public docs base `3beda8eb12303d6682b24d7a120633807a136986`, local docs-only commits `44bfc54e07c0292d98bda89702c714730689135a` and `867743fac2e36b4648ac1725b77903077f7b1a8d` (not published).
 
 Tracked repository scan: product 1072 paths (1058 UTF-8 text, 14 binary/non-UTF-8, 0 other); public docs 236 paths (174 text, 62 binary/non-UTF-8, 0 other). Broad execution-contract keyword scan matched 145 product and 56 public text paths. This is discovery, not proof of semantic review of every code path. All affected current documents must be reconciled before design freeze; repeat at candidate freeze.
 
@@ -216,44 +216,98 @@ UPDATED = target/status text changed in the local document work; UNAFFECTED = no
 | `datarelay-docs/ko/choose-project.mdx` | UNAFFECTED | Existing portfolio describes Link connectivity, AI Access and OS rights; no account-selection promise identified. Detailed target is on Link docs site. |
 | `datarelay-docs/principles.mdx` | UNAFFECTED | Existing portfolio describes Link connectivity, AI Access and OS rights; no account-selection promise identified. Detailed target is on Link docs site. |
 | `datarelay-docs/ko/principles.mdx` | UNAFFECTED | Existing portfolio describes Link connectivity, AI Access and OS rights; no account-selection promise identified. Detailed target is on Link docs site. |
-| `datarelay-link-plugin/docs/architecture.md` | UNAFFECTED | Existing proxy passes through upstream tools/list and tools/call; does not establish account semantics. |
-| `datarelay-link-plugin/docs/submission/review-cases.json` | UNAFFECTED | Existing byte-for-value upstream schema/annotation passthrough tests remain binding. |
-| `datarelay-link-plugin` other tracked docs/config | REVIEW OPEN | Canonical remote HEAD and full source reconciliation still required; inspected clean feature checkout `75187b58` only. Do not alter active plugin lane. |
+| `datarelay-link-plugin/.engineering/execution-profile.yaml` | UNAFFECTED | Engineering System governance, CI or evidence contract; not the product execution-account model. |
+| `datarelay-link-plugin/.engineering/governance-migration.yaml` | UNAFFECTED | Engineering System governance, CI or evidence contract; not the product execution-account model. |
+| `datarelay-link-plugin/.engineering/project.yaml` | UNAFFECTED | Engineering System governance, CI or evidence contract; not the product execution-account model. |
+| `datarelay-link-plugin/.engineering/release.yaml` | UNAFFECTED | Engineering System governance, CI or evidence contract; not the product execution-account model. |
+| `datarelay-link-plugin/.engineering/tests.yaml` | UNAFFECTED | Engineering System governance, CI or evidence contract; not the product execution-account model. |
+| `datarelay-link-plugin/.github/ISSUE_TEMPLATE/ai-work-packet.md` | UNAFFECTED | Engineering System governance, CI or evidence contract; not the product execution-account model. |
+| `datarelay-link-plugin/.github/workflows/engineering-system.yml` | UNAFFECTED | Engineering System governance, CI or evidence contract; not the product execution-account model. |
+| `datarelay-link-plugin/AGENTS.md` | UNAFFECTED | Engineering System governance, CI or evidence contract; not the product execution-account model. |
+| `datarelay-link-plugin/LICENSING.md` | UNAFFECTED | License unchanged. |
+| `datarelay-link-plugin/README.md` | UNAFFECTED | Plugin package and relay documentation, not a product execution-account contract. |
+| `datarelay-link-plugin/docs/ENGINEERING_FULL_USER_E2E.md` | UNAFFECTED | Existing actual-user and surface audit gates remain mandatory; requalify new upstream tool schemas. |
+| `datarelay-link-plugin/docs/ENGINEERING_SURFACE_RECONCILIATION.md` | UNAFFECTED | Existing actual-user and surface audit gates remain mandatory; requalify new upstream tool schemas. |
+| `datarelay-link-plugin/docs/architecture.md` | UNAFFECTED | Opaque upstream tools/list and tools/call passthrough; retain metadata and input schema exactly. |
+| `datarelay-link-plugin/docs/auth-seam.md` | UNAFFECTED | OAuth binding to upstream; no OS-account authority. |
+| `datarelay-link-plugin/docs/openai-plugin-assumptions.md` | UNAFFECTED | Opaque upstream tools/list and tools/call passthrough; retain metadata and input schema exactly. |
+| `datarelay-link-plugin/mcp.json` | UNAFFECTED | Plugin registration/remote MCP transport declaration, not an upstream tool schema. |
+| `datarelay-link-plugin/plugin.json` | UNAFFECTED | Plugin registration/remote MCP transport declaration, not an upstream tool schema. |
+| `datarelay-link-plugin/schemas/coordinator-decision.schema.json` | UNAFFECTED | Engineering System governance, CI or evidence contract; not the product execution-account model. |
+| `datarelay-link-plugin/schemas/coordinator-watch-host.schema.json` | UNAFFECTED | Engineering System governance, CI or evidence contract; not the product execution-account model. |
+| `datarelay-link-plugin/schemas/coordinator-watch.schema.json` | UNAFFECTED | Engineering System governance, CI or evidence contract; not the product execution-account model. |
+| `datarelay-link-plugin/schemas/execution-profile.schema.json` | UNAFFECTED | Engineering System governance, CI or evidence contract; not the product execution-account model. |
+| `datarelay-link-plugin/schemas/knowledge-index.schema.json` | UNAFFECTED | Engineering System governance, CI or evidence contract; not the product execution-account model. |
+| `datarelay-link-plugin/schemas/mcp.schema.json` | UNAFFECTED | Plugin registration/remote MCP transport declaration, not an upstream tool schema. |
+| `datarelay-link-plugin/schemas/plugin.schema.json` | UNAFFECTED | Plugin registration/remote MCP transport declaration, not an upstream tool schema. |
+| `datarelay-link-plugin/schemas/runtime-contract.schema.json` | UNAFFECTED | Engineering System governance, CI or evidence contract; not the product execution-account model. |
+| `datarelay-link-plugin/schemas/skills-contract.schema.json` | UNAFFECTED | Engineering System governance, CI or evidence contract; not the product execution-account model. |
+| `datarelay-link-plugin/schemas/trust-evidence-boundary.schema.json` | UNAFFECTED | Engineering System governance, CI or evidence contract; not the product execution-account model. |
+| `datarelay-link-plugin/schemas/trust-evidence-receipt.schema.json` | UNAFFECTED | Engineering System governance, CI or evidence contract; not the product execution-account model. |
+| `datarelay-link-plugin/schemas/user-acceptance-evidence.schema.json` | UNAFFECTED | Engineering System governance, CI or evidence contract; not the product execution-account model. |
+| `datarelay-link-plugin/schemas/verification-contract.schema.json` | UNAFFECTED | Engineering System governance, CI or evidence contract; not the product execution-account model. |
+| `datarelay-link-plugin/schemas/worker-adapter-result.schema.json` | UNAFFECTED | Engineering System governance, CI or evidence contract; not the product execution-account model. |
+| `datarelay-link-plugin/docs/submission/review-cases.json` (feature checkout `75187b58`) | UNAFFECTED | Exact upstream schema/annotation passthrough tests remain binding. |
 
-## Executable and generated surfaces — open reconciliation, not implementation
+Plugin main `bb94ba7d` verified against GitHub, 31 documentation/config/schema paths dispositioned; feature checkout preserved. No plugin schema rewrite or new relay-side account policy.
 
-The following existing paths must be checked against the final design, updated where affected, and regenerated from the implemented source. Preserve current truthful installed contracts until then. No manual editing of generated manifests to invent new support.
+## Executable and generated surfaces — pre-implementation contract and freeze worklist
 
-| Path | Required treatment |
+Current emitted schemas/help/manifests must remain truthful for the existing runtime until feature implementation. The target interface is specified in AI_ACCESS_MCP, SERVER_NATIVE_MCP, CLI Master/Reference, ConfigurationBundle and Control Plane Architecture. Do not manually edit generated artifact hashes or advertise unsupported tools. Affected generated content must be synchronized from implemented source during UEI-2/3 and verified again at UEI-4. Existing release policy is not weakened.
+
+| Path | Pre-implementation disposition | Required implementation / freeze treatment |
+|---|---|---|
+| `.engineering/release.yaml` | UNAFFECTED | Exact HEAD, hashes, SBOM, operational E2E, two full passes and surface/user acceptance gates stay binding. |
+| `.engineering/tests.yaml` | UNAFFECTED in design | Keep existing gates; register new actual UEI regression/native scenarios as implemented. |
+| `RELEASE_MANIFEST.schema.json` | UNAFFECTED in design | Existing versioned release metadata/artifact format; do not add speculative features. |
+| `lib/frp_cli_final_commands.json` | Current-version generated contract | Existing set ai-access help says accounts/default-account Server-self only and old expiry semantics. Update canonical help/grammar/catalog with UEI-2/3, verify actual installed help; target specified in CLI docs. |
+| `lib/native/aarch64-apple-darwin/runtime-build.json` | HISTORICAL / current build receipt | Preserve existing immutable provenance until exact implemented source freeze; regenerate/package and verify actual hashes and payload closure. |
+| `lib/native/aarch64-unknown-linux-gnu/mcp-server-build.json` | HISTORICAL / current build receipt | Preserve existing immutable provenance until exact implemented source freeze; regenerate/package and verify actual hashes and payload closure. |
+| `lib/native/aarch64-unknown-linux-gnu/runtime-build.json` | HISTORICAL / current build receipt | Preserve existing immutable provenance until exact implemented source freeze; regenerate/package and verify actual hashes and payload closure. |
+| `lib/native/x86_64-unknown-linux-gnu/mcp-server-build.json` | HISTORICAL / current build receipt | Preserve existing immutable provenance until exact implemented source freeze; regenerate/package and verify actual hashes and payload closure. |
+| `lib/native/x86_64-unknown-linux-gnu/runtime-build.json` | HISTORICAL / current build receipt | Preserve existing immutable provenance until exact implemented source freeze; regenerate/package and verify actual hashes and payload closure. |
+| `lib/server-project-files.manifest` | HISTORICAL / current build receipt | Preserve existing immutable provenance until exact implemented source freeze; regenerate/package and verify actual hashes and payload closure. |
+| `release-manifest.json` | HISTORICAL / current build receipt | Preserve existing immutable provenance until exact implemented source freeze; regenerate/package and verify actual hashes and payload closure. |
+| `schemas/coordinator-decision.schema.json` | UNAFFECTED | Shared Engineering System coordination/evidence schema, not runtime AI Access or OS-account binding. |
+| `schemas/coordinator-watch-host.schema.json` | UNAFFECTED | Shared Engineering System coordination/evidence schema, not runtime AI Access or OS-account binding. |
+| `schemas/coordinator-watch.schema.json` | UNAFFECTED | Shared Engineering System coordination/evidence schema, not runtime AI Access or OS-account binding. |
+| `schemas/execution-profile.schema.json` | UNAFFECTED | Shared Engineering System coordination/evidence schema, not runtime AI Access or OS-account binding. |
+| `schemas/knowledge-index.schema.json` | UNAFFECTED | Shared Engineering System coordination/evidence schema, not runtime AI Access or OS-account binding. |
+| `schemas/runtime-contract.schema.json` | UNAFFECTED | Shared Engineering System coordination/evidence schema, not runtime AI Access or OS-account binding. |
+| `schemas/skills-contract.schema.json` | UNAFFECTED | Shared Engineering System coordination/evidence schema, not runtime AI Access or OS-account binding. |
+| `schemas/trust-evidence-boundary.schema.json` | UNAFFECTED | Shared Engineering System coordination/evidence schema, not runtime AI Access or OS-account binding. |
+| `schemas/trust-evidence-receipt.schema.json` | UNAFFECTED | Shared Engineering System coordination/evidence schema, not runtime AI Access or OS-account binding. |
+| `schemas/user-acceptance-evidence.schema.json` | UNAFFECTED | Shared Engineering System coordination/evidence schema, not runtime AI Access or OS-account binding. |
+| `schemas/verification-contract.schema.json` | UNAFFECTED | Shared Engineering System coordination/evidence schema, not runtime AI Access or OS-account binding. |
+| `schemas/worker-adapter-result.schema.json` | UNAFFECTED | Shared Engineering System coordination/evidence schema, not runtime AI Access or OS-account binding. |
+| `server/config.example.json` | Current-version example | Existing network settings unchanged; any new local account setup example must explicitly default to no execution and use reviewed CLI, not root/service-account preset. |
+| `SHA256SUMS` | HISTORICAL / current build receipt | Preserve existing immutable provenance until exact implemented source freeze; regenerate/package and verify actual hashes and payload closure. |
+| `SOURCE_STAMP` | HISTORICAL / current build receipt | Preserve existing immutable provenance until exact implemented source freeze; regenerate/package and verify actual hashes and payload closure. |
+| `dist/bootstrap-client.sh` | HISTORICAL / current build receipt | Preserve existing immutable provenance until exact implemented source freeze; regenerate/package and verify actual hashes and payload closure. |
+| `dist/bootstrap-client.ps1` | HISTORICAL / current build receipt | Preserve existing immutable provenance until exact implemented source freeze; regenerate/package and verify actual hashes and payload closure. |
+| `dist/bootstrap-server-core.tar` | HISTORICAL / current build receipt | Preserve existing immutable provenance until exact implemented source freeze; regenerate/package and verify actual hashes and payload closure. |
+| `dist/bootstrap-server.sh` | HISTORICAL / current build receipt | Preserve existing immutable provenance until exact implemented source freeze; regenerate/package and verify actual hashes and payload closure. |
+| `dist/bootstrap-server-online.sh` | HISTORICAL / current build receipt | Preserve existing immutable provenance until exact implemented source freeze; regenerate/package and verify actual hashes and payload closure. |
+
+### Source integration map (implementation pending)
+
+| Existing path(s) | Required change / reuse |
 |---|---|
-| `.engineering/release.yaml` | Review existing contract, reconcile only affected fields, verify generation/provenance and release checks after implementation. |
-| `.engineering/tests.yaml` | Review existing contract, reconcile only affected fields, verify generation/provenance and release checks after implementation. |
-| `RELEASE_MANIFEST.schema.json` | Review existing contract, reconcile only affected fields, verify generation/provenance and release checks after implementation. |
-| `lib/frp_cli_final_commands.json` | Review existing contract, reconcile only affected fields, verify generation/provenance and release checks after implementation. |
-| `lib/native/aarch64-apple-darwin/runtime-build.json` | Review existing contract, reconcile only affected fields, verify generation/provenance and release checks after implementation. |
-| `lib/native/aarch64-unknown-linux-gnu/mcp-server-build.json` | Review existing contract, reconcile only affected fields, verify generation/provenance and release checks after implementation. |
-| `lib/native/aarch64-unknown-linux-gnu/runtime-build.json` | Review existing contract, reconcile only affected fields, verify generation/provenance and release checks after implementation. |
-| `lib/native/x86_64-unknown-linux-gnu/mcp-server-build.json` | Review existing contract, reconcile only affected fields, verify generation/provenance and release checks after implementation. |
-| `lib/native/x86_64-unknown-linux-gnu/runtime-build.json` | Review existing contract, reconcile only affected fields, verify generation/provenance and release checks after implementation. |
-| `lib/server-project-files.manifest` | Review existing contract, reconcile only affected fields, verify generation/provenance and release checks after implementation. |
-| `release-manifest.json` | Review existing contract, reconcile only affected fields, verify generation/provenance and release checks after implementation. |
-| `schemas/coordinator-decision.schema.json` | Review existing contract, reconcile only affected fields, verify generation/provenance and release checks after implementation. |
-| `schemas/coordinator-watch-host.schema.json` | Review existing contract, reconcile only affected fields, verify generation/provenance and release checks after implementation. |
-| `schemas/coordinator-watch.schema.json` | Review existing contract, reconcile only affected fields, verify generation/provenance and release checks after implementation. |
-| `schemas/execution-profile.schema.json` | Review existing contract, reconcile only affected fields, verify generation/provenance and release checks after implementation. |
-| `schemas/knowledge-index.schema.json` | Review existing contract, reconcile only affected fields, verify generation/provenance and release checks after implementation. |
-| `schemas/runtime-contract.schema.json` | Review existing contract, reconcile only affected fields, verify generation/provenance and release checks after implementation. |
-| `schemas/skills-contract.schema.json` | Review existing contract, reconcile only affected fields, verify generation/provenance and release checks after implementation. |
-| `schemas/trust-evidence-boundary.schema.json` | Review existing contract, reconcile only affected fields, verify generation/provenance and release checks after implementation. |
-| `schemas/trust-evidence-receipt.schema.json` | Review existing contract, reconcile only affected fields, verify generation/provenance and release checks after implementation. |
-| `schemas/user-acceptance-evidence.schema.json` | Review existing contract, reconcile only affected fields, verify generation/provenance and release checks after implementation. |
-| `schemas/verification-contract.schema.json` | Review existing contract, reconcile only affected fields, verify generation/provenance and release checks after implementation. |
-| `schemas/worker-adapter-result.schema.json` | Review existing contract, reconcile only affected fields, verify generation/provenance and release checks after implementation. |
-| `server/config.example.json` | Review existing contract, reconcile only affected fields, verify generation/provenance and release checks after implementation. |
+| `lib/drlink_v24.py`, `lib/drlink_control_db.py`, `lib/drlink_control_plane.py` | Single versioned rule/account binding; reuse complete-rule reference and current snapshot resolver, target readiness and signed claim/complete. Remove Server-self-only restriction after negotiation; deny null/old account-bearing claims. |
+| `lib/drlink_mcp_full_control.py`, `lib/drlink_mcp_server_executor.py`, `lib/drlink_mcp_runtime.py` | Reuse Account, path/cwd validation, account launch, bounded worker I/O and existing compatibility entry points; no privileged file execution or duplicate launcher. FullControlRuntime becomes shared lifecycle adapter. |
+| `lib/drlink_ai_agent.py`, `lib/drlink_agent_jobs.py`, `lib/drlink_mgmt_sync.py`, `lib/frp_mgmt_auth.py` | Existing Agent signed transport and durable JobSupervisor. Replace inherited service identity and child-written exit receipt, implement account-bound claims, owner-controlled durable state, local renewable expiry and native watchdog/containment. |
+| `lib/drlink_mcp_bridge.py`, `lib/drlink_mcp_control.py`, `native/drlink-mcp-server/src/main.rs`, `native/drlink-mcp-server/src/control_transport.rs` | Existing dispatch and tool schema authority, no new public gateway. Optional account/cwd only on start/applicable calls; no job continuation override; discovery and actual capability negotiation. |
+| `native/drlink-mcp-server/src/file_worker.rs`, `native/drlink-mcp-runtime/src/file_ops.rs`, `native/drlink-mcp-runtime/src/lib.rs` | Reuse account-scoped one-shot file worker and bounded native process I/O; no additional policy or Rust engine. |
+| `lib/drlink_v24_cli.py`, `lib/drlink_v24_wizard.py`, `lib/drlink_v24_bundle.py`, `lib/drlink_control_cli.py`, `lib/frp_ctl_grammar.py`, `lib/frp_cli_catalog.py`, `tools/frpctl` | Existing role-aware local setup and AI Access Rule flow, default selection, optional approved alternatives; Bundle and one-shot round-trip, truthful errors and help. |
+| `lib/frp_doctor.py`, `lib/drlink_agent_payload.py`, `lib/drlink_agent_lifecycle.py`, `lib/drlink_runtime_policy.py` | Shared readiness separate from connectivity, verified payload, explicit unsupported/unknown diagnosis, compatibility floor and retained policy. |
+| `client/drlink-ai-agent.service`, `server/drlink-mcp-bridge.service`, `client/com.datarelay.drlink.lifecycle.plist` | Retain management service identity, integrate bounded owner/child lifecycle; Linux native cgroup/watchdog, qualify other OS separately; no account override of installed service. |
+| `windows/lib/FrpAiExecutor.ps1`, `windows/lib/FrpProcess.ps1`, `windows/lib/FrpV24.ps1`, `windows/lib/FrpState.ps1`, `windows/lib/FrpBootstrap.ps1`, `windows/tools/FrpLifecycleWorker.ps1` | Reuse Windows native executor/token and Job Object only with actual account/provider/containment evidence; otherwise deny unsupported execution. |
+| `install-server.sh`, `install-client.sh`, `windows/install-client.ps1`, `lib/frp-server-upgrade.sh`, `lib/drlink_upgrade_reconcile.py`, `tools/frp-backup`, `tools/frp-restore` | Explicit migration/restore/downgrade security floor, preserve network service/enrollment and private state; refuse incompatible old executors rather than silently restore root. |
+| Existing tests `test-mcp-server-full-control.py`, `test-mcp-full-control-rollout.py`, `test-mcp-bridge-workers.py`, `test-mcp-managed-host-jobs.py`, `test-v24-managed-host-long-jobs.py`, `test-v24-bundle-strict-schema.py` | Extend original deterministic security and lifecycle assertions; add real native fixture coverage, no weakening existing assertions; register new tests in existing runner. |
 
 ### Whole-repository keyword discovery — product source follow-up
 
-These tracked text paths matched the account/identity/lifecycle discovery expression. They are candidate review inputs (including tests and historical docs), not a claim that every file needs a change. Reconcile exact PR/worktree code before design freeze.
+These tracked text paths matched the account/identity/lifecycle discovery expression. They are candidate review inputs (including tests and historical docs), not a claim that every file needs a change. Use these candidate source paths during the final integrated review; the selected owner/launcher boundary and source integration map above define implementation scope.
 
 - `.github/workflows/macos-client.yml`
 - `CHANGELOG.md`
@@ -407,5 +461,8 @@ These tracked text paths matched the account/identity/lifecycle discovery expres
 - Public docs checks `sj_929a05a5858c4400aa3eb94aa6e8973e`: workflow/link (106 pages, 690 links), use cases, 53 bilingual page pairs, 728 matching CLI examples, 221 internal link targets, lifecycle, showcase and portfolio PASS. Local docs-only commit retained; no publication.
 - Product documentation/version and current-surface checks `sj_afdf42588ad3ff1a05e92218721958d4` PASS (`test-release-docs.sh`, `test-no-legacy-current-surface.py`); no new runtime implementation or CI result.
 - Exact PRs #337/#348/#349/#355 reviewed at recorded remote heads; #349 and #355 local deltas reviewed at `2e7207f7` and `83d966b8`: preserve broker/deferred-request cleanup ownership, profile-consistency-gated discovery, allowlisted bounded parsing, default-directory migration and pinned-preview upgrade refusal. Integrate those exact changes with the current ACTIVE packets; retain prior certificate/Web work. #355 lint failed; #349 cancelled/skipped checks are not PASS.
-- UEI-1 remains open: complete exact source and native launcher/IPC boundary comparison, final architecture selection, remaining plugin/current public and generated-interface review, and all document consistency checks before any implementation. Native and actual user qualification remains UEI-4.
+- Linux actual IPC/exit-receipt fixture `sj_a558e15f5c7b824791fedaeab37d3c53`: same-UID call PASS, other UID denied by filesystem and SO_PEERCRED; existing child-written exit receipt missing under selected nonowner account. Linux process-group vs cgroup fixture `sj_ff1036e1b6f79ee8a43396544a06efbd`: detached child survived old group kill; native fixed local expiry killed both selected-account processes (4.12 s observed). RuntimeMaxSec mutation refused by systemd (`sj_992ca0622ce3df18cf00d012b03676c7`); owner watchdog and dependent job termination fixture `sj_02a48520447eb4390e5224862d340fc7` PASS (6.3 s observed). All scoped test units cleaned. These fixtures establish primitives only, not integrated UEI or production qualification.
+- Architecture selected: existing privileged management owner, restricted account-scoped native launch, common JobSupervisor; no new cross-UID helper or parallel policy engine. Existing same-UID IPC is not a cross-UID helper test. Exact identity and signed lease renewal, owner-controlled receipt, native lifecycle, security-floor and platform support are implementation/qualification requirements. Remaining source/generated interface implementation follows the target contract; no new capability is advertised before proof.
+- Public target contract synchronized in the same 66 EN/KO pages, eight refined after architecture selection. Current public checks `sj_a25e2fa84b30ed2bb6b70bc949c07420` PASS, product release/current-surface checks `sj_866d7529f4b4801797b68e3f9a445f3f` PASS. Existing integrated source contains profile-consistency, allowlisted parser and broker startup cleanup symbols; PR #337 is ancestor, #348/#349/#355 and their local successors are not exact ancestors. Preserve their actual semantic deltas during implementation; do not assume merge/CI from ancestry or reapply parallel branches blindly.
+- Architecture and version-scoped document design baseline established. UEI-2 may implement the canonical contract and synchronously update actual generated interfaces; native installed behavior, current-source integration, all affected source changes and final documentation/capability parity are still unqualified. Do not treat this design checkpoint as full product or release acceptance.
 - Do not mark unsupported current versions as supporting UEI, or weaken existing tests. No production, release, service account or actual permission changes.
