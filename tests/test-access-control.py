@@ -1408,6 +1408,56 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
             owner.stage_web_ingress.assert_called_once_with(http_port=18480)
             owner.apply_staged_web_ingress.assert_called_once_with()
 
+    def test_signed_replacement_dispatch_requires_exact_current_owner(self):
+        import json
+        from unittest import mock
+        from threading import RLock
+        from contextlib import nullcontext
+        import frp_frontend as frontend
+        import drlink_mgmt_sync as mgmt
+        import frp_control_locks as locks
+        supervisor=object.__new__(self.plugin.PrivateWebRelaySupervisor)
+        supervisor._plane=mock.Mock(root="/")
+        supervisor._allocator=mock.Mock()
+        supervisor._lock=RLock()
+        supervisor._installed_qualification_owner=mock.Mock()
+        prior={"lease_id":"a"*32,"scope":{"owner_id":"b"*32,"digest":"c"*64,
+               "routes":{"proxy":{"publication_id":"pub"}}}}
+        supervisor._lanes={prior["lease_id"]:{"lease":prior}}
+        supervisor._ingress=mock.Mock(direct={})
+        supervisor._verified_public_web_lease=mock.Mock(return_value=prior)
+        owner=object.__new__(self.plugin.SharedRelayFrontendOwner)
+        owner.supervisor=supervisor
+        owner.blocked=False
+        owner._web_stage={"owned":True}
+        owner.generation=mock.Mock(base=self.root.resolve())
+        owner.contains=mock.Mock(return_value=True)
+        verifier=mgmt.AllocatorMgmtVerifier(supervisor._allocator)
+        link={"predecessor_lease_id":prior["lease_id"],"predecessor_scope_digest":prior["scope"]["digest"]}
+        def reserve(*args,**kwargs):
+            proof=kwargs["owned_predecessor"]
+            with self.assertRaises(ValueError):
+                proof("d"*32,link)
+            with self.assertRaises(ValueError):
+                proof("b"*32,{**link,"predecessor_scope_digest":"0"*64})
+            self.assertEqual(proof("b"*32,link),prior)
+            return {},{"state":"NOT_ACTIVE"}
+        with mock.patch.object(frontend,"plan_pending_web_ingress",return_value={}), \
+                mock.patch.object(locks,"ExclusiveFileLock",return_value=nullcontext()), \
+                mock.patch.object(frontend,"reserve_authenticated_web_relay_lease",side_effect=reserve) as call:
+            kwargs=dict(verifier=verifier,private_ports=range(18000,18010),
+                        transport_check=lambda:True,shared_frontend=owner)
+            path="/v1/web-relay/session"
+            body=json.dumps({"protocol_version":4}).encode()
+            self.assertEqual(supervisor.handle_private_management("POST",path,{},body,**kwargs),
+                             (200,{"state":"NOT_ACTIVE"}))
+            supervisor._verified_public_web_lease.assert_called_once_with(
+                supervisor._lanes[prior["lease_id"]],prior["scope"]["routes"]["proxy"])
+            self.assertEqual(supervisor.handle_private_management("POST",path,{},b'{"protocol_version":3}',**kwargs)[0],409)
+            owner.blocked=True
+            self.assertEqual(supervisor.handle_private_management("POST",path,{},body,**kwargs)[0],409)
+            call.assert_called_once()
+
     def test_shared_relay_dispatch_withholds_credentials_on_frontend_failure(self):
         from unittest import mock
         from threading import RLock

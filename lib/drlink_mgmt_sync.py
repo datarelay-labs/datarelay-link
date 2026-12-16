@@ -1190,7 +1190,7 @@ def request_private_web_relay_review(*,root,managed=False,fenced=False):
     return reply
 
 
-def request_private_web_relay_reservation(*,root,server_epoch,plan_digest,managed_attempt=None,renewable=False):
+def request_private_web_relay_reservation(*,root,server_epoch,plan_digest,managed_attempt=None,renewable=False,replacement=None):
     """Reserve an already reviewed plan once through signed management.
 
     The caller supplies the reviewed epoch/digest. No automatic re-review,
@@ -1219,9 +1219,19 @@ def request_private_web_relay_reservation(*,root,server_epoch,plan_digest,manage
         fields.add("managed_attempt")
     if renewable:
         fields.add("renew_until")
+    if replacement is not None:
+        from frp_frontend import _validate_web_relay_replacement
+        replacement=_validate_web_relay_replacement(replacement)
+        if not renewable or replacement["attempt"]!=managed_attempt:
+            raise MgmtSyncError("Managed replacement attempt differs from reservation.")
+        body.update(protocol_version=4,replacement=replacement)
+        fields.add("replacement")
     response=_request_json("POST",base.rstrip("/")+"/v1/web-relay/session",body,root=root)
     if (not isinstance(response,dict) or set(response)-{"control_endpoint"}!=fields
             or managed_attempt is not None and response.get("managed_attempt")!=managed_attempt
+            or replacement is not None and (response.get("replacement")!=replacement
+                or response.get("lease_id")==replacement["predecessor_lease_id"]
+                or response.get("scope_digest")==replacement["predecessor_scope_digest"])
             or response["state"]!="NOT_ACTIVE" or response["owner_id"]!=owner
             or response["server_epoch"]!=server_epoch
             or not isinstance(response["lease_id"],str) or not re.fullmatch(r"[0-9a-f]{32}",response["lease_id"])
@@ -1312,7 +1322,7 @@ def request_private_web_relay_material(*,root,lease,control_tls_name=None):
 
 
 
-def cancel_managed_web_relay_attempt(*,root,server_epoch,plan_digest,managed_attempt,expected_owner):
+def cancel_managed_web_relay_attempt(*,root,server_epoch,plan_digest,managed_attempt,expected_owner,replacement=None):
     """Signed exact attempt fence; never sends a replacement reservation."""
     import re
     from frp_frontend import _managed_relay_identity
@@ -1331,6 +1341,12 @@ def cancel_managed_web_relay_attempt(*,root,server_epoch,plan_digest,managed_att
         raise MgmtSyncError("Managed relay cancellation scope invalid.")
     body={"protocol_version":2,"server_epoch":server_epoch,"plan_digest":plan_digest,
           "managed_attempt":attempt}
+    if replacement is not None:
+        from frp_frontend import _validate_web_relay_replacement
+        replacement=_validate_web_relay_replacement(replacement)
+        if replacement["attempt"]!=attempt:
+            raise MgmtSyncError("Managed replacement cancellation attempt mismatch.")
+        body.update(protocol_version=3,replacement=replacement)
     reply=_request_json("POST",base.rstrip("/")+"/v1/web-relay/revoke",body,root=root)
     expected={**body,"owner_id":owner,"state":"CANCELLED","activation":"NOT_ACTIVE"}
     if (not isinstance(reply,dict) or set(reply)!=set(expected)|{"lease_id","lease_retained"}
@@ -1339,7 +1355,8 @@ def cancel_managed_web_relay_attempt(*,root,server_epoch,plan_digest,managed_att
             or type(reply["lease_retained"]) is not bool
             or reply["lease_id"] is not None and (not isinstance(reply["lease_id"],str)
                 or not re.fullmatch(r"[0-9a-f]{32}",reply["lease_id"]))
-            or reply["lease_retained"] and reply["lease_id"] is None):
+            or reply["lease_retained"] and reply["lease_id"] is None
+            or replacement is not None and reply["lease_id"]==replacement["predecessor_lease_id"]):
         raise MgmtAmbiguousWriteError("Managed relay cancellation receipt invalid.")
     _managed_relay_identity(reply["managed_attempt"])
     return reply

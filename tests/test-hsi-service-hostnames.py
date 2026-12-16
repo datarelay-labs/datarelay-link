@@ -680,6 +680,20 @@ class HsiServiceHostnames(unittest.TestCase):
             return f._allocate_web_relay_lease(self.plane,auth,plan,private_ports=pool,
                 lease_seconds=900,shared_control=True,managed_attempt=attempt(seq),
                 renewable=True,predecessor_lease=prior)
+        def link(seq,prior):
+            return {"predecessor_lease_id":prior["lease_id"],
+                    "predecessor_scope_digest":prior["scope"]["digest"],
+                    "predecessor_attempt":attempt(1),"attempt":attempt(seq)}
+        def signed_reserve(seq,prior,owned=None,**overrides):
+            raw=json.dumps({**request(seq),"protocol_version":4,
+                            "replacement":link(seq,prior),**overrides}).encode()
+            return f.reserve_authenticated_web_relay_lease(self.plane,verifier,{},raw,
+                plan=plan,private_ports=pool,shared_control=True,
+                owned_predecessor=owned)
+        def signed_cancel(seq,prior,**overrides):
+            raw=json.dumps({**request(seq),"protocol_version":3,
+                            "replacement":link(seq,prior),**overrides}).encode()
+            return f.authenticated_web_relay_lease_action(self.plane,verifier,{},raw,action="revoke")
         def records():
             return f._web_relay_leases_locked(self.plane)[0]
         def cancel(seq):
@@ -698,7 +712,7 @@ class HsiServiceHostnames(unittest.TestCase):
             _,csr=f.new_web_relay_agent_csr(OWNER_A,lease["lease_id"])
             body={"protocol_version":1,"lease_id":lease["lease_id"],"server_epoch":epoch,
                   "scope_digest":lease["scope"]["digest"],"csr_pem":csr,
-                  "control_review_digest":control["digest"]}
+                  "control_review_digest":control.get("digest",control.get("review_digest"))}
             return f.issue_authenticated_web_relay_material(self.plane,verifier,{},
                 json.dumps(body).encode(),shared_control=True)
         with mock.patch.object(f,"_managed_relay_selected",return_value=True), \
@@ -717,7 +731,31 @@ class HsiServiceHostnames(unittest.TestCase):
                 reserve(3,prior)
             with self.assertRaisesRegex(ValueError,"already holds"):
                 reserve(2)
-            candidate,endpoint=reserve(2,prior)
+            # Signed request cannot choose a predecessor without native owner proof.
+            with self.assertRaisesRegex(ValueError,"native ownership"):
+                signed_reserve(2,prior)
+            with self.assertRaisesRegex(ValueError,"native predecessor"):
+                signed_reserve(2,prior,owned=lambda owner,link:None)
+            with self.assertRaises(ValueError):
+                signed_reserve(2,prior,owned=lambda owner,link:prior,
+                    replacement={**link(2,prior),"predecessor_attempt":attempt(0)})
+            # Cancellation before delayed delivery consumes only the successor.
+            cancelled=signed_cancel(2,prior)
+            self.assertFalse(cancelled["lease_retained"])
+            self.assertIsNone(cancelled["lease_id"])
+            self.assertEqual(records(),{prior["lease_id"]:prior})
+            with self.assertRaisesRegex(ValueError,"consumed or stale"):
+                signed_reserve(2,prior,owned=lambda owner,link:prior)
+            owner_observed=[]
+            def owned(owner,receipt):
+                owner_observed.append((owner,receipt))
+                return prior
+            candidate,reply=signed_reserve(3,prior,owned=owned)
+            endpoint=reply["control_endpoint"]
+            self.assertEqual(owner_observed,[(OWNER_A,link(3,prior))])
+            self.assertEqual(reply["replacement"],link(3,prior))
+            mac=reply.pop("response_hmac")
+            self.assertEqual(mac,mgmt.hmac_hex(identity["mgmt_mac_key"],mgmt.canonical_json(reply)))
             self.assertEqual(records()[prior["lease_id"]],prior)
             candidate_ports=set(f._web_relay_lease_ports(candidate))
             self.assertFalse(prior_ports&candidate_ports)
@@ -738,7 +776,7 @@ class HsiServiceHostnames(unittest.TestCase):
             review=f.review_authenticated_web_relay_plan(self.plane,verifier,{},
                 b'{"protocol_version":3}',private_ports=pool,available=True)
             self.assertEqual(review["retained_lease"]["lease_id"],prior["lease_id"])
-            self.assertEqual(review["managed_next_sequence"],3)
+            self.assertEqual(review["managed_next_sequence"],4)
             # Renewal must not be lost merely because the candidate owns
             # the high-water attempt. It must still target the exact lane.
             renew_request={"protocol_version":1,"lease_id":prior["lease_id"],"server_epoch":epoch,
@@ -748,7 +786,9 @@ class HsiServiceHostnames(unittest.TestCase):
                     json.dumps(renew_request).encode(),owned_lease=lambda _:prior)
             prior=updated
             self.assertGreater(prior["renew_until"],renew_request["expected_until"])
-            self.assertEqual(cancel(2)["lease_id"],candidate["lease_id"])
+            with self.assertRaises(ValueError):
+                signed_cancel(3,prior,replacement={**link(3,prior),"predecessor_scope_digest":"0"*64})
+            self.assertEqual(signed_cancel(3,prior)["lease_id"],candidate["lease_id"])
             self.assertEqual(records()[prior["lease_id"]],prior)
             self.assertEqual(records()[candidate["lease_id"]]["phase"],"RETIRING")
             # Corrupted durable links, changed port-independent scope and
@@ -767,10 +807,10 @@ class HsiServiceHostnames(unittest.TestCase):
                     lambda:f._web_relay_store_lease(self.plane,current))
             release(candidate)
             self.assertEqual(f.web_relay_leased_ports(self.plane),prior_ports)
-            self.assertFalse(cancel(2)["lease_retained"])
+            self.assertFalse(signed_cancel(3,prior)["lease_retained"])
             with self.assertRaisesRegex(ValueError,"consumed or stale"):
-                reserve(2,prior)
-            third,_=reserve(3,prior)
+                reserve(3,prior)
+            third,_=reserve(4,prior)
             self.assertEqual(third["replacement"]["predecessor_attempt"],attempt(1))
             retire(prior)
             with self.assertRaisesRegex(ValueError,"replacement must retire"):
@@ -784,9 +824,15 @@ class HsiServiceHostnames(unittest.TestCase):
             self.assertEqual(f._managed_relay_head(self.plane,OWNER_A,epoch)["state"],"CANCELLED")
             release(prior)
             self.assertFalse(f.web_relay_leased_ports(self.plane))
-            fourth,_=reserve(4)
+            # Cancellation can fence a lost next request after the old
+            # runtime has already been removed, but only at the exact head.
+            with self.assertRaises(ValueError):
+                signed_cancel(5,prior,replacement={**link(5,prior),
+                    "predecessor_lease_id":"0"*32})
+            self.assertFalse(signed_cancel(5,prior)["lease_retained"])
+            fourth,_=reserve(6)
             self.assertNotIn("replacement",fourth)
-            cancel(4)
+            cancel(6)
             release(fourth)
             self.assertEqual(self.plane.current_revision(),revision)
 

@@ -1629,8 +1629,31 @@ def _managed_relay_selected(plane,cfg):
             and relay_installed_http_port(cfg)==80 and installed_relay_selection()==80)
 
 
+def _managed_replacement_anchor(plane,auth,plan,records,head,prior,attempt):
+    owned=_web_relay_owner_records(records,auth.machine_id)
+    if (len(owned)!=1 or prior is None or prior not in owned or head is None
+            or head['owner_binding']!=_relay_management_identity(auth.client)
+            or head['plan_digest']!=plan['digest']
+            or attempt['sequence']!=_managed_relay_next(head)):
+        raise ValueError('managed replacement predecessor changed')
+    if head['state']=='RESERVED' and head['lease_id']==prior['lease_id'] and 'replacement' not in head:
+        prior_attempt=head['attempt']
+    elif (head['state']=='CANCELLED' and head.get('replacement') is not None
+            and head['lease_id'] not in records
+            and _web_relay_predecessor_matches(prior,head['replacement'])):
+        prior_attempt=head['replacement']['predecessor_attempt']
+    else:
+        raise ValueError('managed replacement attempt conflict')
+    link=_validate_web_relay_replacement({
+        'predecessor_lease_id':prior['lease_id'],'predecessor_scope_digest':prior['scope']['digest'],
+        'predecessor_attempt':prior_attempt,'attempt':attempt})
+    if not _web_relay_predecessor_matches(prior,link) or 'direct_ingress' in prior:
+        raise ValueError('managed replacement requires claimed Web-only predecessor')
+    return link
+
+
 def _allocate_web_relay_lease(plane,auth,plan,*,private_ports,lease_seconds,shared_control=False,
-                              managed_attempt=None,renewable=False,predecessor_lease=None):
+                              managed_attempt=None,renewable=False,predecessor_lease=None,replacement_link=None):
     """Internal writer after existing management nonce consumption.
 
     private_ports is an explicit Server-owned pool, never supplied by Agent.
@@ -1651,7 +1674,7 @@ def _allocate_web_relay_lease(plane,auth,plan,*,private_ports,lease_seconds,shar
     if type(renewable) is not bool or renewable and managed_attempt is None:
         raise ValueError('renewal requires fenced managed reservation')
     if predecessor_lease is not None and (not renewable or not shared_control
-            or not isinstance(predecessor_lease,dict)):
+            or not isinstance(predecessor_lease,dict)) or replacement_link is not None and predecessor_lease is None:
         raise ValueError('replacement requires exact managed renewable predecessor')
     with auth.allocator.registry_lock():
         state=auth.allocator.load_registry()
@@ -1684,25 +1707,11 @@ def _allocate_web_relay_lease(plane,auth,plan,*,private_ports,lease_seconds,shar
                     raise ValueError('managed relay attempt already consumed or stale')
                 if predecessor_lease is not None:
                     prior=records.get(predecessor_lease.get('lease_id'))
-                    binding=_relay_management_identity(auth.client)
-                    if (len(owned)!=1 or not _web_relay_runtime_same(prior,predecessor_lease)
-                            or prior not in owned or head is None
-                            or head['owner_binding']!=binding or head['plan_digest']!=plan['digest']):
+                    if not _web_relay_runtime_same(prior,predecessor_lease):
                         raise ValueError('managed replacement predecessor changed')
-                    if head['state']=='RESERVED' and head['lease_id']==prior['lease_id'] and 'replacement' not in head:
-                        prior_attempt=head['attempt']
-                    elif (head['state']=='CANCELLED' and head.get('replacement') is not None
-                            and head['lease_id'] not in records
-                            and _web_relay_predecessor_matches(prior,head['replacement'])):
-                        prior_attempt=head['replacement']['predecessor_attempt']
-                    else:
-                        raise ValueError('managed replacement attempt conflict')
-                    replacement=_validate_web_relay_replacement({
-                        'predecessor_lease_id':prior['lease_id'],
-                        'predecessor_scope_digest':prior['scope']['digest'],
-                        'predecessor_attempt':prior_attempt,'attempt':managed_attempt})
-                    if not _web_relay_predecessor_matches(prior,replacement) or 'direct_ingress' in prior:
-                        raise ValueError('managed replacement requires claimed Web-only predecessor')
+                    replacement=_managed_replacement_anchor(plane,auth,plan,records,head,prior,managed_attempt)
+                    if replacement_link is not None and replacement!=replacement_link:
+                        raise ValueError('signed replacement predecessor receipt changed')
                     _review_current_web_relay_scope_locked(plane,auth,prior,state)
             # Fixture callers may supply an isolated explicit pool. An
             # installed root must have an exact configured pool.
@@ -1822,7 +1831,7 @@ def review_authenticated_web_relay_plan(plane,verifier,headers,raw,*,private_por
             plane.conn.execute('ROLLBACK')
 
 
-def reserve_authenticated_web_relay_lease(plane,verifier,headers,raw,*,plan,private_ports,lease_seconds=900,shared_control=False):
+def reserve_authenticated_web_relay_lease(plane,verifier,headers,raw,*,plan,private_ports,lease_seconds=900,shared_control=False,owned_predecessor=None):
     """Internal signed request entry point, not registered on the installed API.
 
     Request binds exactly the reviewed Server epoch and plan digest. Reuse
@@ -1841,17 +1850,30 @@ def reserve_authenticated_web_relay_lease(plane,verifier,headers,raw,*,plan,priv
     version=request['protocol_version']
     managed_attempt=None
     expected={'protocol_version':version,'server_epoch':plan['server_epoch'],'plan_digest':plan['digest']}
-    if version in (2,3):
+    link=None
+    if version in (2,3,4):
         managed_attempt=_managed_relay_identity(request.get('managed_attempt'))
         expected['managed_attempt']=managed_attempt
-    if version not in (1,2,3) or request!=expected:
+    if version==4:
+        link=_validate_web_relay_replacement(request.get('replacement'))
+        if link['attempt']!=managed_attempt or not shared_control or not callable(owned_predecessor):
+            raise ValueError('managed replacement native ownership unavailable')
+        expected['replacement']=link
+    if version not in (1,2,3,4) or request!=expected:
         raise ValueError('private relay request does not match reviewed intent')
     auth=mgmt._authenticate_mgmt_api(verifier,headers,raw,op=identity.MGMT_OP_WEB_RELAY_RESERVE,
                                       method='POST',path=_WEB_RELAY_LEASE_PATH)
     mgmt._require_managed_host(plane,auth.machine_id)
     mgmt._commit_auth_nonce(verifier,auth)
+    prior=None
+    if link is not None:
+        prior=owned_predecessor(auth.machine_id,link)
+        if (not _web_relay_predecessor_matches(prior,link)
+                or prior['scope']['owner_id']!=auth.machine_id):
+            raise ValueError('managed replacement native predecessor unavailable')
     result=_allocate_web_relay_lease(plane,auth,plan,private_ports=private_ports,
-        lease_seconds=lease_seconds,shared_control=shared_control,managed_attempt=managed_attempt,renewable=version==3)
+        lease_seconds=lease_seconds,shared_control=shared_control,managed_attempt=managed_attempt,
+        renewable=version in (3,4),predecessor_lease=prior,replacement_link=link)
     lease,review=result if shared_control else (result,None)
     # No internal port or enrollment information in the signed receipt.
     reply={'lease_id':lease['lease_id'],'state':'NOT_ACTIVE',
@@ -1859,8 +1881,10 @@ def reserve_authenticated_web_relay_lease(plane,verifier,headers,raw,*,plan,priv
         'owner_id':lease['scope']['owner_id'],'scope_digest':lease['scope']['digest']}
     if managed_attempt is not None:
         reply['managed_attempt']=managed_attempt
-    if version==3:
+    if version in (3,4):
         reply['renew_until']=lease['renew_until']
+    if link is not None:
+        reply['replacement']=lease['replacement']
     if review is not None:
         reply['control_endpoint']={k:review[k] for k in ('control_host','control_port','control_tls_name')}
         reply['control_endpoint']['review_digest']=review['digest']
@@ -2047,6 +2071,7 @@ def _cancel_managed_relay_attempt(plane,auth,request):
     attempt=_managed_relay_identity(request['managed_attempt'])
     epoch=request['server_epoch']
     digest=request['plan_digest']
+    link=request.get('replacement')
     with auth.allocator.registry_lock():
         state=auth.allocator.load_registry()
         def writer():
@@ -2061,7 +2086,8 @@ def _cancel_managed_relay_attempt(plane,auth,request):
             owned=_web_relay_owner_records(records,auth.machine_id)
             existing=records.get(head['lease_id']) if head is not None else None
             if head is not None and head['attempt']==attempt:
-                if head['plan_digest']!=digest or head['owner_binding']!=binding:
+                if (head['plan_digest']!=digest or head['owner_binding']!=binding
+                        or link is not None and head.get('replacement')!=link):
                     raise ValueError('managed relay cancellation scope changed')
                 if existing is None and owned and (
                         head.get('replacement') is None
@@ -2074,7 +2100,34 @@ def _cancel_managed_relay_attempt(plane,auth,request):
                         or existing.get('replacement')!=head.get('replacement')):
                     raise ValueError('managed relay cancellation lease conflict')
                 record={**head,'state':'CANCELLED'}
-            elif attempt['sequence']==_managed_relay_next(head) and not owned:
+            elif link is not None and attempt['sequence']==_managed_relay_next(head):
+                prior=records.get(link['predecessor_lease_id'])
+                if prior is None:
+                    # A stopped predecessor may have been released while
+                    # cancellation delivery was uncertain. The owner may
+                    # consume only its next attempt, bound to exact old head;
+                    # no lease is retired and no old runtime is reconstructed.
+                    if (owned or head is None or head['owner_binding']!=binding
+                            or head['plan_digest']!=digest
+                            or not (head['lease_id']==link['predecessor_lease_id']
+                                    and head['attempt']==link['predecessor_attempt']
+                                    and 'replacement' not in head
+                                    or head['state']=='CANCELLED'
+                                    and head.get('replacement') is not None
+                                    and all(head['replacement'][k]==link[k] for k in (
+                                        'predecessor_lease_id','predecessor_scope_digest','predecessor_attempt'))
+                                    and head['lease_id'] not in records)):
+                        raise ValueError('managed replacement cancellation predecessor unavailable')
+                else:
+                    expected=_managed_replacement_anchor(plane,auth,{'digest':digest},records,head,prior,attempt)
+                    if expected!=link:
+                        raise ValueError('managed replacement cancellation scope changed')
+                # Do not retire the predecessor when the next reservation
+                # has not occurred. Consume only the candidate sequence.
+                existing=None
+                record={'server_epoch':epoch,'owner_binding':binding,'attempt':attempt,
+                        'plan_digest':digest,'lease_id':None,'state':'CANCELLED','replacement':link}
+            elif link is None and attempt['sequence']==_managed_relay_next(head) and not owned:
                 record={'server_epoch':epoch,'owner_binding':binding,'attempt':attempt,
                         'plan_digest':digest,'lease_id':None,'state':'CANCELLED'}
             else:
@@ -2082,10 +2135,13 @@ def _cancel_managed_relay_attempt(plane,auth,request):
             if existing is not None and existing['phase']!='RETIRING':
                 _web_relay_store_lease(plane,{**existing,'phase':'RETIRING'})
             _managed_relay_store_head(plane,auth.machine_id,record)
-            return {'protocol_version':2,'owner_id':auth.machine_id,'server_epoch':epoch,
+            reply={'protocol_version':request['protocol_version'],'owner_id':auth.machine_id,'server_epoch':epoch,
                     'plan_digest':digest,'managed_attempt':attempt,'state':'CANCELLED',
                     'lease_id':record['lease_id'],'lease_retained':existing is not None,
                     'activation':'NOT_ACTIVE'}
+            if link is not None:
+                reply['replacement']=link
+            return reply
         return plane.operate('web-relay-attempt-cancel','Fenced managed relay attempt',writer)
 
 
@@ -2175,9 +2231,15 @@ def authenticated_web_relay_lease_action(plane,verifier,headers,raw,*,action,obs
     if not isinstance(raw,bytes) or not 0<len(raw)<=4096:
         raise ValueError('invalid relay lease action request')
     request=json.loads(raw.decode('utf-8'),object_pairs_hook=_unique_json)
-    if action=='revoke' and isinstance(request,dict) and request.get('protocol_version')==2:
-        if (action!='revoke' or type(request['protocol_version']) is not int
-                or set(request)!={'protocol_version','server_epoch','plan_digest','managed_attempt'}
+    if action=='revoke' and isinstance(request,dict) and request.get('protocol_version') in (2,3):
+        fields={'protocol_version','server_epoch','plan_digest','managed_attempt'}
+        if request['protocol_version']==3:
+            fields.add('replacement')
+            link=_validate_web_relay_replacement(request.get('replacement'))
+            if link['attempt']!=request.get('managed_attempt'):
+                raise ValueError('managed replacement cancellation attempt mismatch')
+        if (type(request['protocol_version']) is not int
+                or set(request)!=fields
                 or not isinstance(request['server_epoch'],str) or not request['server_epoch']
                 or not isinstance(request['plan_digest'],str) or not re.fullmatch(r'[0-9a-f]{64}',request['plan_digest'])):
             raise ValueError('invalid managed relay cancellation request')

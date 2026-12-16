@@ -244,7 +244,9 @@ def _relay_pending(state):
 
 def _store_relay_receipt(base,value,*,initial=False,marker=None):
     from frp_control_locks import fsync_dir
-    if marker not in (None,'managed-attempt.json','relay-local-stopped.json','relay-retired.json'):
+    if marker not in (None,'managed-attempt.json','relay-local-stopped.json','relay-retired.json',
+                      'relay-replacement-intent.json','relay-replacement-receipt.json',
+                      'relay-replacement-cancelled.json'):
         raise ValueError('invalid private Relay receipt marker')
     path=base/(marker or ('relay-attempt.json' if initial else 'relay-receipt.json'))
     fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
@@ -294,6 +296,50 @@ class SharedPrivateRelaySession:
         self.local_stopped=False
         self.revocation_confirmed=False
 
+    def reserve_successor(self):
+        """Prepare one successor reservation under the current live owner.
+
+        No child, material acquisition or automatic replacement. Keep the
+        signed attempt intent before any potentially ambiguous write.
+        """
+        import secrets
+        import drlink_mgmt_sync as mgmt
+        from frp_frontend import _validate_web_relay_replacement
+        base=self.agent.workspace
+        if (not self.managed or not self.renewable or self.finished
+                or not self.reserve_started or self.lease is None
+                or self.managed_attempt is None
+                or os.path.lexists(base/'relay-replacement-intent.json')):
+            raise ValueError('managed Relay successor unavailable')
+        with ExitStack() as locks:
+            for name in ('client-software-upgrade.lock','client-synchronize.lock'):
+                locks.enter_context(_relay_lock(self.state.with_name(name)))
+            if (_relay_pending(self.state) or load_lifecycle_intent(str(self.agent.root))!='running'
+                    or self.agent.reconcile()['state']!='CHILD_STARTED'):
+                raise ValueError('managed Relay predecessor not current')
+            status=mgmt.request_private_web_relay_lease_action(root=str(self.agent.root),
+                lease=self.lease,action='status',observe_ingress=True)
+            review=mgmt.request_private_web_relay_review(root=str(self.agent.root),managed=True,fenced=True)
+            prior={k:self.lease[k] for k in ('lease_id','owner_id','server_epoch','scope_digest','expires_at')}
+            if (status.get('ingress_state')!='INGRESS_READY' or status.get('authority_current') is not True
+                    or any(status.get(k)!=v for k,v in prior.items())
+                    or review.get('managed_lifecycle') is not True or review['state']!='RETIRE_REQUIRED'
+                    or review['retained_lease']!=prior or review['server_epoch']!=self.epoch
+                    or review['plan_digest']!=self.digest):
+                raise ValueError('managed Relay predecessor review changed')
+            link=_validate_web_relay_replacement({
+                'predecessor_lease_id':prior['lease_id'],'predecessor_scope_digest':prior['scope_digest'],
+                'predecessor_attempt':self.managed_attempt,
+                'attempt':{'attempt_id':secrets.token_hex(16),'sequence':review['managed_next_sequence']}})
+            intent={'state':'REPLACEMENT_ATTEMPT','owner_id':prior['owner_id'],'server_epoch':self.epoch,
+                    'plan_digest':self.digest,'replacement':link}
+            _store_relay_receipt(base,intent,marker='relay-replacement-intent.json')
+            lease=mgmt.request_private_web_relay_reservation(root=str(self.agent.root),
+                server_epoch=self.epoch,plan_digest=self.digest,managed_attempt=link['attempt'],
+                renewable=True,replacement=link)
+            _store_relay_receipt(base,lease,marker='relay-replacement-receipt.json')
+            return lease
+
     def retire(self):
         # Stop the exact child before asking the Server to retire its lease.
         # An ambiguous reserve never authorizes another attempt.
@@ -317,9 +363,15 @@ class SharedPrivateRelaySession:
             try:
                 if self.lease is not None:
                     import drlink_mgmt_sync as mgmt
-                    mgmt.request_private_web_relay_lease_action(
-                        root=str(self.agent.root),lease=self.lease,action='revoke')
-                    self.revocation_confirmed=True
+                    successor_clear=False
+                    try:
+                        successor_clear=_cancel_unissued_relay_successor(
+                            str(self.agent.root),self.agent.workspace,self.lease,
+                            self.epoch,self.digest,self.managed_attempt)
+                    finally:
+                        mgmt.request_private_web_relay_lease_action(
+                            root=str(self.agent.root),lease=self.lease,action='revoke')
+                    self.revocation_confirmed=successor_clear
             finally:
                 # Retained Server leases can be explicitly retired after
                 # local exit, even while the ordinary worker continues.
@@ -530,6 +582,58 @@ def _managed_receipt(path):
     return value
 
 
+def _cancel_unissued_relay_successor(root,base,prior,epoch,digest,attempt):
+    """Fence one recorded reservation, including a lost reservation reply.
+
+    Only the pre-material successor is supported here. An unknown record
+    cannot authorize a replay or a different lease retirement.
+    """
+    import drlink_mgmt_sync as mgmt
+    from frp_frontend import _validate_web_relay_replacement
+    path=base/'relay-replacement-intent.json'
+    received=base/'relay-replacement-receipt.json'
+    completed=base/'relay-replacement-cancelled.json'
+    if not os.path.lexists(path):
+        if os.path.lexists(received) or os.path.lexists(completed):
+            raise ValueError('unidentified Relay successor history')
+        return True
+    intent=_managed_receipt(path)
+    link=_validate_web_relay_replacement(intent.get('replacement'))
+    if (intent!={'state':'REPLACEMENT_ATTEMPT','owner_id':prior['owner_id'],
+                 'server_epoch':epoch,'plan_digest':digest,'replacement':link}
+            or link['predecessor_lease_id']!=prior['lease_id']
+            or link['predecessor_scope_digest']!=prior['scope_digest']
+            or link['predecessor_attempt']!=attempt):
+        raise ValueError('Relay successor intent changed')
+    lease=None
+    if os.path.lexists(received):
+        lease=_managed_receipt(received)
+        if (lease.get('replacement')!=link or lease.get('owner_id')!=prior['owner_id']
+                or lease.get('server_epoch')!=epoch or lease.get('lease_id')==prior['lease_id']
+                or lease.get('scope_digest')==prior['scope_digest']):
+            raise ValueError('Relay successor reservation receipt changed')
+    def validate_cancel(reply):
+        if (reply.get('replacement')!=link or reply.get('owner_id')!=prior['owner_id']
+                or reply.get('server_epoch')!=epoch or reply.get('plan_digest')!=digest
+                or reply.get('state')!='CANCELLED' or reply.get('activation')!='NOT_ACTIVE'
+                or reply.get('managed_attempt')!=link['attempt'] or reply.get('protocol_version')!=3
+                or type(reply.get('lease_retained')) is not bool
+                or reply.get('lease_id')==prior['lease_id']
+                or lease is not None and reply.get('lease_id')!=lease['lease_id']):
+            raise ValueError('Relay successor cancellation receipt changed')
+        return not reply['lease_retained']
+    if os.path.lexists(completed):
+        if not validate_cancel(_managed_receipt(completed)):
+            raise ValueError('Relay successor still retained')
+        return True
+    reply=mgmt.cancel_managed_web_relay_attempt(root=root,server_epoch=epoch,plan_digest=digest,
+        managed_attempt=link['attempt'],expected_owner=prior['owner_id'],replacement=link)
+    if not validate_cancel(reply):
+        return False
+    _store_relay_receipt(base,reply,marker='relay-replacement-cancelled.json')
+    return True
+
+
 def _managed_relay_attempts(base):
     """Enumerate only trusted managed attempt directories."""
     import stat
@@ -616,10 +720,14 @@ def reconcile_stopped_managed_relay(root,base):
         # stop() must have removed all owned material. Unknown residual files
         # remain for explicit recovery, never delete or inspect their contents.
         allowed={'managed-attempt.json','relay-attempt.json','relay-receipt.json',
-                 'relay-local-stopped.json'}
+                 'relay-local-stopped.json','relay-replacement-intent.json',
+                 'relay-replacement-receipt.json','relay-replacement-cancelled.json'}
         if any(path.name not in allowed for path in attempt.iterdir()):
             raise ValueError('managed Relay material absence unconfirmed')
         lease=None
+        if stopped['lease_id'] is None and any(os.path.lexists(attempt/name) for name in (
+                'relay-replacement-intent.json','relay-replacement-receipt.json','relay-replacement-cancelled.json')):
+            raise ValueError('Relay successor lacks known predecessor')
         if not stopped['reserve_started'] and os.path.lexists(attempt/'relay-receipt.json'):
             raise ValueError('unexpected reservation receipt')
         if stopped['reserve_started']:
@@ -640,6 +748,9 @@ def reconcile_stopped_managed_relay(root,base):
                         or lease.get('server_epoch')!=intent['server_epoch']):
                     raise ValueError('managed Relay retained receipt mismatch')
                 lease={k:lease[k] for k in fields}
+                if not _cancel_unissued_relay_successor(root,attempt,lease,intent['server_epoch'],
+                                                         intent['plan_digest'],fenced):
+                    return {'state':'WAITING_SERVER_RETIREMENT','remaining':1}
             elif fenced is not None:
                 # The v3 review / v2 reservation sequence is durable on the
                 # server. Cancellation consumes it before or after reserve.

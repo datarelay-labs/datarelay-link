@@ -531,6 +531,92 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
             with self.assertRaises(mgmt.MgmtAmbiguousWriteError):
                 mgmt.cancel_managed_web_relay_attempt(**options,expected_owner=owner)
 
+    def test_managed_replacement_client_binds_both_attempts_and_predecessor(self):
+        import drlink_mgmt_sync as mgmt
+        import time
+        owner='a'*32
+        attempt={'attempt_id':'b'*32,'sequence':2}
+        link={'predecessor_lease_id':'c'*32,'predecessor_scope_digest':'d'*64,
+              'predecessor_attempt':{'attempt_id':'e'*32,'sequence':1},'attempt':attempt}
+        options=dict(root=self.root,server_epoch='epoch',plan_digest='f'*64,
+                     managed_attempt=attempt,replacement=link)
+        lease={'lease_id':'1'*32,'owner_id':owner,'server_epoch':'epoch','scope_digest':'2'*64,
+               'state':'NOT_ACTIVE','expires_at':int(time.time())+3600,
+               'renew_until':int(time.time())+900,'replacement':link,
+               'control_endpoint':{'control_host':'control.example.com','control_port':443,
+                   'control_tls_name':'drlink-relay-'+'1'*32+'.control.example.com','review_digest':'3'*64}}
+        receipt={'protocol_version':3,'server_epoch':'epoch','plan_digest':'f'*64,
+                 'managed_attempt':attempt,'replacement':link,'owner_id':owner,'state':'CANCELLED',
+                 'activation':'NOT_ACTIVE','lease_id':None,'lease_retained':False}
+        with mock.patch.object(mgmt,'resolve_mgmt_base_url',return_value='https://control.example.com'), \
+                mock.patch.object(mgmt,'_agent_identity',return_value={'machine_id':owner}), \
+                mock.patch.object(mgmt,'_request_json',return_value=dict(lease,managed_attempt=attempt)) as req:
+            self.assertEqual(mgmt.request_private_web_relay_reservation(**options,renewable=True),lease)
+            self.assertEqual(req.call_args.args[2],{'protocol_version':4,'server_epoch':'epoch',
+                'plan_digest':'f'*64,'managed_attempt':attempt,'replacement':link})
+            for bad in ({**lease,'replacement':{**link,'predecessor_scope_digest':'0'*64}},
+                        {**lease,'lease_id':link['predecessor_lease_id']},
+                        {**lease,'scope_digest':link['predecessor_scope_digest']}):
+                req.return_value=dict(bad,managed_attempt=attempt)
+                with self.assertRaises(mgmt.MgmtAmbiguousWriteError):
+                    mgmt.request_private_web_relay_reservation(**options,renewable=True)
+            req.return_value=receipt
+            self.assertEqual(mgmt.cancel_managed_web_relay_attempt(**options,expected_owner=owner),receipt)
+            self.assertEqual(req.call_args.args[2]['protocol_version'],3)
+            req.return_value=dict(receipt,lease_id=link['predecessor_lease_id'],lease_retained=True)
+            with self.assertRaises(mgmt.MgmtAmbiguousWriteError):
+                mgmt.cancel_managed_web_relay_attempt(**options,expected_owner=owner)
+
+    def test_managed_successor_durable_intent_survives_lost_reservation(self):
+        import drlink_mgmt_sync as mgmt
+        import time
+        relay,agent,state,workspace=self._shared_fixture()
+        relay.managed=True
+        relay.renewable=True
+        relay.managed_attempt={'attempt_id':'a'*32,'sequence':1}
+        relay.reserve_started=True
+        relay.attempted=True
+        lease={'lease_id':'b'*32,'owner_id':'c'*32,'server_epoch':relay.epoch,
+               'scope_digest':'d'*64,'expires_at':int(time.time())+3600}
+        relay.lease=lease
+        review={'state':'RETIRE_REQUIRED','retained_lease':lease,'managed_lifecycle':True,
+                'server_epoch':relay.epoch,'plan_digest':relay.digest,'managed_next_sequence':2}
+        status={**lease,'ingress_state':'INGRESS_READY','authority_current':True}
+        def lost(**kwargs):
+            intent=lifecycle._managed_receipt(workspace/'relay-replacement-intent.json')
+            self.assertEqual(intent['replacement'],kwargs['replacement'])
+            self.assertEqual(intent['replacement']['predecessor_attempt'],relay.managed_attempt)
+            self.assertEqual(intent['replacement']['predecessor_lease_id'],lease['lease_id'])
+            raise OSError('lost reservation reply')
+        with mock.patch.object(lifecycle,'load_lifecycle_intent',return_value='running'), \
+                mock.patch.object(mgmt,'request_private_web_relay_lease_action',return_value=status), \
+                mock.patch.object(mgmt,'request_private_web_relay_review',return_value=review), \
+                mock.patch.object(mgmt,'request_private_web_relay_reservation',side_effect=lost) as reserve:
+            with self.assertRaises(OSError):
+                relay.reserve_successor()
+            self.assertFalse(relay.finished)
+            self.assertFalse((workspace/'relay-replacement-receipt.json').exists())
+            with self.assertRaisesRegex(ValueError,'successor unavailable'):
+                relay.reserve_successor()
+            reserve.assert_called_once()
+            agent.start.assert_not_called()
+            agent.stop.assert_not_called()
+        link=lifecycle._managed_receipt(workspace/'relay-replacement-intent.json')['replacement']
+        receipt={'protocol_version':3,'owner_id':lease['owner_id'],'server_epoch':relay.epoch,
+                 'plan_digest':relay.digest,'managed_attempt':link['attempt'],'replacement':link,
+                 'state':'CANCELLED','activation':'NOT_ACTIVE','lease_id':'e'*32,'lease_retained':True}
+        args=(self.root,workspace,lease,relay.epoch,relay.digest,relay.managed_attempt)
+        with mock.patch.object(mgmt,'cancel_managed_web_relay_attempt',return_value=receipt) as cancel:
+            self.assertFalse(lifecycle._cancel_unissued_relay_successor(*args))
+            self.assertFalse((workspace/'relay-replacement-cancelled.json').exists())
+            cancel.return_value={**receipt,'lease_retained':False}
+            self.assertTrue(lifecycle._cancel_unissued_relay_successor(*args))
+            self.assertTrue(lifecycle._cancel_unissued_relay_successor(*args))
+            self.assertEqual(cancel.call_count,2)
+            self.assertEqual(cancel.call_args.kwargs['replacement'],link)
+            self.assertEqual(cancel.call_args.kwargs['expected_owner'],lease['owner_id'])
+        agent.stop.assert_not_called()
+
     def test_installed_ingress_observation_does_not_cache_or_revive_stopped_attempt(self):
         import drlink_mgmt_sync as mgmt
         from drlink_frpc_supervisor import PrivateWebRelayAgent

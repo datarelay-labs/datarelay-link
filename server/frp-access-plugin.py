@@ -1559,15 +1559,37 @@ class PrivateWebRelaySupervisor:
                     return 200,frontend.review_authenticated_web_relay_plan(self._plane,
                         verifier,headers,raw,private_ports=private_ports,
                         available=shared_frontend is not None and not unavailable)
-                if path in ('/v1/web-relay/session','/v1/web-relay/material') and unavailable:
+                replacement=False
+                if path=='/v1/web-relay/session' and isinstance(raw,bytes) and len(raw)<=4096:
+                    import json
+                    request=json.loads(raw,object_pairs_hook=frontend._unique_json)
+                    replacement=isinstance(request,dict) and request.get('protocol_version')==4
+                if path in ('/v1/web-relay/session','/v1/web-relay/material') and unavailable and not replacement:
                     raise ValueError('shared relay frontend requires recovery')
                 if path=='/v1/web-relay/session':
+                    options={}
+                    if replacement:
+                        if (not installed or shared_frontend is None or shared_frontend.blocked
+                                or shared_frontend._web_stage is None
+                                or getattr(shared_frontend,'_web_successor',None) is not None
+                                or getattr(self,'_draining_ingress',None) is not None
+                                or self._ingress is None or self._ingress.direct):
+                            raise ValueError('managed replacement requires current installed Web owner')
+                        def owned_predecessor(owner,link):
+                            lane=self._lanes.get(link['predecessor_lease_id'])
+                            if (lane is None or lane['lease']['scope']['owner_id']!=owner
+                                    or not shared_frontend.contains(lane['lease'])
+                                    or lane['lease']['scope']['digest']!=link['predecessor_scope_digest']):
+                                raise ValueError('managed replacement predecessor unavailable')
+                            route=next(iter(lane['lease']['scope']['routes'].values()))
+                            return self._verified_public_web_lease(lane,route)
+                        options['owned_predecessor']=owned_predecessor
                     plan=frontend.plan_pending_web_ingress(self._plane)
                     from frp_control_locks import ExclusiveFileLock,lifecycle_lock_path
                     with ExclusiveFileLock(lifecycle_lock_path(self._plane.root),timeout=0):
                         _,reply=frontend.reserve_authenticated_web_relay_lease(self._plane,
                             verifier,headers,raw,plan=plan,private_ports=private_ports,
-                            shared_control=shared_frontend is not None)
+                            shared_control=shared_frontend is not None,**options)
                     return 200,reply
                 if path=='/v1/web-relay/material':
                     options=({'control_tls_name':'127.0.0.1','isolated_control':True}
@@ -2170,6 +2192,51 @@ class SharedRelayFrontendOwner:
                 raise ValueError("native relay shutdown incomplete; leases quarantined")
             return {"state":"RETIRE_REQUIRED","activation":"NOT_ACTIVE"}
 
+    def _release_unissued_web_replacements(self):
+        """Reclaim only never-issued linked candidates under exact current proof."""
+        import time
+        import frp_frontend as frontend
+        import drlink_mcp_tls as tls
+        supervisor=self.supervisor
+        if (self.blocked or self._web_stage is None
+                or getattr(self,"_web_successor",None) is not None
+                or getattr(supervisor,"_draining_ingress",None) is not None):
+            return 0
+        record=tls._read_private_relay_frontend_journal(self.generation.base)
+        if (record is None or record["resource_phase"]!="ACTIVE"
+                or record["candidate"]!=self.generation.path.read_bytes()
+                or record["current_reviews"]!=self.reviews):
+            return 0
+        receipt=self.generation.verified_generation
+        if receipt is None or receipt[0]!=record["candidate_sha256"]:
+            return 0
+        with supervisor._allocator.registry_lock():
+            records,_=frontend._web_relay_leases_locked(supervisor._plane)
+        def absent(lease):
+            lid=lease["lease_id"]
+            return ("replacement" in lease
+                    and not any(k in lease for k in ("material_receipt","runtime_claim","direct_ingress"))
+                    and lid not in supervisor._lanes
+                    and not any(key[0]==lid for key in supervisor._direct_ingress)
+                    and not any(r["lease_id"]==lid for r in self.reviews)
+                    and self.generation.verified_generation==receipt
+                    and self.generation.path.read_bytes()==record["candidate"]
+                    and supervisor._ingress is not None and supervisor._ingress.current())
+        released=0
+        for candidate in records.values():
+            if not absent(candidate) or (candidate["phase"]!="RETIRING"
+                    and time.time()<frontend.web_relay_operational_deadline(candidate)):
+                continue
+            try:
+                retired=frontend.retire_web_relay_lease(supervisor._plane,supervisor._allocator,
+                    candidate["lease_id"],expected_scope_digest=candidate["scope"]["digest"])
+                frontend.release_retired_web_relay_lease(supervisor._plane,supervisor._allocator,
+                    retired,supervisor_absence=absent)
+                released+=1
+            except ValueError:
+                continue
+        return released
+
     def _retire_unissued_reservations(self):
         """Reclaim only expired/revoked reservations that never issued material.
 
@@ -2309,6 +2376,7 @@ class SharedRelayFrontendOwner:
                 try:
                     if scheduler is not None:
                         result=self.recheck_web_ingress()
+                        self._release_unissued_web_replacements()
                         if getattr(self,"_web_predecessor",None) is not None:
                             result["predecessor"]="REAPED" if self.reap_web_predecessor() else "DRAINING"
                         return result
