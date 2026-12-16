@@ -3289,6 +3289,39 @@ def _store_private_relay_frontend_journal(base,record):
     _write_private_relay_frontend_file(path,raw)
 
 
+def _validate_web_worker_overlap(record):
+    receipt=record['worker_predecessor']
+    if (record['schema_version']!=3 or record['resource_phase'] not in ('APPLYING','ACTIVE')
+            or record['previous_web_review'] is not None or record['retired_web_reviews']
+            or not record['previous_reviews'] or record['previous_reviews']!=record['current_reviews']
+            or record['current_web_review'] is None
+            or not isinstance(receipt,dict) or set(receipt)!={
+                'boot_id','prior_sha256','candidate_sha256','workers','started_ns','deadline_ns'}
+            or receipt['prior_sha256']!=record['previous_sha256']
+            or receipt['candidate_sha256']!=record['candidate_sha256']
+            or receipt['prior_sha256']==receipt['candidate_sha256']
+            or not isinstance(receipt['boot_id'],str)
+            or not re.fullmatch(r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}',receipt['boot_id'])
+            or receipt['boot_id']=='00000000-0000-0000-0000-000000000000'
+            or record['resource_record'].get('boot_id',receipt['boot_id'])!=receipt['boot_id']
+            or type(receipt['started_ns']) is not int or type(receipt['deadline_ns']) is not int
+            or not 0<receipt['started_ns']<receipt['deadline_ns']
+            or not isinstance(receipt['workers'],list) or not 1<=len(receipt['workers'])<=256):
+        raise ValueError('invalid Web worker predecessor receipt')
+    from frp_frontend import remote_service_idle_timeout_seconds
+    duration,remainder=divmod(receipt['deadline_ns']-receipt['started_ns'],10**9)
+    if remainder:
+        raise ValueError('invalid Web worker drain duration')
+    remote_service_idle_timeout_seconds({'remote_service_idle_timeout_seconds':duration})
+    workers=receipt['workers']
+    if (any(not isinstance(w,list) or len(w)!=2 or type(w[0]) is not int or w[0]<=1
+            or not isinstance(w[1],str) or not re.fullmatch(r'[0-9]+',w[1])
+            for w in workers)
+            or len({w[0] for w in workers})!=len(workers) or workers!=sorted(workers)):
+        raise ValueError('invalid Web worker predecessor identity')
+    return receipt
+
+
 def _read_private_relay_frontend_journal(base):
     import base64
     from frp_frontend import _unique_json
@@ -3314,8 +3347,12 @@ def _read_private_relay_frontend_journal(base):
         fields|={'previous_web_review','current_web_review','retired_web_reviews'}
     if version==3:
         fields|={'resource_record','resource_phase','termination_identity'}
+        if 'worker_predecessor' in record:
+            fields.add('worker_predecessor')
     if version not in (1,2,3) or set(record)!=fields:
         raise ValueError('invalid private relay frontend recovery journal')
+    if 'worker_predecessor' in record:
+        _validate_web_worker_overlap(record)
     if version in (2,3):
         if version==3:
             snapshot=_validate_web_resource_record(base,record['resource_record'])
@@ -4138,7 +4175,7 @@ class NativeWebRouteProof:
                     or self.generation.base==Path('/') and not self.peer._installed_receipt_current()
                     or conn.getsockname()!=frontend.native_ingress_socket_path(self.peer.directory,route,
                         socket_generation=expected['web_review'].get('socket_generation'))
-                    or self.generation._workers()!=workers
+                    or self.generation._admission_workers()!=workers
                     or hashlib.sha256(self.generation.path.read_bytes()).hexdigest()!=expected['config_sha256']):
                 raise ValueError('web probe worker identity changed')
             conn.settimeout(self._budget())
@@ -4307,7 +4344,7 @@ class NativeWebRouteProof:
                     or not _installed_http_listener_owned(self.generation,
                         require_listener=any(r['public_scheme']=='http' for r in review['routes']))):
                 return False
-            workers=self.generation._workers()
+            workers=self.generation._admission_workers()
             if not workers or self.generation.previous_workers&workers:
                 return False
             routes={r['publication_id']:(r['owner_id'],r['proxy_name'],r['generation'],
@@ -4328,7 +4365,7 @@ class NativeWebRouteProof:
                     if not self._negative(review):
                         return False
             self._budget()
-            return (self.generation._workers()==workers
+            return (self.generation._admission_workers()==workers
                     and (self.generation.base!=Path('/') or self.peer._installed_receipt_current())
                     and hashlib.sha256(self.generation.path.read_bytes()).hexdigest()==self.peer.digest)
         except (OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError):
@@ -4764,7 +4801,8 @@ def _native_frontend_workers(pid,binary_identity,member=lambda pid: True):
             info=(proc/'exe').stat()
             start=process_start(child)
             if ((info.st_dev,info.st_ino)==binary_identity
-                    and title.startswith(b'nginx: worker process') and start and member(child)):
+                    and title in (b'nginx: worker process',b'nginx: worker process is shutting down')
+                    and start and member(child)):
                 workers.add((child,start))
             else:
                 raise ValueError('unrecognized native frontend child')
@@ -4812,6 +4850,7 @@ class NativeRelayFrontendGeneration:
         self.verify_routes=verify_routes
         self.timeout=timeout
         self.previous_workers=set()
+        self._worker_overlap=None
         self.reload_pending=False
         self.verified_generation=None
         self.verified_web_review=None
@@ -4835,6 +4874,96 @@ class NativeRelayFrontendGeneration:
         if not self._master_current():
             raise ValueError('native frontend master changed during worker observation')
         return workers
+
+    def _worker_title(self,worker):
+        from drlink_frpc_supervisor import process_start
+        pid,start=worker
+        if process_start(pid)!=start:
+            return None
+        try:
+            title=(Path('/proc')/str(pid)/'cmdline').read_bytes().split(b'\0',1)[0]
+        except FileNotFoundError:
+            return None
+        return title if process_start(pid)==start else None
+
+    def prepare_worker_overlap(self,journal,*,idle_seconds):
+        """Capture only a verified control predecessor, before changing bytes."""
+        from frp_frontend import remote_service_idle_timeout_seconds
+        if (self._worker_overlap is not None or self.reload_pending or self.previous_workers
+                or self.verified_web_review is not None or not self._master_current()):
+            raise ValueError('Web worker predecessor is not quiescent')
+        workers=self._workers()
+        if (not workers or self.verified_generation!=(journal['previous_sha256'],frozenset(workers))
+                or hashlib.sha256(self.path.read_bytes()).hexdigest()!=journal['previous_sha256']
+                or any(self._worker_title(w)!=b'nginx: worker process' for w in workers)):
+            raise ValueError('Web worker predecessor ownership changed')
+        idle=remote_service_idle_timeout_seconds({'remote_service_idle_timeout_seconds':idle_seconds})
+        now=time.monotonic_ns()
+        receipt={'boot_id':_native_boot_id(),'prior_sha256':journal['previous_sha256'],
+            'candidate_sha256':journal['candidate_sha256'],'workers':[list(w) for w in sorted(workers)],
+            'started_ns':now,'deadline_ns':now+idle*10**9}
+        _validate_web_worker_overlap({**journal,'worker_predecessor':receipt})
+        return receipt
+
+    def _arm_worker_overlap(self,receipt):
+        from copy import deepcopy
+        journal=_read_private_relay_frontend_journal(self.base)
+        workers={tuple(w) for w in receipt['workers']}
+        if (journal is None or journal.get('worker_predecessor')!=receipt
+                or journal['resource_phase']!='APPLYING'
+                or receipt['boot_id']!=_native_boot_id()
+                or self.verified_generation!=(receipt['prior_sha256'],frozenset(workers))
+                or self._workers()!=workers or self.previous_workers or self.reload_pending
+                or hashlib.sha256(self.path.read_bytes()).hexdigest()!=receipt['prior_sha256']):
+            raise ValueError('durable Web worker overlap authority changed')
+        self._worker_overlap=deepcopy(receipt)
+
+    def _admission_workers(self):
+        """Current cohort only; unknown, unretired or expired old workers fail closed.
+
+        A fresh/cold owner has no armed overlap and cannot inherit an old
+        runtime admission receipt from disk. Strict retirement uses _workers.
+        """
+        from drlink_frpc_supervisor import process_start
+        workers=self._workers()
+        receipt=getattr(self,'_worker_overlap',None)
+        if receipt is None:
+            return workers
+        journal=_read_private_relay_frontend_journal(self.base)
+        if (journal is None or journal.get('worker_predecessor')!=receipt
+                or journal['resource_phase'] not in ('APPLYING','ACTIVE')
+                or receipt['boot_id']!=_native_boot_id()
+                or hashlib.sha256(self.path.read_bytes()).hexdigest()!=receipt['candidate_sha256']):
+            raise ValueError('Web worker overlap authority changed')
+        predecessor={tuple(w) for w in receipt['workers']}
+        # A normal old-worker exit may race procfs observation. Retry only
+        # the bounded read; never accept a live predecessor missing from
+        # the owned master, or a changed current cohort.
+        for _ in range(3):
+            live={w for w in predecessor if process_start(w[0])==w[1]}
+            if live!=workers&predecessor:
+                latest=self._workers()
+                if latest==workers:
+                    raise ValueError('Web predecessor worker membership changed')
+                workers=latest
+                continue
+            if live and (time.monotonic_ns()>=receipt['deadline_ns']
+                    or any(self._worker_title(w)!=b'nginx: worker process is shutting down' for w in live)):
+                latest=self._workers()
+                if latest==workers:
+                    return set()
+                workers=latest
+                continue
+            current=workers-predecessor
+            if any(self._worker_title(w)!=b'nginx: worker process' for w in current):
+                return set()
+            latest=self._workers()
+            if latest==workers and self._master_current():
+                return current
+            if latest-predecessor!=current:
+                return set()
+            workers=latest
+        return set()
 
     def _source_topology(self):
         import pwd
@@ -4915,7 +5044,7 @@ class NativeRelayFrontendGeneration:
                             found.add(target)
                 if found!=targets or process_start(pid)!=start:
                     return False
-            return (self._workers()==workers
+            return (self._admission_workers()==workers
                     and self._source_topology()==(directory,uid,identity))
         except (OSError,ValueError,KeyError,TypeError,IndexError):
             return False
@@ -4925,6 +5054,22 @@ class NativeRelayFrontendGeneration:
         workers=self._workers()
         if not workers:
             raise ValueError('native frontend has no verified prior workers')
+        overlap=getattr(self,'_worker_overlap',None)
+        if overlap is not None:
+            journal=_read_private_relay_frontend_journal(self.base)
+            if (journal is not None and journal['schema_version']==3
+                    and journal['resource_phase']=='RETIRING'
+                    and journal['resource_record']['candidate_sha256']==overlap['candidate_sha256']
+                    and self.path.read_bytes()==journal['candidate']):
+                # Compensation/retirement must still wait for *all* prior
+                # workers, including draining ones, and prove route absence.
+                self._worker_overlap=None
+            elif (journal is None or journal.get('worker_predecessor')!=overlap
+                    or journal['resource_phase']!='APPLYING'
+                    or self.path.read_bytes()!=journal['candidate']
+                    or self.reload_pending or self.previous_workers
+                    or workers!={tuple(w) for w in overlap['workers']}):
+                raise ValueError('Web worker overlap cannot be replayed')
         self.previous_workers.update(workers)
         self.verified_generation=None
         self.verified_web_review=None
@@ -4989,7 +5134,10 @@ class NativeRelayFrontendGeneration:
             while time.monotonic()<deadline:
                 if hashlib.sha256(self.path.read_bytes()).hexdigest()!=expected['config_sha256']:
                     return False
-                workers=self._workers()
+                overlap=getattr(self,'_worker_overlap',None)
+                if overlap is not None and (web is None or expected.get('retired_web_reviews')):
+                    return False
+                workers=self._admission_workers()
                 identity=(expected['config_sha256'],frozenset(workers))
                 # A same-generation recheck must not briefly invalidate the
                 # already verified ingress scheduler. New or changed workers
@@ -4999,14 +5147,20 @@ class NativeRelayFrontendGeneration:
                     self.verified_web_review=None
                     self.verified_web_peer=None
                 retired=not any(process_start(pid)==start for pid,start in self.previous_workers)
-                if workers and (not self.reload_pending or retired and not workers&self.previous_workers):
+                if workers and (not self.reload_pending or (retired or overlap is not None)
+                                and not workers&self.previous_workers):
                     if (self._source_boundary_current(workers,expected)
                             and self._verify_route_behavior(expected,deadline=deadline) is True
                             and self._source_boundary_current(workers,expected)
-                            and self._workers()==workers
+                            and self._admission_workers()==workers
                             and hashlib.sha256(self.path.read_bytes()).hexdigest()==expected['config_sha256']
                             and time.monotonic()<=deadline):
-                        self.previous_workers.clear()
+                        if retired:
+                            self.previous_workers.clear()
+                            # A completed drain cannot re-enter the overlap.
+                            # Return to the ordinary exact-cohort fast path;
+                            # the durable receipt remains recovery evidence.
+                            self._worker_overlap=None
                         self.reload_pending=False
                         from copy import deepcopy
                         self.verified_web_review=deepcopy(web)
@@ -5812,8 +5966,15 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
             journal.update(schema_version=3,resource_record=resources,
                            resource_phase='APPLYING',termination_identity=None)
         _require_installed_web_transaction(installed,resources=resources,stage=web_resources)
+        if (resources is not None and type(generation) in (
+                NativeRelayFrontendGeneration,NativeInstalledRelayFrontendGeneration)
+                and previous==current and previous and web_input['plan'].get('topology',{}).get('idle_timeout_seconds') is not None):
+            journal['worker_predecessor']=generation.prepare_worker_overlap(journal,
+                idle_seconds=web_input['plan']['topology']['idle_timeout_seconds'])
         _store_private_relay_frontend_journal(base,journal)
         try:
+            if 'worker_predecessor' in journal:
+                generation._arm_worker_overlap(journal['worker_predecessor'])
             _require_installed_web_transaction(installed,journal,resources,stage=web_resources)
             if installed is not None and path.read_bytes()!=old:
                 raise ValueError('installed frontend changed after journal commit')
@@ -5826,7 +5987,7 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                 # verify_exact established worker ownership of this exact
                 # termination listener. Persist its filesystem receipt.
                 info=termination.lstat()
-                workers=generation._workers()
+                workers=generation._admission_workers()
                 if (generation.verified_generation!=(resources['candidate_sha256'],frozenset(workers))
                         or not stat.S_ISSOCK(info.st_mode)
                         or not generation._source_boundary_current(workers,
@@ -5843,7 +6004,7 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                 # owner, while still holding the lifecycle transaction lock.
                 web_resources.assert_record_current()
                 expected_record={**journal,'previous':old,'candidate':candidate}
-                workers=generation._workers()
+                workers=generation._admission_workers()
                 if (not workers or generation.reload_pending
                         or generation.verified_generation!=(resources['candidate_sha256'],frozenset(workers))
                         or generation.verified_web_review!=web
@@ -5870,6 +6031,7 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                     # original resource snapshot across journal rewrites.
                     web_resources.close_untransferred()
                     generation.web_probe=None
+                    journal.pop('worker_predecessor',None)
                     journal.update(previous=base64.b64encode(observed).decode('ascii'),
                         candidate=base64.b64encode(old).decode('ascii'),
                         previous_sha256=hashlib.sha256(observed).hexdigest(),

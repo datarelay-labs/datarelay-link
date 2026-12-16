@@ -1888,6 +1888,167 @@ class HsiServiceHostnames(unittest.TestCase):
         stage.transfer(stage.peer)
         self.assertTrue(stage.transferred)
 
+    def test_native_web_activation_verifies_new_workers_while_exact_predecessor_drains(self):
+        import base64
+        import hashlib
+        import signal
+        import socket
+        import struct
+        import time
+        from copy import deepcopy
+        from types import SimpleNamespace
+        tls=drlink_mcp_tls
+        root=Path(self.tmp).resolve()
+        path=root/"etc/drlink/frontend.conf"
+        owner="a"*32
+        review={"lease_id":"c"*32,"owner_id":owner,"server_epoch":"epoch"}
+        original=tls._PRIVATE_RELAY_FRONTEND_MARKER+tls._relay_frontend_review_digest([review]).encode()+b"\nprior"
+        path.write_bytes(original)
+        route=dict(id="pub",owner_id=owner,hostname="portal.example.com",
+            proxy_name="proxy",generation=1,selector_digest="b"*64,state="REVIEWED_INTENT",
+            blockers=[],application="http",public_scheme="http",tls_mode=None)
+        plan=dict(schema_version=1,activation="NOT_ACTIVE",transport="LOOPBACK_QUALIFICATION_ONLY",
+            server_epoch="epoch",topology={"idle_timeout_seconds":60},routes=[route])
+        plan["digest"]=frp_frontend._web_ingress_digest(plan)
+        bindings={"pub":dict(owner_id=owner,generation=1,proxy_name="proxy",
+            selector_digest="b"*64,address="127.0.0.1",port=18001)}
+        web=dict(plan=plan,relay_bindings=bindings,certificate_files={},origin_trust_files={},
+            http_port=18480,ipv6=False,socket_generation="e"*32)
+        generation=object.__new__(tls.NativeRelayFrontendGeneration)
+        generation.base=root
+        generation.path=path
+        generation.pidfd=42
+        generation._initialize_generation_state(object.__new__(tls.NativeRelayRouteProof),0.2)
+        old=(111,"10")
+        new=(222,"20")
+        cohort={old}
+        titles={old:b"nginx: worker process",new:b"nginx: worker process"}
+        starts={111:"10"}
+        generation._workers=lambda:set(cohort)
+        generation._master_current=lambda:True
+        generation._worker_title=lambda w:titles.get(w)
+        generation._source_boundary_current=mock.Mock(return_value=True)
+        directory=root/"web-sockets"
+        material=root/"shared-web-test"
+        directory.mkdir(mode=0o700)
+        material.mkdir(mode=0o700)
+        with mock.patch.object(tls,"_render_current_frontend_config",return_value=("candidate frontend",443)), \
+                mock.patch.object(tls,"_validate_frontend_candidate"), \
+                mock.patch("drlink_frpc_supervisor.process_start",side_effect=lambda pid:starts.get(pid,"")), \
+                mock.patch.object(signal,"pidfd_send_signal",create=True) as send:
+            candidate,port=tls.render_reviewed_relay_generation(root,[review],web)
+            digest=hashlib.sha256(candidate).hexdigest()
+            resource=dict(schema_version=1,transaction_id="e"*32,plan_digest=plan["digest"],
+                prior_sha256=hashlib.sha256(original).hexdigest(),candidate_sha256=digest,phase="STAGED",
+                directory=str(directory),directory_identity=[1,2],material_dir=str(material),
+                material_identity=[1,3],worker_uid=1000,files={},sockets={
+                    frp_frontend.native_ingress_socket_path(directory,{"publication_id":"pub"},
+                        socket_generation="e"*32):[1,4]},pending=None,socket_generation="e"*32)
+            stage=object.__new__(frp_frontend.NativeWebIngressResources)
+            stage.root=root
+            stage.transferred=False
+            stage.record_digest=tls._store_web_resource_record(root,resource,previous_digest=None)
+            stage.assert_record_current=mock.Mock()
+            stage.peer=SimpleNamespace(generation=generation,digest=digest)
+            probe=object.__new__(tls.NativeWebRouteProof)
+            probe.peer=stage.peer
+            probe.used=False
+            probe.sources=["192.168.1.2"]
+            probe.destinations={}
+            probe.port=port
+            generation.web_probe=probe
+            def prove(expected,deadline=None):
+                if expected.get("web_review") is not None:
+                    self.assertEqual(generation._admission_workers(),{new})
+                    generation.verified_web_peer=stage.peer
+                return True
+            generation._verify_route_behavior=prove
+            def reload(fd,sig):
+                self.assertEqual((fd,sig),(42,signal.SIGHUP))
+                journal=tls._read_private_relay_frontend_journal(root)
+                self.assertEqual(journal["resource_phase"],"APPLYING")
+                self.assertEqual(journal["worker_predecessor"]["workers"],[[111,"10"]])
+                cohort.add(new)
+                starts[222]="20"
+                # Until the old worker is actually draining, no new
+                # worker admission can be proven.
+                self.assertEqual(generation._admission_workers(),set())
+                titles[old]=b"nginx: worker process is shutting down"
+            send.side_effect=reload
+            result=tls.transition_private_relay_frontend(root,
+                expected_sha256=resource["prior_sha256"],previous_reviews=[review],current_reviews=[review],
+                review_current=lambda:[review],reload_exact=generation.reload_exact,
+                verify_exact=generation.verify_exact,reviewed_web_ingress=web,
+                web_review_current=lambda:deepcopy(web),web_resources=stage)
+            self.assertEqual(result["activation"],"NOT_ACTIVE")
+            journal=tls._read_private_relay_frontend_journal(root)
+            self.assertEqual(journal["resource_phase"],"ACTIVE")
+            self.assertEqual(generation.verified_generation,(digest,frozenset({new})))
+            self.assertEqual(generation.previous_workers,{old})
+            self.assertEqual(generation._workers(),{old,new})
+            self.assertEqual(generation._admission_workers(),{new})
+            # Peer verification must reject a draining predecessor even
+            # if it still has the expected OS UID and a live socket.
+            peer=object.__new__(frp_frontend.NativeWebIngressFrontendPeer)
+            peer.generation=generation
+            peer.digest=digest
+            peer.directory=directory
+            peer.socket_generation="e"*32
+            peer.uid=1000
+            peer.current=mock.Mock(return_value=True)
+            peer._route_listener_current=mock.Mock(return_value=True)
+            route={"publication_id":"pub"}
+            conn=mock.Mock(family=socket.AF_UNIX)
+            conn.getsockname.return_value=next(iter(resource["sockets"]))
+            conn.getsockopt.return_value=struct.pack("3i",old[0],1000,1000)
+            with self.assertRaisesRegex(ValueError,"not owned frontend worker"):
+                peer.receipt(conn,route)
+            conn.getsockopt.return_value=struct.pack("3i",new[0],1000,1000)
+            self.assertEqual(peer.receipt(conn,route),(new[0],1000,new[1]))
+            # An unrelated/shutdown worker cannot enter the current cohort.
+            titles[new]=b"nginx: worker process is shutting down"
+            self.assertEqual(generation._admission_workers(),set())
+            titles[new]=b"nginx: worker process"
+            with mock.patch.object(tls.time,"monotonic_ns",return_value=journal["worker_predecessor"]["deadline_ns"]):
+                self.assertEqual(generation._admission_workers(),set())
+            # Expiry cannot manufacture retirement. A disappeared exact
+            # predecessor (including PID reuse) restores only current proof.
+            cohort.remove(old)
+            with self.assertRaisesRegex(ValueError,"membership changed"):
+                generation._admission_workers()
+            starts[111]="11"
+            self.assertEqual(generation._admission_workers(),{new})
+            expected=tls._expected_relay_generation(candidate,[review],journal["current_web_review"])
+            # Tampering with the durable cohort is not a new authorization.
+            disk={**journal,"previous":base64.b64encode(original).decode(),
+                "candidate":base64.b64encode(candidate).decode()}
+            altered=deepcopy(disk)
+            altered["worker_predecessor"]["workers"]=[[333,"30"]]
+            tls._store_private_relay_frontend_journal(root,altered)
+            with self.assertRaisesRegex(ValueError,"overlap authority changed"):
+                generation._admission_workers()
+            tls._store_private_relay_frontend_journal(root,disk)
+            self.assertTrue(generation.verify_exact(expected))
+            self.assertEqual(generation.previous_workers,set())
+            self.assertIsNone(generation._worker_overlap)
+            # A cold owner must not inherit the active receipt.
+            cold=object.__new__(tls.NativeRelayFrontendGeneration)
+            cold._initialize_generation_state(mock.Mock(),1)
+            self.assertIsNone(cold._worker_overlap)
+            # A later clean retirement reverts to the strict all-worker fence.
+            generation._worker_overlap=journal["worker_predecessor"]
+            send.side_effect=None
+            with self.assertRaisesRegex(ValueError,"cannot be replayed"):
+                generation.reload_exact()
+            retirement=tls._plan_installed_reboot_web_retirement(candidate,b"clean",journal,
+                journal["resource_record"])
+            tls._store_private_relay_frontend_journal(root,retirement)
+            path.write_bytes(b"clean")
+            generation.reload_exact()
+            self.assertIsNone(generation._worker_overlap)
+            self.assertEqual(generation.previous_workers,{new})
+            self.assertTrue(generation.reload_pending)
+
     def test_bound_web_journal_keeps_original_resource_identity_through_retirement(self):
         self._assert_bound_web_journal_identity(None)
 

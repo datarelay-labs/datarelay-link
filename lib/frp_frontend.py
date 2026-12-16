@@ -3681,7 +3681,7 @@ class NativeWebIngressFrontendPeer:
                 and (info.st_dev,info.st_ino)==self.identity
                 and info.st_uid==self.uid and stat.S_IMODE(info.st_mode)==0o700
                 and not self.generation.reload_pending
-                and self.generation.verified_generation==(self.digest,frozenset(self.generation._workers()))
+                and self.generation.verified_generation==(self.digest,frozenset(self.generation._admission_workers()))
                 and hashlib.sha256(self.generation.path.read_bytes()).hexdigest()==self.digest)
 
     def receipt(self,connection,route):
@@ -3693,7 +3693,10 @@ class NativeWebIngressFrontendPeer:
             raise ValueError('native ingress peer route mismatch')
         pid,uid,_=struct.unpack('3i',connection.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
         start=process_start(pid)
-        if uid!=self.uid or not start or (pid,start) not in self.generation._workers():
+        workers=frozenset(self.generation._admission_workers())
+        if (uid!=self.uid or not start or (pid,start) not in workers
+                or self.generation.verified_generation!=(self.digest,workers)
+                or process_start(pid)!=start):
             raise ValueError('native ingress peer is not owned frontend worker')
         return pid,uid,start
 
