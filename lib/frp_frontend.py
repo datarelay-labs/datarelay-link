@@ -1310,7 +1310,8 @@ def _web_relay_predecessor_matches(lease,receipt):
             and lease['scope']['digest']==receipt['predecessor_scope_digest']
             and 'renew_until' in lease and 'runtime_claim' in lease
             and 'control_review' in lease.get('material_receipt',{})
-            and 'replacement' not in lease)
+            and ('replacement' not in lease or 'promotion_anchor' in lease)
+            and ('promotion_anchor' not in lease or lease['replacement']['attempt']==receipt['predecessor_attempt']))
 
 
 def _web_relay_same_replacement_scope(prior,candidate):
@@ -1533,12 +1534,57 @@ def commit_web_relay_promotion(plane,allocator,predecessor,candidate,*,generatio
             'Committed exact serving lease selection; predecessor drain only',writer)
 
 
+def _validate_web_relay_promotion_anchor(lease):
+    """Bounded receipt of the exact predecessor's completed retirement.
+
+    Preserve the signed replacement link and original promotion evidence.
+    Do not recursively embed old leases or retain old port reservations.
+    """
+    anchor=lease['promotion_anchor']
+    link=_validate_web_relay_replacement(lease.get('replacement'))
+    intent=_validate_web_relay_promotion_intent_shape(lease.get('promotion_intent'))
+    commit=_validate_web_relay_promotion_commit(lease.get('promotion_commit'),intent)
+    if (not isinstance(anchor,dict) or set(anchor)!={
+            'schema_version','predecessor_material','predecessor_retirement','commit_digest','digest'}
+            or type(anchor['schema_version']) is not int or anchor['schema_version']!=1
+            or anchor['digest']!=_web_ingress_digest({k:v for k,v in anchor.items() if k!='digest'})
+            or anchor['commit_digest']!=_web_ingress_digest(commit)
+            or 'runtime_claim' not in lease or 'material_receipt' not in lease
+            or intent['candidate_claim_id']!=lease['runtime_claim']['claim_id']
+            or intent['candidate_material_digest']!=_web_ingress_digest(lease['material_receipt'])):
+        raise ValueError('invalid durable relay promotion anchor')
+    material=anchor['predecessor_material']
+    if (not isinstance(material,dict) or set(material)!={
+            'csr_sha256','agent_certificate_sha256','server_certificate_sha256','issued_at','control_review'}
+            or _web_ingress_digest(material)!=intent['predecessor_material_digest']):
+        raise ValueError('invalid durable relay predecessor material binding')
+    prior=material['control_review']
+    retired=anchor['predecessor_retirement']
+    current=lease['material_receipt']['control_review']
+    if (not isinstance(prior,dict) or not isinstance(retired,dict)
+            or set(retired)!={'claim_id','scope_digest','material_digest','direct_digest','retired_at'}
+            or retired['claim_id']!=intent['predecessor_claim_id']
+            or retired['scope_digest']!=link['predecessor_scope_digest']
+            or retired['material_digest']!=intent['predecessor_material_digest']
+            or retired['direct_digest']!=_web_ingress_digest({})
+            or type(retired['retired_at']) is not int or retired['retired_at']<lease['created_at']
+            or prior.get('lease_id')!=link['predecessor_lease_id']
+            or prior.get('scope_digest')!=link['predecessor_scope_digest']
+            or any(prior.get(k)!=current[k] for k in ('owner_id','server_epoch','control_host','control_port'))
+            or prior.get('private_port')==current['private_port']
+            or 'replacement' in prior and prior['replacement']['attempt']!=link['predecessor_attempt']):
+        raise ValueError('invalid durable relay predecessor retirement binding')
+    validate_web_relay_control_routes([prior],public_host=current['control_host'],
+        frontend_port=current['control_port'],retained_replacement=prior.get('replacement'))
+    return anchor
+
+
 def _web_relay_role(records,lease):
+    if any(r.get('replacement',{}).get('predecessor_lease_id')==lease['lease_id']
+           and 'promotion_commit' in r and 'promotion_anchor' not in r for r in records.values()):
+        return 'DRAINING'
     if 'replacement' in lease:
         return 'SERVING' if 'promotion_commit' in lease else 'PREPARING'
-    if any(r.get('replacement',{}).get('predecessor_lease_id')==lease['lease_id']
-           and 'promotion_commit' in r for r in records.values()):
-        return 'DRAINING'
     return 'SERVING'
 
 
@@ -1561,7 +1607,7 @@ def _web_relay_leases_locked(plane):
                                   (_WEB_RELAY_LEASE_PREFIX+'*',)):
         lease=json.loads(row['value'],object_pairs_hook=_unique_json)
         fields={'schema_version','lease_id','phase','scope','created_at','expires_at'}
-        if (not isinstance(lease,dict) or set(lease)-{'material_receipt','runtime_claim','direct_ingress','retirement_receipt','renew_until','replacement','promotion_intent','promotion_commit'}!=fields
+        if (not isinstance(lease,dict) or set(lease)-{'material_receipt','runtime_claim','direct_ingress','retirement_receipt','renew_until','replacement','promotion_intent','promotion_commit','promotion_anchor'}!=fields
                 or type(lease['schema_version']) is not int or lease['schema_version']!=1
                 or not isinstance(lease['lease_id'],str)
                 or not re.fullmatch(r'[0-9a-f]{32}',lease['lease_id'])
@@ -1622,6 +1668,8 @@ def _web_relay_leases_locked(plane):
             if 'promotion_intent' not in lease:
                 raise ValueError('relay promotion commit requires exact intent')
             _validate_web_relay_promotion_commit(lease['promotion_commit'],lease['promotion_intent'])
+        if 'promotion_anchor' in lease:
+            _validate_web_relay_promotion_anchor(lease)
         scope=lease['scope']
         ports=_web_relay_lease_ports(lease)
         owner=scope.get('owner_id')
@@ -1631,10 +1679,25 @@ def _web_relay_leases_locked(plane):
         used.update(ports)
         records[lease['lease_id']]=lease
     for owner,owned in owners.items():
-        candidates=[r for r in owned if 'replacement' in r]
+        candidates=[r for r in owned if 'replacement' in r and 'promotion_anchor' not in r]
+        if any(r['replacement']['predecessor_lease_id'] in records for r in owned
+                if 'promotion_anchor' in r):
+            raise ValueError('released relay predecessor remains reserved')
         if not candidates:
             if len(owned)!=1:
                 raise ValueError('conflicting durable web relay lease; refuse allocation')
+            anchor=owned[0]
+            if 'promotion_anchor' in anchor:
+                head=_managed_relay_head(plane,owner,anchor['scope']['server_epoch'])
+                if (head is None or head['owner_binding']!=anchor['scope']['enrollment_binding']
+                        or head['plan_digest']!=anchor['scope']['plan_digest']
+                        or not (head['lease_id']==anchor['lease_id']
+                            and head.get('replacement')==anchor['replacement']
+                            and (head['state']=='RESERVED' or anchor['phase']=='RETIRING')
+                            or head['state']=='CANCELLED' and head['lease_id'] not in records
+                            and head.get('replacement') is not None
+                            and _web_relay_predecessor_matches(anchor,head['replacement']))):
+                    raise ValueError('retained relay promotion anchor head changed')
             continue
         if len(owned)!=2 or len(candidates)!=1:
             raise ValueError('invalid retained relay replacement pair')
@@ -1864,7 +1927,9 @@ def _managed_replacement_anchor(plane,auth,plan,records,head,prior,attempt):
             or head['plan_digest']!=plan['digest']
             or attempt['sequence']!=_managed_relay_next(head)):
         raise ValueError('managed replacement predecessor changed')
-    if head['state']=='RESERVED' and head['lease_id']==prior['lease_id'] and 'replacement' not in head:
+    if (head['state']=='RESERVED' and head['lease_id']==prior['lease_id']
+            and head.get('replacement')==prior.get('replacement')
+            and ('replacement' not in prior or 'promotion_anchor' in prior)):
         prior_attempt=head['attempt']
     elif (head['state']=='CANCELLED' and head.get('replacement') is not None
             and head['lease_id'] not in records
@@ -2655,10 +2720,8 @@ def release_retired_web_relay_lease(plane,allocator,lease,*,supervisor_absence):
             if not all(_web_relay_port_unoccupied(p) for p in _web_relay_lease_ports(current)):
                 raise ValueError('retired relay ports remain occupied')
             if 'replacement' in current:
-                if 'promotion_commit' in current:
-                    # Until independent old-control retirement is implemented,
-                    # never remove a committed successor and thereby restore
-                    # predecessor admission. Whole-pair quarantine is safe.
+                if 'promotion_commit' in current and 'promotion_anchor' not in current:
+                    # Whole-pair quarantine cannot restore prior admission.
                     prior=records.get(current['replacement']['predecessor_lease_id'])
                     if prior is None or prior['phase']!='RETIRING':
                         raise ValueError('promoted relay pair requires predecessor quarantine')
@@ -2666,15 +2729,75 @@ def release_retired_web_relay_lease(plane,allocator,lease,*,supervisor_absence):
                 # permanently while retaining the predecessor anchor.
                 head=_managed_relay_head(plane,current['scope']['owner_id'],
                                          current['scope']['server_epoch'])
-                if (head is None or head['lease_id']!=current['lease_id']
-                        or head.get('replacement')!=current['replacement']):
+                if head is None:
                     raise ValueError('relay replacement release head changed')
-                _managed_relay_store_head(plane,current['scope']['owner_id'],
-                                          {**head,'state':'CANCELLED'})
+                if head['lease_id']==current['lease_id'] and head.get('replacement')==current['replacement']:
+                    _managed_relay_store_head(plane,current['scope']['owner_id'],
+                                              {**head,'state':'CANCELLED'})
+                elif not ('promotion_anchor' in current and head['state']=='CANCELLED'
+                        and head['lease_id'] not in records and head.get('replacement') is not None
+                        and _web_relay_predecessor_matches(current,head['replacement'])):
+                    raise ValueError('relay replacement release head changed')
             plane.conn.execute("DELETE FROM system_meta WHERE key=?",
                                (_WEB_RELAY_LEASE_PREFIX+current['lease_id'],))
             return {'lease_id':current['lease_id'],'state':'RELEASED'}
         return plane.operate('web-relay-release','Released retired private relay ports',writer)
+
+
+def release_promoted_web_relay_predecessor(plane,allocator,predecessor,successor,*,supervisor_absence):
+    """Atomic exact predecessor release and successor anchor persistence.
+
+    Only the existing lifecycle owner may supply the combined absence proof:
+    removed SNI, all old cohorts/resources, exact local runtime retirement.
+    This writer is not a dispatch operation or an alternative to that proof.
+    The live successor's immutable signed material is never rewritten.
+    """
+    from copy import deepcopy
+    import drlink_mgmt_sync as mgmt
+    if plane.conn.in_transaction or not callable(supervisor_absence):
+        raise ValueError('promoted predecessor release requires supervised teardown')
+    with allocator.registry_lock():
+        state=allocator.load_registry()
+        def writer():
+            records,_=_web_relay_leases_locked(plane)
+            prior=records.get(predecessor['lease_id'])
+            current=records.get(successor['lease_id'])
+            if (prior!=predecessor or prior['phase']!='RETIRING'
+                    or 'retirement_receipt' not in prior
+                    or not _web_relay_runtime_same(current,successor)
+                    or 'promotion_commit' not in current or 'promotion_anchor' in current
+                    or _web_relay_role(records,prior)!='DRAINING'
+                    or _web_relay_role(records,current)!='SERVING'
+                    or not _web_relay_predecessor_matches(prior,current['replacement'])):
+                raise ValueError('promoted predecessor release pair changed')
+            owner=current['scope']['owner_id']
+            auth=mgmt.MgmtAuthContext(owner,state['clients'][owner],'',0,allocator=allocator)
+            _review_current_web_relay_scope_locked(plane,auth,current,state)
+            intent=_validate_web_relay_promotion_intent(current['promotion_intent'],prior,current)
+            _validate_web_relay_promotion_commit(current['promotion_commit'],intent)
+            if supervisor_absence(prior,current) is not True:
+                raise ValueError('promoted predecessor teardown is not confirmed')
+            if not all(_web_relay_port_unoccupied(p) for p in _web_relay_lease_ports(prior)):
+                raise ValueError('promoted predecessor ports remain occupied')
+            anchor={'schema_version':1,
+                'predecessor_material':deepcopy(prior['material_receipt']),
+                'predecessor_retirement':deepcopy(prior['retirement_receipt']),
+                'commit_digest':_web_ingress_digest(current['promotion_commit'])}
+            anchor['digest']=_web_ingress_digest(anchor)
+            updated={**current,'promotion_anchor':anchor}
+            _validate_web_relay_promotion_anchor(updated)
+            _web_relay_store_lease(plane,updated)
+            plane.conn.execute("DELETE FROM system_meta WHERE key=?",
+                               (_WEB_RELAY_LEASE_PREFIX+prior['lease_id'],))
+            # Re-read within the transaction: no dangling pair or high-water
+            # change is allowed to become visible on commit.
+            retained,_=_web_relay_leases_locked(plane)
+            if (prior['lease_id'] in retained or retained.get(updated['lease_id'])!=updated
+                    or _web_relay_retained_owner(retained,owner)!=updated):
+                raise ValueError('promoted predecessor release unconfirmed')
+            return updated
+        return plane.operate('web-relay-promoted-predecessor-release',
+            'Released exact retired predecessor and retained serving anchor',writer)
 
 
 def recover_web_relay_leases(plane,allocator):

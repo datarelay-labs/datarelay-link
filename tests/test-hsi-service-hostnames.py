@@ -844,7 +844,10 @@ class HsiServiceHostnames(unittest.TestCase):
     def test_native_replacement_ledger_commits_only_after_exact_active_proof(self):
         self._exercise_native_replacement(commit=True)
 
-    def _exercise_native_replacement(self,*,commit):
+    def test_native_promoted_anchor_releases_old_ports_and_allows_next_attempt(self):
+        self._exercise_native_replacement(commit=True,anchor=True)
+
+    def _exercise_native_replacement(self,*,commit,anchor=False):
         import importlib.util
         import secrets
         import time
@@ -1191,6 +1194,100 @@ class HsiServiceHostnames(unittest.TestCase):
                         ledger()
                     self.plane.operate("fixture","Restore promotion commit",
                         lambda:f._web_relay_store_lease(self.plane,committed))
+                    if anchor:
+                        old["draining_only"]=True
+                        new["lease"]=committed
+                        new["preparation_only"]=False
+                        deadline=time.monotonic()+5
+                        while supervisor.stop(old_lease["lease_id"])["state"]=="DRAINING" and time.monotonic()<deadline:
+                            time.sleep(.01)
+                        self.assertIsNotNone(old["process"].poll())
+                        self.assertIsNone(new["process"].poll())
+                        retired=supervisor.persist_local_retirement(old["lease"])
+                        self.assertTrue(supervisor._local_retirement_complete(retired))
+                        snapshot=ledger()
+                        def release(proof):
+                            return f.release_promoted_web_relay_predecessor(self.plane,allocator,
+                                retired,committed,supervisor_absence=proof)
+                        def absent(prior,current):
+                            return (prior==retired and current==committed
+                                    and supervisor._local_retirement_complete(prior))
+                        # Native frontend negative proof is simulated in this
+                        # ledger fixture; actual child and free-port proof is not.
+                        with self.assertRaisesRegex(ValueError,"replacement must retire"):
+                            f.release_retired_web_relay_lease(self.plane,allocator,retired,
+                                supervisor_absence=lambda _:True)
+                        with self.assertRaisesRegex(ValueError,"teardown is not confirmed"):
+                            release(lambda *_:False)
+                        with mock.patch.object(f,"_web_relay_port_unoccupied",return_value=False):
+                            with self.assertRaisesRegex(ValueError,"ports remain occupied"):
+                                release(absent)
+                        with mock.patch.object(f,"_web_relay_store_lease",side_effect=failed_store):
+                            with self.assertRaisesRegex(OSError,"simulated intent write failure"):
+                                release(absent)
+                        self.assertEqual(ledger(),snapshot)
+                        retained=release(absent)
+                        self.assertEqual(retained["replacement"],committed["replacement"])
+                        self.assertEqual(retained["material_receipt"],committed["material_receipt"])
+                        self.assertEqual(retained["promotion_intent"],receipt)
+                        self.assertEqual(retained["promotion_commit"],committed["promotion_commit"])
+                        self.assertEqual(retained["promotion_anchor"]["predecessor_material"],
+                                         old_lease["material_receipt"])
+                        self.assertEqual(ledger(),{retained["lease_id"]:retained})
+                        self.assertEqual(f.web_relay_leased_ports(self.plane),
+                                         set(f._web_relay_lease_ports(retained)))
+                        del supervisor._lanes[retired["lease_id"]]
+                        new["lease"]=retained
+                        self.assertTrue(supervisor._authority_current(new))
+                        self.assertIsNone(new["process"].poll())
+                        with contextlib.closing(ControlPlane(self.tmp)) as reopened:
+                            self.assertEqual(f._web_relay_leases_locked(reopened)[0],ledger())
+                        # Anchor cannot be removed or altered even if the
+                        # outer digest is recalculated.
+                        for corrupted in ({k:v for k,v in retained.items() if k!="promotion_anchor"},
+                                          deepcopy(retained)):
+                            if "promotion_anchor" in corrupted:
+                                evidence=corrupted["promotion_anchor"]
+                                evidence["predecessor_material"]["csr_sha256"]="0"*64
+                                evidence["digest"]=f._web_ingress_digest({k:v for k,v in evidence.items() if k!="digest"})
+                            self.plane.operate("fixture","Alter anchor",
+                                lambda:f._web_relay_store_lease(self.plane,corrupted))
+                            with self.assertRaises(ValueError):
+                                ledger()
+                            self.plane.operate("fixture","Restore anchor",
+                                lambda:f._web_relay_store_lease(self.plane,retained))
+                        third,third_control=reserve(3,retained)
+                        self.assertEqual(third["replacement"]["predecessor_attempt"],
+                                         retained["replacement"]["attempt"])
+                        self.assertEqual(ledger()[retained["lease_id"]],retained)
+                        self.assertTrue(f.web_relay_lease_current(self.plane,allocator,retained))
+                        self.assertTrue(f.web_relay_preparation_current(self.plane,allocator,third))
+                        third_issued=issue(third,third_control,retained)
+                        self.assertEqual(supervisor.start(third_issued,preparation_predecessor=retained)["state"],
+                                         "PRIVATE_READY")
+                        third_lane=supervisor._lanes[third["lease_id"]]
+                        self.assertIsNone(third_lane["process"].poll())
+                        self.assertFalse(supervisor._authority_current(third_lane))
+                        while supervisor.stop(third["lease_id"])["state"]=="DRAINING" and time.monotonic()<deadline:
+                            time.sleep(.01)
+                        third_retired=supervisor.persist_local_retirement(third_lane["lease"])
+                        f.release_retired_web_relay_lease(self.plane,allocator,third_retired,
+                            supervisor_absence=supervisor._local_retirement_complete)
+                        del supervisor._lanes[third["lease_id"]]
+                        self.assertEqual(ledger(),{retained["lease_id"]:retained})
+                        fourth,_=reserve(4,retained)
+                        self.assertEqual(fourth["replacement"]["predecessor_attempt"],
+                                         retained["replacement"]["attempt"])
+                        self.assertEqual(f._managed_relay_head(self.plane,OWNER_A,plan["server_epoch"])["attempt"]["sequence"],4)
+                        recovered=f.recover_web_relay_leases(self.plane,allocator)
+                        self.assertEqual(len(recovered),2)
+                        self.assertFalse(f.web_relay_lease_current(self.plane,allocator,retained))
+                        self.assertTrue(all(r["phase"]=="RETIRING" for r in recovered))
+                        f.release_retired_web_relay_lease(self.plane,allocator,ledger()[fourth["lease_id"]],
+                            supervisor_absence=lambda _:True)
+                        self.assertEqual(ledger()[retained["lease_id"]]["phase"],"RETIRING")
+                        self.assertEqual(self.plane.current_revision(),revision)
+                        return
                     # Cold recovery must quarantine BOTH leases, not replay
                     # the durable commit or restore old admission.
                     retired=f.recover_web_relay_leases(self.plane,allocator)
