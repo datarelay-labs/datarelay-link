@@ -2320,41 +2320,17 @@ def issue_private_ca_certificate(root, *, hostname: str, pki_dir: Optional[str |
 # ---------------------------------------------------------------------------
 
 def reload_frontend(root: Optional[str | Path] = None) -> None:
-    """Reload through the existing installed service owner, never a live PID file.
-
-    Ordinary certificate lifecycle keeps support for older systemd/kernel
-    versions. Reviewed relay generations use their stricter exact-owner
-    reload and route proof, not this ordinary certificate reload.
-    """
-    base = _root(root).resolve()
-    if base == Path('/'):
-        try:
-            subprocess.run(
-                ["systemctl", "reload", NativeSystemdFrontendIdentity.UNIT],
-                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                timeout=15,
-            )
-        except Exception as exc:
-            raise McpTlsError('frontend reload failed', failure_class='PROXY_RELOAD_FAILED') from exc
-        return
-    # Preserve the existing isolated native fixture contract.
-    pid_path = base / "run" / "drlink" / "frontend" / "nginx.pid"
-    if not pid_path.is_file():
-        if (base / 'etc/drlink/frontend.conf').is_file():
-            raise McpTlsError('installed frontend PID is missing', failure_class='PROXY_RELOAD_FAILED')
+    """Ordinary service reload with an independent new-worker receipt."""
+    import frp_frontend
+    base=_root(root).resolve()
+    if base!=Path('/') and not (base/'run/drlink/frontend/nginx.pid').is_file():
+        if (base/'etc/drlink/frontend.conf').is_file():
+            raise McpTlsError('installed frontend PID is missing',failure_class='PROXY_RELOAD_FAILED')
         return
     try:
-        pid = int(pid_path.read_text(encoding="utf-8").strip())
-        if pid <= 1:
-            raise ValueError("invalid frontend PID")
-    except Exception as exc:
-        raise McpTlsError("frontend PID is unreadable", failure_class="PROXY_RELOAD_FAILED") from exc
-    try:
-        os.kill(pid, 1)  # SIGHUP
-    except ProcessLookupError as exc:
-        raise McpTlsError("frontend process is not running", failure_class="PROXY_RELOAD_FAILED") from exc
-    except PermissionError as exc:
-        raise McpTlsError("insufficient permission to reload frontend", failure_class="PROXY_RELOAD_FAILED") from exc
+        frp_frontend.reload_frontend_generation(base)
+    except (OSError,ValueError,subprocess.SubprocessError) as exc:
+        raise McpTlsError(str(exc),failure_class='PROXY_RELOAD_FAILED') from exc
 
 
 def _render_current_frontend_config(base, *, enabled=None, acme_challenge_hostname=None,
@@ -2516,12 +2492,25 @@ def _refresh_frontend_config_locked(base, *, enabled, acme_challenge_hostname, b
         if base == Path('/'):
             raise McpTlsError('installed single-443 frontend configuration is missing', failure_class='PROXY_CONFIG_INVALID')
         return None
+    import frp_frontend as frontend
     old = _ordinary_frontend_bytes(base,path)
+    external_before=None
+    if base==Path('/') or (base/'run/drlink/frontend/nginx.pid').is_file():
+        try:
+            external_before=frontend.external_ingress_health_snapshot(base)
+        except (OSError,ValueError) as exc:
+            raise McpTlsError(str(exc),failure_class='PROXY_CONFIG_INVALID') from exc
     rendered,port = _render_current_frontend_config(base,enabled=enabled,
         acme_challenge_hostname=acme_challenge_hostname)
     _validate_frontend_candidate(path,rendered)
     if _ordinary_frontend_bytes(base,path)!=old:
         raise McpTlsError('frontend configuration changed during review',failure_class='PROXY_CONFIG_INVALID')
+    try:
+        frontend.persist_external_include_migration(base,rendered)
+    except (OSError,ValueError) as exc:
+        raise McpTlsError(str(exc),failure_class='PROXY_CONFIG_INVALID') from exc
+    if _ordinary_frontend_bytes(base,path)!=old:
+        raise McpTlsError('frontend changed during ingress migration',failure_class='PROXY_CONFIG_INVALID')
     candidate=rendered.encode('utf-8')
     if before_write is not None:
         before_write(old, candidate)
@@ -2529,7 +2518,16 @@ def _refresh_frontend_config_locked(base, *, enabled, acme_challenge_hostname, b
             raise McpTlsError('frontend configuration changed during receipt commit',
                               failure_class='PROXY_CONFIG_INVALID')
     _write_public_file(path,candidate,0o600)
-    return {'path':path,'previous':old,'candidate':candidate,'port':port}
+    return {'path':path,'previous':old,'candidate':candidate,'port':port,'external_before':external_before}
+
+
+def verify_external_frontend_after_reload(root,snapshot,*,rollback=False):
+    if snapshot and snapshot.get('external_before') is not None:
+        import frp_frontend
+        try:
+            frp_frontend.verify_external_ingress_after(_root(root),snapshot['external_before'],rollback=rollback)
+        except (OSError,ValueError) as exc:
+            raise McpTlsError(str(exc),failure_class='EXTERNAL_INGRESS_REGRESSION') from exc
 
 
 
@@ -6464,6 +6462,10 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
                 *(p['review'] for p in _retained_web_snapshots(record)))
         # Preserve exact empty prior bytes when available. Otherwise use the
         # current canonical renderer with no private control routes.
+        external_before=None
+        if installed is not None:
+            import frp_frontend as frontend
+            external_before=frontend.external_ingress_health_snapshot(base)
         if installed is not None:
             target,_=installed.render_candidate([])
             _validate_frontend_candidate(path,target.decode('utf-8'))
@@ -6534,6 +6536,8 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
                 _expected_relay_generation(target,[],retired_web=retired_web)) is not True:
             raise McpTlsError('private relay recovery generation unconfirmed; quarantine retained',
                               failure_class='PROXY_RELOAD_FAILED')
+        if external_before is not None:
+            frontend.verify_external_ingress_after(base,external_before)
         if unpublished:
             _require_installed_web_transaction(installed,_read_private_relay_frontend_journal(base),resources)
             if not (resources.get('boot_id') and _installed_reboot_resources_absent(resources)):
@@ -6838,6 +6842,10 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                               failure_class='PROXY_CONFIG_INVALID')
         if not current_matches():
             raise McpTlsError('private relay frontend review stale',failure_class='PROXY_CONFIG_INVALID')
+        external_before=None
+        if installed is not None:
+            import frp_frontend as frontend
+            external_before=frontend.external_ingress_health_snapshot(base)
         _require_installed_web_transaction(installed,resources=resources,stage=web_resources)
         if installed is not None:
             candidate,port=installed.render_candidate(current,web_input,web_resources=web_resources,
@@ -6928,6 +6936,8 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
             if path.read_bytes()!=candidate or not confirm(candidate,current,web):
                 raise McpTlsError('private relay running frontend unconfirmed',
                                   failure_class='PROXY_RELOAD_FAILED')
+            if external_before is not None:
+                frontend.verify_external_ingress_after(base,external_before)
             if resources is not None and any(r['tls_mode']=='server' for r in web['routes']):
                 # verify_exact established worker ownership of this exact
                 # termination listener. Persist its filesystem receipt.
@@ -7010,6 +7020,8 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                     _retire_bound_web_resources(base,_read_private_relay_frontend_journal(base),old,generation,previous)
                 if path.read_bytes()!=old or not confirm(old,previous,retired_web=_retired_web_reviews(web)):
                     raise ValueError('prior running frontend unconfirmed')
+                if external_before is not None:
+                    frontend.verify_external_ingress_after(base,external_before,rollback=True)
                 if resources is not None:
                     _clear_web_resource_record(base,resources['digest'])
                 _clear_private_relay_frontend_journal(base)
@@ -7207,6 +7219,7 @@ def _restore_ordinary_frontend(root,snapshot,*,reload):
             if _ordinary_frontend_bytes(_root(root),path)!=snapshot['previous']:
                 raise ValueError('restored frontend ownership changed')
             reload_frontend(root)
+            verify_external_frontend_after_reload(root,snapshot,rollback=True)
     except (OSError,ValueError,KeyError,McpTlsError) as exc:
         raise McpTlsError('frontend rollback unconfirmed',
                           failure_class='PROXY_ROLLBACK_FAILED') from exc
@@ -7247,6 +7260,7 @@ def _prepare_acme_http01_frontend_locked(root,hostname,*,reload,before_write=Non
             _assert_ordinary_frontend_candidate(root,snapshot)
             reload_frontend(root)
             _assert_ordinary_frontend_candidate(root,snapshot)
+            verify_external_frontend_after_reload(root,snapshot)
     except Exception:
         if snapshot:
             restore_acme_http01_frontend(root, snapshot, reload=reload)
@@ -7444,7 +7458,7 @@ def _validate_external_tls_role(root, hostname):
     if not hostname:
         return
     try:
-        frontend.load_external_vhosts(_root(root), reserved_hosts=(hostname,))
+        frontend.external_ingress_for_root(_root(root),reserved_hosts=(hostname,))
     except (OSError, ValueError) as exc:
         raise McpTlsError(str(exc), failure_class="ENDPOINT_TLS_ROLE_CONFLICT") from exc
 
@@ -7517,6 +7531,7 @@ def activate_material(plane, root, meta: dict, *, reload: bool = True, health_po
                 if frontend_snapshot:
                     verify_active_frontend_certificate(root, host, frontend_snapshot['port'], meta['fingerprint_sha256'])
                     _assert_ordinary_frontend_candidate(root,frontend_snapshot)
+                    verify_external_frontend_after_reload(root,frontend_snapshot)
             if health_port:
                 ca = health_ca
                 if mode == MODE_PRIVATE_CA and not ca:
@@ -8070,6 +8085,7 @@ def _disable_tls_frontend(root):
             _assert_ordinary_frontend_candidate(root,snapshot)
             reload_frontend(root)
             _assert_ordinary_frontend_candidate(root,snapshot)
+            verify_external_frontend_after_reload(root,snapshot)
     except Exception:
         if snapshot:
             _restore_ordinary_frontend(root,snapshot,reload=True)

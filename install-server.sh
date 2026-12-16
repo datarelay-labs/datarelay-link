@@ -1915,7 +1915,10 @@ frp_server_fail_after_mutation() {
   local class="$1"
   shift
   echo "ERROR: $*" >&2
-  if ! frp_server_rollback_snapshot; then
+  if ! frp_server_rollback_snapshot ||
+      { [[ -n "${external_baseline:-}" && -s "$external_baseline" ]] &&
+        ! python3 "$BASE_DIR/lib/frp_frontend.py" --external-root "$(frp_server_fs /)" \
+           --external-health-verify "$external_baseline" --external-health-rollback; }; then
     echo "UPGRADE_ROLLBACK=FAIL"
     echo "RECOVERY_REQUIRED=YES"
     echo "PENDING_MARKER_CLEARED=NO"
@@ -2421,6 +2424,19 @@ frp_server_restart_unit() {
   frp_server_note_runtime_generation "$unit"
 }
 
+frp_server_reload_frontend() {
+  if frp_server_skip_systemd; then
+    frp_server_restart_unit drlink-frontend
+    return $?
+  fi
+  if frp_server_systemctl is-active --quiet drlink-frontend; then
+    python3 "$BASE_DIR/lib/frp_frontend.py" --external-root "$(frp_server_fs /)" --reload-frontend || return 1
+    frp_server_note_runtime_generation drlink-frontend
+  else
+    frp_server_restart_unit drlink-frontend
+  fi
+}
+
 frp_server_health_frps() {
   if [[ "${FRP_INSTALL_HOOK_HEALTH_FAIL:-}" == "1" ]]; then
     echo "ERROR: simulated health check failure" >&2
@@ -2773,10 +2789,28 @@ PYGUARD
   # this preserves ports such as 6000/6001 already used by unmanaged clients.
   ACTIVE_PORTS="$(frp_listening_tcp_ports_in_range "$FRP_PORT_START" "$FRP_PORT_END")"
 
+  if ! frp_mode_is_single443 && [[ -f "$frontend_conf" || -e "$(frp_server_fs /etc/drlink/frontend-external-vhosts.json)" ]]; then
+    local external_intent
+    external_intent="$(python3 "$BASE_DIR/lib/frp_frontend.py" --external-root "$(frp_server_fs /)" --external-intent-digest)" || return 1
+    if [[ "$external_intent" != "ABSENT" ]]; then
+      echo "ERROR: relocate operator HTTPS ingress before leaving shared frontend mode." >&2
+      return 1
+    fi
+  fi
   FRP_INSTALL_SNAPSHOT="${backups_dir}/pre-install-snapshot"
-  frp_server_create_snapshot "$FRP_INSTALL_SNAPSHOT"
+  frp_server_create_snapshot "$FRP_INSTALL_SNAPSHOT" || return 1
 
   frp_server_begin_tmp
+  local external_baseline=""
+  if frp_mode_is_single443 && ! frp_server_skip_systemd; then
+    external_baseline="$FRP_INSTALL_SNAPSHOT/external-ingress-before.json"
+    if ! (umask 077; python3 "$BASE_DIR/lib/frp_frontend.py" --external-root "$(frp_server_fs /)" \
+        --external-health-snapshot >"$external_baseline" && sync -f "$external_baseline"); then
+      frp_server_end_tmp
+      echo "ERROR: external ingress baseline unavailable; previous configuration preserved." >&2
+      return 1
+    fi
+  fi
   frp_txn_write install commit "${previous_project}" "${PROJECT_VERSION}" || return 1
 
   if ! frp_server_install_qualified_artifacts; then
@@ -3196,8 +3230,13 @@ PY
     fi
   fi
   if [[ "$need_frontend_restart" == "1" ]]; then
-    if ! frp_server_restart_unit drlink-frontend; then
-      frp_server_fail_after_mutation SERVICE_START_FAILED "drlink-frontend failed to start; previous semantic configuration restored."
+    local frontend_activation=frp_server_restart_unit
+    if [[ "$existing_install" == "1" && "${FRP_MODE_SWITCH:-0}" != "1" &&
+          "$(frp_file_sha256 "$unit_frontend")" == "$hash_unit_frontend_before" ]]; then
+      frontend_activation=frp_server_reload_frontend
+    fi
+    if ! "$frontend_activation" drlink-frontend; then
+      frp_server_fail_after_mutation SERVICE_START_FAILED "drlink-frontend activation failed; previous semantic configuration restored."
       return 1
     fi
   fi
@@ -3239,6 +3278,14 @@ PY
   if frp_mode_is_single443; then
     if ! frp_server_health_frontend; then
       frp_server_fail_after_mutation HEALTH_CHECK_FAILED "verified frontend proxy health check failed; previous semantic configuration restored."
+      return 1
+    fi
+  fi
+
+  if [[ -n "$external_baseline" && -s "$external_baseline" ]]; then
+    if ! python3 "$BASE_DIR/lib/frp_frontend.py" --external-root "$(frp_server_fs /)" \
+        --external-health-verify "$external_baseline"; then
+      frp_server_fail_after_mutation HEALTH_CHECK_FAILED "external ingress regression; previous semantic configuration restored."
       return 1
     fi
   fi

@@ -1170,7 +1170,10 @@ frp_server_upgrade_rollback() {
     _FRP_UPGRADE_IN_ROLLBACK=0
     return 1
   fi
-  if ! frp_server_upgrade_verify_rollback_health; then
+  if ! frp_server_upgrade_verify_rollback_health ||
+      { [[ -n "${external_baseline:-}" && -s "$external_baseline" ]] &&
+        ! python3 "$staged/usr/local/lib/drlink/frp_frontend.py" \
+          --external-root "$(frp_server_fs /)" --external-health-verify "$external_baseline" --external-health-rollback; }; then
     echo "UPGRADE_ROLLBACK=FAIL"
     echo "RECOVERY_REQUIRED=YES"
     frp_emit_update_rollback_recovery_guidance
@@ -1622,6 +1625,7 @@ frp_server_apply_project_upgrade() {
   local source="$1" check_only="${2:-0}"
   local version_file previous target staged snapshot backups preserved_before
   local restart_frps=0 restart_alloc=0 restart_access=0 restart_egress=0 restart_tcp_egress=0 restart_frontend=0 restart_mcp=0 rel
+  local frontend_unit_changed=0
   local resolved_channel resolved_ref
   local candidate_meta target_channel target_ref
   local installed_channel installed_ref installed_bundle target_bundle
@@ -1759,7 +1763,7 @@ frp_server_apply_project_upgrade() {
     external_path="$(frp_server_fs /etc/drlink/frontend-external-vhosts.json)"
     external_live="$(frp_server_fs /etc/drlink/frontend.conf)"
     if [[ -e "$external_path" || -L "$external_path" ]] ||
-        { [[ -f "$external_live" ]] && grep -q 'DRLINK_EXTERNAL_VHOST_SHA256=' "$external_live"; }; then
+        { [[ -f "$external_live" ]] && grep -Eq 'DRLINK_EXTERNAL_VHOST_SHA256=|(^|[[:space:]])include[[:space:]]' "$external_live"; }; then
       if ! external_digest="$(python3 "$staged/usr/local/lib/drlink/frp_frontend.py" \
           --external-root "$(frp_server_fs /)" --external-intent-digest)"; then
         echo "ERROR: external frontend intent is invalid; previous frontend preserved." >&2
@@ -1815,7 +1819,15 @@ frp_server_apply_project_upgrade() {
   backups="$(frp_server_fs /var/lib/drlink/backups)"
   snapshot="${backups}/project-update-$(date -u +%Y%m%dT%H%M%SZ)"
   FRP_INSTALL_SNAPSHOT="$snapshot"
+  local external_baseline="$snapshot/external-ingress-before.json"
   frp_server_create_snapshot "$snapshot" || return 1
+  if frp_server_upgrade_is_single443 && ! frp_server_skip_systemd; then
+    if ! (umask 077; python3 "$staged/usr/local/lib/drlink/frp_frontend.py" \
+        --external-root "$(frp_server_fs /)" --external-health-snapshot >"$external_baseline" && sync -f "$external_baseline"); then
+      echo "ERROR: external ingress baseline unavailable; no product files changed." >&2
+      return 1
+    fi
+  fi
   frp_prune_backup_dirs "$backups" "$FRP_SERVER_UPGRADE_BACKUP_KEEP" "$snapshot"
 
   frp_server_upgrade_changed "$staged" etc/systemd/system/drlink-server.service && restart_frps=1
@@ -1847,7 +1859,10 @@ frp_server_apply_project_upgrade() {
   done
   frp_server_upgrade_any_helper_changed "$staged" "${FRP_EGRESS_RUNTIME_HELPERS[@]}" && restart_tcp_egress=1
   if frp_server_upgrade_is_single443; then
-    frp_server_upgrade_changed "$staged" etc/systemd/system/drlink-frontend.service && restart_frontend=1
+    if frp_server_upgrade_changed "$staged" etc/systemd/system/drlink-frontend.service; then
+      restart_frontend=1
+      frontend_unit_changed=1
+    fi
   fi
   frp_server_upgrade_changed "$staged" etc/systemd/system/drlink-mcp-bridge.service && restart_mcp=1
   for rel in "${FRP_MCP_BRIDGE_RUNTIME_HELPERS[@]}"; do
@@ -2037,8 +2052,20 @@ frp_server_apply_project_upgrade() {
     frp_server_health_mcp_bridge || { frp_server_upgrade_rollback "$snapshot"; return 1; }
   fi
   if [[ "$restart_frontend" == "1" ]]; then
-    frp_server_restart_unit drlink-frontend || { frp_server_upgrade_rollback "$snapshot"; return 1; }
+    if [[ "$frontend_unit_changed" == "1" ]]; then
+      frp_server_restart_unit drlink-frontend || { frp_server_upgrade_rollback "$snapshot"; return 1; }
+    else
+      frp_server_reload_frontend || { frp_server_upgrade_rollback "$snapshot"; return 1; }
+    fi
     frp_server_health_frontend || { frp_server_upgrade_rollback "$snapshot"; return 1; }
+  fi
+  if [[ -s "$external_baseline" ]]; then
+    if ! python3 "$staged/usr/local/lib/drlink/frp_frontend.py" \
+        --external-root "$(frp_server_fs /)" --external-health-verify "$external_baseline"; then
+      frp_server_upgrade_rollback "$snapshot"
+      frp_emit_failure_class HEALTH_CHECK_FAILED
+      return 1
+    fi
   fi
   if [[ "$restart_frps" != "1" ]]; then
     frp_server_health_frps || { frp_server_upgrade_rollback "$snapshot"; return 1; }

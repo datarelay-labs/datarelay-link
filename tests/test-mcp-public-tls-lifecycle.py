@@ -1746,7 +1746,7 @@ spec:
                 self.tmp, upcoming_host, reload=False)
             during = conf.read_text()
             self.assertIn('server_name ' + existing_host + ';', during)
-            self.assertIn('server_name ' + upcoming_host + ';', during)
+            self.assertIn('server_name ' + upcoming_host + ' ' + existing_host + ';', during)
             self.assertIn('listen 80;', during)
             self.assertIn('location = "/~!frp"', during)
             self.assertIn('ssl_certificate ' +
@@ -2085,15 +2085,15 @@ class TestInstalledManagementContract(unittest.TestCase):
 
 class TestInstalledFrontendReloadAuthority(unittest.TestCase):
     def test_installed_reload_uses_service_even_if_pid_file_exists(self):
-        with mock.patch.object(mcp_tls.subprocess,'run') as run, mock.patch.object(mcp_tls.os,'kill') as kill:
+        import frp_frontend
+        with mock.patch.object(frp_frontend,'reload_frontend_generation') as reload, mock.patch.object(mcp_tls.os,'kill') as kill:
             mcp_tls.reload_frontend('/')
-        self.assertEqual(run.call_args.args[0],
-                         ['systemctl','reload','drlink-frontend.service'])
-        self.assertTrue(run.call_args.kwargs['check'])
+        reload.assert_called_once_with(Path('/'))
         kill.assert_not_called()
 
     def test_installed_service_failure_does_not_fall_back_to_raw_pid(self):
-        with mock.patch.object(mcp_tls.subprocess,'run',side_effect=OSError('unavailable')), mock.patch.object(mcp_tls.os,'kill') as kill:
+        import frp_frontend
+        with mock.patch.object(frp_frontend,'reload_frontend_generation',side_effect=OSError('unavailable')), mock.patch.object(mcp_tls.os,'kill') as kill:
             with self.assertRaises(mcp_tls.McpTlsError) as error:
                 mcp_tls.reload_frontend('/')
         self.assertEqual(error.exception.failure_class,'PROXY_RELOAD_FAILED')

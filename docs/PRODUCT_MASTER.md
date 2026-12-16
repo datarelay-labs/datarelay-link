@@ -40,6 +40,17 @@ Internet Access   managed/protected source → approved outside destination
 AI Access         authenticated AI Identity → approved target permissions
 ```
 
+### Shared HTTPS ingress ownership
+
+The product owns its generated frontend and product endpoint roles. Operator
+applications may share the HTTPS frontend using the protected external vhost
+manifest (structured vhosts or reviewed native HTTP includes). Install,
+upgrade, certificate activation and restore must preserve registered external
+authorities and reject unsupported/conflicting intent rather than silently
+remove it. Verified external TLS and differential health are activation
+requirements; external application lifecycle and certificate issuance remain
+operator responsibilities. See `FRP_UPGRADE.md`.
+
 ## 2. Product family
 
 ```text

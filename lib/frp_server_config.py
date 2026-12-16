@@ -631,7 +631,7 @@ def assert_private_web_relay_config_change(path,cfg):
         return
     from frp_infrastructure_ports import (web_relay_port_pool,coerce_port,infrastructure_ports,
                                           service_port_range,tcp_relay_port_range)
-    from frp_frontend import (read_web_relay_port_inventory,load_external_vhosts,
+    from frp_frontend import (read_web_relay_port_inventory,external_ingress_plan,
                               _external_reserved_ports,relay_installed_http_port,
                               assert_web_relay_quiescent)
     selected=relay_installed_http_port(cfg)
@@ -668,7 +668,7 @@ def assert_private_web_relay_config_change(path,cfg):
                 occupied.add(coerce_port(svc.get("remote_port")))
         if reserved&occupied:
             raise ConfigError("private relay reservation overlaps an existing public reservation")
-    if reserved&{v["backend_port"] for v in load_external_vhosts(root)}:
+    if reserved&external_ingress_plan(root,frontend_port=int(cfg.get("frp_control_public_port") or 443))["backend_ports"]:
         raise ConfigError("private relay reservation overlaps external vhost backend")
     # Include canonical public-port ownership, not just registry projection.
     import sqlite3
