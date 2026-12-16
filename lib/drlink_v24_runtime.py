@@ -149,6 +149,34 @@ def load_approved_agent_execution(root=None):
     return _approved_profile_from_state(state,machine)
 
 
+UEI_SECURITY_FLOOR = 1
+
+
+def assert_agent_execution_payload_compatible(state_path,payload):
+    """Keep approved/withdrawn Agent state out of incompatible software."""
+    from drlink_control_db import payload_floor_constant
+    path=Path(state_path)
+    try:
+        path.lstat()
+    except FileNotFoundError:return
+    if not path.is_file() or path.is_symlink():
+        raise ControlPlaneError("Unsafe Agent state for execution floor")
+    def unique(items):
+        result={}
+        for key,value in items:
+            if key in result:raise ValueError("duplicate state key")
+            result[key]=value
+        return result
+    try:state=json.loads(path.read_text(encoding="utf-8"),object_pairs_hook=unique)
+    except (OSError,ValueError,UnicodeError) as exc:
+        raise ControlPlaneError("Unable to verify Agent execution floor") from exc
+    if not isinstance(state,dict):raise ControlPlaneError("Invalid Agent state")
+    if "execution_identity" not in state:return
+    lib=Path(payload)/"usr/local/lib/drlink"
+    if min(payload_floor_constant(lib/name) for name in ("drlink_v24_runtime.py","drlink_ai_agent.py"))<1:
+        raise ControlPlaneError("UEI_SECURITY_FLOOR: incompatible Agent execution payload; no downgrade or rollback allowed")
+
+
 def _approved_agent_record(state,machine):
     import drlink_v24 as v24
     import hashlib,re

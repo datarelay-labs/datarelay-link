@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import contextlib
 import os
 import shutil
 import ssl
@@ -430,7 +431,48 @@ def replace_tree(source: Path | None, target: Path, rel: str) -> None:
             shutil.rmtree(old)
 
 
+def assert_execution_restore_floor(root: Path, extracted: Path) -> None:
+    """Reject authority replacement until the UEI recovery transaction is qualified.
+
+    A backup can be valid forensic evidence but unsafe to activate. This
+    gate also covers the pre-restore automatic rollback candidate. Never
+    infer fresh approval from restored config or an older negotiated epoch.
+    """
+    lib_dir=str(Path(__file__).resolve().parent.parent/"lib")
+    if lib_dir not in sys.path:sys.path.insert(0,lib_dir)
+    from frp_server_config import server_execution_floor_required,ConfigError
+    from drlink_control_db import has_uei_execution_state,payload_floor_constant
+    payload=extracted/"payload"
+    try:
+        cfg=json.loads((payload/"etc/drlink/config.json").read_text(encoding="utf-8"))
+        if not isinstance(cfg,dict):raise ValueError("invalid backup config")
+        if "server_execution_identity" in cfg:
+            raise RestoreError("UEI_SECURITY_FLOOR: backup contains local execution approval; reviewed recovery required")
+        with contextlib.closing(_open_sqlite_readonly(payload/CONTROL_DB_REL)) as conn:
+            if has_uei_execution_state(conn):
+                raise RestoreError("UEI_SECURITY_FLOOR: backup contains negotiated execution authority; reviewed recovery required")
+        try:
+            retained=server_execution_floor_required(root)
+        except ConfigError:
+            # Historical damaged installations can use existing raw-corrupt
+            # recovery. An installed UEI-capable payload cannot prove that
+            # missing/corrupt authority is legacy, so it must fail closed.
+            current=root/"etc/drlink/config.json"
+            current_cfg=json.loads(current.read_text(encoding="utf-8"))
+            if (not isinstance(current_cfg,dict) or "server_execution_identity" in current_cfg
+                    or payload_floor_constant(root/"usr/local/lib/drlink/drlink_control_db.py")>=1):
+                raise
+            retained=False
+        if retained:
+            raise RestoreError("UEI_SECURITY_FLOOR: live execution authority cannot be replaced by a backup; reviewed recovery required")
+    except RestoreError:
+        raise
+    except (ConfigError,OSError,ValueError,sqlite3.Error) as exc:
+        raise RestoreError("UEI_SECURITY_FLOOR: execution recovery preflight unavailable") from exc
+
+
 def apply_payload(root: Path, extracted: Path, allow_hook: bool = True, *, preserve_local_extension: bool = True) -> None:
+    assert_execution_restore_floor(root,extracted)
     payload = extracted / "payload"
     count = 0
     hook_after = int(os.environ.get("FRP_RESTORE_HOOK_FAIL_AFTER", "0") or "0")
@@ -1602,6 +1644,7 @@ def main() -> int:
             manifest = json.loads((candidate / "manifest.json").read_text(encoding="utf-8"))
             assert_same_version_restore(root, manifest)
             assert_restore_relay_quiescent(root,legacy_current=True)
+            assert_execution_restore_floor(root,candidate)
             validate_restore_external_frontend(root, candidate)
             # Read-only validate: report security impact but never mutate / confirm.
             try:
@@ -1660,6 +1703,7 @@ def main() -> int:
         lock_cm.__enter__()
         try:
             assert_restore_relay_quiescent(root,legacy_current=True)
+            assert_execution_restore_floor(root,candidate)
             # Recalculate against live authoritative state immediately before cutover.
             # Cancel / missing confirmation must not create snapshots or mutate state.
             gate = enforce_restore_access_security_impact(

@@ -867,6 +867,88 @@ class FullControlBridgeAuthorizationTests(unittest.TestCase):
                 self.assertNotEqual(runtime.load_agent_execution_record(agent)["generation"],first["generation"])
             finally:plane.close()
 
+    @unittest.skipUnless(sys.platform.startswith("linux") and os.geteuid()==0,
+                         "protected lifecycle floor fixture requires local root")
+    def test_uei_software_and_restore_floor(self):
+        import shutil,importlib.util
+        from importlib.machinery import SourceFileLoader
+        from frp_server_config import (ConfigError,persist_server_execution_approval,
+            server_execution_floor_required,assert_server_execution_payload_compatible)
+        from drlink_control_db import has_uei_execution_state,retain_uei_security_floor,ControlPlaneError
+        from drlink_v24_runtime import assert_agent_execution_payload_compatible
+        from frp_install_txn import restore as restore_software
+        from drlink_control_plane import ControlPlane
+        repo=Path(__file__).resolve().parents[1]
+        config=self.root/"etc/drlink/config.json";config.parent.mkdir(parents=True)
+        config.write_text("{}");config.chmod(0o600)
+        self.assertFalse(server_execution_floor_required(self.root))
+        with tempfile.TemporaryDirectory(prefix="uei-lifecycle-floor-") as d:
+            scratch=Path(d)
+            old=scratch/"old";old.mkdir()
+            new=scratch/"new";new.mkdir()
+            lib=new/"usr/local/lib/drlink";lib.mkdir(parents=True)
+            for name in ("drlink_control_db.py","drlink_mcp_control.py","drlink_v24_runtime.py","drlink_ai_agent.py"):
+                shutil.copy2(repo/"lib"/name,lib/name)
+            unit=new/"etc/systemd/system/drlink-mcp-bridge.service"
+            unit.parent.mkdir(parents=True)
+            shutil.copy2(repo/"server/drlink-mcp-bridge.service",unit)
+            assert_server_execution_payload_compatible(self.root,old)
+            # Floor survives withdrawal and cannot be removed through a
+            # compatible-looking old software rollback.
+            record=persist_server_execution_approval(self.root,expected_generation=None)
+            self.assertIsNone(record["profile"])
+            self.assertTrue(server_execution_floor_required(self.root))
+            with self.assertRaisesRegex(ConfigError,"UEI_SECURITY_FLOOR"):
+                assert_server_execution_payload_compatible(self.root,old)
+            assert_server_execution_payload_compatible(self.root,new)
+            text=unit.read_text();unit.write_text(text.replace("NotifyAccess=main","NotifyAccess=all"))
+            with self.assertRaisesRegex(ConfigError,"UEI_SECURITY_FLOOR"):
+                assert_server_execution_payload_compatible(self.root,new)
+            unit.write_text(text)
+            snapshot=scratch/"snapshot";(snapshot/"files").mkdir(parents=True)
+            (snapshot/"metadata.json").write_text(json.dumps({"present":[],"absent":[]}))
+            before=config.read_bytes()
+            with self.assertRaisesRegex(ConfigError,"UEI_SECURITY_FLOOR"):
+                restore_software(self.root,snapshot)
+            self.assertEqual(config.read_bytes(),before)
+            agent=scratch/"agent-state.json";agent.write_text(json.dumps({"machine_id":"fixture"}))
+            assert_agent_execution_payload_compatible(agent,old)
+            agent.write_text(json.dumps({"machine_id":"fixture","execution_identity":None}))
+            with self.assertRaisesRegex(ControlPlaneError,"UEI_SECURITY_FLOOR"):
+                assert_agent_execution_payload_compatible(agent,old)
+            assert_agent_execution_payload_compatible(agent,new)
+            # Existing DB-only restore must refuse before replacing authority.
+            archive=scratch/"control-backup.tar"
+            self.plane.backup(str(archive))
+            with self.assertRaisesRegex(ControlPlaneError,"UEI_SECURITY_FLOOR"):
+                self.plane.restore(str(archive))
+            self.assertEqual(config.read_bytes(),before)
+            # Full DR preflight checks both live and incoming floor, even if
+            # no currently active job or approval exists.
+            candidate=scratch/"extracted"
+            payload=candidate/"payload"
+            (payload/"etc/drlink").mkdir(parents=True)
+            (payload/"etc/drlink/config.json").write_text("{}")
+            (payload/"var/lib/drlink").mkdir(parents=True)
+            candidate_plane=ControlPlane(str(payload))
+            try:
+                self.assertFalse(has_uei_execution_state(candidate_plane.conn))
+                loader=SourceFileLoader("uei_restore_floor_fixture",str(repo/"tools/frp-restore"))
+                spec=importlib.util.spec_from_loader(loader.name,loader)
+                restore=importlib.util.module_from_spec(spec)
+                sys.modules[spec.name]=restore
+                loader.exec_module(restore)
+                with self.assertRaisesRegex(restore.RestoreError,"UEI_SECURITY_FLOOR"):
+                    restore.assert_execution_restore_floor(self.root,candidate)
+                # A negotiated floor remains even after the last host/Rule
+                # disappears. A backup is not a source of fresh local approval.
+                with candidate_plane.batch():retain_uei_security_floor(candidate_plane.conn)
+                self.assertTrue(has_uei_execution_state(candidate_plane.conn))
+                self.assertTrue(server_execution_floor_required(payload))
+                with self.assertRaisesRegex(restore.RestoreError,"backup contains negotiated"):
+                    restore.assert_execution_restore_floor(self.root,candidate)
+            finally:candidate_plane.close()
+
     def test_disabling_identity_denies_new_commands(self):
         self.authorize()
         self.plane.set_ai_principal(self.principal["name"], enabled=False)

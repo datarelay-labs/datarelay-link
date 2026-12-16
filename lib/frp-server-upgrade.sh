@@ -665,8 +665,24 @@ frp_server_upgrade_stage() {
   done < <(frp_server_upgrade_destinations "$source")
 }
 
+frp_server_upgrade_check_execution_floor() {
+  local staged="$1" floor_lib
+  # This running updater owns compatibility; the candidate is inspected only
+  # as data, not executed to decide its own eligibility.
+  floor_lib="$(dirname "$(_frp_project_files_py)")"
+  python3 - "$floor_lib" "$(frp_server_fs /)" "$staged" <<'PYFLOOR' || return 1
+import sys
+sys.path.insert(0,sys.argv[1])
+from frp_server_config import assert_server_execution_payload_compatible,ConfigError
+try:assert_server_execution_payload_compatible(sys.argv[2],sys.argv[3])
+except (ConfigError,OSError,ValueError) as exc:
+    raise SystemExit(str(exc))
+PYFLOOR
+}
+
 frp_server_upgrade_validate_staged() {
   local staged="$1" file extra=()
+  frp_server_upgrade_check_execution_floor "$staged" || return 1
   if frp_server_upgrade_is_single443; then
     extra+=(--single443)
   fi
@@ -1816,6 +1832,8 @@ frp_server_apply_project_upgrade() {
   frp_acquire_server_lock || return 1
   trap 'frp_server_upgrade_release_locks; rm -rf "'"$staged"'"' RETURN
   frp_acquire_tls_maintenance_lock "$(frp_server_fs /var/lib/drlink/mcp-tls-issuance.lock)" || return 1
+  # Recheck under the existing lifecycle lock before snapshot/mutation.
+  frp_server_upgrade_check_execution_floor "$staged" || return 1
   backups="$(frp_server_fs /var/lib/drlink/backups)"
   snapshot="${backups}/project-update-$(date -u +%Y%m%dT%H%M%SZ)"
   FRP_INSTALL_SNAPSHOT="$snapshot"

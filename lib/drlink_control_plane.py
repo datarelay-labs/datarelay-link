@@ -6871,6 +6871,11 @@ class ControlPlane:
             raise ControlPlaneError('Execution approval exceeds supported size')
         with self.batch():
             self.assert_ai_job_claimant(client_id)
+            marker=Path(self.root or "/")/"var/lib/drlink/server-update-pending.json"
+            if marker.exists() or marker.is_symlink():
+                raise ControlPlaneError("Execution negotiation unavailable during Server maintenance")
+            from drlink_control_db import retain_uei_security_floor
+            retain_uei_security_floor(self.conn)
             row = self.conn.execute('SELECT ai_execution_version,ai_execution_profile_json,ai_execution_enrollment,ai_execution_worker FROM clients WHERE id=?',(client_id,)).fetchone()
             if row['ai_execution_version'] not in (0,1):
                 raise ControlPlaneError('Unsupported persisted execution protocol')
@@ -9412,11 +9417,13 @@ class ControlPlane:
                     "backup metadata revision %s does not match database revision %s"
                     % (meta_revision, db_revision)
                 )
+            from drlink_control_db import has_uei_execution_state
             return {
                 "ok": True,
                 "format": BACKUP_FORMAT,
                 "schema_version": found_schema,
                 "revision": db_revision,
+                "uei_execution_state":has_uei_execution_state(conn),
             }
         finally:
             conn.close()
@@ -9460,7 +9467,15 @@ class ControlPlane:
     def restore(self, src: str) -> dict:
         """Atomically restore a validated candidate; roll back live DB/runtime on failure."""
         # Full candidate validation before any live checkpoint or cutover.
-        self.backup_validate(src)
+        info=self.backup_validate(src)
+        from drlink_control_db import has_uei_execution_state
+        from frp_server_config import server_execution_migration_required,ConfigError
+        try:
+            local=server_execution_migration_required(self.root)
+        except (ConfigError,OSError,ValueError) as exc:
+            raise ControlPlaneError("Unable to verify local execution floor") from exc
+        if local or info["uei_execution_state"] or has_uei_execution_state(self.conn):
+            raise ControlPlaneError("UEI_SECURITY_FLOOR: database-only restore cannot replace account-bound execution authority; reviewed recovery required")
         previous_revision = self.current_revision()
         checkpoint = self._pre_activation_checkpoint()
         try:

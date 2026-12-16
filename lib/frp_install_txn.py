@@ -288,6 +288,8 @@ def restore(root, dest):
         return None
     meta = json.loads(meta_path.read_text(encoding='utf-8'))
     files_dir = dest / 'files'
+    from frp_server_config import assert_server_execution_payload_compatible
+    assert_server_execution_payload_compatible(root,files_dir)
     for item in meta.get('present') or []:
         rel = str(item.get('path') or '')
         if not rel or _is_protected(rel):

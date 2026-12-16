@@ -323,6 +323,9 @@ def _source_observer_for_peer(observer,pid,request):
     return observer if installed_native_source_peer_current(pid,unit) else None
 
 
+UEI_SECURITY_FLOOR = 1
+
+
 def _load_server_approval(base):
     from frp_server_config import load_server_execution_record,ConfigError
     try:

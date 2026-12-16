@@ -20,6 +20,9 @@ from typing import Optional
 from urllib.parse import quote
 
 SCHEMA_VERSION = 2
+# Independent of the historical database schema/version: execution authority
+# must not be downgraded to a service-account executor.
+UEI_SECURITY_FLOOR = 1
 APPLICATION_ID = 0x44524C4B  # 'DRLK'
 DEFAULT_DB_REL = "var/lib/drlink/drlink.db"
 BUSY_TIMEOUT_MS = 5000
@@ -814,6 +817,63 @@ def current_schema_version(conn: sqlite3.Connection) -> int:
         return 0
     row = conn.execute("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").fetchone()
     return int(row[0] or 0)
+
+
+def payload_floor_constant(path, name="UEI_SECURITY_FLOOR"):
+    """Inspect a verified staged payload as data; never import candidate code."""
+    import ast
+    try:
+        if path.is_symlink() or not path.is_file():return 0
+        tree=ast.parse(path.read_text(encoding="utf-8"))
+        values=[node.value.value for node in tree.body if isinstance(node,ast.Assign)
+            and len(node.targets)==1 and isinstance(node.targets[0],ast.Name)
+            and node.targets[0].id==name and isinstance(node.value,ast.Constant)]
+        return values[0] if len(values)==1 and type(values[0]) is int else 0
+    except (OSError,ValueError,SyntaxError,UnicodeError):
+        return 0
+
+
+def has_uei_execution_state(conn: sqlite3.Connection) -> bool:
+    """Detect retained UEI authority/history, without migrating or writing a DB.
+
+    The mere presence of additive schema columns is not a negotiated floor.
+    A reported withdrawal still has a nonzero version/epoch. Job reservations
+    also fence restores after an enrolled host or rule has been removed.
+    """
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='system_meta'").fetchone():
+        if conn.execute("SELECT 1 FROM system_meta WHERE key='uei_security_floor'").fetchone():return True
+    for table,columns in (
+        ("clients",("ai_execution_version","ai_execution_epoch","ai_execution_profile_json",
+                    "ai_execution_enrollment","ai_execution_worker")),
+        ("ai_jobs",("uei_lease_sequence","uei_lease_until","uei_lease_revoked")),
+    ):
+        available={row[1] for row in conn.execute("PRAGMA table_info("+table+")")}
+        predicates=[]
+        for column in columns:
+            if column not in available:continue
+            if column in ("ai_execution_version","ai_execution_epoch","uei_lease_sequence","uei_lease_revoked"):
+                predicates.append(column+" != 0")
+            else:predicates.append(column+" IS NOT NULL")
+        if predicates and conn.execute("SELECT 1 FROM "+table+" WHERE "+" OR ".join(predicates)+" LIMIT 1").fetchone():
+            return True
+    cols={row[1] for row in conn.execute("PRAGMA table_info(ai_policy_rules)")}
+    if {"execution_json","destination_ref_kind"}<=cols:
+        for kind,raw in conn.execute("SELECT destination_ref_kind,execution_json FROM ai_policy_rules WHERE execution_json IS NOT NULL"):
+            if kind!="server":return True
+            try:
+                binding=json.loads(raw)
+                if not isinstance(binding,dict) or set(binding)!={"default","accounts"}:return True
+            except (ValueError,TypeError):return True
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='managed_job_reservations'").fetchone():
+        if conn.execute("SELECT 1 FROM managed_job_reservations LIMIT 1").fetchone():return True
+    return False
+
+
+def retain_uei_security_floor(conn: sqlite3.Connection) -> None:
+    """Once authority is negotiated, retain the compatibility floor even after
+    the last Rule/host/job is removed. Caller owns the existing transaction."""
+    conn.execute("INSERT OR IGNORE INTO system_meta(key,value) VALUES ('uei_security_floor',?)",
+                 (str(UEI_SECURITY_FLOOR),))
 
 
 def integrity_check(conn: sqlite3.Connection) -> None:

@@ -6835,8 +6835,23 @@ PY
   return 1
 }
 
+frp_client_assert_execution_payload_compatible() {
+  local payload="$1" floor_lib
+  # Use the running source's existing Agent library. Do not import staged code.
+  floor_lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  python3 - "$floor_lib" "$(frp_client_state_path)" "$payload" <<'PYFLOOR'
+import sys
+sys.path.insert(0,sys.argv[1])
+from drlink_v24_runtime import assert_agent_execution_payload_compatible
+from drlink_control_db import ControlPlaneError
+try:assert_agent_execution_payload_compatible(sys.argv[2],sys.argv[3])
+except (ControlPlaneError,OSError,ValueError) as exc:raise SystemExit(str(exc))
+PYFLOOR
+}
+
 frp_client_upgrade_validate_staged() {
   local staged="$1" rel mode src dest
+  frp_client_assert_execution_payload_compatible "$staged" || return 1
   while IFS=: read -r rel mode src; do
     [[ -n "$rel" ]] || continue
     dest="${staged}/${rel}"
@@ -7147,7 +7162,8 @@ frp_client_upgrade_rollback() {
     return 1
   fi
   _FRP_CLIENT_UPGRADE_IN_ROLLBACK=1
-  if frp_client_upgrade_restore_tools "$backup" \
+  if frp_client_assert_execution_payload_compatible "$backup/files" \
+    && frp_client_upgrade_restore_tools "$backup" \
     && frp_client_upgrade_verify_restored "$backup" \
     && frp_client_restore_ai_agent_service_state "$backup"; then
     echo "UPGRADE_ROLLBACK=PASS"

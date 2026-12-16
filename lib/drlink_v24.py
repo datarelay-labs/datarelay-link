@@ -5485,6 +5485,9 @@ def set_ai_access_rule(
         if paths is not None:
             _replace_ai_policy_path_scopes(plane_db, rule_id, paths)
         if execution is not None:
+            if not server_target or execution=={"mode":"host-default"}:
+                from drlink_control_db import retain_uei_security_floor
+                retain_uei_security_floor(plane_db.conn)
             plane_db.conn.execute(
                 "UPDATE ai_policy_rules SET execution_json=?, row_version=row_version+1, updated_at=? WHERE id=?",
                 (json.dumps(execution, sort_keys=True, separators=(",", ":")), now, rule_id),

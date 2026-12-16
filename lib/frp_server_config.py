@@ -651,6 +651,43 @@ def server_execution_migration_required(root=None):
     return True
 
 
+def server_execution_floor_required(root=None):
+    """Read only; a retained local marker or negotiated DB authority sets the floor."""
+    import sqlite3
+    from drlink_control_db import has_uei_execution_state
+    base=Path(root or "/").absolute()
+    if server_execution_migration_required(base):return True
+    db=base/"var/lib/drlink/drlink.db"
+    try:db.lstat()
+    except FileNotFoundError:return False
+    if not db.is_file() or db.is_symlink():
+        raise ConfigError("Unsafe control database for execution floor")
+    try:
+        conn=sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True,timeout=2)
+        try:return has_uei_execution_state(conn)
+        finally:conn.close()
+    except sqlite3.Error as exc:
+        raise ConfigError("Unable to verify retained execution authority") from exc
+
+
+
+def assert_server_execution_payload_compatible(root,payload):
+    """Supported software updates/rollbacks may not erase the execution floor."""
+    from drlink_control_db import payload_floor_constant
+    if not server_execution_floor_required(root):return
+    payload=Path(payload)
+    lib=payload/"usr/local/lib/drlink"
+    unit=payload/"etc/systemd/system/drlink-mcp-bridge.service"
+    try:
+        directives=unit.read_text(encoding="utf-8").splitlines() if unit.is_file() and not unit.is_symlink() else []
+    except OSError:directives=[]
+    if (min(payload_floor_constant(lib/name) for name in
+            ("drlink_control_db.py","drlink_mcp_control.py"))<1
+            or not {"Type=notify","NotifyAccess=main","WatchdogSec=6s",
+                    "Environment=DRLINK_MCP_NATIVE_OWNER_UNIT=drlink-mcp-bridge.service"}<=set(directives)):
+        raise ConfigError("UEI_SECURITY_FLOOR: incompatible Server execution payload; no downgrade or rollback allowed")
+
+
 def persist_server_execution_approval(root, *, expected_generation, default=None, accounts=None, reviewed_profile=None):
     """Local operator transaction only. No remote request may call this writer.
 

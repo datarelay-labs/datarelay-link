@@ -883,3 +883,44 @@ full native packaged qualification. Remaining global security floor
 public surface parity and integrated native/platform qualification.
 
 Public grammar and rule discovery sj_d860e48f41055d021cee519aacfe3876 PASS, 15/15 discovery tests. Actual Rust HTTP/systemd fixture without historical execution enable flags sj_3f93ee642a39c76c5c99e43a89298a0f PASS (17.014s), adapter stall 5.851s, durable restart and live withdrawal. Total targeted unittest cases 74/74 plus grammar parity.
+
+## UEI-3 source checkpoint — retained execution compatibility floor
+
+Retain an execution compatibility floor in the existing system_meta
+transaction on signed negotiation and new UEI rule bindings; removing
+the last client/rule does not remove that marker. Detect existing
+negotiated epochs, lease and reservation evidence, and local protected
+approval/withdrawal records. Existing legacy explicit Server account
+bindings are not by themselves a negotiated UEI floor. Installed Agent
+main requests account-bound negotiation even without local approval;
+no automatic service-account execution on that entry path. Keep
+historical direct fixture paths until global cutover is qualified.
+
+Server and Agent staging and snapshot-restore source paths inspect the
+candidate compatibility declarations without importing candidate code.
+Server also requires the verified native owner unit contract. The
+existing lifecycle lock rechecks Server staging before snapshot.
+The declarations are a compatibility check, not a cryptographic proof
+of binary behavior; final verified artifact closure remains required.
+
+Full DR validation/apply and database-only restore currently refuse
+replacement of retained or incoming UEI execution authority. This is
+a conservative safety gate, NOT complete DR support. Backup creation
+and forensic integrity checks remain possible. The next implementation
+must provide a reviewed quiesced restore transaction preserving the
+non-replay and approval floor, cover candidate bootstrap/older installer
+entry points, and enforce global legacy admission denial without
+network/enrollment regression. No unsupported arbitrary root-driven
+replacement of installed software is claimed preventable.
+
+Verification: new actual protected local state/software snapshot and
+restore-floor test sj_8e6d8cafefdbeefb16a78588f1119dfd PASS; syntax and
+diff sj_05b42bc1583dfdf4378dd6840c2ea220 PASS. Existing restore preflight
+8 checks PASS, DB restore atomic cutover 15/15 and AI Access 31/31 PASS
+in sj_3d99bd4c34ac7e90a5e1dceaaed47c3b. Corrupt-current restore 4/7 PASS,
+3 failures with existing external frontend error public_ip is not
+configured. Representative failure independently reproduced on exact
+previous HEAD be03c617 in temporary archived source
+sj_971382cf4d76f7ad6e0ff784e2c41fc1. Do not weaken existing tests or
+claim full restoration qualification. No packaged artifact, service,
+account, permission, production or release changes.

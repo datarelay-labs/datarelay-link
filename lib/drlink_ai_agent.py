@@ -549,6 +549,7 @@ class AgentLoop:
         agent_root: Optional[str] = None,
         wait_ms: Optional[int] = None,
         job_supervisor=None,
+        require_account_bound=False,
     ):
         self._job_supervisor = job_supervisor
         # Only bounded transport-task handles; durable job identity, process
@@ -557,7 +558,7 @@ class AgentLoop:
         self.base_url = (base_url or "").rstrip("/")
         self.token = token or ""
         self.agent_root = agent_root
-        self._account_bound_execution = False
+        self._account_bound_execution = bool(require_account_bound)
         self.stop_event = stop_event or threading.Event()
         if not self.token and not self.agent_root:
             raise ValueError("AgentLoop requires bearer token or agent_root")
@@ -999,6 +1000,9 @@ class AgentLoop:
         return AI_AGENT_IDLE_POLL_SECONDS
 
 
+UEI_SECURITY_FLOOR = 1
+
+
 def main(argv=None):
     import argparse
 
@@ -1033,7 +1037,8 @@ def main(argv=None):
             if Path(agent_root).resolve()!=Path('/'):
                 raise SystemExit("ERROR: installed watchdog requires the native Agent root")
             supervisor=default_supervisor(owner_watchdog=SystemdOwnerWatchdog())
-        AgentLoop(agent_root=agent_root, wait_ms=AI_AGENT_CLAIM_WAIT_MS,job_supervisor=supervisor).run()
+        AgentLoop(agent_root=agent_root, wait_ms=AI_AGENT_CLAIM_WAIT_MS,job_supervisor=supervisor,
+                  require_account_bound=True).run()
         return
     if not args.url:
         raise SystemExit("ERROR: bearer-token mode requires --url / DRLINK_MCP_URL")
