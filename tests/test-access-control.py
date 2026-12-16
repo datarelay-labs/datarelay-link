@@ -2076,16 +2076,34 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
                         # Use the separately tested detached review authority;
                         # the resource owner, PEM copies, socket and journal
                         # ownership below are the real implementation.
-                        with mock.patch.object(tls,'review_retained_web_certificate_successor',return_value=proof):
+                        supervisor._allocator=mock.Mock()
+                        lease_proof={'digest':'9'*64}
+                        # A change after candidate material/listeners are created
+                        # must compensate only the unpublished resources.
+                        with mock.patch.object(tls,'review_retained_web_certificate_successor',return_value=proof), \
+                                mock.patch.object(frontend,'review_web_certificate_lease_set',
+                                    side_effect=[lease_proof,{'digest':'8'*64}]):
+                            with self.assertRaisesRegex(ValueError,'lease cohort changed during staging'):
+                                owner.stage_web_certificate_successor(scope=first['scope_id'],revision=first['revision'],
+                                    candidate_revision=replacement['revision'])
+                        self.assertIsNone(owner._web_successor)
+                        self.assertFalse(owner.blocked)
+                        self.assertEqual(tls._read_web_resource_inventory(root),{active.transaction_id:snapshot})
+                        self.assertEqual(tls._read_private_relay_frontend_journal(root),before)
+                        self.assertTrue(scheduler.current())
+                        with mock.patch.object(tls,'review_retained_web_certificate_successor',return_value=proof), \
+                                mock.patch.object(frontend,'review_web_certificate_lease_set',return_value=lease_proof) as lease_review:
                             result=owner.stage_web_certificate_successor(scope=first['scope_id'],revision=first['revision'],
                                 candidate_revision=replacement['revision'])
+                        self.assertEqual(lease_review.call_count,2)
+                        self.assertEqual(owner._web_successor['certificate_lease_set'],lease_proof)
                         resources=owner._web_successor['resources']
                         self.assertEqual(resources.plan,detached)
                         cert=Path(resources.cert_files[first['scope_id']]['certificate'])
                         self.assertEqual(tls.parse_cert_meta(tls._pem_first_cert(cert.read_bytes()))['fingerprint_sha256'],replacement['fingerprint_sha256'])
                         retained=tls._read_web_resource_record(root,resources.transaction_id)
                         self.assertEqual(retained['certificate_successor'],
-                            {'review_digest':proof['digest'],'prior_plan_digest':plan['digest']})
+                            {'review_digest':proof['digest'],'prior_plan_digest':plan['digest'],'lease_set_digest':lease_proof['digest']})
                         forged={k:v for k,v in retained.items() if k not in ('digest','certificate_successor')}
                         with self.assertRaises(ValueError):
                             tls._store_web_resource_record(root,forged,previous_digest=retained['digest'])

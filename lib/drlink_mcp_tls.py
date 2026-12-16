@@ -3379,7 +3379,8 @@ def _validate_web_resource_record(base,record):
     if isinstance(record,dict) and 'certificate_successor' in record:
         fields.add('certificate_successor')
         proof=record['certificate_successor']
-        if (not isinstance(proof,dict) or set(proof)!={'review_digest','prior_plan_digest'}
+        if (not isinstance(proof,dict) or set(proof) not in ({'review_digest','prior_plan_digest'},
+                    {'review_digest','prior_plan_digest','lease_set_digest'})
                 or any(not isinstance(v,str) or not re.fullmatch(r'[0-9a-f]{64}',v) for v in proof.values())
                 or proof['prior_plan_digest']==record.get('plan_digest') or not record.get('socket_generation')):
             raise ValueError('invalid detached certificate resource identity')

@@ -750,6 +750,98 @@ class HsiServiceHostnames(unittest.TestCase):
             cancel(third)
             release(lease)
 
+    def test_certificate_successor_binds_all_durable_serving_leases(self):
+        import runpy
+        import frp_mgmt_auth as mgmt
+        import drlink_mgmt_sync as sync
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives import serialization
+        from copy import deepcopy
+        f=frp_frontend
+        tls=drlink_mcp_tls
+        root=Path(self.tmp)
+        (root/'etc/drlink/config.json').write_text(json.dumps({
+            'role':'server','public_ip':'control.example.com','publication_domain':'web.example.com',
+            'deployment_mode':'single443','frp_control_public_port':443,
+            'web_relay_port_start':18000,'web_relay_port_end':18015}))
+        self.plane.reserve_pending_web_publication(OWNER_A,'portal',destination='this-host',
+            service='https',enabled=True,tls_mode='server')
+        self.plane.reserve_pending_web_publication(OWNER_B,'other',destination='this-host',
+            service='http',enabled=True)
+        material_class=runpy.run_path(str(ROOT/'tests/test-hsi-certificate-scope.py'))['ScopeTests']
+        material_class.setUpClass()
+        material=material_class()
+        first=tls._stage_remote_service_material(root,*material.material(('portal.web.example.com',)))
+        plan=f.plan_pending_web_ingress(self.plane)
+        clients={}
+        for owner in (OWNER_A,OWNER_B):
+            pem=ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(
+                serialization.Encoding.PEM,serialization.PublicFormat.SubjectPublicKeyInfo).decode()
+            clients[owner]={'mgmt_status':'enrolled','mgmt_alg':mgmt.MGMT_ALG,'mgmt_pubkey':pem,
+                'mgmt_fingerprint':mgmt.pubkey_fingerprint(pem),'mgmt_mac_key':owner[0]*64,
+                'mgmt_enrolled_at':'fixture'}
+        allocator=mock.Mock()
+        allocator.registry_lock.side_effect=contextlib.nullcontext
+        allocator.load_registry.return_value={'clients':clients}
+        verifier=sync.AllocatorMgmtVerifier(allocator)
+        leases=[]
+        for owner in (OWNER_A,OWNER_B):
+            auth=sync.MgmtAuthContext(owner,dict(clients[owner]),'fixture',1,allocator=allocator)
+            with mock.patch.object(f,'_web_relay_port_unoccupied',return_value=True):
+                lease,control=f._allocate_web_relay_lease(self.plane,auth,plan,
+                    private_ports=range(18000,18016),lease_seconds=900,shared_control=True)
+            _,csr=f.new_web_relay_agent_csr(owner,lease['lease_id'])
+            body={'protocol_version':1,'lease_id':lease['lease_id'],'server_epoch':lease['scope']['server_epoch'],
+                'scope_digest':lease['scope']['digest'],'csr_pem':csr,'control_review_digest':control['digest']}
+            with mock.patch.object(sync,'_authenticate_mgmt_api',return_value=auth), \
+                    mock.patch.object(sync,'_commit_auth_nonce'):
+                issued=f.issue_authenticated_web_relay_material(self.plane,verifier,{},json.dumps(body).encode(),shared_control=True)
+            leases.append(f.claim_web_relay_runtime(self.plane,allocator,issued['lease']))
+        candidate=tls._stage_remote_service_material(root,*material.material(('portal.web.example.com',)))
+        self.assertEqual(candidate['state'],'PENDING_REPLACEMENT')
+        self.plane.conn.execute('BEGIN')
+        try:
+            review=tls.review_retained_web_certificate_successor(self.plane,scope=first['scope_id'],
+                revision=first['revision'],candidate_revision=candidate['revision'])
+        finally:
+            self.plane._rollback_open_transaction()
+        bindings={rid:b for lease in leases for rid,b in f._web_relay_publication_bindings(lease).items()}
+        controls=[lease['material_receipt']['control_review'] for lease in leases]
+        def observe(**overrides):
+            return f.review_web_certificate_lease_set(self.plane,allocator,review,
+                **{'leases':leases,'relay_bindings':bindings,'control_reviews':controls,**overrides})
+        before=f._web_relay_leases_locked(self.plane)
+        revision=self.plane.current_revision()
+        receipt=observe()
+        self.assertEqual(receipt['state'],'NOT_ACTIVE')
+        self.assertEqual(len(receipt['lease_digests']),2)
+        self.assertEqual(len(review['affected_publications']),1)
+        self.assertEqual(receipt['prior_plan_digest'],plan['digest'])
+        self.assertNotEqual(receipt['successor_plan_digest'],plan['digest'])
+        self.assertNotIn('PRIVATE KEY',json.dumps(receipt))
+        self.assertEqual(receipt,observe(leases=list(reversed(leases)),control_reviews=list(reversed(controls))))
+        with self.assertRaisesRegex(ValueError,'complete durable lease cohort'):
+            observe(leases=leases[:1])
+        with self.assertRaisesRegex(ValueError,'complete durable lease cohort'):
+            observe(leases=leases+[leases[0]])
+        with self.assertRaisesRegex(ValueError,'serving bindings or control reviews'):
+            observe(control_reviews=controls[:1])
+        altered=deepcopy(bindings)
+        next(iter(altered.values()))['port']+=1
+        with self.assertRaisesRegex(ValueError,'serving bindings or control reviews'):
+            observe(relay_bindings=altered)
+        self.assertEqual(f._web_relay_leases_locked(self.plane),before)
+        self.assertEqual(self.plane.current_revision(),revision)
+        self.assertEqual(f.plan_pending_web_ingress(self.plane),plan)
+        retired={**leases[1],'phase':'RETIRING'}
+        self.plane.operate('fixture-retire','Retire unrelated test lease',lambda:f._web_relay_store_lease(self.plane,retired))
+        with self.assertRaisesRegex(ValueError,'complete durable lease cohort'):
+            observe()
+        with self.assertRaisesRegex(ValueError,'settled claimed serving leases'):
+            observe(leases=[leases[0],retired])
+        self.assertEqual(f._web_relay_leases_locked(self.plane)[0][retired['lease_id']],retired)
+        self.assertEqual(tls.select_remote_service_certificate(root,'portal.web.example.com')['revision'],first['revision'])
+
     def test_managed_replacement_retains_exact_predecessor_and_distinct_ports(self):
         import frp_mgmt_auth as mgmt
         import drlink_mgmt_sync as sync

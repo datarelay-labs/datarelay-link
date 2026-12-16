@@ -3437,6 +3437,12 @@ class SharedRelayFrontendOwner:
                     raise ValueError("shared web successor changes active lease or listener scope")
                 resource_options["predecessor"]=predecessor
             certificate_review=None
+            certificate_leases=None
+            def review_certificate_leases():
+                from copy import deepcopy
+                return frontend.review_web_certificate_lease_set(plane,self.supervisor._allocator,
+                    certificate_review,leases=[deepcopy(lane['lease']) for lane in self.supervisor._lanes.values()],
+                    relay_bindings=bindings,control_reviews=reviews)
             if certificate_identity is not None:
                 if (predecessor is None or any(v is not None for v in (promotion_pair,preparation_lease_id,
                         cancelled_preparation,committed_removal)) or self._published_preparation_id() is not None
@@ -3451,8 +3457,10 @@ class SharedRelayFrontendOwner:
                     plane._rollback_open_transaction()
                 if certificate_review['prior']!=plan:
                     raise ValueError('certificate successor prior plan changed')
+                certificate_leases=review_certificate_leases()
                 plan=certificate_review['successor']
                 resource_options['certificate_successor']=certificate_review
+                resource_options['certificate_lease_set_digest']=certificate_leases['digest']
             if promotion_pair is not None:
                 bindings=frontend.project_web_relay_promotion_bindings(bindings,*promotion_pair)
             stage=None
@@ -3467,6 +3475,7 @@ class SharedRelayFrontendOwner:
                        "candidate_sha256":None,"peer":None}
                 if certificate_review is not None:
                     stage["certificate_successor"]=certificate_review
+                    stage["certificate_lease_set"]=certificate_leases
                 if anchors is not None:
                     stage["serving_anchors"]=anchors
                 if committed_removal is not None:
@@ -3508,6 +3517,8 @@ class SharedRelayFrontendOwner:
                     # verifier continues to select the active peer.
                     stage["probe"]=tls.NativeWebRouteProof(self.generation,peer,**probe_options)
                     resources.assert_record_current()
+                    if certificate_leases is not None and review_certificate_leases()!=certificate_leases:
+                        raise ValueError('certificate successor serving lease cohort changed during staging')
                     if (self.generation.path.read_bytes()!=raw or not scheduler.current()
                             or tls._read_private_relay_frontend_journal(self.generation.base)!=journal
                             or self.supervisor._ingress is not scheduler

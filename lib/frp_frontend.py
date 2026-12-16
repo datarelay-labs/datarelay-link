@@ -839,6 +839,66 @@ def review_web_certificate_successor(plane, *, inventory, candidate, base_revisi
             'prior':prior,'successor':successor,'affected_publications':sorted(affected)}
 
 
+def review_web_certificate_lease_set(plane, allocator, certificate_review, *, leases,
+                                     relay_bindings, control_reviews):
+    """Fence the complete serving cohort for a detached certificate generation.
+
+    A certificate-only change invalidates the global plan digest of *every*
+    signed lease, including owners outside the affected SAN scope. Observe
+    the whole durable cohort on one registry/SQL snapshot. This receipt is
+    not a lease, a new scope, or permission to activate the successor.
+    Caller owns the supervisor and lifecycle locks.
+    """
+    import drlink_mcp_tls as tls
+    import drlink_mgmt_sync as mgmt
+    if plane.conn.in_transaction:
+        raise ValueError('certificate lease review requires independent snapshot')
+    with allocator.registry_lock():
+        state=allocator.load_registry()
+        plane.conn.execute('BEGIN')
+        try:
+            review=tls.assert_retained_web_certificate_successor_current(plane,certificate_review)
+            records,_=_web_relay_leases_locked(plane)
+            observed={item['lease_id']:item for item in leases}
+            if not records or len(observed)!=len(leases) or records!=observed:
+                raise ValueError('certificate successor requires exact complete durable lease cohort')
+            bindings={}
+            controls=[]
+            for lid,lease in sorted(records.items()):
+                scope=lease['scope']
+                control=lease.get('material_receipt',{}).get('control_review')
+                if (lease['phase']!='RESERVED' or _web_relay_role(records,lease)!='SERVING'
+                        or 'replacement' in lease and 'promotion_anchor' not in lease
+                        or 'direct_ingress' in lease or 'runtime_claim' not in lease
+                        or control is None or scope['plan_digest']!=review['prior']['digest']):
+                    raise ValueError('certificate successor requires settled claimed serving leases')
+                owner=scope['owner_id']
+                auth=mgmt.MgmtAuthContext(owner,state['clients'][owner],'',0,allocator=allocator)
+                _review_current_web_relay_scope_locked(plane,auth,lease,state)
+                owned=_web_relay_publication_bindings(lease)
+                if set(bindings)&set(owned):
+                    raise ValueError('certificate successor duplicate lease publication')
+                bindings.update(owned)
+                controls.append(control)
+            if (bindings!=relay_bindings or sorted(controls,key=lambda r:r['lease_id'])!=
+                    sorted(control_reviews,key=lambda r:r['lease_id'])):
+                raise ValueError('certificate successor serving bindings or control reviews changed')
+            validate_web_ingress_relay_bindings(review['prior'],bindings)
+            validate_web_ingress_relay_bindings(review['successor'],bindings)
+            # Bind immutable identities and operational lifetime without
+            # duplicating credentials or changing a signed scope.
+            receipt={'schema_version':1,'state':'NOT_ACTIVE',
+                'certificate_review_digest':review['digest'],
+                'prior_plan_digest':review['prior']['digest'],
+                'successor_plan_digest':review['successor']['digest'],
+                'lease_digests':{lid:_web_ingress_digest(lease) for lid,lease in sorted(records.items())},
+                'binding_digest':_web_ingress_digest(bindings)}
+            receipt['digest']=_web_ingress_digest(receipt)
+            return receipt
+        finally:
+            plane._rollback_open_transaction()
+
+
 def assert_pending_web_ingress_plan_current(plane, plan):
     """Re-review the exact route, selector and cert fingerprint before use."""
     if plan_pending_web_ingress(plane) != plan:
@@ -4230,7 +4290,7 @@ class NativeWebIngressResources:
     Only a caller holding the generation lifecycle can clean these resources.
     The pre-existing dedicated worker account/directory is never modified.
     """
-    def __init__(self,plane,plan,*,workspace,relay_bindings,directory,worker_uid,http_port,prior_sha256,ipv6=False,destinations=None,installed_generation=None,predecessor=None,certificate_successor=None):
+    def __init__(self,plane,plan,*,workspace,relay_bindings,directory,worker_uid,http_port,prior_sha256,ipv6=False,destinations=None,installed_generation=None,predecessor=None,certificate_successor=None,certificate_lease_set_digest=None):
         import secrets
         import drlink_mcp_tls as tls
         from copy import deepcopy
@@ -4290,7 +4350,13 @@ class NativeWebIngressResources:
             if (predecessor is None or predecessor.plan!=fresh['prior'] or plan!=fresh['successor']
                     or predecessor.bindings!=relay_bindings):
                 raise ValueError('certificate successor differs from exact serving resources')
+        if (certificate_successor is None and certificate_lease_set_digest is not None
+                or certificate_successor is not None and (
+                    not isinstance(certificate_lease_set_digest,str)
+                    or not re.fullmatch(r'[0-9a-f]{64}',certificate_lease_set_digest))):
+            raise ValueError('certificate generation requires complete serving lease review')
         self.certificate_successor=deepcopy(certificate_successor)
+        self.certificate_lease_set_digest=certificate_lease_set_digest
         self.root=root
         self.installed_generation=installed_generation
         self.boot_id=tls._native_boot_id() if root==Path('/') else None
@@ -4360,7 +4426,8 @@ class NativeWebIngressResources:
             result['boot_id']=self.boot_id
         if getattr(self,'certificate_successor',None) is not None:
             result['certificate_successor']={'review_digest':self.certificate_successor['digest'],
-                'prior_plan_digest':self.certificate_successor['prior']['digest']}
+                'prior_plan_digest':self.certificate_successor['prior']['digest'],
+                'lease_set_digest':self.certificate_lease_set_digest}
         return result
 
     def _persist(self):
