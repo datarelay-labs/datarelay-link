@@ -3233,6 +3233,170 @@ class HsiServiceHostnames(unittest.TestCase):
             self.assertFalse(Path(second["material_dir"]).exists())
             self.assertEqual(generation.proofs[-1]["retired_web_reviews"],tls._retired_web_reviews(web,next_web))
 
+    @unittest.skipUnless(sys.platform=="linux","native retained generation chain")
+    def test_retained_web_generation_chain_recovers_all_four_snapshots(self):
+        import base64
+        import hashlib
+        import socket
+        from contextlib import ExitStack
+        from copy import deepcopy
+        tls=drlink_mcp_tls
+        root=Path(self.tmp).resolve()
+        path=root/"etc/drlink/frontend.conf"
+        directory=root/"sockets"
+        directory.mkdir(mode=0o700)
+        def sha(raw):
+            return hashlib.sha256(raw).hexdigest()
+        def encoded(raw):
+            return base64.b64encode(raw).decode()
+        def identity(p):
+            info=Path(p).lstat()
+            return [info.st_dev,info.st_ino]
+        def seal(record):
+            record.pop("digest",None)
+            record["digest"]=frp_frontend._web_ingress_digest(record)
+            return record
+        review={"lease_id":"c"*32,"owner_id":"a"*32,"server_epoch":"epoch"}
+        control=tls._PRIVATE_RELAY_FRONTEND_MARKER+tls._relay_frontend_review_digest([review]).encode()+b"\n"
+        web={"schema_version":1,"plan_digest":"b"*64,"server_epoch":"epoch",
+             "http_port":18480,"ipv6":False,"routes":[
+                 {"publication_id":"pub","hostname":"portal.example.com","owner_id":"a"*32,
+                  "proxy_name":"proxy","generation":1,"selector_digest":"d"*64,
+                  "relay_port":18001,"lease_id":"c"*32,"public_scheme":"http",
+                  "application":"http","tls_mode":None,"certificate":None,
+                  "origin_tls_name":None,"origin_trust_sha256":None}]}
+        webs=[dict(web,socket_generation=c*32) for c in "abcd"]
+        raw=[control+b"prior"]+[tls._PRIVATE_WEB_FRONTEND_MARKER+
+             tls._web_frontend_review_digest(w).encode()+b"\n"+control for w in webs]
+        boot=tls._native_boot_id()
+        def worker(i):
+            return dict(boot_id=boot,prior_sha256=sha(raw[i]),
+                candidate_sha256=sha(raw[i+1]),workers=[[100+i,str(i+1)]],
+                started_ns=(i+1)*10**9,deadline_ns=(i+61)*10**9)
+        with ExitStack() as stack:
+            listeners=[]
+            records=[]
+            for i,w in enumerate(webs):
+                gid=w["socket_generation"]
+                material=root/("shared-web-"+gid)
+                material.mkdir(mode=0o700)
+                listener_path=frp_frontend.native_ingress_socket_path(directory,
+                    {"publication_id":"pub"},socket_generation=gid)
+                listener=stack.enter_context(socket.socket(socket.AF_UNIX,socket.SOCK_STREAM))
+                listener.bind(listener_path)
+                listener.listen(1)
+                listeners.append(listener)
+                records.append(seal(dict(schema_version=1,transaction_id=gid,socket_generation=gid,
+                    plan_digest=w["plan_digest"],prior_sha256=sha(raw[i]),
+                    candidate_sha256=sha(raw[i+1]),phase="STAGED",directory=str(directory),
+                    directory_identity=identity(directory),material_dir=str(material),
+                    material_identity=identity(material),worker_uid=os.geteuid(),
+                    files={},sockets={listener_path:identity(listener_path)},pending=None)))
+            inventory={r["transaction_id"]:r for r in records}
+            tls._write_web_resource_inventory(root,inventory)
+            self.assertEqual(tls._read_web_resource_inventory(root),inventory)
+            # A non-branching, contiguous chain only. Re-seal bad records
+            # so failure exercises the structural validator, not digest check.
+            for prior_hash in (records[0]["candidate_sha256"],"f"*64,records[3]["candidate_sha256"]):
+                invalid=deepcopy(inventory)
+                invalid[records[2]["transaction_id"]]["prior_sha256"]=prior_hash
+                seal(invalid[records[2]["transaction_id"]])
+                with self.assertRaisesRegex(ValueError,"predecessor binding"):
+                    tls._validate_web_resource_inventory(root,invalid)
+            invalid=deepcopy(inventory)
+            invalid[records[3]["transaction_id"]]["worker_uid"]+=1
+            seal(invalid[records[3]["transaction_id"]])
+            with self.assertRaisesRegex(ValueError,"same source topology"):
+                tls._validate_web_resource_inventory(root,invalid)
+            with self.assertRaisesRegex(ValueError,"inventory size"):
+                tls._validate_web_resource_inventory(root,{**inventory,"extra":records[0]})
+            def snapshot(i):
+                return dict(resource_record=records[i],review=webs[i],termination_identity=None,reaped=False)
+            journal=dict(schema_version=3,previous=encoded(raw[3]),candidate=encoded(raw[4]),
+                previous_sha256=sha(raw[3]),candidate_sha256=sha(raw[4]),
+                previous_reviews=[review],current_reviews=[review],previous_web_review=webs[2],
+                current_web_review=webs[3],retired_web_reviews=[],resource_record=records[3],
+                resource_phase="ACTIVE",termination_identity=None,
+                web_predecessor=snapshot(2),worker_predecessor=worker(3),
+                retained_predecessors=[dict(worker=worker(0),web=None),
+                    dict(worker=worker(1),web=snapshot(0)),dict(worker=worker(2),web=snapshot(1))])
+            path.write_bytes(raw[4])
+            tls._store_private_relay_frontend_journal(root,journal)
+            decoded=tls._read_private_relay_frontend_journal(root)
+            self.assertEqual(tls._recovery_web_resource_pair(root,decoded,inventory,raw[4]),(records[3],None))
+            self.assertEqual(tls._recovery_web_resource_pair(root,decoded,inventory,raw[3]),(records[3],None))
+            for mutation in ("pid","boot","hash","resource","order","reaped"):
+                altered=deepcopy(journal)
+                item=altered["retained_predecessors"][1]
+                if mutation=="pid":
+                    item["worker"]["workers"]=worker(3)["workers"]
+                elif mutation=="boot":
+                    item["worker"]["boot_id"]="11111111-1111-1111-1111-111111111111"
+                elif mutation=="hash":
+                    item["worker"]["candidate_sha256"]="f"*64
+                elif mutation=="resource":
+                    item["web"]=snapshot(1)
+                elif mutation=="order":
+                    altered["retained_predecessors"].reverse()
+                else:
+                    item["web"]["reaped"]=True
+                tls._store_private_relay_frontend_journal(root,altered)
+                with self.assertRaises(ValueError):
+                    tls._read_private_relay_frontend_journal(root)
+            tls._store_private_relay_frontend_journal(root,journal)
+            decoded=tls._read_private_relay_frontend_journal(root)
+            retirement=tls._plan_installed_reboot_web_retirement(raw[4],b"clean",decoded,records[3])
+            self.assertEqual(retirement["retained_predecessors"],journal["retained_predecessors"])
+            self.assertEqual(retirement["retired_web_reviews"],tls._retired_web_reviews(*webs))
+            with self.assertRaisesRegex(ValueError,"references Web predecessor"):
+                tls._plan_installed_reboot_web_retirement(raw[4],
+                    records[0]["material_dir"].encode(),decoded,records[3])
+            class RecoveryGeneration(tls.NativeRelayFrontendGeneration):
+                def reload_exact(self):
+                    self.reload_pending=True
+                def _workers(self):
+                    return {(42,"123")}
+                def verify_exact(self,expected):
+                    if sha(self.path.read_bytes())!=expected["config_sha256"]:
+                        return False
+                    self.reload_pending=False
+                    self.verified_generation=(expected["config_sha256"],frozenset(self._workers()))
+                    self.proofs.append(expected)
+                    return True
+            generation=object.__new__(RecoveryGeneration)
+            generation.base=root
+            generation.path=path
+            generation._initialize_generation_state(mock.Mock(),1)
+            generation.proofs=[]
+            args=dict(quarantine=mock.Mock(return_value=True),reload_exact=generation.reload_exact,
+                      verify_exact=generation.verify_exact)
+            with mock.patch.object(tls,"_render_current_frontend_config",return_value=("clean",443)), \
+                    mock.patch.object(tls,"_validate_frontend_candidate"):
+                with self.assertRaisesRegex(ValueError,"kernel listener still live"):
+                    tls.recover_private_relay_frontend(root,**args)
+                self.assertEqual(tls._read_web_resource_inventory(root),inventory)
+                self.assertEqual(path.read_bytes(),b"clean")
+                retained=tls._read_private_relay_frontend_journal(root)
+                self.assertEqual(retained["retained_predecessors"],journal["retained_predecessors"])
+                self.assertEqual(retained["retired_web_reviews"],tls._retired_web_reviews(*webs))
+                for listener in listeners[1:]:
+                    listener.close()
+                with self.assertRaisesRegex(ValueError,"kernel listener still live"):
+                    tls.recover_private_relay_frontend(root,**args)
+                self.assertEqual(tls._read_web_resource_inventory(root),inventory)
+                listeners[0].close()
+                with mock.patch.object(tls,"_clear_private_relay_frontend_journal",
+                                       side_effect=SystemExit(137)):
+                    with self.assertRaises(SystemExit):
+                        tls.recover_private_relay_frontend(root,**args)
+                self.assertEqual(tls._read_web_resource_inventory(root),{})
+                self.assertIsNotNone(tls._read_private_relay_frontend_journal(root))
+                tls.recover_private_relay_frontend(root,**args)
+            self.assertIsNone(tls._read_private_relay_frontend_journal(root))
+            self.assertEqual(tls._read_web_resource_inventory(root),{})
+            self.assertTrue(all(tls._web_resource_paths_absent(r) for r in records))
+            self.assertEqual(generation.proofs[-1]["retired_web_reviews"],tls._retired_web_reviews(*webs))
+
     @unittest.skipUnless(sys.platform=="linux","Linux generation socket namespace")
     def test_same_publication_can_own_distinct_generation_socket_paths(self):
         import socket
