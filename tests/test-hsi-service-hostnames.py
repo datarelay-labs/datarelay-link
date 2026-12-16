@@ -774,8 +774,10 @@ class HsiServiceHostnames(unittest.TestCase):
         first=tls._stage_remote_service_material(root,*material.material(('portal.web.example.com',)))
         plan=f.plan_pending_web_ingress(self.plane)
         clients={}
+        keys={}
         for owner in (OWNER_A,OWNER_B):
-            pem=ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(
+            keys[owner]=ec.generate_private_key(ec.SECP256R1())
+            pem=keys[owner].public_key().public_bytes(
                 serialization.Encoding.PEM,serialization.PublicFormat.SubjectPublicKeyInfo).decode()
             clients[owner]={'mgmt_status':'enrolled','mgmt_alg':mgmt.MGMT_ALG,'mgmt_pubkey':pem,
                 'mgmt_fingerprint':mgmt.pubkey_fingerprint(pem),'mgmt_mac_key':owner[0]*64,
@@ -830,6 +832,68 @@ class HsiServiceHostnames(unittest.TestCase):
         next(iter(altered.values()))['port']+=1
         with self.assertRaisesRegex(ValueError,'serving bindings or control reviews'):
             observe(relay_bindings=altered)
+        # Actual enrolled P-256 request signature verification, with isolated
+        # registry and nonce storage. Neither cross-owner consent nor a
+        # reused signed request can authorize the candidate.
+        import base64
+        import time
+        from cryptography.hazmat.primitives import hashes
+        nonces=set()
+        def verify(client,owner,headers,body,**kwargs):
+            return mgmt.verify_signed_mgmt_request(client['mgmt_pubkey'],owner,headers,body,**kwargs)
+        def consume(owner,nonce,now):
+            if (owner,nonce) in nonces:
+                return 'replayed request'
+            nonces.add((owner,nonce))
+        allocator.verify_mgmt_against_client.side_effect=verify
+        allocator.commit_nonce.side_effect=consume
+        current={'lease_set':receipt,'candidate_sha256':'9'*64}
+        def current_review():
+            return {'lease_set':observe(),'candidate_sha256':'9'*64}
+        def signed(lease,owner=None,**overrides):
+            owner=owner or lease['scope']['owner_id']
+            body={'protocol_version':5,'lease_id':lease['lease_id'],
+                'server_epoch':lease['scope']['server_epoch'],'scope_digest':lease['scope']['digest'],
+                'certificate_review_digest':receipt['certificate_review_digest'],
+                'lease_set_digest':receipt['digest'],'successor_plan_digest':receipt['successor_plan_digest'],
+                'candidate_sha256':current['candidate_sha256'],**overrides}
+            raw=json.dumps(body).encode()
+            ts=int(time.time());nonce=mgmt.new_nonce()
+            message=mgmt.signed_message(owner,raw,ts,nonce,op=mgmt.MGMT_OP_WEB_RELAY_PROMOTE,
+                method='POST',path='/v1/web-relay/promote')
+            if isinstance(message,str): message=message.encode()
+            signature=base64.b64encode(keys[owner].sign(message,ec.ECDSA(hashes.SHA256()))).decode()
+            headers={'X-Machine-Id':owner,'X-Timestamp':str(ts),'X-Mgmt-Nonce':nonce,
+                'X-Mgmt-Signature':signature,'X-Mgmt-Auth':'1'}
+            return headers,raw
+        def consent(headers,raw):
+            return f.authorize_web_certificate_successor(self.plane,verifier,headers,raw,
+                review_current=current_review,owned_lease=lambda lid:next(l for l in leases if l['lease_id']==lid))
+        with self.assertRaisesRegex(ValueError,'lease cohort changed'):
+            consent(*signed(leases[0],OWNER_B))
+        with self.assertRaisesRegex(ValueError,'candidate changed'):
+            consent(*signed(leases[0],candidate_sha256='8'*64))
+        headers,raw=signed(leases[0])
+        first_consent,reply=consent(headers,raw)
+        mac=reply.pop('response_hmac')
+        self.assertEqual(mac,mgmt.hmac_hex(clients[OWNER_A]['mgmt_mac_key'],mgmt.canonical_json(reply)))
+        self.assertEqual(first_consent['state'],'AUTHORIZED_NOT_ACTIVE')
+        with self.assertRaisesRegex(sync.MgmtAuthError,'replayed'):
+            consent(headers,raw)
+        consents={leases[0]['lease_id']:first_consent}
+        with self.assertRaisesRegex(ValueError,'every serving owner'):
+            f.assert_web_certificate_successor_consents(current,consents)
+        second_consent,_=consent(*signed(leases[1]))
+        consents[leases[1]['lease_id']]=second_consent
+        self.assertEqual(f.assert_web_certificate_successor_consents(current,consents)['state'],'AUTHORIZED_NOT_ACTIVE')
+        forged=deepcopy(consents)
+        forged[leases[1]['lease_id']]['scope_digest']='0'*64
+        item=forged[leases[1]['lease_id']]
+        item['digest']=f._web_ingress_digest({k:v for k,v in item.items() if k!='digest'})
+        with self.assertRaisesRegex(ValueError,'current generation'):
+            f.assert_web_certificate_successor_consents(current,forged)
+        with self.assertRaisesRegex(ValueError,'current generation'):
+            f.assert_web_certificate_successor_consents({**current,'candidate_sha256':'8'*64},consents)
         self.assertEqual(f._web_relay_leases_locked(self.plane),before)
         self.assertEqual(self.plane.current_revision(),revision)
         self.assertEqual(f.plan_pending_web_ingress(self.plane),plan)

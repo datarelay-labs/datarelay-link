@@ -892,6 +892,9 @@ def review_web_certificate_lease_set(plane, allocator, certificate_review, *, le
                 'prior_plan_digest':review['prior']['digest'],
                 'successor_plan_digest':review['successor']['digest'],
                 'lease_digests':{lid:_web_ingress_digest(lease) for lid,lease in sorted(records.items())},
+                'lease_identities':{lid:{'owner_id':lease['scope']['owner_id'],
+                    'scope_digest':lease['scope']['digest'],'server_epoch':lease['scope']['server_epoch']}
+                    for lid,lease in sorted(records.items())},
                 'binding_digest':_web_ingress_digest(bindings)}
             receipt['digest']=_web_ingress_digest(receipt)
             return receipt
@@ -2704,6 +2707,96 @@ def renew_authenticated_web_relay_lease(plane,verifier,headers,raw,*,owned_lease
                 'previous_until':request['expected_until'],'state':'RENEWED',
                 'activation':'NOT_ACTIVE'},auth)
         return plane.operate('web-relay-renew','Extended existing private relay operational deadline',writer)
+
+
+def authorize_web_certificate_successor(plane,verifier,headers,raw,*,review_current,owned_lease):
+    """Authenticate one owner's exact certificate-only generation consent.
+
+    Internal protocol v5 promotion prerequisite. The native supervisor owns
+    the staged candidate and retains this non-secret receipt in memory only.
+    Nonce admission is durable; consent is never replayed after owner restart.
+    This does not issue a new scope, renew a lease, or activate a listener.
+    """
+    import drlink_mgmt_sync as mgmt
+    import frp_mgmt_auth as identity
+    if (not isinstance(verifier,mgmt.AllocatorMgmtVerifier) or plane.conn.in_transaction
+            or not isinstance(raw,bytes) or not 0<len(raw)<=4096
+            or not callable(review_current) or not callable(owned_lease)):
+        raise ValueError('invalid certificate successor consent boundary')
+    request=json.loads(raw.decode('utf-8'),object_pairs_hook=_unique_json)
+    digests={'scope_digest','certificate_review_digest','lease_set_digest',
+             'successor_plan_digest','candidate_sha256'}
+    if (not isinstance(request,dict) or set(request)!=digests|{
+            'protocol_version','lease_id','server_epoch'}
+            or type(request['protocol_version']) is not int or request['protocol_version']!=5
+            or not isinstance(request['lease_id'],str) or not re.fullmatch(r'[0-9a-f]{32}',request['lease_id'])
+            or not isinstance(request['server_epoch'],str) or not request['server_epoch']
+            or any(not isinstance(request[k],str) or not re.fullmatch(r'[0-9a-f]{64}',request[k])
+                   for k in digests)):
+        raise ValueError('invalid certificate successor consent request')
+    auth=mgmt._authenticate_mgmt_api(verifier,headers,raw,op=identity.MGMT_OP_WEB_RELAY_PROMOTE,
+                                    method='POST',path='/v1/web-relay/promote')
+    mgmt._require_managed_host(plane,auth.machine_id)
+    mgmt._commit_auth_nonce(verifier,auth)
+    observed=owned_lease(request['lease_id'])
+    current=review_current()
+    cohort=current['lease_set']
+    expected={'certificate_review_digest':cohort['certificate_review_digest'],
+              'lease_set_digest':cohort['digest'],'successor_plan_digest':cohort['successor_plan_digest'],
+              'candidate_sha256':current['candidate_sha256']}
+    if any(request[k]!=v for k,v in expected.items()):
+        raise ValueError('certificate successor consent candidate changed')
+    with auth.allocator.registry_lock():
+        state=auth.allocator.load_registry()
+        plane.conn.execute('BEGIN')
+        try:
+            records,_=_web_relay_leases_locked(plane)
+            lease=records.get(request['lease_id'])
+            if (lease is None or lease!=observed or lease['scope']['owner_id']!=auth.machine_id
+                    or lease['scope']['server_epoch']!=request['server_epoch']
+                    or lease['scope']['digest']!=request['scope_digest']
+                    or cohort['lease_digests']!={lid:_web_ingress_digest(item) for lid,item in sorted(records.items())}
+                    or _relay_management_identity(state['clients'][auth.machine_id])!=_relay_management_identity(auth.client)):
+                raise ValueError('certificate successor consent lease cohort changed')
+            _review_current_web_relay_scope_locked(plane,auth,lease,state)
+            receipt={**request,'owner_id':auth.machine_id,'lease_digest':_web_ingress_digest(lease),
+                'state':'AUTHORIZED_NOT_ACTIVE','activation':'NOT_ACTIVE'}
+            receipt['digest']=_web_ingress_digest(receipt)
+        finally:
+            plane._rollback_open_transaction()
+    if review_current()!=current:
+        raise ValueError('certificate successor consent authority changed after verification')
+    return receipt,mgmt._with_response_mac(receipt,auth)
+
+
+def assert_web_certificate_successor_consents(current,consents):
+    """Require the complete exact cohort; one owner's consent cannot cover another."""
+    cohort=current['lease_set']
+    if not isinstance(consents,dict) or set(consents)!=set(cohort['lease_digests']):
+        raise ValueError('certificate successor requires every serving owner consent')
+    owners=set()
+    for lid,receipt in consents.items():
+        fields={'protocol_version','lease_id','server_epoch','scope_digest','certificate_review_digest',
+            'lease_set_digest','successor_plan_digest','candidate_sha256','owner_id','lease_digest',
+            'state','activation','digest'}
+        if (not isinstance(receipt,dict) or set(receipt)!=fields
+                or receipt['digest']!=_web_ingress_digest({k:v for k,v in receipt.items() if k!='digest'})
+                or type(receipt['protocol_version']) is not int or receipt['protocol_version']!=5
+                or receipt['lease_id']!=lid or receipt['lease_digest']!=cohort['lease_digests'][lid]
+                or {k:receipt[k] for k in ('owner_id','scope_digest','server_epoch')}!=cohort['lease_identities'][lid]
+                or receipt['certificate_review_digest']!=cohort['certificate_review_digest']
+                or receipt['lease_set_digest']!=cohort['digest']
+                or receipt['successor_plan_digest']!=cohort['successor_plan_digest']
+                or receipt['candidate_sha256']!=current['candidate_sha256']
+                or receipt['state']!='AUTHORIZED_NOT_ACTIVE' or receipt['activation']!='NOT_ACTIVE'
+                or not isinstance(receipt['owner_id'],str) or receipt['owner_id'] in owners):
+            raise ValueError('certificate successor consent does not match current generation')
+        owners.add(receipt['owner_id'])
+    result={'schema_version':1,'state':'AUTHORIZED_NOT_ACTIVE','lease_set_digest':cohort['digest'],
+            'candidate_sha256':current['candidate_sha256'],
+            'consent_digests':{lid:consents[lid]['digest'] for lid in sorted(consents)}}
+    result['digest']=_web_ingress_digest(result)
+    return result
 
 
 def authenticated_web_relay_promotion(plane,verifier,headers,raw,*,promote=None,observe):

@@ -3669,6 +3669,61 @@ class SharedRelayFrontendOwner:
                     self.supervisor._web_resources=None
                 raise
 
+    def _current_certificate_successor_authority(self):
+        """Observe the exact detached native stage without selecting it."""
+        import frp_frontend as frontend
+        stage=getattr(self,"_web_successor",None)
+        prior=getattr(self.supervisor,"_ingress",None)
+        if (self.blocked or stage is None or stage.get("certificate_successor") is None
+                or prior is None or not prior.current() or stage.get("probe") is None):
+            raise ValueError("certificate successor native stage unavailable")
+        resources=stage["resources"]
+        resources.assert_record_current()
+        current=frontend.review_web_certificate_lease_set(self.supervisor._plane,self.supervisor._allocator,
+            stage["certificate_successor"],leases=[lane["lease"] for lane in self.supervisor._lanes.values()],
+            relay_bindings=resources.bindings,control_reviews=self._current_web_control_reviews())
+        if (current!=stage["certificate_lease_set"]
+                or resources.certificate_lease_set_digest!=current['digest']
+                or resources.candidate_sha256!=stage["candidate_sha256"]
+                or stage["peer"] is not resources.peer
+                or stage["probe"].peer is not resources.peer or stage["probe"].used):
+            raise ValueError("certificate successor staged authority changed")
+        return {"lease_set":current,"candidate_sha256":stage["candidate_sha256"]}
+
+    def authorize_staged_web_certificate_successor(self,verifier,headers,raw):
+        """Internal signed consent collection; no installed dispatch until commit exists."""
+        import frp_frontend as frontend
+        import drlink_mgmt_sync as mgmt
+        from frp_control_locks import acquire_lifecycle_lock
+        if not isinstance(verifier,mgmt.AllocatorMgmtVerifier) or verifier.allocator is not self.supervisor._allocator:
+            raise ValueError('certificate successor requires exact native verifier')
+        with self.supervisor._lock, acquire_lifecycle_lock(self.generation.base,timeout=30):
+            def owned(lease_id):
+                lane=self.supervisor._lanes.get(lease_id)
+                if lane is None or not self.contains(lane['lease']):
+                    raise ValueError('certificate successor serving lease unavailable')
+                route=next(iter(lane['lease']['scope']['routes'].values()))
+                return self.supervisor._verified_public_web_lease(lane,route)
+            receipt,reply=frontend.authorize_web_certificate_successor(self.supervisor._plane,
+                verifier,headers,raw,review_current=self._current_certificate_successor_authority,
+                owned_lease=owned)
+            stage=self._web_successor
+            consents=stage.setdefault('certificate_consents',{})
+            prior=consents.get(receipt['lease_id'])
+            if prior is not None and prior!=receipt:
+                raise ValueError('certificate successor consent changed')
+            consents[receipt['lease_id']]=receipt
+            return reply
+
+    def review_staged_web_certificate_consents(self):
+        """All-owner consent prerequisite, never activation or new admission."""
+        import frp_frontend as frontend
+        from frp_control_locks import acquire_lifecycle_lock
+        with self.supervisor._lock, acquire_lifecycle_lock(self.generation.base,timeout=30):
+            authority=self._current_certificate_successor_authority()
+            return frontend.assert_web_certificate_successor_consents(authority,
+                self._web_successor.get('certificate_consents',{}))
+
     def apply_staged_web_successor(self):
         """Internal same-scope rollover, no new public management operation."""
         return self._apply_staged_web_successor(promotion=False)

@@ -2097,6 +2097,32 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
                                 candidate_revision=replacement['revision'])
                         self.assertEqual(lease_review.call_count,2)
                         self.assertEqual(owner._web_successor['certificate_lease_set'],lease_proof)
+                        # Exercise the native stage owner/consent handoff. The
+                        # enrolled signature and complete cohort checks are
+                        # exercised against real leases in the authority test.
+                        import drlink_mgmt_sync as mgmt
+                        verifier=mgmt.AllocatorMgmtVerifier(supervisor._allocator)
+                        consent={'lease_id':lease_id,'digest':'7'*64}
+                        def authorize(plane,v,headers,raw,*,review_current,owned_lease):
+                            self.assertIs(v,verifier)
+                            self.assertEqual(review_current(),{'lease_set':lease_proof,
+                                'candidate_sha256':owner._web_successor['candidate_sha256']})
+                            self.assertEqual(owned_lease(lease_id),lease)
+                            return consent,{'state':'AUTHORIZED_NOT_ACTIVE'}
+                        supervisor._verified_public_web_lease=mock.Mock(return_value=lease)
+                        with mock.patch.object(frontend,'review_web_certificate_lease_set',return_value=lease_proof), \
+                                mock.patch.object(frontend,'authorize_web_certificate_successor',side_effect=authorize), \
+                                mock.patch.object(frontend,'assert_web_certificate_successor_consents',
+                                    return_value={'state':'AUTHORIZED_NOT_ACTIVE'}) as all_consents:
+                            self.assertEqual(owner.authorize_staged_web_certificate_successor(verifier,{},b'{}'),
+                                {'state':'AUTHORIZED_NOT_ACTIVE'})
+                            self.assertEqual(owner.review_staged_web_certificate_consents(),{'state':'AUTHORIZED_NOT_ACTIVE'})
+                            self.assertEqual(all_consents.call_args.args[1],{lease_id:consent})
+                        with mock.patch.object(frontend,'review_web_certificate_lease_set',return_value={'digest':'8'*64}):
+                            with self.assertRaisesRegex(ValueError,'staged authority changed'):
+                                owner.review_staged_web_certificate_consents()
+                        self.assertTrue(scheduler.current())
+                        self.assertEqual(tls._read_private_relay_frontend_journal(root),before)
                         resources=owner._web_successor['resources']
                         self.assertEqual(resources.plan,detached)
                         cert=Path(resources.cert_files[first['scope_id']]['certificate'])
