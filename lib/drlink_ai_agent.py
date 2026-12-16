@@ -20,7 +20,7 @@ import urllib.request
 from pathlib import Path
 from typing import Optional
 
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 
 from drlink_control_plane import ControlPlaneError, path_allowed, validate_safe_path
 from drlink_agent_jobs import JOB_OPERATIONS, JobError, default_supervisor
@@ -429,14 +429,15 @@ class AgentLoop:
                 # cause legacy service-account execution.
                 profile = None
             payload = mgmt.claim_ai_jobs_on_server(
-                root=self.agent_root, limit=4, wait_ms=self.wait_ms,
-                execution={'version':1,'profile':profile},
+                root=self.agent_root, limit=1, wait_ms=0,
+                execution={'version':1,'profile':profile,'worker':'file-v1'},
             )
-            # Defense at the execution boundary: only empty readiness receipts
-            # are admitted until account-bound native dispatch is implemented.
-            if payload.get('execution') != {'version':1,'state':'not_ready'} or payload.get('jobs') != []:
+            expected='file_ready' if profile is not None else 'not_ready'
+            if (payload.get('execution') != {'version':1,'state':expected}
+                    or not isinstance(payload.get('jobs'),list) or len(payload['jobs'])>1
+                    or (profile is None and payload['jobs'])):
                 raise ControlPlaneError('Account-bound execution is not ready')
-            return []
+            return payload['jobs']
         body = {"limit": 4}
         timeout = 10
         if self.wait_ms:
@@ -529,10 +530,70 @@ class AgentLoop:
                 if self.stop_event.wait(0.2 * (attempt + 1)):
                     return
 
+    def _execute_account_bound_file(self,job):
+        """The authenticated claim is the only input to the selected-account worker."""
+        import hashlib
+        import drlink_v24_runtime as runtime
+        import drlink_mcp_full_control as full
+        import drlink_mgmt_sync as mgmt
+        from drlink_control_plane import posix_execution_path_allowed
+        from frp_control_locks import ExclusiveFileLock
+        grant=job.get('execution')
+        keys={'version','principal','endpoint','client','enrollment','epoch','account','identity',
+              'rule','references','capability','operand','patterns','arguments_digest','rule_expiry',
+              'job_id','attempt_id','claim_token','deadline_at','issued_at'}
+        if (not isinstance(grant,dict) or set(grant)!=keys or type(grant['version']) is not int
+                or grant['version']!=1 or type(grant['epoch']) is not int or grant['epoch']<1
+                or any(not isinstance(grant[k],str) or not grant[k] for k in ('principal','endpoint','client','enrollment'))
+                or job.get('capability') not in full.FILE_ACTIONS):
+            raise ControlPlaneError('Missing or unsupported account-bound grant')
+        if any(not isinstance(job.get(k),str) or not job[k] or grant.get(g)!=job[k]
+               for k,g in (('id','job_id'),('attempt_id','attempt_id'),('claim_token','claim_token'),('deadline_at','deadline_at'),('capability','capability'))):
+            raise ControlPlaneError('Execution attempt binding changed')
+        args=job.get('arguments');patterns=job.get('patterns')
+        if (not isinstance(args,dict) or not isinstance(patterns,list) or grant.get('patterns')!=patterns
+                or grant.get('arguments_digest')!=hashlib.sha256(json.dumps(args,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode('ascii')).hexdigest()):
+            raise ControlPlaneError('Execution argument binding changed')
+        if job['capability']!='list_processes' and grant.get('operand')!=args.get('path'):
+            raise ControlPlaneError('Execution path binding changed')
+        path,_,_=runtime._read_protected_execution_state(self.agent_root)
+        # Serialize setup changes through the existing owner lock while the
+        # bounded one-shot operation executes; never hold across transport I/O.
+        with ExclusiveFileLock(path.with_name('client-synchronize.lock'),timeout=2):
+            _,state,machine=runtime._read_protected_execution_state(self.agent_root)
+            profile=runtime._approved_profile_from_state(state,machine)
+            if profile is None or grant.get('client')!=machine:
+                raise ControlPlaneError('Execution target or approval changed')
+            public=mgmt.MGMT.canonicalize_pubkey_from_private(mgmt._identity_key_path(self.agent_root))
+            if grant.get('enrollment')!=hashlib.sha256(public.encode('utf-8')).hexdigest():
+                raise ControlPlaneError('Execution enrollment changed')
+            name=grant.get('account')
+            if not isinstance(name,str) or name not in profile['accounts'] or (args.get('run_as') is not None and args['run_as']!=name):
+                raise ControlPlaneError('Execution account not approved')
+            if grant.get('identity')!={'generation':profile['generation'],'account_digest':full.identity_digest(profile['accounts'][name])}:
+                raise ControlPlaneError('Execution approval changed')
+            account=full.approved_execution_account(profile,name)
+            if job['capability']!='list_processes' and not posix_execution_path_allowed(args.get('path'),[root.rstrip('/')+'/**' for root in account.roots]):
+                raise ControlPlaneError('Execution path outside approved account roots')
+            # Fixed short absolute authority window, not the future renewable
+            # Command/Job lease. Never launch with malformed or expired time.
+            now=datetime.now(timezone.utc)
+            def moment(value):
+                if not isinstance(value,str):raise ControlPlaneError('Invalid execution deadline')
+                parsed=datetime.fromisoformat(value.replace('Z','+00:00'))
+                if parsed.tzinfo is None:raise ControlPlaneError('Invalid execution deadline')
+                return parsed
+            issued=moment(grant.get('issued_at'))
+            end=min(moment(job['deadline_at']),issued+timedelta(seconds=30))
+            if grant.get('rule_expiry') is not None:end=min(end,moment(grant['rule_expiry']))
+            remaining=(end-now).total_seconds()
+            if issued>now or remaining<=0:
+                raise ControlPlaneError('Execution authority expired')
+            return full.execute_account_file_action(account,job['capability'],args,patterns,timeout=min(30,remaining),
+                authority_deadline=time.monotonic()+min(30,remaining))
+
     def run_once(self) -> int:
         jobs = self._claim()
-        if self._account_bound_execution and jobs:
-            raise ControlPlaneError('Account-bound native dispatch is not ready')
         for job in jobs:
             job_id = job.get("id")
             claim_token = job.get("claim_token")
@@ -548,12 +609,14 @@ class AgentLoop:
                 )
                 continue
             try:
-                result = execute_local(
-                    job.get("capability") or "",
-                    job.get("arguments") or {},
-                    patterns=job.get("patterns") or [],
-                    timeout=job.get("timeout"),
-                )
+                if self._account_bound_execution:
+                    result = self._execute_account_bound_file(job)
+                elif 'execution' in job:
+                    raise ControlPlaneError('Account-bound grant cannot use legacy executor')
+                else:
+                    result = execute_local(
+                        job.get("capability") or "",job.get("arguments") or {},
+                        patterns=job.get("patterns") or [],timeout=job.get("timeout"))
             except ControlPlaneError as exc:
                 result = {"result": "DENY", "error": str(exc)}
             except Exception as exc:

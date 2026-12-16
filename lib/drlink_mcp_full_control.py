@@ -881,9 +881,19 @@ def execute_file_action(action: str, arguments: dict, patterns: list[str],
     return execute_account_file_action(configured_account(account_name), action, arguments, patterns)
 
 
-def execute_account_file_action(account: Account, action: str, arguments: dict, patterns: list[str]) -> dict:
+def _worker_time_left(timeout, authority_deadline):
+    if authority_deadline is None:
+        return timeout
+    remaining = min(timeout, authority_deadline - time.monotonic())
+    if remaining <= 0:
+        raise FullControlDenied("Native file operation authority expired")
+    return remaining
+
+
+def execute_account_file_action(account: Account, action: str, arguments: dict, patterns: list[str], *, timeout=35, authority_deadline=None) -> dict:
     """Shared account-scoped File/Process Worker; account is executor-owned."""
-    account.launch_options()
+    options = account.launch_options()
+    timeout = _worker_time_left(timeout, authority_deadline)
     if action not in FILE_ACTIONS:
         raise FullControlDenied("Unknown Native file/process action")
     if not isinstance(arguments, dict):
@@ -899,9 +909,9 @@ def execute_account_file_action(account: Account, action: str, arguments: dict, 
     proc = subprocess.Popen([sys.executable, "-I", str(Path(__file__).resolve()), "--file-worker"],
                             cwd="/", env=account.environment(), stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            start_new_session=True, close_fds=True, **account.launch_options())
+                            start_new_session=True, close_fds=True, **options)
     native = capture_process(
-        proc, input_data=encoded, timeout_seconds=35,
+        proc, input_data=encoded, timeout_seconds=timeout,
         stdout_limit=2 * WINDOW, stderr_limit=0,
     )
     if native is not None:
@@ -912,7 +922,7 @@ def execute_account_file_action(account: Account, action: str, arguments: dict, 
             raise FullControlDenied("Native file worker response too large")
     else:
         try:
-            raw, _ = proc.communicate(encoded, timeout=35)
+            raw, _ = proc.communicate(encoded, timeout=timeout)
         except subprocess.TimeoutExpired:
             os.killpg(proc.pid, signal.SIGKILL)
             proc.communicate()
