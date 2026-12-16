@@ -667,9 +667,17 @@ class SharedRateLimiter:
 
 
 class MCPBridge:
-    def __init__(self, root: Optional[str] = None, plane: Optional[ControlPlane] = None, *, auto_agents: bool = False):
+    def __init__(self, root: Optional[str] = None, plane: Optional[ControlPlane] = None, *,
+                 auto_agents: bool = False, native_server_runtime=None):
         self.root = root or resolve_root()
         self.plane = plane or ControlPlane(self.root)
+        if native_server_runtime is not None:
+            import drlink_mcp_full_control as full
+            if (not isinstance(native_server_runtime,full.NativeServerRuntime)
+                    or os.path.realpath(native_server_runtime.policy_root)!=os.path.realpath(self.root)):
+                raise ValueError("Invalid Native Server runtime or policy root")
+            self._native_full=native_server_runtime
+        self._native_server_selected=native_server_runtime is not None
         self.running_ops = {}
         self._lock = threading.Lock()
         self._sweep_stop = threading.Event()
@@ -716,6 +724,10 @@ class MCPBridge:
         """The one runtime: in this process, or the shared one when workers are running."""
         path = os.environ.get("DRLINK_MCP_FULLCONTROL_SOCKET", "")
         with self._lock:
+            if self._native_server_selected:
+                if path:
+                    raise full.FullControlDenied("Conflicting Native Server execution owners")
+                return self._native_full
             if path:
                 remote = getattr(self, "_remote_full", None)
                 if remote is None or remote.path != path:
@@ -979,7 +991,8 @@ class MCPBridge:
             owner = str(principal["id"] or "")
             runtime = self._full_control_runtime(full)
             operation = aliases.get(name, name)
-            accounts = full.eligible_accounts()
+            native=isinstance(runtime,full.NativeServerRuntime)
+            profile,accounts=runtime.profile_snapshot() if native else (None,full.eligible_accounts())
             requested = arguments.get("run_as")
             if "run_as" in arguments and (not isinstance(requested, str) or not requested):
                 raise full.FullControlDenied("Invalid execution account")
@@ -1016,8 +1029,10 @@ class MCPBridge:
             decision = v24.resolve_ai_execution_grant(
                 self.plane, identity=principal["name"], principal_id=str(principal["id"]),
                 destination=target, capability=capability, operand=operand, run_as=requested, local_accounts=accounts,
-                legacy_account=full.legacy_execution_account(), legacy_rule_ids=full.legacy_execution_rule_ids(), rule_id=grant_rule,
-                validate_operand=validate_operand, reader_account=full.reader_execution_account(accounts))
+                legacy_account=None if native else full.legacy_execution_account(),
+                legacy_rule_ids=None if native else full.legacy_execution_rule_ids(), rule_id=grant_rule,
+                validate_operand=validate_operand, reader_account=None if native else full.reader_execution_account(accounts),
+                approved_profile=profile)
             if decision["action"] != "ALLOW":
                 if job_context is not None:
                     runtime.revoke(owner, arguments["job_id"])
@@ -1038,8 +1053,9 @@ class MCPBridge:
                     options = dict(arguments)
                     options["cwd"] = canonical_cwd
                     options.pop("run_as", None)
+                    extra={"grant_evidence":decision} if native else {}
                     payload = runtime.start(owner, options, patterns, git=name == "server_git",
-                                            account_name=account.name, grant_rule=decision["winner"]["id"])
+                                            account_name=account.name, grant_rule=decision["winner"]["id"],**extra)
                 elif name == "server_job_poll":
                     payload = runtime.poll(owner, arguments["job_id"],
                                            stdout_cursor=arguments.get("stdout_cursor", 0),
@@ -1053,7 +1069,11 @@ class MCPBridge:
             else:
                 options = dict(arguments)
                 options.pop("run_as", None)
-                payload = full.execute_file_action(operation, options, patterns, account_name=account.name)
+                if native:
+                    payload=runtime.file_action(owner,operation,options,patterns,account_name=account.name,
+                        grant_rule=decision["winner"]["id"],grant_evidence=decision)
+                else:
+                    payload = full.execute_file_action(operation, options, patterns, account_name=account.name)
             result = "ALLOW"
         except full.FullControlFileNotFound:
             result = "NOT_FOUND"
@@ -1081,7 +1101,8 @@ class MCPBridge:
                   "note":"Command discovery only. File/process permissions are evaluated separately.",
                   "os_access_verified":False}
         try:
-            accounts = full.eligible_accounts()
+            native=self._native_server_selected
+            profile,accounts=self._full_control_runtime(full).profile_snapshot() if native else (None,full.eligible_accounts())
             def validate(account_name, patterns, value):
                 try:
                     full.allowed_cwd(full.default_cwd(accounts[account_name]), patterns, accounts[account_name])
@@ -1091,8 +1112,10 @@ class MCPBridge:
             def resolve(requested=None):
                 return v24.resolve_ai_execution_grant(
                     self.plane, identity=principal["name"], principal_id=str(principal["id"]),
-                    destination=target, capability="exec", run_as=requested, local_accounts=accounts, legacy_account=full.legacy_execution_account(), legacy_rule_ids=full.legacy_execution_rule_ids(),
-                    validate_operand=validate)
+                    destination=target, capability="exec", run_as=requested, local_accounts=accounts,
+                    legacy_account=None if native else full.legacy_execution_account(),
+                    legacy_rule_ids=None if native else full.legacy_execution_rule_ids(),
+                    validate_operand=validate,approved_profile=profile)
             choices = []
             for name, account in accounts.items():
                 grant = resolve(name)
@@ -1118,7 +1141,7 @@ class MCPBridge:
 
     def _call_server_self(self, principal, name: str, arguments: dict) -> dict:
         """Server-target policy is independent of enrolled Managed Host identity."""
-        if (os.environ.get("DRLINK_MCP_SERVER_FULL_CONTROL_ENABLED") == "1"
+        if ((self._native_server_selected or os.environ.get("DRLINK_MCP_SERVER_FULL_CONTROL_ENABLED") == "1")
                 and name not in ("get_server", "get_system_info")):
             return self._call_server_full(principal, name, arguments)
         if "run_as" in arguments:

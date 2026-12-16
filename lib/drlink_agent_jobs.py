@@ -463,20 +463,36 @@ class JobSupervisor:
     def start(self, job_key, command, *, owner, host_id, execution_timeout,
               retention_ttl: int = DEFAULT_RETENTION_TTL, account=None, cwd=None, patterns=None,
               authority=None, authority_deadline=None, authority_check=None, launch_deadline=None,
-              renewable=False, lease_deadline=None) -> dict:
+              renewable=False, lease_deadline=None, native_argv=None) -> dict:
         key = self._check_key(job_key)
         if not isinstance(owner, str) or not owner or not isinstance(host_id, str) or not host_id:
             raise JobError("invalid", "owner and host are required")
-        if (not isinstance(command, str) or not command.strip()
-                or len(command.encode("utf-8")) > MAX_COMMAND_BYTES):
-            raise JobError("invalid", "command must be non-empty text within the size limit")
+        if native_argv is None:
+            if (not isinstance(command, str) or not command.strip()
+                    or len(command.encode("utf-8")) > MAX_COMMAND_BYTES):
+                raise JobError("invalid", "command must be non-empty text within the size limit")
+            workload = ("shell", command)
+        else:
+            # Server-self argv must preserve literal arguments. Do not turn
+            # an argv request into shell syntax or enable it for legacy jobs.
+            if (account is None or command is not None or not isinstance(native_argv, list)
+                    or not native_argv or len(native_argv)>4096
+                    or any(not isinstance(arg,str) or "\x00" in arg for arg in native_argv)
+                    or not native_argv[0]
+                    or len(json.dumps(native_argv,ensure_ascii=True).encode("ascii"))>MAX_COMMAND_BYTES):
+                raise JobError("invalid","Invalid native argv")
+            workload=("argv",list(native_argv))
         if (isinstance(execution_timeout, bool) or not isinstance(execution_timeout, int)
                 or not 1 <= execution_timeout <= self.max_execution_seconds):
             raise JobError("invalid", "execution_timeout out of range")
         if (isinstance(retention_ttl, bool) or not isinstance(retention_ttl, int)
                 or not 1 <= retention_ttl <= MAX_RETENTION_TTL):
             raise JobError("invalid", "retention_ttl out of range")
-        fingerprint = hashlib.sha256(("%s\0%s" % (owner, command)).encode("utf-8")).hexdigest()
+        if native_argv is None:
+            fingerprint = hashlib.sha256(("%s\0%s" % (owner, command)).encode("utf-8")).hexdigest()
+        else:
+            from drlink_mcp_full_control import identity_digest
+            fingerprint = identity_digest({"owner":owner,"argv":workload[1]})
         native = account is not None
         if type(renewable) is not bool or (renewable and not native):
             raise JobError('forbidden','Renewable jobs require native account-bound authority')
@@ -535,7 +551,7 @@ class JobSupervisor:
             if native:
                 # Preserve launch intent even on ambiguous submission; never
                 # delete its durable record and invite replay.
-                return self._spawn_native(key,command,owner,host_id,execution_timeout,
+                return self._spawn_native(key,workload,owner,host_id,execution_timeout,
                     retention_ttl,fingerprint,account,cwd,authority,authority_deadline,authority_check,
                     launch_deadline,owner_binding,renewable,lease_deadline)
             try:
@@ -662,7 +678,7 @@ class JobSupervisor:
         if current is not None and (current['ActiveState'] not in ('inactive','failed') or current.get('ControlGroup')):
             raise JobError('recovery_required','Native cgroup termination unconfirmed')
 
-    def _spawn_native(self,key,command,owner,host_id,execution_timeout,retention_ttl,fingerprint,
+    def _spawn_native(self,key,workload,owner,host_id,execution_timeout,retention_ttl,fingerprint,
                       account,cwd,authority,authority_deadline,authority_check,launch_deadline,owner_binding,renewable,lease_deadline):
         from frp_control_locks import fsync_dir
         if not fsync_dir(self.root):
@@ -700,7 +716,7 @@ class JobSupervisor:
                 # Reserve one second each for startup and OS stop grace.
                 guard=(
                     'import os,sys,json,time\n'
-                    'deadline,uid,gid,groups,cwd,command,pid,token=sys.argv[1:]\n'
+                    'deadline,uid,gid,groups,cwd,mode,payload,pid,token=sys.argv[1:]\n'
                     'def owner_current():\n'
                     ' if not pid: return True\n'
                     ' try:\n'
@@ -710,7 +726,8 @@ class JobSupervisor:
                     'ok=(owner_current() and time.monotonic()<float(deadline) and os.getuid()==int(uid) '
                     'and os.getgid()==int(gid) and sorted(set(os.getgroups())|{os.getgid()})==json.loads(groups) '
                     'and os.getcwd()==cwd)\n'
-                    'sys.exit(125) if not ok else os.execve("/bin/sh",["/bin/sh","-c",command],dict(os.environ))')
+                    'argv=json.loads(payload) if mode=="argv" else ["/bin/sh","-c",payload]\n'
+                    'sys.exit(125) if not ok else os.execvpe(argv[0],argv,dict(os.environ))')
                 dependencies=[] if owner_binding is None else [
                     '--property=BindsTo='+owner_binding['unit'],'--property=After='+owner_binding['unit']]
                 argv=['/usr/bin/systemd-run','--quiet','--no-ask-password','--unit='+unit,*dependencies,
@@ -721,7 +738,7 @@ class JobSupervisor:
                     '--property=User='+account.name,'--property=Group='+str(account.gid),'--working-directory='+cwd,
                     '/usr/bin/env','-i',*[k+'='+v for k,v in account.environment().items()],
                     '/usr/bin/python3','-I','-c',guard,str(min(launch_deadline,authority_deadline-runtime_limit-1)),
-                    str(account.uid),str(account.gid),json.dumps(sorted(set(options['extra_groups'])|{account.gid})),cwd,command,
+                    str(account.uid),str(account.gid),json.dumps(sorted(set(options['extra_groups'])|{account.gid})),cwd,workload[0],json.dumps(workload[1],ensure_ascii=True) if workload[0]=="argv" else workload[1],
                     str(owner_binding['pid']) if owner_binding else '',owner_binding['pid_start'] if owner_binding else '']
                 # All output paths and the irreversible submission boundary
                 # must survive before any systemd request can be issued.
@@ -1112,6 +1129,21 @@ class JobSupervisor:
                 with self._lock:
                     for key in self._poll_waiters:
                         self._notify_pollers(key)
+
+    def native_binding(self,job_key,owner,host_id):
+        """Internal owner-scoped durable context for native runtime adapters."""
+        key=self._check_key(job_key)
+        with self._lock:
+            meta=self._owned(key,owner)
+            native=meta.get("native") or {}
+            if (meta.get("host_id")!=host_id or not native.get("renewable")
+                    or not isinstance(native.get("authority"),dict)):
+                raise JobError("forbidden","Native job binding unavailable")
+            self._public(meta)
+            # Never return a mutable reference to the persisted binding.
+            return {"authority":json.loads(json.dumps(native["authority"])),
+                    "account":native["account"],"identity":native["identity"],
+                    "fingerprint":meta["fingerprint"]}
 
     def continue_native(self,binding,owner,host_id,account,identity,args,*,deadline):
         key=self._check_key(binding['job_id'])

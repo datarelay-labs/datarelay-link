@@ -729,3 +729,44 @@ Next: unify Server-self full-control execution with the existing native
 account/authority/job lifecycle without widening its opt-in scopes;
 account lifecycle, public surface reconciliation, migration floor and
 integrated qualification. No installed/whole-product qualification claim.
+
+
+## UEI-3 source checkpoint — Server-self shared execution adapter
+
+Server-self now has an internal Bridge-selected adapter over the existing
+JobSupervisor, using the same approved account evidence, exact current
+rule revision and paths, durable native binding, systemd cgroup, watchdog,
+fixed OS maximum, bounded output/input, and recovery/retirement machinery.
+No new policy or execution engine. Python remains the existing control
+plane/orchestration boundary; existing Rust process I/O and file worker
+selection remain unchanged. Direct argv preserves literal arguments without
+shell interpretation; shell requests retain the original shell path and
+fingerprint. Durable terminal context survives reopening the same root,
+subject to current original grant/profile/owner checks. File/process actions
+reuse the existing account-scoped worker. Explicit native selection never
+falls back to legacy singleton grants, restricted mode, or a competing
+remote full-control socket.
+
+Isolated actual systemd owner + public Bridge dispatch fixture:
+sj_0b6496a90543be618399afad18917351, 6/6 PASS (7.579s, including nested
+actual native owner fixture), selected nonroot account, literal argv,
+file create/read/delete with actual ownership, UTF-8 stdin/EOF,
+stop, durable terminal reopen, foreign owner and rule/profile denial;
+legacy Bridge authorization regressions included. Native supervisor and
+pre-exec guard: sj_fbfa6ddbd5cff790392bc156c0ffaba4, 2/2 PASS (5.238s).
+The isolated DB uses the future UEI rule binding representation; the
+public rule writer and installed protected profile lifecycle are not yet
+switched. No real installed Rust listener/Control Adapter E2E or actual
+process restart of Server-self is claimed.
+
+Public compatibility remains a qualification item: current common engine
+uses a fixed output prefix rather than the legacy tail ring, 64 KiB encoded
+argv admission, cumulative bounded stdin, and rejects <=2-second timeouts
+that cannot reserve native startup/stop time. Do not advertise these as
+stable public behavior until the public contract and migration tests are
+reconciled. No account, permission, installed service, production or
+release mutation. Next: bind Rust main-process watchdog to fresh completed
+Python supervisor sweeps through the existing private control transport,
+load only a protected local approved Server profile, wire installed startup
+and recovery with no legacy fallback once the security floor is set;
+then account lifecycle, CLI/Wizard/Bundle, upgrade/rollback/restore and UEI-4.

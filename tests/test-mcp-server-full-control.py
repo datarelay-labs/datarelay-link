@@ -615,6 +615,129 @@ class FullControlBridgeAuthorizationTests(unittest.TestCase):
             self.assertTrue(result.get("isError"), (name, result))
             self.assertIn("AI Access", result["content"][0]["text"])
 
+    @unittest.skipUnless(sys.platform.startswith("linux") and os.geteuid()==0,
+                         "native Server owner fixture requires Linux root")
+    def test_uei_common_native_server_bridge(self):
+        import uuid
+        from drlink_agent_jobs import JobSupervisor,SystemdOwnerWatchdog
+        from drlink_mcp_bridge import MCPBridge
+        if not Path("/run/systemd/system").is_dir():
+            self.skipTest("native systemd unavailable")
+        unit=os.environ.get("DRLINK_UEI_SERVER_FIXTURE_UNIT")
+        if not unit:
+            unit="drlink-uei-server-fixture-"+uuid.uuid4().hex+".service"
+            try:
+                result=subprocess.run(["/usr/bin/systemd-run","--quiet","--wait","--pipe","--collect",
+                    "--unit="+unit,"--property=Type=notify","--property=NotifyAccess=main",
+                    "--property=WatchdogSec=6s","--property=TimeoutStartSec=30s",
+                    "--property=TimeoutStopSec=2s","--property=LimitCORE=0","--property=Restart=no",
+                    "--setenv=DRLINK_UEI_SERVER_FIXTURE_UNIT="+unit,sys.executable,"-B",__file__,
+                    "FullControlBridgeAuthorizationTests.test_uei_common_native_server_bridge"],
+                    capture_output=True,text=True,timeout=60)
+                self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+                print(result.stdout+result.stderr,flush=True)
+            finally:
+                subprocess.run(["/usr/bin/systemctl","stop",unit],capture_output=True,timeout=5)
+            return
+        candidates=[u for u in pwd.getpwall() if 1000<=u.pw_uid<60000 and Path(u.pw_dir).is_dir()]
+        if not candidates:self.skipTest("existing non-root account unavailable")
+        user=next((u for u in candidates if u.pw_name=="aella"),candidates[0])
+        work=tempfile.TemporaryDirectory(prefix="uei-server-workspace-")
+        self.addCleanup(work.cleanup)
+        workspace=Path(work.name)
+        os.chown(workspace,user.pw_uid,user.pw_gid)
+        profile=full.approve_execution_profile(user.pw_name,{user.pw_name:{"administrative":False,
+            "roots":[str(workspace)],"cwd":str(workspace)}})
+        sup=JobSupervisor(str(self.root/"native-server-jobs"))
+        sup.recover()
+        sup.attach_owner_watchdog(SystemdOwnerWatchdog(unit))
+        self.bridge.close()
+        self.bridge=MCPBridge(root=str(self.root),plane=self.plane,
+            native_server_runtime=full.NativeServerRuntime(supervisor=sup,profile_reader=lambda:profile,
+                policy_root=str(self.root)))
+        self.cli("set","permission-object","fixture-all","permissions",
+            "host-info,process-read,file-read,file-write,file-upload,file-download,command-exec")
+        self.cli("set","ai-access","fixture-server","source",self.principal["name"],"destination",
+            "server:self","permission","fixture-all","paths",str(workspace)+"/**","enabled")
+        def call(name,args):
+            result=self.bridge.call_tool(self.principal,name,args)
+            self.assertFalse(result.get("isError"),result)
+            return result["structuredContent"]
+        def finish(job):
+            end=time.monotonic()+8
+            output=bytearray()
+            cursor=0
+            while True:
+                result=call("server_job_poll",{"job_id":job,"stdout_cursor":cursor,"wait_ms":200})
+                output.extend(base64.b64decode(result["stdout"]["data_b64"]))
+                cursor=result["stdout"]["next_cursor"]
+                if result["state"]=="completed":return result,bytes(output)
+                self.assertLess(time.monotonic(),end,result)
+        # No legacy singleton fallback after explicit native selection.
+        args={"cwd":str(workspace),"argv":["/usr/bin/printf","%s","literal $HOME ; *"],"wait_ms":0}
+        self.assertTrue(self.bridge.call_tool(self.principal,"server_run",args).get("isError"))
+        self.plane.conn.execute("UPDATE ai_policy_rules SET execution_json=?,row_version=row_version+1 WHERE name=?",
+            (json.dumps({"mode":"host-default"}),"fixture-server"))
+        self.plane.conn.commit()
+        ctx=call("get_server",{})["execution_context"]
+        self.assertEqual(ctx["default_account"],user.pw_name)
+        started=call("server_run",args)
+        job=started["job_id"]
+        result,out=finish(job)
+        self.assertEqual((result["exit_status"],out,result["execution_user"]),(0,b"literal $HOME ; *",user.pw_name))
+        self.assertTrue(result["output_complete"])
+        meta=json.loads((sup.root/job/"meta.json").read_text())
+        self.assertEqual(meta["native"]["authority"]["kind"],"server-self")
+        self.assertEqual(meta["native"]["owner_binding"]["unit"],unit)
+        self.assertEqual(meta["native"]["identity"],full.approved_execution_account(profile).approved_identity)
+        path=str(workspace/"owned.txt")
+        call("server_write_file",{"path":path,"content":"native shared file"})
+        self.assertEqual(Path(path).stat().st_uid,user.pw_uid)
+        self.assertEqual(base64.b64decode(call("server_read_file",{"path":path})["content_b64"]),b"native shared file")
+        call("server_delete_file",{"path":path})
+        self.assertFalse(Path(path).exists())
+        active=call("server_run",{"cwd":str(workspace),"argv":["/usr/bin/cat"],"wait_ms":0,
+                                  "timeout_seconds":20})["job_id"]
+        deadline=time.monotonic()+4
+        while sup._load(active)["state"]=="STARTING" and time.monotonic()<deadline:time.sleep(.05)
+        self.assertEqual(sup._load(active)["state"],"RUNNING")
+        sent=call("server_job_input",{"job_id":active,"data":"hello \u03b1","eof":True})
+        self.assertEqual(sent["accepted_bytes"],len("hello \u03b1".encode("utf-8")))
+        self.assertTrue(sent["input_closed"])
+        result,out=finish(active)
+        self.assertEqual((result["exit_status"],out),(0,"hello \u03b1".encode("utf-8")))
+        stopped=call("server_exec",{"cwd":str(workspace),"command":"sleep 20","wait_ms":0,
+                                  "timeout_seconds":30})["job_id"]
+        deadline=time.monotonic()+4
+        while sup._load(stopped)["state"]=="STARTING" and time.monotonic()<deadline:time.sleep(.05)
+        self.assertEqual(sup._load(stopped)["state"],"RUNNING")
+        self.assertEqual(call("server_job_stop",{"job_id":stopped})["state"],"completed")
+        self.assertEqual(sup._load(stopped)["state"],"STOPPED")
+        with self.assertRaises(full.FullControlDenied):
+            self.bridge._native_full.grant_context("other-identity",job)
+        # Reopen the same durable root; a terminal receipt retains its owner
+        # and original grant. A changed profile is not a legacy fallback.
+        self.bridge.close()
+        sup=JobSupervisor(str(self.root/"native-server-jobs"))
+        sup.recover()
+        sup.attach_owner_watchdog(SystemdOwnerWatchdog(unit))
+        self.bridge=MCPBridge(root=str(self.root),plane=self.plane,
+            native_server_runtime=full.NativeServerRuntime(supervisor=sup,profile_reader=lambda:profile,
+                policy_root=str(self.root)))
+        result,out=finish(job)
+        self.assertEqual((result["exit_status"],out),(0,b"literal $HOME ; *"))
+        longjob=call("server_exec",{"cwd":str(workspace),"command":"sleep 20","wait_ms":0,
+                                  "timeout_seconds":30})["job_id"]
+        self.plane.conn.execute("UPDATE ai_policy_rules SET row_version=row_version+1 WHERE name=?",("fixture-server",))
+        self.plane.conn.commit()
+        self.assertTrue(self.bridge.call_tool(self.principal,"server_job_poll",{"job_id":longjob}).get("isError"))
+        deadline=time.monotonic()+5
+        while sup._load(longjob)["state"] in ("STARTING","RUNNING") and time.monotonic()<deadline:time.sleep(.05)
+        self.assertNotIn(sup._load(longjob)["state"],("STARTING","RUNNING"))
+        self.bridge._native_full.profile_reader=lambda:None
+        self.assertTrue(self.bridge.call_tool(self.principal,"server_run",args).get("isError"))
+        print("UEI Server-self: public Bridge, selected UID, literal argv, file operations, durable reopen, stdin/EOF, stop, owner/rule/profile denial PASS",flush=True)
+
     def test_disabling_identity_denies_new_commands(self):
         self.authorize()
         self.plane.set_ai_principal(self.principal["name"], enabled=False)

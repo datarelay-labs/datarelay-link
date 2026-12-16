@@ -100,6 +100,19 @@ class LongJobTests(unittest.TestCase):
         self.assertEqual(receipt['native']['account'],user.pw_name)
         self.assertTrue(receipt['native']['invocation'])
         self.assertEqual((self.root/'native-exit'/'meta.json').stat().st_uid,0)
+        literal=['/usr/bin/printf','%s','a; $(echo expanded) $HOME * "quoted"']
+        self.sup.start('native-argv',None,native_argv=literal,owner='p1',host_id='h1',
+            execution_timeout=12,account=account,cwd=str(workspace),
+            patterns=[str(workspace)+'/**'],authority={'attempt':'native-argv'},
+            authority_deadline=time.monotonic()+12,authority_check=lambda:allowed[0])
+        meta,out,err=drain(self.sup,'native-argv','p1')
+        self.assertEqual((meta['state'],meta['exit_status']),('DONE',0))
+        self.assertEqual(out.decode(),literal[2]);self.assertEqual(err,b'')
+        with self.assertRaises(JobError):
+            self.sup.start('invalid-argv','true',native_argv=literal,owner='p1',host_id='h1',
+                execution_timeout=12,account=account,cwd=str(workspace),
+                patterns=[str(workspace)+'/**'],authority={'attempt':'invalid-argv'},
+                authority_deadline=time.monotonic()+12,authority_check=lambda:True)
         start('native-revoke',"python3 -c 'import os,time; p=os.fork(); os.setsid() if p==0 else None; print(os.getpid(),flush=True); time.sleep(20)'")
         pids=[];deadline=time.monotonic()+4
         while len(pids)<2 and time.monotonic()<deadline:

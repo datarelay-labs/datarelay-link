@@ -1321,6 +1321,223 @@ def _peer_is_service_user(connection: socket.socket) -> bool:
     return uid == os.geteuid()
 
 
+class NativeServerRuntime:
+    """Server-self adapter for the existing durable account-bound JobSupervisor.
+
+    The installed authority must explicitly supply its protected local approval
+    reader and verified owner watchdog. No command, account, lease or profile
+    supplied by MCP can select this runtime or create an approval.
+    """
+    host_id = "server:self"
+
+    def __init__(self, *, supervisor, profile_reader, policy_root):
+        if not callable(profile_reader) or not policy_root:
+            raise FullControlDenied("Native Server execution authority unavailable")
+        self.supervisor = supervisor
+        self.profile_reader = profile_reader
+        self.policy_root = policy_root
+
+    def profile_snapshot(self):
+        import drlink_v24 as v24
+        if (not self.supervisor.owner_watchdog_ready() or
+                any(os.environ.get("DRLINK_MCP_SERVER_"+key)!="1" for key in
+                    ("SELF_ENABLED","LOCAL_EXEC_ENABLED","FULL_CONTROL_ENABLED"))):
+            raise FullControlDenied("Native Server execution owner or profile unavailable")
+        try:
+            profile = v24.normalize_approved_execution_profile(self.profile_reader())
+        except (ControlPlaneError, OSError, ValueError, TypeError) as exc:
+            raise FullControlDenied("Native Server execution approval unavailable") from exc
+        accounts = {}
+        for name in profile["accounts"]:
+            try:
+                account = approved_execution_account(profile,name)
+                if account.uid==0 and os.environ.get("DRLINK_MCP_SERVER_ADMIN_ENABLED")!="1":
+                    continue
+                accounts[name] = account
+            except (FullControlDenied,OSError):
+                continue
+        return profile,accounts
+
+    def _grant(self, owner, account, profile, rule_id, capability, operand):
+        import drlink_v24 as v24
+        from drlink_control_plane import ControlPlane
+        if not owner or not rule_id:
+            raise FullControlDenied("Native Server execution grant unavailable")
+        plane = ControlPlane(self.policy_root,read_only=True)
+        try:
+            principal = plane.conn.execute("SELECT name FROM ai_principals WHERE id=?",(owner,)).fetchone()
+            if principal is None:
+                raise FullControlDenied("Native Server execution identity changed")
+            def validate(_name,patterns,value):
+                try:
+                    if capability=="exec":
+                        return allowed_cwd(value,patterns,account)==operand
+                    if capability!="list_processes":
+                        allowed_path(value,patterns,account)
+                    return True
+                except (FullControlDenied,OSError,ValueError,TypeError):
+                    return False
+            grant = v24.resolve_ai_execution_grant(plane,identity=principal["name"],principal_id=owner,
+                destination=self.host_id,capability=capability,local_accounts=[account.name],
+                run_as=account.name,operand=operand,rule_id=rule_id,
+                approved_profile=profile,validate_operand=validate)
+            if grant["action"]!="ALLOW":
+                raise FullControlDenied("AI Access: Native Server execution grant revoked")
+            return grant
+        finally:
+            plane.close()
+
+    @staticmethod
+    def _evidence(grant):
+        return {"rule_id":grant["winner"]["id"],"rule_version":grant["winner"]["row_version"],
+                "patterns":list(grant["patterns"]),"execution_identity":grant["execution_identity"]}
+
+    def _binding(self,owner,account_name,rule_id,capability,operand,grant_evidence):
+        profile,accounts=self.profile_snapshot()
+        account=accounts.get(account_name)
+        if account is None or not isinstance(grant_evidence,dict):
+            raise FullControlDenied("Approved Native Server account unavailable")
+        grant=self._grant(owner,account,profile,rule_id,capability,operand)
+        if self._evidence(grant)!=self._evidence(grant_evidence):
+            raise FullControlDenied("AI Access: Native Server grant changed before launch")
+        return account,{"version":1,"kind":"server-self","account":account.name,
+            "uid":account.uid,"identity":account.approved_identity,"profile_digest":identity_digest(profile),
+            "capability":capability,"operand":operand,**self._evidence(grant)}
+
+    def _current(self,owner,binding):
+        try:
+            profile,accounts=self.profile_snapshot()
+            account=accounts.get(binding["account"])
+            if (account is None or binding.get("version")!=1 or binding.get("kind")!="server-self"
+                    or account.uid!=binding["uid"] or account.approved_identity!=binding["identity"]
+                    or identity_digest(profile)!=binding["profile_digest"]):
+                return False
+            grant=self._grant(owner,account,profile,binding["rule_id"],binding["capability"],binding["operand"])
+            return all(binding[key]==value for key,value in self._evidence(grant).items())
+        except (FullControlDenied,ControlPlaneError,OSError,ValueError,TypeError,KeyError):
+            return False
+
+    def _supervisor_call(self,method,*args,**kwargs):
+        from drlink_agent_jobs import JobError
+        try:
+            return getattr(self.supervisor,method)(*args,**kwargs)
+        except JobError as exc:
+            raise FullControlDenied(str(exc)) from exc
+
+    def _record(self,owner,identifier,*,current=True):
+        record=self._supervisor_call("native_binding",identifier,owner,self.host_id)
+        binding=record["authority"]
+        if (binding.get("kind")!="server-self" or binding.get("capability")!="exec"
+                or binding.get("job_id")!=identifier
+                or record["account"]!=binding.get("account") or record["identity"]!=binding.get("identity")):
+            raise FullControlDenied("Native Server job binding unavailable")
+        if current and not self._current(owner,binding):
+            # The owner sweep independently fences the process even if this
+            # request cannot stop a pending or uncertain submission.
+            raise FullControlDenied("AI Access: Native Server job grant revoked")
+        return record
+
+    def grant_context(self,owner,identifier):
+        binding=self._record(owner,identifier)["authority"]
+        return {"cwd":binding["operand"],"account":binding["account"],"uid":binding["uid"],
+                "rule_id":binding["rule_id"]}
+
+    def context(self,owner,identifier):
+        return self.grant_context(owner,identifier)["cwd"]
+
+    def revoke(self,owner,identifier):
+        self._record(owner,identifier,current=False)
+        self._supervisor_call("stop",identifier,owner)
+
+    def start(self,owner,args,patterns,*,git=False,account_name=None,grant_rule=None,grant_evidence=None):
+        account,binding=self._binding(owner,account_name,grant_rule,"exec",args["cwd"],grant_evidence)
+        cwd=allowed_cwd(args["cwd"],patterns,account)
+        if cwd!=binding["operand"] or list(patterns)!=binding["patterns"]:
+            raise FullControlDenied("Native Server command scope changed")
+        argv=args.get("argv")
+        command=args.get("command")
+        if command is not None:
+            if argv is not None or not isinstance(command,str) or not command.strip() or "\x00" in command or git:
+                raise FullControlDenied("Supply one shell command or one argv array")
+        elif (not isinstance(argv,list) or not argv or any(not isinstance(arg,str) for arg in argv)
+                or (git and Path(argv[0]).name!="git")):
+            raise FullControlDenied("Invalid native command argv")
+        timeout=_integer(args.get("timeout_seconds"),3600,86400)
+        wait_ms=_integer(args.get("wait_ms"),1000,5000)
+        if timeout<=2:
+            raise FullControlDenied("Native process timeout must include startup and stop budget")
+        now=time.monotonic()
+        deadline=now+timeout
+        identifier="sj_"+secrets.token_hex(16)
+        binding["job_id"]=identifier
+        self._supervisor_call("reap_expired")
+        # Local current policy is the authority; no synthetic remote signature
+        # or renewable credential is minted. The owner sweep and OS hard ceiling
+        # independently contain stalled/revoked jobs.
+        self._supervisor_call("start",identifier,command,owner=owner,host_id=self.host_id,
+            execution_timeout=timeout,retention_ttl=600,account=account,cwd=cwd,patterns=patterns,
+            authority=binding,authority_deadline=deadline,authority_check=lambda:self._current(owner,binding),
+            launch_deadline=min(deadline,now+8),renewable=True,native_argv=argv)
+        return self.poll(owner,identifier,wait_ms=wait_ms)
+
+    @staticmethod
+    def _page(page):
+        raw=base64.b64decode(page["data_b64"],validate=True)
+        return {"text":raw.decode("utf-8","replace"),"data_b64":page["data_b64"],
+                "next_cursor":page["next_cursor"],"total_bytes":page["size"],
+                "truncated_before":page["truncated_before"],"cursor_was_evicted":False}
+
+    def poll(self,owner,identifier,*,stdout_cursor=0,stderr_cursor=0,wait_ms=0):
+        record=self._record(owner,identifier)
+        result=self._supervisor_call("poll",identifier,owner,
+            stdout_cursor=_integer(stdout_cursor,0,2**63-1),
+            stderr_cursor=_integer(stderr_cursor,0,2**63-1),wait_ms=_integer(wait_ms,0,5000))
+        self._record(owner,identifier)
+        binding=record["authority"]
+        active=result["state"] in ("STARTING","RUNNING")
+        exit_status=result["exit_status"]
+        if exit_status is None and result.get("signal") is not None:
+            exit_status=-result["signal"]
+        incomplete=result["state"] in ("UNKNOWN","OUTPUT_LIMIT")
+        return {"job_id":identifier,"state":"running" if active else "completed",
+            "exit_status":exit_status,"timed_out":result["state"]=="TIMEOUT",
+            "output_complete":not active and not incomplete,
+            "error":result["reason"] if incomplete else None,
+            "stdout":self._page(result["stdout"]),"stderr":self._page(result["stderr"]),
+            "execution_user":binding["account"],"cwd":binding["operand"],
+            "fingerprint":record["fingerprint"][:16],
+            "duration_ms":max(0,int(((result["finished_at"] or time.time())-result["started_at"])*1000))}
+
+    def send(self,owner,identifier,data,*,eof=False):
+        record=self._record(owner,identifier)
+        if not isinstance(data,str) or not isinstance(eof,bool) or len(data.encode("utf-8"))>PAGE:
+            raise FullControlDenied("Invalid bounded process input")
+        raw=data.encode("utf-8")
+        # The common supervisor accepts the whole request or fences uncertain
+        # partial input. Do not invite retry after an unconfirmed receipt.
+        result=self._supervisor_call("continue_native",record["authority"],owner,self.host_id,
+            record["account"],record["identity"],{"job_action":"job_input",
+            "data_b64":base64.b64encode(raw).decode("ascii"),"eof":eof},
+            deadline=time.monotonic()+5)
+        return {"job_id":identifier,"accepted_bytes":len(raw),"input_closed":not result["stdin_open"]}
+
+    def stop(self,owner,identifier):
+        self._record(owner,identifier)
+        self._supervisor_call("stop",identifier,owner)
+        return self.poll(owner,identifier)
+
+    def file_action(self,owner,action,arguments,patterns,*,account_name,grant_rule,grant_evidence):
+        operand=arguments.get("path") or None
+        account,binding=self._binding(owner,account_name,grant_rule,action,operand,grant_evidence)
+        if list(patterns)!=binding["patterns"] or not self._current(owner,binding):
+            raise FullControlDenied("AI Access: Native Server file/process grant changed")
+        return execute_account_file_action(account,action,arguments,patterns,timeout=30,
+                                           authority_deadline=time.monotonic()+30)
+
+    def close(self):
+        self.supervisor.shutdown_children()
+
+
 class _FullControlHandler(socketserver.StreamRequestHandler):
     def _reply(self, message: dict) -> None:
         try:
