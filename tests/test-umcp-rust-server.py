@@ -70,11 +70,11 @@ class RustNativeMcpE2E(unittest.TestCase):
             work=root/"workspace";work.mkdir();os.chown(work,user.pw_uid,user.pw_gid)
             config=root/"etc/drlink/config.json";config.parent.mkdir(parents=True)
             (root/"var/lib/drlink").mkdir(parents=True)
-            profile=full.approve_execution_profile(user.pw_name,{user.pw_name:{
-                "administrative":False,"roots":[str(work)],"cwd":str(work)}})
-            record={"machine_id":Path("/etc/machine-id").read_text().strip(),"profile":profile}
-            config.write_text(json.dumps({"server_execution_identity":record}))
+            from frp_server_config import persist_server_execution_approval
+            settings={user.pw_name:{"administrative":False,"roots":[str(work)],"cwd":str(work)}}
+            config.write_text("{}")
             config.chmod(0o600)
+            record=persist_server_execution_approval(root,expected_generation=None,default=user.pw_name,accounts=settings)
             plane=ControlPlane(str(root))
             try:
                 identity="uei-rust-owner"
@@ -91,8 +91,9 @@ class RustNativeMcpE2E(unittest.TestCase):
             finally:plane.close()
             with socket.socket() as probe:
                 probe.bind(("127.0.0.1",0));port=probe.getsockname()[1]
-            control=root/"control.sock"
-            unit="drlink-uei-rust-owner-"+uuid.uuid4().hex+".service"
+            runtime_name="drlink-uei-rust-owner-"+uuid.uuid4().hex
+            unit=runtime_name+".service"
+            control=Path("/run")/runtime_name/"control.sock"
             env={"DRLINK_MCP_NATIVE_OWNER_UNIT":unit,"DRLINK_MCP_ROOT":str(root),
                 "DRLINK_MCP_CONTROL_SOCKET":str(control),"DRLINK_MCP_CONTROL_PROGRAM":str(ROOT/"lib/drlink_mcp_control.py"),
                 "DRLINK_MCP_PORT":str(port),"DRLINK_MCP_LISTEN":"127.0.0.1",
@@ -126,15 +127,24 @@ class RustNativeMcpE2E(unittest.TestCase):
                 try:return Path("/proc/%d/stat"%pid).read_text().rsplit(")",1)[1].split()[0] not in ("Z","X")
                 except FileNotFoundError:return False
             child_unit=None
-            try:
+            def start_owner():
                 subprocess.run(["/usr/bin/systemd-run","--quiet","--no-block","--unit="+unit,
                     "--property=Type=notify","--property=NotifyAccess=main","--property=WatchdogSec=6s",
                     "--property=TimeoutStartSec=30s","--property=TimeoutStopSec=2s",
                     "--property=NoNewPrivileges=true","--property=LimitCORE=0","--property=Restart=no",
+                    "--property=RuntimeDirectory="+runtime_name,"--property=RuntimeDirectoryMode=0700",
+                    "--property=RuntimeDirectoryPreserve=no",
                     *["--setenv="+k+"="+v for k,v in env.items()],str(binary)],
                     check=True,capture_output=True,timeout=5)
                 wait_until(lambda:observe(unit)["ActiveState"]=="active",12,"Rust owner startup failed: "+unit)
-                owner=observe(unit);parent=int(owner["MainPID"])
+                self.assertTrue(control.is_socket())
+                return observe(unit)
+            def retire_owner():
+                subprocess.run(["/usr/bin/systemctl","stop",unit],capture_output=True,timeout=8)
+                subprocess.run(["/usr/bin/systemctl","reset-failed",unit],capture_output=True,timeout=5)
+                wait_until(lambda:not control.parent.exists(),5,"private runtime directory not retired")
+            try:
+                owner=start_owner();parent=int(owner["MainPID"])
                 ctx=call("get_server",{})["execution_context"]
                 self.assertEqual(ctx["default_account"],user.pw_name)
                 # Same UID but wrong PID cannot request a sweep proof.
@@ -171,6 +181,24 @@ class RustNativeMcpE2E(unittest.TestCase):
                 wait_until(lambda:observe(unit)["ActiveState"]!="active",4,"Rust owner remained active")
                 self.assertLess(time.monotonic()-start,12)
                 print("UEI actual Rust MCP owner: verified parent, live HTTP job, child stall containment %.3fs"%(time.monotonic()-start),flush=True)
+                retire_owner()
+                restarted=start_owner()
+                self.assertNotEqual(restarted["InvocationID"],owner["InvocationID"])
+                self.assertEqual(call("get_server",{})["execution_context"]["default_account"],user.pw_name)
+                recovered=call("server_job_poll",{"job_id":job})
+                self.assertEqual(recovered["state"],"completed")
+                self.assertFalse(recovered["output_complete"])
+                # Abrupt main-process death cannot execute normal socket cleanup.
+                os.kill(int(restarted["MainPID"]),signal.SIGKILL)
+                wait_until(lambda:observe(unit)["ActiveState"]!="active",5,"owner crash not observed")
+                retire_owner()
+                final=start_owner()
+                self.assertNotEqual(final["InvocationID"],restarted["InvocationID"])
+                self.assertEqual(call("get_server",{})["execution_context"]["default_account"],user.pw_name)
+                withdrawn=persist_server_execution_approval(root,expected_generation=record["generation"])
+                self.assertIsNone(withdrawn["profile"])
+                self.assertFalse(call("get_server",{})["execution_context"]["command_authorized"])
+                print("UEI private systemd runtime directory crash cleanup, fresh invocation, durable receipt recovery and live withdrawal PASS",flush=True)
             finally:
                 for name in (child_unit,unit):
                     if name:

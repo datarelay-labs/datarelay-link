@@ -569,6 +569,126 @@ def load_config(path):
     return data
 
 
+def _read_server_execution_config(root):
+    """Protected snapshot of the existing Server configuration authority."""
+    import os,stat
+    from drlink_mcp_full_control import _strict_profile_json,FullControlDenied
+    base=Path(root or "/").absolute()
+    if base.resolve(strict=True)!=base:
+        raise ConfigError("Server execution root must be canonical")
+    path=base/"etc/drlink/config.json"
+    for directory in (path.parent,*path.parent.parents):
+        info=directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022:
+            if not (directory==Path("/tmp") and info.st_uid==0 and stat.S_ISDIR(info.st_mode) and info.st_mode&stat.S_ISVTX):
+                raise ConfigError("Unsafe Server execution config directory")
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+    with os.fdopen(fd,"rb") as stream:
+        info=os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022 or info.st_nlink!=1:
+            raise ConfigError("Unsafe Server execution config")
+        raw=stream.read(2*1024*1024+1)
+        def token(st):
+            return (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+        if len(raw)>2*1024*1024 or token(info)!=token(os.fstat(stream.fileno())) or token(info)!=token(path.lstat()):
+            raise ConfigError("Server execution config changed during read")
+    try:
+        config=_strict_profile_json(raw.decode("utf-8"))
+        if not isinstance(config,dict):raise ValueError("Invalid config")
+    except (FullControlDenied,ValueError,TypeError,UnicodeError) as exc:
+        raise ConfigError("Invalid Server execution config") from exc
+    return path,config,token(info)
+
+
+def _server_execution_record(config):
+    import re
+    import drlink_v24 as v24
+    from drlink_control_db import ControlPlaneError
+    if "server_execution_identity" not in config:
+        return None
+    record=config["server_execution_identity"]
+    try:
+        if not isinstance(record,dict) or set(record)!={"machine_id","generation","profile"}:
+            raise ValueError("Invalid Server approval record")
+        machine=Path("/etc/machine-id").read_text().strip()
+        generation=record["generation"]
+        if (not re.fullmatch("[0-9a-f]{32}",machine) or record["machine_id"]!=machine
+                or not isinstance(generation,str) or not re.fullmatch("[0-9a-f]{64}",generation)):
+            raise ValueError("Foreign or invalid Server approval generation")
+        profile=record["profile"]
+        if profile is not None:
+            profile=v24.normalize_approved_execution_profile(profile)
+            if profile["generation"]!=generation:
+                raise ValueError("Server profile generation mismatch")
+        return {"machine_id":machine,"generation":generation,"profile":profile}
+    except (ValueError,TypeError,UnicodeError,ControlPlaneError) as exc:
+        raise ConfigError("Invalid Server execution approval") from exc
+
+
+def load_server_execution_record(root=None):
+    """Missing record is legacy; explicit withdrawal is a durable denial."""
+    _,config,_=_read_server_execution_config(root)
+    return _server_execution_record(config)
+
+
+def server_execution_migration_required(root=None):
+    """A retained approval/withdrawal marker fences every legacy execution path.
+
+    Missing configuration is tolerated only for pre-migration compatibility
+    and isolated test roots. Invalid configuration fails closed.
+    """
+    import os
+    base=Path(root or "/").absolute()
+    path=base/"etc/drlink/config.json"
+    try:path.lstat()
+    except FileNotFoundError:return False
+    if os.geteuid()==0:
+        _,config,_=_read_server_execution_config(base)
+    else:
+        config=load_config(path)
+    if "server_execution_identity" not in config:return False
+    _server_execution_record(config)
+    return True
+
+
+def persist_server_execution_approval(root, *, expected_generation, default=None, accounts=None):
+    """Local operator transaction only. No remote request may call this writer.
+
+    Every replacement/withdrawal allocates a fresh generation under the
+    existing lifecycle lock. The caller supplies reviewed account settings,
+    never a reusable approval record or an inferred service account.
+    """
+    import os,secrets
+    from frp_control_locks import acquire_lifecycle_lock
+    from drlink_mcp_full_control import approve_execution_profile,approved_execution_account
+    if os.geteuid()!=0:
+        raise ConfigError("Server execution approval requires the local operator")
+    if (default is None)!=(accounts is None):
+        raise ConfigError("Supply reviewed default and accounts, or explicit withdrawal")
+    base=Path(root or "/").absolute()
+    _read_server_execution_config(base)
+    with acquire_lifecycle_lock(base):
+        path,config,stamp=_read_server_execution_config(base)
+        current=_server_execution_record(config)
+        if (current["generation"] if current else None)!=expected_generation:
+            raise ConfigError("Server execution approval changed; review current generation")
+        profile=None if accounts is None else approve_execution_profile(default,accounts)
+        if profile is not None:
+            for name in profile["accounts"]:approved_execution_account(profile,name)
+        generation=profile["generation"] if profile is not None else secrets.token_hex(32)
+        record={"machine_id":Path("/etc/machine-id").read_text().strip(),
+                "generation":generation,"profile":profile}
+        proposed=dict(config,server_execution_identity=record)
+        _server_execution_record(proposed)
+        observed_path,observed,observed_stamp=_read_server_execution_config(base)
+        if observed_path!=path or observed_stamp!=stamp or observed!=config:
+            raise ConfigError("Server configuration changed before execution approval commit")
+        atomic_write_config(path,proposed,_execution_transition=(current,record))
+        if load_server_execution_record(base)!=record:
+            raise ConfigError("Server execution approval persistence unconfirmed")
+        return record
+
+
 def _reapply_config_egress_permissions(path):
     """Preserve drlink-egress readability after config.json inode replacement."""
     try:
@@ -684,9 +804,14 @@ def assert_private_web_relay_config_change(path,cfg):
                     raise ConfigError("private relay reservation overlaps existing SQLite public port")
 
 
-def atomic_write_config(path, cfg):
+def atomic_write_config(path, cfg, *, _execution_transition=None):
     path=Path(path)
     old=load_config(path) if path.name=="config.json" and path.parent.name=="drlink" and path.is_file() else {}
+    marker="server_execution_identity"
+    if (marker in old)!=(marker in cfg) or old.get(marker)!=cfg.get(marker):
+        if (_execution_transition is None or marker not in cfg
+                or _execution_transition!=(_server_execution_record(old),_server_execution_record(cfg))):
+            raise ConfigError("Server execution approval requires its local generation transaction")
     fields=("web_relay_port_start","web_relay_port_end","web_relay_qualification_http_port","web_relay_public_ingress")
     if path.name!="config.json" or path.parent.name!="drlink" or not any(k in old or k in cfg for k in fields):
         return _atomic_write_config_unlocked(path,cfg)

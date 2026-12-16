@@ -789,6 +789,9 @@ class FullControlRuntime:
         if self.policy_root is None:
             return True
         try:
+            from frp_server_config import server_execution_migration_required
+            if server_execution_migration_required(self.policy_root):
+                return False
             plane = self._policy_plane()
             try:
                 grant = self._current_grant(plane, owner, account, cwd, grant_rule)
@@ -808,6 +811,9 @@ class FullControlRuntime:
                 continue
             denied = []
             try:
+                from frp_server_config import server_execution_migration_required
+                if server_execution_migration_required(self.policy_root):
+                    raise FullControlDenied("Native execution migration requires legacy job revocation")
                 plane = self._policy_plane()
                 try:
                     for job in jobs:

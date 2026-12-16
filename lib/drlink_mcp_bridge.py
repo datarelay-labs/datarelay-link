@@ -1102,6 +1102,11 @@ class MCPBridge:
                   "os_access_verified":False}
         try:
             native=self._native_server_selected
+            if not native:
+                from frp_server_config import server_execution_migration_required,ConfigError
+                try:
+                    if server_execution_migration_required(self.root):return denied
+                except (ConfigError,OSError,ValueError):return denied
             profile,accounts=self._full_control_runtime(full).profile_snapshot() if native else (None,full.eligible_accounts())
             def validate(account_name, patterns, value):
                 try:
@@ -1141,6 +1146,18 @@ class MCPBridge:
 
     def _call_server_self(self, principal, name: str, arguments: dict) -> dict:
         """Server-target policy is independent of enrolled Managed Host identity."""
+        if not self._native_server_selected and name not in ("get_server","get_system_info"):
+            from frp_server_config import server_execution_migration_required,ConfigError
+            reason=None
+            try:
+                if server_execution_migration_required(self.root):
+                    reason="Native Server execution owner required after approval migration"
+            except (ConfigError,OSError,ValueError):
+                reason="Server execution configuration unavailable"
+            if reason is not None:
+                self.plane.record_ai_activity(principal=principal["name"],endpoint=v24.SERVER_SELF_TARGET,
+                    capability=name,result="DENY",operand=arguments.get("cwd") or arguments.get("path"))
+                return _text_result("DENY: "+reason,is_error=True)
         if ((self._native_server_selected or os.environ.get("DRLINK_MCP_SERVER_FULL_CONTROL_ENABLED") == "1")
                 and name not in ("get_server", "get_system_info")):
             return self._call_server_full(principal, name, arguments)

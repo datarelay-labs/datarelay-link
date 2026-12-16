@@ -5,12 +5,20 @@ Wants=drlink-server.service
 
 [Service]
 ExecStartPre=/usr/bin/python3 /usr/local/lib/drlink/frp_doctor.py --require-role server
-Type=simple
+Type=notify
+NotifyAccess=main
+WatchdogSec=6s
+TimeoutStartSec=30s
+TimeoutStopSec=5s
+RuntimeDirectory=drlink-mcp-control
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=no
 ExecStart=/usr/local/lib/drlink/drlink-mcp-server
 Environment=DRLINK_MCP_LISTEN=127.0.0.1
 Environment=DRLINK_MCP_PORT=6103
 Environment=DRLINK_MCP_SELECT_NATIVE_RELAY=1
-Environment=DRLINK_MCP_CONTROL_SOCKET=/run/drlink/mcp-control.sock
+Environment=DRLINK_MCP_CONTROL_SOCKET=/run/drlink-mcp-control/mcp-control.sock
+Environment=DRLINK_MCP_NATIVE_OWNER_UNIT=drlink-mcp-bridge.service
 Restart=on-failure
 RestartSec=2
 User=root

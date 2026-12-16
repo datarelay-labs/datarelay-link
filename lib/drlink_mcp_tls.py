@@ -4450,7 +4450,7 @@ def _probe_relay_management_health(port,hostname,ca_pem,fingerprint,*,timeout=2,
 
 
 
-_INSTALLED_MCP_CONTROL_SOCKET=Path('/run/drlink/mcp-control.sock')
+_INSTALLED_MCP_CONTROL_SOCKET=Path('/run/drlink-mcp-control/mcp-control.sock')
 _INSTALLED_SOURCE_PATHS={
     'drlink-allocator.service':'/healthz',
     'drlink-mcp-bridge.service':'/.well-known/oauth-protected-resource/mcp',

@@ -738,6 +738,74 @@ class FullControlBridgeAuthorizationTests(unittest.TestCase):
         self.assertTrue(self.bridge.call_tool(self.principal,"server_run",args).get("isError"))
         print("UEI Server-self: public Bridge, selected UID, literal argv, file operations, durable reopen, stdin/EOF, stop, owner/rule/profile denial PASS",flush=True)
 
+    @unittest.skipUnless(sys.platform.startswith("linux") and os.geteuid()==0,
+                         "protected Server approval fixture requires Linux root")
+    def test_uei_server_approval_transaction_and_legacy_fence(self):
+        from frp_server_config import (persist_server_execution_approval,load_server_execution_record,
+            server_execution_migration_required,ConfigError)
+        from drlink_mcp_control import _reject_legacy_server_after_approval,ControlError
+        candidates=[u for u in pwd.getpwall() if 1000<=u.pw_uid<60000 and Path(u.pw_dir).is_dir()]
+        if not candidates:self.skipTest("nonroot account unavailable")
+        user=next((u for u in candidates if u.pw_name=="aella"),candidates[0])
+        config=self.root/"etc/drlink/config.json";config.parent.mkdir(parents=True)
+        config.write_text(json.dumps({"public_ip":"192.0.2.1","unrelated":{"preserve":True}}))
+        config.chmod(0o600)
+        work=tempfile.TemporaryDirectory(prefix="uei-approval-")
+        self.addCleanup(work.cleanup)
+        workspace=Path(work.name);os.chown(workspace,user.pw_uid,user.pw_gid)
+        settings={user.pw_name:{"administrative":False,"roots":[str(workspace)],"cwd":str(workspace)}}
+        self.assertIsNone(load_server_execution_record(self.root))
+        self.assertFalse(server_execution_migration_required(self.root))
+        _reject_legacy_server_after_approval(self.root)
+        self.authorize()
+        started=self.bridge.call_tool(self.principal,"server_run",{"cwd":str(self.root),
+            "argv":["/bin/sleep","20"],"wait_ms":0})
+        self.assertFalse(started.get("isError"),started)
+        identifier=started["structuredContent"]["job_id"]
+        job=self.bridge._native_full.jobs[identifier]
+        first=persist_server_execution_approval(self.root,expected_generation=None,
+            default=user.pw_name,accounts=settings)
+        self.assertEqual(load_server_execution_record(self.root),first)
+        self.assertEqual(first["profile"]["generation"],first["generation"])
+        self.assertTrue(server_execution_migration_required(self.root))
+        self.assertEqual(json.loads(config.read_text())["unrelated"],{"preserve":True})
+        from frp_server_config import atomic_write_config
+        with self.assertRaises(ConfigError):
+            atomic_write_config(config,{"public_ip":"192.0.2.1"})
+        self.assertEqual(load_server_execution_record(self.root),first)
+        with self.assertRaises(ControlError):_reject_legacy_server_after_approval(self.root)
+        self.assertTrue(self.bridge.call_tool(self.principal,"server_run",{"cwd":str(self.root),
+            "argv":["/bin/true"]}).get("isError"))
+        self.assertTrue(job.done.wait(5),"legacy running job not revoked")
+        self.assertTrue(job.revoked)
+        with self.assertRaises(ConfigError):
+            persist_server_execution_approval(self.root,expected_generation=None)
+        self.assertEqual(load_server_execution_record(self.root),first)
+        withdrawn=persist_server_execution_approval(self.root,expected_generation=first["generation"])
+        self.assertIsNone(withdrawn["profile"])
+        self.assertNotEqual(withdrawn["generation"],first["generation"])
+        self.assertTrue(server_execution_migration_required(self.root))
+        with self.assertRaises(ControlError):_reject_legacy_server_after_approval(self.root)
+        with self.assertRaises(ConfigError):
+            persist_server_execution_approval(self.root,expected_generation=first["generation"],
+                default=user.pw_name,accounts=settings)
+        second=persist_server_execution_approval(self.root,expected_generation=withdrawn["generation"],
+            default=user.pw_name,accounts=settings)
+        self.assertNotIn(second["generation"],(first["generation"],withdrawn["generation"]))
+        self.assertEqual(load_server_execution_record(self.root),second)
+        # Reject a foreign approval, mismatched generation and unsafe inode.
+        original=json.loads(config.read_text())
+        for field,value in (("machine_id","0"*32),("generation","0"*64)):
+            tampered=json.loads(json.dumps(original))
+            tampered["server_execution_identity"][field]=value
+            config.write_text(json.dumps(tampered))
+            with self.assertRaises(ConfigError):load_server_execution_record(self.root)
+        config.write_text(json.dumps(original));config.chmod(0o666)
+        try:
+            with self.assertRaises(ConfigError):load_server_execution_record(self.root)
+        finally:config.chmod(0o600)
+        self.assertEqual(load_server_execution_record(self.root),second)
+
     def test_disabling_identity_denies_new_commands(self):
         self.authorize()
         self.plane.set_ai_principal(self.principal["name"], enabled=False)

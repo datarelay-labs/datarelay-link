@@ -324,37 +324,23 @@ def _source_observer_for_peer(observer,pid,request):
 
 
 def _load_server_approval(base):
-    """Read the existing protected Server configuration, not caller settings."""
-    import drlink_v24 as v24
-    from drlink_mcp_full_control import _strict_profile_json
-    path=base/"etc/drlink/config.json"
-    for directory in (base,base/"etc",path.parent):
-        info=directory.lstat()
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022:
-            raise ControlPlaneError("Unsafe Server execution config directory")
-    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
-    with os.fdopen(fd,"rb") as stream:
-        info=os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022 or info.st_nlink!=1:
-            raise ControlPlaneError("Unsafe Server execution config")
-        raw=stream.read(MAX_FRAME+1)
-        def token(st):
-            return (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
-        if len(raw)>MAX_FRAME or token(info)!=token(os.fstat(stream.fileno())) or token(info)!=token(path.lstat()):
-            raise ControlPlaneError("Server execution config changed during read")
+    from frp_server_config import load_server_execution_record,ConfigError
     try:
-        config=_strict_profile_json(raw.decode("utf-8"))
-        if not isinstance(config,dict):raise ValueError("Invalid config")
-        record=config.get("server_execution_identity")
-        if record is None:return None
-        if not isinstance(record,dict) or set(record)!={"machine_id","profile"}:
-            raise ValueError("Invalid Server approval record")
-        machine=Path("/etc/machine-id").read_text().strip()
-        if not machine or record["machine_id"]!=machine:
-            raise ValueError("Server approval belongs to another machine")
-        return v24.normalize_approved_execution_profile(record["profile"])
-    except (ValueError,TypeError,UnicodeError,ControlPlaneError) as exc:
+        record=load_server_execution_record(base)
+        return record["profile"] if record is not None else None
+    except ConfigError as exc:
         raise ControlPlaneError("Invalid Server execution approval") from exc
+
+
+def _reject_legacy_server_after_approval(root):
+    # Compatibility for installations not yet migrated. A retained approval
+    # or withdrawal marker may never silently select legacy execution.
+    from frp_server_config import server_execution_migration_required,ConfigError
+    try:
+        if server_execution_migration_required(root):
+            raise ControlError("Native Server execution owner required after approval migration")
+    except (ConfigError,OSError,ValueError) as exc:
+        raise ControlError("Server execution configuration unavailable") from exc
 
 
 def _native_server_runtime(root,unit,parent_pid):
@@ -432,6 +418,8 @@ def serve_control_socket(path: str, root: str | None = None, *, observe_native_s
             raise ControlError("Incomplete Native Server owner")
         runtime,watchdog=_native_server_runtime(root,native_owner_unit,native_owner_pid)
         root=str(Path(root or "/").absolute())
+    else:
+        _reject_legacy_server_after_approval(root)
     try:
         bridge = bridge_module.MCPBridge(root=root, auto_agents=False,native_server_runtime=runtime)
     except BaseException:

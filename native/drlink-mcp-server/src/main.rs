@@ -1436,7 +1436,7 @@ async fn run_server() {
         .unwrap_or(6103);
     let socket = PathBuf::from(
         env::var("DRLINK_MCP_CONTROL_SOCKET")
-            .unwrap_or_else(|_| "/run/drlink/mcp-control.sock".into()),
+            .unwrap_or_else(|_| "/run/drlink-mcp-control/mcp-control.sock".into()),
     );
     let mut owner = match owner_watchdog::OwnerWatchdog::from_environment() {
         Ok(owner) => owner,

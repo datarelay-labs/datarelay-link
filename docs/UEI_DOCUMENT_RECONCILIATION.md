@@ -803,3 +803,45 @@ Local debug binary only; packaged binary/provenance rebuild deferred
 to coordinated source freeze. Native installed unit migration, abrupt
 main-process crash stale socket recovery, persistent approval writer,
 global downgrade/restore floor and public setup remain pending.
+
+## UEI-3 source checkpoint — Server approval lifecycle and restart ownership
+
+Existing Server config.json and lifecycle lock now own the local approval
+generation transaction. A reviewed account configuration creates a fresh
+machine-bound generation; withdrawal writes a fresh generation with no
+profile, never deletes the marker. Reapproval cannot reuse the prior
+generation. Ordinary atomic Server config changes cannot replace/remove
+the marker. Stale generation, foreign machine, malformed profile,
+unsafe inode and changed config snapshots deny. Existing legacy Bridge
+execution and monitored jobs are fenced once the migration marker exists;
+legacy adapter startup is refused. No public remote writer was added.
+
+Canonical Linux service source now selects the existing native owner
+with Type=notify, main-only six-second watchdog and a dedicated
+systemd RuntimeDirectory (0700, no preserve). The control socket and
+existing installed source observer agree on
+/run/drlink-mcp-control/mcp-control.sock. Only systemd owns the directory
+lifecycle; no speculative stale-socket unlink or cleanup of the shared
+/run/drlink directory. No installed service changes. Before coordinated
+migration, the public setup/wizard must collect an explicitly reviewed
+account and approval, not auto-approve legacy service identity; without
+approval Native Server execution denies. Global rollback/restore and
+installer preservation across older binaries/config rewrites remain
+unqualified.
+
+Actual local Rust debug build sj_8b3c846aefceba4405a70fbc96dcbd95 PASS.
+Bridge/approval suite sj_d58ccd688f788fd124c23dd56d757900 7/7 PASS
+(10.455s): generation CAS, withdrawal/reapproval, unrelated config
+preserved, generic config marker deletion denied, legacy admission and
+live-job revocation, foreign/tampered/unsafe record denied.
+Actual isolated Rust HTTP/systemd fixture
+sj_8e5b93569b9de541f0628d67b124f45e 1/1 PASS (17.668s):
+adapter stall stopped both detached descendants in 6.299s, private
+runtime dir retired, subsequent fresh invocation recovered old receipt
+as incomplete, abrupt main SIGKILL followed by another clean startup,
+live withdrawal denied command discovery. Installed source-observer
+regression sj_d0adfb3e302e0f900d7344748d4b95d9 3/3 PASS.
+Next: complete shared account lifecycle/public CLI, Wizard, Bundle,
+explicit migration workflow and non-widening upgrade/rollback/restore
+floor. Source unit changes are not installed-candidate or packaging
+qualification. All other lanes preserved.
