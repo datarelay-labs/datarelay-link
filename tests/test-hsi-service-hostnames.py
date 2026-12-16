@@ -237,7 +237,7 @@ class HsiServiceHostnames(unittest.TestCase):
             with self.assertRaisesRegex(ControlPlaneError,"state was saved"):
                 self._service(OWNER_A,"portal",public_hostname="portal.example.com")
         self.assertTrue(self.plane._sni_refresh_retry.is_set())
-        with mock.patch.object(drlink_mcp_tls,"refresh_frontend_config") as refresh:
+        with mock.patch.object(drlink_mcp_tls,"refresh_frontend_config",return_value=None) as refresh:
             self.plane.commit_if_autonomous()
             refresh.assert_called_once_with(self.tmp)
         self.assertFalse(self.plane._sni_refresh_retry.is_set())
@@ -245,7 +245,7 @@ class HsiServiceHostnames(unittest.TestCase):
             with self.assertRaisesRegex(ControlPlaneError,"state was saved"):
                 self.plane.unset_published_service(OWNER_A,"portal")
         self.assertTrue(self.plane._sni_refresh_retry.is_set())
-        with mock.patch.object(drlink_mcp_tls,"refresh_frontend_config") as refresh:
+        with mock.patch.object(drlink_mcp_tls,"refresh_frontend_config",return_value=None) as refresh:
             self.plane.commit_if_autonomous()
             refresh.assert_called_once_with(self.tmp)
         self.assertFalse(self.plane._sni_refresh_retry.is_set())
@@ -4606,7 +4606,7 @@ class HsiServiceHostnames(unittest.TestCase):
         config = Path(self.tmp, "etc/drlink/config.json")
         config.write_text(json.dumps({"role": "server", "deployment_mode": "single443"}))
         Path(self.tmp, "etc/drlink/frontend.conf").write_text("project-owned frontend")
-        with mock.patch.object(drlink_mcp_tls, "refresh_frontend_config") as refresh:
+        with mock.patch.object(drlink_mcp_tls, "refresh_frontend_config",return_value=None) as refresh:
             self._service(OWNER_A, "portal", public_hostname="portal.example.com")
         refresh.assert_not_called()
 
@@ -4614,7 +4614,7 @@ class HsiServiceHostnames(unittest.TestCase):
         config = Path(self.tmp, "etc/drlink/config.json")
         config.write_text(json.dumps({"role": "server", "deployment_mode": "single443", "remote_service_sni_enabled": True}))
         Path(self.tmp, "etc/drlink/frontend.conf").write_text("project-owned frontend")
-        with mock.patch.object(drlink_mcp_tls, "refresh_frontend_config") as refresh:
+        with mock.patch.object(drlink_mcp_tls, "refresh_frontend_config",return_value=None) as refresh:
             self._service(OWNER_A, "portal", public_hostname="portal.example.com")
         refresh.assert_called_once_with(self.tmp)
 
@@ -4622,13 +4622,44 @@ class HsiServiceHostnames(unittest.TestCase):
         config = Path(self.tmp, "etc/drlink/config.json")
         config.write_text(json.dumps({"role": "server", "deployment_mode": "single443", "remote_service_sni_enabled": True}))
         Path(self.tmp, "etc/drlink/frontend.conf").write_text("project-owned frontend")
-        with mock.patch.object(drlink_mcp_tls, "refresh_frontend_config") as refresh:
+        with mock.patch.object(drlink_mcp_tls, "refresh_frontend_config",return_value=None) as refresh:
             with self.plane.batch():
                 self._service(OWNER_A, "portal", public_hostname="portal-a.example.com")
                 self._service(OWNER_B, "portal", public_hostname="portal-b.example.com")
                 refresh.assert_not_called()
             refresh.assert_called_once_with(self.tmp)
             self.assertFalse(self.plane.conn.in_transaction)
+
+    def test_legacy_sni_service_type_change_refreshes_after_commit(self):
+        config = Path(self.tmp, "etc/drlink/config.json")
+        config.write_text(json.dumps({"role":"server", "deployment_mode":"single443",
+                                     "remote_service_sni_enabled":True}))
+        Path(self.tmp, "etc/drlink/frontend.conf").write_text("project-owned frontend")
+        with mock.patch.object(drlink_mcp_tls, "refresh_frontend_config", return_value=None) as refresh:
+            self._service(OWNER_A,"portal",public_hostname="portal.example.com")
+            refresh.reset_mock()
+            self._service(OWNER_A,"portal",service_type="tcp")
+            refresh.assert_called_once()
+            self.assertEqual(frp_frontend.service_sni_routes_from_db(self.tmp),{})
+            refresh.reset_mock()
+            self._service(OWNER_A,"portal",service_type="https")
+            refresh.assert_called_once()
+            self.assertIn("portal.example.com",frp_frontend.service_sni_routes_from_db(self.tmp))
+
+    def test_legacy_sni_commit_reloads_candidate(self):
+        root=Path(self.tmp)
+        (root/"etc/drlink/config.json").write_text(json.dumps({"role":"server", "deployment_mode":"single443",
+            "remote_service_sni_enabled":True}))
+        path=root/"etc/drlink/frontend.conf"
+        path.write_bytes(b"prior")
+        def refresh(*args,**kwargs):
+            self.assertFalse(self.plane.conn.in_transaction)
+            path.write_bytes(b"candidate")
+            return {"path":path,"previous":b"prior","candidate":b"candidate","port":443}
+        with mock.patch.object(drlink_mcp_tls,"refresh_frontend_config",side_effect=refresh), \
+                mock.patch.object(drlink_mcp_tls,"reload_frontend") as reload:
+            self._service(OWNER_A,"portal",public_hostname="portal.example.com")
+            reload.assert_called_once()
 
     def test_invalid_hostnames_are_rejected_without_mutation(self):
         for value in ("*.example.com", "example.com:443", "127.0.0.1", "a..example.com", "-bad.example.com"):

@@ -2492,6 +2492,34 @@ def refresh_frontend_config(root, *, enabled: Optional[bool] = None,
         raise McpTlsError('frontend lifecycle busy',failure_class='TLS_LOCK_TIMEOUT') from exc
 
 
+def converge_service_sni_frontend(root):
+    """Apply committed legacy SNI intent through the ordinary frontend owner.
+
+    Hold the lifecycle lock through the worker-generation proof and exact
+    compensation. Do not overwrite an interrupted or in-flight ACME route.
+    Even unchanged bytes need a reload: a previous attempt may have written
+    the file but failed before the serving generation changed.
+    """
+    base = _root(root)
+    with acquire_lifecycle_lock(base):
+        receipt = _issuance_receipt_path(base)
+        if receipt.exists() or receipt.is_symlink():
+            raise McpTlsError('TLS issuance recovery required before SNI refresh',
+                              failure_class='TLS_ISSUANCE_RECOVERY_REQUIRED')
+        snapshot = refresh_frontend_config(root)
+        if snapshot is None:
+            return None
+        try:
+            _assert_ordinary_frontend_candidate(base, snapshot)
+            reload_frontend(base)
+            _assert_ordinary_frontend_candidate(base, snapshot)
+            verify_external_frontend_after_reload(base, snapshot)
+        except Exception:
+            _restore_ordinary_frontend(base, snapshot, reload=True)
+            raise
+        return snapshot
+
+
 def _refresh_frontend_config_locked(base, *, enabled, acme_challenge_hostname, before_write=None):
     path = base / 'etc/drlink/frontend.conf'
     if not path.is_file():
@@ -6299,9 +6327,47 @@ def _plan_installed_control_prestart(observed,target,record,resources,retained_r
     return journal
 
 
+def _reconcile_ordinary_sni_prestart(root):
+    """Rebuild a stopped frontend from committed SNI authority, not process flags.
+
+    This is invoked only from the no-Relay-journal branch of the installed
+    prestart path. A retained ACME transaction remains owned by its recovery
+    procedure. No live reload or health claim is made here.
+    """
+    import frp_frontend as frontend
+    from frp_server_config import load_config
+    base = _root(root)
+    cfg_path = base / 'etc/drlink/config.json'
+    path = base / 'etc/drlink/frontend.conf'
+    with acquire_lifecycle_lock(base):
+        config_bytes = cfg_path.read_bytes()
+        cfg = load_config(cfg_path)
+        if (frontend.normalize_deployment_mode(cfg.get('deployment_mode')) != 'single443'
+                or cfg.get('remote_service_sni_enabled') is not True):
+            return {'state':'NO_JOURNAL','activation':'NOT_ACTIVE'}
+        receipt = _issuance_receipt_path(base)
+        if receipt.exists() or receipt.is_symlink():
+            return {'state':'TLS_ISSUANCE_RECOVERY_REQUIRED','activation':'NOT_ACTIVE'}
+        old = _ordinary_frontend_bytes(base, path)
+        routes = frontend.service_sni_routes_from_db(base)
+        rendered, _ = _render_current_frontend_config(base)
+        candidate = rendered.encode('utf-8')
+        if candidate == old:
+            return {'state':'NO_JOURNAL','activation':'NOT_ACTIVE'}
+        identity = _installed_frontend_prestart_identity() if base == Path('/') else None
+        _validate_frontend_candidate(path, rendered)
+        frontend.persist_external_include_migration(base, rendered)
+        if (_ordinary_frontend_bytes(base, path) != old or cfg_path.read_bytes() != config_bytes
+                or frontend.service_sni_routes_from_db(base) != routes
+                or (identity is not None and _installed_frontend_prestart_identity() != identity)):
+            raise McpTlsError('ordinary SNI prestart authority changed',failure_class='PROXY_CONFIG_INVALID')
+        _write_public_file(path,candidate,0o600)
+        return {'state':'PREPARED_SNI','activation':'NOT_ACTIVE'}
+
+
 def recover_installed_web_before_start():
-    """Service entrypoint: ordinary startup unchanged, retained evidence
-    requires the existing exact recovery transaction before nginx runs.
+    """Service entrypoint: reconcile opted-in ordinary SNI or retained Relay
+    evidence through the existing owner before nginx runs.
     """
     base=Path('/')
     path=NativeSystemdFrontendIdentity.CONFIG
@@ -6309,7 +6375,7 @@ def recover_installed_web_before_start():
     if (not os.path.lexists(_private_relay_frontend_journal_path(base))
             and not os.path.lexists(_web_resource_record_path(base))
             and _relay_frontend_marker(raw) is None and _web_frontend_marker(raw) is None):
-        return {'state':'NO_JOURNAL','activation':'NOT_ACTIVE'}
+        return _reconcile_ordinary_sni_prestart(base)
     return prepare_installed_reboot_web_frontend()
 
 

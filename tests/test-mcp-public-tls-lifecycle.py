@@ -1176,6 +1176,72 @@ spec:
             self.assertNotIn('server_name '+host+';',path.read_text())
             self.assertEqual(mcp_tls.load_state(self.plane),mcp_tls.default_state())
 
+    def test_sni_prestart_rebuilds_committed_authority_without_reload(self):
+        import frp_frontend as fe
+        base=Path(self.tmp)
+        cfg=base/'etc/drlink/config.json'
+        cfg.write_text(json.dumps({'deployment_mode':'single443','remote_service_sni_enabled':True}))
+        path=base/'etc/drlink/frontend.conf'
+        path.write_bytes(b'old')
+        with mock.patch.object(mcp_tls,'_render_current_frontend_config',return_value=('candidate',443)), \
+                mock.patch.object(mcp_tls,'_validate_frontend_candidate'), \
+                mock.patch.object(mcp_tls,'reload_frontend') as reload:
+            self.assertEqual(mcp_tls._reconcile_ordinary_sni_prestart(base)['state'],'PREPARED_SNI')
+            self.assertEqual(path.read_bytes(),b'candidate')
+            self.assertEqual(mcp_tls._reconcile_ordinary_sni_prestart(base)['state'],'NO_JOURNAL')
+            reload.assert_not_called()
+        path.write_bytes(b'old')
+        with mock.patch.object(mcp_tls,'_render_current_frontend_config',return_value=('candidate',443)), \
+                mock.patch.object(mcp_tls,'_validate_frontend_candidate'), \
+                mock.patch.object(fe,'service_sni_routes_from_db',side_effect=[{}, {'new.example.com':6000}]):
+            with self.assertRaisesRegex(mcp_tls.McpTlsError,'authority changed'):
+                mcp_tls._reconcile_ordinary_sni_prestart(base)
+        self.assertEqual(path.read_bytes(),b'old')
+
+    def test_sni_convergence_reloads_even_equal_bytes_and_restores_on_failure(self):
+        base=Path(self.tmp)
+        path=base/'etc/drlink/frontend.conf'
+        path.write_bytes(b'prior')
+        with mock.patch.object(mcp_tls,'_render_current_frontend_config',return_value=('prior',443)), \
+                mock.patch.object(mcp_tls,'_validate_frontend_candidate'), \
+                mock.patch.object(mcp_tls,'reload_frontend') as reload:
+            mcp_tls.converge_service_sni_frontend(base)
+            reload.assert_called_once_with(base)
+        with mock.patch.object(mcp_tls,'_render_current_frontend_config',return_value=('candidate',443)), \
+                mock.patch.object(mcp_tls,'_validate_frontend_candidate'), \
+                mock.patch.object(mcp_tls,'reload_frontend',side_effect=[mcp_tls.McpTlsError('injected reload failure'),None]) as reload:
+            with self.assertRaisesRegex(mcp_tls.McpTlsError,'injected reload failure'):
+                mcp_tls.converge_service_sni_frontend(base)
+            self.assertEqual(path.read_bytes(),b'prior')
+            self.assertEqual(reload.call_count,2)
+
+    def test_sni_convergence_retains_issuance_and_foreign_frontend_ownership(self):
+        base=Path(self.tmp)
+        path=base/'etc/drlink/frontend.conf'
+        path.write_bytes(b'prior')
+        receipt=mcp_tls._issuance_receipt_path(base)
+        receipt.parent.mkdir(parents=True,exist_ok=True)
+        receipt.write_bytes(b'interrupted')
+        with mock.patch.object(mcp_tls,'refresh_frontend_config') as refresh, \
+                mock.patch.object(mcp_tls,'reload_frontend') as reload:
+            with self.assertRaisesRegex(mcp_tls.McpTlsError,'issuance recovery required'):
+                mcp_tls.converge_service_sni_frontend(base)
+            refresh.assert_not_called()
+            reload.assert_not_called()
+        self.assertEqual(receipt.read_bytes(),b'interrupted')
+        self.assertEqual(path.read_bytes(),b'prior')
+        receipt.unlink()
+        def foreign(_root):
+            path.write_bytes(b'foreign')
+        with mock.patch.object(mcp_tls,'_render_current_frontend_config',return_value=('candidate',443)), \
+                mock.patch.object(mcp_tls,'_validate_frontend_candidate'), \
+                mock.patch.object(mcp_tls,'reload_frontend',side_effect=foreign) as reload:
+            with self.assertRaises(mcp_tls.McpTlsError) as error:
+                mcp_tls.converge_service_sni_frontend(base)
+            self.assertEqual(error.exception.failure_class,'PROXY_ROLLBACK_FAILED')
+            self.assertEqual(path.read_bytes(),b'foreign')
+            reload.assert_called_once()
+
     def test_ordinary_frontend_rollback_never_overwrites_foreign_generation(self):
         base=Path(self.tmp)
         path=base/'etc/drlink/frontend.conf'

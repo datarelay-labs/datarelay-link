@@ -1172,10 +1172,9 @@ def test_native_include_migration_and_live_sni():
             # Reapply legacy and migrate through real certificate lifecycle
             # renderer; the generated config retains exact native includes.
             dest.write_text(legacy)
-            snapshot=drlink_mcp_tls.refresh_frontend_config(base)
+            snapshot=drlink_mcp_tls.converge_service_sni_frontend(base)
             assert snapshot['previous']==legacy.encode()
             assert dest.read_text()==candidate
-            drlink_mcp_tls.reload_frontend(base)
             def verify():
                 deadline=time.monotonic()+5
                 for h in hosts:

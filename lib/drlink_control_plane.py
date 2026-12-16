@@ -1408,7 +1408,7 @@ class ControlPlane:
             return
         try:
             import drlink_mcp_tls
-            drlink_mcp_tls.refresh_frontend_config(self.root or '/')
+            drlink_mcp_tls.converge_service_sni_frontend(self.root or '/')
         except Exception as exc:
             raise ControlPlaneError(
                 'Remote Service state was saved, but the shared-443 hostname routes '
@@ -3527,6 +3527,8 @@ class ControlPlane:
             ) and (
                 existing is None
                 or existing["public_hostname"] != hostname
+                or existing["service_type"] != stype
+                or bool(existing["released"])
                 or int(existing["enabled"]) != int(bool(en))
                 or int(existing["public_port"] or 0) != int(rport)
             )
