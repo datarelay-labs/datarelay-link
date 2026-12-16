@@ -2792,6 +2792,59 @@ def renew_authenticated_web_relay_lease(plane,verifier,headers,raw,*,owned_lease
         return plane.operate('web-relay-renew','Extended existing private relay operational deadline',writer)
 
 
+def observe_authenticated_web_certificate_successor(plane,verifier,headers,raw,*,observe):
+    """Signed v5 owner-only discovery, never stage, select or replay a write."""
+    import drlink_mgmt_sync as mgmt
+    import frp_mgmt_auth as identity
+    if (not isinstance(verifier,mgmt.AllocatorMgmtVerifier) or plane.conn.in_transaction
+            or not isinstance(raw,bytes) or not 0<len(raw)<=4096 or not callable(observe)):
+        raise ValueError('invalid certificate status boundary')
+    request=json.loads(raw.decode('utf-8'),object_pairs_hook=_unique_json)
+    if (not isinstance(request,dict) or set(request)!={'protocol_version','lease_id','server_epoch','scope_digest'}
+            or type(request['protocol_version']) is not int or request['protocol_version']!=5
+            or not isinstance(request['lease_id'],str) or not re.fullmatch(r'[0-9a-f]{32}',request['lease_id'])
+            or not isinstance(request['scope_digest'],str) or not re.fullmatch(r'[0-9a-f]{64}',request['scope_digest'])
+            or not isinstance(request['server_epoch'],str) or not request['server_epoch']):
+        raise ValueError('invalid certificate status request')
+    auth=mgmt._authenticate_mgmt_api(verifier,headers,raw,op=identity.MGMT_OP_WEB_RELAY_STATUS,
+                                    method='POST',path='/v1/web-relay/status')
+    mgmt._require_managed_host(plane,auth.machine_id)
+    mgmt._commit_auth_nonce(verifier,auth)
+    observed,stage=observe(auth.machine_id,request)
+    with auth.allocator.registry_lock():
+        state=auth.allocator.load_registry()
+        plane.conn.execute('BEGIN')
+        try:
+            records,_=_web_relay_leases_locked(plane)
+            lease=records.get(request['lease_id'])
+            if (lease is None or lease['scope']['owner_id']!=auth.machine_id
+                    or lease['scope']['server_epoch']!=request['server_epoch']
+                    or lease['scope']['digest']!=request['scope_digest']
+                    or not _web_relay_runtime_same(lease,observed)
+                    or _relay_management_identity(state.get('clients',{}).get(auth.machine_id))!=_relay_management_identity(auth.client)):
+                raise ValueError('certificate status serving scope changed')
+            _review_current_web_relay_scope_locked(plane,auth,lease,state)
+            effective=web_relay_effective_plan_digest(lease)
+            candidate=None
+            if stage is not None:
+                cohort=stage['lease_set']
+                if (cohort['prior_plan_digest']!=effective
+                        or cohort['lease_digests']!={lid:_web_ingress_digest(item) for lid,item in sorted(records.items())}):
+                    raise ValueError('certificate status staged cohort changed')
+                candidate={'certificate_review_digest':cohort['certificate_review_digest'],
+                    'lease_set_digest':cohort['digest'],'successor_plan_digest':cohort['successor_plan_digest'],
+                    'candidate_sha256':stage['candidate_sha256']}
+            authority=lease.get('certificate_authority')
+            committed=None if authority is None else {k:authority['consent'][k] for k in (
+                'certificate_review_digest','lease_set_digest','successor_plan_digest','candidate_sha256')}
+            return mgmt._with_response_mac({**request,'owner_id':auth.machine_id,
+                'expires_at':lease['expires_at'],'original_plan_digest':lease['scope']['plan_digest'],
+                'effective_plan_digest':effective,'candidate':candidate,'committed':committed,
+                'activation':'NOT_ACTIVE'},auth)
+        finally:
+            plane._rollback_open_transaction()
+
+
 def authorize_web_certificate_successor(plane,verifier,headers,raw,*,review_current,owned_lease):
     """Authenticate one owner's exact certificate-only generation consent.
 

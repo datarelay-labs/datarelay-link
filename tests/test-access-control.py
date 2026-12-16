@@ -2302,6 +2302,35 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
             owner.stage_web_ingress.assert_called_once_with(http_port=18480)
             owner.apply_staged_web_ingress.assert_called_once_with()
 
+    def test_certificate_v5_dispatch_requires_installed_owner_and_never_applies_implicitly(self):
+        from unittest import mock
+        from threading import RLock
+        import frp_frontend as frontend
+        import drlink_mgmt_sync as mgmt
+        supervisor=object.__new__(self.plugin.PrivateWebRelaySupervisor)
+        supervisor._plane=mock.Mock(root='/')
+        supervisor._allocator=mock.Mock()
+        supervisor._lock=RLock()
+        supervisor._installed_qualification_owner=mock.Mock()
+        owner=object.__new__(self.plugin.SharedRelayFrontendOwner)
+        owner.supervisor=supervisor
+        owner.blocked=False
+        owner.authorize_staged_web_certificate_successor=mock.Mock(return_value={'state':'AUTHORIZED_NOT_ACTIVE'})
+        owner.apply_staged_web_certificate_successor=mock.Mock()
+        verifier=mgmt.AllocatorMgmtVerifier(supervisor._allocator)
+        kwargs=dict(verifier=verifier,private_ports=[],transport_check=lambda:True,shared_frontend=owner)
+        raw=b'{"protocol_version":5}'
+        with mock.patch.object(frontend,'observe_authenticated_web_certificate_successor',return_value={'activation':'NOT_ACTIVE'}) as observe:
+            self.assertEqual(supervisor.handle_private_management('POST','/v1/web-relay/status',{},raw,**kwargs),(200,{'activation':'NOT_ACTIVE'}))
+            self.assertEqual(observe.call_args.kwargs['observe'],owner.observe_certificate_successor)
+            self.assertEqual(supervisor.handle_private_management('POST','/v1/web-relay/promote',{},raw,**kwargs),(200,{'state':'AUTHORIZED_NOT_ACTIVE'}))
+            owner.authorize_staged_web_certificate_successor.assert_called_once_with(verifier,{},raw)
+            owner.apply_staged_web_certificate_successor.assert_not_called()
+            self.assertEqual(supervisor.handle_private_management('POST','/v1/web-relay/promote',{},raw,**dict(kwargs,transport_check=lambda:False))[0],403)
+            owner.blocked=True
+            self.assertEqual(supervisor.handle_private_management('POST','/v1/web-relay/status',{},raw,**kwargs)[0],409)
+            observe.assert_called_once()
+
     def test_signed_replacement_dispatch_requires_exact_current_owner(self):
         import json
         from unittest import mock

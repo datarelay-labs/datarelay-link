@@ -1673,6 +1673,14 @@ class PrivateWebRelaySupervisor:
                                 or not self._authority_current(self._lanes[lease['lease_id']])):
                             raise ValueError('shared relay delivery generation changed')
                     return 200,issued['agent_response']
+                if (path in ('/v1/web-relay/status','/v1/web-relay/promote')
+                        and isinstance(request,dict) and request.get('protocol_version')==5):
+                    if not installed or shared_frontend is None or shared_frontend.blocked:
+                        raise ValueError('certificate successor requires installed qualification owner')
+                    if path.endswith('/status'):
+                        return 200,frontend.observe_authenticated_web_certificate_successor(self._plane,
+                            verifier,headers,raw,observe=shared_frontend.observe_certificate_successor)
+                    return 200,shared_frontend.authorize_staged_web_certificate_successor(verifier,headers,raw)
                 if path=='/v1/web-relay/promote' or (path=='/v1/web-relay/status'
                         and isinstance(request,dict) and request.get('protocol_version')==4):
                     if not installed or shared_frontend is None or shared_frontend.blocked:
@@ -3690,8 +3698,27 @@ class SharedRelayFrontendOwner:
             raise ValueError("certificate successor staged authority changed")
         return {"lease_set":current,"candidate_sha256":stage["candidate_sha256"]}
 
+    def observe_certificate_successor(self,owner_id,request):
+        """Return only the authenticated owner's live proof and opaque candidate."""
+        from frp_control_locks import acquire_lifecycle_lock
+        with self.supervisor._lock, acquire_lifecycle_lock(self.generation.base,timeout=30):
+            if self.blocked:
+                raise ValueError('certificate observation unavailable')
+            lease=self.supervisor._observe_public_ingress(owner_id,request)
+            if lease is None:
+                raise ValueError('certificate observation requires verified public ingress')
+            stage=getattr(self,'_web_successor',None)
+            if stage is None or stage.get('certificate_successor') is None:
+                return lease,None
+            try:
+                return lease,self._current_certificate_successor_authority()
+            except ValueError:
+                # Stale candidate is not offered. Status never discards or
+                # restages resources, nor interrupts an otherwise live lease.
+                return lease,None
+
     def authorize_staged_web_certificate_successor(self,verifier,headers,raw):
-        """Internal signed consent collection; no installed dispatch until commit exists."""
+        """Signed consent collection for an explicitly staged candidate; no implicit selection."""
         import frp_frontend as frontend
         import drlink_mgmt_sync as mgmt
         from frp_control_locks import acquire_lifecycle_lock

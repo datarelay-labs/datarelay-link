@@ -868,7 +868,7 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
             stop.assert_called_once()
             renew.assert_not_called()
 
-    def test_promoted_successor_lost_reply_reconciles_without_replay_and_adopts(self):
+    def test_promoted_successor_lost_reply_reconciles_without_replay_and_adopts(self,certificate=False):
         import drlink_mgmt_sync as mgmt
         from drlink_frpc_supervisor import PrivateWebRelayAgent
         import time
@@ -920,9 +920,20 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
         relay.reserve_started=True
         relay.successor_agent=new
         relay.successor_lease=lease
+        original=relay.digest
+        if certificate:
+            relay.effective_plan_digest='9'*64
+            relay._certificate_selection={'original_plan_digest':original,'effective_plan_digest':'9'*64,
+                'committed':dict(certificate_review_digest='1'*64,lease_set_digest='2'*64,
+                                 successor_plan_digest='9'*64,candidate_sha256='4'*64)}
+            lifecycle._store_relay_receipt(old_path,dict(state='REPLACEMENT_ATTEMPT',owner_id=old_lease['owner_id'],
+                server_epoch='epoch',plan_digest=relay.effective_plan_digest,replacement=link,
+                certificate_selection=relay._certificate_selection),marker='relay-replacement-intent.json')
+            lifecycle._store_relay_receipt(old_path,lease,marker='relay-replacement-receipt.json')
         for path,attempt,received in ((old_path,old_attempt,old_lease),(new_path,new_attempt,lease)):
             lifecycle._store_relay_receipt(path,{'state':'ATTEMPT','server_epoch':'epoch',
-                'plan_digest':relay.digest,'managed_attempt':attempt},marker='managed-attempt.json')
+                'plan_digest':original if path==old_path else relay.effective_plan_digest,
+                'managed_attempt':attempt},marker='managed-attempt.json')
             lifecycle._store_relay_receipt(path,received)
         lifecycle._store_relay_receipt(new_path,{'state':'REPLACEMENT_PARENT','lease_id':lease['lease_id'],
             'replacement':link},marker='relay-replacement-parent.json')
@@ -975,12 +986,18 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
                 lifecycle._managed_receipt(new_path/'managed-attempt.json'))
             self.assertEqual(historical['owner_id'],lease['owner_id'])
             self.assertEqual(historical['managed_next_sequence'],2)
+            self.assertEqual(historical['plan_digest'],relay.digest)
+            self.assertEqual(relay.digest,'9'*64 if certificate else original)
+            self.assertEqual(lifecycle._managed_receipt(old_path/'managed-attempt.json')['plan_digest'],original)
             (old_path/'relay-promotion-settled.json').unlink()
             with self.assertRaises(OSError):
                 lifecycle._review_adopted_relay_history(new_path,
                     lifecycle._managed_receipt(new_path/'managed-attempt.json'))
 
-    def test_stopped_replacement_pair_recovery_requires_both_local_receipts(self):
+    def test_certificate_replacement_settled_adoption_preserves_parent_plan(self):
+        self.test_promoted_successor_lost_reply_reconciles_without_replay_and_adopts(certificate=True)
+
+    def test_stopped_replacement_pair_recovery_requires_both_local_receipts(self,certificate=False):
         import drlink_mgmt_sync as mgmt
         import time
         base=Path(self.root)/'stopped-pair'
@@ -998,20 +1015,26 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
                   predecessor_attempt=old_attempt,attempt=new_attempt)
         new={**old,'lease_id':'1'*32,'scope_digest':'2'*64,'replacement':link}
         digest='f'*64
+        effective='9'*64 if certificate else digest
         def store(path,value,marker=None):
             if marker=='relay-attempt.json':
                 lifecycle._store_relay_receipt(path,value,initial=True)
             else:
                 lifecycle._store_relay_receipt(path,value,marker=marker)
         for path,attempt,lease in ((parent,old_attempt,old),(child,new_attempt,new)):
-            store(path,dict(state='ATTEMPT',server_epoch='epoch',plan_digest=digest,managed_attempt=attempt),
+            store(path,dict(state='ATTEMPT',server_epoch='epoch',plan_digest=digest if path==parent else effective,managed_attempt=attempt),
                   'managed-attempt.json')
             store(path,lease)
         store(parent,dict(protocol_version=3,managed_next_sequence=1,managed_lifecycle=True,
             state='REVIEWED_INTENT',retained_lease=None,owner_id=old['owner_id'],
             server_epoch='epoch',plan_digest=digest),'relay-attempt.json')
-        store(parent,dict(state='REPLACEMENT_ATTEMPT',owner_id=old['owner_id'],server_epoch='epoch',
-                          plan_digest=digest,replacement=link),'relay-replacement-intent.json')
+        replacement=dict(state='REPLACEMENT_ATTEMPT',owner_id=old['owner_id'],server_epoch='epoch',
+                         plan_digest=effective,replacement=link)
+        if certificate:
+            replacement['certificate_selection']={'original_plan_digest':digest,'effective_plan_digest':effective,
+                'committed':dict(certificate_review_digest='1'*64,lease_set_digest='2'*64,
+                                 successor_plan_digest=effective,candidate_sha256='4'*64)}
+        store(parent,replacement,'relay-replacement-intent.json')
         store(parent,new,'relay-replacement-receipt.json')
         store(parent,dict(state='MATERIAL_ATTEMPT',replacement=link,lease_id=new['lease_id'],
                           scope_digest=new['scope_digest'],workspace=child.name),'relay-replacement-started.json')
@@ -1020,7 +1043,7 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
         store(parent,dict(state='LOCAL_STOPPED',reserve_started=True,lease_id=old['lease_id']),
               'relay-local-stopped.json')
         cancelled=dict(protocol_version=3,owner_id=old['owner_id'],server_epoch='epoch',
-            plan_digest=digest,managed_attempt=new_attempt,state='CANCELLED',lease_id=new['lease_id'],
+            plan_digest=effective,managed_attempt=new_attempt,state='CANCELLED',lease_id=new['lease_id'],
             lease_retained=True,activation='NOT_ACTIVE',replacement=link)
         ready=dict(protocol_version=2,managed_lifecycle=True,owner_id=old['owner_id'],
                    server_epoch='epoch',retained_lease=None)
@@ -1049,6 +1072,9 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
             self.assertEqual(lifecycle._managed_receipt(parent/'relay-retired.json'),
                 {'state':'RETIRED','lease_id':old['lease_id']})
             promote.assert_not_called()
+
+    def test_certificate_replacement_stopped_pair_recovers_exact_effective_plan(self):
+        self.test_stopped_replacement_pair_recovery_requires_both_local_receipts(certificate=True)
 
     def test_selected_managed_rollover_never_replays_consumed_intent(self):
         import time
@@ -1092,6 +1118,125 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
         session.promotion_requested=False
         managed._advance_replacement()
         session.reserve_successor.assert_called_once()
+
+    def test_certificate_client_status_and_consent_exact_scope(self):
+        import drlink_mgmt_sync as mgmt
+        import frp_frontend as frontend
+        import time
+        owner='a'*32
+        lease=dict(lease_id='b'*32,owner_id=owner,server_epoch='epoch',scope_digest='c'*64,
+                   expires_at=int(time.time())+900)
+        candidate=dict(certificate_review_digest='1'*64,lease_set_digest='2'*64,
+                       successor_plan_digest='3'*64,candidate_sha256='4'*64)
+        status={**lease,'protocol_version':5,'original_plan_digest':'5'*64,
+            'effective_plan_digest':'5'*64,'candidate':candidate,'committed':None,'activation':'NOT_ACTIVE'}
+        with mock.patch.object(mgmt,'resolve_mgmt_base_url',return_value='https://control.example.com'), \
+                mock.patch.object(mgmt,'_agent_identity',return_value={'machine_id':owner}), \
+                mock.patch.object(mgmt,'_request_json',return_value=status) as request:
+            self.assertEqual(mgmt.request_private_web_certificate_successor(root=self.root,lease=lease),status)
+            self.assertTrue(request.call_args.args[1].endswith('/status'))
+            for bad in ({'owner_id':'f'*32},{'expires_at':0},{'effective_plan_digest':'6'*64},
+                        {'candidate':{**candidate,'other_owner':'f'*32}},{'activation':'ACTIVE'},
+                        {'committed':candidate}):
+                request.return_value={**status,**bad}
+                with self.assertRaises(mgmt.MgmtSyncError):
+                    mgmt.request_private_web_certificate_successor(root=self.root,lease=lease)
+            consent={k:lease[k] for k in ('lease_id','owner_id','server_epoch','scope_digest')}
+            consent.update(protocol_version=5,**candidate,lease_digest='6'*64,
+                           state='AUTHORIZED_NOT_ACTIVE',activation='NOT_ACTIVE')
+            consent['digest']=frontend._web_ingress_digest(consent)
+            request.return_value=consent
+            self.assertEqual(mgmt.request_private_web_certificate_successor(root=self.root,lease=lease,candidate=candidate),consent)
+            self.assertTrue(request.call_args.args[1].endswith('/promote'))
+            self.assertEqual(request.call_args.args[2]['candidate_sha256'],candidate['candidate_sha256'])
+            request.return_value={**consent,'candidate_sha256':'9'*64}
+            with self.assertRaises(mgmt.MgmtAmbiguousWriteError):
+                mgmt.request_private_web_certificate_successor(root=self.root,lease=lease,candidate=candidate)
+
+    def test_live_certificate_consent_is_one_shot_and_original_attempt_is_immutable(self):
+        import drlink_mgmt_sync as mgmt
+        from copy import deepcopy
+        session,agent,_,_=self._shared_fixture()
+        session.managed=True;session.renewable=True
+        session.lease={'lease_id':'b'*32}
+        candidate=dict(certificate_review_digest='1'*64,lease_set_digest='2'*64,
+                       successor_plan_digest='3'*64,candidate_sha256='4'*64)
+        status=dict(original_plan_digest=session.digest,effective_plan_digest=session.digest,
+                    candidate=candidate,committed=None)
+        committed={**status,'effective_plan_digest':candidate['successor_plan_digest'],'candidate':None,'committed':candidate}
+        calls=[]
+        def request(**kw):
+            calls.append(deepcopy(kw))
+            if 'candidate' in kw:
+                raise mgmt.MgmtAmbiguousWriteError('lost response')
+            return status
+        with mock.patch.object(mgmt,'request_private_web_certificate_successor',side_effect=request) as call:
+            session.observe_certificate_successor();call.assert_not_called()
+            session.certificate_supported=True
+            session.observe_certificate_successor()
+            session._next_certificate_review=0
+            session.observe_certificate_successor()
+            self.assertEqual(len([c for c in calls if 'candidate' in c]),1)
+            self.assertEqual(session.effective_plan_digest,session.digest)
+            status=committed
+            session._next_certificate_review=0
+            session.observe_certificate_successor()
+            self.assertEqual(session.effective_plan_digest,candidate['successor_plan_digest'])
+            self.assertEqual(session.digest,status['original_plan_digest'])
+            self.assertFalse((agent.workspace/'relay-replacement-intent.json').exists())
+            status={**committed,'effective_plan_digest':'9'*64,'committed':{**candidate,'successor_plan_digest':'9'*64}}
+            session._next_certificate_review=0
+            with self.assertRaisesRegex(ValueError,'not consented'):
+                session.observe_certificate_successor()
+
+    def test_certificate_selection_binds_new_attempt_and_cancellation_to_effective_plan(self):
+        import drlink_mgmt_sync as mgmt
+        import time
+        relay,agent,_,workspace=self._shared_fixture()
+        relay.managed=True;relay.renewable=True
+        relay.reserve_started=True;relay.attempted=True
+        relay.managed_attempt={'attempt_id':'a'*32,'sequence':1}
+        original=relay.digest
+        effective='9'*64
+        lease={'lease_id':'b'*32,'owner_id':'c'*32,'server_epoch':relay.epoch,
+               'scope_digest':'d'*64,'expires_at':int(time.time())+3600}
+        relay.lease=lease
+        selection={'original_plan_digest':original,'effective_plan_digest':effective,
+            'committed':dict(certificate_review_digest='1'*64,lease_set_digest='2'*64,
+                             successor_plan_digest=effective,candidate_sha256='4'*64)}
+        relay.effective_plan_digest=effective;relay._certificate_selection=selection
+        review={'state':'RETIRE_REQUIRED','retained_lease':lease,'managed_lifecycle':True,
+                'server_epoch':relay.epoch,'plan_digest':effective,'managed_next_sequence':2}
+        status={**lease,'ingress_state':'INGRESS_READY','authority_current':True}
+        with mock.patch.object(lifecycle,'load_lifecycle_intent',return_value='running'), \
+                mock.patch.object(mgmt,'request_private_web_relay_lease_action',return_value=status), \
+                mock.patch.object(mgmt,'request_private_web_relay_review',return_value=review), \
+                mock.patch.object(mgmt,'request_private_web_relay_reservation',side_effect=mgmt.MgmtAmbiguousWriteError('lost')) as reserve:
+            relay._certificate_pending=True
+            with self.assertRaisesRegex(ValueError,'successor unavailable'):
+                relay.reserve_successor()
+            reserve.assert_not_called()
+            relay._certificate_pending=False
+            with self.assertRaises(mgmt.MgmtAmbiguousWriteError):
+                relay.reserve_successor()
+            self.assertEqual(reserve.call_args.kwargs['plan_digest'],effective)
+            self.assertEqual(relay.digest,original)
+        intent=lifecycle._managed_receipt(workspace/'relay-replacement-intent.json')
+        self.assertEqual(intent['certificate_selection'],selection)
+        self.assertEqual(intent['plan_digest'],effective)
+        link=intent['replacement']
+        reply={'protocol_version':3,'owner_id':lease['owner_id'],'server_epoch':relay.epoch,
+               'plan_digest':effective,'managed_attempt':link['attempt'],'replacement':link,
+               'state':'CANCELLED','activation':'NOT_ACTIVE','lease_id':None,'lease_retained':False}
+        args=(self.root,workspace,lease,relay.epoch,original,relay.managed_attempt)
+        with mock.patch.object(mgmt,'cancel_managed_web_relay_attempt',return_value=reply) as cancel:
+            self.assertTrue(lifecycle._cancel_unissued_relay_successor(*args))
+            self.assertEqual(cancel.call_args.kwargs['plan_digest'],effective)
+            self.assertEqual(cancel.call_args.kwargs['replacement'],link)
+        tampered={**intent,'certificate_selection':{**selection,'original_plan_digest':'0'*64}}
+        with self.assertRaisesRegex(ValueError,'certificate selection changed'):
+            lifecycle._validate_relay_replacement_intent(tampered,lease,relay.epoch,original,relay.managed_attempt)
+        self.assertEqual(relay.digest,original)
 
     def test_promotion_client_binds_pair_routes_and_state(self):
         import drlink_mgmt_sync as mgmt

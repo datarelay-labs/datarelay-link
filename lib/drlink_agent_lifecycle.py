@@ -177,6 +177,8 @@ def _reconcile_once(root: Optional[str] = None) -> dict:
                     hint["web_relay_renew_v1"]=True
                     if heartbeat.get("web_relay_promotion_v4") is True:
                         hint["web_relay_promotion_v4"]=True
+                    if heartbeat.get("web_relay_certificate_v5") is True:
+                        hint["web_relay_certificate_v5"]=True
                 return hint
             return result
 
@@ -307,6 +309,56 @@ class SharedPrivateRelaySession:
         self.successor_stop_required=False
         self.promotion_requested=False
         self.promotion_confirmation=None
+        self.certificate_supported=False
+        self.effective_plan_digest=digest
+        self._certificate_attempts={}
+        self._certificate_pending=False
+        self._certificate_selection=None
+        self._next_certificate_review=0
+
+    def observe_certificate_successor(self):
+        """One consent per exact candidate, including ambiguous delivery.
+
+        Original attempt digest is never rewritten. A newly observed
+        effective plan is only accepted after our own exact consent attempt.
+        Cold recovery still uses the original signed attempt and lease.
+        """
+        import drlink_mgmt_sync as mgmt
+        from frp_frontend import _web_ingress_digest
+        if (not self.certificate_supported or not self.managed or not self.renewable
+                or self.finished or self.lease is None or self.promotion_requested
+                or self.successor_agent is not None
+                or os.path.lexists(self.agent.workspace/'relay-replacement-intent.json')
+                or time.monotonic()<self._next_certificate_review):
+            return
+        self._next_certificate_review=time.monotonic()+30
+        try:
+            status=mgmt.request_private_web_certificate_successor(root=str(self.agent.root),lease=self.lease)
+        except mgmt.MgmtSyncError:
+            return  # ordinary live authority is checked independently
+        if status['original_plan_digest']!=self.digest:
+            raise ValueError('certificate status original attempt changed')
+        effective=status['effective_plan_digest']
+        committed=status['committed']
+        if effective!=self.effective_plan_digest:
+            if committed is None or self._certificate_attempts.get(_web_ingress_digest(committed))!=committed:
+                raise ValueError('certificate successor not consented by live Agent')
+            self.effective_plan_digest=effective
+            self._certificate_selection={k:status[k] for k in (
+                'original_plan_digest','effective_plan_digest','committed')}
+        candidate=status['candidate']
+        self._certificate_pending=candidate is not None
+        if candidate is None:
+            return
+        key=_web_ingress_digest(candidate)
+        if key in self._certificate_attempts or len(self._certificate_attempts)>=16:
+            return
+        # Consume before transmission: a lost response is not a retry grant.
+        self._certificate_attempts[key]=dict(candidate)
+        try:
+            mgmt.request_private_web_certificate_successor(root=str(self.agent.root),lease=self.lease,candidate=candidate)
+        except mgmt.MgmtSyncError:
+            return
 
     def reserve_successor(self):
         """Prepare one successor reservation under the current live owner.
@@ -318,7 +370,8 @@ class SharedPrivateRelaySession:
         import drlink_mgmt_sync as mgmt
         from frp_frontend import _validate_web_relay_replacement
         base=self.agent.workspace
-        if (not self.managed or not self.renewable or self.finished or self.promotion_requested
+        if (self._certificate_pending
+                or not self.managed or not self.renewable or self.finished or self.promotion_requested
                 or not self.reserve_started or self.lease is None
                 or self.managed_attempt is None
                 or os.path.lexists(base/'relay-replacement-intent.json')):
@@ -337,17 +390,20 @@ class SharedPrivateRelaySession:
                     or any(status.get(k)!=v for k,v in prior.items())
                     or review.get('managed_lifecycle') is not True or review['state']!='RETIRE_REQUIRED'
                     or review['retained_lease']!=prior or review['server_epoch']!=self.epoch
-                    or review['plan_digest']!=self.digest):
+                    or review['plan_digest']!=self.effective_plan_digest):
                 raise ValueError('managed Relay predecessor review changed')
             link=_validate_web_relay_replacement({
                 'predecessor_lease_id':prior['lease_id'],'predecessor_scope_digest':prior['scope_digest'],
                 'predecessor_attempt':self.managed_attempt,
                 'attempt':{'attempt_id':secrets.token_hex(16),'sequence':review['managed_next_sequence']}})
             intent={'state':'REPLACEMENT_ATTEMPT','owner_id':prior['owner_id'],'server_epoch':self.epoch,
-                    'plan_digest':self.digest,'replacement':link}
+                    'plan_digest':self.effective_plan_digest,'replacement':link}
+            if self.effective_plan_digest!=self.digest:
+                intent['certificate_selection']=self._certificate_selection
+            _validate_relay_replacement_intent(intent,self.lease,self.epoch,self.digest,self.managed_attempt)
             _store_relay_receipt(base,intent,marker='relay-replacement-intent.json')
             lease=mgmt.request_private_web_relay_reservation(root=str(self.agent.root),
-                server_epoch=self.epoch,plan_digest=self.digest,managed_attempt=link['attempt'],
+                server_epoch=self.epoch,plan_digest=intent['plan_digest'],managed_attempt=link['attempt'],
                 renewable=True,replacement=link)
             _store_relay_receipt(base,lease,marker='relay-replacement-receipt.json')
             return lease
@@ -381,12 +437,10 @@ class SharedPrivateRelaySession:
                 raise ValueError('managed Relay predecessor not current')
             intent=_managed_receipt(base/'relay-replacement-intent.json')
             lease=_managed_receipt(base/'relay-replacement-receipt.json')
-            link=_validate_web_relay_replacement(intent.get('replacement'))
-            if (intent!={'state':'REPLACEMENT_ATTEMPT','owner_id':self.lease['owner_id'],
-                         'server_epoch':self.epoch,'plan_digest':self.digest,'replacement':link}
-                    or link['predecessor_lease_id']!=self.lease['lease_id']
-                    or link['predecessor_scope_digest']!=self.lease['scope_digest']
-                    or link['predecessor_attempt']!=self.managed_attempt
+            link=_validate_relay_replacement_intent(intent,self.lease,self.epoch,self.digest,self.managed_attempt)
+            if (intent['plan_digest']!=self.effective_plan_digest
+                    or intent.get('certificate_selection')!=self._certificate_selection
+                        and self.effective_plan_digest!=self.digest
                     or lease.get('replacement')!=link
                     or lease.get('owner_id')!=self.lease['owner_id']
                     or lease.get('server_epoch')!=self.epoch
@@ -400,7 +454,7 @@ class SharedPrivateRelaySession:
             # resume either without explicit recovery). Never infer child
             # absence from an empty marker or from a lost response.
             _store_relay_receipt(candidate.workspace,{'state':'ATTEMPT','server_epoch':self.epoch,
-                'plan_digest':self.digest,'managed_attempt':link['attempt']},marker='managed-attempt.json')
+                'plan_digest':intent['plan_digest'],'managed_attempt':link['attempt']},marker='managed-attempt.json')
             _store_relay_receipt(candidate.workspace,{'state':'REPLACEMENT_PARENT',
                 'replacement':link,'lease_id':lease['lease_id']},marker='relay-replacement-parent.json')
             _store_relay_receipt(candidate.workspace,lease)
@@ -481,6 +535,11 @@ class SharedPrivateRelaySession:
                         or self.agent._directory is not None):
                     raise ValueError('managed Relay expired predecessor stop unconfirmed')
             return {'state':'PROMOTION_DRAINING','activation':'NOT_ACTIVE'}
+        # Validate the new attempt before writing settled retirement markers.
+        successor_intent=_managed_receipt(candidate.workspace/'managed-attempt.json')
+        if successor_intent!={'state':'ATTEMPT','server_epoch':self.epoch,
+                'plan_digest':self.effective_plan_digest,'managed_attempt':lease['replacement']['attempt']}:
+            raise ValueError('managed Relay settled successor plan changed')
         # The signed live selection is settled only after the Server proved
         # its predecessor's independent retirement. Stop the exact local
         # predecessor, not the still-serving candidate.
@@ -495,6 +554,14 @@ class SharedPrivateRelaySession:
         _store_relay_receipt(candidate.workspace,settled,marker='relay-promotion-adopted.json')
         _store_relay_receipt(base,{'state':'RETIRED','lease_id':self.lease['lease_id']},
                              marker='relay-retired.json')
+        # The successor is a new signed attempt. Preserve the parent's
+        # original digest in its durable history and adopt only the exact
+        # newly reserved plan after the existing settled proof.
+        self.digest=successor_intent['plan_digest']
+        self._certificate_selection=None
+        self._certificate_attempts.clear()
+        self._certificate_pending=False
+        self._next_certificate_review=0
         self.agent=candidate
         self.lease=dict(candidate._lease_receipt)
         self.managed_attempt=lease['replacement']['attempt']
@@ -661,6 +728,7 @@ class SharedPrivateRelaySession:
                 if self.agent.reconcile()['state']!='CHILD_STARTED':
                     self.retire()
                     return
+                self.observe_certificate_successor()
                 if self.successor_agent is not None and not self.successor_local_stopped:
                     try:
                         self.reconcile_successor()
@@ -705,6 +773,7 @@ class ManagedPrivateRelayLifecycle:
         self.recover_stopped=recover_stopped
         self.renewable=False
         self.promotion_supported=False
+        self.certificate_supported=False
         self.successor_factory=successor_factory
         self.retry_seconds=retry_seconds
         self.session=None
@@ -855,6 +924,7 @@ class ManagedPrivateRelayLifecycle:
                 self._release_stopped_owner()
                 return
         try:
+            self.session.certificate_supported=self.certificate_supported
             self.session.tick(stopping=stopping)
         except Exception:
             # Only the exact completed local stop and confirmed revocation
@@ -887,6 +957,35 @@ def _managed_receipt(path):
     return value
 
 
+def _validate_relay_replacement_intent(intent,prior,epoch,original_digest,attempt):
+    """Validate the immutable parent and the exact separately observed plan.
+
+    A certificate selection is evidence for a new reservation/cancellation,
+    not authority to revive either child. Ordinary unchanged-plan history
+    retains its original schema and all Server-side fences still apply.
+    """
+    from frp_frontend import _validate_web_relay_replacement
+    from drlink_mgmt_sync import _certificate_successor_fields
+    link=_validate_web_relay_replacement(intent.get('replacement'))
+    expected={'state':'REPLACEMENT_ATTEMPT','owner_id':prior['owner_id'],
+              'server_epoch':epoch,'plan_digest':original_digest,'replacement':link}
+    if 'certificate_selection' in intent:
+        selection=intent['certificate_selection']
+        if (not isinstance(selection,dict) or set(selection)!={
+                'original_plan_digest','effective_plan_digest','committed'}
+                or selection['original_plan_digest']!=original_digest
+                or not _certificate_successor_fields(selection['committed'])
+                or selection['effective_plan_digest']!=selection['committed']['successor_plan_digest']
+                or selection['effective_plan_digest']==original_digest):
+            raise ValueError('Relay successor certificate selection changed')
+        expected.update(plan_digest=selection['effective_plan_digest'],certificate_selection=selection)
+    if (intent!=expected or link['predecessor_lease_id']!=prior['lease_id']
+            or link['predecessor_scope_digest']!=prior['scope_digest']
+            or link['predecessor_attempt']!=attempt):
+        raise ValueError('Relay successor intent changed')
+    return link
+
+
 def _cancel_unissued_relay_successor(root,base,prior,epoch,digest,attempt):
     """Fence one recorded reservation, including a lost reservation reply.
 
@@ -904,13 +1003,8 @@ def _cancel_unissued_relay_successor(root,base,prior,epoch,digest,attempt):
             raise ValueError('unidentified Relay successor history')
         return True
     intent=_managed_receipt(path)
-    link=_validate_web_relay_replacement(intent.get('replacement'))
-    if (intent!={'state':'REPLACEMENT_ATTEMPT','owner_id':prior['owner_id'],
-                 'server_epoch':epoch,'plan_digest':digest,'replacement':link}
-            or link['predecessor_lease_id']!=prior['lease_id']
-            or link['predecessor_scope_digest']!=prior['scope_digest']
-            or link['predecessor_attempt']!=attempt):
-        raise ValueError('Relay successor intent changed')
+    link=_validate_relay_replacement_intent(intent,prior,epoch,digest,attempt)
+    digest=intent['plan_digest']
     lease=None
     if os.path.lexists(received):
         lease=_managed_receipt(received)
@@ -1030,9 +1124,19 @@ def _review_adopted_relay_history(attempt,intent):
         raise ValueError('managed Relay adopted parent ownership unavailable')
     parent_intent=_managed_receipt(parent/'managed-attempt.json')
     old=_managed_receipt(parent/'relay-receipt.json')
+    # Older same-plan adoption history stays readable. Cross-plan adoption
+    # requires the parent's exact durable certificate-selection intent.
+    parent_plan=parent_intent['plan_digest']
+    if parent_plan!=intent['plan_digest']:
+        replacement_intent=_managed_receipt(parent/'relay-replacement-intent.json')
+        if (_validate_relay_replacement_intent(replacement_intent,old,parent_intent['server_epoch'],
+                parent_plan,parent_intent['managed_attempt'])!=link
+                or _managed_receipt(parent/'relay-replacement-receipt.json')!=lease):
+            raise ValueError('managed Relay adopted certificate history changed')
+        parent_plan=replacement_intent['plan_digest']
     if (parent_intent.get('managed_attempt')!=link['predecessor_attempt']
             or parent_intent.get('server_epoch')!=intent['server_epoch']
-            or parent_intent.get('plan_digest')!=intent['plan_digest']
+            or parent_plan!=intent['plan_digest']
             or old['lease_id']!=link['predecessor_lease_id']
             or old['scope_digest']!=link['predecessor_scope_digest']
             or old['owner_id']!=lease['owner_id']
@@ -1067,8 +1171,12 @@ def _review_stopped_relay_pair(parent,child):
     prior=_managed_receipt(parent/'relay-receipt.json')
     lease=_managed_receipt(child/'relay-receipt.json')
     link=_validate_web_relay_replacement(lease['replacement'])
+    replacement_intent=_managed_receipt(parent/'relay-replacement-intent.json')
+    if _validate_relay_replacement_intent(replacement_intent,prior,parent_intent['server_epoch'],
+            parent_intent['plan_digest'],parent_intent['managed_attempt'])!=link:
+        raise ValueError('managed Relay stopped pair replacement changed')
     expected={'state':'ATTEMPT','server_epoch':parent_intent['server_epoch'],
-              'plan_digest':parent_intent['plan_digest'],'managed_attempt':link['attempt']}
+              'plan_digest':replacement_intent['plan_digest'],'managed_attempt':link['attempt']}
     if (parent.parent!=child.parent or child_intent!=expected
             or child.name!='attempt-'+link['attempt']['attempt_id']
             or parent.name!='attempt-'+link['predecessor_attempt']['attempt_id']
@@ -1080,10 +1188,6 @@ def _review_stopped_relay_pair(parent,child):
             or prior['server_epoch']!=parent_intent['server_epoch']
             or _managed_receipt(parent/'relay-local-stopped.json')!={
                 'state':'LOCAL_STOPPED','reserve_started':True,'lease_id':prior['lease_id']}
-            or _managed_receipt(parent/'relay-replacement-intent.json')!={
-                'state':'REPLACEMENT_ATTEMPT','owner_id':prior['owner_id'],
-                'server_epoch':prior['server_epoch'],'plan_digest':parent_intent['plan_digest'],
-                'replacement':link}
             or _managed_receipt(parent/'relay-replacement-receipt.json')!=lease
             or _managed_receipt(parent/'relay-replacement-started.json')!={
                 'state':'MATERIAL_ATTEMPT','replacement':link,'lease_id':lease['lease_id'],
@@ -1127,7 +1231,7 @@ def _complete_stopped_relay_successor(parent,child):
             or cancelled.get('owner_id')!=lease['owner_id']
             or cancelled.get('server_epoch')!=lease['server_epoch']
             or cancelled.get('managed_attempt')!=lease['replacement']['attempt']
-            or cancelled.get('plan_digest')!=_managed_receipt(parent/'managed-attempt.json')['plan_digest']):
+            or cancelled.get('plan_digest')!=_managed_receipt(parent/'relay-replacement-intent.json')['plan_digest']):
         raise ValueError('managed Relay successor cancellation not confirmed')
     receipt={'state':'RETIRED','lease_id':lease['lease_id']}
     path=child/'relay-retired.json'
@@ -1516,6 +1620,7 @@ def _worker_loop(root: Optional[str] = None, *, relay=None) -> int:
                     else:
                         relay.renewable=(result or {}).get("web_relay_renew_v1") is True
                         relay.promotion_supported=(result or {}).get("web_relay_promotion_v4") is True
+                        relay.certificate_supported=(result or {}).get("web_relay_certificate_v5") is True
                         relay.resume()
                 elif relay is not None and (failed or status == "PAUSED"):
                     # Never catch a failed teardown as a heartbeat failure.

@@ -914,17 +914,20 @@ class HsiServiceHostnames(unittest.TestCase):
         current={'lease_set':receipt,'candidate_sha256':candidate_sha}
         def current_review():
             return {'lease_set':observe(),'candidate_sha256':candidate_sha}
-        def signed(lease,owner=None,**overrides):
+        def signed(lease,owner=None,status=False,**overrides):
             owner=owner or lease['scope']['owner_id']
             body={'protocol_version':5,'lease_id':lease['lease_id'],
                 'server_epoch':lease['scope']['server_epoch'],'scope_digest':lease['scope']['digest'],
                 'certificate_review_digest':receipt['certificate_review_digest'],
                 'lease_set_digest':receipt['digest'],'successor_plan_digest':receipt['successor_plan_digest'],
                 'candidate_sha256':current['candidate_sha256'],**overrides}
+            if status:
+                body={k:body[k] for k in ('protocol_version','lease_id','server_epoch','scope_digest')}
             raw=json.dumps(body).encode()
             ts=int(time.time());nonce=mgmt.new_nonce()
-            message=mgmt.signed_message(owner,raw,ts,nonce,op=mgmt.MGMT_OP_WEB_RELAY_PROMOTE,
-                method='POST',path='/v1/web-relay/promote')
+            message=mgmt.signed_message(owner,raw,ts,nonce,
+                op=mgmt.MGMT_OP_WEB_RELAY_STATUS if status else mgmt.MGMT_OP_WEB_RELAY_PROMOTE,
+                method='POST',path='/v1/web-relay/status' if status else '/v1/web-relay/promote')
             if isinstance(message,str): message=message.encode()
             signature=base64.b64encode(keys[owner].sign(message,ec.ECDSA(hashes.SHA256()))).decode()
             headers={'X-Machine-Id':owner,'X-Timestamp':str(ts),'X-Mgmt-Nonce':nonce,
@@ -933,6 +936,21 @@ class HsiServiceHostnames(unittest.TestCase):
         def consent(headers,raw):
             return f.authorize_web_certificate_successor(self.plane,verifier,headers,raw,
                 review_current=current_review,owned_lease=lambda lid:next(l for l in leases if l['lease_id']==lid))
+        def status_reply(lease,stage,owner=None):
+            headers,raw=signed(lease,owner,status=True)
+            result=f.observe_authenticated_web_certificate_successor(self.plane,verifier,headers,raw,
+                observe=lambda owner_id,request:(lease,stage))
+            mac=result.pop('response_hmac')
+            self.assertEqual(mac,mgmt.hmac_hex(clients[lease['scope']['owner_id']]['mgmt_mac_key'],mgmt.canonical_json(result)))
+            return result
+        initial=status_reply(leases[0],current)
+        self.assertEqual(initial['original_plan_digest'],plan['digest'])
+        self.assertEqual(initial['effective_plan_digest'],plan['digest'])
+        self.assertEqual(initial['candidate']['candidate_sha256'],candidate_sha)
+        self.assertIsNone(initial['committed'])
+        self.assertNotIn(leases[1]['lease_id'],json.dumps(initial))
+        with self.assertRaisesRegex(ValueError,'serving scope changed'):
+            status_reply(leases[0],current,OWNER_B)
         with self.assertRaisesRegex(ValueError,'lease cohort changed'):
             consent(*signed(leases[0],OWNER_B))
         with self.assertRaisesRegex(ValueError,'candidate changed'):
@@ -1056,6 +1074,11 @@ class HsiServiceHostnames(unittest.TestCase):
             resources.transfer(successor_peer)
             self.assertTrue(resources.transferred)
             self.assertEqual(resources.review(self.plane)['plan'],review['successor'])
+            selected=status_reply(updated[leases[0]['lease_id']],None)
+            self.assertEqual(selected['original_plan_digest'],plan['digest'])
+            self.assertEqual(selected['effective_plan_digest'],review['successor']['digest'])
+            self.assertEqual(selected['committed'],initial['candidate'])
+            self.assertIsNone(selected['candidate'])
             self.assertEqual(self.plane.current_revision(),revision)
             # Renew the original signed scope after certificate selection.
             # The separate authority is not a new credential or lease cap.
