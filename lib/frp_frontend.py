@@ -15,6 +15,8 @@ import argparse
 import json
 import hashlib
 import stat
+import glob
+import tempfile
 import ipaddress
 import os
 import re
@@ -318,28 +320,28 @@ def _unique_json(pairs):
     return result
 
 
-def load_external_vhosts(root='/', *, reserved_hosts=(), reserved_ports=()):
-    """Opt-in, fixed-schema operator input; never parse arbitrary nginx text."""
+def _load_external_document(root='/'):
+    """Protected operator intent, independent of generated frontend bytes."""
     base = Path(root).absolute()
     path = base / EXTERNAL_VHOST_REL
     uid = 0 if base == Path('/') else os.geteuid()
     try:
         path.lstat()
     except FileNotFoundError:
-        return ()
+        return {'schema_version': 1, 'vhosts': []}
     # Production parents must be root-controlled. Isolated test roots are
     # owned by the test executor and never read real /etc.
     for directory in (base, base / 'etc', path.parent):
         try:
             info = directory.lstat()
         except FileNotFoundError:
-            return ()
+            return {'schema_version': 1, 'vhosts': []}
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o022:
             raise ValueError('external vhost directory must be trusted and not writable by group/other')
     try:
         fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
-        return ()
+        return {'schema_version': 1, 'vhosts': []}
     except OSError as exc:
         raise ValueError('external vhost configuration cannot be opened safely') from exc
     with os.fdopen(fd, 'rb') as handle:
@@ -350,8 +352,37 @@ def load_external_vhosts(root='/', *, reserved_hosts=(), reserved_ports=()):
     if len(data) > 65536:
         raise ValueError('external vhost configuration exceeds 64 KiB')
     doc = json.loads(data.decode('utf-8'), object_pairs_hook=_unique_json)
-    if not isinstance(doc, dict) or set(doc) != {'schema_version', 'vhosts'} or type(doc['schema_version']) is not int or doc['schema_version'] != 1:
+    if (not isinstance(doc, dict) or type(doc.get('schema_version')) is not int
+            or doc['schema_version'] not in (1, 2)
+            or set(doc) != ({'schema_version', 'vhosts'} if doc['schema_version']==1 else
+                            {'schema_version', 'vhosts', 'includes', 'health_checks'})):
         raise ValueError('unsupported external vhost schema')
+    if doc['schema_version']==2:
+        paths=doc['includes']
+        checks=doc['health_checks']
+        if (not isinstance(paths,list) or len(paths)>32
+                or any(not isinstance(v,str) for v in paths) or len(set(paths))!=len(paths)
+                or not isinstance(checks,dict) or len(checks)>64):
+            raise ValueError('invalid external ingress extension')
+        for path in paths:
+            if _native_include_path(path)!=path:
+                raise ValueError("manifest include must be an unquoted literal")
+        for host,check in checks.items():
+            if (not _EXTERNAL_HOST.fullmatch(host) or not isinstance(check,dict)
+                    or set(check)-{'ca_file'}!={'path'}
+                    or not isinstance(check['path'],str)
+                    or not re.fullmatch(r'/[A-Za-z0-9_./?&=%+~-]*',check['path'])
+                    or len(check['path'])>512
+                    or 'ca_file' in check and (not isinstance(check['ca_file'],str)
+                                               or not _EXTERNAL_PATH.fullmatch(check['ca_file']))):
+                raise ValueError('invalid external ingress health check')
+    return doc
+
+
+def load_external_vhosts(root='/', *, reserved_hosts=(), reserved_ports=()):
+    """Existing fixed-schema reverse-proxy interface, unchanged."""
+    base=Path(root).absolute()
+    doc=_load_external_document(base)
     entries = doc['vhosts']
     if not isinstance(entries, list) or len(entries) > 32:
         raise ValueError('external vhosts must be a list of at most 32 entries')
@@ -376,6 +407,516 @@ def load_external_vhosts(root='/', *, reserved_hosts=(), reserved_ports=()):
             validate_external_tls_paths(entry)
         output.append(entry)
     return tuple(output)
+
+
+
+# Native HTTP server fragments are a second form of the same operator-owned
+# intent. Never copy their contents into the live generated file. The bounded
+# parser below is for ownership, literal include discovery and offline syntax
+# validation; nginx itself remains the grammar and activation authority.
+_NATIVE_INCLUDE_BEGIN='# DRLINK_EXTERNAL_INCLUDE_BEGIN'
+_NATIVE_INCLUDE_END='# DRLINK_EXTERNAL_INCLUDE_END'
+_NATIVE_INCLUDE_DIGEST='# DRLINK_EXTERNAL_INCLUDE_SHA256='
+_NGINX_TOKEN=re.compile(r"""#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[{};]|(?:\\.|[$]\{[^{}\s]+\}|[^\s{};"'\\])+""",re.S)
+
+
+def _nginx_nodes(text):
+    """Return directive name, args, children, byte-independent text spans."""
+    if '\0' in text or len(text)>4*1024*1024:
+        raise ValueError('invalid or oversized nginx configuration')
+    tokens=[]
+    end=0
+    for m in _NGINX_TOKEN.finditer(text):
+        if text[end:m.start()].strip():
+            raise ValueError('unsupported nginx syntax during ingress review')
+        end=m.end()
+        if not m.group().startswith('#'):
+            tokens.append((m.group(),m.start(),m.end()))
+    if text[end:].strip():
+        raise ValueError('unsupported nginx syntax during ingress review')
+    root=[]
+    stack=[root]
+    opening=[]
+    args=[]
+    for value,start,end in tokens:
+        if value in ('{',';'):
+            if not args:
+                raise ValueError('invalid nginx directive boundary')
+            node=[args[0][0],[v[0] for v in args[1:]],None,args[0][1],end]
+            stack[-1].append(node)
+            args=[]
+            if value=='{':
+                if len(stack)>=40:
+                    raise ValueError('nginx block depth exceeds ingress review bound')
+                node[2]=[]
+                opening.append(node)
+                stack.append(node[2])
+        elif value=='}':
+            if args or len(stack)==1:
+                raise ValueError('invalid nginx block boundary')
+            opening.pop()[4]=end
+            stack.pop()
+        else:
+            args.append((value,start,end))
+    if args or len(stack)!=1:
+        raise ValueError('incomplete nginx configuration')
+    return root
+
+
+def _nginx_literal(value):
+    if len(value)>=2 and value[0]==value[-1] and value[0] in ("'",'"'):
+        value=value[1:-1]
+    return value
+
+
+def _native_include_path(value):
+    value=_nginx_literal(value)
+    if (not re.fullmatch(r'/[A-Za-z0-9_./*?-]+',value)
+            or str(Path(value))!=value or '..' in Path(value).parts or '.' in Path(value).parts
+            or any(c in str(Path(value).parent) for c in '*?')):
+        raise ValueError('external include must be an absolute literal path or basename glob')
+    return value
+
+
+def _trusted_include_file(path,root):
+    """No writable, symlinked or unowned configuration inputs."""
+    path=Path(path)
+    base=Path(root).absolute() if root is not None else None
+    if base is not None and base!=Path('/') and base not in path.parents:
+        raise ValueError('external include escapes isolated root')
+    resolved=path.resolve(strict=True)
+    if resolved!=path:
+        raise ValueError('external include symlinks are not supported')
+    uid=0 if base==Path('/') else os.geteuid()
+    for directory in path.parents:
+        if base is not None and directory!=base and base not in directory.parents:
+            continue
+        # Syntax-only copies have already passed the root-specific review.
+        if base is None:
+            break
+        info=directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid!=uid or info.st_mode&0o022:
+            raise ValueError('external include directory is not trusted')
+    fd=os.open(str(path),os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,'rb') as handle:
+        info=os.fstat(handle.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid!=uid or info.st_mode&0o022
+                or info.st_nlink!=1):
+            raise ValueError('external include file is not trusted')
+        data=handle.read(1024*1024+1)
+    if len(data)>1024*1024:
+        raise ValueError('external include exceeds size bound')
+    return data.decode('utf-8')
+
+
+def _expand_native_includes(text,root,*,seen=None,inventory=None,depth=0):
+    """Expand only in a review/syntax copy; the live config uses native include."""
+    if depth>12:
+        raise ValueError('external include nesting exceeds bound')
+    seen=set() if seen is None else seen
+    inventory={} if inventory is None else inventory
+    replacements=[]
+    def walk(nodes):
+        for name,args,children,start,end in nodes:
+            if name=='include':
+                if children is not None or len(args)!=1:
+                    raise ValueError('invalid nginx include directive')
+                pattern=_native_include_path(args[0])
+                files=sorted(glob.glob(pattern))
+                if not files or len(files)>128:
+                    raise ValueError('external include has no files or exceeds bound')
+                pieces=[]
+                for filename in files:
+                    if filename in seen or len(inventory)>=128:
+                        raise ValueError('duplicate, recursive or excessive external include')
+                    raw=_trusted_include_file(filename,root)
+                    seen.add(filename)
+                    inventory[filename]=hashlib.sha256(raw.encode()).hexdigest()
+                    pieces.append(_expand_native_includes(raw,root,seen=seen,
+                        inventory=inventory,depth=depth+1))
+                    seen.remove(filename)
+                replacements.append((start,end,'\n'+'\n'.join(pieces)+'\n'))
+            elif children is not None:
+                walk(children)
+    walk(_nginx_nodes(text))
+    for start,end,replacement in sorted(replacements,reverse=True):
+        text=text[:start]+replacement+text[end:]
+    if len(text)>4*1024*1024:
+        raise ValueError('expanded nginx configuration exceeds bound')
+    return text
+
+
+def _legacy_http_includes(root,doc):
+    path=Path(root)/'etc/drlink/frontend.conf'
+    if not path.exists() and not path.is_symlink():
+        return []
+    if path.is_symlink():
+        raise ValueError('generated frontend must not be a symlink')
+    text=path.read_text(encoding='utf-8')
+    if not re.search(r'\binclude\s',text) and _NATIVE_INCLUDE_BEGIN not in text:
+        return []
+    begin=text.find(_NATIVE_INCLUDE_BEGIN)
+    end=text.find(_NATIVE_INCLUDE_END)
+    if (begin>=0 or end>=0) and (begin<0 or end<=begin
+            or text.count(_NATIVE_INCLUDE_BEGIN)!=1 or text.count(_NATIVE_INCLUDE_END)!=1
+            or doc['schema_version']!=2):
+        raise ValueError('managed external include intent missing or malformed')
+    result=[]
+    def walk(nodes,context=()):
+        for name,args,children,start,stop in nodes:
+            if name=='include':
+                if context!=('http',) or children is not None or len(args)!=1:
+                    raise ValueError('unmanaged include outside HTTP scope; preserve prior frontend')
+                if not (begin>=0 and begin<start<end):
+                    result.append(_native_include_path(args[0]))
+            elif children is not None:
+                walk(children,context+(name,))
+    walk(_nginx_nodes(text))
+    return list(dict.fromkeys(result))
+
+
+def _native_external_servers(expanded,root,*,reserved_hosts,frontend_port):
+    """Accept exact named HTTP/HTTPS servers; no global/default authority."""
+    used=set()
+    forbidden={str(h).lower().rstrip('.') for h in reserved_hosts if h}
+    hosts=set()
+    tls=[]
+    for name,args,children,_,_ in _nginx_nodes(expanded):
+        if name!='server' or args or children is None:
+            raise ValueError('external HTTP include must contain server blocks only')
+        directives={}
+        for key,values,body,_,_ in children:
+            if body is None:
+                directives.setdefault(key,[]).append([_nginx_literal(v) for v in values])
+        names=directives.get('server_name',[])
+        listeners=directives.get('listen',[])
+        if len(names)!=1 or not names[0] or not listeners:
+            raise ValueError('external server requires explicit names and listeners')
+        names=names[0]
+        if any(not _EXTERNAL_HOST.fullmatch(h) or h in forbidden for h in names):
+            raise ValueError('external server name conflicts with product authority')
+        for listener in listeners:
+            if not listener or not re.fullmatch(r'(?:0\.0\.0\.0:|\*:)?[0-9]+',listener[0]):
+                raise ValueError('external listener must use shared IPv4 wildcard')
+            port=int(listener[0].split(':')[-1])
+            encrypted='ssl' in listener[1:]
+            if (set(listener[1:])-{'ssl','http2'} or port not in (80,frontend_port)
+                    or encrypted!=(port==frontend_port)):
+                raise ValueError('external listener conflicts with shared HTTPS authority')
+            for host in names:
+                if (host,port) in used:
+                    raise ValueError('duplicate external server name and listener')
+                used.add((host,port))
+                hosts.add(host)
+                if not encrypted:
+                    continue
+                cert=directives.get('ssl_certificate',[])
+                key=directives.get('ssl_certificate_key',[])
+                if (len(cert)!=1 or len(key)!=1 or len(cert[0])!=1 or len(key[0])!=1
+                        or not _EXTERNAL_PATH.fullmatch(cert[0][0])
+                        or not _EXTERNAL_PATH.fullmatch(key[0][0])):
+                    raise ValueError('external HTTPS server requires explicit TLS material')
+                entry={'hostname':host,'certificate':cert[0][0],'private_key':key[0][0]}
+                if Path(root).absolute()!=Path('/') and any(
+                        Path(root).absolute() not in Path(entry[k]).parents for k in ('certificate','private_key')):
+                    raise ValueError('external TLS material escapes isolated root')
+                validate_external_vhost_material([entry],root)
+                tls.append(entry)
+    return hosts,tls,used
+
+
+def external_ingress_plan(root='/',*,reserved_hosts=(),reserved_ports=(),frontend_port=443,
+                          include_legacy=True,intent_root=None,legacy_root=None,authority_root=None):
+    """One canonical read-only review for generation, migration and restore."""
+    intent_root=root if intent_root is None else intent_root
+    legacy_root=root if legacy_root is None else legacy_root
+    authority_root=root if authority_root is None else authority_root
+    doc=_load_external_document(intent_root)
+    entries=load_external_vhosts(intent_root,reserved_hosts=reserved_hosts,reserved_ports=reserved_ports)
+    validate_external_mcp_authority(entries,authority_root)
+    validate_external_vhost_material(entries,root)
+    configured=list(doc.get('includes',[]))
+    legacy=_legacy_http_includes(legacy_root,doc) if include_legacy else []
+    paths=list(dict.fromkeys(configured+legacy))
+    if len(paths)>32:
+        raise ValueError('external include path limit exceeded')
+    inventory={}
+    native=''
+    if paths:
+        native=_expand_native_includes('\n'.join('include %s;'%p for p in paths),root,inventory=inventory)
+    hosts,tls,listeners=_native_external_servers(native,root,
+        reserved_hosts=(*reserved_hosts,*(e['hostname'] for e in entries)),frontend_port=frontend_port)
+    validate_external_mcp_authority([{'hostname':h} for h in hosts],authority_root)
+    all_tls=[*entries,*tls]
+    checks=doc.get('health_checks',{})
+    if set(checks)-{e['hostname'] for e in all_tls}:
+        raise ValueError('external health check must identify a registered HTTPS hostname')
+    for check in checks.values():
+        if 'ca_file' in check:
+            _trusted_include_file(check['ca_file'],root)
+    native_digest=hashlib.sha256(json.dumps({'paths':paths,'files':inventory},
+                sort_keys=True,separators=(',',':')).encode()).hexdigest() if paths else None
+    digest=(hashlib.sha256(json.dumps({'vhosts':entries,'native':native_digest,'health_checks':checks},
+            sort_keys=True,separators=(',',':')).encode()).hexdigest()
+            if paths or checks else external_vhost_digest(entries))
+    return {'document':doc,'entries':entries,'paths':paths,'legacy':legacy,'hosts':hosts,
+            'tls':all_tls,'checks':checks,'native_digest':native_digest,'digest':digest,
+            'listeners':listeners|{(e['hostname'],frontend_port) for e in entries},
+            'port':frontend_port}
+
+
+def external_ingress_for_root(root,*,reserved_hosts=()):
+    roles=external_reserved_roles(root)
+    cfg=Path(root)/'etc/drlink/config.json'
+    port=443
+    if cfg.is_file():
+        import frp_server_config
+        port=int(frp_server_config.load_config(cfg).get('frp_control_public_port') or 443)
+    return external_ingress_plan(root,reserved_hosts=(*roles[0],*reserved_hosts),
+                                  reserved_ports=roles[1],frontend_port=port)
+
+
+def _external_active_listeners(root):
+    """Read the actual generated configuration, not merely desired intent."""
+    path=Path(root)/'etc/drlink/frontend.conf'
+    if not path.is_file():
+        return set()
+    text=_expand_native_includes(path.read_text(encoding='utf-8'),root)
+    listeners=set()
+    for name,_,children,_,_ in _nginx_nodes(text):
+        if name!='http' or children is None:
+            continue
+        for name,_,server,_,_ in children:
+            if name!='server' or server is None:
+                continue
+            names=[_nginx_literal(v) for k,args,body,_,_ in server
+                   if k=='server_name' and body is None for v in args]
+            ports=[_nginx_literal(args[0]).split(':')[-1] for k,args,body,_,_ in server
+                   if k=='listen' and body is None and args]
+            listeners.update((h,int(port)) for h in names for port in ports if port.isdigit())
+    return listeners
+
+
+def _external_https_observation(entry,check,port):
+    """Observe verified leaf, hostname, routing and auth challenge; no secrets."""
+    import http.client
+    import socket
+    import ssl
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes
+    host=entry['hostname']
+    result={'tls':False,'status':None,'auth_scheme':None,'leaf':None,'failure':None}
+    try:
+        expected=x509.load_pem_x509_certificate(
+            Path(entry['certificate']).read_bytes()).fingerprint(hashes.SHA256()).hex()
+        context=ssl.create_default_context(cafile=check.get('ca_file'))
+        if hasattr(ssl,'TLSVersion'):
+            context.minimum_version=ssl.TLSVersion.TLSv1_2
+        with socket.create_connection(('127.0.0.1',port),timeout=2) as raw:
+            with context.wrap_socket(raw,server_hostname=host) as tls:
+                result['leaf']=hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest()
+                if result['leaf']!=expected:
+                    result['failure']='TLS_LEAF_MISMATCH'
+                    return result
+                result['tls']=True
+                authority=host if port==443 else '%s:%s'%(host,port)
+                tls.sendall(('GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n'%
+                    (check.get('path','/'),authority)).encode('ascii'))
+                response=http.client.HTTPResponse(tls)
+                try:
+                    response.begin()
+                    result['status']=int(response.status)
+                    challenge=response.getheader('WWW-Authenticate') or ''
+                    match=re.match(r'[A-Za-z][A-Za-z0-9_-]*',challenge)
+                    if match:
+                        result['auth_scheme']=match.group().lower()
+                    if not 200<=response.status<500:
+                        result['failure']='HTTP_UNHEALTHY'
+                finally:
+                    response.close()
+    except ssl.SSLCertVerificationError:
+        result['failure']='TLS_VERIFY_FAILED'
+    except ssl.SSLError:
+        result['failure']='TLS_HANDSHAKE_FAILED'
+    except (OSError,http.client.HTTPException,ValueError):
+        result['failure']='HTTP_UNREACHABLE' if result['tls'] else 'TLS_UNREACHABLE'
+    return result
+
+
+def external_ingress_health_snapshot(root,*,require_rendered=False,plan=None):
+    """Read-only differential baseline/verification of all registered services."""
+    from concurrent.futures import ThreadPoolExecutor
+    plan=external_ingress_for_root(root) if plan is None else plan
+    result={'schema_version':1,'digest':plan['digest'],'port':plan['port'],
+            'listeners':sorted([list(v) for v in plan['listeners']]),'observations':{}}
+    if not plan['listeners']:
+        return result
+    active=_external_active_listeners(root)
+    if require_rendered:
+        text=(Path(root)/'etc/drlink/frontend.conf').read_text(encoding='utf-8')
+        if ('# DRLINK_EXTERNAL_VHOST_SHA256='+plan['digest'] not in text
+                or not plan['listeners']<=active
+                or plan['paths'] and _NATIVE_INCLUDE_DIGEST+plan['native_digest'] not in text):
+            raise ValueError('external ingress generation does not contain reviewed intent')
+    def observe(entry):
+        h=entry['hostname']
+        check=plan['checks'].get(h,{})
+        if (h,plan['port']) not in active:
+            return h,{'tls':False,'status':None,'auth_scheme':None,'leaf':None,
+                      'failure':'NOT_PRESENT'}
+        return h,_external_https_observation(entry,check,plan['port'])
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        result['observations']=dict(pool.map(observe,plan['tls']))
+    return result
+
+
+def compare_external_ingress_health(before,after,*,rollback=False):
+    """Pre-existing outage is explicit, never counted as a new healthy result."""
+    if (before['schema_version']!=1 or after['schema_version']!=1
+            or before['digest']!=after['digest']
+            or before['listeners']!=after['listeners']
+            or set(before['observations'])!=set(after['observations'])):
+        raise ValueError('external ingress intent changed across activation')
+    existing=[]
+    failures=[]
+    for host,now in after['observations'].items():
+        prior=before['observations'][host]
+        if now['failure'] is None:
+            if prior['failure'] is None and (
+                    now['status']!=prior['status'] or now['auth_scheme']!=prior['auth_scheme']):
+                failures.append(host+': HTTP/auth routing changed')
+        elif rollback and prior['failure']==now['failure']=='NOT_PRESENT':
+            existing.append(host+': NOT_PRESENT before change')
+        elif (prior['failure'] not in (None,'NOT_PRESENT')
+                and prior['failure']==now['failure'] and prior['tls']==now['tls']
+                and (prior['leaf']==now['leaf'] or prior['tls'] and now['tls'])
+                and prior['status']==now['status']):
+            existing.append(host+': '+now['failure'])
+        else:
+            failures.append(host+': '+now['failure'])
+    return {'preexisting':existing,'regressions':failures}
+
+
+def verify_external_ingress_after(root,before,*,timeout=10,rollback=False):
+    """Allow graceful workers to converge; never disable TLS verification."""
+    import time
+    deadline=time.monotonic()+timeout
+    while True:
+        after=external_ingress_health_snapshot(root,require_rendered=not rollback)
+        outcome=compare_external_ingress_health(before,after,rollback=rollback)
+        if not outcome['regressions']:
+            for item in outcome['preexisting']:
+                print('EXTERNAL_INGRESS_PREEXISTING='+item,file=sys.stderr)
+            return outcome
+        if time.monotonic()>=deadline:
+            raise ValueError('external ingress regression: '+'; '.join(outcome['regressions']))
+        time.sleep(.2)
+
+
+def reload_frontend_generation(root,*,timeout=10):
+    """Graceful reload with actual new worker evidence, not a successful HUP.
+
+    The existing frontend PID file identifies the product master. Never
+    signal another process or accept recycled PIDs as a new cohort.
+    """
+    import signal
+    import time
+    from drlink_frpc_supervisor import process_start
+    base=Path(root).absolute()
+    pidfile=base/'run/drlink/frontend/nginx.pid'
+    config=base/'etc/drlink/frontend.conf'
+    pid=int(pidfile.read_text().strip())
+    start=process_start(pid)
+    proc=Path('/proc')/str(pid)
+    executable=(proc/'exe').stat()
+    def master_current():
+        try:
+            args=(proc/'cmdline').read_bytes().split(b'\0')
+            first=args[0]
+            info=(proc/'exe').stat()
+            return (pid>1 and start and process_start(pid)==start
+                    and int(pidfile.read_text().strip())==pid
+                    and (info.st_dev,info.st_ino)==(executable.st_dev,executable.st_ino)
+                    and first.startswith(b'nginx: master process ')
+                    and any(first.split()[i:i+2]==[b'-c',os.fsencode(config)]
+                            for i in range(len(first.split())-1)))
+        except (OSError,ValueError,IndexError):
+            return False
+    def workers():
+        if not master_current():
+            raise ValueError('frontend master identity changed')
+        children=(proc/'task'/str(pid)/'children').read_text().split()
+        result=set()
+        for item in children:
+            child=int(item)
+            try:
+                title=(Path('/proc')/item/'cmdline').read_bytes().split(b'\0')[0]
+                born=process_start(child)
+            except OSError:
+                continue
+            if born and title.startswith(b'nginx: worker process') and b'shutting down' not in title:
+                result.add((child,born))
+        return result
+    before=workers()
+    if not before:
+        raise ValueError('frontend prior worker generation unavailable')
+    fd=None
+    try:
+        if hasattr(os,'pidfd_open') and hasattr(signal,'pidfd_send_signal'):
+            fd=os.pidfd_open(pid)
+        if not master_current() or workers()!=before:
+            raise ValueError('frontend master or worker generation changed before reload')
+        if fd is not None:
+            signal.pidfd_send_signal(fd,signal.SIGHUP)
+        else:
+            os.kill(pid,signal.SIGHUP)
+        deadline=time.monotonic()+timeout
+        while time.monotonic()<deadline:
+            current=workers()
+            if current and not current&before:
+                return
+            time.sleep(.05)
+        raise ValueError('frontend reload did not produce a new worker generation')
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def persist_external_include_migration(root,rendered):
+    """Durable add-only intent migration before generated bytes are replaced.
+
+    Failure leaves the old working frontend in place. On rollback the newly
+    recorded operator intent is still safe and must not be deleted.
+    """
+    from frp_control_locks import ExclusiveFileLock,durable_replace
+    base=Path(root).absolute()
+    path=base/EXTERNAL_VHOST_REL
+    # No external include in the candidate: no migration or new state.
+    if _NATIVE_INCLUDE_DIGEST not in rendered:
+        return
+    with ExclusiveFileLock(path.with_suffix('.lock')):
+        plan=external_ingress_for_root(base)
+        if _NATIVE_INCLUDE_DIGEST+str(plan['native_digest']) not in rendered:
+            raise ValueError('external include changed during generation')
+        doc=plan['document']
+        if plan['paths']==doc.get('includes',[]):
+            return
+        updated={'schema_version':2,'vhosts':doc['vhosts'],'includes':plan['paths'],
+                 'health_checks':doc.get('health_checks',{})}
+        fd,name=tempfile.mkstemp(prefix='.external-ingress-',dir=str(path.parent))
+        try:
+            with os.fdopen(fd,'w',encoding='utf-8') as handle:
+                json.dump(updated,handle,sort_keys=True,indent=2)
+                handle.write('\n')
+                handle.flush()
+                os.fsync(handle.fileno())
+            if _load_external_document(base)!=doc:
+                raise ValueError('operator ingress intent changed during migration')
+            if not durable_replace(name,path):
+                raise OSError('external ingress migration durability unconfirmed')
+        finally:
+            if os.path.exists(name):
+                os.unlink(name)
 
 
 def validate_external_tls_paths(entry):
@@ -600,15 +1141,20 @@ def render_nginx_conf(
     public_mcp = bool(mcp_host and mcp_cert and mcp_key)
     external = ''
     if external_root is not None:
-        entries = load_external_vhosts(
+        ingress = external_ingress_plan(
             external_root, reserved_hosts=(host, mcp_host, challenge_host, *external_reserved_hosts),
             reserved_ports=(frontend_port, allocator_listen_port, control_listen_port,
-                            mcp_bridge_port, http_port, *external_reserved_ports))
-        validate_external_mcp_authority(entries, external_root)
-        validate_external_vhost_material(entries, external_root)
+                            mcp_bridge_port, http_port, *external_reserved_ports),frontend_port=frontend_port)
+        entries=ingress['entries']
+        if ingress['paths'] and service_sni_routes:
+            raise ValueError('native HTTP includes require compatible shared HTTPS listener; preserve previous frontend')
         external = external_vhost_blocks(entries, frontend_port)
-        if entries:
-            external = '\n    # DRLINK_EXTERNAL_VHOST_SHA256=' + external_vhost_digest(entries) + '\n' + external
+        if ingress['digest']!='ABSENT':
+            external = '\n    # DRLINK_EXTERNAL_VHOST_SHA256=' + ingress['digest'] + '\n' + external
+        if ingress['paths']:
+            external+='\n    '+_NATIVE_INCLUDE_BEGIN+'\n    '+_NATIVE_INCLUDE_DIGEST+ingress['native_digest']+'\n'
+            external+=''.join('    include %s;\n'%path for path in ingress['paths'])
+            external+='    '+_NATIVE_INCLUDE_END+'\n'
 
     routes = {}
     for raw_name, raw_port in (service_sni_routes or {}).items():
@@ -911,6 +1457,26 @@ def rewrite_listen_for_syntax_check(text, listen_host='127.0.0.1', listen_port=4
     """
     host = _require_host(listen_host, 'syntax_check_listen_host')
     port = _require_port(listen_port, 'syntax_check_listen_port')
+    if _NATIVE_INCLUDE_BEGIN in text or re.search(r'\binclude\s',text):
+        expanded=_expand_native_includes(text,None)
+        replacements=[]
+        ports={}
+        def rewrite(nodes):
+            for name,args,children,start,end in nodes:
+                if name=='listen':
+                    target=_nginx_literal(args[0])
+                    target=target.split(':')[-1]
+                    if not target.isdigit():
+                        raise ValueError('unsupported external listen endpoint during validation')
+                    target_port=ports.setdefault(int(target),port+len(ports))
+                    replacements.append((start,end,'listen %s:%s%s;'%(host,target_port,
+                        (' '+' '.join(args[1:])) if len(args)>1 else '')))
+                elif children is not None:
+                    rewrite(children)
+        rewrite(_nginx_nodes(expanded))
+        for start,end,value in sorted(replacements,reverse=True):
+            expanded=expanded[:start]+value+expanded[end:]
+        return expanded
     # Preserve virtual hosts sharing the same listener in validation.
     ssl_ports = {}
 
@@ -955,6 +1521,8 @@ def write_nginx_conf(dest, **kwargs):
     path = Path(dest)
     path.parent.mkdir(parents=True, exist_ok=True)
     text = render_nginx_conf(**kwargs)
+    if kwargs.get('external_root') is not None:
+        persist_external_include_migration(kwargs['external_root'],text)
     tmp = path.with_name(path.name + '.tmp.%s' % os.getpid())
     tmp.write_text(text, encoding='utf-8')
     os.chmod(tmp, 0o600)
@@ -1036,17 +1604,30 @@ def main(argv=None):
     parser.add_argument('--acme-http-port', type=int, default=80)
     parser.add_argument('--external-root', default=None)
     parser.add_argument('--external-intent-digest', action='store_true')
+    parser.add_argument('--external-health-snapshot', action='store_true')
+    parser.add_argument('--external-health-verify', default='')
+    parser.add_argument('--external-health-rollback', action='store_true')
+    parser.add_argument('--reload-frontend', action='store_true')
     parser.add_argument('--service-routes-root', default='')
     args = parser.parse_args(argv)
-    if args.external_intent_digest:
+    if args.reload_frontend:
+        if args.external_root is None:
+            parser.error('--external-root is required for frontend reload')
+        reload_frontend_generation(args.external_root)
+        return
+    if args.external_intent_digest or args.external_health_snapshot or args.external_health_verify:
         if args.external_root is None:
             parser.error('--external-root is required for external intent validation')
-        roles = external_reserved_roles(args.external_root)
-        entries = load_external_vhosts(
-            args.external_root, reserved_hosts=roles[0], reserved_ports=roles[1])
-        validate_external_mcp_authority(entries, args.external_root)
-        validate_external_vhost_material(entries, args.external_root)
-        print(external_vhost_digest(entries))
+        if args.external_health_snapshot:
+            print(json.dumps(external_ingress_health_snapshot(args.external_root),sort_keys=True))
+        elif args.external_health_verify:
+            before=json.loads(Path(args.external_health_verify).read_text(encoding='utf-8'))
+            outcome=verify_external_ingress_after(args.external_root,before,rollback=args.external_health_rollback)
+            print('EXTERNAL_INGRESS_REGRESSION=NONE')
+            if outcome['preexisting']:
+                print('EXTERNAL_INGRESS_STATUS=PREEXISTING_FAILURES')
+        else:
+            print(external_ingress_for_root(args.external_root)['digest'])
         return
     if args.verify_proxy:
         ok, message = verify_frontend_proxy(

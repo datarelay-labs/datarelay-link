@@ -1324,16 +1324,12 @@ def reload_frontend(root: Optional[str | Path] = None) -> None:
         elif (base / 'etc/drlink/frontend.conf').is_file():
             raise McpTlsError('installed frontend PID is missing', failure_class='PROXY_RELOAD_FAILED')
         return
+    import frp_frontend
     try:
-        pid = int(pid_path.read_text(encoding="utf-8").strip())
-    except Exception as exc:
-        raise McpTlsError("frontend PID is unreadable", failure_class="PROXY_RELOAD_FAILED") from exc
-    try:
-        os.kill(pid, 1)  # SIGHUP
-    except ProcessLookupError as exc:
-        raise McpTlsError("frontend process is not running", failure_class="PROXY_RELOAD_FAILED") from exc
-    except PermissionError as exc:
-        raise McpTlsError("insufficient permission to reload frontend", failure_class="PROXY_RELOAD_FAILED") from exc
+        frp_frontend.reload_frontend_generation(base)
+    except (OSError,ValueError) as exc:
+        raise McpTlsError(str(exc),failure_class='PROXY_RELOAD_FAILED') from exc
+
 
 
 def refresh_frontend_config(root, *, enabled: bool = True,
@@ -1355,6 +1351,12 @@ def refresh_frontend_config(root, *, enabled: bool = True,
         return None
     cfg = server_config.load_config(base / 'etc/drlink/config.json')
     old = path.read_bytes()
+    external_before=None
+    if base==Path('/') or (base/'run/drlink/frontend/nginx.pid').is_file():
+        try:
+            external_before=frontend.external_ingress_health_snapshot(base)
+        except (OSError,ValueError) as exc:
+            raise McpTlsError(str(exc),failure_class='PROXY_CONFIG_INVALID') from exc
     def local_path(value):
         value = Path(value)
         return str(value if base == Path('/') or value == base or base in value.parents else base / str(value).lstrip('/'))
@@ -1415,10 +1417,22 @@ def refresh_frontend_config(root, *, enabled: bool = True,
         result = subprocess.run([nginx, '-t', '-c', candidate], capture_output=True, timeout=15)
         if result.returncode:
             raise McpTlsError('regenerated frontend configuration is invalid', failure_class='PROXY_CONFIG_INVALID')
+        frontend.persist_external_include_migration(base,rendered)
+        if path.read_bytes()!=old:
+            raise McpTlsError('frontend changed before activation',failure_class='PROXY_CONFIG_INVALID')
         _write_public_file(path, rendered, 0o600)
     finally:
         Path(candidate).unlink()
-    return {'path': path, 'previous': old, 'port': port}
+    return {'path': path, 'previous': old, 'port': port,'external_before':external_before}
+
+
+def verify_external_frontend_after_reload(root,snapshot,*,rollback=False):
+    if snapshot and snapshot.get('external_before') is not None:
+        import frp_frontend
+        try:
+            frp_frontend.verify_external_ingress_after(_root(root),snapshot['external_before'],rollback=rollback)
+        except (OSError,ValueError) as exc:
+            raise McpTlsError(str(exc),failure_class='EXTERNAL_INGRESS_REGRESSION') from exc
 
 
 def restore_acme_http01_frontend(root, snapshot: Optional[dict], *, reload: bool = True) -> None:
@@ -1428,6 +1442,7 @@ def restore_acme_http01_frontend(root, snapshot: Optional[dict], *, reload: bool
     _write_public_file(snapshot['path'], snapshot['previous'], 0o600)
     if reload:
         reload_frontend(root)
+        verify_external_frontend_after_reload(root,snapshot,rollback=True)
 
 
 def prepare_acme_http01_frontend(root, hostname: str, *, reload: bool = True) -> Optional[dict]:
@@ -1443,6 +1458,7 @@ def prepare_acme_http01_frontend(root, hostname: str, *, reload: bool = True) ->
     try:
         if reload and snapshot:
             reload_frontend(root)
+            verify_external_frontend_after_reload(root,snapshot)
     except Exception:
         if snapshot:
             restore_acme_http01_frontend(root, snapshot, reload=reload)
@@ -1607,7 +1623,7 @@ def _validate_external_tls_role(root, hostname):
     if not hostname:
         return
     try:
-        frontend.load_external_vhosts(_root(root), reserved_hosts=(hostname,))
+        frontend.external_ingress_for_root(_root(root), reserved_hosts=(hostname,))
     except (OSError, ValueError) as exc:
         raise McpTlsError(str(exc), failure_class="ENDPOINT_TLS_ROLE_CONFLICT") from exc
 
@@ -1669,6 +1685,7 @@ def activate_material(plane, root, meta: dict, *, reload: bool = True, health_po
                 reload_frontend(root)
                 if frontend_snapshot:
                     verify_active_frontend_certificate(root, host, frontend_snapshot['port'], meta['fingerprint_sha256'])
+                    verify_external_frontend_after_reload(root,frontend_snapshot)
             if health_port:
                 ca = health_ca
                 if mode == MODE_PRIVATE_CA and not ca:
@@ -2012,6 +2029,7 @@ def clear_tls(plane, root=None, *, purge_secrets: bool = False) -> dict:
         try:
             if frontend_snapshot:
                 reload_frontend(root)
+                verify_external_frontend_after_reload(root,frontend_snapshot)
             state = default_state()
             save_state(plane, state)
         except Exception:

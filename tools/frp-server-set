@@ -119,7 +119,7 @@ def main(argv):
                 frontend = _load('frp_frontend', 'frp_frontend.py')
                 proposed = (SCFG.public_hostname(cfg) if normalized == 'hostname'
                             else SCFG.bootstrap_hostname(cfg))
-                frontend.load_external_vhosts(root, reserved_hosts=(proposed,))
+                frontend.external_ingress_for_root(root, reserved_hosts=(proposed,))
             SCFG.atomic_write_config(cfg_path, cfg)
     except LOCKS.LockTimeout:
         fail('timed out waiting for the server lifecycle lock')
