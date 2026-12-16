@@ -1939,12 +1939,15 @@ def claim_ai_jobs_on_server(
         timeout=timeout,
     )
     if execution is not None:
-        # The current UEI phase admits readiness reports, not live jobs. An
-        # older Server may return authenticated legacy claims: never execute.
+        # A compatible receipt is necessary even if an old Server returns
+        # an authenticated response. Never execute its unbound jobs.
         receipt = result.get('execution') if isinstance(result,dict) else None
+        expected = 'file_ready' if execution.get('worker')=='file-v1' and execution.get('profile') is not None else 'not_ready'
         if (not isinstance(receipt,dict) or set(receipt)!={'version','state'}
                 or type(receipt['version']) is not int or receipt['version']!=1
-                or receipt['state']!='not_ready' or result.get('jobs')!=[]):
+                or receipt['state']!=expected or not isinstance(result.get('jobs'),list)
+                or len(result['jobs'])>1 or (expected=='not_ready' and result['jobs'])
+                or any(not isinstance(job,dict) or not isinstance(job.get('execution'),dict) for job in result['jobs'])):
             raise MgmtSyncError('Server has no compatible account-bound claim receipt')
     return result
 
@@ -3611,11 +3614,13 @@ DEFERRED_CLAIM = object()
 
 
 def _normalize_uei_claim_report(report):
-    if (not isinstance(report,dict) or set(report)!={'version','profile'}
-            or type(report['version']) is not int or report['version']!=1):
+    if (not isinstance(report,dict) or set(report) not in ({'version','profile'},{'version','profile','worker'})
+            or type(report['version']) is not int or report['version']!=1
+            or ('worker' in report and report['worker']!='file-v1')):
         raise MgmtSyncError('Unsupported account-bound execution protocol')
     profile = report['profile']
-    return {'version':1,'profile':None if profile is None else v24.normalize_approved_execution_profile(profile)}
+    return {'version':1,'profile':None if profile is None else v24.normalize_approved_execution_profile(profile),
+            **({'worker':report['worker']} if 'worker' in report else {})}
 
 
 def server_claim_ai_jobs(plane, auth: MgmtAuthContext, body: dict, defer_claim=None):
@@ -3631,8 +3636,13 @@ def server_claim_ai_jobs(plane, auth: MgmtAuthContext, body: dict, defer_claim=N
         if not isinstance(public,str) or not public:
             raise MgmtAuthError('Account-bound execution requires enrolled management identity')
         report = _normalize_uei_claim_report(body['execution'])
-        plane.record_uei_executor(machine_id,enrollment=hashlib.sha256(public.encode('utf-8')).hexdigest(),
-                                  profile=report['profile'])
+        enrollment=hashlib.sha256(public.encode('utf-8')).hexdigest()
+        worker=report.get('worker') if report['profile'] is not None else None
+        with plane.batch():
+            plane.record_uei_executor(machine_id,enrollment=enrollment,profile=report['profile'],worker=worker)
+            if worker=='file-v1':
+                jobs=plane.claim_uei_jobs(machine_id,enrollment=enrollment)
+                return {'execution':{'version':1,'state':'file_ready'},'jobs':jobs}
         return {'execution':{'version':1,'state':'not_ready'},'jobs':[]}
     plane.assert_legacy_ai_claim_allowed(machine_id)
     platform = (body or {}).get("platform", "posix")
@@ -3701,12 +3711,14 @@ def server_complete_ai_job(plane, auth: MgmtAuthContext, body: dict) -> dict:
         raise MgmtSyncError("AI job result must be an object")
     claim_token = (body or {}).get("claim_token")
     attempt_id = (body or {}).get("attempt_id")
+    public = auth.client.get('mgmt_pubkey')
     plane.complete_ai_job(
         job_id,
         machine_id,
         result,
         claim_token=claim_token,
         attempt_id=attempt_id,
+        uei_enrollment=hashlib.sha256(public.encode('utf-8')).hexdigest() if isinstance(public,str) and public else None,
     )
     return {"ok": True}
 

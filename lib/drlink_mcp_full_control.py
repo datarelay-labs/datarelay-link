@@ -1130,10 +1130,21 @@ def _native_file_worker():
         raise FullControlDenied("Native file worker unavailable or unverified") from exc
 
 
-def _capture_file_worker(argv, account, encoded, timeout=35):
+def _worker_time_left(timeout, authority_deadline):
+    if authority_deadline is None:
+        return timeout
+    remaining=min(timeout,authority_deadline-time.monotonic())
+    if remaining<=0:
+        raise FullControlDenied('Native file operation authority expired')
+    return remaining
+
+
+def _capture_file_worker(argv, account, encoded, timeout=35, authority_deadline=None):
+    options=account.launch_options()
+    timeout=_worker_time_left(timeout,authority_deadline)
     proc = subprocess.Popen(argv,cwd="/",env=account.environment(),
                             stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
-                            start_new_session=True,close_fds=True,**account.launch_options())
+                            start_new_session=True,close_fds=True,**options)
     native = capture_process(proc,input_data=encoded,timeout_seconds=timeout,
                              stdout_limit=2*WINDOW,stderr_limit=0)
     if native is not None:
@@ -1154,12 +1165,12 @@ def _capture_file_worker(argv, account, encoded, timeout=35):
     return raw,truncated
 
 
-def _execute_native_file_action(binary, action, arguments, patterns, account):
+def _execute_native_file_action(binary, action, arguments, patterns, account, timeout=35, authority_deadline=None):
     try:
         if action == "list_processes":
             # Same ps columns/locale and five-second timeout; no Python
             # interpreter child merely to launch ps and slice the first 200 lines.
-            raw,truncated = _capture_file_worker(["ps","-eo","pid,user,comm"],account,b"",5)
+            raw,truncated = _capture_file_worker(["ps","-eo","pid,user,comm"],account,b"",min(5,timeout),authority_deadline)
             return process_list_result(raw, truncated, encoding="utf-8")
         target = prepare_native_file_path(action,arguments.get("path") or "",patterns)
         allowed_path(str(target),patterns,account)
@@ -1169,7 +1180,7 @@ def _execute_native_file_action(binary, action, arguments, patterns, account):
             raise FullControlDenied("Native file request too large")
         op = 1 if action in ("read_file","download_file") else 2 if action in ("write_file","upload_file") else 3
         frame = b"DRF1"+struct.pack("!BII",op,len(path),len(content))+path+content
-        raw,overflow = _capture_file_worker([str(binary),"--file-worker-v1"],account,frame)
+        raw,overflow = _capture_file_worker([str(binary),"--file-worker-v1"],account,frame,timeout,authority_deadline)
         if overflow or len(raw)<9 or raw[:4]!=b"DRF1" or raw[8]>1 or len(raw)>9+WINDOW:
             raise FullControlDenied("Invalid Native worker response")
         code = struct.unpack("!i",raw[4:8])[0]
@@ -1188,7 +1199,7 @@ def execute_file_action(action: str, arguments: dict, patterns: list[str],
     return execute_account_file_action(configured_account(account_name), action, arguments, patterns)
 
 
-def execute_account_file_action(account: Account, action: str, arguments: dict, patterns: list[str]) -> dict:
+def execute_account_file_action(account: Account, action: str, arguments: dict, patterns: list[str], *, timeout=35, authority_deadline=None) -> dict:
     """Shared account-scoped File/Process Worker; account is executor-owned."""
     account.launch_options()
     if action not in FILE_ACTIONS:
@@ -1219,19 +1230,21 @@ def execute_account_file_action(account: Account, action: str, arguments: dict, 
         raise
     if binary is not None:
         record_file_worker_path("direct_ps" if action == "list_processes" else "native_binary")
-        return _execute_native_file_action(binary,action,arguments,patterns,account)
+        return _execute_native_file_action(binary,action,arguments,patterns,account,timeout,authority_deadline)
     if not compatible:
         record_file_worker_path("python_account_alias")
     elif os.environ.get("DRLINK_MCP_RUNTIME", "auto").strip().lower() == "python":
         record_file_worker_path("python_explicit")
     else:
         record_file_worker_path("python_unavailable")
+    options=account.launch_options()
+    timeout=_worker_time_left(timeout,authority_deadline)
     proc = subprocess.Popen([sys.executable, "-I", str(Path(__file__).resolve()), "--file-worker"],
                             cwd="/", env=account.environment(), stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            start_new_session=True, close_fds=True, **account.launch_options())
+                            start_new_session=True, close_fds=True, **options)
     native = capture_process(
-        proc, input_data=encoded, timeout_seconds=35,
+        proc, input_data=encoded, timeout_seconds=timeout,
         stdout_limit=2 * WINDOW, stderr_limit=0,
     )
     if native is not None:
@@ -1242,7 +1255,7 @@ def execute_account_file_action(account: Account, action: str, arguments: dict, 
             raise FullControlDenied("Native file worker response too large")
     else:
         try:
-            raw, _ = proc.communicate(encoded, timeout=35)
+            raw, _ = proc.communicate(encoded, timeout=timeout)
         except subprocess.TimeoutExpired:
             os.killpg(proc.pid, signal.SIGKILL)
             proc.communicate()
