@@ -537,6 +537,79 @@ class RealManagedHostExecutorTests(unittest.TestCase):
                 worker_stop.set();self._threads[-1].join(timeout=10)
             supervisor.shutdown_children()
 
+    @unittest.skipUnless(sys.platform.startswith('linux') and os.geteuid()==0,
+                         'native signed transport fixture requires Linux root')
+    def test_uei_actual_management_disconnect_and_reconnect_no_replay(self):
+        import pwd
+        import drlink_v24_runtime as runtime
+        import drlink_mcp_full_control as full
+        from drlink_agent_jobs import JobSupervisor
+        if not Path('/run/systemd/system').is_dir():
+            self.skipTest('native systemd unavailable')
+        users=[u for u in pwd.getpwall() if 1000<=u.pw_uid<60000 and Path(u.pw_dir).is_dir()]
+        if not users:self.skipTest('existing non-root local account unavailable')
+        user=next((u for u in users if u.pw_name=='aella'),users[0])
+        Path(self.agent_a_tmp).chmod(0o711)
+        os.chown(self.agent_a_root,user.pw_uid,user.pw_gid)
+        Path(self.agent_a_tmp,'etc/frp/client-state.json').chmod(0o600)
+        profile=full.approve_execution_profile(user.pw_name,{user.pw_name:{
+            'administrative':False,'roots':[str(self.agent_a_root)],'cwd':str(self.agent_a_root)}})
+        runtime.persist_approved_agent_execution(self.agent_a_tmp,profile,expected_generation=None)
+        rule=self.plane.conn.execute('SELECT id FROM ai_policy_rules WHERE name=?',('ops-'+HOST_A,)).fetchone()[0]
+        self.plane.conn.execute('UPDATE ai_policy_rules SET execution_json=?,row_version=row_version+1 WHERE id=?',
+            (json.dumps({'mode':'host-default'}),rule));self.plane.commit_if_autonomous()
+        report={'version':1,'profile':profile,'worker':'native-short-v1'}
+        self.assertEqual(mgmt.claim_ai_jobs_on_server(root=self.agent_a_tmp,execution=report),
+            {'execution':{'version':1,'state':'native_short_ready'},'jobs':[]})
+        supervisor=JobSupervisor(str(Path(self.agent_a_tmp)/'transport-jobs'))
+        stop=None
+        def wait_for(predicate,seconds,message):
+            until=time.monotonic()+seconds
+            while time.monotonic()<until:
+                if predicate():return
+                time.sleep(.05)
+            self.fail(message)
+        try:
+            job_id=self.plane.enqueue_uei_job(principal_id=self.principal['id'],
+                endpoint_object_id=self.plane.get_object(HOST_A)['id'],client_id=MACHINE_A,
+                capability='exec',arguments={'command':'printf run >> transport-started; sleep 20; printf unexpected > transport-after'})
+            stop=self._start_mgmt_worker(self.agent_a_tmp,job_supervisor=supervisor)
+            marker=self.agent_a_root/'transport-started'
+            wait_for(marker.exists,15,'native command did not actually start')
+            row=self.plane.conn.execute('SELECT attempt_id,uei_lease_sequence FROM ai_jobs WHERE id=?',(job_id,)).fetchone()
+            self.assertTrue(row['attempt_id']);self.assertGreaterEqual(row['uei_lease_sequence'],1)
+            attempt=row['attempt_id']
+            disconnected=time.monotonic()
+            # Close the actual disposable TCP listener, not the renewal method.
+            # Signed HTTP transport will fail; no mocked success/denial receipt.
+            mgmt.stop_mgmt_server(self.mgmt_httpd)
+            def stopped():
+                try:return supervisor._load(job_id)['state'] not in ('STARTING','RUNNING')
+                except Exception:return False
+            wait_for(stopped,10,'native workload survived management connection loss')
+            elapsed=time.monotonic()-disconnected
+            receipt=supervisor.poll(job_id,self.principal['id'])
+            self.assertEqual((receipt['state'],receipt['reason']),('STOPPED','authority_revoked'))
+            self.assertFalse((self.agent_a_root/'transport-after').exists())
+            self.assertEqual(marker.read_text(),'run')
+            self.assertLess(elapsed,10)
+            # Reopen management transport on a new disposable listener. A
+            # reconnect may recover delivery, never renew or replay this attempt.
+            self.mgmt_httpd,self.mgmt_url,_=mgmt.start_mgmt_server(self.plane,verifier=self.verifier)
+            os.environ['DRLINK_MGMT_URL']=self.mgmt_url
+            self.assertEqual(mgmt.claim_ai_jobs_on_server(root=self.agent_a_tmp,execution=report)['jobs'],[])
+            time.sleep(2.2)
+            self.assertEqual(marker.read_text(),'run')
+            self.assertEqual(supervisor._load(job_id)['state'],'STOPPED')
+            row=self.plane.conn.execute('SELECT attempt_id,status FROM ai_jobs WHERE id=?',(job_id,)).fetchone()
+            self.assertEqual(row['attempt_id'],attempt)
+            self.assertNotEqual(row['status'],'queued')
+            print('UEI actual TCP disconnect: stopped in %.3fs; reconnect did not replay'%elapsed,flush=True)
+        finally:
+            if stop is not None:
+                stop.set();self._threads[-1].join(timeout=20)
+            supervisor.shutdown_children()
+
     def test_host_isolation_claim(self):
         job_id = self.plane.enqueue_ai_job(
             principal_id=None,

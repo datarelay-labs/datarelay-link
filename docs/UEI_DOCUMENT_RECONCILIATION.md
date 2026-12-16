@@ -571,3 +571,16 @@ pending/retention and output handling under stalls, renewable Async Job and
 Server-self lifecycle on the same owner. Finish account lifecycle, public
 surfaces and non-widening upgrade/rollback/restore floor before integrated
 freeze/qualification. Preserve prior Web/NRA and parallel PRs.
+
+
+## UEI-3 source checkpoint — real Management transport interruption
+
+Native signed HTTP fixture sj_827556273f306bee42cac895ab31c50d completed
+with exit 0 (1/1 PASS, 5.238s). After actual selected-account execution
+started, the disposable Management TCP listener was closed. The native
+workload stopped in 1.918s with STOPPED/authority_revoked, no subsequent
+marker, and the original attempt remained unchanged after reconnect to a
+new listener; no second execution. No mocked renewal receipt. This tests
+actual HTTP listener loss, not installed TLS/WAN blackhole or restart
+qualification. Continue durable recovery/retention and renewable Async
+Job implementation. No public or installed changes.
