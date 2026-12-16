@@ -28,7 +28,7 @@
 
 > **User E2E:** [docs/FULL_USER_E2E_SCENARIOS.md](docs/FULL_USER_E2E_SCENARIOS.md) — canonical functional FULL_USER_E2E execution contract for real role-based operation, failure/recovery, applicable AI/MCP acceptance, and performance/concurrency. On `dev-drlink`, resolve the active repository through `/home/aella/datarelay-link-current` rather than the shell's initial working directory.
 
-> **License — Source Available:** Data Relay Link is free for personal use and for an organization's own internal commercial operations. Internal source modifications are allowed. Resale, commercial redistribution, OEM/white-label use, competing or derivative commercial products, and SaaS/hosted/managed-service offerings require a separate written commercial license. See [LICENSE](LICENSE) and [LICENSING.md](LICENSING.md).
+> **License — Source Available:** Data Relay Link is source available, not open source. Personal, non-commercial use is free under the license. Business, organizational and commercial use (including internal operations and customer-owned deployments) requires a separate written commercial license from Data Relay Labs. Third-party licenses and rights already granted under earlier versions remain unaffected. See [LICENSE](LICENSE) and [LICENSING.md](LICENSING.md).
 
 ## What Data Relay Link is
 
