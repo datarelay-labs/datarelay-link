@@ -480,8 +480,8 @@ non-writable directory and file boundaries are required; symlinked include
 files, wildcard/regex names, default-server selectors, unsupported listener
 layouts, and conflicts with product or external authorities fail closed.
 The fragment may retain its application-specific locations, proxy directives
-and ACME routing. The current native extension is not compatible with the
-separate stream-SNI listener layout. An unsupported layout must be reviewed,
+and ACME routing. Neither external extension form may be activated with the separate stream-SNI
+listener until source-preserving shared routing is qualified. An unsupported layout must be reviewed,
 not silently discarded.
 
 The renderer discovers legacy literal includes directly inside the existing
@@ -489,7 +489,8 @@ HTTP context and persists them into schema 2 before replacing generated
 configuration. It does not modify the fragments. Other include contexts are
 rejected rather than guessed. Schema 1 remains supported. Preserve existing
 operator inline customizations by moving them into a reviewed fragment before
-migration; inline arbitrary directives are not a supported extension contract.
+migration. An unregistered inline HTTP virtual host refuses regeneration;
+inline arbitrary directives are not a supported extension contract.
 Never edit the generated configuration as the permanent configuration source.
 
 Installer, project update, certificate refresh and restore use the same

@@ -546,6 +546,74 @@ def _expand_native_includes(text,root,*,seen=None,inventory=None,depth=0):
     return text
 
 
+def _nginx_shape(nodes):
+    return [(name,args,None if children is None else _nginx_shape(children))
+            for name,args,children,_,_ in nodes]
+
+
+def _review_inline_http_servers(text,nodes):
+    """Refuse to discard an unregistered inline HTTP virtual host.
+
+    Previous generated product roles may have changed since activation;
+    identify their actual generated role, not the current hostname. For
+    schema-1 generated external servers, prove the complete generated shape
+    so that an explicit manifest removal remains supported.
+    """
+    owned=set()
+    for name,_,children,_,_ in nodes:
+        if name!='http' or children is None:
+            continue
+        prior_end=0
+        for name,args,body,start,end in children:
+            preceding=text[prior_end:start]
+            prior_end=end
+            if name!='server' or body is None:
+                continue
+            names=[_nginx_literal(v) for k,values,inner,_,_ in body
+                   if k=='server_name' and inner is None for v in values]
+            locations={tuple(_nginx_literal(v) for v in values)
+                       for k,values,inner,_,_ in body if k=='location' and inner is not None}
+            role=None
+            if (('=',FRP_WEBSOCKET_PATH) in locations
+                    and ('=','/bootstrap/install-relay') in locations):
+                role='control'
+            elif ('# MCP public TLS (SNI).' in preceding and ('=','/mcp') in locations
+                    and ('=','/bootstrap/install-relay') in locations):
+                role='mcp'
+            elif ('# HTTP-01 only:' in preceding
+                    and ('^~','/.well-known/acme-challenge/') in locations):
+                role='acme'
+            if role:
+                if role in owned or len(names)!=1:
+                    raise ValueError('ambiguous existing product HTTP authority; preserve prior frontend')
+                owned.add(role)
+                continue
+            if not names and not args and body and all(
+                    k=='listen' and inner is None for k,_,inner,_,_ in body):
+                # A listener-only config declares no application authority.
+                continue
+            if ('# Operator-managed HTTPS virtual host, rendered from protected JSON.' in preceding
+                    and '# DRLINK_EXTERNAL_VHOST_SHA256=' in text):
+                flat={k:values for k,values,inner,_,_ in body if inner is None}
+                proxies=[values for k,_,inner,_,_ in body if k=='location' and inner is not None
+                         for directive,values,child,_,_ in inner
+                         if directive=='proxy_pass' and child is None]
+                listen=flat.get('listen',[])
+                cert=flat.get('ssl_certificate',[])
+                key=flat.get('ssl_certificate_key',[])
+                if (len(names)==len(cert)==len(key)==len(proxies)==1
+                        and len(listen)==2 and listen[0].isdigit() and listen[1]=='ssl'
+                        and len(proxies[0])==1):
+                    backend=re.fullmatch(r'http://127\.0\.0\.1:([0-9]+)',proxies[0][0])
+                    if backend:
+                        entry={'hostname':names[0],'certificate':cert[0],'private_key':key[0],
+                               'backend_port':int(backend.group(1))}
+                        canonical=_nginx_nodes(external_vhost_blocks([entry],int(listen[0])))
+                        if _nginx_shape([[name,args,body,start,end]])==_nginx_shape(canonical):
+                            continue
+            raise ValueError('unmanaged inline HTTP virtual host; move it to a reviewed native include before regeneration')
+
+
 def _legacy_http_includes(root,doc):
     path=Path(root)/'etc/drlink/frontend.conf'
     if not path.exists() and not path.is_symlink():
@@ -553,8 +621,10 @@ def _legacy_http_includes(root,doc):
     if path.is_symlink():
         raise ValueError('generated frontend must not be a symlink')
     text=path.read_text(encoding='utf-8')
-    if not re.search(r'\binclude\s',text) and _NATIVE_INCLUDE_BEGIN not in text:
+    if not re.search(r'\b(?:http|include)\s',text) and _NATIVE_INCLUDE_BEGIN not in text:
         return []
+    nodes=_nginx_nodes(text)
+    _review_inline_http_servers(text,nodes)
     begin=text.find(_NATIVE_INCLUDE_BEGIN)
     end=text.find(_NATIVE_INCLUDE_END)
     if (begin>=0 or end>=0) and (begin<0 or end<=begin
@@ -571,7 +641,7 @@ def _legacy_http_includes(root,doc):
                     result.append(_native_include_path(args[0]))
             elif children is not None:
                 walk(children,context+(name,))
-    walk(_nginx_nodes(text))
+    walk(nodes)
     return list(dict.fromkeys(result))
 
 
@@ -852,10 +922,16 @@ def reload_frontend_generation(root,*,timeout=10):
             try:
                 title=(Path('/proc')/item/'cmdline').read_bytes().split(b'\0')[0]
                 born=process_start(child)
-            except OSError:
-                continue
-            if born and title.startswith(b'nginx: worker process') and b'shutting down' not in title:
+            except (FileNotFoundError, ProcessLookupError):
+                # A child exited during this observation. The entire cohort
+                # is inconclusive; never treat its partial membership as proof.
+                return None
+            if not born:
+                return None
+            if title.startswith(b'nginx: worker process') and b'shutting down' not in title:
                 result.add((child,born))
+        if not master_current() or (proc/'task'/str(pid)/'children').read_text().split()!=children:
+            return None
         return result
     before=workers()
     if not before:
@@ -1146,8 +1222,8 @@ def render_nginx_conf(
             reserved_ports=(frontend_port, allocator_listen_port, control_listen_port,
                             mcp_bridge_port, http_port, *external_reserved_ports),frontend_port=frontend_port)
         entries=ingress['entries']
-        if ingress['paths'] and service_sni_routes:
-            raise ValueError('native HTTP includes require compatible shared HTTPS listener; preserve previous frontend')
+        if ingress['listeners'] and service_sni_routes:
+            raise ValueError('external HTTP authorities require a verified source-preserving shared SNI listener; preserve previous frontend')
         external = external_vhost_blocks(entries, frontend_port)
         if ingress['digest']!='ABSENT':
             external = '\n    # DRLINK_EXTERNAL_VHOST_SHA256=' + ingress['digest'] + '\n' + external

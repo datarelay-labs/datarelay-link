@@ -1010,10 +1010,24 @@ def test_native_include_migration_and_live_sni():
     """Reproduce a lost operator include and prove native HTTPS after reload."""
     import drlink_mcp_tls
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    from threading import Thread
+    from threading import Event, Thread
+    from http.client import HTTPResponse
+    stream_ready=Event()
+    stream_release=Event()
     health = {"beta": 200, "alpha": 401}
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
+            if self.path=='/stream':
+                self.send_response(200)
+                self.send_header('Content-Length','2')
+                self.end_headers()
+                self.wfile.write(b'A')
+                self.wfile.flush()
+                stream_ready.set()
+                if stream_release.wait(10):
+                    self.wfile.write(b'B')
+                    self.wfile.flush()
+                return
             status = health["alpha"] if self.path=='/private' else health["beta"] if self.path=='/healthz' else 200
             self.send_response(status)
             if status == 401:
@@ -1054,7 +1068,7 @@ def test_native_include_migration_and_live_sni():
             path=operator/('%s.conf'%i)
             path.write_text('server { listen %s ssl; server_name %s;\n'
                 'ssl_certificate %s; ssl_certificate_key %s;\n'
-                'location / { proxy_pass http://127.0.0.1:%s; }\n}\n'%
+                'location / { proxy_buffering off; proxy_pass http://127.0.0.1:%s; }\n}\n'%
                 (port,h,material['server_crt'],material['server_key'],backend.server_port))
             paths.append(str(path))
         hashes={p:Path(p).read_bytes() for p in paths}
@@ -1062,6 +1076,15 @@ def test_native_include_migration_and_live_sni():
         assert not any(p in old for p in paths)
         index=old.rfind('}')
         legacy=old[:index]+''.join('    include %s;\n'%p for p in paths)+old[index:]
+        inline=old[:index]+Path(paths[0]).read_text()+old[index:]
+        dest.write_text(inline)
+        try:
+            frp_frontend.render_nginx_conf(**options)
+        except ValueError as exc:
+            assert 'unmanaged inline' in str(exc),exc
+        else:
+            fail('unregistered inline virtual host was silently discarded')
+        assert dest.read_text()==inline and not manifest.exists()
         dest.write_text(legacy)
         # A missing manifest must not cause either legacy include to disappear.
         candidate=frp_frontend.render_nginx_conf(**options)
@@ -1206,11 +1229,29 @@ def test_native_include_migration_and_live_sni():
             finally:
                 dest.write_text(candidate)
             verify()
-            frp_frontend.reload_frontend_generation(base)
-            assert not frp_frontend.verify_external_ingress_after(base,baseline)['regressions']
+            # A response admitted by the old TLS worker must drain normally
+            # while new verified SNI connections select the new generation.
+            with socket.create_connection(('127.0.0.1',port),timeout=3) as raw:
+                context=ssl.create_default_context(cafile=external[hosts[0]]['ca_crt'])
+                with context.wrap_socket(raw,server_hostname=hosts[0]) as conn:
+                    conn.sendall(('GET /stream HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n'%hosts[0]).encode('ascii'))
+                    response=HTTPResponse(conn)
+                    try:
+                        response.begin()
+                        assert response.status==200 and response.read(1)==b'A'
+                        assert stream_ready.is_set()
+                        frp_frontend.reload_frontend_generation(base)
+                        assert not frp_frontend.verify_external_ingress_after(base,baseline)['regressions']
+                        stream_release.set()
+                        assert response.read(1)==b'B'
+                    finally:
+                        stream_release.set()
+                        response.close()
+            pass_('EXTERNAL_INGRESS_EXISTING_TLS_CONNECTION_SURVIVES_RELOAD')
             pass_('EXTERNAL_INGRESS_HEALTH_DIFFERENTIAL_AND_RELOAD_FAILURE')
             pass_('NATIVE_INCLUDE_MIGRATION_REAL_TLS_SNI_AND_ROLLBACK')
         finally:
+            stream_release.set()
             if proc is not None and proc.poll() is None:
                 proc.terminate()
                 proc.wait(timeout=5)

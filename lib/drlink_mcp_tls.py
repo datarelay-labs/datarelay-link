@@ -1309,19 +1309,7 @@ def reload_frontend(root: Optional[str | Path] = None) -> None:
     base = _root(root)
     pid_path = base / "run" / "drlink" / "frontend" / "nginx.pid"
     if not pid_path.is_file():
-        # Unit may manage PID; try systemctl when not under test root.
-        if str(base) in ("/", ""):
-            try:
-                subprocess.run(
-                    ["systemctl", "reload", "drlink-frontend.service"],
-                    check=True,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=15,
-                )
-            except Exception as exc:
-                raise McpTlsError('frontend reload failed', failure_class='PROXY_RELOAD_FAILED') from exc
-        elif (base / 'etc/drlink/frontend.conf').is_file():
+        if (base / 'etc/drlink/frontend.conf').is_file():
             raise McpTlsError('installed frontend PID is missing', failure_class='PROXY_RELOAD_FAILED')
         return
     import frp_frontend
