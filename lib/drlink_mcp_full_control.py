@@ -1366,8 +1366,8 @@ class NativeServerRuntime:
                         or os.environ.get("DRLINK_MCP_SERVER_ADMIN_ENABLED","1")!="1"):
                     continue
                 accounts[name] = account
-            except (FullControlDenied,OSError):
-                continue
+            except (FullControlDenied,OSError) as exc:
+                _LOG.debug('Approved native account excluded from current snapshot: %s',type(exc).__name__)
         return profile,accounts
 
     def _grant(self, owner, account, profile, rule_id, capability, operand):

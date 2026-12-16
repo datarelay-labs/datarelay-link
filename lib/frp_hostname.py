@@ -120,11 +120,8 @@ def normalize_web_origin_fields(values, *, application, tls_mode):
                 raise ValueError("origin trust must be a named Server trust reference")
         elif key=="origin_tls_name":
             _origin_dns_name(value)
-            try:
-                ipaddress.ip_address(value)
-            except ValueError:
-                pass
-            else:
+            from frp_pki import is_ip_address
+            if is_ip_address(value):
                 raise ValueError("origin TLS name must be a DNS name")
         else:
             if value.startswith("["):

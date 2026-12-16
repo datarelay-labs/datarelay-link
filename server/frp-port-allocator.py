@@ -2389,7 +2389,8 @@ class Allocator:
                 if selected is not None:
                     protected.add(selected)
             except FileNotFoundError:
-                pass
+                # Retain in-memory protected ports and still verify the DB.
+                current=None
             protected.update(read_web_relay_leased_ports(root))
         except Exception as exc:
             raise RegistrySchemaError("Private web relay port inventory unavailable") from exc

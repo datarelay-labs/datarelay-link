@@ -330,7 +330,8 @@ class _NativeOutputSpool:
             ready,_,_=select.select(list(streams),[],[],min(remaining,.2))
             for fd in ready:
                 try:data=os.read(fd,65536)
-                except BlockingIOError:continue
+                except BlockingIOError:data=None
+                if data is None:continue  # readiness raced another kernel event
                 if data:self._append(streams[fd],data)
                 else:del streams[fd]
 
@@ -843,7 +844,8 @@ class JobSupervisor:
                 self._native_storage_failure(key)
                 if spool.done.is_set() and proc is not None:
                     try:proc.wait(timeout=3)
-                    except subprocess.TimeoutExpired:pass
+                    except subprocess.TimeoutExpired:
+                        _LOG.warning('Native job submission still unreaped after spool failure; retained for recovery')
                     else:self._procs.pop(key,None)
                 raise
             if spool.overflow.is_set() and state not in ('UNKNOWN','STOPPED','TIMEOUT'):
@@ -1349,7 +1351,8 @@ class JobSupervisor:
                         if not self._native_input_current(key,deadline):
                             status=5;break
                         try:n=os.write(fd,raw[written:written+4096])
-                        except BlockingIOError:continue
+                        except BlockingIOError:n=None
+                        if n is None:continue  # retry within the same checked lease
                         if not n:status=2;break
                         written+=n
                     if status==0 and not self._native_input_current(key,deadline):status=5

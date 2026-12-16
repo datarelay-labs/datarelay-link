@@ -1114,3 +1114,46 @@ production changes. Next: finish the remaining structural audit and
 cross-lane source reconciliation, then one verified native build
 and derived artifact closure, exact-candidate CI; measured WP3 and
 WP4 remain pending. No release claim.
+
+## WP2 consolidated structural audit remediation (2026-12-17)
+
+Reused ControlPlane connection-owner termination methods at all 15
+remaining S5 call sites, preserving existing BEGIN/lock/read-snapshot
+boundaries. Reviewed new S6 handlers: distinguish ENOENT from I/O or
+permission failures through shared exact lstat/readlink observations;
+retain unconfirmed process/socket/lease cleanup evidence; report excluded
+accounts, deferred retirement and failed successor stop without secrets;
+retain approved-file-only Agent readiness when native owner fails.
+Unknown Relay config now fails maintenance preflight closed. No new
+authorization, runtime or policy engine. No analyzer changes or additions
+to the structural baseline. Pruned three genuinely stale baseline
+entries sj_49193ff930788119f9cb6b4f4de17b37. Final monotonic structural
+check against merge-base origin/main sj_cc522f52307b47c2372aa2ad3e16351b
+PASS: S1/S2/S3/S4/S5/S7=0, S6=290 existing baseline only. Diff/AST PASS.
+
+Combined regression sj_bd20a0bbb4eece83fe8792bae4a07b57 passed 88
+tests outside HSI: batch ownership 15, ConfigurationBundle 27,
+certificate scope 25, DR 8, Bridge 10, native job output/input 2,
+mixed Bundle compensation 1. Initial HSI run as root failed the
+existing nonroot worker_uid fixture invariant (1 failure, 11 subcase
+errors, 1 skip, 103 cases). Reproduced focused failure
+sj_72f2247dd63a11158d5f62903876275a; no validator or test weakened.
+Full HSI suite rerun as repository user aella
+sj_3b5e23734acdb4347e47e420de424044 103/103 PASS (61.209s), including
+new absence-versus-I/O-fault regression. Final affected count 191
+passing tests; initial mixed-run exit 1 retained, not relabeled PASS.
+Native fixture ABI auto-fallback diagnostic remains; no installed
+native performance or packaging qualification from this test.
+
+Prior asset-only CI #49921374716 linux x86_64 job 153860640284:
+Rust MCP 17/17 passed under pinned 1.75.0; Zig download timed out at
+180s after 41,058,049/49,086,504 bytes, so no artifact. Add bounded
+curl retry/deadline policy, retain exact pinned archive hash and ABI
+verification. Download policy source changed; previous Linux build
+script provenance cannot qualify the next candidate. Build retry
+not yet exercised. Do not dispatch duplicate old-source CI; check
+other jobs and verified input provenance. PR #337/#349/#355/#360
+still open (GitHub read verified), no wholesale remerge. Remaining
+admitted HSI source and latest PR delta audit, integrated artifact
+closure and exact-head CI remain WP2. WP3 and WP4 not begun.
+No installed service, account, permission, release or production change.

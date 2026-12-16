@@ -987,7 +987,7 @@ def assert_retained_web_certificate_successor_current(plane,review):
         return fresh
     finally:
         if autonomous:
-            plane.conn.execute("ROLLBACK")
+            plane._rollback_open_transaction()
 
 
 def _reviewed_retained_certificate_material(plane,review,hostname):
@@ -1352,7 +1352,8 @@ def _validated_origin_trust(raw):
                 if not cert.extensions.get_extension_for_class(x509.KeyUsage).value.key_cert_sign:
                     raise ValueError("not permitted to sign certificates")
             except x509.ExtensionNotFound:
-                pass
+                # RFC 5280 permits CA certificates without KeyUsage.
+                _LOG.debug('CA certificate has no optional KeyUsage extension')
         except (ValueError,x509.ExtensionNotFound) as exc:
             raise McpTlsError("Origin trust accepts CA certificates only",
                               failure_class="INVALID_TRUST_CA") from exc
@@ -1768,7 +1769,7 @@ def issue_reviewed_remote_service_acme(plane,review,*,reload=True):
                                 review_candidate=lambda inventory,candidate: _review_remote_acme_candidate(
                                     plane,review,inventory,candidate))
                         finally:
-                            plane.conn.execute("ROLLBACK")
+                            plane._rollback_open_transaction()
                     _audit(plane,"remote_service_acme_staged",hostname=review["hostname"],mode=MODE_AUTO_ACME,
                            extra={"revision":view["revision"],"fingerprint":view["fingerprint_sha256"]},
                            purpose="remote-service")
@@ -3703,11 +3704,8 @@ def _installed_reboot_resources_absent(record):
     for path in paths:
         if path.resolve(strict=False)!=path:
             return False
-        try:
-            path.lstat()
-        except FileNotFoundError:
-            pass
-        else:
+        from frp_control_locks import lstat_if_present
+        if lstat_if_present(path) is not None:
             return False
     with open('/proc/net/unix',encoding='ascii') as table:
         live={parts[7] for parts in (line.split() for line in table) if len(parts)==8}
@@ -5144,10 +5142,11 @@ class NativeWebRouteProof:
             raw.settimeout(self._budget())
             raw.sendall(self._hello(host))
             try:
-                if raw.recv(1)!=b'':
-                    return False
+                response=raw.recv(1)
             except ConnectionResetError:
-                pass
+                response=b''  # reset is a valid negative transport proof
+            if response!=b'':
+                return False
         if select.select(listeners,[],[],0)[0]:
             return False
         if any(r['public_scheme']=='http' for r in review['routes']):
@@ -5258,11 +5257,9 @@ def _installed_http_listener_owned(generation, *, require_listener=False):
         owned=set()
         with os.scandir('/proc/%d/fd'%generation.owner.pid) as entries:
             for entry in entries:
-                try:
-                    target=os.readlink(entry.path)
-                except FileNotFoundError:
-                    continue
-                if target in before:
+                from frp_control_locks import readlink_if_present
+                target=readlink_if_present(entry.path)
+                if target is not None and target in before:
                     owned.add(target)
         return (owned==before and listeners()==before and generation._master_current())
     except (OSError,ValueError,AttributeError,TypeError,StopIteration):
@@ -5385,11 +5382,9 @@ def _retired_web_routes_absent(generation,expected,management,port,*,deadline=No
                         if exc.errno!=errno.ECONNREFUSED:
                             return False
         for path in paths:
-            try:
-                Path(path).lstat()
+            from frp_control_locks import lstat_if_present
+            if lstat_if_present(path) is not None:
                 return False
-            except FileNotFoundError:
-                pass
         with open('/proc/net/unix',encoding='ascii') as table:
             if any(len(parts)==8 and parts[7] in paths
                    for parts in (line.split() for line in table)):
@@ -5689,7 +5684,8 @@ def _native_frontend_workers(pid,binary_identity,member=lambda pid: True):
             else:
                 raise ValueError('unrecognized native frontend child')
         except FileNotFoundError:
-            continue
+            # Child exited during observation; never include its old identity.
+            _LOG.debug('Native frontend child disappeared during snapshot')
     return workers
 
 
@@ -5980,11 +5976,9 @@ class NativeRelayFrontendGeneration:
                 found=set()
                 with os.scandir(proc/'fd') as entries:
                     for entry in entries:
-                        try:
-                            target=os.readlink(entry.path)
-                        except FileNotFoundError:
-                            continue
-                        if target in targets:
+                        from frp_control_locks import readlink_if_present
+                        target=readlink_if_present(entry.path)
+                        if target is not None and target in targets:
                             found.add(target)
                 if found!=targets or process_start(pid)!=start:
                     return False
@@ -6372,11 +6366,9 @@ def _remove_bound_web_snapshot(base,resources,termination_identity,target):
         live={parts[7] for parts in (line.split() for line in table) if len(parts)==8}
     if str(path) in live:
         raise ValueError('retired web termination socket remains live')
-    try:
-        info=path.lstat()
-    except FileNotFoundError:
-        pass
-    else:
+    from frp_control_locks import lstat_if_present
+    info=lstat_if_present(path)
+    if info is not None:
         if (termination_identity!=[info.st_dev,info.st_ino]
                 or not stat.S_ISSOCK(info.st_mode) or path.resolve(strict=True)!=path):
             raise ValueError('unreceipted or replaced web termination socket')
@@ -7214,11 +7206,8 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                 raise McpTlsError('native web staged candidate changed',failure_class='PROXY_CONFIG_INVALID')
             termination=Path(_record_web_tls_socket(resources))
             # Never adopt a stale socket as our future Nginx listener.
-            try:
-                termination.lstat()
-            except FileNotFoundError:
-                pass
-            else:
+            from frp_control_locks import lstat_if_present
+            if lstat_if_present(termination) is not None:
                 raise McpTlsError('prior web termination path exists',failure_class='PROXY_CONFIG_INVALID')
             with open('/proc/net/unix',encoding='ascii') as table:
                 if any(len(parts)==8 and parts[7]==str(termination)

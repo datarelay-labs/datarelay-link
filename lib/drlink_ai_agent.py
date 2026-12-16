@@ -603,7 +603,9 @@ class AgentLoop:
                         worker=('native-job-v1' if self._job_supervisor.owner_watchdog_ready()
                                 else 'native-short-v1')
                 except (OSError,JobError,RuntimeError):
-                    pass
+                    # Explicitly advertise only the approved file worker
+                    # when the native command owner cannot be verified.
+                    worker='file-v1'
             payload = mgmt.claim_ai_jobs_on_server(
                 root=self.agent_root, limit=1, wait_ms=0,
                 execution={'version':1,'profile':profile,'worker':worker},

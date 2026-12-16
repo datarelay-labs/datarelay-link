@@ -136,10 +136,7 @@ class PrivateWebRelayAgent:
             if (not stat.S_ISDIR(info.st_mode) or info.st_uid != 0
                     or info.st_mode & 0o022 or path.resolve(strict=True) != path):
                 raise ValueError('installed private Relay workspace ancestry unavailable')
-        try:
-            base.mkdir(mode=0o700)
-        except FileExistsError:
-            pass
+        base.mkdir(mode=0o700,exist_ok=True)
         info = base.lstat()
         if (not stat.S_ISDIR(info.st_mode) or info.st_uid != 0
                 or stat.S_IMODE(info.st_mode) != 0o700
@@ -314,10 +311,9 @@ class PrivateWebRelayAgent:
             try:
                 os.killpg(group,0)
             except ProcessLookupError:
-                pass
+                self._child_group=None
             else:
                 raise ValueError('private Agent process group remains')
-            self._child_group=None
         self._process=None
         if self._directory is not None:
             self._directory.cleanup()

@@ -322,3 +322,19 @@ def durable_replace(tmp, path):
     path = Path(path)
     os.replace(str(tmp), str(path))
     return fsync_dir(path.parent)
+
+
+def lstat_if_present(path):
+    """Observe an exact path without following symlinks; only ENOENT is absence."""
+    try:
+        return Path(path).lstat()
+    except FileNotFoundError:
+        return None
+
+
+def readlink_if_present(path):
+    """Observe a link that may disappear during a kernel descriptor scan."""
+    try:
+        return os.readlink(path)
+    except FileNotFoundError:
+        return None

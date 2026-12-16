@@ -920,11 +920,18 @@ def _atomic_write_config_unlocked(path,cfg):
         if path.name == 'config.json':
             _reapply_config_egress_permissions(path)
     finally:
-        if os.path.exists(tmp):
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
+        primary_error=sys.exc_info()[1]
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            # Atomic rename normally consumes the temporary file.
+            tmp=None
+        except OSError as exc:
+            if primary_error is not None:
+                # Preserve the original write error; expose cleanup failure
+                # through the chained exception instead of reporting success.
+                raise ConfigError("Server configuration write and temporary cleanup failed") from primary_error
+            raise ConfigError("Unable to remove temporary Server configuration") from exc
 
 
 def set_public_hostname(cfg, hostname):

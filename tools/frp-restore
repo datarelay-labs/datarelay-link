@@ -445,11 +445,8 @@ def assert_execution_restore_floor(root: Path, extracted: Path, *, withdraw=Fals
     # An interrupted UEI cutover is evidence, not a fresh restore opportunity.
     # This also fences a legacy archive when the live DB was lost mid-cutover.
     marker=root/"var/lib/drlink/server-update-pending.json"
-    try:
-        marker.lstat()
-    except FileNotFoundError:
-        pass
-    else:
+    from frp_control_locks import lstat_if_present
+    if lstat_if_present(marker) is not None:
         try:
             if marker.is_symlink() or not marker.is_file():raise ValueError("unsafe journal")
             pending=json.loads(marker.read_text(encoding="utf-8"))

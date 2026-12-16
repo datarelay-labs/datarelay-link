@@ -20,7 +20,11 @@ import stat
 import ipaddress
 import os
 import re
+import logging
 from pathlib import Path
+from frp_control_locks import lstat_if_present,readlink_if_present
+
+_LOG = logging.getLogger(__name__)
 
 # pkg/util/net/websocket.go in fatedier/frp v0.71.0
 FRP_WEBSOCKET_PATH = '/~!frp'
@@ -127,8 +131,10 @@ class InstalledNativeSourceTopology:
         try:
             path.mkdir(mode=0o700)
         except FileExistsError:
-            pass
+            created=False
         else:
+            created=True
+        if created:
             fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
             try:
                 os.fchown(fd,uid,gid)
@@ -175,10 +181,10 @@ class InstalledNativeSourceTopology:
             if not create_account:
                 raise ValueError('dedicated source account not provisioned') from None
             try:
-                grp.getgrnam(cls.ACCOUNT)
+                existing_group=grp.getgrnam(cls.ACCOUNT)
             except KeyError:
-                pass
-            else:
+                existing_group=None
+            if existing_group is not None:
                 raise ValueError('unexpected existing source group')
             # This is an explicitly selected installation operation, never
             # performed by the boot/runtime preparation path.
@@ -224,11 +230,8 @@ class InstalledNativeSourceTopology:
                 or stat.S_IMODE(info.st_mode)!=0o700):
             raise ValueError('installed source directory must be worker-only')
         for name in ('management.sock','relay.sock','web-tls.sock'):
-            try:
-                item=(cls.DIRECTORY/name).lstat()
-            except FileNotFoundError:
-                continue
-            if not stat.S_ISSOCK(item.st_mode) or item.st_uid not in (0,account.pw_uid):
+            item=lstat_if_present(cls.DIRECTORY/name)
+            if item is not None and (not stat.S_ISSOCK(item.st_mode) or item.st_uid not in (0,account.pw_uid)):
                 raise ValueError('unsafe retained installed source socket')
         return (account.pw_uid,account.pw_gid,info.st_dev,info.st_ino)
 
@@ -612,7 +615,7 @@ def review_port_web_migration(plane,owner_id,name,*,hostname="auto"):
                 review["digest"]=_web_ingress_digest(review)
                 return review
             finally:
-                plane.conn.execute("ROLLBACK")
+                plane._rollback_open_transaction()
     except (OSError,ValueError,TypeError,KeyError,LockTimeout) as exc:
         raise ControlPlaneError("Migration review failed: "+str(exc)) from exc
 
@@ -763,7 +766,7 @@ def plan_pending_web_ingress(plane, *, records=_UNREAD_WEB_INGRESS_CERTS):
         return plan
     finally:
         if autonomous:
-            plane.conn.execute('ROLLBACK')
+            plane._rollback_open_transaction()
 
 
 def review_web_certificate_successor(plane, *, inventory, candidate, base_revision):
@@ -1136,7 +1139,7 @@ def review_authenticated_web_relay_scope(plane, auth, plan, *, relay_bindings,
                 relay_bindings=relay_bindings,control_port=control_port,
                 callback_port=callback_port,inventory_port=inventory_port)
         finally:
-            plane.conn.execute('ROLLBACK')
+            plane._rollback_open_transaction()
 
 
 def _web_relay_forbidden_ports(plane, *, registry=None):
@@ -1870,11 +1873,8 @@ def assert_web_relay_quiescent(root,*,allow_legacy_unreadable=False):
     base=Path(root).resolve()
     directory=base/'etc/drlink'
     for name in ('private-relay-frontend-transition.json','private-web-resource-ownership.json'):
-        try:
-            (directory/name).lstat()
-        except FileNotFoundError:
-            continue
-        raise ValueError('private Relay recovery required before maintenance')
+        if lstat_if_present(directory/name) is not None:
+            raise ValueError('private Relay recovery required before maintenance')
     frontend=directory/'frontend.conf'
     try:
         with frontend.open('rb') as stream:
@@ -1883,15 +1883,15 @@ def assert_web_relay_quiescent(root,*,allow_legacy_unreadable=False):
                         or b'DRLINK_PRIVATE_WEB_INGRESS_SHA256=' in line):
                     raise ValueError('private Relay frontend retirement required before maintenance')
     except FileNotFoundError:
-        pass
+        _LOG.debug('No frontend configuration retained at maintenance preflight')
     legacy=False
     try:
         cfg=load_config(directory/'config.json')
         legacy=not any(k in cfg for k in ('web_relay_port_start','web_relay_port_end'))
     except FileNotFoundError:
         legacy=True
-    except (OSError,ValueError):
-        pass
+    except (OSError,ValueError) as exc:
+        raise ValueError('Server configuration unreadable before Relay maintenance') from exc
     path=db_path(str(base))
     try:
         path.stat()
@@ -2206,7 +2206,7 @@ def review_authenticated_web_relay_plan(plane,verifier,headers,raw,*,private_por
                     reply['managed_next_sequence']=_managed_relay_next(head) if managed else None
             return mgmt._with_response_mac(reply,auth)
         finally:
-            plane.conn.execute('ROLLBACK')
+            plane._rollback_open_transaction()
 
 
 def reserve_authenticated_web_relay_lease(plane,verifier,headers,raw,*,plan,private_ports,lease_seconds=900,shared_control=False,owned_predecessor=None):
@@ -2335,7 +2335,7 @@ def _web_relay_authority_current(plane,allocator,lease,*,preparation=False,drain
                     preparation=preparation,draining=draining)
                 return True
             finally:
-                plane.conn.execute('ROLLBACK')
+                plane._rollback_open_transaction()
     except Exception:
         return False
 
@@ -2834,7 +2834,7 @@ def authenticated_web_relay_lease_action(plane,verifier,headers,raw,*,action,obs
         try:
             return evaluate()
         finally:
-            plane.conn.execute('ROLLBACK')
+            plane._rollback_open_transaction()
 
 
 def record_web_relay_runtime_retired(plane,allocator,lease,*,local_absence):
@@ -3739,11 +3739,7 @@ class PrivateRelayMaterialDirectory:
                 raise ValueError('relay material retirement durability unavailable')
             self.path.rmdir()
             self.removed=True
-        try:
-            self.path.lstat()
-        except FileNotFoundError:
-            pass
-        else:
+        if lstat_if_present(self.path) is not None:
             raise ValueError('relay material path remains')
         if not fsync_dir(self.base):
             raise ValueError('relay material retirement durability unavailable')
@@ -4111,12 +4107,9 @@ class LinuxRelayProcessPeer:
             found=False
             with os.scandir('/proc/%d/fd'%self._pid) as entries:
                 for entry in entries:
-                    try:
-                        if os.readlink(entry.path)==target:
-                            found=True
-                            break
-                    except FileNotFoundError:
-                        continue
+                    if readlink_if_present(entry.path)==target:
+                        found=True
+                        break
             return (found and self._current()
                 and _linux_tcp_socket_identity(remote,local)==identity)
         except (OSError,ValueError,TypeError,IndexError,AttributeError):
@@ -4157,11 +4150,8 @@ class LinuxRelayProcessPeer:
             owned=set()
             with os.scandir('/proc/%d/fd'%self._pid) as entries:
                 for entry in entries:
-                    try:
-                        target=os.readlink(entry.path)
-                    except FileNotFoundError:
-                        continue
-                    if target in before.values():
+                    target=readlink_if_present(entry.path)
+                    if target is not None and target in before.values():
                         owned.add(target)
             return owned==set(before.values()) and snapshot()==before and self._current()
         except (OSError,ValueError,TypeError,IndexError,StopIteration):
@@ -4562,20 +4552,15 @@ class NativeWebIngressResources:
         for path,identity in self.socket_paths.items():
             if str(path) in live:
                 raise ValueError('web listener kernel path remains live')
-            try:
-                info=path.lstat()
-            except FileNotFoundError:
-                continue
-            if not stat.S_ISSOCK(info.st_mode) or (info.st_dev,info.st_ino)!=identity:
+            info=lstat_if_present(path)
+            if info is not None and (not stat.S_ISSOCK(info.st_mode) or (info.st_dev,info.st_ino)!=identity):
                 raise ValueError('web listener path replaced or still live')
         for path,identity in self.socket_paths.items():
-            try:
-                info=path.lstat()
-            except FileNotFoundError:
-                continue
-            if (info.st_dev,info.st_ino)!=identity or not stat.S_ISSOCK(info.st_mode):
-                raise ValueError('web listener changed before removal')
-            path.unlink()
+            info=lstat_if_present(path)
+            if info is not None:
+                if (info.st_dev,info.st_ino)!=identity or not stat.S_ISSOCK(info.st_mode):
+                    raise ValueError('web listener changed before removal')
+                path.unlink()
 
     def remove_material(self):
         """Caller must first prove no running or recoverable config uses it."""
@@ -5379,8 +5364,8 @@ class NativeWebIngressSourceBindings:
                 for conn in (record['ingress'],record['upstream']):
                     try:
                         conn.shutdown(socket.SHUT_RDWR)
-                    except OSError:
-                        pass
+                    except OSError as exc:
+                        _LOG.debug('Retired connection shutdown not confirmed; owner must close: %s',type(exc).__name__)
 
 
 def read_private_native_relay_inventory(scope,peer,*,inventory_password):
@@ -7373,11 +7358,8 @@ def render_nginx_conf(
         if sni_http_port == frontend_port or sni_http_port in routes.values():
             raise ValueError('service SNI internal port conflicts with a public listener')
         control_names = {host.lower()}
-        try:
-            ipaddress.ip_address(host)
-        except ValueError:
-            pass
-        else:
+        from frp_pki import is_ip_address
+        if is_ip_address(host):
             raise ValueError('shared-443 service SNI requires a DNS control hostname')
         if public_mcp:
             control_names.add(mcp_host.lower())

@@ -365,10 +365,9 @@ def _native_server_runtime(root,unit,parent_pid):
                 raise ControlError("Unsafe Server job state directory")
     jobroot=runtime/"server-jobs"
     try:info=jobroot.lstat()
-    except FileNotFoundError:pass
-    else:
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid!=0 or stat.S_IMODE(info.st_mode)!=0o700:
-            raise ControlError("Unsafe existing Server job state")
+    except FileNotFoundError:info=None
+    if info is not None and (not stat.S_ISDIR(info.st_mode) or info.st_uid!=0 or stat.S_IMODE(info.st_mode)!=0o700):
+        raise ControlError("Unsafe existing Server job state")
     watchdog=ParentOwnerWatchdog(unit,parent_pid)
     # A withdrawn/absent approval is valid but denies execution. Malformed
     # or foreign records must not be accepted at startup.

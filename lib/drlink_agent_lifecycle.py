@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import platform
 import time
@@ -671,8 +672,11 @@ class SharedPrivateRelaySession:
                         self.successor_stop_required=True
                         try:
                             self._stop_successor_child()
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            # Retain the consumed successor and report unresolved
+                            # cleanup; a subsequent tick may retry local stop only.
+                            logging.getLogger(__name__).warning(
+                                'Managed Relay successor stop unconfirmed: %s',type(exc).__name__)
         except LockTimeout:
             # Do not compete with a live writer, and never keep a child
             # running when a maintenance/synchronization boundary is busy.

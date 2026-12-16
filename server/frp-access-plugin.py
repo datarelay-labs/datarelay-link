@@ -1068,8 +1068,10 @@ class PrivateWebRelaySupervisor:
                 try:
                     os.killpg(group,0)
                 except ProcessLookupError:
-                    pass
+                    group_absent=True
                 else:
+                    group_absent=False
+                if not group_absent:
                     raise ValueError("private relay process group remains")
             server,thread=lane["server"],lane["thread"]
             if server is not None:
@@ -1134,11 +1136,12 @@ class PrivateWebRelaySupervisor:
             try:
                 os.killpg(group,0)
             except ProcessLookupError:
-                pass
+                group_absent=True
             except OSError:
-                return False
+                group_absent=False
             else:
-                return False
+                group_absent=False
+            if not group_absent:return False
         for scheduler in (getattr(self,"_ingress",None),getattr(self,"_draining_ingress",None)):
             if scheduler is not None and scheduler.owns_lease(lease["lease_id"]):
                 if not scheduler.reaped() or not scheduler.paths_absent():
@@ -1439,8 +1442,8 @@ class PrivateWebRelaySupervisor:
                                 and scheduler.connection_current(ingress,lease_id,listener,proxy_name)
                                 and frontend_peer.current()):
                             return True
-                    except (OSError,ValueError,KeyError,TypeError):
-                        pass
+                    except (OSError,ValueError,KeyError,TypeError) as exc:
+                        _LOG.debug('Current ingress proof unavailable: %s',type(exc).__name__)
                     # A proof may race the one-way admission fence. Retry
                     # only against the explicitly retained predecessor.
                     return (getattr(self,"_draining_ingress",None) is scheduler
@@ -1927,8 +1930,8 @@ class SharedRelayIngressScheduler:
                 if conn not in self._admitted:
                     try:
                         conn.shutdown(socket.SHUT_RDWR)
-                    except OSError:
-                        pass
+                    except OSError as exc:
+                        _LOG.debug('Drain socket shutdown unconfirmed; retain ownership until closed: %s',type(exc).__name__)
         return True
 
     def _drain_authority(self):
@@ -2018,8 +2021,8 @@ class SharedRelayIngressScheduler:
                 if identity[0]==lease_id:
                     try:
                         conn.shutdown(socket.SHUT_RDWR)
-                    except OSError:
-                        pass
+                    except OSError as exc:
+                        _LOG.debug('Fenced socket shutdown unconfirmed; retain until closed: %s',type(exc).__name__)
             return True
 
     def lease_connections_drained(self,lease_id):
@@ -2072,6 +2075,9 @@ class SharedRelayIngressScheduler:
                             conn,receipt=(owner.accept(item["route"],self) if owner is not None
                                           else self.peer.accept(listener,item["route"]))
                         except BlockingIOError:
+                            # No accepted socket was obtained. Re-enter the
+                            # bounded scheduler poll rather than dispatching.
+                            conn=None
                             continue
                         except (OSError,ValueError):
                             # An invalid peer is not a valid application
@@ -2125,9 +2131,9 @@ class SharedRelayIngressScheduler:
                 self.supervisor.relay_frontend_ingress(item["lease_id"],
                     listener=listener,proxy_name=item["route"]["proxy_name"],
                     frontend_peer=self.peer,mode=item["mode"],accepted=(conn,receipt),scheduler=self)
-        except (OSError,ValueError):
+        except (OSError,ValueError) as exc:
             # No raw fallback; reject this connection.
-            pass
+            _LOG.debug('Native ingress connection rejected: %s',type(exc).__name__)
         finally:
             conn.close()
             with self._lock:
@@ -2140,8 +2146,8 @@ class SharedRelayIngressScheduler:
             for conn in self._active:
                 try:
                     conn.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    _LOG.debug('Retired socket shutdown unconfirmed; retain until owner exits: %s',type(exc).__name__)
 
     def reaped(self):
         with self._lock:
@@ -2156,13 +2162,11 @@ class SharedRelayIngressScheduler:
         if any(not owner.absent() for owner in self.direct.values()):
             return False
         for _,path,_ in self._web_listeners.values():
+            from frp_control_locks import lstat_if_present
             try:
-                Path(path).lstat()
-            except FileNotFoundError:
-                continue
+                if lstat_if_present(path) is not None:return False
             except OSError:
                 return False
-            return False
         return True
 
 
@@ -2896,9 +2900,10 @@ class SharedRelayFrontendOwner:
                 if lane is not None:
                     del supervisor._lanes[lid]
                 released+=1
-            except (ValueError,OSError):
+            except (ValueError,OSError) as exc:
                 # An incomplete candidate teardown retains its ports, never
                 # restarts a child or retires an otherwise valid predecessor.
+                _LOG.debug('Replacement teardown retains quarantine: %s',type(exc).__name__)
                 continue
         return released
 
@@ -2937,9 +2942,10 @@ class SharedRelayFrontendOwner:
                 frontend.release_retired_web_relay_lease(supervisor._plane,supervisor._allocator,retired,
                     supervisor_absence=never_issued)
                 released+=1
-            except ValueError:
+            except ValueError as exc:
                 # The exact compare-and-release or port absence proof
                 # failed; retain the reservation without guessing.
+                _LOG.debug('Unissued reservation release deferred: %s',type(exc).__name__)
                 continue
         return released
 
@@ -3013,8 +3019,9 @@ class SharedRelayFrontendOwner:
                     frontend.release_retired_web_relay_lease(supervisor._plane,supervisor._allocator,
                         lease,supervisor_absence=absence)
                 released+=1
-            except ValueError:
+            except ValueError as exc:
                 # Exact process/callback/port/route absence still pending.
+                _LOG.debug('Retired lane release deferred: %s',type(exc).__name__)
                 continue
         return released
 
@@ -3441,7 +3448,7 @@ class SharedRelayFrontendOwner:
                     certificate_review=tls.review_retained_web_certificate_successor(plane,scope=scope,
                         revision=revision,candidate_revision=candidate_revision)
                 finally:
-                    plane.conn.execute('ROLLBACK')
+                    plane._rollback_open_transaction()
                 if certificate_review['prior']!=plan:
                     raise ValueError('certificate successor prior plan changed')
                 plan=certificate_review['successor']

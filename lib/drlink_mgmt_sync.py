@@ -2484,8 +2484,9 @@ def build_catalog_payload(plane, *, machine_id: Optional[str] = None) -> dict:
         for name in sorted(names.values(), key=str.casefold):
             try:
                 review = pending_web_destination_review(plane,machine_id,name)
-            except ControlPlaneError:
-                continue  # unresolved targets cannot be reviewed for reservation
+            except ControlPlaneError as exc:
+                _LOG.debug('Unresolved target excluded from reservation catalog: %s',type(exc).__name__)
+                continue
             destinations.append({"name":name,"review":review})
         payload["pendingWebDestinations"] = destinations
         payload["portPublicationEpochCAS"] = 1
@@ -3008,9 +3009,10 @@ def conflicting_remote_service_binding(plane, *, owner_id, name, destination, se
                 plane, destination=prior_destination,
                 owner_client_id=owner_id, service_name=service,
             )
-        except ControlPlaneError:
+        except ControlPlaneError as exc:
             # An invalid old dependency has no effective address. Do not
             # infer one from stale runtime fields or mutate that publication.
+            _LOG.debug('Prior publication dependency unavailable: %s',type(exc).__name__)
             continue
         if binding_key(prior_target) == wanted_binding:
             bindings.append(candidate)
@@ -3031,7 +3033,8 @@ def conflicting_remote_service_binding(plane, *, owner_id, name, destination, se
         try:
             prior_target = resolve_authoritative_remote_target(plane,destination=other,
                 owner_client_id=owner_id,service_name=service)
-        except ControlPlaneError:
+        except ControlPlaneError as exc:
+            _LOG.debug('Pending publication dependency unavailable: %s',type(exc).__name__)
             continue
         if binding_key(prior_target) == wanted_binding:
             return row["name"]
@@ -3623,8 +3626,9 @@ def server_report_agent_lifecycle(plane, auth: MgmtAuthContext, body: dict) -> d
                 # Existing explicit selected qualification only. Older
                 # Agents ignore the additive hint, no default activation.
                 result["web_relay_promotion_v4"]=True
-        except (OSError,ValueError,TypeError,KeyError):
-            pass  # optional Relay discovery must not suppress ordinary presence
+        except (OSError,ValueError,TypeError,KeyError) as exc:
+            # Optional discovery must not suppress ordinary presence.
+            _LOG.debug('Managed Relay discovery hint withheld: %s',type(exc).__name__)
     return result
 
 

@@ -65,9 +65,12 @@ def build(target, archive, offline):
         else:
             run("curl", "--fail", "--silent", "--show-error", "--location",
                 "--proto", "=https", "--proto-redir", "=https",
-                "--connect-timeout", "15", "--max-time", "180",
+                # A full pinned archive is ~49 MB; transient slow transfer
+                # is not an ABI failure. Bound both retries and total wall time.
+                "--connect-timeout", "15", "--max-time", "420",
+                "--retry", "2", "--retry-delay", "2", "--retry-max-time", "900",
                 f"https://ziglang.org/download/{zig_version}/{name}.tar.xz",
-                "-o", tarball)
+                "-o", tarball, timeout=1000)
         if digest(tarball) != expected:
             raise ValueError("Zig archive checksum mismatch")
         run("tar", "-xJf", tarball, "-C", work)

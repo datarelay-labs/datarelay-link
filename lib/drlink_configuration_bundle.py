@@ -1970,7 +1970,7 @@ def _apply_change_plan(
             for ch in ordered:
                 ch.apply_fn(plane)
         if not batch_results:
-            plane.conn.execute("ROLLBACK")
+            plane._rollback_open_transaction()
             return {
                 "status": "NO_CHANGE",
                 "revision": plan.base_revision,
@@ -1986,7 +1986,7 @@ def _apply_change_plan(
             )
         ]
         if not meaningful:
-            plane.conn.execute("ROLLBACK")
+            plane._rollback_open_transaction()
             plane._audit_bundle_attempt(plan, result="NO_CHANGE", result_revision=plan.base_revision)
             return {
                 "status": "NO_CHANGE",
@@ -2026,15 +2026,15 @@ def _apply_change_plan(
                 sort_keys=True,
             )[:2000],
         )
-        plane.conn.execute("COMMIT")
+        plane._commit_open_transaction()
     except ConfirmationRequired:
-        plane.conn.execute("ROLLBACK")
+        plane._rollback_open_transaction()
         raise
     except ConcurrencyError:
-        plane.conn.execute("ROLLBACK")
+        plane._rollback_open_transaction()
         raise
     except Exception:
-        plane.conn.execute("ROLLBACK")
+        plane._rollback_open_transaction()
         raise
     try:
         if clear_tls_intent:

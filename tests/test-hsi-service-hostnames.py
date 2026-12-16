@@ -250,6 +250,23 @@ class HsiServiceHostnames(unittest.TestCase):
             refresh.assert_called_once_with(self.tmp)
         self.assertFalse(self.plane._sni_refresh_retry.is_set())
 
+    def test_exact_filesystem_observation_does_not_hide_io_failure(self):
+        from frp_control_locks import lstat_if_present,readlink_if_present
+        from unittest.mock import patch
+        import errno,stat
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/"missing"
+            self.assertIsNone(lstat_if_present(path))
+            self.assertIsNone(readlink_if_present(path))
+            link=Path(directory)/"dangling"
+            link.symlink_to(path)
+            self.assertTrue(stat.S_ISLNK(lstat_if_present(link).st_mode))
+            self.assertEqual(readlink_if_present(link),str(path))
+            with patch.object(Path,"lstat",side_effect=PermissionError(errno.EACCES,"denied")):
+                with self.assertRaises(PermissionError):lstat_if_present(path)
+            with patch("os.readlink",side_effect=OSError(errno.EIO,"I/O fault")):
+                with self.assertRaises(OSError):readlink_if_present(link)
+
     def test_pending_reservation_uses_same_authorities_as_ingress_review(self):
         root=Path(self.tmp)
         cfg=root/"etc/drlink/config.json"
