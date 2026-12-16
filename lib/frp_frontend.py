@@ -357,7 +357,7 @@ def _legacy_service_sni_routes(plane):
     return result
 
 
-def existing_web_frontend_review(plane,cfg):
+def existing_web_frontend_review(plane,cfg,*,reserved_ports=()):
     """Non-secret exact existing route identities from the same DB snapshot."""
     root=Path(plane.root or '/')
     legacy=(_legacy_service_sni_routes(plane) if
@@ -365,7 +365,8 @@ def existing_web_frontend_review(plane,cfg):
     if any(_web_ingress_name(name)!=name for name in legacy):
         raise ValueError('invalid legacy SNI identity for public Web coexistence')
     return {'legacy_sni':legacy,'external_digest':external_ingress_plan(root,
-        frontend_port=int(cfg.get('frp_control_public_port') or 443),mcp_authority_reviewed=True,validate_material=False)['digest']}
+        reserved_ports=reserved_ports,frontend_port=int(cfg.get('frp_control_public_port') or 443),
+        mcp_authority_reviewed=True,validate_material=False)['digest']}
 
 
 
@@ -487,7 +488,7 @@ def review_port_web_migration(plane,owner_id,name,*,hostname="auto"):
     endpoint, exact selector and candidate hostname. No candidate reservation
     or policy mutation is implied by the review digest.
     """
-    from frp_control_locks import ExclusiveFileLock,registry_lock_path,LockTimeout
+    from frp_control_locks import ExclusiveFileLock,registry_lock_path,LockTimeout,acquire_lifecycle_lock
     from frp_server_config import load_config
     from drlink_control_db import ControlPlaneError
     from drlink_mgmt_sync import (_require_managed_host,pending_web_service_review,
@@ -496,7 +497,8 @@ def review_port_web_migration(plane,owner_id,name,*,hostname="auto"):
     from drlink_v24_runtime import remote_service_proxy_id
     from drlink_runtime_policy import expected_proxy_name,build_proxy_map
     from drlink_mcp_tls import select_remote_service_certificate,McpTlsError
-    from frp_infrastructure_ports import web_relay_port_pool,coerce_port
+    from frp_infrastructure_ports import (web_relay_port_pool,coerce_port,protected_listen_ports,
+        is_tcp_relay_port)
     root=Path(plane.root or "/").resolve()
     config_path=root/"etc/drlink/config.json"
     try:
@@ -506,7 +508,7 @@ def review_port_web_migration(plane,owner_id,name,*,hostname="auto"):
         registry=Path(cfg["registry_file"])
         if not registry.is_absolute() or root!=Path("/") and root not in registry.resolve().parents:
             raise ValueError("invalid authoritative registry path")
-        with ExclusiveFileLock(registry_lock_path(root,registry)):
+        with acquire_lifecycle_lock(root), ExclusiveFileLock(registry_lock_path(root,registry)):
             if load_config(config_path)!=cfg:
                 raise ValueError("Server configuration changed during migration review")
             state=json.loads(registry.read_text(encoding="utf-8"),object_pairs_hook=_unique_json)
@@ -530,6 +532,15 @@ def review_port_web_migration(plane,owner_id,name,*,hostname="auto"):
                         "AND name=? COLLATE NOCASE AND status='PENDING'",(owner_id,row["name"])).fetchone():
                     raise ValueError("pending managed request conflicts with migration")
                 port=row["public_port"]
+                # A matching SQL/registry row is not authority to replace a
+                # listener that now collides with the configured infrastructure.
+                protected=protected_listen_ports(cfg)
+                for key in ("allocator_public_port","frp_control_public_port"):
+                    endpoint_port=coerce_port(cfg.get(key))
+                    if endpoint_port is not None:
+                        protected.add(endpoint_port)
+                if port in protected or is_tcp_relay_port(port,cfg):
+                    raise ValueError("existing Port service conflicts with infrastructure or Fixed TCP pool")
                 claim=plane.conn.execute("SELECT client_id,service_id,service_name FROM port_reservations "
                     "WHERE public_port=? AND released=0",(port,)).fetchall()
                 if len(claim)!=1 or (claim[0]["client_id"],claim[0]["service_id"],
@@ -571,6 +582,10 @@ def review_port_web_migration(plane,owner_id,name,*,hostname="auto"):
                 mapped=build_proxy_map(plane).get(proxy)
                 if not mapped or mapped["published_id"]!=row["id"] or mapped["client_id"]!=owner_id:
                     raise ValueError("canonical policy proxy ownership unavailable")
+                def frontend_authority():
+                    return {"frontend":existing_web_frontend_review(plane,cfg,reserved_ports=(port,)),
+                            "reserved_hosts":sorted(web_ingress_reserved_hosts(plane,config=cfg))}
+                prior_frontend=frontend_authority()
                 assigned,host_intent=choose_web_publication_hostname(plane,owner_id,row["name"],
                     config=cfg,hostname=hostname)
                 app=service["application"]
@@ -595,7 +610,8 @@ def review_port_web_migration(plane,owner_id,name,*,hostname="auto"):
                     raise ValueError("Server epoch unavailable")
                 review={"schema_version":1,"state":"REVIEW_ONLY","activation":"NOT_ACTIVE",
                     "server_epoch":epoch[0],"revision":plane.current_revision(),
-                    "config_digest":_web_ingress_digest(cfg),"owner_id":owner_id,
+                    "config_digest":_web_ingress_digest(cfg),
+                    "frontend_digest":_web_ingress_digest(prior_frontend),"owner_id":owner_id,
                     "source":{"id":row["id"],"generation":row["row_version"],"name":row["name"],
                         "port":port,"hostname":row["public_hostname"],"enabled":bool(row["enabled"]),
                         "runtime_verified":bool(row["runtime_verified"]),"status":row["runtime_status"],
@@ -610,8 +626,8 @@ def review_port_web_migration(plane,owner_id,name,*,hostname="auto"):
                     "selector":{"service":pending_web_service_review(service),
                         "destination":pending_web_destination_review(plane,owner_id,row["destination_name"],resolved=target)},
                     "blockers":blockers+["REPLACEMENT_RUNTIME_AND_CUTOVER_NOT_QUALIFIED"]}
-                if load_config(config_path)!=cfg:
-                    raise ValueError("Server configuration changed during migration review")
+                if load_config(config_path)!=cfg or frontend_authority()!=prior_frontend:
+                    raise ValueError("Server configuration or frontend authority changed during migration review")
                 review["digest"]=_web_ingress_digest(review)
                 return review
             finally:

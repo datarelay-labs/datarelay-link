@@ -196,6 +196,55 @@ class HsiServiceHostnames(unittest.TestCase):
         self.assertEqual(self.plane.current_revision(),revision)
         self.assertEqual(policy.build_proxy_map(self.plane),mapping)
         self.assertEqual(dict(self.plane.conn.execute("SELECT * FROM published_services WHERE id=?",(row["id"],)).fetchone()),dict(row))
+        # The existing public frontend is part of replacement authority, even
+        # when a new external vhost does not collide with the candidate FQDN.
+        external=root/"etc/drlink/frontend-external-vhosts.json"
+        external.write_text(json.dumps({"schema_version":1,"vhosts":[{
+            "hostname":"unrelated.example.com","certificate":"/fixture/cert.pem",
+            "private_key":"/fixture/key.pem","backend_port":18555}]}))
+        external.chmod(0o600)
+        with self.assertRaisesRegex(ValueError,"stale"):
+            frp_frontend.assert_port_web_migration_review_current(self.plane,review)
+        updated=frp_frontend.review_port_web_migration(self.plane,OWNER_A,"portal")
+        self.assertEqual(updated["candidate"],review["candidate"])
+        self.assertNotEqual(updated["digest"],review["digest"])
+        # An external route that already depends on the old Port cannot be
+        # silently removed by a later migration cutover.
+        external_doc=json.loads(external.read_text())
+        external_doc["vhosts"][0]["backend_port"]=row["public_port"]
+        external.write_text(json.dumps(external_doc))
+        with self.assertRaisesRegex(ControlPlaneError,"backend port conflicts"):
+            frp_frontend.review_port_web_migration(self.plane,OWNER_A,"portal")
+        external.unlink()
+        self.assertEqual(frp_frontend.assert_port_web_migration_review_current(self.plane,review),review)
+        # Independent frontend intent can change even while the SQL snapshot
+        # is stable. Reject rather than produce a mixed-generation review.
+        observe=frp_frontend.existing_web_frontend_review
+        observations=[]
+        def changed_frontend(*args,**kwargs):
+            result=observe(*args,**kwargs)
+            observations.append(result)
+            if len(observations)==1:
+                external_doc["vhosts"][0]["backend_port"]=18555
+                external.write_text(json.dumps(external_doc))
+                external.chmod(0o600)
+            return result
+        with mock.patch.object(frp_frontend,"existing_web_frontend_review",side_effect=changed_frontend):
+            with self.assertRaisesRegex(ControlPlaneError,"frontend authority changed"):
+                frp_frontend.review_port_web_migration(self.plane,OWNER_A,"portal")
+        external.unlink()
+        # A canonical port row is insufficient if the configured infrastructure
+        # now owns that same port. Keep both DB and registry untouched.
+        original_config=cfg.read_bytes()
+        config=json.loads(original_config)
+        config["egress_listen_port"]=row["public_port"]
+        cfg.write_text(json.dumps(config))
+        with self.assertRaisesRegex(ControlPlaneError,"infrastructure"):
+            frp_frontend.review_port_web_migration(self.plane,OWNER_A,"portal")
+        cfg.write_bytes(original_config)
+        self.assertEqual(registry.read_bytes(),before)
+        self.assertEqual(self.plane.current_revision(),revision)
+        self.assertEqual(policy.build_proxy_map(self.plane),mapping)
         # A different publication can take the proposed name: the review is
         # not a reservation. Cutover must re-review, never reuse stale intent.
         self.plane.reserve_pending_web_publication(OWNER_B,"other",destination="this-host",
