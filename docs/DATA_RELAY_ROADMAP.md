@@ -11,7 +11,7 @@
 | Work package | Outcome / gate | Status |
 |---|---|---|
 | UEI-1 | Selected existing privileged owner + account-scoped native launcher, Linux containment/watchdog evidence; pre-implementation target docs synchronized, actual generated/runtime interfaces follow implementation | DESIGN_BASELINE_READY |
-| UEI-2 | Common account/grant contract and account-scoped file worker foundation implemented; signed claim/dispatch, local configuration persistence, Command/Job, CLI/Wizard/Bundle/discovery and generated surface integration pending | IN_PROGRESS |
+| UEI-2 | Common account/grant and worker foundation, protected Agent approval persistence, authenticated profile negotiation and sticky legacy-claim fence implemented; account-bound queued grant/dispatch, shared native Command/Job lifecycle and CLI/Wizard/Bundle/discovery/generated surfaces pending | IN_PROGRESS |
 | UEI-3 | Native descendant containment, local expiry/revocation, account lifecycle, durable job recovery, upgrade/rollback/restore security floor | PENDING |
 | UEI-4 | One integrated audit/freeze, exact-HEAD CI, native OS/VM qualification, existing full real/user E2E, performance and final doc/surface parity | PENDING |
 

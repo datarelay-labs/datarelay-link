@@ -33,7 +33,8 @@ class AgentPayloadHelperClosureTest(unittest.TestCase):
 
     def test_private_relay_runtime_import_is_in_install_and_lineage_manifest(self):
         from drlink_agent_payload import AGENT_CRITICAL_LINEAGE_FILES
-        for name in ('frp_frontend.py','drlink_frpc_supervisor.py','drlink_mgmt_sync.py'):
+        for name in ('frp_frontend.py','drlink_frpc_supervisor.py','drlink_mgmt_sync.py',
+                     'drlink_ai_agent.py','drlink_mcp_full_control.py'):
             self.assertIn(name,AGENT_LIB_FILES)
             self.assertIn(name,AGENT_CRITICAL_LINEAGE_FILES)
 

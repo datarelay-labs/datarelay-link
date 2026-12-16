@@ -487,6 +487,7 @@ class AgentLoop:
         self.base_url = (base_url or "").rstrip("/")
         self.token = token or ""
         self.agent_root = agent_root
+        self._account_bound_execution = False
         self.stop_event = stop_event or threading.Event()
         if not self.token and not self.agent_root:
             raise ValueError("AgentLoop requires bearer token or agent_root")
@@ -497,10 +498,39 @@ class AgentLoop:
         if self.agent_root:
             import drlink_mgmt_sync as mgmt
 
+            import drlink_v24_runtime as runtime
+            # During source integration, an existing unconverted Agent keeps
+            # its historical contract. The UEI migration gate will require the
+            # new protocol globally before an integrated release. Presence of
+            # the explicit approval field (even null) selects UEI irreversibly
+            # for this process; it cannot fall back on a failed negotiation.
+            state = runtime.load_client_state(self.agent_root, strict=True)
+            if 'execution_identity' in state:
+                self._account_bound_execution = True
+            if not self._account_bound_execution:
+                payload = mgmt.claim_ai_jobs_on_server(root=self.agent_root,limit=4,wait_ms=self.wait_ms)
+                return list(payload.get('jobs') or [])
+            try:
+                profile = runtime.load_approved_agent_execution(self.agent_root)
+                if profile is not None:
+                    import drlink_mcp_full_control as full
+                    for name in profile['accounts']:
+                        full.approved_execution_account(profile,name)
+            except (ControlPlaneError, OSError, ValueError, RuntimeError):
+                profile = None
+            except Exception:
+                # No OS/provider, payload or account-resolution failure may
+                # cause legacy service-account execution.
+                profile = None
             payload = mgmt.claim_ai_jobs_on_server(
-                root=self.agent_root, limit=4, wait_ms=self.wait_ms
+                root=self.agent_root, limit=4, wait_ms=self.wait_ms,
+                execution={'version':1,'profile':profile},
             )
-            return list(payload.get("jobs") or [])
+            # Defense at the execution boundary: only empty readiness receipts
+            # are admitted until account-bound native dispatch is implemented.
+            if payload.get('execution') != {'version':1,'state':'not_ready'} or payload.get('jobs') != []:
+                raise ControlPlaneError('Account-bound execution is not ready')
+            return []
         body = {"limit": 4}
         timeout = 10
         if self.wait_ms:
@@ -595,6 +625,8 @@ class AgentLoop:
 
     def run_once(self) -> int:
         jobs = self._claim()
+        if self._account_bound_execution and jobs:
+            raise ControlPlaneError('Account-bound native dispatch is not ready')
         for job in jobs:
             job_id = job.get("id")
             claim_token = job.get("claim_token")

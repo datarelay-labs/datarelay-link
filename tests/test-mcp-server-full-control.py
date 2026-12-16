@@ -64,6 +64,40 @@ class FullControlRuntimeTests(unittest.TestCase):
         self.assertEqual(result["state"], "completed", result)
         return result
 
+    @unittest.skipUnless(sys.platform.startswith('linux') and os.geteuid()==0,
+                         'UEI protected native Agent state requires local root fixture')
+    def test_uei_protected_agent_approval_persistence(self):
+        import copy
+        import drlink_v24_runtime as runtime
+        from drlink_control_db import ControlPlaneError
+        path=self.root/'etc/frp/client-state.json'
+        path.parent.mkdir(parents=True)
+        initial={'machine_id':'fixture-machine','services':{'existing':{'value':1}},'schema_version':1}
+        path.write_text(json.dumps(initial));path.chmod(0o600)
+        self.assertIsNone(runtime.load_approved_agent_execution(str(self.root)))
+        spec={'administrative':True,'roots':[str(self.root)],'cwd':str(self.root)}
+        profile=full.approve_execution_profile(self.account.pw_name,{self.account.pw_name:spec})
+        runtime.persist_approved_agent_execution(str(self.root),profile,expected_generation=None)
+        self.assertEqual(runtime.load_approved_agent_execution(str(self.root)),profile)
+        self.assertEqual(json.loads(path.read_text())['services'],initial['services'])
+        self.assertEqual(path.stat().st_mode & 0o777,0o600)
+        with self.assertRaisesRegex(ControlPlaneError,'changed'):
+            runtime.persist_approved_agent_execution(str(self.root),None,expected_generation=None)
+        changed=copy.deepcopy(profile);changed['accounts'][self.account.pw_name]['roots']=['/']
+        with self.assertRaisesRegex(ControlPlaneError,'new generation'):
+            runtime.persist_approved_agent_execution(str(self.root),changed,expected_generation=profile['generation'])
+        state=json.loads(path.read_text());state['machine_id']='different';path.write_text(json.dumps(state))
+        with self.assertRaisesRegex(ControlPlaneError,'different Agent'):
+            runtime.load_approved_agent_execution(str(self.root))
+        state['machine_id']='fixture-machine';path.write_text(json.dumps(state));path.chmod(0o644)
+        with self.assertRaisesRegex(ControlPlaneError,'ownership or mode'):
+            runtime.load_approved_agent_execution(str(self.root))
+        path.chmod(0o600)
+        runtime.persist_approved_agent_execution(str(self.root),None,expected_generation=profile['generation'])
+        self.assertIsNone(runtime.load_approved_agent_execution(str(self.root)))
+        self.assertIn('execution_identity',json.loads(path.read_text()))
+        self.assertEqual(json.loads(path.read_text())['services'],initial['services'])
+
     @unittest.skipUnless(sys.platform.startswith('linux'), 'UEI local Linux identity evidence')
     def test_uei_approved_identity_reuses_file_worker_and_fences_drift(self):
         import copy
