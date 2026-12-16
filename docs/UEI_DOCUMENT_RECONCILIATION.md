@@ -1034,3 +1034,41 @@ No live service/account/permission changes. WP2 is source reconciliation
 and exact-candidate audit/build/CI, WP3 measured performance/tuning,
 WP4 native installed/user acceptance. Required test-discovered defects
 remain in scope; no release or production approval.
+
+## WP2 integration inventory — 2026-12-17
+
+Freeze source input b9abde46d58e66f5462cb91db448b80a060da080 for
+development native package builds, not release or installed qualification.
+GitHub main 93224ea7 and #337 13325be5 are ancestors. #349 remote
+3a8e0bb6 and follow-up local 2e7207f7 were imported in 571c08d8;
+128/128 admitted implementation paths byte-equal to the latter at import.
+#355 85fa8fa0 and local follow-up 83d966b8 imported in 5a024476;
+9/12 implementation paths identical at import, three shared files evolved
+with previously integrated code. #360 98a44232 source reconciled by
+9905d784 and later Web/Relay lifecycle work; 7 implementation paths present,
+one equal and six evolved at import. Its derived packages are intentionally
+not reused. Current tree comparison sj_762ddada9ffc5a646375b249a01070ae:
+NRA 177 non-derived inventory paths, 103 equal/74 evolved/0 missing;
+profile 13, 9 equal/4 evolved/0 missing; ingress 12, 1 equal/11 evolved/
+0 missing. These are inventory and lineage checks, not a semantic equivalence
+or test PASS for changed paths. Existing full suite includes the affected
+frontend, restore, native signed execution and installer rollback tests.
+Preserve other draft PRs; no blind merge of older snapshots. Remaining
+cross-component audit and exact artifact/installed qualification mandatory.
+
+Reconciled stale implementation status in CLI Master, CLI Information
+Architecture, CLI Reference, Product Master, ConfigurationBundle and AI
+Access contract. Historical checkpoints above remain historical.
+Native package inputs differ from stored provenance 7d7bc1ac. Build
+the three supported target packages with the pinned native workflow;
+no reuse of stale binaries. Source push verified at b9abde46; actual
+native-assets-only workflow 49921374716 started, no final outcome yet.
+
+Local pinned Linux x86 development build sj_0dc9a6304acbb051f1169cfa7a399b75:
+Egress and MCP runtime release compilation completed (66s and 18.36s);
+whole command timed out at the 180s tool deadline (exit -9) while MCP Server
+dependencies compiled. No complete native assets published. Do not restart
+the redundant local build; use existing target-native CI run 49921374716
+for verified artifacts, subject to actual job and provenance checks.
+Remote source HEAD confirmed exactly b9abde46 (sj_fb1c55c0f94fcb029aa33e8fb80d1e1a).
+The documentation-only follow-up does not modify native build inputs.
