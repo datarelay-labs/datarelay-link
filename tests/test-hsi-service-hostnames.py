@@ -2496,6 +2496,148 @@ class HsiServiceHostnames(unittest.TestCase):
                 self.assertFalse(successor.material_dir.exists())
                 self.assertFalse(Path(first["material_dir"]).exists())
 
+    @unittest.skipUnless(sys.platform=="linux","native applied pair recovery")
+    def test_applied_web_pair_preserves_both_snapshots_through_interrupted_recovery(self):
+        import base64
+        import hashlib
+        import socket
+        from copy import deepcopy
+        tls=drlink_mcp_tls
+        root=Path(self.tmp).resolve()
+        path=root/"etc/drlink/frontend.conf"
+        directory=root/"sockets"
+        directory.mkdir(mode=0o700)
+        def sha(raw):
+            return hashlib.sha256(raw).hexdigest()
+        def encoded(raw):
+            return base64.b64encode(raw).decode()
+        def identity(p):
+            info=Path(p).lstat()
+            return [info.st_dev,info.st_ino]
+        review={"lease_id":"c"*32,"owner_id":"a"*32,"server_epoch":"epoch"}
+        control=tls._PRIVATE_RELAY_FRONTEND_MARKER+tls._relay_frontend_review_digest([review]).encode()+b"\n"
+        prior=control+b"prior"
+        web={"schema_version":1,"plan_digest":"b"*64,"server_epoch":"epoch",
+             "http_port":18480,"ipv6":False,"socket_generation":"a"*32,"routes":[
+                 {"publication_id":"pub","hostname":"portal.example.com","owner_id":"a"*32,
+                  "proxy_name":"proxy","generation":1,"selector_digest":"d"*64,
+                  "relay_port":18001,"lease_id":"c"*32,"public_scheme":"http",
+                  "application":"http","tls_mode":None,"certificate":None,
+                  "origin_tls_name":None,"origin_trust_sha256":None}]}
+        next_web=dict(web,socket_generation="b"*32)
+        def marked(w):
+            return tls._PRIVATE_WEB_FRONTEND_MARKER+tls._web_frontend_review_digest(w).encode()+b"\n"+control
+        active,candidate=marked(web),marked(next_web)
+        def resource(w,previous,current,listener):
+            generation=w["socket_generation"]
+            material=root/("shared-web-"+generation)
+            material.mkdir(mode=0o700)
+            listener_path=frp_frontend.native_ingress_socket_path(directory,{"publication_id":"pub"},
+                socket_generation=generation)
+            listener.bind(listener_path)
+            listener.listen(1)
+            return dict(schema_version=1,transaction_id=generation,socket_generation=generation,
+                plan_digest=w["plan_digest"],prior_sha256=sha(previous),
+                candidate_sha256=sha(current),phase="STAGED",directory=str(directory),
+                directory_identity=identity(directory),material_dir=str(material),
+                material_identity=identity(material),worker_uid=os.geteuid(),
+                files={},sockets={listener_path:identity(listener_path)},pending=None)
+        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as old, \
+                socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as new:
+            path.write_bytes(active)
+            first=resource(web,prior,active,old)
+            first_digest=tls._store_web_resource_record(root,first,previous_digest=None)
+            first=tls._read_web_resource_record(root)
+            journal=dict(schema_version=3,previous=encoded(prior),candidate=encoded(active),
+                previous_sha256=sha(prior),candidate_sha256=sha(active),
+                previous_reviews=[review],current_reviews=[review],
+                previous_web_review=None,current_web_review=web,retired_web_reviews=[],
+                resource_record=first,resource_phase="ACTIVE",termination_identity=None)
+            tls._store_private_relay_frontend_journal(root,journal)
+            second=resource(next_web,active,candidate,new)
+            tls._store_web_resource_record(root,second,previous_digest=None,predecessor_digest=first_digest)
+            second=tls._read_web_resource_record(root,"b"*32)
+            pair=tls._read_web_resource_inventory(root)
+            applied=dict(schema_version=3,previous=encoded(active),candidate=encoded(candidate),
+                previous_sha256=sha(active),candidate_sha256=sha(candidate),
+                previous_reviews=[review],current_reviews=[review],
+                previous_web_review=web,current_web_review=next_web,retired_web_reviews=[],
+                resource_record=second,resource_phase="APPLYING",termination_identity=None,
+                web_predecessor={"resource_record":first,"review":web,
+                                 "termination_identity":None,"reaped":False})
+            tls._store_private_relay_frontend_journal(root,applied)
+            decoded=tls._read_private_relay_frontend_journal(root)
+            self.assertEqual(tls._recovery_web_resource_pair(root,decoded,pair,active),(second,None))
+            self.assertEqual(tls._recovery_web_resource_pair(root,decoded,pair,candidate),(second,None))
+            with self.assertRaises(ValueError):
+                tls._discard_unpublished_web_candidate(root,second,active)
+            for observed in (active,candidate):
+                retirement=tls._plan_installed_reboot_web_retirement(observed,b"clean",decoded,second)
+                self.assertEqual(retirement["web_predecessor"],applied["web_predecessor"])
+                self.assertEqual(retirement["resource_record"],second)
+                self.assertEqual(retirement["retired_web_reviews"],tls._retired_web_reviews(web,next_web))
+            altered=deepcopy(applied)
+            altered["web_predecessor"]["reaped"]=True
+            altered["resource_phase"]="ACTIVE"
+            tls._store_private_relay_frontend_journal(root,altered)
+            with self.assertRaisesRegex(ValueError,"binding mismatch"):
+                tls._read_private_relay_frontend_journal(root)
+            applied["resource_phase"]="ACTIVE"
+            tls._store_private_relay_frontend_journal(root,applied)
+            path.write_bytes(candidate)
+            class RecoveryGeneration(tls.NativeRelayFrontendGeneration):
+                def reload_exact(self):
+                    self.reload_pending=True
+                def _workers(self):
+                    return {(42,"123")}
+                def verify_exact(self,expected):
+                    if sha(self.path.read_bytes())!=expected["config_sha256"]:
+                        return False
+                    self.reload_pending=False
+                    self.verified_generation=(expected["config_sha256"],frozenset(self._workers()))
+                    self.proofs.append(expected)
+                    return True
+            generation=object.__new__(RecoveryGeneration)
+            generation.base=root
+            generation.path=path
+            generation._initialize_generation_state(mock.Mock(),1)
+            generation.proofs=[]
+            args=dict(quarantine=mock.Mock(return_value=True),reload_exact=generation.reload_exact,
+                      verify_exact=generation.verify_exact)
+            with mock.patch.object(tls,"_render_current_frontend_config",return_value=("clean",443)), \
+                    mock.patch.object(tls,"_validate_frontend_candidate"):
+                with self.assertRaisesRegex(ValueError,"kernel listener still live"):
+                    tls.recover_private_relay_frontend(root,**args)
+                self.assertEqual(tls._read_web_resource_inventory(root),pair)
+                self.assertEqual(path.read_bytes(),b"clean")
+                retained=tls._read_private_relay_frontend_journal(root)
+                self.assertEqual(retained["resource_phase"],"RETIRING")
+                self.assertEqual(retained["web_predecessor"]["resource_record"],first)
+                # Recover after only the successor's listener is gone.
+                # The prior live listener still forbids ledger clearance.
+                new.close()
+                with self.assertRaisesRegex(ValueError,"kernel listener still live"):
+                    tls.recover_private_relay_frontend(root,**args)
+                self.assertEqual(tls._read_web_resource_inventory(root),pair)
+                self.assertFalse(Path(second["material_dir"]).exists())
+                self.assertTrue(Path(first["material_dir"]).exists())
+                old.close()
+                # Interrupt after the atomic pair ledger CAS; journal
+                # alone remains sufficient to retry exact retirement.
+                with mock.patch.object(tls,"_clear_private_relay_frontend_journal",
+                                       side_effect=SystemExit(137)):
+                    with self.assertRaises(SystemExit):
+                        tls.recover_private_relay_frontend(root,**args)
+                self.assertEqual(tls._read_web_resource_inventory(root),{})
+                self.assertIsNotNone(tls._read_private_relay_frontend_journal(root))
+                result=tls.recover_private_relay_frontend(root,**args)
+            self.assertEqual(result["activation"],"NOT_ACTIVE")
+            self.assertIsNone(tls._read_private_relay_frontend_journal(root))
+            self.assertEqual(tls._read_web_resource_inventory(root),{})
+            self.assertFalse(Path(first["material_dir"]).exists())
+            self.assertFalse(Path(second["material_dir"]).exists())
+            self.assertEqual(generation.proofs[-1]["retired_web_reviews"],tls._retired_web_reviews(web,next_web))
+
     @unittest.skipUnless(sys.platform=="linux","Linux generation socket namespace")
     def test_same_publication_can_own_distinct_generation_socket_paths(self):
         import socket

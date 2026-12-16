@@ -3048,6 +3048,17 @@ def _discard_unpublished_web_candidate(base,record,observed,*,installed_generati
 
 def _recovery_web_resource_pair(base,journal,inventory,observed):
     """Select a journal-owned predecessor and at most one unpublished stage."""
+    if journal is not None and 'web_predecessor' in journal:
+        current=journal['resource_record']
+        previous=journal['web_predecessor']['resource_record']
+        records={current['transaction_id']:current,previous['transaction_id']:previous}
+        if (observed in (journal['previous'],journal['candidate'])
+                and all(records.get(k)==v for k,v in inventory.items())):
+            # This pair may have been published: neither resource may
+            # be discarded using an unpublished-candidate proof.
+            return inventory.get(current['transaction_id']),None
+        if not journal['web_predecessor']['reaped'] or journal['resource_phase']!='ACTIVE':
+            raise ValueError('applied Web predecessor recovery evidence changed')
     if len(inventory)<=1:
         return next(iter(inventory.values()),None),None
     if (journal is None or journal['schema_version']!=3
@@ -3322,6 +3333,60 @@ def _validate_web_worker_overlap(record):
     return receipt
 
 
+def _web_resource_review_matches(snapshot,web):
+    from frp_frontend import native_ingress_socket_path
+    return (web is not None and web['plan_digest']==snapshot['plan_digest']
+            and web.get('socket_generation')==snapshot.get('socket_generation')
+            and set(snapshot['sockets'])=={native_ingress_socket_path(snapshot['directory'],r,
+                socket_generation=web.get('socket_generation')) for r in web['routes']})
+
+
+def _validate_web_termination_receipt(web,identity,*,required):
+    needs=any(r['tls_mode']=='server' for r in web['routes'])
+    if (identity is None and needs and required or identity is not None and (
+            not needs or not isinstance(identity,list) or len(identity)!=2
+            or any(type(v) is not int or v<0 for v in identity))):
+        raise ValueError('invalid web termination socket receipt')
+
+
+def _validate_web_journal_predecessor(base,record,snapshot):
+    """Bind a published predecessor independently of its successor."""
+    prior=record['web_predecessor']
+    if (not isinstance(prior,dict) or set(prior)!={
+            'resource_record','review','termination_identity','reaped'}
+            or type(prior['reaped']) is not bool):
+        raise ValueError('invalid Web predecessor journal receipt')
+    old=_validate_web_resource_record(base,prior['resource_record'])
+    web=prior['review']
+    _web_frontend_review_digest(web)
+    if (old['phase']!='STAGED' or old['pending'] is not None
+            or not _web_resource_review_matches(old,web)
+            or old['candidate_sha256']!=snapshot['prior_sha256']
+            or old['transaction_id']==snapshot['transaction_id']):
+        raise ValueError('invalid Web predecessor journal binding')
+    _validate_web_resource_inventory(base,{old['transaction_id']:old,
+                                            snapshot['transaction_id']:snapshot})
+    _validate_web_termination_receipt(web,prior['termination_identity'],required=True)
+    actual=_read_web_resource_record(base,old['transaction_id'])
+    phase=record['resource_phase']
+    if (actual is not None and actual!=old
+            or actual is None and not prior['reaped'] and phase!='RETIRING'
+            or prior['reaped'] and not _web_resource_paths_absent(old)):
+        raise ValueError('Web predecessor durable resource binding mismatch')
+    if phase in ('APPLYING','ACTIVE'):
+        current=record['current_web_review']
+        if (record['previous_web_review']!=web or record['previous_sha256']!=old['candidate_sha256']
+                or not record['previous_reviews'] or record['previous_reviews']!=record['current_reviews']
+                or current is None or current.get('socket_generation')==web.get('socket_generation')
+                or {k:v for k,v in current.items() if k!='socket_generation'}!={
+                    k:v for k,v in web.items() if k!='socket_generation'}
+                or record['retired_web_reviews'] or phase=='APPLYING' and prior['reaped']):
+            raise ValueError('Web successor changed predecessor scope')
+    elif phase!='RETIRING' or web not in record['retired_web_reviews']:
+        raise ValueError('Web predecessor retirement review missing')
+    return prior
+
+
 def _read_private_relay_frontend_journal(base):
     import base64
     from frp_frontend import _unique_json
@@ -3349,6 +3414,8 @@ def _read_private_relay_frontend_journal(base):
         fields|={'resource_record','resource_phase','termination_identity'}
         if 'worker_predecessor' in record:
             fields.add('worker_predecessor')
+        if 'web_predecessor' in record:
+            fields.add('web_predecessor')
     if version not in (1,2,3) or set(record)!=fields:
         raise ValueError('invalid private relay frontend recovery journal')
     if 'worker_predecessor' in record:
@@ -3362,36 +3429,35 @@ def _read_private_relay_frontend_journal(base):
                     or (resources!=snapshot and not (
                         resources is None and record['resource_phase']=='RETIRING'))):
                 raise ValueError('web journal durable resource binding mismatch')
+            predecessor=(_validate_web_journal_predecessor(base,record,snapshot)
+                         if 'web_predecessor' in record else None)
             if record['resource_phase'] in ('APPLYING','ACTIVE'):
                 web=record['current_web_review']
-                if (web is None or snapshot['plan_digest']!=web['plan_digest']
+                if (not _web_resource_review_matches(snapshot,web)
                         or snapshot['prior_sha256']!=record['previous_sha256']
-                        or snapshot['candidate_sha256']!=record['candidate_sha256']):
+                        or snapshot['candidate_sha256']!=record['candidate_sha256']
+                        or (record['previous_web_review'] is not None)!=(predecessor is not None)):
                     raise ValueError('web journal initial generation mismatch')
             else:
                 if (record['current_web_review'] is not None
-                        or not any(w['plan_digest']==snapshot['plan_digest']
+                        or not any(_web_resource_review_matches(snapshot,w)
                                    for w in record['retired_web_reviews'])):
                     raise ValueError('web journal retirement identity mismatch')
-            from frp_frontend import native_ingress_socket_path
-            matching=[w for w in (record['previous_web_review'],record['current_web_review'],
-                                  *record['retired_web_reviews'])
-                      if w is not None and w['plan_digest']==snapshot['plan_digest']]
-            if not matching or any(w.get('socket_generation')!=snapshot.get('socket_generation')
-                    or set(snapshot['sockets'])!={native_ingress_socket_path(snapshot['directory'],r,
-                        socket_generation=w.get('socket_generation')) for r in w['routes']}
-                    for w in matching):
+            all_reviews=[w for w in (record['previous_web_review'],record['current_web_review'],
+                                      *record['retired_web_reviews']) if w is not None]
+            matching=[w for w in all_reviews if _web_resource_review_matches(snapshot,w)]
+            if (not matching or any(
+                    not _web_resource_review_matches(snapshot,w)
+                    and not (predecessor is not None and w==predecessor['review'])
+                    for w in all_reviews if predecessor is not None
+                    or w['plan_digest']==snapshot['plan_digest'])):
                 raise ValueError('web journal resource route set mismatch')
             termination=record['termination_identity']
-            if record['resource_phase']=='ACTIVE' and (
-                    record['previous_web_review'] is not None or record['retired_web_reviews']
-                    or (any(r['tls_mode']=='server' for r in record['current_web_review']['routes'])
-                        and termination is None)):
+            if record['resource_phase']=='ACTIVE' and record['retired_web_reviews']:
                 raise ValueError('active web journal lacks exact generation receipt')
-            if termination is not None and (not any(r['tls_mode']=='server'
-                    for w in matching for r in w['routes']) or not isinstance(termination,list)
-                    or len(termination)!=2 or any(type(v) is not int or v<0 for v in termination)):
-                raise ValueError('invalid web termination socket receipt')
+            for web in matching:
+                _validate_web_termination_receipt(web,termination,
+                    required=record['resource_phase']=='ACTIVE')
         elif (resources:=_read_web_resource_record(base)) is not None:
             web=record['current_web_review']
             if (resources['phase']!='STAGED' or resources['pending'] is not None
@@ -4475,7 +4541,8 @@ def _retired_web_routes_absent(generation,expected,management,port,*,deadline=No
                     or expected!=_expected_relay_generation(record['candidate'],
                         record['current_reviews'],retired_web=record['retired_web_reviews'])):
                 return False
-            _require_installed_web_transaction(generation,record,_read_web_resource_record(generation.base))
+            _require_installed_web_transaction(generation,record,_read_web_resource_record(
+                generation.base,record['resource_record']['transaction_id']))
             directory,uid,identity=generation._source_topology()
             if port!=generation.verify_routes.management_contract.port:
                 return False
@@ -5322,16 +5389,30 @@ def _retire_bound_web_resources(base,record,target,generation,reviews):
             or generation.verify_exact(_expected_relay_generation(target,reviews)) is not True):
         raise ValueError('clean native generation retirement unconfirmed')
     resources=record['resource_record']
+    inventory=_read_web_resource_inventory(base)
     if base==Path('/'):
-        _require_installed_web_transaction(generation,record,_read_web_resource_record(base))
-    if _read_web_resource_record(base) not in (None,resources):
+        _require_installed_web_transaction(generation,record,inventory.get(resources['transaction_id']))
+    snapshots={resources['transaction_id']:(resources,record['termination_identity'])}
+    if 'web_predecessor' in record:
+        prior=record['web_predecessor']
+        old=prior['resource_record']
+        snapshots[old['transaction_id']]=(old,prior['termination_identity'])
+    if any(k not in snapshots or snapshots[k][0]!=v for k,v in inventory.items()):
         raise ValueError('retired resource record changed')
-    if base==Path('/') and _installed_retiring_web_resources(generation,record):
-        # Reboot evidence is absence, not ownership of the new directory.
-        # No filesystem cleanup is needed or permitted on this path.
+    for snapshot,termination in snapshots.values():
+        if base==Path('/') and _installed_reboot_resources_absent(snapshot):
+            # Prior-boot absence never authorizes deletion.
+            if generation.path.read_bytes()!=target:
+                raise ValueError('frontend changed during reboot retirement')
+            continue
+        _remove_bound_web_snapshot(base,snapshot,termination,target)
         if generation.path.read_bytes()!=target:
-            raise ValueError('frontend changed during reboot retirement')
-        return
+            raise ValueError('frontend changed during resource retirement')
+
+
+def _remove_bound_web_snapshot(base,resources,termination_identity,target):
+    """Remove only the exact retired snapshot; caller owns lifecycle."""
+    from frp_control_locks import fsync_dir
     directory=Path(resources['directory'])
     info=directory.lstat()
     if (directory.resolve(strict=True)!=directory or not stat.S_ISDIR(info.st_mode)
@@ -5350,15 +5431,14 @@ def _retire_bound_web_resources(base,record,target,generation,reviews):
     except FileNotFoundError:
         pass
     else:
-        if (record['termination_identity']!=[info.st_dev,info.st_ino]
+        if (termination_identity!=[info.st_dev,info.st_ino]
                 or not stat.S_ISSOCK(info.st_mode) or path.resolve(strict=True)!=path):
             raise ValueError('unreceipted or replaced web termination socket')
         path.unlink()
         if not fsync_dir(directory):
             raise OSError('web termination retirement durability unavailable')
     _remove_retired_web_resources(base,resources,target)
-    if generation.path.read_bytes()!=target:
-        raise ValueError('frontend changed during resource retirement')
+
 
 
 def _installed_control_transaction_owner(base, reload_exact, verify_exact):
@@ -5442,6 +5522,15 @@ def _require_installed_web_transaction(owner,record=None,resources=None,stage=No
         if not (record is not None and stage is None and
                 _installed_retiring_web_resources(owner,record)):
             _installed_web_resource_owner(owner.base,snapshot,owner)
+        if record is not None and 'web_predecessor' in record:
+            prior=record['web_predecessor']
+            old=prior['resource_record']
+            if prior['reaped']:
+                if not _web_resource_paths_absent(old):
+                    raise ValueError('reaped Web predecessor reappeared')
+            elif not (record['resource_phase']=='RETIRING' and old.get('boot_id')
+                      and _installed_reboot_resources_absent(old)):
+                _installed_web_resource_owner(owner.base,old,owner)
         if stage is not None:
             from frp_frontend import NativeWebIngressResources
             if (type(stage) is not NativeWebIngressResources
@@ -5512,7 +5601,7 @@ def _plan_installed_reboot_web_retirement(observed,target,record,resources):
                 snapshot['material_dir'],*snapshot['sockets'],
                 _record_web_tls_socket(snapshot)))):
         raise ValueError('cold recovery target is not clean')
-    return {'schema_version':3,'previous':base64.b64encode(observed).decode('ascii'),
+    result={'schema_version':3,'previous':base64.b64encode(observed).decode('ascii'),
         'candidate':base64.b64encode(target).decode('ascii'),
         'previous_sha256':hashlib.sha256(observed).hexdigest(),
         'candidate_sha256':hashlib.sha256(target).hexdigest(),
@@ -5520,6 +5609,12 @@ def _plan_installed_reboot_web_retirement(observed,target,record,resources):
         'previous_web_review':web,'current_web_review':None,'retired_web_reviews':retired,
         'resource_record':snapshot,'resource_phase':'RETIRING',
         'termination_identity':record['termination_identity']}
+    if 'web_predecessor' in record:
+        prior=record['web_predecessor']
+        if any(os.fsencode(p) in target for p in _web_resource_paths(prior['resource_record'])):
+            raise ValueError('cold recovery target references Web predecessor')
+        result['web_predecessor']=prior
+    return result
 
 
 def _plan_installed_control_prestart(observed,target,record,resources,retained_reviews):
@@ -5770,6 +5865,8 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
                                   failure_class='PROXY_RELOAD_FAILED')
             journal.update(schema_version=3,resource_record=record['resource_record'],
                            resource_phase='RETIRING',termination_identity=record['termination_identity'])
+            if 'web_predecessor' in record:
+                journal['web_predecessor']=record['web_predecessor']
         _require_installed_web_transaction(installed,record,resources)
         _store_private_relay_frontend_journal(base,journal)
         if installed is not None:
@@ -5794,11 +5891,37 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
                 raise ValueError('unpublished retirement ownership changed')
             _clear_web_resource_record(base,resources['digest'])
         if bound:
-            resources=_read_web_resource_record(base)
-            if resources is not None:
-                _clear_web_resource_record(base,journal['resource_record']['digest'])
+            if 'web_predecessor' in journal:
+                _clear_retired_web_pair(base,generation,target)
+            else:
+                resources=_read_web_resource_record(base)
+                if resources is not None:
+                    _clear_web_resource_record(base,journal['resource_record']['digest'])
         _clear_private_relay_frontend_journal(base)
         return {'state':state,'config_sha256':digest,'activation':'NOT_ACTIVE'}
+
+
+def _clear_retired_web_pair(base,generation,target):
+    """Called after strict running and negative route proof, under lifecycle lock."""
+    from frp_control_locks import ExclusiveFileLock
+    with ExclusiveFileLock(_web_resource_record_path(base).with_suffix('.json.lock')):
+        journal=_read_private_relay_frontend_journal(base)
+        if (journal is None or journal['resource_phase']!='RETIRING'
+                or 'web_predecessor' not in journal or journal['candidate']!=target
+                or generation.path.read_bytes()!=target or generation.reload_pending
+                or generation.verified_generation!=(journal['candidate_sha256'],frozenset(generation._workers()))):
+            raise ValueError('retired Web pair running proof changed')
+        current=journal['resource_record']
+        prior=journal['web_predecessor']['resource_record']
+        snapshots={r['transaction_id']:r for r in (current,prior)}
+        inventory=_read_web_resource_inventory(base)
+        if (any(snapshots.get(k)!=v for k,v in inventory.items())
+                or not all(_web_resource_paths_absent(r) for r in snapshots.values())):
+            raise ValueError('retired Web pair absence unconfirmed')
+        if base==Path('/'):
+            _require_installed_web_transaction(generation,journal,inventory.get(current['transaction_id']))
+        if inventory:
+            _write_web_resource_inventory(base,{})
 
 
 def render_reviewed_relay_generation(base,control_reviews,web_input=None,*,installed_source_topology=None,
