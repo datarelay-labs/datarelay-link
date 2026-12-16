@@ -1060,7 +1060,15 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
     def test_shared_web_four_generations_keep_old_control_workers_owned(self):
         self._exercise_shared_web_successor(rollover=True,control_addition=True,multi=True)
 
-    def _exercise_shared_web_successor(self,*,rollover,expire=False,control_addition=False,multi=False):
+    def test_shared_web_serving_promotion_stages_exact_candidate_without_switch(self):
+        self._exercise_shared_web_successor(rollover=False,control_addition=True,promotion=True)
+
+    def test_shared_web_serving_promotion_uncertain_intent_retains_resources(self):
+        self._exercise_shared_web_successor(rollover=False,control_addition=True,promotion=True,
+                                            uncertain_intent=True)
+
+    def _exercise_shared_web_successor(self,*,rollover,expire=False,control_addition=False,multi=False,
+                                       promotion=False,uncertain_intent=False):
         import base64
         import hashlib
         import pwd
@@ -1136,6 +1144,16 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
             supervisor._verified_public_web_lease=mock.Mock(return_value=lease)
             supervisor.shared_control_reviews.side_effect=lambda **kw: (
                 [review,extra] if kw.get("preparation_lease_id")==candidate_id else [review])
+        if promotion:
+            import contextlib
+            lease.update(renew_until=100,runtime_claim={"claim_id":"8"*32})
+            candidate.update(renew_until=100,runtime_claim={"claim_id":"9"*32})
+            lease["scope"]["server_epoch"]="epoch"
+            candidate["scope"]["server_epoch"]="epoch"
+            supervisor._lanes[candidate_id]["source_bindings"]=mock.Mock(
+                spec=frontend.NativeWebIngressSourceBindings)
+            supervisor._allocator=mock.Mock()
+            supervisor._allocator.registry_lock.side_effect=contextlib.nullcontext
         generation=object.__new__(tls.NativeRelayFrontendGeneration)
         generation.base=root
         generation.path=path
@@ -1153,7 +1171,7 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
         owner=object.__new__(self.plugin.SharedRelayFrontendOwner)
         owner.supervisor=supervisor
         owner.generation=generation
-        owner.reviews=[review]
+        owner.reviews=[review,extra] if promotion else [review]
         owner.blocked=False
         owner._web_successor=None
         with mock.patch.object(frontend,"assert_pending_web_ingress_plan_current"), \
@@ -1169,15 +1187,15 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
                 prior_sha256=hashlib.sha256(prior).hexdigest())
             active.provision(supervisor._plane)
             web=active.review(supervisor._plane)
-            raw,port=tls.render_reviewed_relay_generation(root,[review],web)
+            raw,port=tls.render_reviewed_relay_generation(root,owner.reviews,web)
             digest=hashlib.sha256(raw).hexdigest()
             peer=active.prepare_peer(generation,digest)
-            web_review=tls._web_frontend_review(web,[review])
+            web_review=tls._web_frontend_review(web,owner.reviews)
             path.write_bytes(raw)
             snapshot=tls._read_web_resource_record(root)
             journal=dict(schema_version=3,previous=base64.b64encode(prior).decode(),
                 candidate=base64.b64encode(raw).decode(),previous_sha256=active.prior_sha256,
-                candidate_sha256=digest,previous_reviews=[review],current_reviews=[review],
+                candidate_sha256=digest,previous_reviews=[review],current_reviews=owner.reviews,
                 previous_web_review=None,current_web_review=web_review,retired_web_reviews=[],
                 resource_record=snapshot,resource_phase="ACTIVE",termination_identity=None)
             tls._store_private_relay_frontend_journal(root,journal)
@@ -1193,6 +1211,85 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
             scheduler=self.plugin.SharedRelayIngressScheduler(supervisor,peer,{
                 "pub":{"lease_id":lease_id,"route":lease_route,"mode":"HTTP"}},capacity=2)
             supervisor._ingress=scheduler
+            if promotion:
+                from copy import deepcopy
+                # Actual detached Unix listeners/material receipts, with a
+                # mocked durable ledger/native readiness observation.
+                owner._verified_web_replacement_control=mock.Mock(return_value=candidate)
+                owner.verified_web_replacement_ready=mock.Mock(return_value=candidate)
+                def record_intent(plane,allocator,prior_lease,candidate_lease,**kw):
+                    self.assertIs(prior_lease,lease)
+                    self.assertIs(candidate_lease,candidate)
+                    self.assertIsNone(owner._web_successor)
+                    self.assertIs(kw["observe_ready"](),candidate)
+                    self.assertEqual(kw["previous_web_review"],web_review)
+                    self.assertEqual(kw["current_web_review"]["routes"][0]["lease_id"],candidate_id)
+                    self.assertEqual(kw["current_web_review"]["routes"][0]["relay_port"],18004)
+                    previous,current=tls._web_promotion_review_digests(
+                        kw["previous_web_review"],kw["current_web_review"],lease,candidate)
+                    self.assertEqual(kw["transaction_id"],kw["current_web_review"]["socket_generation"])
+                    self.assertEqual(kw["prior_sha256"],digest)
+                    return {**candidate,"promotion_intent":{"transaction_id":kw["transaction_id"],
+                        "candidate_sha256":kw["candidate_sha256"],"previous_web_digest":previous,
+                        "current_web_digest":current}}
+                scheduler.start()
+                try:
+                    inventory=tls._read_web_resource_inventory(root)
+                    if uncertain_intent:
+                        with mock.patch.object(frontend,"record_web_relay_promotion_intent",
+                                side_effect=OSError("fixture commit result unavailable")), \
+                                mock.patch.object(frontend,"_web_relay_leases_locked",
+                                    side_effect=OSError("fixture ledger read unavailable")):
+                            with self.assertRaisesRegex(OSError,"commit result unavailable"):
+                                owner.stage_web_serving_promotion(candidate_id)
+                        self.assertTrue(owner.blocked)
+                        stage=owner._web_successor
+                        self.assertEqual(stage["promotion_lease_id"],candidate_id)
+                        self.assertIn(stage["resources"].transaction_id,tls._read_web_resource_inventory(root))
+                        self.assertEqual(path.read_bytes(),raw)
+                        with self.assertRaisesRegex(ValueError,"paired cancellation"):
+                            owner.discard_staged_web_successor()
+                        stage["resources"].close_untransferred()
+                        return
+                    with mock.patch.object(frontend,"record_web_relay_promotion_intent",
+                            side_effect=ValueError("fixture readiness changed")), \
+                            mock.patch.object(frontend,"_web_relay_leases_locked",
+                                return_value=({lease_id:lease,candidate_id:candidate},set())):
+                        with self.assertRaisesRegex(ValueError,"fixture readiness changed"):
+                            owner.stage_web_serving_promotion(candidate_id)
+                    self.assertFalse(owner.blocked)
+                    self.assertIsNone(owner._web_successor)
+                    self.assertEqual(tls._read_web_resource_inventory(root),inventory)
+                    self.assertEqual(path.read_bytes(),raw)
+                    self.assertIs(supervisor._ingress,scheduler)
+                    self.assertTrue(scheduler.lease_admission_current(lease_id))
+                    with mock.patch.object(frontend,"record_web_relay_promotion_intent",
+                            side_effect=record_intent) as persist:
+                        result=owner.stage_web_serving_promotion(candidate_id)
+                    self.assertEqual(result["state"],"STAGED")
+                    self.assertEqual(result["activation"],"NOT_ACTIVE")
+                    persist.assert_called_once()
+                    stage=owner._web_successor
+                    self.assertEqual(stage["resources"].bindings["pub"]["port"],18004)
+                    self.assertEqual(stage["promotion_intent"]["candidate_sha256"],result["config_sha256"])
+                    self.assertEqual(stage["promotion_intent"]["current_web_digest"],result["review_digest"])
+                    self.assertEqual(stage["resources"].transaction_id,stage["promotion_intent"]["transaction_id"])
+                    self.assertEqual(path.read_bytes(),raw)
+                    self.assertEqual(tls._read_private_relay_frontend_journal(root)["current_web_review"],web_review)
+                    self.assertIs(supervisor._ingress,scheduler)
+                    self.assertTrue(scheduler.lease_admission_current(lease_id))
+                    self.assertFalse(scheduler.owns_lease(candidate_id))
+                    self.assertTrue(supervisor._lanes[candidate_id]["preparation_only"])
+                    with self.assertRaisesRegex(ValueError,"paired journal"):
+                        owner.apply_staged_web_successor()
+                    with self.assertRaisesRegex(ValueError,"paired cancellation"):
+                        owner.discard_staged_web_successor()
+                    self.assertEqual(path.read_bytes(),raw)
+                    stage["resources"].close_untransferred()
+                finally:
+                    scheduler.retire()
+                    scheduler._thread.join(5)
+                return
             if rollover:
                 # Exercise canonical post-admission path with controlled
                 # callback decision and transport, not a mock of the drain.

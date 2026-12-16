@@ -1325,6 +1325,35 @@ def _web_relay_same_replacement_scope(prior,candidate):
     return scope_identity(prior)==scope_identity(candidate)
 
 
+def _web_relay_publication_bindings(lease):
+    return {r['publication_id']:{'owner_id':r['owner_id'],'generation':r['generation'],
+            'proxy_name':r['proxy_name'],'selector_digest':r['selector_digest'],
+            'address':'127.0.0.1','port':r['relay_port']}
+            for r in lease['scope']['routes'].values()}
+
+
+def project_web_relay_promotion_bindings(bindings,predecessor,candidate):
+    """Detached candidate projection, never a serving or callback grant."""
+    from copy import deepcopy
+    link=_validate_web_relay_replacement(candidate.get('replacement'))
+    if (not _web_relay_predecessor_matches(predecessor,link)
+            or not _web_relay_same_replacement_scope(predecessor,candidate)
+            or 'runtime_claim' not in candidate
+            or 'control_review' not in candidate.get('material_receipt',{})
+            or 'direct_ingress' in predecessor or 'direct_ingress' in candidate):
+        raise ValueError('Web promotion requires exact claimed pair')
+    old=_web_relay_publication_bindings(predecessor)
+    new=_web_relay_publication_bindings(candidate)
+    owner=predecessor['scope']['owner_id']
+    if (not isinstance(bindings,dict) or not old or set(old)!=set(new)
+            or {rid:r for rid,r in bindings.items() if r['owner_id']==owner}!=old
+            or set(r['port'] for r in old.values())&set(r['port'] for r in new.values())
+            or set(r['port'] for rid,r in bindings.items() if rid not in old)&
+                set(r['port'] for r in new.values())):
+        raise ValueError('Web promotion binding differs from serving pair')
+    return deepcopy({**bindings,**new})
+
+
 def _validate_web_relay_promotion_intent(intent,prior,candidate):
     """Validate a durable transition intent, not a serving or admission grant.
 

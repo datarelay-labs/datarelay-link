@@ -973,11 +973,37 @@ class HsiServiceHostnames(unittest.TestCase):
                 if plan["topology"].get("public_http") is True:
                     web.update(http_port=80,public_http=True)
                 before=drlink_mcp_tls._web_frontend_review(web,[review,control])
-                after=deepcopy(before)
-                after["socket_generation"]="5"*32
-                for route in after["routes"]:
-                    route.update(lease_id=new_lease["lease_id"],
-                        relay_port=new_lease["scope"]["routes"][route["proxy_name"]]["relay_port"])
+                projected=f.project_web_relay_promotion_bindings(bindings,old_lease,new_lease)
+                candidate_web={**web,"socket_generation":"5"*32,"relay_bindings":projected}
+                after=drlink_mcp_tls._web_frontend_review(candidate_web,[review,control],
+                    promotion_pair=(old_lease,new_lease))
+                self.assertEqual({r["lease_id"] for r in after["routes"]},{new_lease["lease_id"]})
+                self.assertEqual({r["lease_id"] for r in
+                    drlink_mcp_tls._web_frontend_review(candidate_web,[review,control])["routes"]},
+                    {old_lease["lease_id"]})
+                self.assertEqual(web["relay_bindings"],bindings)
+                for invalid in (bindings,{}):
+                    with self.assertRaises(ValueError):
+                        drlink_mcp_tls._web_frontend_review(
+                            {**candidate_web,"relay_bindings":invalid},[review,control],
+                            promotion_pair=(old_lease,new_lease))
+                with self.assertRaises(ValueError):
+                    drlink_mcp_tls._web_frontend_review(candidate_web,[review],
+                        promotion_pair=(old_lease,new_lease))
+                damaged_bindings=deepcopy(bindings)
+                damaged_bindings[next(iter(damaged_bindings))]["port"]=22000
+                with self.assertRaises(ValueError):
+                    f.project_web_relay_promotion_bindings(damaged_bindings,old_lease,new_lease)
+                # Candidate marker changes only the explicit serving review,
+                # retaining the same signed paired Control review digest.
+                with mock.patch.object(drlink_mcp_tls,"_render_current_frontend_config",
+                        return_value=("fixture",443)):
+                    raw,_=drlink_mcp_tls.render_reviewed_relay_generation(root,[review,control],
+                        candidate_web,promotion_pair=(old_lease,new_lease))
+                    self.assertEqual(drlink_mcp_tls._web_frontend_marker(raw),
+                        drlink_mcp_tls._web_frontend_review_digest(after))
+                    self.assertEqual(drlink_mcp_tls._relay_frontend_marker(raw),
+                        drlink_mcp_tls._relay_frontend_review_digest([review,control]))
                 options=dict(previous_web_review=before,current_web_review=after,
                     prior_sha256="3"*64,candidate_sha256="4"*64,
                     transaction_id="5"*32,observe_ready=lambda:deepcopy(new_lease))

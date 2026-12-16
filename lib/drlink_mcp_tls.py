@@ -2535,7 +2535,7 @@ _PRIVATE_RELAY_FRONTEND_MARKER = b'# DRLINK_PRIVATE_RELAY_CONTROL_SHA256='
 _PRIVATE_WEB_FRONTEND_MARKER = b'# DRLINK_PRIVATE_WEB_INGRESS_SHA256='
 
 
-def _web_frontend_review(web,control_reviews):
+def _web_frontend_review(web,control_reviews,*,promotion_pair=None):
     """Durable non-secret identity; no PEMs or caller material paths."""
     import frp_frontend as frontend
     fields={'plan','relay_bindings','certificate_files','origin_trust_files','http_port','ipv6'}
@@ -2544,6 +2544,21 @@ def _web_frontend_review(web,control_reviews):
     plan=web['plan']
     selected=frontend.validate_web_ingress_relay_bindings(plan,web['relay_bindings'])
     owners=frontend.web_relay_serving_control_reviews(control_reviews)
+    if promotion_pair is not None:
+        # Explicit detached selection only. The signed control reviews are
+        # immutable; a normal render still selects the serving predecessor.
+        prior,candidate=promotion_pair
+        owner=prior['scope']['owner_id']
+        old_bindings=frontend._web_relay_publication_bindings(prior)
+        new_bindings=frontend._web_relay_publication_bindings(candidate)
+        observed=web['relay_bindings']
+        if (owners.get(owner)!=prior['material_receipt']['control_review']
+                or candidate['material_receipt']['control_review'] not in control_reviews
+                or frontend.project_web_relay_promotion_bindings(
+                    {**observed,**old_bindings},prior,candidate)!=observed
+                or {rid:r for rid,r in observed.items() if r['owner_id']==owner}!=new_bindings):
+            raise ValueError('detached Web promotion control or binding changed')
+        owners[owner]=candidate['material_receipt']['control_review']
     if (set(owners)!={r['owner_id'] for r in selected}
             or any(r['server_epoch']!=plan['server_epoch'] for r in control_reviews)):
         raise ValueError('web generation control review mismatch')
@@ -5618,7 +5633,7 @@ class NativeInstalledRelayFrontendGeneration(NativeRelayFrontendGeneration):
             raise ValueError('installed relay source topology changed')
         return (self.topology.DIRECTORY,self.topology.uid,self.topology.identity[2:])
 
-    def render_candidate(self,control_reviews,web_input=None,*,web_resources=None):
+    def render_candidate(self,control_reviews,web_input=None,*,web_resources=None,promotion_pair=None):
         if not self._master_current():
             raise ValueError('installed relay frontend owner changed')
         options={}
@@ -5629,6 +5644,10 @@ class NativeInstalledRelayFrontendGeneration(NativeRelayFrontendGeneration):
                 raise ValueError('installed Web candidate requires exact resource owner')
             web_resources.assert_installed_render_input(self.topology,web_input)
             options={'installed_web_resources':web_resources,'web_input':web_input}
+        if promotion_pair is not None:
+            if web_input is None:
+                raise ValueError('detached Web promotion requires staged resources')
+            options['promotion_pair']=promotion_pair
         result=render_reviewed_relay_generation(self.base,control_reviews,
                                                installed_source_topology=self.topology,**options)
         if not self._master_current():
@@ -6242,14 +6261,17 @@ def _clear_retired_web_pair(base,generation,target):
 
 
 def render_reviewed_relay_generation(base,control_reviews,web_input=None,*,installed_source_topology=None,
-                                     installed_web_resources=None):
+                                     installed_web_resources=None,promotion_pair=None):
     """Canonical marked candidate bytes shared by staging and transaction."""
     if (base==Path('/') and web_input is not None and
             (installed_source_topology is None or installed_web_resources is None)
             or installed_web_resources is not None and
             (base!=Path('/') or web_input is None or installed_source_topology is None)):
         raise ValueError('installed Web generation requires exact resource owner')
-    web=_web_frontend_review(web_input,control_reviews) if web_input is not None else None
+    if promotion_pair is not None and web_input is None:
+        raise ValueError('detached Web promotion requires Web review')
+    web=(_web_frontend_review(web_input,control_reviews,promotion_pair=promotion_pair)
+         if web_input is not None else None)
     if web is None:
         options=({'installed_source_topology':installed_source_topology}
                  if installed_source_topology is not None else {})

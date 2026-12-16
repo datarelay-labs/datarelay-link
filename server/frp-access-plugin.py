@@ -2812,6 +2812,22 @@ class SharedRelayFrontendOwner:
             return self._stage_web_ingress(http_port=resources.http_port,ipv6_source=None,
                 destinations=resources.destinations,successor=True,preparation_lease_id=lease_id)
 
+    def stage_web_serving_promotion(self,lease_id):
+        """Prepare exact candidate resources and intent, without a live switch."""
+        supervisor=self.supervisor
+        with supervisor._lock:
+            active=self._web_stage
+            lane=supervisor._lanes.get(lease_id)
+            if active is None or lane is None or self._published_preparation_id()!=lease_id:
+                raise ValueError("shared Web serving promotion unavailable")
+            candidate=self._verified_web_replacement_control(lane["lease"])
+            prior=supervisor._lanes[candidate["replacement"]["predecessor_lease_id"]]["lease"]
+            resources=active["resources"]
+            if resources.ipv6 or "promotion_intent" in candidate:
+                raise ValueError("shared Web serving promotion requires fresh IPv4 candidate")
+            return self._stage_web_ingress(http_port=resources.http_port,ipv6_source=None,
+                destinations=resources.destinations,successor=True,promotion_pair=(prior,candidate))
+
     def stage_web_ingress(self,*,http_port,ipv6_source=None,destinations=None):
         """Derive all resources from current supervised leases, not request data.
 
@@ -2830,7 +2846,7 @@ class SharedRelayFrontendOwner:
         return self._stage_web_ingress(http_port=http_port,ipv6_source=ipv6_source,
                                        destinations=destinations,successor=True)
 
-    def _stage_web_ingress(self,*,http_port,ipv6_source,destinations,successor,preparation_lease_id=None):
+    def _stage_web_ingress(self,*,http_port,ipv6_source,destinations,successor,preparation_lease_id=None,promotion_pair=None):
         import hashlib
         import pwd
         import drlink_mcp_tls as tls
@@ -2890,6 +2906,16 @@ class SharedRelayFrontendOwner:
                         or not frontend.web_relay_control_successor_reviews(current,reviews)
                         or not any(r["lease_id"]==preparation_lease_id and "replacement" in r for r in reviews)):
                     raise ValueError("shared control successor review changed")
+            if promotion_pair is not None:
+                prior,candidate_lease=promotion_pair
+                lane=self.supervisor._lanes.get(candidate_lease["lease_id"])
+                if (not successor or preparation_lease_id is not None
+                        or self._published_preparation_id()!=candidate_lease["lease_id"]
+                        or lane is None or lane["lease"]!=candidate_lease
+                        or not lane.get("preparation_only",False)
+                        or not self.supervisor._control_authority_current(lane)
+                        or not isinstance(lane.get("source_bindings"),frontend.NativeWebIngressSourceBindings)):
+                    raise ValueError("shared Web serving promotion ownership changed")
             plane=self.supervisor._plane
             plan=frontend.plan_pending_web_ingress(plane)
             bindings={}
@@ -2936,6 +2962,10 @@ class SharedRelayFrontendOwner:
                         or destinations!=predecessor.destinations):
                     raise ValueError("shared web successor changes active lease or listener scope")
                 resource_options["predecessor"]=predecessor
+            if promotion_pair is not None:
+                bindings=frontend.project_web_relay_promotion_bindings(bindings,*promotion_pair)
+            stage=None
+            intent_attempted=False
             try:
                 resources=frontend.NativeWebIngressResources(plane,plan,
                     workspace=self.supervisor._workspace,relay_bindings=bindings,
@@ -2946,17 +2976,25 @@ class SharedRelayFrontendOwner:
                        "candidate_sha256":None,"peer":None}
                 if preparation_lease_id is not None:
                     stage.update(control_reviews=reviews,preparation_lease_id=preparation_lease_id)
+                if promotion_pair is not None:
+                    stage.update(promotion_lease_id=candidate_lease["lease_id"],control_reviews=reviews)
                 if successor:
-                    self._web_successor=stage
+                    # Keep promotion detached while the existing readiness
+                    # observer rechecks the still-serving generation.
+                    if promotion_pair is None:
+                        self._web_successor=stage
                 else:
                     self._web_stage=stage
                     self.supervisor._web_resources=resources
                 resources.provision(plane)
                 web=resources.review(plane)
+                render_options=({"promotion_pair":promotion_pair} if promotion_pair is not None else {})
                 if installed:
-                    candidate,port=self.generation.render_candidate(reviews,web,web_resources=resources)
+                    candidate,port=self.generation.render_candidate(reviews,web,web_resources=resources,
+                        **render_options)
                 else:
-                    candidate,port=tls.render_reviewed_relay_generation(self.generation.base,reviews,web)
+                    candidate,port=tls.render_reviewed_relay_generation(self.generation.base,reviews,web,
+                        **render_options)
                 digest=hashlib.sha256(candidate).hexdigest()
                 peer=resources.prepare_peer(self.generation,digest)
                 stage.update(candidate_sha256=digest,peer=peer)
@@ -2976,9 +3014,23 @@ class SharedRelayFrontendOwner:
                         raise ValueError("shared web successor staging authority changed")
                 else:
                     self.generation.prepare_web_probe(peer,**probe_options)
+                reviewed=tls._web_frontend_review(web,reviews,**render_options)
+                review_digest=tls._web_frontend_review_digest(reviewed)
+                if promotion_pair is not None:
+                    # Record the exact staged resource generation and hashes
+                    # only after the predecessor and candidate are reobserved.
+                    intent_attempted=True
+                    updated=frontend.record_web_relay_promotion_intent(plane,self.supervisor._allocator,
+                        prior,candidate_lease,previous_web_review=journal["current_web_review"],
+                        current_web_review=reviewed,prior_sha256=self.sha256,candidate_sha256=digest,
+                        transaction_id=resources.transaction_id,
+                        observe_ready=lambda:self.verified_web_replacement_ready(candidate_lease))
+                    lane["lease"]=updated
+                    stage.update(promotion_intent=updated["promotion_intent"],promotion_lease_id=updated["lease_id"],
+                                 control_reviews=reviews)
+                    self._web_successor=stage
                 return {"state":"STAGED","activation":"NOT_ACTIVE","config_sha256":digest,
-                        "review_digest":tls._web_frontend_review_digest(tls._web_frontend_review(web,reviews)),
-                        "routes":len(bindings),"port":port}
+                        "review_digest":review_digest,"routes":len(bindings),"port":port}
             except BaseException:
                 # An unpublished replacement must not take a healthy active
                 # scheduler down if its exact resources can be discarded.
@@ -2986,7 +3038,15 @@ class SharedRelayFrontendOwner:
                 # primitive, not the public discard which would reacquire it.
                 if successor:
                     try:
-                        stage=getattr(self,"_web_successor",None)
+                        if intent_attempted:
+                            # Do not discard a resource referenced by an
+                            # uncertain SQLite commit. Only an exact old
+                            # ledger snapshot permits local compensation.
+                            self._web_successor=stage
+                            with self.supervisor._allocator.registry_lock():
+                                records,_=frontend._web_relay_leases_locked(plane)
+                            if records.get(candidate_lease["lease_id"])!=candidate_lease:
+                                raise ValueError("promotion intent commit uncertain")
                         if stage is not None:
                             stage["resources"].close_untransferred()
                         inventory=tls._read_web_resource_inventory(self.generation.base)
@@ -3015,6 +3075,8 @@ class SharedRelayFrontendOwner:
             stage=getattr(self,"_web_successor",None)
             if stage is None:
                 return False
+            if "promotion_lease_id" in stage:
+                raise ValueError("durable promotion intent requires paired cancellation")
             active=self._web_stage
             scheduler=getattr(self.supervisor,"_ingress",None)
             if (active is None or scheduler is None or scheduler.peer is not active["peer"]
@@ -3099,6 +3161,8 @@ class SharedRelayFrontendOwner:
                     or prior.peer is not old["peer"] or prior.direct or not prior.current()
                     or stage.get("probe") is None):
                 raise ValueError("shared Web successor unavailable")
+            if "promotion_lease_id" in stage:
+                raise ValueError("serving promotion requires paired journal and ledger commit")
             resources=stage["resources"]
             from copy import deepcopy
             previous=deepcopy(self.reviews)
