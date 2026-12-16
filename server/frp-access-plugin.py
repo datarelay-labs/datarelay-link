@@ -1115,7 +1115,7 @@ class PrivateWebRelaySupervisor:
             lane=self._lanes.get(lease_id)
             import drlink_mcp_tls as tls
             if (getattr(self,"_web_resources",None) is not None
-                    or tls._read_web_resource_record(Path(self._plane.root).resolve()) is not None):
+                    or bool(tls._read_web_resource_inventory(Path(self._plane.root).resolve()))):
                 raise ValueError("shared web generation resource retirement unconfirmed")
             ingress=getattr(self,"_ingress",None)
             if (ingress is not None and ingress.owns_lease(lease_id)
@@ -1176,7 +1176,7 @@ class PrivateWebRelaySupervisor:
             resources=getattr(self,"_web_resources",None)
             if resources is not None:
                 forbidden.add(resources.http_port)
-            elif tls._read_web_resource_record(Path(self._plane.root).resolve()) is not None:
+            elif bool(tls._read_web_resource_inventory(Path(self._plane.root).resolve())):
                 raise ValueError("web resource recovery required")
             if (getattr(self,"_ingress",None) is not None or key in self._direct_ingress
                     or port in forbidden):
@@ -1537,7 +1537,7 @@ class PrivateWebRelaySupervisor:
                 unavailable=(path in ('/v1/web-relay/review','/v1/web-relay/session','/v1/web-relay/material')
                         and shared_frontend is not None and (shared_frontend.blocked
                         or getattr(shared_frontend,"_web_stage",None) is not None
-                        or tls._read_web_resource_record(shared_frontend.generation.base) is not None))
+                        or bool(tls._read_web_resource_inventory(shared_frontend.generation.base))))
                 if path=='/v1/web-relay/review':
                     return 200,frontend.review_authenticated_web_relay_plan(self._plane,
                         verifier,headers,raw,private_ports=private_ports,
@@ -1934,6 +1934,7 @@ class SharedRelayFrontendOwner:
         self.reviews=[]
         self.blocked=False
         self._web_stage=None
+        self._web_successor=None
         with supervisor._lock:
             raw=generation.path.read_bytes()
             if (tls._relay_frontend_marker(raw) is not None
@@ -1993,6 +1994,9 @@ class SharedRelayFrontendOwner:
             self.retire_ingress()
             if self._web_stage is not None and not self._web_stage["resources"].transferred:
                 self._web_stage["resources"].close_untransferred()
+            successor=getattr(self,"_web_successor",None)
+            if successor is not None and not successor["resources"].transferred:
+                successor["resources"].close_untransferred()
             errors=[]
             for lease_id in list(self.supervisor._lanes):
                 try:
@@ -2225,6 +2229,19 @@ class SharedRelayFrontendOwner:
         Staging alone never writes frontend.conf, reloads nginx, or delivers
         an activation receipt. Explicit ownership remains even on failure.
         """
+        return self._stage_web_ingress(http_port=http_port,ipv6_source=ipv6_source,
+                                       destinations=destinations,successor=False)
+
+    def stage_web_successor(self,*,http_port,ipv6_source=None,destinations=None):
+        """Prepare one replacement while the current scheduler keeps ownership.
+
+        This is internal staging only; no frontend write, reload, admission
+        or automatic cutover. Both stages remain bound to the same leases.
+        """
+        return self._stage_web_ingress(http_port=http_port,ipv6_source=ipv6_source,
+                                       destinations=destinations,successor=True)
+
+    def _stage_web_ingress(self,*,http_port,ipv6_source,destinations,successor):
         import hashlib
         import pwd
         import drlink_mcp_tls as tls
@@ -2232,13 +2249,36 @@ class SharedRelayFrontendOwner:
         from frp_server_config import load_config
         from frp_control_locks import ExclusiveFileLock,lifecycle_lock_path
         with self.supervisor._lock, ExclusiveFileLock(lifecycle_lock_path(self.generation.base),timeout=30):
-            if (self.blocked or self._web_stage is not None
-                    or getattr(self.supervisor,"_ingress",None) is not None
-                    or self.generation.web_probe is not None
-                    or self.generation.verified_web_review is not None):
+            active=self._web_stage
+            scheduler=getattr(self.supervisor,"_ingress",None)
+            if (self.blocked or getattr(self,"_web_successor",None) is not None
+                    or self.generation.web_probe is not None):
                 raise ValueError("shared web staging unavailable")
             raw=self.generation.path.read_bytes()
-            if (hashlib.sha256(raw).hexdigest()!=self.sha256
+            if hashlib.sha256(raw).hexdigest()!=self.sha256:
+                raise ValueError("shared web prior generation unavailable")
+            predecessor=None
+            if successor:
+                if (active is None or scheduler is None or scheduler.peer is not active["peer"]
+                        or scheduler.direct or not scheduler.current()
+                        or not active["resources"].transferred
+                        or self.generation.previous_workers or self.generation._worker_overlap is not None):
+                    raise ValueError("shared web successor requires stable active generation")
+                predecessor=active["resources"]
+                journal=tls._read_private_relay_frontend_journal(self.generation.base)
+                inventory=tls._read_web_resource_inventory(self.generation.base)
+                if (journal is None or journal["schema_version"]!=3
+                        or journal["resource_phase"]!="ACTIVE" or journal["candidate"]!=raw
+                        or journal["candidate_sha256"]!=self.sha256
+                        or journal["current_reviews"]!=self.reviews
+                        or journal["resource_record"]["digest"]!=predecessor.record_digest
+                        or inventory!={predecessor.transaction_id:journal["resource_record"]}
+                        or self.generation.verified_web_peer is not active["peer"]
+                        or not self.generation.verify_exact(tls._expected_relay_generation(
+                            raw,self.reviews,journal["current_web_review"]))):
+                    raise ValueError("shared web successor predecessor proof unavailable")
+            elif (active is not None or scheduler is not None
+                    or self.generation.verified_web_review is not None
                     or tls._web_frontend_marker(raw) is not None
                     or tls._read_private_relay_frontend_journal(self.generation.base) is not None
                     or not self.generation.verify_exact(self._expected())):
@@ -2285,15 +2325,26 @@ class SharedRelayFrontendOwner:
                 directory=cfg["isolated_source_socket_dir"]
                 uid=pwd.getpwnam(cfg["isolated_source_worker"]).pw_uid
                 resource_options={}
-            resources=frontend.NativeWebIngressResources(plane,plan,
-                workspace=self.supervisor._workspace,relay_bindings=bindings,
-                directory=directory,worker_uid=uid,http_port=http_port,
-                prior_sha256=self.sha256,ipv6=ipv6_source is not None,destinations=destinations,
-                **resource_options)
-            self._web_stage={"resources":resources,"prior_sha256":self.sha256,
-                             "candidate_sha256":None,"peer":None}
-            self.supervisor._web_resources=resources
+            if predecessor is not None:
+                if (plan!=predecessor.plan or bindings!=predecessor.bindings
+                        or http_port!=predecessor.http_port
+                        or (ipv6_source is not None)!=predecessor.ipv6
+                        or destinations!=predecessor.destinations):
+                    raise ValueError("shared web successor changes active lease or listener scope")
+                resource_options["predecessor"]=predecessor
             try:
+                resources=frontend.NativeWebIngressResources(plane,plan,
+                    workspace=self.supervisor._workspace,relay_bindings=bindings,
+                    directory=directory,worker_uid=uid,http_port=http_port,
+                    prior_sha256=self.sha256,ipv6=ipv6_source is not None,destinations=destinations,
+                    **resource_options)
+                stage={"resources":resources,"prior_sha256":self.sha256,
+                       "candidate_sha256":None,"peer":None}
+                if successor:
+                    self._web_successor=stage
+                else:
+                    self._web_stage=stage
+                    self.supervisor._web_resources=resources
                 resources.provision(plane)
                 web=resources.review(plane)
                 if installed:
@@ -2302,16 +2353,87 @@ class SharedRelayFrontendOwner:
                     candidate,port=tls.render_reviewed_relay_generation(self.generation.base,reviews,web)
                 digest=hashlib.sha256(candidate).hexdigest()
                 peer=resources.prepare_peer(self.generation,digest)
-                self._web_stage.update(candidate_sha256=digest,peer=peer)
-                self.generation.prepare_web_probe(peer,
-                    source_address=self.generation.verify_routes.management_contract.source_address,
-                    port=port,ipv6_source=ipv6_source,destinations=destinations)
+                stage.update(candidate_sha256=digest,peer=peer)
+                probe_options={"source_address":self.generation.verify_routes.management_contract.source_address,
+                    "port":port,"ipv6_source":ipv6_source,"destinations":destinations}
+                if successor:
+                    # Keep the candidate probe detached. The installed
+                    # verifier continues to select the active peer.
+                    stage["probe"]=tls.NativeWebRouteProof(self.generation,peer,**probe_options)
+                    resources.assert_record_current()
+                    if (self.generation.path.read_bytes()!=raw or not scheduler.current()
+                            or tls._read_private_relay_frontend_journal(self.generation.base)!=journal
+                            or self.supervisor._ingress is not scheduler
+                            or tls._read_web_resource_inventory(self.generation.base)!={
+                                predecessor.transaction_id:journal["resource_record"],
+                                resources.transaction_id:tls._read_web_resource_record(
+                                    self.generation.base,resources.transaction_id)}):
+                        raise ValueError("shared web successor staging authority changed")
+                else:
+                    self.generation.prepare_web_probe(peer,**probe_options)
                 return {"state":"STAGED","activation":"NOT_ACTIVE","config_sha256":digest,
                         "review_digest":tls._web_frontend_review_digest(tls._web_frontend_review(web,reviews)),
                         "routes":len(bindings),"port":port}
             except BaseException:
-                # Preserve explicit owner on cleanup failure; never infer
-                # absence from an incomplete construction.
+                # An unpublished replacement must not take a healthy active
+                # scheduler down if its exact resources can be discarded.
+                # Already holding the lifecycle lock: use the locked recovery
+                # primitive, not the public discard which would reacquire it.
+                if successor:
+                    try:
+                        stage=getattr(self,"_web_successor",None)
+                        if stage is not None:
+                            stage["resources"].close_untransferred()
+                        inventory=tls._read_web_resource_inventory(self.generation.base)
+                        if (self.generation.path.read_bytes()!=raw
+                                or tls._read_private_relay_frontend_journal(self.generation.base)!=journal
+                                or self.supervisor._ingress is not scheduler
+                                or not scheduler.current()):
+                            raise ValueError("active generation changed during successor failure")
+                        remaining=tls._recover_unpublished_web_successor_locked(
+                            self.generation.base,journal,inventory,raw,
+                            installed_generation=resource_options.get("installed_generation"))
+                        if remaining!={predecessor.transaction_id:journal["resource_record"]}:
+                            raise ValueError("successor failure cleanup unconfirmed")
+                        self._web_successor=None
+                    except BaseException:
+                        self.blocked=True
+                else:
+                    # Preserve explicit ownership on incomplete creation.
+                    self.blocked=True
+                raise
+
+    def discard_staged_web_successor(self):
+        """Discard unpublished replacement only; never retire active ingress."""
+        import drlink_mcp_tls as tls
+        with self.supervisor._lock:
+            stage=getattr(self,"_web_successor",None)
+            if stage is None:
+                return False
+            active=self._web_stage
+            scheduler=getattr(self.supervisor,"_ingress",None)
+            if (active is None or scheduler is None or scheduler.peer is not active["peer"]
+                    or self.generation.web_probe is not None
+                    or stage["resources"].transferred):
+                raise ValueError("shared web successor cannot be discarded independently")
+            before=tls._read_private_relay_frontend_journal(self.generation.base)
+            if (before is None or before["schema_version"]!=3 or before["resource_phase"]!="ACTIVE"
+                    or before["candidate"]!=self.generation.path.read_bytes()
+                    or before["candidate_sha256"]!=stage["prior_sha256"]
+                    or before["resource_record"]["digest"]!=active["resources"].record_digest):
+                raise ValueError("shared web successor predecessor changed")
+            try:
+                # The existing resource operation takes the lifecycle lock.
+                stage["resources"].discard_unpublished_successor()
+                if (tls._read_private_relay_frontend_journal(self.generation.base)!=before
+                        or self.generation.path.read_bytes()!=before["candidate"]
+                        or self.supervisor._ingress is not scheduler
+                        or tls._read_web_resource_inventory(self.generation.base)!={
+                            active["resources"].transaction_id:before["resource_record"]}):
+                    raise ValueError("shared web successor discard unconfirmed")
+                self._web_successor=None
+                return True
+            except BaseException:
                 self.blocked=True
                 raise
 
@@ -2407,6 +2529,9 @@ class SharedRelayFrontendOwner:
                 return {"state":"DRAINING","activation":"NOT_ACTIVE"}
             if not stage["resources"].transferred:
                 stage["resources"].close_untransferred()
+            successor=getattr(self,"_web_successor",None)
+            if successor is not None and not successor["resources"].transferred:
+                successor["resources"].close_untransferred()
             for lease_id in list(self.supervisor._lanes):
                 if self.supervisor.stop(lease_id)["state"]=="DRAINING":
                     return {"state":"DRAINING","activation":"NOT_ACTIVE"}
@@ -2429,6 +2554,7 @@ class SharedRelayFrontendOwner:
             self.supervisor._ingress=None
             self.supervisor._web_resources=None
             self._web_stage=None
+            self._web_successor=None
             self.sha256=result.get("config_sha256",self.sha256)
             self.reviews=[]
             # A verified empty frontend can serve future reviewed reservations.

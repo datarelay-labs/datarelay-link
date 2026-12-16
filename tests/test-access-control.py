@@ -446,7 +446,7 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
             require.assert_not_called()
         supervisor=object.__new__(cls)
         supervisor._installed_observer=observer
-        with self.assertRaisesRegex(ValueError,'Web relay admission not yet qualified'):
+        with self.assertRaisesRegex(ValueError,'installed relay qualification requires exact lifecycle owner'):
             supervisor.start({})
 
     def setUp(self):
@@ -917,6 +917,11 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
             finally:
                 scheduler.retire()
                 scheduler._thread.join(5)
+            # The dispatch thread closes the worker pool asynchronously.
+            # Its join alone is not a receipt for worker exit.
+            deadline=time.monotonic()+5
+            while not scheduler.reaped() and time.monotonic()<deadline:
+                time.sleep(.01)
             self.assertTrue(scheduler.reaped())
             self.assertTrue(closed["b"].is_set())
 
@@ -1019,7 +1024,7 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
         kwargs=dict(verifier=verifier,private_ports=[18000,18001,18002,18003],
                     transport_check=lambda:True,shared_frontend=owner)
         with mock.patch.object(tls,'_installed_control_transaction_owner'), \
-                mock.patch.object(tls,'_read_web_resource_record',return_value=None), \
+                mock.patch.object(tls,'_read_web_resource_inventory',return_value={}), \
                 mock.patch.object(frontend,'review_authenticated_web_relay_plan',
                     return_value={'state':'REVIEWED_INTENT','activation':'NOT_ACTIVE'}) as review:
             self.assertEqual(supervisor.handle_private_management('POST','/v1/web-relay/review',{},b'{}',**kwargs)[0],403)
@@ -1034,6 +1039,161 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
             self.assertEqual(supervisor.handle_private_management('POST','/v1/web-relay/review',{},b'{}',
                              **dict(kwargs,shared_frontend=None))[0],403)
             review.assert_called_once()
+
+    @unittest.skipUnless(sys.platform=="linux","native generation successor staging")
+    def test_shared_web_successor_stages_and_discards_without_displacing_active_scheduler(self):
+        import base64
+        import hashlib
+        import pwd
+        import socket
+        import threading
+        from copy import deepcopy
+        from unittest import mock
+        import drlink_mcp_tls as tls
+        import frp_frontend as frontend
+        root=self.root.resolve()
+        directory=root/"sockets"
+        workspace=root/"workspace"
+        directory.mkdir(mode=0o700)
+        workspace.mkdir(mode=0o700)
+        cfg={"role":"server","isolated_source_socket_dir":str(directory),
+             "isolated_source_worker":pwd.getpwuid(os.geteuid()).pw_name,
+             "frp_control_public_port":443}
+        path=root/"etc/drlink/frontend.conf"
+        owner_id="a"*32
+        lease_id="c"*32
+        review={"lease_id":lease_id,"owner_id":owner_id,"server_epoch":"epoch"}
+        prior=tls._PRIVATE_RELAY_FRONTEND_MARKER+tls._relay_frontend_review_digest([review]).encode()+b"\nprior"
+        path.write_bytes(prior)
+        route=dict(id="pub",owner_id=owner_id,hostname="portal.example.com",proxy_name="proxy",
+                   generation=1,selector_digest="b"*64,state="REVIEWED_INTENT",
+                   blockers=[],application="http",public_scheme="http",tls_mode=None)
+        plan=dict(schema_version=1,activation="NOT_ACTIVE",transport="LOOPBACK_QUALIFICATION_ONLY",
+                  server_epoch="epoch",topology={"idle_timeout_seconds":60},routes=[route])
+        plan["digest"]=frontend._web_ingress_digest(plan)
+        binding=dict(owner_id=owner_id,generation=1,proxy_name="proxy",
+                     selector_digest="b"*64,address="127.0.0.1",port=18001)
+        bindings={"pub":binding}
+        supervisor=object.__new__(self.plugin.PrivateWebRelaySupervisor)
+        supervisor._plane=mock.Mock(root=str(root))
+        supervisor._lock=threading.RLock()
+        supervisor._workspace=workspace
+        supervisor._direct_ingress={}
+        supervisor._authority_current=mock.Mock(return_value=True)
+        supervisor.shared_control_reviews=mock.Mock(return_value=[review])
+        lease_route=dict(publication_id="pub",owner_id=owner_id,proxy_name="proxy",generation=1,
+                         selector_digest="b"*64,relay_port=18001,server_epoch="epoch")
+        lease={"lease_id":lease_id,"scope":{"plan_digest":plan["digest"],
+                "routes":{"proxy":lease_route}},"material_receipt":{"control_review":review}}
+        supervisor._lanes={lease_id:{"lease":lease,
+            "source_bindings":mock.Mock(spec=frontend.NativeWebIngressSourceBindings)}}
+        generation=object.__new__(tls.NativeRelayFrontendGeneration)
+        generation.base=root
+        generation.path=path
+        generation._initialize_generation_state(mock.Mock(spec=tls.NativeRelayRouteProof),1)
+        generation.verify_routes.management_contract=mock.Mock(source_address="10.0.0.1")
+        generation._workers=lambda:{(111,"10")}
+        generation.verify_exact=mock.Mock(return_value=True)
+        generation.reload_exact=mock.Mock()
+        owner=object.__new__(self.plugin.SharedRelayFrontendOwner)
+        owner.supervisor=supervisor
+        owner.generation=generation
+        owner.reviews=[review]
+        owner.blocked=False
+        owner._web_successor=None
+        with mock.patch.object(frontend,"assert_pending_web_ingress_plan_current"), \
+                mock.patch.object(frontend,"plan_pending_web_ingress",return_value=plan), \
+                mock.patch.object(frontend,"web_relay_leased_ports",return_value={18001}), \
+                mock.patch.object(frontend,"_web_relay_scope_ports",return_value=[18001]), \
+                mock.patch("frp_server_config.load_config",return_value=cfg), \
+                mock.patch.object(tls,"_render_current_frontend_config",return_value=("candidate",443)), \
+                mock.patch.object(tls,"_assert_local_web_destinations"):
+            active=frontend.NativeWebIngressResources(supervisor._plane,plan,workspace=workspace,
+                relay_bindings=bindings,directory=directory,worker_uid=os.geteuid(),http_port=18480,
+                prior_sha256=hashlib.sha256(prior).hexdigest())
+            active.provision(supervisor._plane)
+            web=active.review(supervisor._plane)
+            raw,port=tls.render_reviewed_relay_generation(root,[review],web)
+            digest=hashlib.sha256(raw).hexdigest()
+            peer=active.prepare_peer(generation,digest)
+            web_review=tls._web_frontend_review(web,[review])
+            path.write_bytes(raw)
+            snapshot=tls._read_web_resource_record(root)
+            journal=dict(schema_version=3,previous=base64.b64encode(prior).decode(),
+                candidate=base64.b64encode(raw).decode(),previous_sha256=active.prior_sha256,
+                candidate_sha256=digest,previous_reviews=[review],current_reviews=[review],
+                previous_web_review=None,current_web_review=web_review,retired_web_reviews=[],
+                resource_record=snapshot,resource_phase="ACTIVE",termination_identity=None)
+            tls._store_private_relay_frontend_journal(root,journal)
+            generation.verified_generation=(digest,frozenset(generation._workers()))
+            generation.verified_web_review=web_review
+            generation.verified_web_peer=peer
+            active.transfer(peer)
+            owner.sha256=digest
+            owner._web_stage={"resources":active,"peer":peer,"candidate_sha256":digest,
+                              "prior_sha256":active.prior_sha256}
+            supervisor._web_resources=active
+            supervisor._ingress=None
+            scheduler=self.plugin.SharedRelayIngressScheduler(supervisor,peer,{
+                "pub":{"lease_id":lease_id,"route":lease_route,"mode":"HTTP"}},capacity=2)
+            supervisor._ingress=scheduler
+            entered=threading.Event()
+            def relay(*args,**kwargs):
+                connection,_=kwargs["accepted"]
+                entered.set()
+                while connection.recv(1):
+                    connection.sendall(b"y")
+            supervisor.relay_frontend_ingress=mock.Mock(side_effect=relay)
+            # Exercise the real scheduler and Unix sockets; peer process
+            # authentication is independently covered by native probe tests.
+            peer.accept=lambda l,r:(l.accept()[0],("fixture",))
+            scheduler.start()
+            try:
+                with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as client:
+                    client.settimeout(5)
+                    client.connect(peer.listeners["pub"][1])
+                    self.assertTrue(entered.wait(5))
+                    before=tls._read_private_relay_frontend_journal(root)
+                    result=owner.stage_web_successor(http_port=18480)
+                    self.assertEqual(result["state"],"STAGED")
+                    candidate=owner._web_successor["resources"]
+                    self.assertNotEqual(candidate.candidate_sha256,digest)
+                    self.assertIsNone(generation.web_probe)
+                    self.assertIs(generation.verified_web_peer,peer)
+                    self.assertIs(supervisor._ingress,scheduler)
+                    self.assertIs(supervisor._web_resources,active)
+                    self.assertEqual(len(tls._read_web_resource_inventory(root)),2)
+                    self.assertEqual(tls._read_private_relay_frontend_journal(root),before)
+                    self.assertEqual(path.read_bytes(),raw)
+                    self.assertTrue(scheduler.current())
+                    with self.assertRaisesRegex(ValueError,"staging unavailable"):
+                        owner.stage_web_successor(http_port=18480)
+                    with self.assertRaisesRegex(ValueError,"stage unavailable"):
+                        owner.apply_staged_web_ingress()
+                    client.sendall(b"x")
+                    self.assertEqual(client.recv(1),b"y")
+                    self.assertTrue(owner.discard_staged_web_successor())
+                    self.assertFalse(candidate.material_dir.exists())
+                    self.assertEqual(tls._read_web_resource_inventory(root),{active.transaction_id:snapshot})
+                    self.assertTrue(scheduler.current())
+                    self.assertFalse(owner.discard_staged_web_successor())
+                    with self.assertRaisesRegex(ValueError,"changes active lease or listener scope"):
+                        owner.stage_web_successor(http_port=18481)
+                    # A failed detached-probe construction is compensated
+                    # without stopping the active listener or its request.
+                    with mock.patch.object(tls,"NativeWebRouteProof",side_effect=ValueError("fixture failure")):
+                        with self.assertRaisesRegex(ValueError,"fixture failure"):
+                            owner.stage_web_successor(http_port=18480)
+                    self.assertIsNone(owner._web_successor)
+                    self.assertFalse(owner.blocked)
+                    self.assertEqual(tls._read_web_resource_inventory(root),{active.transaction_id:snapshot})
+                    client.sendall(b"x")
+                    self.assertEqual(client.recv(1),b"y")
+                    generation.reload_exact.assert_not_called()
+            finally:
+                scheduler.retire()
+                scheduler._thread.join(5)
+            self.assertTrue(scheduler.reaped())
 
     def test_installed_qualification_stage_waits_for_complete_reviewed_lane_set(self):
         from unittest import mock
