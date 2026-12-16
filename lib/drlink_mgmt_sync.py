@@ -1952,6 +1952,24 @@ def claim_ai_jobs_on_server(
     return result
 
 
+def renew_uei_running_job_on_server(*, root=None, request):
+    """Existing P-256 signed claim transport with mandatory nonce-bound response MAC."""
+    base=resolve_mgmt_base_url(root)
+    if not base:raise MgmtSyncError('No management URL for execution renewal')
+    response=_request_json('POST',base+'/v1/ai-jobs/claim',
+        {'execution':{'version':1,'renewal':request}},root=root,timeout=3.0)
+    receipt=response.get('execution')
+    if (set(response)!={'execution'} or not isinstance(receipt,dict)
+            or set(receipt)!={'version','state','job_id','attempt_id','grant_digest','sequence','ttl_ms'}
+            or type(receipt['version']) is not int or receipt['version']!=1
+            or any(receipt[k]!=request[k] for k in ('job_id','attempt_id','grant_digest','sequence'))
+            or type(receipt['sequence']) is not int or type(receipt['ttl_ms']) is not int
+            or receipt['state'] not in ('active','revoked')
+            or not (0<receipt['ttl_ms']<=8000 if receipt['state']=='active' else receipt['ttl_ms']==0)):
+        raise MgmtSyncError('Execution renewal receipt invalid')
+    return receipt
+
+
 def complete_ai_job_on_server(
     *,
     root: Optional[str] = None,
@@ -3627,6 +3645,15 @@ def server_claim_ai_jobs(plane, auth: MgmtAuthContext, body: dict, defer_claim=N
     """Claim queued AI jobs for the authenticated Managed Host identity only."""
     machine_id = auth.machine_id
     _require_managed_host(plane, machine_id)
+    if 'execution' in (body or {}) and isinstance(body['execution'],dict) and 'renewal' in body['execution']:
+        _require_response_key(auth)
+        report=body['execution'];public=auth.client.get('mgmt_pubkey')
+        if (set(body)!={'execution'} or set(report)!={'version','renewal'}
+                or type(report['version']) is not int or report['version']!=1
+                or not isinstance(public,str) or not public):
+            raise MgmtAuthError('Invalid enrolled execution renewal')
+        return {'execution':plane.renew_uei_running_job(machine_id,
+            enrollment=hashlib.sha256(public.encode('utf-8')).hexdigest(),request=report['renewal'])}
     if 'execution' in (body or {}):
         # The existing signature/nonce authenticates this request, and the
         # existing response MAC binds the receipt. Record the protocol floor

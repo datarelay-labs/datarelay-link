@@ -150,3 +150,22 @@ execution but does not implement Windows long-job supervision or ConPTY.
 Keep the existing JobSupervisor, job IDs, timeout caps, cursors, claim/complete protocol and terminal metadata. Bind job_start to the approved local default or explicit allowed run_as and exact account identity; poll/input/stop inherit it without switch. Recheck current grants and independently bound local expiry during disconnection; the Server sweep is additional protection, not the offline authority. Account/group/default changes, revocation and expiry fence access and terminate tracked descendants through native containment. Restart verifies process start/boot, account identity, grant expiry and containment; unknown execution is quarantined and never replayed. Existing process-group cleanup and 30-second Server sweep alone do not establish detached descendant termination or offline expiry. Apply the same contract to transient Server jobs; public compatibility is retained until versioned UEI qualification.
 
 The selected UEI Linux boundary uses owner-controlled native containment and terminal receipts, not the existing shell wrapper's child-written `exit` file. The private job root stays owned by the existing management owner. The fixed OS execution limit is distinct from renewable local authorization expiry; the supervisor must enforce the latter and a native watchdog/dependency must stop owned workloads if that supervisor fails. Existing process-group signaling, PID-only recovery and an unconditional watchdog heartbeat are insufficient. Recover exact terminal state or quarantine; never replay a command after uncertain launch. See the native fixture evidence and contract in [Control Plane Architecture](CONTROL_PLANE_ARCHITECTURE.md#unified-execution-identity-uei-target).
+
+### Bounded Command source increment (UEI-3, development only)
+
+The existing signed claim endpoint and `ai_jobs` row now carry exact-attempt
+renewal sequence, expiry and sticky revocation. For negotiated short Commands,
+renewal revalidates the original complete Rule, enrolled target and approved
+account/profile; the authenticated receipt grants at most eight seconds,
+never beyond the original 30-second claim/rule deadline. The Agent subtracts
+request transit time and does not revive an expired receipt. The pre-exec
+child also checks the initial lease deadline, independently of the fixed
+OS maximum. A transient systemd unit with no InvocationID is not a running
+identity: only the exact locally owned live submission in its initial
+inactive/dead state may remain STARTING. Recovery and signaling still require
+a real matching invocation. Metadata/file/directory durability failures fence
+new admission and suppress unconfirmed receipts and their retention deletion
+in the current process. This is not a durable cross-restart security floor.
+The owner watchdog, independent offline/descendant guarantees during supervisor
+failure, long-job integration, Server-self adaptation and installed/mixed-version
+qualification remain pending; the public job contract is unchanged.

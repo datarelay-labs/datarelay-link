@@ -125,6 +125,114 @@ class LongJobTests(unittest.TestCase):
         self.assertEqual(result['reason'],'native_owner_restarted')
         submission.wait(timeout=5)
 
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux systemd observation contract')
+    def test_uei_pending_submission_is_not_a_running_identity(self):
+        import subprocess
+        key='pending-observation';nonce='a'*32
+        meta={'job_key':key,'state':'STARTING','native':{'nonce':nonce,'invocation':None,
+            'boot':Path('/proc/sys/kernel/random/boot_id').read_text().strip()}}
+        pending={'LoadState':'loaded','Description':'DataRelay UEI '+nonce,'ActiveState':'inactive',
+            'SubState':'dead','InvocationID':'','ControlGroup':'','Result':'success',
+            'ExecMainCode':'0','ExecMainStatus':'0'}
+        proc=mock.Mock();proc.poll.return_value=None
+        self.sup._procs[key]=proc;self.sup._native_submissions.add(key)
+        def observation(fields):
+            return subprocess.CompletedProcess([],0,''.join(k+'='+v+'\n' for k,v in fields.items()),'')
+        try:
+            with mock.patch('drlink_agent_jobs.subprocess.run',return_value=observation(pending)):
+                # Exact observed native transition: unit exists before it
+                # receives an invocation. Never record RUNNING or signal it.
+                self.assertEqual(self.sup._refresh_native(meta)['state'],'STARTING')
+                self.assertIsNone(meta['native']['invocation'])
+                with self.assertRaisesRegex(JobError,'identity cannot be confirmed'):
+                    self.sup._native_observe(meta)
+            for changed in ({'Description':'other owner'},{'ActiveState':'active'},
+                            {'ControlGroup':'/system.slice/foreign.service'}, {'ExecMainCode':'1'}):
+                with mock.patch('drlink_agent_jobs.subprocess.run',return_value=observation(dict(pending,**changed))):
+                    with self.assertRaisesRegex(JobError,'identity cannot be confirmed'):
+                        self.sup._refresh_native(meta)
+            with mock.patch('drlink_agent_jobs.subprocess.run',return_value=observation(pending)):
+                meta['native']['invocation']='b'*32
+                with self.assertRaisesRegex(JobError,'identity cannot be confirmed'):
+                    self.sup._refresh_native(meta)
+                meta['native']['invocation']=None
+                proc.poll.return_value=1
+                with self.assertRaisesRegex(JobError,'identity cannot be confirmed'):
+                    self.sup._refresh_native(meta)
+                proc.poll.return_value=None
+                self.sup._native_submissions.discard(key)
+                with self.assertRaisesRegex(JobError,'identity cannot be confirmed'):
+                    self.sup._refresh_native(meta)
+        finally:
+            self.sup._procs.pop(key,None);self.sup._native_submissions.discard(key)
+
+    def test_uei_native_receipt_durability_failure_fences_admission(self):
+        from frp_control_locks import durable_replace
+        import shutil
+        key='durability-fixture'
+        # Hold the supervisor lock while installing a disposable record; the
+        # monitor must not observe a half-created test fixture.
+        with self.sup._lock:
+            (self.root/key).mkdir()
+            meta={'job_key':key,'owner':'p1','native':{'nonce':'0'*32},'state':'DONE',
+                'finished_at':time.time()-30,'retention_ttl':1,'exit_status':0}
+            self.sup._native_authorities[key]=(time.monotonic()+30,lambda:True)
+            def failed_sync(tmp,path):
+                durable_replace(tmp,path)
+                return False
+            try:
+                with mock.patch('frp_control_locks.durable_replace',side_effect=failed_sync):
+                    with self.assertRaisesRegex(JobError,'durability unconfirmed'):
+                        self.sup._save(meta)
+                self.assertTrue(self.sup._native_storage_fault)
+                self.assertNotIn(key,self.sup._native_authorities)
+                self.assertFalse(self.sup.native_short_ready())
+                # The renamed file exists and claims DONE; it must not become
+                # a successful public receipt or be reaped after a fault.
+                self.assertEqual(self.sup._load(key)['state'],'DONE')
+                with self.assertRaisesRegex(JobError,'receipt durability unconfirmed'):
+                    self.sup.poll(key,'p1')
+                self.assertEqual(self.sup.reap_expired(),[])
+                self.assertTrue((self.root/key).exists())
+                with mock.patch('drlink_agent_jobs.os.fsync',side_effect=OSError('fixture file fsync failure')):
+                    with self.assertRaisesRegex(JobError,'durability unconfirmed'):
+                        self.sup._save(meta)
+                self.assertIn(key,self.sup._native_unconfirmed_receipts)
+            finally:
+                shutil.rmtree(self.root/key)
+
+    @unittest.skipUnless(sys.platform.startswith('linux') and os.geteuid()==0,
+                         'native account/cgroup fixture requires Linux root')
+    def test_uei_pre_exec_lease_bounds_delayed_native_submission(self):
+        import pwd,subprocess
+        import drlink_mcp_full_control as full
+        if not Path('/run/systemd/system').is_dir():self.skipTest('native systemd unavailable')
+        users=[u for u in pwd.getpwall() if 1000<=u.pw_uid<60000 and Path(u.pw_dir).is_dir()]
+        if not users:self.skipTest('existing non-root local account unavailable')
+        user=next((u for u in users if u.pw_name=='aella'),users[0])
+        workspace=Path(self._tmp.name)/'workspace';workspace.mkdir();os.chown(workspace,user.pw_uid,user.pw_gid)
+        Path(self._tmp.name).chmod(0o711)
+        profile=full.approve_execution_profile(user.pw_name,{user.pw_name:{'administrative':False,
+            'roots':[str(workspace)],'cwd':str(workspace)}})
+        account=full.approved_execution_account(profile)
+        hard=time.monotonic()+15;launch=time.monotonic()+3
+        original=subprocess.Popen;submitted=[]
+        def delayed(argv,*args,**kwargs):
+            if isinstance(argv,list) and argv[0]=='/usr/bin/systemd-run':
+                submitted.append(True)
+                time.sleep(max(0,launch-time.monotonic())+.1)
+            return original(argv,*args,**kwargs)
+        with mock.patch('drlink_agent_jobs.subprocess.Popen',side_effect=delayed):
+            self.sup.start('native-late-launch','printf unexpected > late-launch',owner='p1',host_id='h1',
+                execution_timeout=15,account=account,cwd=str(workspace),patterns=[str(workspace)+'/**'],
+                authority={'attempt':'late'},authority_deadline=hard,authority_check=lambda:True,
+                launch_deadline=launch)
+        self.assertEqual(submitted,[True])
+        meta,_,_=drain(self.sup,'native-late-launch','p1')
+        self.assertEqual(meta['state'],'UNKNOWN')
+        self.assertEqual(meta['exit_status'],125)
+        self.assertFalse((workspace/'late-launch').exists())
+
     def test_pid_identity_read_failure_is_not_reported_as_missing_process(self):
         from drlink_agent_jobs import _pid_start_token
 

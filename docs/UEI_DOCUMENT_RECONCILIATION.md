@@ -1,6 +1,6 @@
 # UEI document reconciliation and pre-implementation gate
 
-**2026-12-16 — UEI-1 architecture and pre-implementation document design baseline established; UEI-2 common identity/grant foundation implemented; dispatch/configuration integration pending. Final candidate reconciliation remains mandatory.**
+**2026-12-16 — UEI-1 architecture and pre-implementation document design baseline established; UEI-2 common identity/grant and bounded native Command/File/Process dispatch integrated; UEI-3 signed short lease source increment verified; remaining lifecycle/configuration integration pending. Final candidate reconciliation remains mandatory.**
 
 Product base `3c720e80a6f2228e264d499f2e542eb803b68f6a`, existing integration lane. Public docs base `3beda8eb12303d6682b24d7a120633807a136986`, local docs-only commits `44bfc54e07c0292d98bda89702c714730689135a` and `867743fac2e36b4648ac1725b77903077f7b1a8d` (not published).
 
@@ -498,3 +498,46 @@ The existing signed Management API, queue, complete-rule resolver, enrolled atte
 **Evidence:** direct native JobSupervisor fixture `sj_c035d12b2209d25700978a5640856a30` PASS (selected nonroot UID/HOME/file owner, exit 7, separated descendants stopped on local revoke, owner restart UNKNOWN without replay; prior source before final cleanup). Earlier signed Bridge fixture `sj_d3b69fe6515ce9f07b11334798fd8d00` FAILED (actual unit exit 7 but old hermetic 5-second Bridge wait expired before completion). The account-bound path now uses normal bounded product wait and prohibits hermetic inherited-identity fallback. Corrected actual signed MCP/Agent native fixture `sj_dc806e8e8a93d13d9235612d60bfa6f0` PASS in 70.028s: six File/Process operations, default HOME/UID, Git init/actual selected account ownership, exit 7/output, denied root and out-of-scope cwd, denied unsupported async start, local withdrawal while command runs prevented subsequent file creation, no legacy executor. Entire fixture elapsed time is not command latency. Previous focused Supervisor regression `sj_828510d2105c3a70b0caf64ad7634200`: 32 PASS + 1 native fixture SKIP of 33; following Claim regression interrupted with exit -9 (14 dots, no final result; NOT RUN to completion). Actual host IO PSI full avg10 ~46–50%, observed jbd2 commit wait; do not infer exact cause of killed job or weaken product timeout/authority. No further whole-product rerun before integrated freeze.
 
 **Next:** implement renewable signed authority for running work via existing ai_jobs and existing AgentLoop/JobSupervisor, exact advancing sequence, boot-bound monotonic local expiration independent of transport, bounded completed-check owner watchdog and BindsTo containment; preserve fixed OS maximum. Harden owner durability (directory fsync failure must fence native admission, terminal receipt/output ordering, crash/pending-submission and retention reconciliation), bounded output under storage stalls and exact non-replay. Integrate actual Async Job and Server-self adapter on that same owner, then public setup/discovery/CLI/Wizard/Bundle and migration security floor. Existing code is an incremental source checkpoint, not a deployable candidate: live remote rule revocation during running command is not yet an authenticated renewable lease; old binaries/DB restores and unconverted hosts are not yet globally fail-closed. No production/config/account changes.
+
+## UEI-3 source checkpoint — authenticated short lease and native launch/durability fences
+
+The existing `ai_jobs` row owns the exact enrolled attempt, original grant digest,
+renewal sequence, expiry and sticky revoke. The existing signed Management
+claim route and response MAC carry renewal without claiming new jobs. A current
+complete Rule, target approval/profile, enrollment and references must still
+match. The local monotonic receipt subtracts request transit time, is boot-bound
+and cannot revive expired/revoked authority. TTL is at most 8s, never beyond the
+original 30s or Rule deadline. Native pre-exec checks the first lease deadline
+as well as the fixed OS hard maximum. Exact owned transient systemd submission
+may stay STARTING before InvocationID assignment; no acceptance, signaling or
+recovery of an unbound identity. Native receipt metadata write/rename/fsync and
+output fsync failures fence new admission and suppress unconfirmed public
+receipts/retention in the current process; cross-restart security floor remains
+open. No new queue, public surface, account, installed permission or service.
+
+**Evidence (2026-12-16, source integration lane):**
+- Actual native systemd observation `sj_fc3f51160848e739c5db1ed059880aaa` reproduced
+  an exact owner description, loaded/inactive/dead unit with empty InvocationID,
+  followed by a valid invocation. Before fix, source regression
+  `sj_0a5a9f7da09eb6d48d00af39f9a3862a` failed; after fix
+  `sj_d46a8739dacf1d3bd3b3071d1b13d7d7` passed. Strict mismatched-owner, missing
+  local submitter and previously bound invocation rejection retained.
+- Final source test job `sj_b075e5e1097b07ac1eb1eb7ed81679bd`: full supervisor
+  36/36 PASS (37.518s), signed renewal and actual Native MCP/Agent
+  2/2 PASS (16.202s); real local withdrawal marker observed in 0.407s.
+  Includes selected nonroot account/HOME/Git ownership, local and remote revoke,
+  delayed actual systemd launch after lease deadline rejected (125, no file),
+  directory/file fsync fault and unconfirmed terminal retention denial, detached
+  descendant stop and native restart UNKNOWN, sequence/tampered/foreign receipt
+  rejection and sticky remote revocation. The source-only fixture uses Rust
+  capture/drain where available; Rust File ABI remains unavailable in this fixture.
+  No installed, whole-product CI, performance or release qualification.
+
+**Next:** complete the existing owner-watchdog/BindsTo contract with heartbeats
+only after bounded authoritative checks, independently prove offline expiry,
+transport loss and descendant stop even if the supervisor fails/hangs, then
+renewable long-job fixed OS maximum, durable pending/recovery/output handling
+under stalls, shared Async Job and Server-self adaptation. Follow with public
+surfaces and a cross-restart/mixed-version/restore floor, then UEI-4 final
+qualification and full document reconciliation. Preserve earlier Web and NRA
+work; no push/CI before the coordinated freeze.

@@ -308,6 +308,51 @@ class RealManagedHostExecutorTests(unittest.TestCase):
             self.assertEqual(loop.run_once(),0)
         self.assertTrue(loop._account_bound_execution)
 
+    def test_uei_signed_running_renewal(self):
+        import pwd,copy
+        import drlink_mcp_full_control as full
+        from drlink_ai_agent import _RunningExecutionLease
+        from unittest.mock import patch
+        user=pwd.getpwuid(os.geteuid())
+        profile=full.approve_execution_profile(user.pw_name,{user.pw_name:{
+            'administrative':True,'roots':[str(self.agent_a_root)],'cwd':str(self.agent_a_root)}})
+        # Explicit binding in isolated DB; no actual account configuration.
+        rule=self.plane.conn.execute('SELECT id FROM ai_policy_rules WHERE name=?',('ops-'+HOST_A,)).fetchone()[0]
+        self.plane.conn.execute('UPDATE ai_policy_rules SET execution_json=?,row_version=row_version+1 WHERE id=?',
+            (json.dumps({'default':user.pw_name,'accounts':[user.pw_name]}),rule));self.plane.commit_if_autonomous()
+        report={'version':1,'profile':profile,'worker':'native-short-v1'}
+        mgmt.claim_ai_jobs_on_server(root=self.agent_a_tmp,execution=report)
+        def claim():
+            key=self.plane.enqueue_uei_job(principal_id=self.principal['id'],endpoint_object_id=self.plane.get_object(HOST_A)['id'],
+                client_id=MACHINE_A,capability='exec',arguments={'command':'true'})
+            job=mgmt.claim_ai_jobs_on_server(root=self.agent_a_tmp,execution=report)['jobs'][0]
+            self.assertEqual(job['id'],key)
+            return job
+        job=claim();lease=_RunningExecutionLease(self.agent_a_tmp,job,job['execution'],profile)
+        lease.renew();self.assertTrue(lease.valid());self.assertEqual(lease.request['sequence'],1)
+        with self.assertRaisesRegex(Exception,'digest or sequence'):
+            mgmt.renew_uei_running_job_on_server(root=self.agent_a_tmp,request=lease.request)
+        with self.assertRaisesRegex(Exception,'attempt unavailable'):
+            mgmt.renew_uei_running_job_on_server(root=self.agent_b_tmp,request=dict(lease.request,sequence=2))
+        with self.assertRaisesRegex(Exception,'digest or sequence'):
+            mgmt.renew_uei_running_job_on_server(root=self.agent_a_tmp,request=dict(lease.request,sequence=2,grant_digest='0'*64))
+        lease.renew();self.assertEqual(lease.request['sequence'],2)
+        self.plane.conn.execute('UPDATE ai_policy_rules SET row_version=row_version+1 WHERE id=?',(rule,));self.plane.commit_if_autonomous()
+        with self.assertRaisesRegex(Exception,'revoked or expired'):lease.renew()
+        self.assertFalse(lease.valid())
+        self.assertEqual(self.plane.conn.execute('SELECT uei_lease_revoked FROM ai_jobs WHERE id=?',(job['id'],)).fetchone()[0],1)
+        # Even restoring the old Rule version cannot resurrect a revoked attempt.
+        self.plane.conn.execute('UPDATE ai_policy_rules SET row_version=row_version-1 WHERE id=?',(rule,));self.plane.commit_if_autonomous()
+        receipt=mgmt.renew_uei_running_job_on_server(root=self.agent_a_tmp,request=dict(lease.request,sequence=3))
+        self.assertEqual(receipt['state'],'revoked')
+        # New attempt, different nonce. Delayed delivery cannot reset local TTL.
+        other=claim();late=_RunningExecutionLease(self.agent_a_tmp,other,other['execution'],profile)
+        with patch('drlink_ai_agent.time.monotonic',side_effect=[100.,109.]), \
+             patch.object(mgmt,'renew_uei_running_job_on_server',return_value={'state':'active','ttl_ms':8000}):
+            with self.assertRaisesRegex(Exception,'revoked or expired'):late.renew()
+        self.assertFalse(late.valid())
+        with self.assertRaisesRegex(Exception,'expired'):late.renew()
+
     @unittest.skipUnless(sys.platform.startswith('linux') and os.geteuid()==0,
                          'protected Agent state and native account drop require root fixture')
     def test_uei_real_file_dispatch_and_queued_authority_fence(self):
@@ -438,18 +483,51 @@ class RealManagedHostExecutorTests(unittest.TestCase):
                 self.assertTrue(self._call('exec',command='true',run_as='root').get('isError'))
                 self.assertTrue(self._call('job_start',command='true').get('isError'))
                 errors=[]
+                def change_server_rule():
+                    try:
+                        until=time.monotonic()+12
+                        while not (self.agent_a_root/'remote-revoke-started').exists() and time.monotonic()<until:time.sleep(.05)
+                        if not (self.agent_a_root/'remote-revoke-started').exists():raise AssertionError('command never started')
+                        self.plane.conn.execute('UPDATE ai_policy_rules SET row_version=row_version+1 WHERE id=?',(rule,))
+                        self.plane.commit_if_autonomous()
+                    except Exception as exc:errors.append(exc)
+                remote_revoker=threading.Thread(target=change_server_rule);remote_revoker.start()
+                try:
+                    result=self._call('exec',command='printf started > remote-revoke-started; sleep 20; printf unexpected > remote-after-revoke')
+                finally:remote_revoker.join(timeout=15)
+                self.assertFalse(remote_revoker.is_alive());self.assertEqual(errors,[])
+                self.assertTrue(result.get('isError'),result)
+                self.assertEqual(json.loads(self._text(result))['result'],'DENY')
+                self.assertFalse((self.agent_a_root/'remote-after-revoke').exists())
+                self.assertTrue(any(row[0] for row in self.plane.conn.execute('SELECT uei_lease_revoked FROM ai_jobs WHERE capability=?',('exec',))))
+                errors=[]
+                command_returned=threading.Event()
+                started_at=time.monotonic()
+                observed_start=[]
                 def withdraw():
                     try:
-                        until=time.monotonic()+4
-                        while not (self.agent_a_root/'command-started').exists() and time.monotonic()<until:time.sleep(.05)
-                        if not (self.agent_a_root/'command-started').exists():raise AssertionError('command never started')
+                        # Wait for real execution, not an arbitrary queue/setup
+                        # latency target. The original 30s job deadline stays
+                        # unchanged; a denial without execution must still fail.
+                        until=started_at+30
+                        marker=self.agent_a_root/'command-started'
+                        while not marker.exists():
+                            if time.monotonic()>=until or command_returned.wait(.05):
+                                if not marker.exists():raise AssertionError('command never started')
+                        observed_start.append(time.monotonic()-started_at)
                         runtime.persist_approved_agent_execution(self.agent_a_tmp,None,expected_generation=profile['generation'])
                     except Exception as exc:errors.append(exc)
                 revoker=threading.Thread(target=withdraw);revoker.start()
                 try:
                     result=self._call('exec',command='printf started > command-started; sleep 20; printf unexpected > after-revoke')
-                finally:revoker.join(timeout=6)
-                self.assertFalse(revoker.is_alive());self.assertEqual(errors,[])
+                finally:
+                    command_returned.set();revoker.join(timeout=6)
+                self.assertFalse(revoker.is_alive())
+                self.assertEqual(errors,[],{'response':result,'elapsed':time.monotonic()-started_at,
+                    'jobs':[dict(row) for row in self.plane.conn.execute('SELECT status, claimed_at, deadline_at, uei_lease_sequence, uei_lease_revoked FROM ai_jobs WHERE capability=?',('exec',))],
+                    'native':[(m['state'],m.get('reason')) for m in supervisor._all_meta()]})
+                self.assertTrue(observed_start)
+                print('UEI local withdrawal: marker observed after %.3fs'%observed_start[0],flush=True)
                 self.assertTrue(result.get('isError'),result)
                 self.assertEqual(json.loads(self._text(result))['result'],'DENY')
                 self.assertFalse((self.agent_a_root/'after-revoke').exists())

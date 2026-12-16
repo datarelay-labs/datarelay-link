@@ -184,6 +184,7 @@ FILE_CAPABILITIES = frozenset({"read_file", "write_file", "delete_file", "upload
 UEI_FILE_CAPABILITIES = FILE_CAPABILITIES | {"list_processes"}
 UEI_SHORT_CAPABILITIES = UEI_FILE_CAPABILITIES | {"exec"}
 UEI_WORKERS = frozenset({"file-v1", "native-short-v1"})
+UEI_RUNNING_LEASE_SECONDS = 8
 AI_MUTATING_CAPABILITIES = frozenset({"exec", "write_file", "delete_file", "upload_file"})
 AI_TERMINAL_JOB_STATUSES = frozenset(
     {"done", "timeout", "cancelled", "expired", "recovery_required"}
@@ -6950,6 +6951,66 @@ class ControlPlane:
         with self.batch():
             self._assert_request_db_identity()
             return self._claim_ai_jobs_in_batch(client_id,1,uei_enrollment=enrollment)
+
+    def renew_uei_running_job(self, client_id, *, enrollment, request):
+        """Authenticated continuation of an existing Attempt; never claim new work."""
+        import drlink_v24 as v24
+        from drlink_references import revalidate_at_use
+        self._assert_request_db_identity()
+        ensure_ai_jobs_safety_schema_once(self.conn)
+        fields={'job_id','attempt_id','claim_token','grant_digest','sequence','profile'}
+        if (not isinstance(request,dict) or set(request)!=fields
+                or any(not isinstance(request[k],str) or not request[k] or len(request[k])>128
+                       for k in ('job_id','attempt_id','claim_token','grant_digest'))
+                or type(request['sequence']) is not int or not 1<=request['sequence']<2**63-1):
+            raise ControlPlaneError('Invalid execution renewal request')
+        profile=v24.normalize_approved_execution_profile(request['profile'])
+        with self.batch():
+            self._assert_request_db_identity()
+            row=self.conn.execute('SELECT * FROM ai_jobs WHERE id=? AND client_id=?',
+                                  (request['job_id'],client_id)).fetchone()
+            if (not row or row['status']!='running' or row['capability']!='exec'
+                    or row['attempt_id']!=request['attempt_id'] or row['claim_token']!=request['claim_token']):
+                raise ControlPlaneError('Execution renewal attempt unavailable')
+            payload=json.loads(row['payload_json']);authz=payload.get('authz') or {};grant=authz.get('execution')
+            if not isinstance(grant,dict) or grant.get('enrollment')!=enrollment:
+                raise ControlPlaneError('Execution renewal enrollment changed')
+            envelope=dict(grant,job_id=row['id'],attempt_id=row['attempt_id'],claim_token=row['claim_token'],
+                          deadline_at=row['deadline_at'],issued_at=row['claimed_at'])
+            digest=hashlib.sha256(json.dumps(envelope,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode('ascii')).hexdigest()
+            if digest!=request['grant_digest'] or request['sequence']!=row['uei_lease_sequence']+1:
+                raise ControlPlaneError('Execution renewal digest or sequence changed')
+            now=datetime.now(timezone.utc);until=row['uei_lease_until']
+            try:
+                if row['uei_lease_revoked'] or not row['claimed_at'] or not row['deadline_at']:
+                    raise ControlPlaneError('Execution renewal already revoked')
+                # First renewal must arrive within the bounded original claim;
+                # subsequent grants must be renewed before their own expiry.
+                claimed=_parse_ai_job_ts(row['claimed_at'])
+                hard=min(_parse_ai_job_ts(row['deadline_at']),claimed+timedelta(seconds=30))
+                if grant['rule_expiry'] is not None:hard=min(hard,_parse_ai_job_ts(grant['rule_expiry']))
+                prior=_parse_ai_job_ts(until) if until else hard
+                if now>=prior or now>=hard:raise ControlPlaneError('Execution renewal expired')
+                client=self.conn.execute('SELECT * FROM clients WHERE id=?',(client_id,)).fetchone()
+                if (not client or not client['ai_execution_profile_json'] or client['ai_execution_enrollment']!=enrollment
+                        or json.loads(client['ai_execution_profile_json'])!=profile):
+                    raise ControlPlaneError('Execution renewal approval changed')
+                current=self._uei_job_authority(row['principal_id'],row['endpoint_object_id'],client_id,row['capability'],payload['arguments'])
+                if current!=grant or authz.get('references')!=grant['references']:
+                    raise ControlPlaneError('Execution renewal rule changed')
+                revalidate_at_use(self.conn,grant['references'])
+                end=min(hard,now+timedelta(seconds=UEI_RUNNING_LEASE_SECONDS))
+                ttl_ms=int((end-now).total_seconds()*1000)
+                if ttl_ms<=0:raise ControlPlaneError('Execution renewal expired')
+            except (ControlPlaneError,ValueError,TypeError,KeyError,AttributeError):
+                self.conn.execute('UPDATE ai_jobs SET uei_lease_revoked=1 WHERE id=? AND attempt_id=?',
+                                  (row['id'],row['attempt_id']))
+                return {'version':1,'state':'revoked','job_id':row['id'],'attempt_id':row['attempt_id'],
+                        'grant_digest':digest,'sequence':request['sequence'],'ttl_ms':0}
+            self.conn.execute('UPDATE ai_jobs SET uei_lease_sequence=?,uei_lease_until=? WHERE id=? AND attempt_id=?',
+                              (request['sequence'],end.isoformat(),row['id'],row['attempt_id']))
+            return {'version':1,'state':'active','job_id':row['id'],'attempt_id':row['attempt_id'],
+                    'grant_digest':digest,'sequence':request['sequence'],'ttl_ms':ttl_ms}
 
     def assert_legacy_ai_claim_allowed(self, client_id: str) -> None:
         row = self.conn.execute('SELECT ai_execution_version FROM clients WHERE id=?',(client_id,)).fetchone()

@@ -172,6 +172,8 @@ class JobSupervisor:
         self._stdin_open: Dict[str, bool] = {}
         self._native_authorities = {}
         self._native_submissions = set()
+        self._native_storage_fault = False
+        self._native_unconfirmed_receipts = set()
         self._stop_evt = threading.Event()
         self._interval = monitor_interval
         self.monitor_errors = 0
@@ -193,15 +195,30 @@ class JobSupervisor:
     def _save(self, meta: dict) -> None:
         path = self._dir(meta["job_key"]) / "meta.json"
         tmp = path.with_suffix(".tmp")
-        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(meta, fh, sort_keys=True)
-            fh.flush()
-            os.fsync(fh.fileno())
-        from frp_control_locks import durable_replace
-        durable_replace(tmp, path)
+        try:
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(meta, fh, sort_keys=True)
+                fh.flush()
+                os.fsync(fh.fileno())
+            from frp_control_locks import durable_replace
+            durable=durable_replace(tmp, path)
+            if meta.get('native') and not durable:
+                raise OSError('native metadata directory fsync failed')
+        except OSError as exc:
+            if not meta.get('native'):raise
+            # A renamed but unconfirmed file is not a terminal receipt.
+            # Fence new admission and this attempt's public results until
+            # recovery; never erase it or allow a second execution.
+            self._native_storage_failure(meta['job_key'])
+            raise JobError('recovery_required','Native job metadata durability unconfirmed') from exc
         with self._lock:
             self._notify_pollers(meta["job_key"])
+
+    def _native_storage_failure(self,key):
+        self._native_storage_fault=True
+        self._native_unconfirmed_receipts.add(key)
+        self._native_authorities.pop(key,None)
 
     def _notify_pollers(self, key):
         waiter = self._poll_waiters.get(key)
@@ -241,7 +258,7 @@ class JobSupervisor:
     # ---- start -------------------------------------------------------
     def start(self, job_key, command, *, owner, host_id, execution_timeout,
               retention_ttl: int = DEFAULT_RETENTION_TTL, account=None, cwd=None, patterns=None,
-              authority=None, authority_deadline=None, authority_check=None) -> dict:
+              authority=None, authority_deadline=None, authority_check=None, launch_deadline=None) -> dict:
         key = self._check_key(job_key)
         if not isinstance(owner, str) or not owner or not isinstance(host_id, str) or not host_id:
             raise JobError("invalid", "owner and host are required")
@@ -263,7 +280,12 @@ class JobSupervisor:
                     or not isinstance(authority_deadline,(int,float)) or isinstance(authority_deadline,bool)
                     or not 0 < authority_deadline-time.monotonic() <= 30):
                 raise JobError('forbidden','Qualified short native execution authority required')
+            if launch_deadline is None:launch_deadline=authority_deadline
+            if (not isinstance(launch_deadline,(int,float)) or isinstance(launch_deadline,bool)
+                    or not time.monotonic()<launch_deadline<=authority_deadline):
+                raise JobError('forbidden','Native pre-exec authority expired or invalid')
             self._assert_native_root()
+            if self._native_storage_fault:raise JobError('recovery_required','Native job storage requires recovery')
             cwd=allowed_cwd(cwd,patterns,account)
             account.launch_options()
             fingerprint=identity_digest({'request':fingerprint,'authority':authority,'cwd':cwd,
@@ -287,7 +309,7 @@ class JobSupervisor:
                 # Preserve launch intent even on ambiguous submission; never
                 # delete its durable record and invite replay.
                 return self._spawn_native(key,command,owner,host_id,execution_timeout,
-                    retention_ttl,fingerprint,account,cwd,authority,authority_deadline,authority_check)
+                    retention_ttl,fingerprint,account,cwd,authority,authority_deadline,authority_check,launch_deadline)
             try:
                 return self._spawn(key, command, owner, host_id, execution_timeout,
                                    retention_ttl, fingerprint)
@@ -333,7 +355,7 @@ class JobSupervisor:
                     raise JobError('forbidden','Unsafe native job state directory')
 
     def native_short_ready(self):
-        if os.geteuid()!=0 or not sys.platform.startswith('linux'):
+        if os.geteuid()!=0 or not sys.platform.startswith('linux') or self._native_storage_fault:
             return False
         try:
             self._assert_native_root()
@@ -351,7 +373,7 @@ class JobSupervisor:
             raise JobError('recovery_required','Invalid native job ownership record')
         return 'drlink-uei-job-'+nonce+'.service'
 
-    def _native_observe(self,meta):
+    def _native_observe(self,meta,*,allow_pending=False):
         unit=self._native_unit(meta)
         try:
             result=subprocess.run(['/usr/bin/systemctl','show',unit,'--no-pager',
@@ -363,6 +385,20 @@ class JobSupervisor:
         if fields.get('LoadState')=='not-found':
             return None
         native=meta['native']
+        # systemd may publish a transient unit before assigning InvocationID.
+        # This is not a running identity, absence, or terminal evidence. Only
+        # the live, locally owned submission may observe this exact state.
+        # Recovery, signaling and cleanup still require a real invocation.
+        key=meta['job_key'];proc=self._procs.get(key)
+        if (allow_pending and meta['state']=='STARTING' and native.get('invocation') is None
+                and key in self._native_submissions and proc is not None and proc.poll() is None
+                and result.returncode==0 and fields.get('LoadState')=='loaded'
+                and fields.get('Description')=='DataRelay UEI '+native['nonce']
+                and fields.get('ActiveState')=='inactive' and fields.get('SubState')=='dead'
+                and fields.get('InvocationID')=='' and fields.get('ControlGroup')==''
+                and fields.get('Result')=='success' and fields.get('ExecMainCode')=='0'
+                and fields.get('ExecMainStatus')=='0'):
+            return fields
         if (result.returncode or fields.get('LoadState')!='loaded'
                 or fields.get('Description')!='DataRelay UEI '+native['nonce']
                 or not re.fullmatch('[0-9a-f]{32}',fields.get('InvocationID',''))
@@ -389,9 +425,11 @@ class JobSupervisor:
             raise JobError('recovery_required','Native cgroup termination unconfirmed')
 
     def _spawn_native(self,key,command,owner,host_id,execution_timeout,retention_ttl,fingerprint,
-                      account,cwd,authority,authority_deadline,authority_check):
+                      account,cwd,authority,authority_deadline,authority_check,launch_deadline):
         from frp_control_locks import fsync_dir
-        fsync_dir(self.root)
+        if not fsync_dir(self.root):
+            self._native_storage_failure(key)
+            raise JobError('recovery_required','Native launch intent directory durability unconfirmed')
         started=_now();nonce=uuid.uuid4().hex
         meta={'job_key':key,'owner':owner,'host_id':host_id,'state':'STARTING','fingerprint':fingerprint,
               'pid':None,'pgid':None,'pid_start_ticks':None,'started_at':started,
@@ -408,7 +446,7 @@ class JobSupervisor:
                 os.fchmod(out.fileno(),0o600);os.fchmod(err.fileno(),0o600)
                 options=account.launch_options()
                 remaining=min(execution_timeout,authority_deadline-time.monotonic())
-                if remaining<=2 or not authority_check():
+                if remaining<=2 or time.monotonic()>=launch_deadline or not authority_check():
                     raise JobError('forbidden','Native execution authority expired or revoked')
                 # A fixed OS ceiling is independent of Agent connectivity. The
                 # owner also checks the absolute monotonic authority deadline.
@@ -431,7 +469,7 @@ class JobSupervisor:
                     '--property=TimeoutStartSec=1s','--property=RuntimeMaxSec=%.3fs'%runtime_limit,
                     '--property=User='+account.name,'--property=Group='+str(account.gid),'--working-directory='+cwd,
                     '/usr/bin/env','-i',*[k+'='+v for k,v in account.environment().items()],
-                    '/usr/bin/python3','-I','-c',guard,str(authority_deadline-runtime_limit-1),
+                    '/usr/bin/python3','-I','-c',guard,str(min(launch_deadline,authority_deadline-runtime_limit-1)),
                     str(account.uid),str(account.gid),json.dumps(sorted(set(options['extra_groups'])|{account.gid})),cwd,command]
                 proc=subprocess.Popen(argv,stdin=subprocess.PIPE,stdout=out,stderr=err,close_fds=True)
                 self._procs[key]=proc;self._stdin_open[key]=True;self._native_submissions.add(key)
@@ -456,6 +494,12 @@ class JobSupervisor:
         self._native_authorities.pop(key,None)
         self._native_submissions.discard(key)
         self._truncate_outputs(key)
+        try:
+            for stream in ('stdout','stderr'):
+                with open(self._dir(key)/stream,'rb') as fh:os.fsync(fh.fileno())
+        except OSError as exc:
+            self._native_storage_failure(key)
+            raise JobError('recovery_required','Native terminal output durability unconfirmed') from exc
         meta.update(state=state,exit_status=exit_status,signal=sig,reason=reason,finished_at=_now(),stdin_open=False)
         self._save(meta)
         # Only release an exact failed unit after the owner terminal receipt
@@ -478,14 +522,21 @@ class JobSupervisor:
         key=meta['job_key'];native=meta['native'];proc=self._procs.get(key)
         if native['boot']!=Path('/proc/sys/kernel/random/boot_id').read_text().strip():
             return self._native_finish(meta,'UNKNOWN',reason='boot_changed')
-        observed=self._native_observe(meta)
+        observed=self._native_observe(meta,allow_pending=True)
+        if observed is not None and observed['InvocationID']=='':
+            return meta  # exact pending submission; never bind or signal
         if observed is None:
             if proc is not None and proc.poll() is None:
                 # A pending systemd-run submission is not proof of absence.
                 return meta
             return self._native_finish(meta,'UNKNOWN',reason='native_outcome_unconfirmed')
         if not native['invocation']:
-            native['invocation']=observed['InvocationID'];meta['state']='RUNNING';self._save(meta)
+            native['invocation']=observed['InvocationID'];meta['state']='RUNNING'
+            try:self._save(meta)
+            except (OSError,JobError):
+                self._native_storage_failure(key)
+                self._native_stop(meta,observed)
+                raise
         if observed['ActiveState'] in ('failed','inactive') or observed.get('SubState')=='exited':
             code=observed.get('ExecMainCode');status=observed.get('ExecMainStatus');result=observed.get('Result')
             if result=='timeout':return self._native_finish(meta,'TIMEOUT',reason='native_execution_deadline',observed=observed)
@@ -887,7 +938,8 @@ class JobSupervisor:
         removed = []
         with self._lock:
             for meta in self._all_meta():
-                if meta.get("state") in ACTIVE_STATES or not meta.get("finished_at"):
+                if (meta.get("state") in ACTIVE_STATES or not meta.get("finished_at")
+                        or meta["job_key"] in self._native_unconfirmed_receipts):
                     continue
                 if meta["finished_at"] + meta["retention_ttl"] <= now:
                     if meta.get('native') and meta['native']['boot']==Path('/proc/sys/kernel/random/boot_id').read_text().strip():
@@ -985,8 +1037,9 @@ class JobSupervisor:
             return self.stop(key, owner, grace_seconds=args.get("grace_seconds", 5.0))
         raise JobError("invalid", "unsupported job operation")
 
-    @staticmethod
-    def _public(meta: dict) -> dict:
+    def _public(self,meta: dict) -> dict:
+        if meta.get('native') and meta['job_key'] in self._native_unconfirmed_receipts:
+            raise JobError('recovery_required','Native job receipt durability unconfirmed')
         return {
             "job_key": meta["job_key"], "state": meta["state"], "pid": meta.get("pid"),
             "pgid": meta.get("pgid"), "exit_status": meta.get("exit_status"),

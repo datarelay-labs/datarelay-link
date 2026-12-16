@@ -467,6 +467,67 @@ AI_AGENT_CLAIM_TIMEOUT_MARGIN_SECONDS = 10.0
 AI_AGENT_HOLD_HONOURED_FRACTION = 0.5
 
 
+class _RunningExecutionLease:
+    """Process-local lease; no persisted monotonic timestamp survives restart.
+
+    The supervisor's completed-check callback observes this state without
+    network I/O. A late/ambiguous renewal never resurrects expired authority.
+    """
+    def __init__(self, root, job, grant, profile):
+        from drlink_mcp_full_control import identity_digest
+        self.root=root
+        self.request={'job_id':job['id'],'attempt_id':job['attempt_id'],'claim_token':job['claim_token'],
+                      'grant_digest':identity_digest(grant),'profile':profile,'sequence':0}
+        self.boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        self.lock=threading.Lock()
+        self.deadline=0.0
+        self.next_check=0.0
+        self.revoked=False
+        self.inflight=False
+
+    def valid(self):
+        with self.lock:
+            return not self.revoked and time.monotonic()<self.deadline
+
+    def due(self):
+        with self.lock:
+            return not self.revoked and not self.inflight and time.monotonic()>=self.next_check
+
+    def revoke(self):
+        with self.lock:self.revoked=True
+
+    def renew(self):
+        import drlink_mgmt_sync as mgmt
+        with self.lock:
+            started=time.monotonic()
+            previous=self.deadline
+            if self.revoked or self.inflight or (self.request['sequence'] and started>=previous):
+                self.revoked=True
+                raise ControlPlaneError('Execution renewal expired')
+            self.inflight=True
+            request=dict(self.request,sequence=self.request['sequence']+1)
+        try:
+            if Path('/proc/sys/kernel/random/boot_id').read_text().strip()!=self.boot:
+                raise ControlPlaneError('Execution renewal boot changed')
+            receipt=mgmt.renew_uei_running_job_on_server(root=self.root,request=request)
+            with self.lock:
+                # Subtract the entire request/response transit time, not just
+                # processing time; a stale response cannot add authority.
+                now=time.monotonic();end=started+receipt['ttl_ms']/1000
+                if (self.revoked or receipt['state']!='active' or now>=end
+                        or (previous and now>=previous)):
+                    self.revoked=True
+                    raise ControlPlaneError('Execution renewal revoked or expired')
+                self.request=request
+                self.deadline=end
+                self.next_check=min(started+2,now+(end-now)/2)
+        except BaseException:
+            self.revoke()
+            raise
+        finally:
+            with self.lock:self.inflight=False
+
+
 class AgentLoop:
     """Poll the Server for authorized jobs and execute them locally on this host.
 
@@ -662,6 +723,14 @@ class AgentLoop:
         command=job['capability']=='exec'
         if job['capability']!='list_processes' and grant.get('operand')!=args.get('cwd' if command else 'path'):
             raise ControlPlaneError('Execution path binding changed')
+        lease=None
+        if command:
+            # No transport I/O while the local setup transaction is held.
+            initial_profile=runtime.load_approved_agent_execution(self.agent_root)
+            if initial_profile is None:
+                raise ControlPlaneError('Execution target or approval changed')
+            lease=_RunningExecutionLease(self.agent_root,job,grant,initial_profile)
+            lease.renew()
         path,_,_=runtime._read_protected_execution_state(self.agent_root)
         # Serialize setup changes through the existing owner lock while the
         # bounded one-shot operation executes; never hold across transport I/O.
@@ -703,7 +772,10 @@ class AgentLoop:
             if supervisor is None or not supervisor.native_short_ready():
                 raise ControlPlaneError('Account-bound native command not ready')
             cwd=full.allowed_cwd(args.get('cwd',account.default_directory),patterns,account)
+            if profile!=initial_profile or not lease.valid():
+                raise ControlPlaneError('Execution renewal expired or approval changed before launch')
             def current():
+                if not lease.valid():return False
                 _,current_state,current_machine=runtime._read_protected_execution_state(self.agent_root)
                 current_profile=runtime._approved_profile_from_state(current_state,current_machine)
                 if self.stop_event.is_set() or current_machine!=machine or current_profile!=profile:
@@ -715,7 +787,7 @@ class AgentLoop:
             receipt=supervisor.start(job['id'],args.get('command'),owner=grant['principal'],host_id=machine,
                 execution_timeout=30,account=account,cwd=cwd,patterns=patterns,
                 authority={'job_id':job['id'],'attempt_id':job['attempt_id'],'grant_digest':full.identity_digest(grant)},
-                authority_deadline=deadline,authority_check=current)
+                authority_deadline=deadline,authority_check=current,launch_deadline=min(deadline,lease.deadline))
         # A bounded synchronous command has no interactive stdin contract.
         if receipt['state'] in ('STARTING','RUNNING'):
             try:supervisor.input(job['id'],grant['principal'],eof=True)
@@ -723,6 +795,9 @@ class AgentLoop:
                 if exc.code!='closed':raise
         output={'stdout':bytearray(),'stderr':bytearray()};cursors={'stdout':0,'stderr':0}
         while True:
+            if receipt['state'] in ('STARTING','RUNNING') and lease.due():
+                try:lease.renew()
+                except Exception:lease.revoke()
             receipt=supervisor.poll(job['id'],grant['principal'],stdout_cursor=cursors['stdout'],stderr_cursor=cursors['stderr'],wait_ms=100)
             for stream in output:
                 page=receipt[stream];output[stream].extend(base64.b64decode(page['data_b64'],validate=True));cursors[stream]=page['next_cursor']
