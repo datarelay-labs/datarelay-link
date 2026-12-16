@@ -5283,7 +5283,12 @@ After=network-online.target drlink-client.service
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
+WatchdogSec=6s
+TimeoutStartSec=30s
+TimeoutStopSec=2s
+LimitCORE=0
 ExecStart=/usr/bin/python3 /usr/local/lib/drlink/drlink_ai_agent.py
 Restart=always
 RestartSec=5

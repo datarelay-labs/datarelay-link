@@ -541,3 +541,33 @@ under stalls, shared Async Job and Server-self adaptation. Follow with public
 surfaces and a cross-restart/mixed-version/restore floor, then UEI-4 final
 qualification and full document reconciliation. Preserve earlier Web and NRA
 work; no push/CI before the coordinated freeze.
+
+## UEI-3 source checkpoint — Linux owner watchdog and dependency containment
+
+The existing Agent unit now uses Type=notify, NotifyAccess=main, a fixed
+six-second systemd watchdog, bounded startup/stop and disabled core dumps.
+The same JobSupervisor verifies the actual owner PID/start token, invocation,
+unit and watchdog settings, recovers before READY, and feeds only after a
+completed authority/lifecycle scan within two seconds under its admission
+lock. Native job intent binds the owner identity and the transient workload
+unit uses BindsTo/After. The selected-account pre-exec guard rejects owner
+replacement. Installed-root Command readiness requires the watchdog; isolated
+fixture compatibility is retained. No additional watchdog daemon or job
+registry, no installed service or OS permission changes.
+
+**Evidence:** final source logs /tmp/uei-owner-supervisor-final.log (38/38,
+55.153s), /tmp/uei-owner-native-final.log (3/3, 14.375s), and
+/tmp/uei-owner-python-unit-final.log (4/4, 7.417s). Actual systemd fixture
+local lease expiry without renewal stopped both separately sessioned
+descendants in 7.794s; deliberately blocked supervisor stopped both in 5.829s
+with owner Result=watchdog. These are isolated fixture timings, not installed
+or network-loss acceptance. Unit lifecycle script emitted 12 PASS markers
+but its final exit was not available (job poll denied/unavailable); remaining
+unit-lifecycle assertions are unconfirmed. No test weakening, no whole-product
+CI or release qualification.
+
+**Next:** verify actual signed transport loss and recovery; complete durable
+pending/retention and output handling under stalls, renewable Async Job and
+Server-self lifecycle on the same owner. Finish account lifecycle, public
+surfaces and non-widening upgrade/rollback/restore floor before integrated
+freeze/qualification. Preserve prior Web/NRA and parallel PRs.

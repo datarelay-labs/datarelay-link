@@ -23,6 +23,7 @@ import re
 import select
 import shutil
 import signal
+import socket
 import subprocess
 import threading
 import time
@@ -45,6 +46,88 @@ MAX_POLL_WAIT_MS = 5000
 DEFAULT_RETENTION_TTL = 3600
 MAX_RETENTION_TTL = 86400
 KILL_GRACE_SECONDS = 1.0
+NATIVE_OWNER_UNIT = "drlink-ai-agent.service"
+NATIVE_OWNER_WATCHDOG_SECONDS = 6
+NATIVE_OWNER_SWEEP_SECONDS = 2
+
+
+class SystemdOwnerWatchdog:
+    """The existing Agent main process is the sole native workload owner.
+
+    No separate heartbeat worker: only a completed, bounded supervisor scan
+    can notify systemd. An unverified owner cannot admit a bound command.
+    """
+
+    def __init__(self, unit=NATIVE_OWNER_UNIT):
+        if (not sys.platform.startswith("linux") or os.geteuid()!=0
+                or not re.fullmatch(r"[A-Za-z0-9_.@-]+\.service",unit)):
+            raise JobError("configuration","Native owner systemd context unavailable")
+        self.unit=unit
+        self.pid=os.getpid()
+        self.pid_start=_pid_start_token(self.pid)
+        self.invocation=os.environ.get("INVOCATION_ID","")
+        address=os.environ.get("NOTIFY_SOCKET","")
+        if (not self.pid_start or not re.fullmatch("[0-9a-f]{32}",self.invocation)
+                or not address.startswith(("/","@")) or len(address.encode())>107
+                or os.environ.get("WATCHDOG_USEC")!=str(NATIVE_OWNER_WATCHDOG_SECONDS*1000000)
+                or os.environ.get("WATCHDOG_PID",str(self.pid))!=str(self.pid)):
+            raise JobError("configuration","Native owner watchdog context invalid")
+        self.address="\0"+address[1:] if address.startswith("@") else address
+        self.last=0.0
+        self.ready=False
+        self.verify(activating=True)
+
+    def verify(self,*,activating=False):
+        try:
+            result=subprocess.run(["/usr/bin/systemctl","show",self.unit,"--no-pager",
+                "-p","Id,MainPID,InvocationID,WatchdogUSec,NotifyAccess,Type,ActiveState"],
+                capture_output=True,text=True,timeout=2,check=True)
+            fields=dict(line.split("=",1) for line in result.stdout.splitlines() if "=" in line)
+            if (fields.get("Id")!=self.unit or fields.get("MainPID")!=str(self.pid)
+                    or fields.get("InvocationID")!=self.invocation
+                    or fields.get("WatchdogUSec")!="6s" or fields.get("NotifyAccess")!="main"
+                    or fields.get("Type")!="notify"
+                    or fields.get("ActiveState") not in (("activating","active") if activating else ("active",))
+                    or _pid_start_token(self.pid)!=self.pid_start):
+                raise ValueError("owner identity or watchdog settings changed")
+        except (OSError,ValueError,subprocess.SubprocessError) as exc:
+            raise JobError("configuration","Native owner service identity not verified") from exc
+
+    def _notify(self,message):
+        with socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM) as sock:
+            sock.settimeout(.2)
+            sock.sendto(message,self.address)
+        self.last=time.monotonic()
+
+    def activate(self):
+        self.verify(activating=True)
+        self._notify(b"READY=1\nWATCHDOG=1")
+        # READY notification is asynchronous. Observe the actual unit before
+        # allowing any dependent native job to bind to it.
+        deadline=time.monotonic()+2
+        while True:
+            try:
+                self.verify()
+                break
+            except JobError:
+                if time.monotonic()>=deadline:raise
+                time.sleep(.025)
+        self.ready=True
+
+    def fresh(self):
+        return self.ready and 0<=time.monotonic()-self.last<NATIVE_OWNER_WATCHDOG_SECONDS
+
+    def completed_sweep(self,started):
+        now=time.monotonic()
+        if (self.fresh() and 0<=now-started<=NATIVE_OWNER_SWEEP_SECONDS
+                and now-self.last>=1):
+            self._notify(b"WATCHDOG=1")
+
+    def binding(self):
+        if not self.fresh():
+            raise JobError("recovery_required","Native owner watchdog not current")
+        self.verify()
+        return {"unit":self.unit,"invocation":self.invocation,"pid":self.pid,"pid_start":self.pid_start}
 
 _WRAPPER = ('/bin/sh -c "$1"; rc=$?; printf %s "$rc" > "$2.tmp" '
             '&& mv "$2.tmp" "$2"; exit "$rc"')
@@ -81,7 +164,7 @@ _default_lock = threading.Lock()
 _default_supervisor: Optional["JobSupervisor"] = None
 
 
-def default_supervisor() -> "JobSupervisor":
+def default_supervisor(*,owner_watchdog=None) -> "JobSupervisor":
     """Process-wide supervisor rooted in a private directory; recovers prior jobs once."""
     global _default_supervisor
     with _default_lock:
@@ -95,8 +178,16 @@ def default_supervisor() -> "JobSupervisor":
             if not 1 <= local_cap <= 86400:
                 raise JobError("configuration", "%s must be an integer from 1 to 86400" % _MAX_EXECUTION_ENV)
             sup = JobSupervisor(root, max_execution_seconds=local_cap)
-            sup.recover()
+            try:
+                sup.recover()
+                if owner_watchdog is not None:
+                    sup.attach_owner_watchdog(owner_watchdog)
+            except BaseException:
+                sup.detach()
+                raise
             _default_supervisor = sup
+        elif owner_watchdog is not None and _default_supervisor._owner_watchdog is not owner_watchdog:
+            raise JobError("configuration","Native owner watchdog already initialized differently")
         return _default_supervisor
 
 
@@ -174,12 +265,27 @@ class JobSupervisor:
         self._native_submissions = set()
         self._native_storage_fault = False
         self._native_unconfirmed_receipts = set()
+        self._owner_watchdog = None
         self._stop_evt = threading.Event()
         self._interval = monitor_interval
         self.monitor_errors = 0
         self.last_monitor_error: Optional[str] = None
         self._monitor = threading.Thread(target=self._monitor_loop, name="drlink-jobs", daemon=True)
         self._monitor.start()
+
+    def attach_owner_watchdog(self,watchdog):
+        # Startup recovery must finish before READY; never advertise an
+        # unresolved active native invocation or an unconfirmed receipt.
+        with self._lock:
+            if (self._owner_watchdog is not None or self._native_storage_fault
+                    or self._stop_evt.is_set()
+                    or any(m.get("native") and m["state"] in ACTIVE_STATES for m in self._all_meta())):
+                raise JobError("recovery_required","Native owner recovery incomplete")
+            watchdog.activate()
+            self._owner_watchdog=watchdog
+
+    def owner_watchdog_ready(self):
+        return self._owner_watchdog is not None and self._owner_watchdog.fresh()
 
     # ---- persistence -------------------------------------------------
     def _dir(self, key: str) -> Path:
@@ -355,7 +461,8 @@ class JobSupervisor:
                     raise JobError('forbidden','Unsafe native job state directory')
 
     def native_short_ready(self):
-        if os.geteuid()!=0 or not sys.platform.startswith('linux') or self._native_storage_fault:
+        if (os.geteuid()!=0 or not sys.platform.startswith('linux') or self._native_storage_fault
+                or (self._owner_watchdog is not None and not self.owner_watchdog_ready())):
             return False
         try:
             self._assert_native_root()
@@ -377,7 +484,7 @@ class JobSupervisor:
         unit=self._native_unit(meta)
         try:
             result=subprocess.run(['/usr/bin/systemctl','show',unit,'--no-pager',
-                '-p','LoadState,ActiveState,SubState,Description,InvocationID,Result,ExecMainCode,ExecMainStatus,ControlGroup'],
+                '-p','LoadState,ActiveState,SubState,Description,InvocationID,Result,ExecMainCode,ExecMainStatus,ControlGroup,BindsTo,After'],
                 capture_output=True,text=True,timeout=3,check=False)
             fields=dict(line.split('=',1) for line in result.stdout.splitlines() if '=' in line)
         except (OSError,subprocess.SubprocessError,ValueError) as exc:
@@ -385,6 +492,10 @@ class JobSupervisor:
         if fields.get('LoadState')=='not-found':
             return None
         native=meta['native']
+        owner=native.get("owner_binding")
+        if owner and (owner["unit"] not in fields.get("BindsTo","").split()
+                      or owner["unit"] not in fields.get("After","").split()):
+            raise JobError("recovery_required","Native job owner dependency not verified")
         # systemd may publish a transient unit before assigning InvocationID.
         # This is not a running identity, absence, or terminal evidence. Only
         # the live, locally owned submission may observe this exact state.
@@ -430,6 +541,7 @@ class JobSupervisor:
         if not fsync_dir(self.root):
             self._native_storage_failure(key)
             raise JobError('recovery_required','Native launch intent directory durability unconfirmed')
+        owner_binding=self._owner_watchdog.binding() if self._owner_watchdog is not None else None
         started=_now();nonce=uuid.uuid4().hex
         meta={'job_key':key,'owner':owner,'host_id':host_id,'state':'STARTING','fingerprint':fingerprint,
               'pid':None,'pgid':None,'pid_start_ticks':None,'started_at':started,
@@ -437,7 +549,8 @@ class JobSupervisor:
               'retention_ttl':retention_ttl,'finished_at':None,'exit_status':None,'signal':None,'reason':None,
               'stop_requested':False,'input_total':0,'stdin_open':False,
               'native':{'nonce':nonce,'invocation':None,'boot':Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
-                        'account':account.name,'identity':account.approved_identity,'authority':authority}}
+                        'account':account.name,'identity':account.approved_identity,'authority':authority,
+                        'owner_binding':owner_binding}}
         self._save(meta)
         self._native_authorities[key]=(authority_deadline,authority_check)
         jdir=self._dir(key)
@@ -456,13 +569,22 @@ class JobSupervisor:
                 # The selected-account child verifies its actual OS identity
                 # and latest permissible start before executing any workload.
                 # Reserve one second each for startup and OS stop grace.
-                guard=('import os,sys,json,time; '
-                       'deadline,uid,gid,groups,cwd,command=sys.argv[1:]; '
-                       'ok=(time.monotonic()<float(deadline) and os.getuid()==int(uid) '
-                       'and os.getgid()==int(gid) and sorted(set(os.getgroups())|{os.getgid()})==json.loads(groups) '
-                       'and os.getcwd()==cwd); '
-                       'sys.exit(125) if not ok else os.execve("/bin/sh",["/bin/sh","-c",command],dict(os.environ))')
-                argv=['/usr/bin/systemd-run','--quiet','--no-ask-password','--unit='+unit,
+                guard=(
+                    'import os,sys,json,time\n'
+                    'deadline,uid,gid,groups,cwd,command,pid,token=sys.argv[1:]\n'
+                    'def owner_current():\n'
+                    ' if not pid: return True\n'
+                    ' try:\n'
+                    '  with open("/proc/"+pid+"/stat") as f: fields=f.read().rsplit(")",1)[1].split()\n'
+                    '  return fields[0] not in ("Z","X") and fields[19]==token\n'
+                    ' except (OSError,ValueError,IndexError): return False\n'
+                    'ok=(owner_current() and time.monotonic()<float(deadline) and os.getuid()==int(uid) '
+                    'and os.getgid()==int(gid) and sorted(set(os.getgroups())|{os.getgid()})==json.loads(groups) '
+                    'and os.getcwd()==cwd)\n'
+                    'sys.exit(125) if not ok else os.execve("/bin/sh",["/bin/sh","-c",command],dict(os.environ))')
+                dependencies=[] if owner_binding is None else [
+                    '--property=BindsTo='+owner_binding['unit'],'--property=After='+owner_binding['unit']]
+                argv=['/usr/bin/systemd-run','--quiet','--no-ask-password','--unit='+unit,*dependencies,
                     '--description=DataRelay UEI '+nonce,'--pipe','--wait','--remain-after-exit',
                     '--expand-environment=no','--property=Type=exec','--property=KillMode=control-group',
                     '--property=Delegate=no','--property=SendSIGKILL=yes','--property=TimeoutStopSec=1s',
@@ -470,7 +592,8 @@ class JobSupervisor:
                     '--property=User='+account.name,'--property=Group='+str(account.gid),'--working-directory='+cwd,
                     '/usr/bin/env','-i',*[k+'='+v for k,v in account.environment().items()],
                     '/usr/bin/python3','-I','-c',guard,str(min(launch_deadline,authority_deadline-runtime_limit-1)),
-                    str(account.uid),str(account.gid),json.dumps(sorted(set(options['extra_groups'])|{account.gid})),cwd,command]
+                    str(account.uid),str(account.gid),json.dumps(sorted(set(options['extra_groups'])|{account.gid})),cwd,command,
+                    str(owner_binding['pid']) if owner_binding else '',owner_binding['pid_start'] if owner_binding else '']
                 proc=subprocess.Popen(argv,stdin=subprocess.PIPE,stdout=out,stderr=err,close_fds=True)
                 self._procs[key]=proc;self._stdin_open[key]=True;self._native_submissions.add(key)
             # Preserve STARTING until systemd reports an actual invocation.
@@ -523,12 +646,16 @@ class JobSupervisor:
         if native['boot']!=Path('/proc/sys/kernel/random/boot_id').read_text().strip():
             return self._native_finish(meta,'UNKNOWN',reason='boot_changed')
         observed=self._native_observe(meta,allow_pending=True)
-        if observed is not None and observed['InvocationID']=='':
-            return meta  # exact pending submission; never bind or signal
+        if ((observed is not None and observed['InvocationID']=='')
+                or (observed is None and proc is not None and proc.poll() is None)):
+            # A pending submission is not absence or a running identity.
+            # A bound owner must not heartbeat on expired/uncertain admission.
+            if native.get("owner_binding"):
+                authority=self._native_authorities.get(key)
+                if (authority is None or time.monotonic()>=authority[0] or not authority[1]()):
+                    raise JobError("recovery_required","Pending native authority no longer current")
+            return meta
         if observed is None:
-            if proc is not None and proc.poll() is None:
-                # A pending systemd-run submission is not proof of absence.
-                return meta
             return self._native_finish(meta,'UNKNOWN',reason='native_outcome_unconfirmed')
         if not native['invocation']:
             native['invocation']=observed['InvocationID'];meta['state']='RUNNING'
@@ -722,8 +849,21 @@ class JobSupervisor:
     def _monitor_loop(self) -> None:
         while not self._stop_evt.wait(self._interval):
             try:
+                started=time.monotonic()
                 with self._lock:
+                    watchdog=self._owner_watchdog
                     keys = [m["job_key"] for m in self._all_meta() if m.get("state") in ACTIVE_STATES]
+                    if watchdog is not None:
+                        # One coherent scan under the existing admission lock.
+                        # New admission cannot race between the final check and
+                        # notification; slow/failed scans never feed watchdog.
+                        for key in keys:
+                            if not self._refresh(key):
+                                raise JobError("recovery_required","Active job record disappeared")
+                            self._notify_output_change(key)
+                        if not self._native_storage_fault:
+                            watchdog.completed_sweep(started)
+                        continue
                 for key in keys:
                     with self._lock:
                         self._refresh(key)

@@ -24,7 +24,7 @@ from typing import Optional
 from datetime import datetime, timezone, timedelta
 
 from drlink_control_plane import ControlPlaneError, path_allowed, validate_safe_path
-from drlink_agent_jobs import JOB_OPERATIONS, JobError, default_supervisor
+from drlink_agent_jobs import JOB_OPERATIONS, JobError, SystemdOwnerWatchdog, default_supervisor
 from drlink_mcp_runtime import capture_process, open_native_file_ops
 
 
@@ -590,7 +590,8 @@ class AgentLoop:
                 try:
                     if self._job_supervisor is None and Path(self.agent_root).resolve()==Path('/') and os.geteuid()==0:
                         self._job_supervisor=default_supervisor()
-                    if self._job_supervisor is not None and self._job_supervisor.native_short_ready():
+                    if (self._job_supervisor is not None and self._job_supervisor.native_short_ready()
+                            and (Path(self.agent_root).resolve()!=Path('/') or self._job_supervisor.owner_watchdog_ready())):
                         worker='native-short-v1'
                 except (OSError,JobError,RuntimeError):
                     pass
@@ -769,7 +770,8 @@ class AgentLoop:
                 return full.execute_account_file_action(account,job['capability'],args,patterns,timeout=min(30,remaining),
                     authority_deadline=deadline)
             supervisor=self._job_supervisor
-            if supervisor is None or not supervisor.native_short_ready():
+            if (supervisor is None or not supervisor.native_short_ready()
+                    or (Path(self.agent_root).resolve()==Path('/') and not supervisor.owner_watchdog_ready())):
                 raise ControlPlaneError('Account-bound native command not ready')
             cwd=full.allowed_cwd(args.get('cwd',account.default_directory),patterns,account)
             if profile!=initial_profile or not lease.valid():
@@ -916,7 +918,14 @@ def main(argv=None):
     if not token:
         if agent_root is None:
             agent_root = "/"
-        AgentLoop(agent_root=agent_root, wait_ms=AI_AGENT_CLAIM_WAIT_MS).run()
+        supervisor=None
+        if os.environ.get("NOTIFY_SOCKET") or os.environ.get("WATCHDOG_USEC"):
+            # The installed Linux unit must recover the existing owner before
+            # READY. Older/manual unbound instances cannot advertise UEI Command.
+            if Path(agent_root).resolve()!=Path('/'):
+                raise SystemExit("ERROR: installed watchdog requires the native Agent root")
+            supervisor=default_supervisor(owner_watchdog=SystemdOwnerWatchdog())
+        AgentLoop(agent_root=agent_root, wait_ms=AI_AGENT_CLAIM_WAIT_MS,job_supervisor=supervisor).run()
         return
     if not args.url:
         raise SystemExit("ERROR: bearer-token mode requires --url / DRLINK_MCP_URL")

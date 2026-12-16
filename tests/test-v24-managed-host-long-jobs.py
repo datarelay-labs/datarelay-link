@@ -233,6 +233,121 @@ class LongJobTests(unittest.TestCase):
         self.assertEqual(meta['exit_status'],125)
         self.assertFalse((workspace/'late-launch').exists())
 
+    def test_uei_watchdog_feeds_only_recent_completed_sweeps(self):
+        from drlink_agent_jobs import SystemdOwnerWatchdog
+        watchdog=SystemdOwnerWatchdog.__new__(SystemdOwnerWatchdog)
+        watchdog.ready=True;watchdog.last=100
+        watchdog._notify=mock.Mock()
+        with mock.patch('drlink_agent_jobs.time.monotonic',return_value=102):
+            watchdog.completed_sweep(99)
+            watchdog._notify.assert_not_called()
+            watchdog.completed_sweep(101)
+            watchdog._notify.assert_called_once_with(b'WATCHDOG=1')
+        watchdog._notify.reset_mock()
+        with mock.patch('drlink_agent_jobs.time.monotonic',return_value=107):
+            watchdog.completed_sweep(106)
+            watchdog._notify.assert_not_called()
+
+    @unittest.skipUnless(sys.platform.startswith('linux') and os.geteuid()==0,
+                         'native systemd watchdog fixture requires Linux root')
+    def test_uei_watchdog_and_offline_expiry_contain_detached_descendants(self):
+        import pwd,subprocess,uuid,shlex
+        if not Path('/run/systemd/system').is_dir():
+            self.skipTest('native systemd unavailable')
+        users=[u for u in pwd.getpwall() if 1000<=u.pw_uid<60000 and Path(u.pw_dir).is_dir()]
+        if not users:self.skipTest('existing non-root local account unavailable')
+        user=next((u for u in users if u.pw_name=='aella'),users[0])
+        base=Path(self._tmp.name)
+        base.chmod(0o711)
+        # Isolated native owner process with the production Watchdog class
+        # and JobSupervisor. Never start/stop an installed product unit.
+        script="""import sys,time,os,shlex,json
+from pathlib import Path
+sys.path.insert(0,sys.argv[1])
+from drlink_agent_jobs import JobSupervisor,SystemdOwnerWatchdog
+from drlink_mcp_full_control import approve_execution_profile,approved_execution_account
+base=Path(sys.argv[2]);unit,user,mode=sys.argv[3:]
+workspace=base/'workspace'
+sup=JobSupervisor(str(base/'jobs'))
+sup.recover()
+sup.attach_owner_watchdog(SystemdOwnerWatchdog(unit))
+profile=approve_execution_profile(user,{user:{'administrative':False,'roots':[str(workspace)],'cwd':str(workspace)}})
+account=approved_execution_account(profile)
+code='import os,time; p=os.fork(); os.setsid() if p==0 else None; open("pid-"+str(os.getpid()),"w").write(str(os.getpid())); time.sleep(18); open("unexpected-"+str(os.getpid()),"w").write("bad")'
+cmd='python3 -c '+shlex.quote(code)
+lease=time.monotonic()+8
+sup.start('fixture-job',cmd,owner='fixture',host_id='fixture',execution_timeout=26,
+  account=account,cwd=str(workspace),patterns=[str(workspace)+'/**'],
+  authority={'attempt':mode},authority_deadline=time.monotonic()+26,
+  authority_check=lambda:time.monotonic()<lease,launch_deadline=lease)
+until=time.monotonic()+4
+while len(list(workspace.glob('pid-*')))<2 and time.monotonic()<until:time.sleep(.05)
+assert len(list(workspace.glob('pid-*')))==2
+(base/'started').write_text(str(time.monotonic()))
+if mode=='hang':
+  with sup._lock: time.sleep(20)
+else:
+  while True:
+    receipt=sup.poll('fixture-job','fixture',wait_ms=100)
+    if receipt['state'] not in ('STARTING','RUNNING'):break
+  (base/'receipt').write_text(json.dumps(receipt))
+  time.sleep(12)
+"""
+        def observe(unit):
+            res=subprocess.run(['/usr/bin/systemctl','show',unit,'--no-pager',
+                '-p','LoadState,ActiveState,Result,MainPID,ControlGroup,BindsTo,After'],
+                capture_output=True,text=True,timeout=3,check=True)
+            return dict(line.split('=',1) for line in res.stdout.splitlines() if '=' in line)
+        def wait_until(predicate,seconds,detail):
+            deadline=time.monotonic()+seconds
+            while time.monotonic()<deadline:
+                if predicate():return
+                time.sleep(.05)
+            self.fail(detail)
+        for mode in ('offline','hang'):
+            with self.subTest(mode=mode):
+                fixture=base/mode;fixture.mkdir(mode=0o711)
+                workspace=fixture/'workspace';workspace.mkdir()
+                os.chown(workspace,user.pw_uid,user.pw_gid)
+                owner='drlink-uei-watchdog-fixture-'+uuid.uuid4().hex+'.service'
+                child=None
+                try:
+                    subprocess.run(['/usr/bin/systemd-run','--quiet','--no-block','--unit='+owner,
+                        '--property=Type=notify','--property=NotifyAccess=main','--property=WatchdogSec=6s',
+                        '--property=TimeoutStartSec=30s','--property=TimeoutStopSec=2s','--property=LimitCORE=0',
+                        '--property=Restart=no',sys.executable,'-c',script,str(ROOT/'lib'),str(fixture),owner,user.pw_name,mode],
+                        check=True,capture_output=True,timeout=5)
+                    wait_until(lambda:(fixture/'started').is_file(),12,'fixture did not start: '+owner)
+                    meta=json.loads((fixture/'jobs'/'fixture-job'/'meta.json').read_text())
+                    child='drlink-uei-job-'+meta['native']['nonce']+'.service'
+                    owner_binding=meta['native']['owner_binding']
+                    self.assertEqual(owner_binding['unit'],owner)
+                    self.assertIn(owner,observe(child)['BindsTo'].split())
+                    self.assertIn(owner,observe(child)['After'].split())
+                    pids=[int(path.read_text()) for path in workspace.glob('pid-*')]
+                    self.assertEqual(len(pids),2)
+                    self.assertNotEqual(os.getsid(pids[0]),os.getsid(pids[1]))
+                    started=float((fixture/'started').read_text())
+                    wait_until(lambda:all(not alive(pid) for pid in pids),12,'descendants did not stop: '+mode)
+                    elapsed=time.monotonic()-started
+                    self.assertFalse(list(workspace.glob('unexpected-*')))
+                    self.assertLess(elapsed,12)
+                    if mode=='offline':
+                        wait_until(lambda:(fixture/'receipt').is_file(),4,'missing local revoke receipt')
+                        receipt=json.loads((fixture/'receipt').read_text())
+                        self.assertEqual((receipt['state'],receipt['reason']),('STOPPED','authority_revoked'))
+                        self.assertEqual(observe(owner)['ActiveState'],'active')
+                    else:
+                        wait_until(lambda:observe(owner)['Result']=='watchdog',5,'owner did not fail by watchdog')
+                        self.assertNotEqual(observe(owner)['ActiveState'],'active')
+                    print('UEI native owner %s: both descendants stopped in %.3fs'%(mode,elapsed),flush=True)
+                finally:
+                    # Only unique disposable fixture units created in this test.
+                    for unit in (child,owner):
+                        if unit:
+                            subprocess.run(['/usr/bin/systemctl','stop',unit],capture_output=True,timeout=5)
+                            subprocess.run(['/usr/bin/systemctl','reset-failed',unit],capture_output=True,timeout=5)
+
     def test_pid_identity_read_failure_is_not_reported_as_missing_process(self):
         from drlink_agent_jobs import _pid_start_token
 

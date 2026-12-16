@@ -166,6 +166,19 @@ inactive/dead state may remain STARTING. Recovery and signaling still require
 a real matching invocation. Metadata/file/directory durability failures fence
 new admission and suppress unconfirmed receipts and their retention deletion
 in the current process. This is not a durable cross-restart security floor.
-The owner watchdog, independent offline/descendant guarantees during supervisor
-failure, long-job integration, Server-self adaptation and installed/mixed-version
-qualification remain pending; the public job contract is unchanged.
+The Linux owner watchdog is integrated in the existing Agent service source:
+Type=notify, NotifyAccess=main, a six-second systemd watchdog and BindsTo/After
+on each native workload. READY follows recovery; heartbeats follow only a
+completed authority/lifecycle scan within two seconds under the existing
+admission lock. Pending, stalled or failed checks do not refresh authority;
+expired local lease or lost owner causes containment and never re-execution.
+Native admission binds the exact owner unit, invocation and process start
+identity. The pre-exec guard rejects a replaced owner. Unbound native Agent
+Command execution is not advertised in the installed-root path. No separate
+watchdog service or job registry is introduced. The fixed systemd runtime
+ceiling remains independent of the lease. An isolated native fixture exercised
+local expiry without renewal and a deliberately blocked supervisor, including
+a descendant in a separate process session. This is not a network-loss,
+installed-service or production qualification result. Long-job integration,
+Server-self adaptation and installed/mixed-version qualification remain
+pending; the public job contract is unchanged.
