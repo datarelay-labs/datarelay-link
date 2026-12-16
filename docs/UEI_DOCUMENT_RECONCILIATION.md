@@ -674,3 +674,28 @@ whole-product qualification. Additional fault cases remain: prelaunch
 terminal outcome, bounded stdin across authority expiry, hard output
 cap under supervisor stalls, durable cross-restart/retention floor,
 shared Server-self adapter, generated public surfaces and UEI-4.
+
+## UEI-3 source checkpoint — independently bounded native output
+
+Native workloads now receive stdout/stderr pipes rather than owner-private
+regular file descriptors. One bounded output drain per submission uses the
+existing Rust drain API (existing Python compatibility selection before
+consuming bytes); only each configured prefix is written to private disk.
+The drain has no independent authorization or lifecycle authority.
+Overflow is observed even when the monitor is locked; stalled readers
+backpressure the kernel pipe rather than allowing disk growth. Terminal
+success requires EOF, output fsync and reader completion before reaping.
+On owner restart without the old drain receipt the native outcome is
+UNKNOWN, not complete output. No changed OS account rights or global
+filesystem quota on the selected account.
+
+Fixture sj_ca3f586f1c7e0fffc9cc85189a45865f exit 0, 2/2 PASS (2.046s):
+actual 8 MiB burst, 4096 bytes maximum each stream while supervisor lock
+held, exact-cap normal output remains DONE, overflow becomes OUTPUT_LIMIT.
+Initial fixture failed due to malformed embedded test command quoting;
+corrected fixture and passed without changing assertions. Initial native
+execution and delayed launch tests 2/2 PASS before final refinement
+(sj_49e19321acbafd7c8a691683e094c876). This is bounded-pipe source
+evidence, not full installed qualification or total filesystem quota.
+Next: bounded stdin under the original lease and durable cross-restart
+receipt/retention floor, Server-self and public surface reconciliation.

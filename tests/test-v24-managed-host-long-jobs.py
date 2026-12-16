@@ -125,6 +125,52 @@ class LongJobTests(unittest.TestCase):
         self.assertEqual(result['reason'],'native_owner_restarted')
         submission.wait(timeout=5)
 
+    @unittest.skipUnless(sys.platform.startswith('linux') and os.geteuid()==0,
+                         'native output containment requires Linux root')
+    def test_uei_native_output_hard_cap_during_supervisor_stall(self):
+        import pwd,shlex
+        import drlink_mcp_full_control as full
+        if not Path('/run/systemd/system').is_dir():self.skipTest('native systemd unavailable')
+        users=[u for u in pwd.getpwall() if 1000<=u.pw_uid<60000 and Path(u.pw_dir).is_dir()]
+        if not users:self.skipTest('existing non-root local account unavailable')
+        user=next((u for u in users if u.pw_name=='aella'),users[0])
+        workspace=Path(self._tmp.name)/'workspace';workspace.mkdir()
+        os.chown(workspace,user.pw_uid,user.pw_gid);Path(self._tmp.name).chmod(0o711)
+        profile=full.approve_execution_profile(user.pw_name,{user.pw_name:{
+            'administrative':False,'roots':[str(workspace)],'cwd':str(workspace)}})
+        account=full.approved_execution_account(profile)
+        def start(key,code):
+            return self.sup.start(key,'python3 -c '+shlex.quote(code),owner='p1',host_id='h1',
+                execution_timeout=20,account=account,cwd=str(workspace),patterns=[str(workspace)+'/**'],
+                authority={'attempt':key},authority_deadline=time.monotonic()+20,authority_check=lambda:True)
+        cap=self.sup.output_limit
+        start('exact','import os; os.write(1,b"A"*'+str(cap)+'); os.write(2,b"B"*'+str(cap)+')')
+        receipt,out,err=drain(self.sup,'exact','p1')
+        self.assertEqual(receipt['state'],'DONE')
+        self.assertEqual((out,err),(b'A'*cap,b'B'*cap))
+        code='import os,time\nfrom pathlib import Path\nwhile not Path("go").exists(): time.sleep(.01)\nfor fd,byte in ((1,b"A"),(2,b"B")):\n    for _ in range(64):\n        data=memoryview(byte*65536)\n        while data: data=data[os.write(fd,data):]\nPath("burst-finished").write_text("yes")\ntime.sleep(15)\n'
+        start('overflow',code)
+        until=time.monotonic()+4
+        while self.sup._load('overflow')['state']=='STARTING' and time.monotonic()<until:time.sleep(.05)
+        self.assertEqual(self.sup._load('overflow')['state'],'RUNNING')
+        # The monitor cannot observe the burst or terminate the workload
+        # while this lock is held. The spool itself must bound both files.
+        with self.sup._lock:
+            (workspace/'go').touch()
+            until=time.monotonic()+5
+            while not (workspace/'burst-finished').exists() and time.monotonic()<until:
+                for stream in ('stdout','stderr'):
+                    self.assertLessEqual((self.root/'overflow'/stream).stat().st_size,cap)
+                time.sleep(.01)
+            self.assertTrue((workspace/'burst-finished').exists())
+            self.assertTrue(self.sup._native_output['overflow'].overflow.is_set())
+            self.assertEqual(self.sup._load('overflow')['state'],'RUNNING')
+            self.assertEqual([(self.root/'overflow'/s).stat().st_size for s in ('stdout','stderr')],[cap,cap])
+            print('UEI bounded pipe: 8 MiB burst retained %d bytes per stream with supervisor locked'%cap,flush=True)
+        receipt,out,err=drain(self.sup,'overflow','p1')
+        self.assertEqual((receipt['state'],receipt['reason']),('OUTPUT_LIMIT','output_limit'))
+        self.assertEqual((out,err),(b'A'*cap,b'B'*cap))
+
     @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux native recovery contract')
     def test_uei_prepared_recovery_never_replays_or_fabricates_uncertain_output(self):
         import shutil

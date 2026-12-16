@@ -33,7 +33,7 @@ import sys
 from pathlib import Path
 from typing import Dict, Optional
 
-from drlink_mcp_runtime import write_bounded_input
+from drlink_mcp_runtime import write_bounded_input, drain_process, free_process_watch
 
 _LOG = logging.getLogger("drlink.agent.jobs")
 _KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -242,6 +242,76 @@ def _signal_group(pgid: int, sig: int) -> None:
         pass
 
 
+class _NativeOutputSpool:
+    """One bounded pipe drain per native submission; no policy or job authority.
+
+    The workload receives only pipes, never a writable spool file descriptor.
+    Even when the monitor or this drain stalls, disk growth is bounded by the
+    prefix limit and backpressure by the kernel pipe capacity.
+    """
+    def __init__(self,proc,out_fd,err_fd,limit,timeout):
+        self.proc=proc
+        self.fds=(out_fd,err_fd)
+        self.limit=limit
+        self.timeout=timeout
+        self.sizes=[0,0]
+        self.overflow=threading.Event()
+        self.done=threading.Event()
+        self.error=None
+        self.thread=threading.Thread(target=self._run,name='drlink-native-output',daemon=True)
+
+    def _append(self,index,data):
+        available=max(0,self.limit-self.sizes[index])
+        if len(data)>available:
+            self.overflow.set()
+        prefix=memoryview(data)[:available]
+        while prefix:
+            written=os.write(self.fds[index],prefix)
+            if written<=0:raise OSError('Native output write made no progress')
+            self.sizes[index]+=written
+            prefix=prefix[written:]
+
+    def _fallback(self):
+        # Select before consuming bytes; never fall back after native I/O.
+        streams={self.proc.stdout.fileno():0,self.proc.stderr.fileno():1}
+        for fd in streams:os.set_blocking(fd,False)
+        end=time.monotonic()+self.timeout
+        while streams:
+            remaining=end-time.monotonic()
+            if remaining<=0:raise OSError('Native output drain deadline')
+            ready,_,_=select.select(list(streams),[],[],min(remaining,.2))
+            for fd in ready:
+                try:data=os.read(fd,65536)
+                except BlockingIOError:continue
+                if data:self._append(streams[fd],data)
+                else:del streams[fd]
+
+    def _run(self):
+        try:
+            status=drain_process(self.proc,on_stdout=lambda data:self._append(0,data),
+                on_stderr=lambda data:self._append(1,data),
+                timeout_seconds=self.timeout,wait_for_eof=True)
+            if status is None:self._fallback()
+            elif status!=0:raise OSError('Native output EOF unconfirmed')
+            for fd in self.fds:os.fsync(fd)
+        except BaseException as exc:
+            self.error=type(exc).__name__
+        finally:
+            try:free_process_watch(self.proc)
+            except Exception:self.error=self.error or 'watch_cleanup'
+            for stream in (self.proc.stdout,self.proc.stderr):
+                try:stream.close()
+                except OSError:self.error=self.error or 'pipe_close'
+            for fd in self.fds:
+                try:os.close(fd)
+                except OSError:self.error=self.error or 'output_close'
+            self.done.set()
+
+    def finish(self,timeout=3):
+        if not self.done.wait(timeout) or self.error:
+            raise JobError('recovery_required','Native output drain unconfirmed')
+
+
 class JobSupervisor:
     def __init__(self, root: str, *, max_concurrent: int = 8, max_per_owner: Optional[int] = None,
                  output_limit: int = 1024 * 1024, page_limit: int = 64 * 1024,
@@ -263,6 +333,7 @@ class JobSupervisor:
         self._stdin_open: Dict[str, bool] = {}
         self._native_authorities = {}
         self._native_submissions = set()
+        self._native_output = {}
         self._native_storage_fault = False
         self._native_unconfirmed_receipts = set()
         self._owner_watchdog = None
@@ -574,7 +645,8 @@ class JobSupervisor:
               'stop_requested':False,'input_total':0,'stdin_open':False,
               'native':{'nonce':nonce,'invocation':None,'boot':Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
                         'account':account.name,'identity':account.approved_identity,'authority':authority,
-                        'owner_binding':owner_binding,'submission_phase':'prepared','renewable':renewable}}
+                        'owner_binding':owner_binding,'submission_phase':'prepared','renewable':renewable,
+                        'output_mode':'bounded-pipe-v1'}}
         self._save(meta)
         self._native_authorities[key]=(authority_deadline,authority_check)
         jdir=self._dir(key)
@@ -630,8 +702,28 @@ class JobSupervisor:
                 self._save(meta)
                 if time.monotonic()>=launch_deadline or not authority_check():
                     raise JobError('forbidden','Native execution authority expired or revoked')
-                proc=subprocess.Popen(argv,stdin=subprocess.PIPE,stdout=out,stderr=err,close_fds=True)
+                # Never pass the owner-private regular files to systemd or
+                # its workload. Only the existing owner can append a bounded
+                # prefix through these duplicate descriptors.
+                out_fd=os.dup(out.fileno())
+                try:err_fd=os.dup(err.fileno())
+                except BaseException:
+                    os.close(out_fd);raise
+                try:
+                    proc=subprocess.Popen(argv,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,close_fds=True)
+                except BaseException:
+                    os.close(out_fd);os.close(err_fd);raise
                 self._procs[key]=proc;self._stdin_open[key]=True;self._native_submissions.add(key)
+                spool=_NativeOutputSpool(proc,out_fd,err_fd,self.output_limit,remaining+10)
+                self._native_output[key]=spool
+                try:spool.thread.start()
+                except BaseException:
+                    proc.stdout.close();proc.stderr.close()
+                    os.close(out_fd);os.close(err_fd)
+                    spool.error='thread_start';spool.done.set()
+                    self._native_storage_failure(key)
+                    raise
             # Preserve STARTING until systemd reports an actual invocation.
             meta['stdin_open']=True;self._save(meta)
             return self._public(self._refresh(key))
@@ -645,11 +737,33 @@ class JobSupervisor:
         self._native_stop(meta,observed)
         key=meta['job_key'];proc=self._procs.get(key)
         self._close_stdin(key)
+        spool=self._native_output.get(key)
+        # The native drain observes child exit without reaping. Reap only
+        # after the reader is finished; otherwise its watch can race wait().
+        if spool is not None:
+            try:spool.finish()
+            except JobError:
+                self._native_storage_failure(key)
+                if spool.done.is_set() and proc is not None:
+                    try:proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:pass
+                    else:self._procs.pop(key,None)
+                raise
+            if spool.overflow.is_set() and state not in ('UNKNOWN','STOPPED','TIMEOUT'):
+                state,reason='OUTPUT_LIMIT','output_limit'
+                exit_status,sig=None,None
+        elif (meta['native'].get('output_mode')=='bounded-pipe-v1'
+              and meta['native'].get('submission_phase')!='prepared'):
+            # A restarted owner cannot prove that all previous pipe bytes
+            # were saved. Never turn an observed exit into complete output.
+            state,reason='UNKNOWN','native_owner_restarted'
+            exit_status,sig=None,None
         if proc is not None:
             try:proc.wait(timeout=3)
             except subprocess.TimeoutExpired as exc:
                 raise JobError('recovery_required','Native submission outcome unconfirmed') from exc
-            self._procs.pop(key,None)
+        self._native_output.pop(key,None)
+        self._procs.pop(key,None)
         self._native_authorities.pop(key,None)
         self._native_submissions.discard(key)
         try:
@@ -736,6 +850,11 @@ class JobSupervisor:
                 self._native_storage_failure(key)
                 self._native_stop(meta,observed)
                 raise
+        spool=self._native_output.get(key)
+        if spool is not None and spool.error:
+            return self._native_finish(meta,'UNKNOWN',reason='native_output_unconfirmed',observed=observed)
+        if spool is not None and spool.overflow.is_set():
+            return self._native_finish(meta,'OUTPUT_LIMIT',reason='output_limit',observed=observed)
         if observed['ActiveState'] in ('failed','inactive') or observed.get('SubState')=='exited':
             code=observed.get('ExecMainCode');status=observed.get('ExecMainStatus');result=observed.get('Result')
             if result=='timeout':return self._native_finish(meta,'TIMEOUT',reason='native_execution_deadline',observed=observed)
@@ -1224,6 +1343,9 @@ class JobSupervisor:
             self._procs.clear()
             self._native_authorities.clear()
             self._native_submissions.clear()
+            # Detached fixture capture remains bounded until the old native
+            # unit stops; no new owner adopts the old in-memory drain.
+            self._native_output.clear()
 
     def shutdown_children(self) -> None:
         """Kill every still-active job of this root (tests/service shutdown) and stop monitoring."""
