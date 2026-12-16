@@ -498,7 +498,7 @@ def _assert_execution_quiescent(root: Path):
     fresh admission before the final check. Never delete live reservations.
     """
     import sqlite3
-    from drlink_control_db import utc_now_iso
+    from drlink_control_db import utc_now_iso,ConnectionWriter
     db=root/CONTROL_DB_REL
     if db.is_symlink() or not db.is_file():
         raise RestoreError("RECOVERY_REQUIRED: UEI recovery requires readable current execution history")
@@ -508,19 +508,18 @@ def _assert_execution_quiescent(root: Path):
     conn=None
     try:
         conn=sqlite3.connect(db.resolve().as_uri()+"?mode=rw",uri=True,timeout=5,isolation_level=None)
-        conn.execute("BEGIN IMMEDIATE")
-        now=utc_now_iso()
-        if conn.execute("SELECT 1 FROM ai_jobs WHERE status IN ('queued','running') "
-            "OR (status!='done' AND claimed_at IS NOT NULL AND (deadline_at IS NULL OR deadline_at>?)) LIMIT 1",(now,)).fetchone():
-            raise RestoreError("UEI recovery requires terminal or expired execution attempts")
-        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='managed_job_reservations'").fetchone():
-            if conn.execute("SELECT 1 FROM managed_job_reservations WHERE terminal_state IS NULL AND expires_at>? LIMIT 1",(now,)).fetchone():
-                raise RestoreError("UEI recovery requires completed or expired Managed Host reservations")
+        with ConnectionWriter(conn).batch():
+            now=utc_now_iso()
+            if conn.execute("SELECT 1 FROM ai_jobs WHERE status IN ('queued','running') "
+                "OR (status!='done' AND claimed_at IS NOT NULL AND (deadline_at IS NULL OR deadline_at>?)) LIMIT 1",(now,)).fetchone():
+                raise RestoreError("UEI recovery requires terminal or expired execution attempts")
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='managed_job_reservations'").fetchone():
+                if conn.execute("SELECT 1 FROM managed_job_reservations WHERE terminal_state IS NULL AND expires_at>? LIMIT 1",(now,)).fetchone():
+                    raise RestoreError("UEI recovery requires completed or expired Managed Host reservations")
     except sqlite3.Error as exc:
         raise RestoreError("RECOVERY_REQUIRED: unable to prove execution quiescence; preserve current execution history") from exc
     finally:
         if conn is not None:
-            if conn.in_transaction:conn.rollback()
             conn.close()
 
 

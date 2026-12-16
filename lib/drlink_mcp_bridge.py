@@ -1624,11 +1624,16 @@ class MCPBridge:
         # Signed renewable attempts self-revoke on lease loss. Existing
         # reservation cleanup observes the same durable original row.
         with self._lock, self.plane.batch():
-            self.plane.conn.execute(
-                "UPDATE managed_job_reservations SET terminal_state='RECONCILED' "
-                "WHERE terminal_state IS NULL AND job_id IN (SELECT json_extract(payload_json,'$.arguments.job_key') "
+            terminal_predicate = (
+                "terminal_state IS NULL AND job_id IN (SELECT json_extract(payload_json,'$.arguments.job_key') "
                 "FROM ai_jobs WHERE json_type(payload_json,'$.authz.execution.execution_timeout')='integer' "
                 "AND status IN ('done','expired','cancelled','recovery_required','timeout'))")
+            expected = self.plane.conn.execute(
+                "SELECT COUNT(*) FROM managed_job_reservations WHERE " + terminal_predicate).fetchone()[0]
+            changed = self.plane.conn.execute(
+                "UPDATE managed_job_reservations SET terminal_state='RECONCILED' WHERE " + terminal_predicate).rowcount
+            if changed != expected:
+                raise ControlPlaneError("Managed Job terminal reconciliation changed during writer transaction")
         floor = (now - timedelta(seconds=MAX_JOB_EXECUTION_SECONDS + JOB_SWEEP_GRACE_SECONDS)).strftime("%Y-%m-%d")
         rows = self.plane.conn.execute(
             "SELECT id, principal_id, endpoint_object_id, client_id, created_at, payload_json FROM ai_jobs "

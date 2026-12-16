@@ -1917,10 +1917,11 @@ def assert_web_relay_quiescent(root,*,allow_legacy_unreadable=False):
 
 
 def _web_relay_store_lease(plane,lease):
-    plane.conn.execute("INSERT INTO system_meta(key,value) VALUES (?,?) "
-                       "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                       (_WEB_RELAY_LEASE_PREFIX+lease['lease_id'],
-                        json.dumps(lease,sort_keys=True,separators=(',',':'))))
+    with plane.batch():
+        plane.conn.execute("INSERT INTO system_meta(key,value) VALUES (?,?) "
+                           "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                           (_WEB_RELAY_LEASE_PREFIX+lease['lease_id'],
+                            json.dumps(lease,sort_keys=True,separators=(',',':'))))
 
 
 def _web_relay_port_unoccupied(port):
@@ -1986,9 +1987,10 @@ def _managed_relay_head(plane,owner,epoch):
 
 
 def _managed_relay_store_head(plane,owner,record):
-    plane.conn.execute("INSERT INTO system_meta(key,value) VALUES (?,?) "
-        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        (_MANAGED_RELAY_ATTEMPT_PREFIX+owner,json.dumps(record,sort_keys=True,separators=(',',':'))))
+    with plane.batch():
+        plane.conn.execute("INSERT INTO system_meta(key,value) VALUES (?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (_MANAGED_RELAY_ATTEMPT_PREFIX+owner,json.dumps(record,sort_keys=True,separators=(',',':'))))
 
 
 def _managed_relay_next(head):

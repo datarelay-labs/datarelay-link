@@ -1072,3 +1072,45 @@ the redundant local build; use existing target-native CI run 49921374716
 for verified artifacts, subject to actual job and provenance checks.
 Remote source HEAD confirmed exactly b9abde46 (sj_fb1c55c0f94fcb029aa33e8fb80d1e1a).
 The documentation-only follow-up does not modify native build inputs.
+
+## WP2 integrated source audit — first remediation batch (2026-12-17)
+
+WP1 source closure at b9abde46 is verified (clean worktree at entry).
+Existing source integration imports NRA 2e7207f7 and MCP profile
+consistency, and includes Managed Remote Service ancestry. HSI
+9905d784 and its descendants reconcile the HTTPS ingress P0 change
+with the shared SNI owner; do not reapply the older hotfix blindly.
+Latest PR delta reconciliation and remaining admitted HSI source
+are not yet complete. The expensive whole-history git cherry scan
+sj_9bae3b0640a122e06f4feb687c0cd4cf terminated -9, not evidence
+of equivalence; use bounded source/PR comparisons instead.
+
+Actual structure audit sj_a6f917f4a8da1d4705bb07df9c5f907e FAIL:
+S2 6, S3 1, S5 16, S6 342 (total including baseline).
+Use existing writer scopes for UEI floor, Web Relay durable head/lease,
+mixed Bundle port projection and restore quiescence; check the
+terminal Managed Job reservation reconciliation count under the
+existing writer transaction. No structural baseline or rule changes.
+Recheck sj_793d1fd6ce2d63c69c9074cdcce98818 FAIL, S2=0, S3=0,
+S5=15, S6=342, stale baseline entries 3. Remaining findings require
+semantic review (including fail-closed cleanup vs swallowed failure),
+not blanket suppression. Affected tests 16/16 PASS:
+sj_29fd8815030ff2f8b240ce5c5357387f 12/12 (UEI floor 2,
+full restore 8, managed sweeper 2); sj_e563f7dfbc8ca8bf211d3c8bea19c234
+3/3 managed relay reservation/replacement/renewal; and
+sj_eefd95f28b06e489fc6b3bb6fe1f19ac 1/1 mixed Bundle compensation.
+AST and diff checks pass. All four broader native/restore/ingress
+suites are already registered in run-all.sh; do not duplicate the
+full gate in Fast PR merely to count registrations.
+
+Existing packaged artifacts are stale: MCP verifier
+sj_bf0a5c0d399f9d8a02c2f82b068b1bce exit 1 (Linux aarch64
+source changed since build); runtime verifier
+sj_af09c520d0ac80dacad5b5a83bda944a exit 1 (macOS arm64 source
+changed since build). Existing metadata source 7d7bc1ac is not the
+current source. Pinned Rust 1.75.0 with both Linux targets is present.
+No candidate freeze, package build, push, CI, installed service or
+production changes. Next: finish the remaining structural audit and
+cross-lane source reconciliation, then one verified native build
+and derived artifact closure, exact-candidate CI; measured WP3 and
+WP4 remain pending. No release claim.

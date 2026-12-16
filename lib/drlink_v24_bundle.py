@@ -2230,19 +2230,20 @@ def _apply_mixed_port_change(plane,change):
     v24._record_agent_mgmt_effect(plane,{"op":"reviewed-port","name":name,"root":plane.root,
         "epoch":epoch,"prior":review["prior"],"prior_selector":review["prior_selector"],"after":after})
     change["applied_port_version"]=after
-    if receipt is None:
-        plane.conn.execute("DELETE FROM agent_remote_services WHERE name=? COLLATE NOCASE",(name,))
-    else:
-        # Same durable runtime projection as the ordinary Agent writer; no
-        # legacy online upsert or offline queue can be invoked for this effect.
-        plane.conn.execute("INSERT OR REPLACE INTO agent_remote_services"
-            "(name,destination,destination_client_id,service_object,enabled,status,endpoint_host,endpoint_port,"
-            "pending_allocation,delete_pending,pool_class,public_hostname,reason,updated_at)"
-            "VALUES(?,?,?,?,?,?,?,?,0,0,?,?,?,?)",
-            (receipt["name"],receipt["destination"],receipt.get("destination_client_id"),receipt["service"],
-             int(receipt["enabled"]),"DEGRADED" if receipt["enabled"] else "DISABLED",receipt["endpoint_host"],
-             receipt["endpoint_port"],receipt["pool_class"],receipt.get("public_hostname"),
-             receipt.get("reason",""),v24.utc_now_iso()))
+    with plane.batch():
+        if receipt is None:
+            plane.conn.execute("DELETE FROM agent_remote_services WHERE name=? COLLATE NOCASE",(name,))
+        else:
+            # Same durable runtime projection as the ordinary Agent writer; no
+            # legacy online upsert or offline queue can be invoked for this effect.
+            plane.conn.execute("INSERT OR REPLACE INTO agent_remote_services"
+                "(name,destination,destination_client_id,service_object,enabled,status,endpoint_host,endpoint_port,"
+                "pending_allocation,delete_pending,pool_class,public_hostname,reason,updated_at)"
+                "VALUES(?,?,?,?,?,?,?,?,0,0,?,?,?,?)",
+                (receipt["name"],receipt["destination"],receipt.get("destination_client_id"),receipt["service"],
+                 int(receipt["enabled"]),"DEGRADED" if receipt["enabled"] else "DISABLED",receipt["endpoint_host"],
+                 receipt["endpoint_port"],receipt["pool_class"],receipt.get("public_hostname"),
+                 receipt.get("reason",""),v24.utc_now_iso()))
     change["applied_port_definition"] = (mgmt.reviewed_port_definition(receipt) if receipt else None)
 
 

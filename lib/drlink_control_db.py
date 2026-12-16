@@ -943,11 +943,12 @@ def has_uei_execution_state(conn: sqlite3.Connection) -> bool:
 def retain_uei_security_floor(conn: sqlite3.Connection) -> None:
     """Once authority is negotiated, retain the compatibility floor even after
     the last Rule/host/job is removed. Caller owns the existing transaction."""
-    prior=conn.execute("SELECT value FROM system_meta WHERE key='uei_security_floor'").fetchone()
-    if prior is not None and (not str(prior[0]).isdigit() or int(prior[0])>UEI_SECURITY_FLOOR):
-        raise ControlPlaneError("Unsupported retained execution security floor")
-    conn.execute("INSERT OR REPLACE INTO system_meta(key,value) VALUES ('uei_security_floor',?)",
-                 (str(UEI_SECURITY_FLOOR),))
+    with ConnectionWriter(conn).batch():
+        prior=conn.execute("SELECT value FROM system_meta WHERE key='uei_security_floor'").fetchone()
+        if prior is not None and (not str(prior[0]).isdigit() or int(prior[0])>UEI_SECURITY_FLOOR):
+            raise ControlPlaneError("Unsupported retained execution security floor")
+        conn.execute("INSERT OR REPLACE INTO system_meta(key,value) VALUES ('uei_security_floor',?)",
+                     (str(UEI_SECURITY_FLOOR),))
 
 
 def uei_legacy_disabled(conn: sqlite3.Connection) -> bool:
@@ -959,16 +960,17 @@ def activate_uei_global_cutover(conn: sqlite3.Connection) -> None:
     writer transaction. Do not implicitly migrate an inherited-account job.
     Existing native attempts retain their independent signed lease fences.
     """
-    if uei_legacy_disabled(conn):
+    with ConnectionWriter(conn).batch():
+        if uei_legacy_disabled(conn):
+            retain_uei_security_floor(conn)
+            return
+        for row in conn.execute("SELECT status,payload_json FROM ai_jobs WHERE status IN ('queued','running')"):
+            try:bound=isinstance(json.loads(row[1]).get("authz",{}).get("execution"),dict)
+            except (ValueError,TypeError,AttributeError):bound=False
+            if not bound:
+                raise ControlPlaneError("UEI cutover requires quiescent legacy AI jobs; no execution authority changed")
         retain_uei_security_floor(conn)
-        return
-    for row in conn.execute("SELECT status,payload_json FROM ai_jobs WHERE status IN ('queued','running')"):
-        try:bound=isinstance(json.loads(row[1]).get("authz",{}).get("execution"),dict)
-        except (ValueError,TypeError,AttributeError):bound=False
-        if not bound:
-            raise ControlPlaneError("UEI cutover requires quiescent legacy AI jobs; no execution authority changed")
-    retain_uei_security_floor(conn)
-    conn.execute("INSERT INTO system_meta(key,value) VALUES ('uei_global_cutover',?)",(str(UEI_SECURITY_FLOOR),))
+        conn.execute("INSERT INTO system_meta(key,value) VALUES ('uei_global_cutover',?)",(str(UEI_SECURITY_FLOOR),))
 
 
 def uei_recovery_epoch(conn: sqlite3.Connection):
