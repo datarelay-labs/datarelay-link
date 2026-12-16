@@ -150,6 +150,63 @@ class ScopeTests(unittest.TestCase):
                 finally:
                     plane.close()
 
+    def test_acme_candidate_review_fences_unrelated_publication_and_preserves_old_record(self):
+        from drlink_control_plane import ControlPlane
+        import frp_frontend as frontend
+        from copy import deepcopy
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/"etc/drlink").mkdir(parents=True)
+            config={"role":"server","public_ip":"control.example.com","publication_domain":"example.com",
+                    "deployment_mode":"single443","frp_control_public_port":443,
+                    "web_relay_port_start":18000,"web_relay_port_end":18009,"web_relay_public_ingress":True}
+            (root/"etc/drlink/config.json").write_text(json.dumps(config))
+            conf=root/"etc/drlink/frontend.conf"
+            conf.write_text("# prior frontend\n")
+            with patch.dict(os.environ,{"FRP_DEPLOY_TEST_ROOT":tmp,"DRLINK_SKIP_ACTIVATION":"1"}):
+                plane=ControlPlane(tmp)
+                try:
+                    for owner,name in (("a"*32,"portal"),("b"*32,"other")):
+                        plane.upsert_client(owner,label=name,hostname=name)
+                        plane.reserve_pending_web_publication(owner,name,destination="this-host",
+                            service="https",enabled=True,tls_mode="server")
+                    host="portal.example.com"
+                    first=tls._stage_remote_service_material(root,*self.material((host,)))
+                    other=tls._stage_remote_service_material(root,*self.material(("other.example.com",)))
+                    review=tls.review_remote_service_acme(plane,host,expected_revision=first["revision"])
+                    cert,key,chain=self.material((host,))
+                    original_plan=frontend.plan_pending_web_ingress
+                    old_record=(tls._remote_service_store(root)/(first["scope_id"]+".json")).read_bytes()
+                    def project(pl,**kwargs):
+                        value=original_plan(pl,**kwargs)
+                        records=kwargs.get("records",[])
+                        if any(r.get("scope_id")==first["scope_id"] and r.get("revision")!=first["revision"] for r in records):
+                            value=deepcopy(value)
+                            unrelated=next(r for r in value["routes"] if r["hostname"]=="other.example.com")
+                            unrelated["origin_host"]="different.example.com"
+                            value["digest"]=frontend._web_ingress_digest({k:v for k,v in value.items() if k!="digest"})
+                        return value
+                    with patch.object(tls,"preflight_hostname",return_value={"ok":True}), \
+                            patch.object(tls,"_validate_frontend_candidate"), \
+                            patch.object(tls,"issue_acme_certificate",return_value={"fullchain_pem":cert+chain,"key_pem":key}), \
+                            patch.object(frontend,"plan_pending_web_ingress",side_effect=project):
+                        with self.assertRaises(tls.McpTlsError) as error:
+                            tls.issue_reviewed_remote_service_acme(plane,review,reload=False)
+                        self.assertEqual(error.exception.failure_class,"CERT_SCOPE_CONFLICT")
+                    self.assertEqual((tls._remote_service_store(root)/(first["scope_id"]+".json")).read_bytes(),old_record)
+                    self.assertEqual(frontend.plan_pending_web_ingress(plane)["digest"],review["plan_digest"])
+                    self.assertFalse(plane.conn.in_transaction)
+                    self.assertFalse(tls._issuance_receipt_path(root).exists())
+                    self.assertEqual(conf.read_text(),"# prior frontend\n")
+                    with patch.object(tls,"preflight_hostname",return_value={"ok":True}), \
+                            patch.object(tls,"_validate_frontend_candidate"), \
+                            patch.object(tls,"issue_acme_certificate",return_value={"fullchain_pem":cert+chain,"key_pem":key}):
+                        rotated=tls.issue_reviewed_remote_service_acme(plane,review,reload=False)
+                    self.assertNotEqual(rotated["revision"],first["revision"])
+                    self.assertEqual(tls.select_remote_service_certificate(root,"other.example.com")["revision"],other["revision"])
+                finally:
+                    plane.close()
+
     def test_automatic_acme_renewal_scope_backoff_and_manual_override(self):
         from drlink_control_plane import ControlPlane
         import frp_frontend as frontend

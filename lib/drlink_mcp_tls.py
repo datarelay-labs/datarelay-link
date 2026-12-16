@@ -1312,7 +1312,8 @@ def stage_remote_service_certificate(root, *, cert_path, key_path, chain_path=No
 _UNREVIEWED_REMOTE_CERT_REVISION=object()
 
 
-def _stage_remote_service_material(root,cert,key,chain=None,*,expected_revision=_UNREVIEWED_REMOTE_CERT_REVISION,renewal_policy=None):
+def _stage_remote_service_material(root,cert,key,chain=None,*,expected_revision=_UNREVIEWED_REMOTE_CERT_REVISION,
+                                   renewal_policy=None,review_candidate=None):
     """One canonical scope writer for operator import and reviewed issuance."""
     try:
         scope, names, host = _remote_service_scope(_pem_first_cert(cert))
@@ -1337,7 +1338,8 @@ def _stage_remote_service_material(root,cert,key,chain=None,*,expected_revision=
             store.mkdir(mode=0o700, parents=True, exist_ok=True)
             _check_remote_service_store(store)
             fsync_dir(store.parent)
-            for current in remote_service_certificate_status(root):
+            inventory = remote_service_certificate_status(root)
+            for current in inventory:
                 if current["scope_id"] == scope:
                     continue
                 if current["state"] == "INVALID" or set(current.get("sans", ())) & set(names):
@@ -1360,7 +1362,10 @@ def _stage_remote_service_material(root,cert,key,chain=None,*,expected_revision=
                 else:
                     if old["current"] == current_material:
                         if old.get("acme_renewal")==renewal_policy:
-                            return _remote_service_record_view(scope, old)
+                            view = _remote_service_record_view(scope, old)
+                            if review_candidate is not None:
+                                review_candidate(inventory, view)
+                            return view
                         previous=old["previous"]
                     else:
                         previous = old["current"]
@@ -1369,6 +1374,8 @@ def _stage_remote_service_material(root,cert,key,chain=None,*,expected_revision=
             if renewal_policy is not None:
                 updated["acme_renewal"]=renewal_policy
             view = _remote_service_record_view(scope, updated)
+            if review_candidate is not None:
+                review_candidate(inventory, view)
             _write_remote_service_record(path, updated)
             return view
     except (OSError, LockTimeout) as exc:
@@ -1439,6 +1446,62 @@ def _remote_acme_policy(review):
     return _validate_remote_acme_renewal(policy,[review["hostname"]])
 
 
+def _review_remote_acme_candidate(plane,review,inventory,candidate):
+    """Project one certificate successor without changing serving authority.
+
+    Both plans use the same independent SQL snapshot and verified inventory.
+    Never accept a changed selector, topology, other publication, or expired
+    successor as a side effect of certificate issuance. The result is NOT_ACTIVE.
+    """
+    from frp_frontend import plan_pending_web_ingress, _web_ingress_digest
+    from frp_server_config import load_config
+    def conflict():
+        raise McpTlsError("Remote Service certificate successor changed reviewed authority",
+                          failure_class="CERT_SCOPE_CONFLICT")
+    if not plane.conn.in_transaction:
+        conflict()
+    state=load_state(plane)
+    if (state.get("pending_intent")
+            or (state.get("acme_environment") or ACME_ENV_PRODUCTION)!=review["acme_environment"]
+            or (state.get("acme_directory_url") or "")!=review["acme_directory_url"]
+            or (state.get("contact_email") or "")!=review["contact_email"]):
+        conflict()
+    if (candidate.get("sans") != [review["hostname"]] or candidate.get("state") != "STAGED"
+            or _web_ingress_digest(load_config(_root(plane.root)/"etc/drlink/config.json"))!=review["config_digest"]):
+        conflict()
+    prior=plan_pending_web_ingress(plane,records=inventory)
+    if prior["digest"]!=review["plan_digest"] or prior["server_epoch"]!=review["server_epoch"]:
+        conflict()
+    previous=[r for r in inventory if r["scope_id"]==candidate["scope_id"]]
+    if len(previous)>1 or (previous[0]["revision"] if previous else None)!=review["expected_revision"]:
+        conflict()
+    projected=[r for r in inventory if r["scope_id"]!=candidate["scope_id"]]+[candidate]
+    successor=plan_pending_web_ingress(plane,records=projected)
+    if ({k:v for k,v in prior.items() if k not in ("routes","digest")}!=
+            {k:v for k,v in successor.items() if k not in ("routes","digest")}):
+        conflict()
+    before={r["id"]:r for r in prior["routes"]}
+    after={r["id"]:r for r in successor["routes"]}
+    rid=review["publication_id"]
+    if set(before)!=set(after) or rid not in before or any(before[k]!=after[k] for k in before if k!=rid):
+        conflict()
+    old,new=before[rid],after[rid]
+    stable=("id","generation","owner_id","name","hostname","application","public_scheme",
+            "tls_mode","desired_enabled","proxy_name","selector","selector_digest","activation")
+    if (any(old.get(k)!=new.get(k) for k in stable)
+            or new["hostname"]!=review["hostname"] or new["state"]!="REVIEWED_INTENT" or new["blockers"]
+            or new.get("certificate_revision")!=candidate["revision"]
+            or new.get("certificate")!={k:candidate[k] for k in ("scope_id","fingerprint_sha256","chain_sha256","not_after")}):
+        conflict()
+    if old["state"]=="REVIEWED_INTENT" and (
+            {k:v for k,v in old.items() if k not in ("certificate","certificate_revision")}!=
+            {k:v for k,v in new.items() if k not in ("certificate","certificate_revision")}):
+        conflict()
+    if _web_ingress_digest(load_config(_root(plane.root)/"etc/drlink/config.json"))!=review["config_digest"]:
+        conflict()
+    return successor
+
+
 def issue_reviewed_remote_service_acme(plane,review,*,reload=True):
     """Stage exact-name issuance. Existing receipt fences new Relay admission."""
     from frp_frontend import assert_web_relay_quiescent
@@ -1500,8 +1563,18 @@ def issue_reviewed_remote_service_acme(plane,review,*,reload=True):
                     _,names,_=_remote_service_scope(_pem_first_cert(material["fullchain_pem"]))
                     if names!=[review["hostname"]]:
                         raise McpTlsError("issued certificate SAN differs from review",failure_class="HOSTNAME_MISMATCH")
-                    view=_stage_remote_service_material(root,material["fullchain_pem"],material["key_pem"],
-                        expected_revision=review["expected_revision"],renewal_policy=policy)
+                    # Keep the final review and atomic scope write on the
+                    # same DB snapshot; no external ACME I/O in this section.
+                    with ExclusiveFileLock(registry_lock_path(root,registry)):
+                        assert_current()
+                        plane.conn.execute("BEGIN IMMEDIATE")
+                        try:
+                            view=_stage_remote_service_material(root,material["fullchain_pem"],material["key_pem"],
+                                expected_revision=review["expected_revision"],renewal_policy=policy,
+                                review_candidate=lambda inventory,candidate: _review_remote_acme_candidate(
+                                    plane,review,inventory,candidate))
+                        finally:
+                            plane.conn.execute("ROLLBACK")
                     _audit(plane,"remote_service_acme_staged",hostname=review["hostname"],mode=MODE_AUTO_ACME,
                            extra={"revision":view["revision"],"fingerprint":view["fingerprint_sha256"]},
                            purpose="remote-service")
