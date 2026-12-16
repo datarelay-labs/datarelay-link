@@ -1095,9 +1095,17 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
         self._exercise_shared_web_successor(rollover=False,control_addition=True,promotion=True,
                                             cancellation="proof_failure")
 
+    def test_promoted_web_predecessor_retires_after_exact_sni_and_worker_absence(self):
+        self._exercise_shared_web_successor(rollover=False,control_addition=True,promotion=True,
+            promotion_apply="success",promotion_retirement="success")
+
+    def test_promoted_web_predecessor_retirement_proof_failure_quarantines_pair(self):
+        self._exercise_shared_web_successor(rollover=False,control_addition=True,promotion=True,
+            promotion_apply="success",promotion_retirement="proof_failure")
+
     def _exercise_shared_web_successor(self,*,rollover,expire=False,control_addition=False,multi=False,
                                        promotion=False,uncertain_intent=False,promotion_apply=None,
-                                       cancellation=None):
+                                       cancellation=None,promotion_retirement=None):
         import base64
         import hashlib
         import pwd
@@ -1179,6 +1187,12 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
             candidate.update(renew_until=100,runtime_claim={"claim_id":"9"*32})
             lease["scope"]["server_epoch"]="epoch"
             candidate["scope"]["server_epoch"]="epoch"
+            if promotion_retirement:
+                for item in (lease,candidate):
+                    item.update(created_at=1,phase="RESERVED")
+                    item["runtime_claim"]["claimed_at"]=21
+                    item["material_receipt"].update(csr_sha256="a"*64,agent_certificate_sha256="b"*64,
+                        server_certificate_sha256="c"*64,issued_at=20)
             supervisor._lanes[candidate_id]["source_bindings"]=mock.Mock(
                 spec=frontend.NativeWebIngressSourceBindings)
             supervisor._allocator=mock.Mock()
@@ -1477,9 +1491,13 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
                             (stage["candidate_sha256"],frozenset({next_worker})))
                         if promotion_apply=="commit_failure":
                             raise OSError("fixture commit failed")
-                        return {**new,"promotion_commit":{"fixture":True}}
+                        receipt={"fixture":True}
+                        if promotion_retirement:
+                            receipt=dict(schema_version=1,intent_digest=frontend._web_ingress_digest(
+                                new["promotion_intent"]),boot_id=tls._native_boot_id(),workers=[list(next_worker)])
+                        return {**new,"promotion_commit":receipt}
                     def authority(lane,**kw):
-                        if lane is supervisor._lanes[lease_id]:
+                        if lane is supervisor._lanes.get(lease_id):
                             return (not supervisor._lanes[candidate_id]["lease"].get("promotion_commit")
                                     or kw.get("draining",False))
                         return not lane.get("preparation_only",False)
@@ -1558,6 +1576,123 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
                             record=tls._read_private_relay_frontend_journal(root)
                             self.assertEqual(record["current_web_review"]["routes"][0]["lease_id"],candidate_id)
                             self.assertEqual(record["current_web_review"]["routes"][0]["relay_port"],18004)
+                            if promotion_retirement:
+                                # The old admitted stream closed above. The
+                                # old worker remains until native child stop.
+                                def await_reaped(item):
+                                    # Dispatcher join alone does not join its
+                                    # independently closing worker pool.
+                                    item._thread.join(5)
+                                    deadline=time.monotonic()+5
+                                    while not item.reaped() and time.monotonic()<deadline:
+                                        time.sleep(.01)
+                                    self.assertTrue(item.reaped())
+                                await_reaped(scheduler)
+                                old_lane=supervisor._lanes[lease_id]
+                                new_lane=supervisor._lanes[candidate_id]
+                                records={lease_id:old_lane["lease"],candidate_id:new_lane["lease"]}
+                                selected=frontend.web_relay_committed_control_projection(records,new_lane["lease"])
+                                supervisor.shared_control_reviews.side_effect=lambda **kw: (
+                                    [review,extra] if records.get(lease_id,{}).get("phase")=="RESERVED" else [extra])
+                                supervisor._local_retirement_complete=mock.Mock(side_effect=lambda item:
+                                    item==old_lane["lease"] and item["phase"]=="RETIRING")
+                                def stop(lid):
+                                    current=tls._read_private_relay_frontend_journal(root)
+                                    self.assertEqual(lid,lease_id)
+                                    self.assertEqual(current["resource_phase"],"ACTIVE")
+                                    self.assertEqual(current["current_reviews"],[extra])
+                                    self.assertEqual(current["current_web_review"]["routes"][0]["lease_id"],candidate_id)
+                                    self.assertFalse(supervisor._ingress.owns_lease(lid))
+                                    old_lane["lease"]={**old_lane["lease"],"phase":"RETIRING"}
+                                    records[lid]=old_lane["lease"]
+                                    return {"state":"RETIRING"}
+                                supervisor.stop=mock.Mock(side_effect=stop)
+                                def retire_receipt(item):
+                                    receipt=dict(claim_id=item["runtime_claim"]["claim_id"],
+                                        scope_digest=item["scope"]["digest"],
+                                        material_digest=frontend._web_ingress_digest(item["material_receipt"]),
+                                        direct_digest=frontend._web_ingress_digest({}),retired_at=30)
+                                    old_lane["lease"]={**item,"retirement_receipt":receipt}
+                                    records[lease_id]=old_lane["lease"]
+                                    return old_lane["lease"]
+                                supervisor.persist_local_retirement=mock.Mock(side_effect=retire_receipt)
+                                third_worker=(next_worker[0]+1,"30")
+                                def remove_reload(*_):
+                                    self.assertEqual(tls._read_private_relay_frontend_journal(root)["resource_phase"],"APPLYING")
+                                    titles[next_worker]=b"nginx: worker process is shutting down"
+                                    cohort.add(third_worker)
+                                    titles[third_worker]=b"nginx: worker process"
+                                    starts[third_worker[0]]=third_worker[1]
+                                def remove_prove(expected,deadline=None):
+                                    if generation.web_probe is not None:
+                                        current=tls._read_private_relay_frontend_journal(root)
+                                        self.assertEqual(current["committed_removal"]["selection"],selected)
+                                        self.assertEqual(expected["reviews"],[extra])
+                                        self.assertEqual(expected["web_review"]["routes"],record["current_web_review"]["routes"])
+                                        self.assertTrue(replacement.draining())
+                                        supervisor.stop.assert_not_called()
+                                        if promotion_retirement=="proof_failure":
+                                            return False
+                                        generation.verified_web_peer=generation.web_probe.peer
+                                        generation.web_probe=None
+                                    return True
+                                generation._verify_route_behavior=remove_prove
+                                def release(plane,allocator,retired,current,*,supervisor_absence):
+                                    self.assertEqual(retired,old_lane["lease"])
+                                    self.assertEqual(current,new_lane["lease"])
+                                    self.assertTrue(supervisor_absence(retired,current))
+                                    self.assertTrue(all(x["reaped"] for x in tls._retained_web_snapshots(
+                                        tls._read_private_relay_frontend_journal(root))))
+                                    anchor=dict(schema_version=1,predecessor_material=retired["material_receipt"],
+                                        predecessor_retirement=retired["retirement_receipt"],
+                                        commit_digest=frontend._web_ingress_digest(current["promotion_commit"]))
+                                    anchor["digest"]=frontend._web_ingress_digest(anchor)
+                                    updated={**current,"promotion_anchor":anchor}
+                                    records[candidate_id]=updated
+                                    del records[lease_id]
+                                    return updated
+                                with mock.patch.object(signal,"pidfd_send_signal",side_effect=remove_reload,create=True), \
+                                        mock.patch.object(frontend,"_web_relay_leases_locked",
+                                            side_effect=lambda *_:(records,set())), \
+                                        mock.patch.object(frontend,"release_promoted_web_relay_predecessor",side_effect=release) as reclaim:
+                                    if promotion_retirement=="proof_failure":
+                                        with self.assertRaisesRegex(tls.McpTlsError,"paired quarantine"):
+                                            owner._reconcile_promoted_web_predecessor()
+                                        self.assertTrue(owner.blocked)
+                                        supervisor.stop.assert_not_called()
+                                        reclaim.assert_not_called()
+                                        self.assertIn(lease_id,records)
+                                        owner._web_successor["resources"].close_untransferred()
+                                        return
+                                    result=owner.reconcile_lifecycle()
+                                    serving=supervisor._ingress
+                                    try:
+                                        self.assertEqual(result["state"],"PROMOTION_DRAINING")
+                                        self.assertEqual(owner.reviews,[extra])
+                                        self.assertTrue(serving.lease_admission_current(candidate_id))
+                                        supervisor.stop.assert_called_once_with(lease_id)
+                                        reclaim.assert_not_called()
+                                        self.assertIn(lease_id,records)
+                                        await_reaped(replacement)
+                                        # Native control workers still own
+                                        # their generation: ports stay held.
+                                        self.assertEqual(owner.reconcile_lifecycle()["state"],"PROMOTION_DRAINING")
+                                        reclaim.assert_not_called()
+                                        cohort.difference_update({old_worker,next_worker})
+                                        starts[old_worker[0]]="reused"
+                                        starts[next_worker[0]]="reused"
+                                        self.assertEqual(owner.reconcile_lifecycle()["state"],"PROMOTION_RETIRED")
+                                        reclaim.assert_called_once()
+                                        self.assertNotIn(lease_id,supervisor._lanes)
+                                        self.assertEqual(frontend.web_relay_committed_control_projection(
+                                            records,new_lane["lease"]),selected)
+                                        self.assertIsNone(owner._published_preparation_id())
+                                        self.assertEqual(owner.recheck_web_ingress()["state"],"VERIFIED")
+                                        self.assertTrue(serving.lease_admission_current(candidate_id))
+                                    finally:
+                                        serving.retire()
+                                        serving._thread.join(5)
+                                return
                             # Journal tamper, including a removed intent, is
                             # rejected by the ordinary durable reader.
                             # Stop test traffic before modifying the on-disk

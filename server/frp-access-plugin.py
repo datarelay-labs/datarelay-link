@@ -2609,6 +2609,147 @@ class SharedRelayFrontendOwner:
         del stage["cancelled_preparation_id"]
         return True
 
+    def _committed_web_selection(self,lease_id):
+        """Reobserve the live serving lease and exact durable promotion."""
+        import frp_frontend as frontend
+        supervisor=self.supervisor
+        lane=supervisor._lanes.get(lease_id)
+        if lane is None or not supervisor._authority_current(lane):
+            raise ValueError("committed Web serving authority changed")
+        with supervisor._allocator.registry_lock():
+            records,_=frontend._web_relay_leases_locked(supervisor._plane)
+            current=records.get(lease_id)
+            if not frontend._web_relay_runtime_same(current,lane["lease"]):
+                raise ValueError("committed Web serving lease changed")
+            selection=frontend.web_relay_committed_control_projection(records,current)
+            lid=selection["replacement"]["predecessor_lease_id"]
+            prior=records.get(lid)
+            if prior is not None:
+                old=supervisor._lanes.get(lid)
+                if (old is None or not old.get("draining_only",False)
+                        or not frontend._web_relay_runtime_same(prior,{**old["lease"],"phase":prior["phase"]})):
+                    raise ValueError("committed Web predecessor ownership changed")
+        if not supervisor._authority_current(lane):
+            raise ValueError("committed Web serving authority changed")
+        return selection
+
+    def _review_serving_anchors(self,anchors):
+        import frp_frontend as frontend
+        if anchors is None:
+            return
+        for anchor in anchors:
+            review=anchor["material_receipt"]["control_review"]
+            current=self._committed_web_selection(review["lease_id"])
+            if "promotion_anchor" in anchor:
+                lane=self.supervisor._lanes[review["lease_id"]]
+                current=frontend.web_relay_serving_anchor_projection(lane["lease"])
+            if current!=anchor:
+                raise ValueError("shared Web serving anchor changed")
+
+    def _reap_promoted_web_predecessor(self):
+        """Retire a removed control only after new SNI and old drain proof."""
+        import frp_frontend as frontend
+        import drlink_mcp_tls as tls
+        supervisor=self.supervisor
+        stage=self._web_stage
+        selection=stage["committed_removal"]
+        lid=stage["retiring_predecessor_id"]
+        candidate=selection["material_receipt"]["control_review"]["lease_id"]
+        old=supervisor._lanes.get(lid)
+        new=supervisor._lanes.get(candidate)
+        scheduler=supervisor._ingress
+        record=tls._read_private_relay_frontend_journal(self.generation.base)
+        if (self.blocked or old is None or new is None or scheduler is None
+                or self._committed_web_selection(candidate)!=selection
+                or lid!=selection["replacement"]["predecessor_lease_id"]
+                or not old.get("draining_only",False)
+                or record is None or record["resource_phase"]!="ACTIVE"
+                or record.get("committed_removal",{}).get("selection")!=selection
+                or record.get("current_serving_anchors")!=stage["serving_anchors"]
+                or record["candidate"]!=self.generation.path.read_bytes()
+                or record["candidate_sha256"]!=self.sha256
+                or record["current_reviews"]!=self.reviews
+                or record["resource_record"]["digest"]!=stage["resources"].record_digest
+                or any(r["lease_id"]==lid for r in self.reviews+record["current_web_review"]["routes"])
+                or scheduler.peer is not stage["peer"]
+                or not scheduler.lease_admission_current(candidate)
+                or any(key[0]==lid for key in supervisor._direct_ingress)
+                or any(s is not None and s.owns_lease(lid) for s in
+                       (scheduler,getattr(supervisor,"_draining_ingress",None)))
+                or any(not s.reaped() for _,s in getattr(self,"_retained_web_stages",[])
+                       if s.owns_lease(lid))):
+            raise ValueError("promoted predecessor removal proof unavailable")
+        expected=tls._expected_relay_generation(record["candidate"],self.reviews,record["current_web_review"])
+        if not scheduler.current() or not self.generation.verify_exact(expected):
+            raise ValueError("promoted predecessor negative SNI proof unavailable")
+        if "retirement_receipt" not in old["lease"] and supervisor.stop(lid)["state"]=="DRAINING":
+            return False
+        retired=old["lease"]
+        if not supervisor._local_retirement_complete(retired):
+            return False
+        if "retirement_receipt" not in retired:
+            retired=supervisor.persist_local_retirement(retired)
+        if (getattr(self,"_web_predecessor",None) is not None
+                or getattr(self,"_retained_web_stages",[])):
+            self.reap_web_predecessor()
+        record=tls._read_private_relay_frontend_journal(self.generation.base)
+        if (getattr(supervisor,"_draining_ingress",None) is not None
+                or getattr(self,"_retained_web_stages",[])
+                or not all(p["reaped"] for p in tls._retained_web_snapshots(record))
+                or tls._read_web_resource_inventory(self.generation.base)!={
+                    stage["resources"].transaction_id:record["resource_record"]}):
+            return False
+        if not self.generation.verify_exact(expected):
+            raise ValueError("promoted predecessor final SNI proof unavailable")
+        receipt=self.generation.verified_generation
+        observed=new["lease"]
+        def absent(prior,current):
+            return (prior==retired and frontend._web_relay_runtime_same(current,observed)
+                    and supervisor._local_retirement_complete(prior)
+                    and self._web_stage is stage and supervisor._ingress is scheduler
+                    and scheduler.current() and not scheduler.owns_lease(lid)
+                    and self.generation.verified_generation==receipt and receipt is not None
+                    and self.generation.path.read_bytes()==record["candidate"]
+                    and tls._read_private_relay_frontend_journal(self.generation.base)==record)
+        updated=frontend.release_promoted_web_relay_predecessor(supervisor._plane,supervisor._allocator,
+            retired,observed,supervisor_absence=absent)
+        new["lease"]=updated
+        del supervisor._lanes[lid]
+        del stage["retiring_predecessor_id"]
+        return True
+
+    def _reconcile_promoted_web_predecessor(self):
+        """One nonblocking pass on the exact live committed pair."""
+        stage=self._web_stage
+        if stage is None or self.blocked:
+            return None
+        if "retiring_predecessor_id" in stage:
+            released=self._reap_promoted_web_predecessor()
+            return {"state":"PROMOTION_RETIRED" if released else "PROMOTION_DRAINING",
+                    "activation":"NOT_ACTIVE"}
+        candidate=stage.get("promotion_lease_id")
+        if candidate is None:
+            return None
+        selection=self._committed_web_selection(candidate)
+        if selection["promotion_intent"]!=stage.get("promotion_intent"):
+            raise ValueError("promoted Web intent changed")
+        if not self._detach_drained_web_predecessor():
+            return {"state":"PROMOTION_DRAINING","activation":"NOT_ACTIVE"}
+        staged=getattr(self,"_web_successor",None)
+        if staged is not None:
+            if staged.get("committed_removal")!=selection:
+                raise ValueError("promoted Web successor ownership changed")
+            self.discard_staged_web_successor()
+        resources=stage["resources"]
+        if resources.ipv6:
+            raise ValueError("managed Web promoted retirement requires IPv4 owner")
+        self._stage_web_ingress(http_port=resources.http_port,ipv6_source=None,
+            destinations=resources.destinations,successor=True,committed_removal=selection)
+        self.apply_staged_web_successor()
+        released=self._reap_promoted_web_predecessor()
+        return {"state":"PROMOTION_RETIRED" if released else "PROMOTION_DRAINING",
+                "activation":"NOT_ACTIVE"}
+
     def _reconcile_published_web_cancellation(self):
         """One nonblocking pass; preserve a healthy serving scheduler."""
         supervisor=self.supervisor
@@ -2857,6 +2998,9 @@ class SharedRelayFrontendOwner:
                             if not lane.get("preparation_only",False)
                             and not lane.get("draining_only",False))):
                 try:
+                    promotion=self._reconcile_promoted_web_predecessor()
+                    if promotion is not None:
+                        return promotion
                     cancellation=self._reconcile_published_web_cancellation()
                     if cancellation is not None:
                         return cancellation
@@ -2865,7 +3009,10 @@ class SharedRelayFrontendOwner:
                     # actual generation has failed, use paired recovery.
                     scheduler=getattr(self.supervisor,"_ingress",None)
                     if not self.blocked and scheduler is not None and scheduler.current():
-                        return {"state":"CANCELLATION_PENDING","activation":"NOT_ACTIVE"}
+                        active=self._web_stage or {}
+                        state=("PROMOTION_PENDING" if "promotion_lease_id" in active
+                               or "retiring_predecessor_id" in active else "CANCELLATION_PENDING")
+                        return {"state":state,"activation":"NOT_ACTIVE"}
                     self.blocked=True
             stale=[]
             for lease_id,lane in list(self.supervisor._lanes.items()):
@@ -2973,16 +3120,27 @@ class SharedRelayFrontendOwner:
         return self.apply_staged_web_ingress()
 
     def _published_preparation_id(self):
-        linked=[r["lease_id"] for r in self.reviews if "replacement" in r]
+        stage=getattr(self,"_web_stage",None) or {}
+        anchored={a["material_receipt"]["control_review"]["lease_id"]
+                  for a in stage.get("serving_anchors") or []}
+        linked=[r["lease_id"] for r in self.reviews if "replacement" in r
+                and r["lease_id"] not in anchored]
         if len(linked)>1:
             raise ValueError("shared Web preparation review collision")
         return linked[0] if linked else None
 
     def _current_web_control_reviews(self):
         candidate=self._published_preparation_id()
-        if candidate is None:
-            return self.supervisor.shared_control_reviews()
-        return self.supervisor.shared_control_reviews(preparation_lease_id=candidate)
+        reviews=(self.supervisor.shared_control_reviews() if candidate is None else
+                 self.supervisor.shared_control_reviews(preparation_lease_id=candidate))
+        stage=getattr(self,"_web_stage",None) or {}
+        retiring=stage.get("retiring_predecessor_id")
+        if retiring is not None:
+            selection=stage["committed_removal"]
+            if self._committed_web_selection(selection["material_receipt"]["control_review"]["lease_id"])!=selection:
+                raise ValueError("promoted Web removal ownership changed")
+            reviews=[r for r in reviews if r["lease_id"]!=retiring]
+        return reviews
 
     def stage_web_control_successor(self,lease_id):
         """Add exactly one prepared control SNI, retaining all serving bindings.
@@ -3010,7 +3168,8 @@ class SharedRelayFrontendOwner:
                 # requiring IPv6 must explicitly supply its source proof.
                 raise ValueError("managed Web control successor requires IPv4 owner")
             current=self.supervisor.shared_control_reviews(preparation_lease_id=lease_id)
-            if (not frontend.web_relay_control_successor_reviews(self.reviews,current)
+            if (not frontend.web_relay_control_successor_reviews(self.reviews,current,
+                        serving_anchors=active.get("serving_anchors"))
                     or len(current)!=len(self.reviews)+1
                     or lease["material_receipt"]["control_review"] not in current):
                 raise ValueError("shared Web control successor review changed")
@@ -3052,7 +3211,7 @@ class SharedRelayFrontendOwner:
                                        destinations=destinations,successor=True)
 
     def _stage_web_ingress(self,*,http_port,ipv6_source,destinations,successor,preparation_lease_id=None,
-                           promotion_pair=None,cancelled_preparation=None):
+                           promotion_pair=None,cancelled_preparation=None,committed_removal=None):
         import hashlib
         import pwd
         import drlink_mcp_tls as tls
@@ -3062,7 +3221,10 @@ class SharedRelayFrontendOwner:
         with self.supervisor._lock, ExclusiveFileLock(lifecycle_lock_path(self.generation.base),timeout=30):
             active=self._web_stage
             scheduler=getattr(self.supervisor,"_ingress",None)
-            if (self.blocked or active is not None and active.get("cancelled_preparation_id") is not None
+            if (self.blocked or active is not None and (
+                        active.get("cancelled_preparation_id") is not None
+                        or active.get("retiring_predecessor_id") is not None
+                        or "promotion_lease_id" in active and committed_removal is None)
                     or getattr(self,"_web_successor",None) is not None
                     or getattr(self,"_web_predecessor",None) is not None
                     or getattr(self.supervisor,"_draining_ingress",None) is not None
@@ -3071,6 +3233,20 @@ class SharedRelayFrontendOwner:
             raw=self.generation.path.read_bytes()
             if hashlib.sha256(raw).hexdigest()!=self.sha256:
                 raise ValueError("shared web prior generation unavailable")
+            prior_anchors=(active or {}).get("serving_anchors")
+            anchors=prior_anchors
+            if committed_removal is not None:
+                prior,candidate=frontend._validate_web_relay_committed_selection(committed_removal)
+                if (not successor or active is None or promotion_pair is not None
+                        or cancelled_preparation is not None or preparation_lease_id is not None
+                        or active.get("promotion_lease_id")!=candidate["lease_id"]
+                        or self._committed_web_selection(candidate["lease_id"])!=committed_removal):
+                    raise ValueError("promoted Web removal scope changed")
+                anchors=[a for a in prior_anchors or []
+                    if a["material_receipt"]["control_review"]["owner_id"]!=candidate["owner_id"]]+[committed_removal]
+                anchors.sort(key=lambda a:a["material_receipt"]["control_review"]["lease_id"])
+            elif prior_anchors is not None:
+                self._review_serving_anchors(prior_anchors)
             predecessor=None
             if successor:
                 if (active is None or scheduler is None or scheduler.peer is not active["peer"]
@@ -3084,6 +3260,7 @@ class SharedRelayFrontendOwner:
                         or journal["resource_phase"]!="ACTIVE" or journal["candidate"]!=raw
                         or journal["candidate_sha256"]!=self.sha256
                         or journal["current_reviews"]!=self.reviews
+                        or journal.get("current_serving_anchors")!=prior_anchors
                         or journal["resource_record"]["digest"]!=predecessor.record_digest
                         or inventory!=tls._web_active_resource_inventory(journal)
                         or len(inventory)>=tls._WEB_GENERATION_LIMIT
@@ -3109,14 +3286,20 @@ class SharedRelayFrontendOwner:
                     or not self.generation.verify_exact(self._expected())):
                 raise ValueError("shared web prior generation unavailable")
             current=self._current_web_control_reviews()
-            if cancelled_preparation is not None:
+            if committed_removal is not None:
+                lid=committed_removal["replacement"]["predecessor_lease_id"]
+                current=[r for r in current if r["lease_id"]!=lid]
+                if not frontend.web_relay_committed_removal_reviews(self.reviews,current,
+                        previous_anchors=prior_anchors,current_anchors=anchors,selection=committed_removal):
+                    raise ValueError("promoted Web removal review changed")
+            elif cancelled_preparation is not None:
                 lid=cancelled_preparation["lease_id"]
                 if (not successor or promotion_pair is not None or preparation_lease_id is not None
                         or self._cancelled_web_preparation(lid)!=cancelled_preparation
                         or self._published_preparation_id()!=lid
                         or current!=[r for r in self.reviews if r["lease_id"]!=lid]
                         or len(current)!=len(self.reviews)-1
-                        or not frontend.web_relay_control_successor_reviews(self.reviews,current)):
+                        or not frontend.web_relay_control_successor_reviews(self.reviews,current,serving_anchors=anchors)):
                     raise ValueError("published preparation cancellation review changed")
             elif tls._relay_frontend_review_digest(current)!=tls._relay_frontend_review_digest(self.reviews):
                 raise ValueError("shared control reviews changed")
@@ -3126,7 +3309,7 @@ class SharedRelayFrontendOwner:
                     raise ValueError("shared control successor unavailable")
                 reviews=self.supervisor.shared_control_reviews(preparation_lease_id=preparation_lease_id)
                 if (len(reviews)!=len(current)+1
-                        or not frontend.web_relay_control_successor_reviews(current,reviews)
+                        or not frontend.web_relay_control_successor_reviews(current,reviews,serving_anchors=anchors)
                         or not any(r["lease_id"]==preparation_lease_id and "replacement" in r for r in reviews)):
                     raise ValueError("shared control successor review changed")
             if promotion_pair is not None:
@@ -3197,6 +3380,12 @@ class SharedRelayFrontendOwner:
                     **resource_options)
                 stage={"resources":resources,"prior_sha256":self.sha256,
                        "candidate_sha256":None,"peer":None}
+                if anchors is not None:
+                    stage["serving_anchors"]=anchors
+                if committed_removal is not None:
+                    stage.update(committed_removal=committed_removal,prior_serving_anchors=prior_anchors,
+                        retiring_predecessor_id=committed_removal["replacement"]["predecessor_lease_id"],
+                        control_reviews=reviews)
                 if preparation_lease_id is not None:
                     stage.update(control_reviews=reviews,preparation_lease_id=preparation_lease_id)
                 if promotion_pair is not None:
@@ -3214,6 +3403,8 @@ class SharedRelayFrontendOwner:
                 resources.provision(plane)
                 web=resources.review(plane)
                 render_options=({"promotion_pair":promotion_pair} if promotion_pair is not None else {})
+                if anchors is not None:
+                    render_options["serving_anchors"]=anchors
                 if installed:
                     candidate,port=self.generation.render_candidate(reviews,web,web_resources=resources,
                         **render_options)
@@ -3409,9 +3600,22 @@ class SharedRelayFrontendOwner:
             candidate=deepcopy(stage.get("control_reviews",previous))
             preparation=stage.get("preparation_lease_id",self._published_preparation_id())
             import frp_frontend as frontend
-            if not frontend.web_relay_control_successor_reviews(previous,candidate):
+            anchors=stage.get("serving_anchors")
+            removing=stage.get("committed_removal")
+            if removing is not None:
+                valid=frontend.web_relay_committed_removal_reviews(previous,candidate,
+                    previous_anchors=stage.get("prior_serving_anchors"),current_anchors=anchors,
+                    selection=removing)
+            else:
+                valid=frontend.web_relay_control_successor_reviews(previous,candidate,serving_anchors=anchors)
+            if not valid:
                 raise ValueError("shared Web successor control review changed")
-            promotion_options={}
+            promotion_options={"serving_anchors":anchors} if anchors is not None else {}
+            if removing is not None:
+                promotion_options.update(committed_removal=removing,
+                    previous_serving_anchors=stage.get("prior_serving_anchors"),
+                    observe_committed_selection=lambda:self._committed_web_selection(
+                        removing["material_receipt"]["control_review"]["lease_id"]))
             if promotion:
                 new_lane=supervisor._lanes.get(stage["promotion_lease_id"])
                 if new_lane is None:
@@ -3441,12 +3645,19 @@ class SharedRelayFrontendOwner:
                     new_lane["lease"]=updated
                     new_lane["preparation_only"]=False
                     return True
-                promotion_options=dict(promotion_pair=(old_lease,new_lease),commit_promotion=commit)
+                promotion_options.update(promotion_pair=(old_lease,new_lease),commit_promotion=commit)
             retiring_options={}
             if "cancelled_preparation_id" in stage:
                 retired=self._cancelled_web_preparation(stage["cancelled_preparation_id"])
                 retiring_options["retiring_control_review"]=retired["material_receipt"]["control_review"]
             def control_review():
+                if removing is not None:
+                    if self._committed_web_selection(removing["material_receipt"]["control_review"]["lease_id"])!=removing:
+                        raise ValueError("promoted Web selection changed")
+                    return [r for r in supervisor.shared_control_reviews()
+                            if r["lease_id"]!=stage["retiring_predecessor_id"]]
+                if anchors is not None:
+                    self._review_serving_anchors(anchors)
                 if "cancelled_preparation_id" in stage:
                     self._cancelled_web_preparation(stage["cancelled_preparation_id"])
                     return supervisor.shared_control_reviews()
@@ -3551,6 +3762,11 @@ class SharedRelayFrontendOwner:
                 if tls._relay_frontend_review_digest(current)!=tls._relay_frontend_review_digest(self.reviews):
                     raise ValueError("shared web lease review changed")
                 options={}
+                anchors=stage.get("serving_anchors")
+                if anchors is not None:
+                    options["serving_anchors"]=anchors
+                    if "promotion_lease_id" not in stage:
+                        self._review_serving_anchors(anchors)
                 if "promotion_lease_id" in stage:
                     new=self.supervisor._lanes[stage["promotion_lease_id"]]["lease"]
                     old=self.supervisor._lanes[new["replacement"]["predecessor_lease_id"]]["lease"]
@@ -3564,6 +3780,7 @@ class SharedRelayFrontendOwner:
                 if (record is None or record["schema_version"]!=3
                         or record["resource_phase"]!="ACTIVE"
                         or record["current_web_review"]!=review
+                        or record.get("current_serving_anchors")!=anchors
                         or record.get("promotion_intent")!=stage.get("promotion_intent")
                         or record["candidate_sha256"]!=self.sha256
                         or record["candidate"]!=raw

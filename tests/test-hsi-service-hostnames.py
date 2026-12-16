@@ -1252,6 +1252,15 @@ class HsiServiceHostnames(unittest.TestCase):
                         self.assertEqual(ledger(),snapshot)
                         retained=release(absent)
                         self.assertEqual(f.web_relay_committed_control_projection(ledger(),retained),selected)
+                        # A read-only serving check racing the anchor commit
+                        # cannot drop the still-identical admitted connection.
+                        # Exact mutation CAS intentionally remains strict.
+                        self.assertFalse(f._web_relay_runtime_same(retained,committed))
+                        self.assertTrue(f.web_relay_lease_current(self.plane,allocator,committed))
+                        self.assertFalse(f.web_relay_lease_current(self.plane,allocator,old_lease))
+                        self.assertFalse(f.web_relay_lease_current(self.plane,allocator,
+                            {**committed,"promotion_commit":{**committed["promotion_commit"],"workers":[[333,"30"]]}}))
+                        self.assertFalse(f.web_relay_preparation_current(self.plane,allocator,committed))
                         self.assertEqual(retained["replacement"],committed["replacement"])
                         self.assertEqual(retained["material_receipt"],committed["material_receipt"])
                         self.assertEqual(retained["promotion_intent"],receipt)

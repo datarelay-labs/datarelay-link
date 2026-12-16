@@ -5116,7 +5116,7 @@ class NativeRelayRouteProof:
     def __call__(self,expected,*,deadline=None):
         return self._observe(expected,deadline=deadline)
 
-    def verify_removal_prior(self,expected,retiring,current,*,deadline=None):
+    def verify_removal_prior(self,expected,retiring,current,*,deadline=None,serving_anchors=None):
         """Prove surviving controls in the *unchanged* prior configuration.
 
         A retired preparation may already be dead. Do not require its
@@ -5128,7 +5128,7 @@ class NativeRelayRouteProof:
         if (retiring not in previous or 'replacement' not in retiring
                 or current!=[r for r in previous if r!=retiring]
                 or len(previous)!=len(current)+1
-                or not web_relay_control_successor_reviews(previous,current)):
+                or not web_relay_control_successor_reviews(previous,current,serving_anchors=serving_anchors)):
             return False
         return self._observe(expected,deadline=deadline,retiring=retiring)
 
@@ -5783,7 +5783,9 @@ class NativeRelayFrontendGeneration:
                         or not self._web_generation_owned(expected))):
                 return False
             control={k:expected[k] for k in ('config_sha256','review_digest','reviews')}
-            if proof.verify_removal_prior(control,retiring,current,deadline=deadline) is not True:
+            anchors=_journal_serving_anchors(record,'current')
+            options={'serving_anchors':anchors} if anchors is not None else {}
+            if proof.verify_removal_prior(control,retiring,current,deadline=deadline,**options) is not True:
                 return False
             confirmed=(self._source_boundary_current(workers,expected)
                 and self._admission_workers()==workers and self.verified_generation==identity

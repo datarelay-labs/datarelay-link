@@ -1290,6 +1290,27 @@ def _web_relay_runtime_same(current,observed):
                 {k:v for k,v in observed.items() if k!='renew_until'})
 
 
+def _web_relay_serving_observation_same(current,observed):
+    """Keep read-only serving checks stable across additive anchor settlement.
+
+    An in-flight callback can hold the exact previously committed lease
+    while the supervisor publishes its newly settled retirement receipt.
+    Validate that receipt and compare the entire previous identity (including
+    the promotion commit). Writers still use the strict runtime CAS.
+    """
+    if _web_relay_runtime_same(current,observed):
+        return True
+    if (not isinstance(current,dict) or not isinstance(observed,dict)
+            or 'promotion_anchor' not in current or 'promotion_anchor' in observed
+            or 'promotion_commit' not in observed):
+        return False
+    try:
+        _validate_web_relay_promotion_anchor(current)
+        return _web_relay_runtime_same({k:v for k,v in current.items() if k!='promotion_anchor'},observed)
+    except (ValueError,KeyError,TypeError):
+        return False
+
+
 def _validate_web_relay_replacement(receipt):
     if (not isinstance(receipt,dict) or set(receipt)!={
             'predecessor_lease_id','predecessor_scope_digest','predecessor_attempt','attempt'}
@@ -2202,7 +2223,7 @@ def assert_current_public_web_admission(plane,binding,lease):
         raise ValueError('verified lease and binding required')
     records,_=_web_relay_leases_locked(plane)
     current=records.get(lease.get('lease_id'))
-    if (not _web_relay_runtime_same(current,lease) or current['phase']!='RESERVED'
+    if (not _web_relay_serving_observation_same(current,lease) or current['phase']!='RESERVED'
             or _web_relay_role(records,current)!='SERVING' or 'runtime_claim' not in current
             or 'control_review' not in current.get('material_receipt',{})
             or not current['created_at']<=int(time.time())<web_relay_operational_deadline(current)):
@@ -2238,7 +2259,9 @@ def _web_relay_authority_current(plane,allocator,lease,*,preparation=False,drain
             try:
                 records,_=_web_relay_leases_locked(plane)
                 current=records.get(lease['lease_id'])
-                if (not _web_relay_runtime_same(current,lease) or current['phase']!='RESERVED'
+                same=(_web_relay_runtime_same if preparation or draining
+                      else _web_relay_serving_observation_same)
+                if (not same(current,lease) or current['phase']!='RESERVED'
                         or not current['created_at']<=int(time.time())<web_relay_operational_deadline(current)):
                     return False
                 scope=current['scope']
