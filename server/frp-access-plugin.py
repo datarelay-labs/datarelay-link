@@ -3252,8 +3252,20 @@ class SharedRelayFrontendOwner:
         return self._stage_web_ingress(http_port=http_port,ipv6_source=ipv6_source,
                                        destinations=destinations,successor=True)
 
+    def stage_web_certificate_successor(self,*,scope,revision,candidate_revision):
+        """Internal detached resource stage; signed serving authority stays intact."""
+        with self.supervisor._lock:
+            active=self._web_stage
+            if active is None or active['resources'].ipv6:
+                raise ValueError('certificate successor requires active IPv4 generation')
+            resources=active['resources']
+            return self._stage_web_ingress(http_port=resources.http_port,ipv6_source=None,
+                destinations=resources.destinations,successor=True,
+                certificate_identity=(scope,revision,candidate_revision))
+
     def _stage_web_ingress(self,*,http_port,ipv6_source,destinations,successor,preparation_lease_id=None,
-                           promotion_pair=None,cancelled_preparation=None,committed_removal=None):
+                           promotion_pair=None,cancelled_preparation=None,committed_removal=None,
+                           certificate_identity=None):
         import hashlib
         import pwd
         import drlink_mcp_tls as tls
@@ -3417,6 +3429,23 @@ class SharedRelayFrontendOwner:
                         or destinations!=predecessor.destinations):
                     raise ValueError("shared web successor changes active lease or listener scope")
                 resource_options["predecessor"]=predecessor
+            certificate_review=None
+            if certificate_identity is not None:
+                if (predecessor is None or any(v is not None for v in (promotion_pair,preparation_lease_id,
+                        cancelled_preparation,committed_removal)) or self._published_preparation_id() is not None
+                        or reviews!=self.reviews or plane.conn.in_transaction):
+                    raise ValueError('certificate successor requires settled serving authority')
+                scope,revision,candidate_revision=certificate_identity
+                plane.conn.execute('BEGIN')
+                try:
+                    certificate_review=tls.review_retained_web_certificate_successor(plane,scope=scope,
+                        revision=revision,candidate_revision=candidate_revision)
+                finally:
+                    plane.conn.execute('ROLLBACK')
+                if certificate_review['prior']!=plan:
+                    raise ValueError('certificate successor prior plan changed')
+                plan=certificate_review['successor']
+                resource_options['certificate_successor']=certificate_review
             if promotion_pair is not None:
                 bindings=frontend.project_web_relay_promotion_bindings(bindings,*promotion_pair)
             stage=None
@@ -3429,6 +3458,8 @@ class SharedRelayFrontendOwner:
                     **resource_options)
                 stage={"resources":resources,"prior_sha256":self.sha256,
                        "candidate_sha256":None,"peer":None}
+                if certificate_review is not None:
+                    stage["certificate_successor"]=certificate_review
                 if anchors is not None:
                     stage["serving_anchors"]=anchors
                 if committed_removal is not None:
@@ -3635,6 +3666,8 @@ class SharedRelayFrontendOwner:
             old=self._web_stage
             stage=getattr(self,"_web_successor",None)
             prior=getattr(supervisor,"_ingress",None)
+            if stage is not None and stage.get("certificate_successor") is not None:
+                raise ValueError("certificate successor requires separate authority commit")
             if (self.blocked or old is None or stage is None or prior is None
                     or getattr(self,"_web_predecessor",None) is not None
                     or getattr(supervisor,"_draining_ingress",None) is not None

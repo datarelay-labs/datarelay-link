@@ -1044,6 +1044,10 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
     def test_shared_web_successor_stages_and_discards_without_displacing_active_scheduler(self):
         self._exercise_shared_web_successor(rollover=False)
 
+    @unittest.skipUnless(sys.platform=="linux","native certificate successor staging")
+    def test_shared_web_certificate_successor_retains_serving_lease_and_discard(self):
+        self._exercise_shared_web_successor(rollover=False,certificate=True)
+
     @unittest.skipUnless(sys.platform=="linux","native generation successor drain")
     def test_shared_web_successor_drains_only_policy_admitted_connections(self):
         self._exercise_shared_web_successor(rollover=True)
@@ -1105,7 +1109,7 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
 
     def _exercise_shared_web_successor(self,*,rollover,expire=False,control_addition=False,multi=False,
                                        promotion=False,uncertain_intent=False,promotion_apply=None,
-                                       cancellation=None,promotion_retirement=None):
+                                       cancellation=None,promotion_retirement=None,certificate=False):
         import base64
         import hashlib
         import pwd
@@ -1146,13 +1150,23 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
               "attempt":{"attempt_id":"f"*32,"sequence":2}}
         extra=control_review(candidate_id,"2"*64,18003,link)
         prior=tls._PRIVATE_RELAY_FRONTEND_MARKER+tls._relay_frontend_review_digest([review]).encode()+b"\nprior"
-        path.write_bytes(prior)
         route=dict(id="pub",owner_id=owner_id,hostname="portal.example.com",proxy_name="proxy",
                    generation=1,selector_digest="b"*64,state="REVIEWED_INTENT",
                    blockers=[],application="http",public_scheme="http",tls_mode=None)
+        if certificate:
+            # Real offline-generated certificate material. Nginx/ledger proof
+            # is mocked by this scheduler fixture, not claimed as live TLS.
+            import runpy
+            cls=runpy.run_path(str(ROOT/'tests/test-hsi-certificate-scope.py'))['ScopeTests']
+            cls.setUpClass()
+            materials=cls()
+            first=tls._stage_remote_service_material(root,*materials.material((route['hostname'],)))
+            route.update(public_scheme='https',tls_mode='server',certificate_revision=first['revision'],
+                certificate={k:first[k] for k in ('scope_id','fingerprint_sha256','chain_sha256','not_after')})
         plan=dict(schema_version=1,activation="NOT_ACTIVE",transport="LOOPBACK_QUALIFICATION_ONLY",
                   server_epoch="epoch",topology={"idle_timeout_seconds":60},routes=[route])
         plan["digest"]=frontend._web_ingress_digest(plan)
+        path.write_bytes(prior)
         binding=dict(owner_id=owner_id,generation=1,proxy_name="proxy",
                      selector_digest="b"*64,address="127.0.0.1",port=18001)
         bindings={"pub":binding}
@@ -1240,7 +1254,7 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
                 candidate=base64.b64encode(raw).decode(),previous_sha256=active.prior_sha256,
                 candidate_sha256=digest,previous_reviews=[review],current_reviews=owner.reviews,
                 previous_web_review=None,current_web_review=web_review,retired_web_reviews=[],
-                resource_record=snapshot,resource_phase="ACTIVE",termination_identity=None)
+                resource_record=snapshot,resource_phase="ACTIVE",termination_identity=[1,2] if certificate else None)
             tls._store_private_relay_frontend_journal(root,journal)
             generation.verified_generation=(digest,frozenset(generation._workers()))
             generation.verified_web_review=web_review
@@ -2049,7 +2063,46 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
                     client.connect(peer.listeners["pub"][1])
                     self.assertTrue(entered.wait(5))
                     before=tls._read_private_relay_frontend_journal(root)
-                    result=owner.stage_web_successor(http_port=18480)
+                    if certificate:
+                        replacement=tls._stage_remote_service_material(root,*materials.material((route['hostname'],)))
+                        detached=deepcopy(plan)
+                        detached['routes'][0].update(certificate_revision=replacement['revision'],certificate={k:replacement[k]
+                            for k in ('scope_id','fingerprint_sha256','chain_sha256','not_after')})
+                        detached['digest']=frontend._web_ingress_digest({k:v for k,v in detached.items() if k!='digest'})
+                        proof=dict(schema_version=1,state='NOT_ACTIVE',scope_id=first['scope_id'],base_revision=first['revision'],
+                            candidate_revision=replacement['revision'],prior=plan,successor=detached,affected_publications=['pub'],config_digest='a'*64)
+                        proof['digest']=frontend._web_ingress_digest(proof)
+                        supervisor._plane.conn.in_transaction=False
+                        # Use the separately tested detached review authority;
+                        # the resource owner, PEM copies, socket and journal
+                        # ownership below are the real implementation.
+                        with mock.patch.object(tls,'review_retained_web_certificate_successor',return_value=proof):
+                            result=owner.stage_web_certificate_successor(scope=first['scope_id'],revision=first['revision'],
+                                candidate_revision=replacement['revision'])
+                        resources=owner._web_successor['resources']
+                        self.assertEqual(resources.plan,detached)
+                        cert=Path(resources.cert_files[first['scope_id']]['certificate'])
+                        self.assertEqual(tls.parse_cert_meta(tls._pem_first_cert(cert.read_bytes()))['fingerprint_sha256'],replacement['fingerprint_sha256'])
+                        retained=tls._read_web_resource_record(root,resources.transaction_id)
+                        self.assertEqual(retained['certificate_successor'],
+                            {'review_digest':proof['digest'],'prior_plan_digest':plan['digest']})
+                        forged={k:v for k,v in retained.items() if k not in ('digest','certificate_successor')}
+                        with self.assertRaises(ValueError):
+                            tls._store_web_resource_record(root,forged,previous_digest=retained['digest'])
+                        self.assertFalse(tls._web_resource_review_matches(retained,tls._web_frontend_review(resources._review_owned_resources(),owner.reviews)))
+                        with self.assertRaisesRegex(tls.McpTlsError,'separate authority commit'):
+                            tls.transition_private_relay_frontend(root,expected_sha256=digest,
+                                previous_reviews=owner.reviews,current_reviews=owner.reviews,review_current=lambda:owner.reviews,
+                                reload_exact=generation.reload_exact,verify_exact=generation.verify_exact,
+                                web_resources=resources,reviewed_web_ingress=resources._review_owned_resources())
+                        self.assertEqual(tls._read_web_resource_record(root,resources.transaction_id),retained)
+                        with self.assertRaisesRegex(ValueError,'separate authority commit'):
+                            owner.apply_staged_web_successor()
+                        with self.assertRaisesRegex(ValueError,'before authority commit'):
+                            resources.transfer(resources.peer)
+                        self.assertEqual(lease['scope']['plan_digest'],plan['digest'])
+                    else:
+                        result=owner.stage_web_successor(http_port=18480)
                     self.assertEqual(result["state"],"STAGED")
                     candidate=owner._web_successor["resources"]
                     self.assertNotEqual(candidate.candidate_sha256,digest)

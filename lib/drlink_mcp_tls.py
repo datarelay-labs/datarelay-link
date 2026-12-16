@@ -974,12 +974,25 @@ def review_retained_web_certificate_successor(plane, *, scope, revision, candida
     return review
 
 
+def assert_retained_web_certificate_successor_current(plane,review):
+    """Re-observe a detached review on an owned read snapshot, not a lease grant."""
+    autonomous=not plane.conn.in_transaction
+    if autonomous:
+        plane.conn.execute("BEGIN")
+    try:
+        fresh=review_retained_web_certificate_successor(plane,scope=review["scope_id"],
+            revision=review["base_revision"],candidate_revision=review["candidate_revision"])
+        if fresh!=review:
+            raise McpTlsError("certificate successor review changed",failure_class="CERT_SCOPE_CONFLICT")
+        return fresh
+    finally:
+        if autonomous:
+            plane.conn.execute("ROLLBACK")
+
+
 def _reviewed_retained_certificate_material(plane,review,hostname):
     """Materialize only an exact re-reviewed affected route, never ordinary selection."""
-    fresh=review_retained_web_certificate_successor(plane,scope=review["scope_id"],
-        revision=review["base_revision"],candidate_revision=review["candidate_revision"])
-    if fresh!=review:
-        raise McpTlsError("certificate successor review changed",failure_class="CERT_SCOPE_CONFLICT")
+    fresh=assert_retained_web_certificate_successor_current(plane,review)
     matches=[r for r in fresh["successor"]["routes"] if r["hostname"]==hostname
              and r["id"] in fresh["affected_publications"]]
     if len(matches)!=1:
@@ -3340,6 +3353,13 @@ def _validate_web_resource_record(base,record):
         if (not isinstance(record['socket_generation'],str)
                 or record['socket_generation']!=record.get('transaction_id')):
             raise ValueError('Web resource socket generation mismatch')
+    if isinstance(record,dict) and 'certificate_successor' in record:
+        fields.add('certificate_successor')
+        proof=record['certificate_successor']
+        if (not isinstance(proof,dict) or set(proof)!={'review_digest','prior_plan_digest'}
+                or any(not isinstance(v,str) or not re.fullmatch(r'[0-9a-f]{64}',v) for v in proof.values())
+                or proof['prior_plan_digest']==record.get('plan_digest') or not record.get('socket_generation')):
+            raise ValueError('invalid detached certificate resource identity')
     # Old installed receipts remain readable for quarantine, but cannot
     # establish reboot absence. New installed writers must bind a boot ID.
     if base==Path('/') and isinstance(record,dict) and 'boot_id' in record:
@@ -3459,8 +3479,8 @@ def _store_web_resource_record(base,record,*,previous_digest,installed_generatio
                                              installed_generation=installed_generation)
             if _web_active_resource_inventory(_read_private_relay_frontend_journal(base))!=records:
                 raise ValueError('web generation predecessor inventory changed')
-        elif predecessor_digest is not None:
-            raise ValueError('unexpected web generation predecessor')
+        elif predecessor_digest is not None or existing is None and 'certificate_successor' in record:
+            raise ValueError('unexpected or missing web generation predecessor')
         if existing is not None and len(records)>1 and existing['phase']!='STAGED':
             journal=_read_private_relay_frontend_journal(base)
             predecessor=journal['resource_record'] if journal is not None else None
@@ -3476,6 +3496,7 @@ def _store_web_resource_record(base,record,*,previous_digest,installed_generatio
             immutable=('transaction_id','plan_digest','prior_sha256','directory',
                        'directory_identity','material_dir','worker_uid')
             if (record.get('boot_id')!=existing.get('boot_id')
+                    or record.get('certificate_successor')!=existing.get('certificate_successor')
                     or any(record[k]!=existing[k] for k in immutable)
                     or existing['material_identity'] is not None
                         and record['material_identity']!=existing['material_identity']
@@ -3499,7 +3520,9 @@ def _assert_web_candidate_predecessor(base,predecessor,candidate,expected_digest
             or observed!=journal['candidate']
             or candidate['prior_sha256']!=journal['candidate_sha256']
             or candidate['transaction_id']==predecessor['transaction_id']
-            or not predecessor.get('socket_generation') or not candidate.get('socket_generation')):
+            or not predecessor.get('socket_generation') or not candidate.get('socket_generation')
+            or (candidate.get('certificate_successor') is not None and
+                candidate['certificate_successor']['prior_plan_digest']!=predecessor['plan_digest'])):
         raise ValueError('web generation predecessor authority changed')
     if base==Path('/'):
         _require_installed_web_transaction(installed_generation,journal,predecessor)
@@ -3582,6 +3605,7 @@ def _recovery_web_resource_pair(base,journal,inventory,observed):
         successor=next(iter(extras.values()))
         if (successor['prior_sha256']!=journal['candidate_sha256']
                 or successor['candidate_sha256']==journal['candidate_sha256']
+                or ('certificate_successor' in successor and successor['certificate_successor']['prior_plan_digest']!=current['plan_digest'])
                 or any(os.fsencode(p) in observed for p in _web_resource_paths(successor))):
             raise ValueError('overlapping Web recovery successor is not proven unpublished')
         return current,successor
@@ -3934,7 +3958,7 @@ def _validate_web_worker_overlap(record):
 
 def _web_resource_review_matches(snapshot,web):
     from frp_frontend import native_ingress_socket_path
-    return (web is not None and web['plan_digest']==snapshot['plan_digest']
+    return (web is not None and 'certificate_successor' not in snapshot and web['plan_digest']==snapshot['plan_digest']
             and web.get('socket_generation')==snapshot.get('socket_generation')
             and set(snapshot['sockets'])=={native_ingress_socket_path(snapshot['directory'],r,
                 socket_generation=web.get('socket_generation')) for r in web['routes']})
@@ -4212,7 +4236,7 @@ def _read_private_relay_frontend_journal(base):
                     required=record['resource_phase']=='ACTIVE')
         elif (resources:=_read_web_resource_record(base)) is not None:
             web=record['current_web_review']
-            if (resources['phase']!='STAGED' or resources['pending'] is not None
+            if ('certificate_successor' in resources or resources['phase']!='STAGED' or resources['pending'] is not None
                     or resources['prior_sha256']!=record['previous_sha256']
                     or resources['candidate_sha256']!=record['candidate_sha256']
                     or web is None or resources['plan_digest']!=web['plan_digest']
@@ -7001,6 +7025,8 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
     previous_digest=_relay_frontend_review_digest(previous)
     current_digest=_relay_frontend_review_digest(current)
     web_input=deepcopy(reviewed_web_ingress)
+    if web_resources is not None and getattr(web_resources,'certificate_successor',None) is not None:
+        raise McpTlsError('detached certificate generation requires separate authority commit',failure_class='PROXY_CONFIG_INVALID')
     promoting=promotion_pair is not None
     if promoting!=callable(commit_promotion) or promoting and (
             predecessor_resources is None or web_input is None):

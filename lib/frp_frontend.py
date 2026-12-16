@@ -4209,7 +4209,7 @@ class NativeWebIngressResources:
     Only a caller holding the generation lifecycle can clean these resources.
     The pre-existing dedicated worker account/directory is never modified.
     """
-    def __init__(self,plane,plan,*,workspace,relay_bindings,directory,worker_uid,http_port,prior_sha256,ipv6=False,destinations=None,installed_generation=None,predecessor=None):
+    def __init__(self,plane,plan,*,workspace,relay_bindings,directory,worker_uid,http_port,prior_sha256,ipv6=False,destinations=None,installed_generation=None,predecessor=None,certificate_successor=None):
         import secrets
         import drlink_mcp_tls as tls
         from copy import deepcopy
@@ -4262,7 +4262,14 @@ class NativeWebIngressResources:
         if len(selected)>256 or any(r.get('origin_tls_name') and r.get('origin_trust')!='SERVER_MANAGED'
                                     for r in selected):
             raise ValueError('native web resource scope unavailable')
-        assert_pending_web_ingress_plan_current(plane,plan)
+        if certificate_successor is None:
+            assert_pending_web_ingress_plan_current(plane,plan)
+        else:
+            fresh=tls.assert_retained_web_certificate_successor_current(plane,certificate_successor)
+            if (predecessor is None or predecessor.plan!=fresh['prior'] or plan!=fresh['successor']
+                    or predecessor.bindings!=relay_bindings):
+                raise ValueError('certificate successor differs from exact serving resources')
+        self.certificate_successor=deepcopy(certificate_successor)
         self.root=root
         self.installed_generation=installed_generation
         self.boot_id=tls._native_boot_id() if root==Path('/') else None
@@ -4330,6 +4337,9 @@ class NativeWebIngressResources:
             'sockets':{str(k):list(v) for k,v in self.socket_paths.items()},'pending':self.pending}
         if self.root==Path('/'):
             result['boot_id']=self.boot_id
+        if getattr(self,'certificate_successor',None) is not None:
+            result['certificate_successor']={'review_digest':self.certificate_successor['digest'],
+                'prior_plan_digest':self.certificate_successor['prior']['digest']}
         return result
 
     def _persist(self):
@@ -4393,8 +4403,10 @@ class NativeWebIngressResources:
                 os.fsync(stream.fileno())
             self._complete_creation(self.material_dir)
             return str(path)
+        if self.certificate_successor is not None:
+            self._assert_plan_current(plane)
         self.cert_files,self.trust_files,_=_materialize_web_ingress_material(
-            plane,self.plan,root=self.root,write=write)
+            plane,self.plan,root=self.root,write=write,certificate_successor=self.certificate_successor)
         for route in self.selected:
             rid=route['id']
             path=Path(native_ingress_socket_path(self.directory,{'publication_id':rid},socket_generation=self.socket_generation))
@@ -4420,12 +4432,21 @@ class NativeWebIngressResources:
                 raise ValueError('web listener permissions unavailable')
             listener.listen(128)
             self._complete_creation(self.directory)
-        assert_pending_web_ingress_plan_current(plane,self.plan)
+        self._assert_plan_current(plane)
+
+    def _assert_plan_current(self,plane):
+        if getattr(self,'certificate_successor',None) is None:
+            assert_pending_web_ingress_plan_current(plane,self.plan)
+        else:
+            import drlink_mcp_tls as tls
+            fresh=tls.assert_retained_web_certificate_successor_current(plane,self.certificate_successor)
+            if self.plan!=fresh['successor']:
+                raise ValueError('detached certificate resource plan changed')
 
     def review(self,plane):
         if Path(plane.root or '/').resolve()!=self.root:
             raise ValueError('web resource control plane changed')
-        assert_pending_web_ingress_plan_current(plane,self.plan)
+        self._assert_plan_current(plane)
         return self._review_owned_resources()
 
     def _review_owned_resources(self):
@@ -4494,6 +4515,8 @@ class NativeWebIngressResources:
         return self.peer
 
     def transfer(self,peer):
+        if getattr(self,'certificate_successor',None) is not None:
+            raise ValueError('detached certificate generation cannot transfer before authority commit')
         self.assert_record_current()
         if self.transferred or self.candidate_sha256!=peer.digest or peer is not self.peer or not peer.current():
             raise ValueError('web resource handoff lacks verified generation')
