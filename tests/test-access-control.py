@@ -1632,6 +1632,108 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
             self.assertEqual(supervisor.handle_private_management("POST",path,{},body,**kwargs)[0],409)
             call.assert_called_once()
 
+    def test_replacement_material_requires_exact_published_control_and_serving_web(self):
+        from unittest import mock
+        from threading import RLock
+        from copy import deepcopy
+        import drlink_mcp_tls as tls
+        owner_id="a"*32
+        prior_id="b"*32
+        candidate_id="c"*32
+        digest="d"*64
+        link={"predecessor_lease_id":prior_id,"predecessor_scope_digest":digest,
+              "predecessor_attempt":{"attempt_id":"e"*32,"sequence":1},
+              "attempt":{"attempt_id":"f"*32,"sequence":2}}
+        route={"publication_id":"pub","relay_port":18001}
+        prior={"lease_id":prior_id,"scope":{"owner_id":owner_id,"server_epoch":"epoch",
+            "digest":digest,"control_port":18002,"callback_port":18003,
+            "inventory_port":18004,"routes":{"proxy":route}},"renew_until":100,
+            "runtime_claim":{"claim":"old"},"expires_at":200,
+            "material_receipt":{"control_review":{"lease_id":prior_id}}}
+        candidate=deepcopy(prior)
+        candidate.update(lease_id=candidate_id,replacement=link,runtime_claim={"claim":"new"})
+        candidate["scope"].update(digest="1"*64,control_port=18006,callback_port=18007,
+                                  inventory_port=18008,routes={"proxy":dict(route,relay_port=18005)})
+        candidate["material_receipt"]["control_review"]={"lease_id":candidate_id,"replacement":link}
+        response={"protocol_version":2,"replacement":link,"lease_id":candidate_id,
+                  "owner_id":owner_id,"server_epoch":"epoch","scope_digest":"1"*64,
+                  "expires_at":200,"token":"fixture-secret"}
+        supervisor=object.__new__(self.plugin.PrivateWebRelaySupervisor)
+        supervisor._lock=RLock()
+        supervisor._installed_qualification_owner=mock.Mock()
+        old_lane={"lease":prior}
+        lane={"lease":candidate,"preparation_only":True,"fence":mock.Mock(),"peer":mock.Mock()}
+        supervisor._lanes={prior_id:old_lane,candidate_id:lane}
+        supervisor._authority_current=mock.Mock(side_effect=lambda x:x is old_lane)
+        supervisor._control_authority_current=mock.Mock(return_value=True)
+        supervisor._control_listener_current=mock.Mock(return_value=True)
+        supervisor._verified_public_web_lease=mock.Mock(return_value=prior)
+        supervisor._inventory=mock.Mock(return_value=[])
+        supervisor.stop=mock.Mock()
+        owner=object.__new__(self.plugin.SharedRelayFrontendOwner)
+        owner.supervisor=supervisor
+        owner.blocked=False
+        owner.sha256="2"*64
+        owner.reviews=[prior["material_receipt"]["control_review"],candidate["material_receipt"]["control_review"]]
+        supervisor.shared_control_reviews=mock.Mock(return_value=owner.reviews)
+        raw=b"fixture frontend"
+        path=self.root/"etc/drlink/frontend.conf"
+        path.write_bytes(raw)
+        peer=mock.Mock()
+        review={"routes":[{"lease_id":prior_id}]}
+        owner.generation=mock.Mock(base=self.root.resolve(),path=path,
+                                    verified_web_peer=peer,verified_web_review=review)
+        resources=mock.Mock(record_digest="3"*64,transferred=True)
+        owner._web_stage={"peer":peer,"resources":resources}
+        owner._web_successor=None
+        owner.prepare_web_replacement=mock.Mock(return_value={"lease":candidate,"agent_response":response})
+        owner.stage_web_control_successor=mock.Mock()
+        owner.apply_staged_web_successor=mock.Mock(return_value={
+            "state":"SCHEDULED","activation":"NOT_ACTIVE","config_sha256":owner.sha256})
+        owner.recheck_web_ingress=mock.Mock(return_value={"config_sha256":owner.sha256})
+        scheduler=mock.Mock(peer=peer,direct={})
+        scheduler.owns_lease.side_effect=lambda lid:lid==prior_id
+        scheduler.lease_admission_current.side_effect=lambda lid:lid==prior_id
+        supervisor._ingress=scheduler
+        record={"schema_version":3,"resource_phase":"ACTIVE","candidate":raw,
+                "candidate_sha256":owner.sha256,"current_reviews":owner.reviews,
+                "current_web_review":review,"resource_record":{"digest":resources.record_digest}}
+        with mock.patch.object(tls,"_read_private_relay_frontend_journal",return_value=record):
+            self.assertEqual(owner.publish_web_replacement_material(mock.Mock(),{},b"fixture"),response)
+            self.assertEqual(owner.verified_web_replacement_ready(candidate),candidate)
+            lane["fence"].online_control_current.return_value=False
+            with self.assertRaisesRegex(ValueError,"readiness unconfirmed"):
+                owner.verified_web_replacement_ready(candidate)
+            lane["fence"].online_control_current.return_value=True
+            lane["peer"].listening_ports_current.return_value=False
+            with self.assertRaisesRegex(ValueError,"readiness unconfirmed"):
+                owner.verified_web_replacement_ready(candidate)
+            lane["peer"].listening_ports_current.return_value=True
+            for field,bad in (("resource_phase","APPLYING"),("candidate_sha256","0"*64),
+                              ("current_reviews",owner.reviews[:1]),("current_web_review",{})):
+                saved=record[field]
+                record[field]=bad
+                with self.assertRaises(ValueError):
+                    owner.publish_web_replacement_material(mock.Mock(),{},b"fixture")
+                record[field]=saved
+            scheduler.owns_lease.side_effect=lambda lid:True
+            with self.assertRaises(ValueError):
+                owner.publish_web_replacement_material(mock.Mock(),{},b"fixture")
+            scheduler.owns_lease.side_effect=lambda lid:lid==prior_id
+            owner.recheck_web_ingress.side_effect=ValueError("fixture-secret")
+            with self.assertRaises(ValueError):
+                owner.publish_web_replacement_material(mock.Mock(),{},b"fixture")
+            owner.recheck_web_ingress.side_effect=None
+            supervisor.stop.assert_not_called()
+            # A failed *unpublished* stage is compensated locally without
+            # stopping the still-serving child or publishing credentials.
+            owner.reviews=owner.reviews[:1]
+            owner.stage_web_control_successor.side_effect=ValueError("stage failed")
+            with self.assertRaises(ValueError):
+                owner.publish_web_replacement_material(mock.Mock(),{},b"fixture")
+            supervisor.stop.assert_called_once_with(candidate_id)
+            self.assertFalse(owner.blocked)
+
     def test_shared_relay_dispatch_withholds_credentials_on_frontend_failure(self):
         from unittest import mock
         from threading import RLock

@@ -1664,6 +1664,8 @@ class PrivateWebRelaySupervisor:
                 action=path.rsplit('/',1)[1]
                 reply=frontend.authenticated_web_relay_lease_action(self._plane,verifier,headers,raw,
                     action=action,observe_ingress=self._observe_public_ingress if installed and
+                    shared_frontend is not None and not shared_frontend.blocked else None,
+                    observe_preparation=shared_frontend.observe_web_replacement_preparation if installed and
                     shared_frontend is not None and not shared_frontend.blocked else None)
                 if action=='revoke' and reply['lease_id'] in self._lanes:
                     # The signed reply acknowledges durable retirement, not
@@ -2301,6 +2303,164 @@ class SharedRelayFrontendOwner:
                     frontend.retire_web_relay_lease(supervisor._plane,supervisor._allocator,
                         lease["lease_id"],expected_scope_digest=lease["scope"]["digest"])
                 raise
+
+    def _verified_web_replacement_control(self,lease):
+        """Observe candidate control ownership without granting public admission.
+
+        The existing authenticated native frontend proof checks both SNI
+        peers, management identity and the unchanged serving Web binding.
+        A candidate's private inventory alone is not a publication receipt.
+        """
+        import frp_frontend as frontend
+        import drlink_mcp_tls as tls
+        from copy import deepcopy
+        supervisor=self.supervisor
+        with supervisor._lock:
+            supervisor._installed_qualification_owner(self)
+            link=frontend._validate_web_relay_replacement(lease.get("replacement"))
+            lid=lease["lease_id"]
+            lane=supervisor._lanes.get(lid)
+            prior=supervisor._lanes.get(link["predecessor_lease_id"])
+            stage=self._web_stage
+            scheduler=getattr(supervisor,"_ingress",None)
+            if (self.blocked or stage is None or scheduler is None
+                    or getattr(self,"_web_successor",None) is not None
+                    or lane is None or prior is None or not lane.get("preparation_only",False)
+                    or not frontend._web_relay_runtime_same(lane["lease"],lease)
+                    or "runtime_claim" not in lease
+                    or not frontend._web_relay_predecessor_matches(prior["lease"],link)
+                    or not frontend._web_relay_same_replacement_scope(prior["lease"],lane["lease"])
+                    or not supervisor._authority_current(prior)
+                    or not supervisor._control_authority_current(lane)
+                    or supervisor._authority_current(lane)
+                    or self._published_preparation_id()!=lid
+                    or not self.contains(lane["lease"]) or not self.contains(prior["lease"])
+                    or scheduler.peer is not stage["peer"] or scheduler.direct
+                    or not scheduler.current()
+                    or not scheduler.lease_admission_current(prior["lease"]["lease_id"])
+                    or scheduler.owns_lease(lid) or scheduler.lease_admission_current(lid)):
+                raise ValueError("managed replacement control ownership unavailable")
+            routes=prior["lease"]["scope"]["routes"]
+            if not routes or any(not supervisor._verified_public_web_lease(prior,r)
+                                 for r in routes.values()):
+                raise ValueError("managed replacement serving Web proof unavailable")
+            observed=self.recheck_web_ingress()
+            record=tls._read_private_relay_frontend_journal(self.generation.base)
+            raw=self.generation.path.read_bytes()
+            current=supervisor.shared_control_reviews(preparation_lease_id=lid)
+            resources=stage["resources"]
+            if (record is None or record["schema_version"]!=3
+                    or record["resource_phase"]!="ACTIVE"
+                    or record["candidate"]!=raw or record["candidate_sha256"]!=self.sha256
+                    or observed["config_sha256"]!=self.sha256
+                    or record["current_reviews"]!=self.reviews or current!=self.reviews
+                    or record["current_web_review"]!=self.generation.verified_web_review
+                    or self.generation.verified_web_peer is not stage["peer"]
+                    or record["resource_record"]["digest"]!=resources.record_digest
+                    or not resources.transferred
+                    or not supervisor._control_authority_current(lane)
+                    or not supervisor._control_listener_current(lane)
+                    or not supervisor._authority_current(prior)
+                    or supervisor._ingress is not scheduler or not scheduler.current()
+                    or tls._read_private_relay_frontend_journal(self.generation.base)!=record):
+                raise ValueError("managed replacement control generation changed")
+            return deepcopy(lane["lease"])
+
+    def publish_web_replacement_material(self,verifier,headers,raw):
+        """Internal signed material handoff, not an installed dispatch route.
+
+        Complete the existing preparation and exact control-SNI transaction
+        before returning the MAC-bound Agent response. The installed route
+        remains disabled until published cancellation and promotion are
+        integrated; no uncertain write is retried or released by this path.
+        """
+        supervisor=self.supervisor
+        with supervisor._lock:
+            supervisor._installed_qualification_owner(self)
+            prepared=self.prepare_web_replacement(verifier,headers,raw)
+            lease=prepared["lease"]
+            lid=lease["lease_id"]
+            try:
+                self.stage_web_control_successor(lid)
+                result=self.apply_staged_web_successor()
+                if (result["state"]!="SCHEDULED" or result["activation"]!="NOT_ACTIVE"
+                        or result["config_sha256"]!=self.sha256):
+                    raise ValueError("managed replacement publication unconfirmed")
+                current=self._verified_web_replacement_control(lease)
+                response=prepared["agent_response"]
+                if (response.get("protocol_version")!=2
+                        or response.get("replacement")!=current["replacement"]
+                        or response.get("lease_id")!=lid
+                        or response.get("owner_id")!=current["scope"]["owner_id"]
+                        or response.get("server_epoch")!=current["scope"]["server_epoch"]
+                        or response.get("scope_digest")!=current["scope"]["digest"]
+                        or response.get("expires_at")!=current["expires_at"]):
+                    raise ValueError("managed replacement material receipt changed")
+                return response
+            except BaseException:
+                # Only a proven unpublished candidate may be locally
+                # stopped here. Applied/ambiguous SNI evidence remains
+                # owned by the existing recovery lifecycle.
+                if not self.blocked and self._published_preparation_id() is None:
+                    try:
+                        if getattr(self,"_web_successor",None) is not None:
+                            self.discard_staged_web_successor()
+                        supervisor.stop(lid)
+                    except Exception:
+                        _LOG.warning("replacement material cleanup incomplete; ports quarantined")
+                raise
+
+    def _replacement_native_ready(self,current):
+        """Check the candidate child, not an Agent claim or public traffic."""
+        import frp_frontend as frontend
+        supervisor=self.supervisor
+        lane=supervisor._lanes[current["lease_id"]]
+        routes=current["scope"]["routes"]
+        ports=[r["relay_port"] for r in routes.values()]
+        scheduler=supervisor._ingress
+        def exact():
+            return (supervisor._lanes.get(current["lease_id"]) is lane
+                    and frontend._web_relay_runtime_same(lane["lease"],current)
+                    and lane.get("preparation_only",False)
+                    and supervisor._control_authority_current(lane)
+                    and supervisor._ingress is scheduler and scheduler.current()
+                    and not scheduler.owns_lease(current["lease_id"])
+                    and lane["fence"].online_control_current(supervisor._inventory(lane))
+                    and lane["peer"].listening_ports_current(ports))
+        # Same owned child before and after native observation. Do not
+        # rerun the expensive SNI/management proof for every private port.
+        return bool(routes) and exact() and exact()
+
+    def verified_web_replacement_ready(self,lease):
+        """Candidate Login + exact FRPS proxy listeners; no serving switch."""
+        with self.supervisor._lock:
+            current=self._verified_web_replacement_control(lease)
+            if not self._replacement_native_ready(current):
+                raise ValueError("managed replacement Agent readiness unconfirmed")
+            return current
+
+    def observe_web_replacement_preparation(self,owner,request):
+        """Authenticated status observation only, never a serving lease grant."""
+        supervisor=self.supervisor
+        with supervisor._lock:
+            lane=supervisor._lanes.get(request["lease_id"])
+            if lane is None:
+                return None
+            lease=lane["lease"]
+            scope=lease["scope"]
+            if (scope["owner_id"]!=owner or scope["server_epoch"]!=request["server_epoch"]
+                    or scope["digest"]!=request["scope_digest"]
+                    or lease.get("replacement")!=request.get("replacement")):
+                return None
+            current=self._verified_web_replacement_control(lease)
+            # A live control candidate may not yet have completed Login.
+            # A failed ownership observation returns no current authority.
+            ready=self._replacement_native_ready(current)
+            if (not supervisor._control_authority_current(lane)
+                    or not supervisor._ingress.current()
+                    or supervisor._ingress.owns_lease(current["lease_id"])):
+                return None
+            return {"lease":current,"ready":ready}
 
     def _release_unpublished_web_replacements(self):
         """Reap only never-published candidates under exact current proof.

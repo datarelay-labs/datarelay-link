@@ -2234,7 +2234,7 @@ def renew_authenticated_web_relay_lease(plane,verifier,headers,raw,*,owned_lease
         return plane.operate('web-relay-renew','Extended existing private relay operational deadline',writer)
 
 
-def authenticated_web_relay_lease_action(plane,verifier,headers,raw,*,action,observe_ingress=None):
+def authenticated_web_relay_lease_action(plane,verifier,headers,raw,*,action,observe_ingress=None,observe_preparation=None):
     """Signed, owner-scoped status or durable revocation.
 
     Status never returns credentials or a public traffic grant. Revocation
@@ -2268,13 +2268,20 @@ def authenticated_web_relay_lease_action(plane,verifier,headers,raw,*,action,obs
         mgmt._require_managed_host(plane,auth.machine_id)
         mgmt._commit_auth_nonce(verifier,auth)
         return mgmt._with_response_mac(_cancel_managed_relay_attempt(plane,auth,request),auth)
-    if (not isinstance(request,dict) or set(request)!={
-            'protocol_version','lease_id','server_epoch','scope_digest'}
-            or type(request['protocol_version']) is not int or request['protocol_version'] not in ((1,2) if action=='status' else (1,))
+    preparation=(action=='status' and isinstance(request,dict) and request.get('protocol_version')==3)
+    fields={'protocol_version','lease_id','server_epoch','scope_digest'}
+    if preparation:
+        fields.add('replacement')
+        link=_validate_web_relay_replacement(request.get('replacement'))
+    if (not isinstance(request,dict) or set(request)!=fields
+            or type(request['protocol_version']) is not int or request['protocol_version'] not in ((1,2,3) if action=='status' else (1,))
             or not isinstance(request['lease_id'],str) or not re.fullmatch(r'[0-9a-f]{32}',request['lease_id'])
             or not isinstance(request['scope_digest'],str) or not re.fullmatch(r'[0-9a-f]{64}',request['scope_digest'])
             or not isinstance(request['server_epoch'],str)):
         raise ValueError('invalid relay lease action scope')
+    if preparation and (request['lease_id']==link['predecessor_lease_id']
+            or request['scope_digest']==link['predecessor_scope_digest']):
+        raise ValueError('relay preparation status identity collision')
     op=identity.MGMT_OP_WEB_RELAY_STATUS if action=='status' else identity.MGMT_OP_WEB_RELAY_REVOKE
     auth=mgmt._authenticate_mgmt_api(verifier,headers,raw,op=op,method='POST',
                                       path='/v1/web-relay/'+action)
@@ -2286,6 +2293,11 @@ def authenticated_web_relay_lease_action(plane,verifier,headers,raw,*,action,obs
             # The native observer runs outside the registry/SQLite snapshot.
             # It must match the authenticated owner before looking at a lane.
             observed=observe_ingress(auth.machine_id,request)
+        except Exception:
+            observed=None
+    if preparation and callable(observe_preparation):
+        try:
+            observed=observe_preparation(auth.machine_id,request)
         except Exception:
             observed=None
     with auth.allocator.registry_lock():
@@ -2300,6 +2312,9 @@ def authenticated_web_relay_lease_action(plane,verifier,headers,raw,*,action,obs
                     or lease['scope']['server_epoch']!=request['server_epoch']
                     or lease['scope']['digest']!=request['scope_digest']):
                 raise ValueError('relay lease action scope conflict')
+            if preparation and lease.get('replacement')!=link:
+                raise ValueError('relay preparation status pair changed')
+            preparation_current=False
             if action=='revoke':
                 if lease['phase']!='RETIRING':
                     lease={**lease,'phase':'RETIRING'}
@@ -2307,8 +2322,14 @@ def authenticated_web_relay_lease_action(plane,verifier,headers,raw,*,action,obs
                 current_authority=False
             else:
                 try:
-                    _review_current_web_relay_scope_locked(plane,auth,lease,state)
-                    current_authority=True
+                    _review_current_web_relay_scope_locked(plane,auth,lease,state,preparation=preparation)
+                    current_authority=not preparation
+                    # Never report candidate preparation as public authority.
+                    # Reconcile the observer against the exact durable claim.
+                    preparation_current=(preparation and 'runtime_claim' in lease
+                        and isinstance(observed,dict) and set(observed)=={'lease','ready'}
+                        and type(observed['ready']) is bool
+                        and _web_relay_runtime_same(lease,observed['lease']))
                 except Exception:
                     current_authority=False
             reply={
@@ -2327,6 +2348,15 @@ def authenticated_web_relay_lease_action(plane,verifier,headers,raw,*,action,obs
                                            key=lambda r:r['publication_id'])]
                 reply.update(protocol_version=2,ingress_state='INGRESS_READY' if ready else 'UNVERIFIED',
                              ready_routes=ready)
+            elif preparation:
+                ready=[]
+                if preparation_current and observed['ready']:
+                    ready=[{'publication_id':r['publication_id'],'generation':r['generation']}
+                           for r in sorted(lease['scope']['routes'].values(),
+                                           key=lambda r:r['publication_id'])]
+                reply.update(protocol_version=3,replacement=link,
+                    preparation_current=preparation_current,
+                    preparation_state='PREPARED' if ready else 'UNVERIFIED',ready_routes=ready)
             return mgmt._with_response_mac(reply,auth)
         if action=='revoke':
             return plane.operate('web-relay-owner-revoke','Owner retired private relay; ports quarantined',evaluate)
@@ -2718,7 +2748,7 @@ def _build_web_relay_session_material(lease,csr,*,control_tls_name,now):
 
 
 def validate_web_relay_agent_material(key,response,*,owner_id,lease_id,server_epoch,scope_digest,
-                                      control_tls_name,now):
+                                      control_tls_name,now,replacement=None):
     """Validate an already authenticated management reply before local staging.
 
     The caller must verify the exact management response MAC and request nonce
@@ -2729,8 +2759,17 @@ def validate_web_relay_agent_material(key,response,*,owner_id,lease_id,server_ep
     from cryptography.x509.oid import ExtendedKeyUsageOID
     fields={'protocol_version','lease_id','owner_id','server_epoch','scope_digest',
             'expires_at','control_tls_name','token','certificate','peer_ca','certificate_issuer'}
+    version=1
+    if replacement is not None:
+        replacement=_validate_web_relay_replacement(replacement)
+        if (lease_id==replacement['predecessor_lease_id']
+                or scope_digest==replacement['predecessor_scope_digest']):
+            raise ValueError('relay material replacement identity collision')
+        version=2
+        fields.add('replacement')
     if (not isinstance(response,dict) or set(response)-{'connection'}!=fields
-            or type(response['protocol_version']) is not int or response['protocol_version']!=1
+            or type(response['protocol_version']) is not int or response['protocol_version']!=version
+            or replacement is not None and (response.get('replacement')!=replacement or 'connection' not in response)
             or any(response[k]!=v for k,v in {'owner_id':owner_id,'lease_id':lease_id,
                 'server_epoch':server_epoch,'scope_digest':scope_digest,
                 'control_tls_name':control_tls_name}.items())
@@ -2908,6 +2947,10 @@ def issue_authenticated_web_relay_material(plane,verifier,headers,raw,*,control_
                 agent['connection']=web_relay_agent_connection(lease['scope'],
                     control_host=endpoint['host'],control_public_port=endpoint['port'],
                     control_tls_name=tls_name)
+            if preparation:
+                # Bind both managed attempts into the signed material reply,
+                # not just the independently allocated candidate lease.
+                agent.update(protocol_version=2,replacement=link)
             lease={**lease,'material_receipt':receipt}
             _web_relay_store_lease(plane,lease)
             # Keep secret objects in this return value only. operate's audit

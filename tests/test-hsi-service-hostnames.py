@@ -905,6 +905,13 @@ class HsiServiceHostnames(unittest.TestCase):
                 prior=old["lease"]
                 candidate,control=reserve(2,prior)
                 issued=issue(candidate,control,prior)
+                signed=dict(issued["agent_response"])
+                signature=signed.pop("response_hmac")
+                self.assertEqual(signature,mgmt.hmac_hex(identity["mgmt_mac_key"],mgmt.canonical_json(signed)))
+                self.assertEqual(signed["protocol_version"],2)
+                self.assertEqual(signed["replacement"],candidate["replacement"])
+                self.assertEqual(signed["lease_id"],candidate["lease_id"])
+                self.assertNotIn("private_key",signed)
                 with self.assertRaisesRegex(ValueError,"preparation identity"):
                     supervisor.start(issued)
                 with self.assertRaises(ValueError):
@@ -925,6 +932,31 @@ class HsiServiceHostnames(unittest.TestCase):
                     scope=lane["lease"]["scope"]
                     self.assertEqual(supervisor._inventory(lane),[])
                     self.assertTrue(supervisor._control_listener_current(lane))
+                # A signed preparation status is distinct from public ingress.
+                body={"protocol_version":3,"lease_id":candidate["lease_id"],
+                      "server_epoch":candidate["scope"]["server_epoch"],
+                      "scope_digest":candidate["scope"]["digest"],"replacement":candidate["replacement"]}
+                def status(observe,request=body):
+                    reply=f.authenticated_web_relay_lease_action(self.plane,verifier,{},
+                        json.dumps(request).encode(),action="status",observe_preparation=observe)
+                    sig=reply.pop("response_hmac")
+                    self.assertEqual(sig,mgmt.hmac_hex(identity["mgmt_mac_key"],mgmt.canonical_json(reply)))
+                    self.assertFalse(reply["authority_current"])
+                    self.assertEqual(reply["activation"],"NOT_ACTIVE")
+                    self.assertEqual(reply["replacement"],candidate["replacement"])
+                    return reply
+                self.assertFalse(status(None)["preparation_current"])
+                self.assertFalse(status(lambda *_:{"lease":prior,"ready":True})["preparation_current"])
+                self.assertFalse(status(lambda *_:{"lease":new["lease"],"ready":"true"})["preparation_current"])
+                waiting=status(lambda owner,request:{"lease":new["lease"],"ready":False})
+                self.assertTrue(waiting["preparation_current"])
+                self.assertEqual(waiting["preparation_state"],"UNVERIFIED")
+                self.assertEqual(waiting["ready_routes"],[])
+                ready=status(lambda *_:{"lease":new["lease"],"ready":True})
+                self.assertEqual(ready["preparation_state"],"PREPARED")
+                self.assertEqual(len(ready["ready_routes"]),1)
+                with self.assertRaisesRegex(ValueError,"pair changed"):
+                    status(None,{**body,"replacement":{**body["replacement"],"predecessor_scope_digest":"0"*64}})
                 # Candidate has no public policy grant even when claimed.
                 self.plane.conn.execute("BEGIN")
                 try:

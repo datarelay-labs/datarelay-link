@@ -294,9 +294,12 @@ class PrivateWebRelayAgent:
         if native_authority:
             import drlink_mgmt_sync as mgmt
             def authority_current(_):
+                preparation='replacement' in (self._lease_receipt or {})
                 receipt=mgmt.request_private_web_relay_lease_action(root=str(self.root),
-                    lease=self._lease_receipt,action='status')
-                return receipt['authority_current'] and receipt['runtime_claimed']
+                    lease=self._lease_receipt,action='status',
+                    **({'observe_preparation':True} if preparation else {}))
+                field='preparation_current' if preparation else 'authority_current'
+                return receipt[field] and receipt['runtime_claimed']
         if not callable(authority_current):
             raise ValueError('private Agent relay authority observation required')
         try:
@@ -309,6 +312,7 @@ class PrivateWebRelayAgent:
                 deadline=getattr(self,'_operational_deadline',None) or self._deadline
                 valid=time.time()<until and time.monotonic()<deadline
                 if (valid and native_authority and 'renew_until' in receipt
+                        and 'replacement' not in receipt
                         and until<self._expires_at
                         and min(until-time.time(),deadline-time.monotonic())<=300):
                     renewed=mgmt.request_private_web_relay_renewal(root=str(self.root),lease=receipt)
@@ -320,6 +324,11 @@ class PrivateWebRelayAgent:
                         time.monotonic()+renewed['renew_until']-time.time())
                     self._lease_receipt=renewed
                 valid=valid and authority_current(self._lease_id) is True
+                # A bounded network observation can return after the local
+                # hard/operational deadline. Never revive the child then.
+                valid=(valid and time.time()<self._expires_at and time.monotonic()<self._deadline
+                    and time.time()<self._lease_receipt.get('renew_until',self._expires_at)
+                    and time.monotonic()<(getattr(self,'_operational_deadline',None) or self._deadline))
         except Exception:
             valid=False
         if not valid:

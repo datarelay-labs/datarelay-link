@@ -246,7 +246,8 @@ def _store_relay_receipt(base,value,*,initial=False,marker=None):
     from frp_control_locks import fsync_dir
     if marker not in (None,'managed-attempt.json','relay-local-stopped.json','relay-retired.json',
                       'relay-replacement-intent.json','relay-replacement-receipt.json',
-                      'relay-replacement-cancelled.json'):
+                      'relay-replacement-cancelled.json','relay-replacement-started.json',
+                      'relay-replacement-local-stopped.json','relay-replacement-parent.json'):
         raise ValueError('invalid private Relay receipt marker')
     path=base/(marker or ('relay-attempt.json' if initial else 'relay-receipt.json'))
     fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
@@ -295,6 +296,10 @@ class SharedPrivateRelaySession:
         self.reserve_started=False
         self.local_stopped=False
         self.revocation_confirmed=False
+        self.successor_agent=None
+        self.successor_lease=None
+        self.successor_local_stopped=False
+        self.successor_stop_required=False
 
     def reserve_successor(self):
         """Prepare one successor reservation under the current live owner.
@@ -340,11 +345,119 @@ class SharedPrivateRelaySession:
             _store_relay_receipt(base,lease,marker='relay-replacement-receipt.json')
             return lease
 
+    def start_reserved_successor(self,candidate):
+        """Start the single reserved candidate under the existing live owner.
+
+        This is an explicit internal lifecycle step. The normal worker does
+        not select or auto-start it. A different child/workspace is mandatory;
+        persist consumed intent before the one-shot material request. Neither
+        a failed request nor a candidate child can retire the serving Agent.
+        """
+        from drlink_frpc_supervisor import PrivateWebRelayAgent
+        from frp_frontend import _validate_web_relay_replacement
+        base=self.agent.workspace
+        if (not self.managed or not self.renewable or self.finished
+                or self.lease is None or self.managed_attempt is None
+                or self.successor_agent is not None
+                or os.path.lexists(base/'relay-replacement-started.json')
+                or type(candidate) is not PrivateWebRelayAgent or candidate is self.agent
+                or candidate.root!=self.agent.root
+                or candidate.binary!=self.agent.binary
+                or candidate.installed!=self.agent.installed
+                or candidate.workspace.parent!=base.parent or candidate.workspace==base):
+            raise ValueError('managed Relay successor child unavailable')
+        with ExitStack() as locks:
+            for name in ('client-software-upgrade.lock','client-synchronize.lock'):
+                locks.enter_context(_relay_lock(self.state.with_name(name)))
+            if (_relay_pending(self.state) or load_lifecycle_intent(str(self.agent.root))!='running'
+                    or self.agent.reconcile()['state']!='CHILD_STARTED'):
+                raise ValueError('managed Relay predecessor not current')
+            intent=_managed_receipt(base/'relay-replacement-intent.json')
+            lease=_managed_receipt(base/'relay-replacement-receipt.json')
+            link=_validate_web_relay_replacement(intent.get('replacement'))
+            if (intent!={'state':'REPLACEMENT_ATTEMPT','owner_id':self.lease['owner_id'],
+                         'server_epoch':self.epoch,'plan_digest':self.digest,'replacement':link}
+                    or link['predecessor_lease_id']!=self.lease['lease_id']
+                    or link['predecessor_scope_digest']!=self.lease['scope_digest']
+                    or link['predecessor_attempt']!=self.managed_attempt
+                    or lease.get('replacement')!=link
+                    or lease.get('owner_id')!=self.lease['owner_id']
+                    or lease.get('server_epoch')!=self.epoch
+                    or lease.get('lease_id')==self.lease['lease_id']
+                    or lease.get('scope_digest')==self.lease['scope_digest']
+                    or candidate.workspace.name!='attempt-'+link['attempt']['attempt_id']
+                    or candidate._attempted or candidate._retired
+                    or any(candidate.workspace.iterdir())):
+                raise ValueError('managed Relay successor reservation or workspace changed')
+            # A cold owner sees a second identified attempt (and refuses to
+            # resume either without explicit recovery). Never infer child
+            # absence from an empty marker or from a lost response.
+            _store_relay_receipt(candidate.workspace,{'state':'ATTEMPT','server_epoch':self.epoch,
+                'plan_digest':self.digest,'managed_attempt':link['attempt']},marker='managed-attempt.json')
+            _store_relay_receipt(candidate.workspace,{'state':'REPLACEMENT_PARENT',
+                'replacement':link,'lease_id':lease['lease_id']},marker='relay-replacement-parent.json')
+            _store_relay_receipt(candidate.workspace,lease)
+            _store_relay_receipt(base,{'state':'MATERIAL_ATTEMPT','replacement':link,
+                'lease_id':lease['lease_id'],'scope_digest':lease['scope_digest'],
+                'workspace':candidate.workspace.name},marker='relay-replacement-started.json')
+            self.successor_agent=candidate
+            self.successor_lease=lease
+            try:
+                result=candidate.start(lease)
+                if result!={'lease_id':lease['lease_id'],'state':'CHILD_STARTED','activation':'NOT_ACTIVE'}:
+                    raise ValueError('managed Relay successor child receipt changed')
+                return result
+            except BaseException:
+                self._stop_successor_child()
+                raise
+
+    def _stop_successor_child(self):
+        """Stop only the owned candidate and persist its independent receipt."""
+        if self.successor_agent is None or self.successor_local_stopped:
+            return
+        self.successor_stop_required=True
+        candidate=self.successor_agent
+        lease=self.successor_lease
+        result=candidate.stop()
+        if (result!={'lease_id':lease['lease_id'],'state':'RETIRE_REQUIRED','activation':'NOT_ACTIVE'}
+                or candidate._process is not None or candidate._directory is not None):
+            raise ValueError('managed Relay successor local teardown unconfirmed')
+        receipt={'state':'LOCAL_STOPPED','lease_id':lease['lease_id'],
+                 'replacement':lease['replacement']}
+        marker='relay-replacement-local-stopped.json'
+        path=self.agent.workspace/marker
+        if os.path.lexists(path):
+            if _managed_receipt(path)!=receipt:
+                raise ValueError('managed Relay successor stop receipt changed')
+            from frp_control_locks import fsync_dir
+            if not fsync_dir(self.agent.workspace):
+                raise ValueError('managed Relay successor stop durability unavailable')
+        else:
+            _store_relay_receipt(self.agent.workspace,receipt,marker=marker)
+        self.successor_local_stopped=True
+        self.successor_stop_required=False
+
+    def reconcile_successor(self):
+        """Observe the owned child without promoting it or renewing its lease."""
+        if self.successor_agent is None or self.successor_local_stopped or self.finished:
+            raise ValueError('managed Relay successor child unavailable')
+        if self.successor_stop_required:
+            self._stop_successor_child()
+            return {'lease_id':self.successor_lease['lease_id'],
+                    'state':'RETIRE_REQUIRED','activation':'NOT_ACTIVE'}
+        result=self.successor_agent.reconcile()
+        if result['state']!='CHILD_STARTED':
+            self._stop_successor_child()
+        return result
+
     def retire(self):
         # Stop the exact child before asking the Server to retire its lease.
         # An ambiguous reserve never authorizes another attempt.
         if self.finished:
             return
+        # A live candidate is separately owned; never release the shared
+        # Agent owner lock while its child/material may still exist.
+        self._stop_successor_child()
         self.finished=True
         stopped=False
         try:
@@ -410,6 +523,20 @@ class SharedPrivateRelaySession:
                     self.agent.start(self.lease)
                 if self.agent.reconcile()['state']!='CHILD_STARTED':
                     self.retire()
+                    return
+                if self.successor_agent is not None and not self.successor_local_stopped:
+                    try:
+                        self.reconcile_successor()
+                    except Exception:
+                        # Preserve the serving lane. The consumed successor
+                        # remains explicitly owned until exact local stop.
+                        # Subsequent ticks may retry only that local teardown,
+                        # never the material request or candidate launch.
+                        self.successor_stop_required=True
+                        try:
+                            self._stop_successor_child()
+                        except Exception:
+                            pass
         except LockTimeout:
             # Do not compete with a live writer, and never keep a child
             # running when a maintenance/synchronization boundary is busy.
@@ -585,8 +712,9 @@ def _managed_receipt(path):
 def _cancel_unissued_relay_successor(root,base,prior,epoch,digest,attempt):
     """Fence one recorded reservation, including a lost reservation reply.
 
-    Only the pre-material successor is supported here. An unknown record
-    cannot authorize a replay or a different lease retirement.
+    A material-attempt marker requires the exact local candidate-stop
+    receipt first. An unknown record cannot authorize a replay or a
+    different lease retirement. Cold pair recovery remains explicit.
     """
     import drlink_mgmt_sync as mgmt
     from frp_frontend import _validate_web_relay_replacement
@@ -612,6 +740,19 @@ def _cancel_unissued_relay_successor(root,base,prior,epoch,digest,attempt):
                 or lease.get('server_epoch')!=epoch or lease.get('lease_id')==prior['lease_id']
                 or lease.get('scope_digest')==prior['scope_digest']):
             raise ValueError('Relay successor reservation receipt changed')
+    started=base/'relay-replacement-started.json'
+    stopped=base/'relay-replacement-local-stopped.json'
+    if os.path.lexists(started):
+        if lease is None or not os.path.lexists(stopped):
+            raise ValueError('Relay successor local teardown unconfirmed')
+        if (_managed_receipt(started)!={'state':'MATERIAL_ATTEMPT','replacement':link,
+                'lease_id':lease['lease_id'],'scope_digest':lease['scope_digest'],
+                'workspace':'attempt-'+link['attempt']['attempt_id']}
+                or _managed_receipt(stopped)!={'state':'LOCAL_STOPPED',
+                    'lease_id':lease['lease_id'],'replacement':link}):
+            raise ValueError('Relay successor local teardown receipt changed')
+    elif os.path.lexists(stopped):
+        raise ValueError('unidentified Relay successor local stop')
     def validate_cancel(reply):
         if (reply.get('replacement')!=link or reply.get('owner_id')!=prior['owner_id']
                 or reply.get('server_epoch')!=epoch or reply.get('plan_digest')!=digest

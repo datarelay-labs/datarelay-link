@@ -1280,8 +1280,12 @@ def request_private_web_relay_material(*,root,lease,control_tls_name=None):
         raise MgmtSyncError("Private relay requires an exact verified HTTPS management origin.")
     owner=_agent_identity(root).get("machine_id")
     fields={"lease_id","state","expires_at","server_epoch","owner_id","scope_digest"}
-    if (not isinstance(lease,dict) or set(lease)-{"control_endpoint","renew_until"}!=fields or lease["state"]!="NOT_ACTIVE"
-            or lease["owner_id"]!=owner or type(lease["expires_at"]) is not int
+    if (not isinstance(lease,dict) or set(lease)-{"control_endpoint","renew_until","replacement"}!=fields
+            or lease["state"]!="NOT_ACTIVE"
+            or not isinstance(owner,str) or not re.fullmatch(r"[0-9a-f]{32}",owner)
+            or lease["owner_id"]!=owner
+            or not isinstance(lease["lease_id"],str) or not re.fullmatch(r"[0-9a-f]{32}",lease["lease_id"])
+            or type(lease["expires_at"]) is not int
             or not int(time.time())<lease["expires_at"]<=int(time.time())+3600
             or not isinstance(lease["server_epoch"],str)
             or not isinstance(lease["scope_digest"],str)
@@ -1291,7 +1295,14 @@ def request_private_web_relay_material(*,root,lease,control_tls_name=None):
             or not int(time.time())<lease["renew_until"]<=lease["expires_at"]):
         raise MgmtSyncError("Private relay operational deadline expired.")
     endpoint=None
+    replacement=None
     try:
+        if "replacement" in lease:
+            replacement=frontend._validate_web_relay_replacement(lease["replacement"])
+            if ("control_endpoint" not in lease or "renew_until" not in lease
+                    or lease["lease_id"]==replacement["predecessor_lease_id"]
+                    or lease["scope_digest"]==replacement["predecessor_scope_digest"]):
+                raise ValueError("replacement material requires distinct signed shared lease")
         if "control_endpoint" in lease:
             endpoint=_validate_shared_relay_reservation_endpoint(lease)
             if control_tls_name is not None and control_tls_name!=endpoint["control_tls_name"]:
@@ -1305,7 +1316,10 @@ def request_private_web_relay_material(*,root,lease,control_tls_name=None):
              "server_epoch":lease["server_epoch"],"scope_digest":lease["scope_digest"],"csr_pem":csr}
     if endpoint is not None:
         request["control_review_digest"]=endpoint["review_digest"]
-    response=_request_json("POST",base.rstrip("/")+"/v1/web-relay/material",request,root=root)
+    if replacement is not None:
+        request.update(protocol_version=2,replacement=replacement)
+    response=_request_json("POST",base.rstrip("/")+"/v1/web-relay/material",request,root=root,
+        **({"timeout":60.0} if replacement is not None else {}))
     try:
         if response.get("expires_at")!=lease["expires_at"]:
             raise ValueError("relay expiry mismatch")
@@ -1316,7 +1330,7 @@ def request_private_web_relay_material(*,root,lease,control_tls_name=None):
             raise ValueError("relay connection differs from signed reservation")
         return frontend.validate_web_relay_agent_material(key,response,owner_id=owner,
             lease_id=lease["lease_id"],server_epoch=lease["server_epoch"],scope_digest=lease["scope_digest"],
-            control_tls_name=control_tls_name,now=int(time.time()))
+            control_tls_name=control_tls_name,now=int(time.time()),replacement=replacement)
     except Exception:
         raise MgmtAmbiguousWriteError("Private relay material could not be validated; retire the lease.") from None
 
@@ -1393,10 +1407,12 @@ def request_private_web_relay_renewal(*,root,lease):
     return {**lease,"renew_until":response["renew_until"]}
 
 
-def request_private_web_relay_lease_action(*,root,lease,action,observe_ingress=False):
+def request_private_web_relay_lease_action(*,root,lease,action,observe_ingress=False,observe_preparation=False):
     """Use the existing authenticated transport; never infer current from cache."""
     import re
-    if action not in ("status","revoke") or type(observe_ingress) is not bool or observe_ingress and action!="status":
+    if (action not in ("status","revoke") or type(observe_ingress) is not bool
+            or type(observe_preparation) is not bool or observe_ingress and observe_preparation
+            or (observe_ingress or observe_preparation) and action!="status"):
         raise MgmtSyncError("Unknown private relay lease action.")
     base=resolve_mgmt_base_url(root)
     parsed=urlparse(base or "")
@@ -1411,11 +1427,24 @@ def request_private_web_relay_lease_action(*,root,lease,action,observe_ingress=F
             or not isinstance(lease.get("server_epoch"),str) or type(lease.get("expires_at")) is not int):
         raise MgmtSyncError("Private relay lease scope mismatch.")
     body={"protocol_version":2 if observe_ingress else 1,**{k:lease[k] for k in ("lease_id","server_epoch","scope_digest")}}
-    response=_request_json("POST",base.rstrip("/")+"/v1/web-relay/"+action,body,root=root)
+    if observe_preparation:
+        from frp_frontend import _validate_web_relay_replacement
+        try:
+            link=_validate_web_relay_replacement(lease.get("replacement"))
+            if (lease["lease_id"]==link["predecessor_lease_id"]
+                    or lease["scope_digest"]==link["predecessor_scope_digest"]):
+                raise ValueError("replacement status identity collision")
+        except (ValueError,TypeError,KeyError):
+            raise MgmtSyncError("Private relay preparation scope mismatch.") from None
+        body.update(protocol_version=3,replacement=link)
+    response=_request_json("POST",base.rstrip("/")+"/v1/web-relay/"+action,body,root=root,
+        **({"timeout":60.0} if observe_preparation else {}))
     expected={k:lease[k] for k in ("lease_id","owner_id","server_epoch","scope_digest","expires_at")}
     fields=set(expected)|{"phase","authority_current","runtime_claimed","activation"}
     if observe_ingress:
         fields|={"protocol_version","ingress_state","ready_routes"}
+    if observe_preparation:
+        fields|={"protocol_version","replacement","preparation_current","preparation_state","ready_routes"}
     if (not isinstance(response,dict) or set(response)!=fields
             or any(response[k]!=v for k,v in expected.items())
             or type(response["authority_current"]) is not bool
@@ -1425,18 +1454,24 @@ def request_private_web_relay_lease_action(*,root,lease,action,observe_ingress=F
             or (response["phase"]=="RETIRING" and response["authority_current"])
             or (action=="revoke" and response["phase"]!="RETIRING")):
         raise MgmtAmbiguousWriteError("Private relay lease response scope mismatch.")
-    if observe_ingress:
+    if observe_ingress or observe_preparation:
         routes=response["ready_routes"]
-        if (type(response["protocol_version"]) is not int or response["protocol_version"]!=2
-                or response["ingress_state"] not in ("INGRESS_READY","UNVERIFIED")
+        state=response["preparation_state"] if observe_preparation else response["ingress_state"]
+        ready_state="PREPARED" if observe_preparation else "INGRESS_READY"
+        authority=response["preparation_current"] if observe_preparation else response["authority_current"]
+        if (type(response["protocol_version"]) is not int or response["protocol_version"]!=body["protocol_version"]
+                or observe_preparation and (response["replacement"]!=link
+                    or type(authority) is not bool or response["authority_current"]
+                    or authority and (not response["runtime_claimed"] or response["phase"]!="RESERVED"))
+                or state not in (ready_state,"UNVERIFIED")
                 or not isinstance(routes,list) or len(routes)>256
                 or any(not isinstance(r,dict) or set(r)!={"publication_id","generation"}
                     or not isinstance(r["publication_id"],str) or not r["publication_id"]
                     or len(r["publication_id"])>128 or type(r["generation"]) is not int
                     or r["generation"]<1 for r in routes)
                 or len({r["publication_id"] for r in routes})!=len(routes)
-                or (response["ingress_state"]=="INGRESS_READY")!=bool(routes)
-                or routes and (not response["authority_current"] or not response["runtime_claimed"]
+                or (state==ready_state)!=bool(routes)
+                or routes and (not authority or not response["runtime_claimed"]
                                or response["phase"]!="RESERVED")):
             raise MgmtSyncError("Private relay ingress observation invalid.")
     return response
