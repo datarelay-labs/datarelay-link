@@ -2892,6 +2892,102 @@ def web_relay_serving_anchor_projection(lease):
         'promotion_intent','promotion_commit','promotion_anchor')})
 
 
+def _validate_web_relay_committed_selection(selection):
+    """Immutable committed selection; deliberately not a retirement receipt."""
+    fields={'created_at','replacement','runtime_claim','material_receipt',
+            'promotion_intent','promotion_commit','predecessor_material'}
+    if not isinstance(selection,dict) or set(selection)!=fields:
+        raise ValueError('invalid committed relay selection')
+    link=_validate_web_relay_replacement(selection['replacement'])
+    intent=_validate_web_relay_promotion_intent_shape(selection['promotion_intent'])
+    _validate_web_relay_promotion_commit(selection['promotion_commit'],intent)
+    claim=selection['runtime_claim']
+    material=selection['material_receipt']
+    prior_material=selection['predecessor_material']
+    material_fields={'csr_sha256','agent_certificate_sha256','server_certificate_sha256',
+                     'issued_at','control_review'}
+    if (not isinstance(claim,dict) or set(claim)!={'claim_id','claimed_at'}
+            or claim['claim_id']!=intent['candidate_claim_id']
+            or not isinstance(material,dict) or set(material)!=material_fields
+            or not isinstance(prior_material,dict) or set(prior_material)!=material_fields
+            or _web_ingress_digest(material)!=intent['candidate_material_digest']
+            or _web_ingress_digest(prior_material)!=intent['predecessor_material_digest']
+            or type(selection['created_at']) is not int
+            or type(material['issued_at']) is not int or type(claim['claimed_at']) is not int
+            or not selection['created_at']<=material['issued_at']<=claim['claimed_at']):
+        raise ValueError('committed relay selection material changed')
+    prior=prior_material['control_review']
+    current=material['control_review']
+    if (not isinstance(prior,dict) or not isinstance(current,dict)
+            or prior.get('lease_id')!=link['predecessor_lease_id']
+            or prior.get('scope_digest')!=link['predecessor_scope_digest']
+            or current.get('replacement')!=link
+            or current.get('lease_id')==prior.get('lease_id')
+            or current.get('scope_digest')==prior.get('scope_digest')
+            or any(prior.get(k)!=current.get(k) for k in
+                   ('owner_id','server_epoch','control_host','control_port'))
+            or prior.get('private_port')==current.get('private_port')
+            or 'replacement' in prior and prior['replacement']['attempt']!=link['predecessor_attempt']):
+        raise ValueError('committed relay selection predecessor changed')
+    for review in (prior,current):
+        validate_web_relay_control_routes([review],public_host=current['control_host'],
+            frontend_port=current['control_port'],retained_replacement=review.get('replacement'))
+    return prior,current
+
+
+def web_relay_committed_control_projection(records,successor):
+    """Derive a stable selection from the existing validated ledger snapshot.
+
+    The caller must own the registry/supervisor locks and reobserve runtime
+    authority. This projection stays byte-identical when the predecessor is
+    independently retired. It is neither an admission nor a port-free proof.
+    """
+    from copy import deepcopy
+    current=records.get(successor['lease_id'])
+    if (current!=successor or 'promotion_commit' not in current
+            or _web_relay_role(records,current)!='SERVING'
+            or current['phase']=='RETIRING'):
+        raise ValueError('committed relay selection is not current')
+    if 'promotion_anchor' in current:
+        _validate_web_relay_promotion_anchor(current)
+        predecessor_material=current['promotion_anchor']['predecessor_material']
+    else:
+        prior=records.get(current['replacement']['predecessor_lease_id'])
+        if (not _web_relay_predecessor_matches(prior,current['replacement'])
+                or _web_relay_role(records,prior)!='DRAINING'):
+            raise ValueError('committed relay selection pair unavailable')
+        _validate_web_relay_promotion_intent(current['promotion_intent'],prior,current)
+        predecessor_material=prior['material_receipt']
+    projection=deepcopy({k:current[k] for k in (
+        'created_at','replacement','runtime_claim','material_receipt',
+        'promotion_intent','promotion_commit')})
+    projection['predecessor_material']=deepcopy(predecessor_material)
+    _validate_web_relay_committed_selection(projection)
+    return projection
+
+
+def web_relay_committed_removal_reviews(previous,current,*,previous_anchors=None,
+                                        current_anchors=None,selection):
+    """Exact one-control removal after durable promotion, without inventing retirement."""
+    try:
+        prior,candidate=_validate_web_relay_committed_selection(selection)
+        if (prior not in previous or candidate not in previous
+                or current!=[r for r in previous if r!=prior]
+                or len(current)!=len(previous)-1):
+            return False
+        before=web_relay_serving_control_reviews(previous,serving_anchors=previous_anchors)
+        after=web_relay_serving_control_reviews(current,serving_anchors=current_anchors)
+        owner=candidate['owner_id']
+        if before.get(owner)!=prior:
+            return False
+        expected=[a for a in previous_anchors or []
+                  if a['material_receipt']['control_review']['owner_id']!=owner]+[selection]
+        expected.sort(key=lambda a:a['material_receipt']['control_review']['lease_id'])
+        return current_anchors==expected and after=={**before,owner:candidate}
+    except (ValueError,KeyError,TypeError):
+        return False
+
+
 def _web_relay_reviewed_anchors(reviews,anchors):
     """Bounded exact selection context; no recursive historical lease chain."""
     if anchors is None:
@@ -2902,9 +2998,14 @@ def _web_relay_reviewed_anchors(reviews,anchors):
     fields={'created_at','replacement','runtime_claim','material_receipt',
             'promotion_intent','promotion_commit','promotion_anchor'}
     for anchor in anchors:
-        if not isinstance(anchor,dict) or set(anchor)!=fields:
-            raise ValueError('invalid settled relay anchor projection')
-        _validate_web_relay_promotion_anchor(anchor)
+        if not isinstance(anchor,dict):
+            raise ValueError('invalid relay selection projection')
+        if set(anchor)==fields:
+            _validate_web_relay_promotion_anchor(anchor)
+        elif set(anchor)==fields-{'promotion_anchor'}|{'predecessor_material'}:
+            _validate_web_relay_committed_selection(anchor)
+        else:
+            raise ValueError('invalid relay selection projection')
         current=anchor['material_receipt']['control_review']
         link=anchor['replacement']
         claim=anchor['runtime_claim']

@@ -2744,7 +2744,87 @@ def _journal_serving_anchors(record,side):
     return record.get(side+'_serving_anchors')
 
 
+def _validate_committed_removal_journal(record):
+    """Bind removal to the exact earlier promoted generation, not retirement.
+
+    The receipt survives cold cleanup, where either side may have been
+    observed. It carries no authority to release a lease or replay a reload.
+    """
+    import frp_frontend as frontend
+    receipt=record['committed_removal']
+    fields={'selection','prior_controls','prior_anchors','candidate_sha256','web_digest'}
+    if (record['schema_version']!=3 or not isinstance(receipt,dict)
+            or set(receipt)!=fields or 'promotion_intent' in record
+            or not isinstance(receipt['candidate_sha256'],str)
+            or not re.fullmatch(r'[0-9a-f]{64}',receipt['candidate_sha256'])):
+        raise ValueError('invalid committed relay removal journal')
+    selection=receipt['selection']
+    prior,candidate=frontend._validate_web_relay_committed_selection(selection)
+    controls=receipt['prior_controls']
+    anchors=receipt['prior_anchors']
+    _relay_anchor_digest(controls,anchors)
+    current=[r for r in controls if r!=prior]
+    current_anchors=[a for a in anchors or []
+        if a['material_receipt']['control_review']['owner_id']!=candidate['owner_id']]+[selection]
+    current_anchors.sort(key=lambda a:a['material_receipt']['control_review']['lease_id'])
+    if not frontend.web_relay_committed_removal_reviews(controls,current,
+            previous_anchors=anchors,current_anchors=current_anchors,selection=selection):
+        raise ValueError('committed relay removal controls changed')
+    intent=selection['promotion_intent']
+    before=record['web_predecessor']['review']
+    snapshot=record['resource_record']
+    if (intent['candidate_sha256']!=snapshot['prior_sha256']
+            or receipt['candidate_sha256']!=snapshot['candidate_sha256']
+            or intent['current_web_digest']!=_web_frontend_review_digest(before)):
+        raise ValueError('committed relay removal generation changed')
+    if record['resource_phase'] in ('APPLYING','ACTIVE'):
+        after=record['current_web_review']
+        if (record['previous_sha256']!=intent['candidate_sha256']
+                or record['candidate_sha256']!=receipt['candidate_sha256']
+                or record['previous_reviews']!=controls or record['current_reviews']!=current
+                or _journal_serving_anchors(record,'previous')!=anchors
+                or _journal_serving_anchors(record,'current')!=current_anchors
+                or record['previous_web_review']!=before):
+            raise ValueError('committed relay removal journal controls changed')
+    elif record['resource_phase']=='RETIRING':
+        matches=[w for w in record['retired_web_reviews']
+                 if _web_frontend_review_digest(w)==receipt['web_digest']]
+        if len(matches)!=1 or before not in record['retired_web_reviews']:
+            raise ValueError('committed relay removal recovery review missing')
+        after=matches[0]
+        observed=record['previous_web_review']
+        if observed is None:
+            if record['previous_reviews'] or _journal_serving_anchors(record,'previous') is not None:
+                raise ValueError('committed relay removal recovery clean side changed')
+        elif not ((observed==before and record['previous_reviews']==controls
+                   and _journal_serving_anchors(record,'previous')==anchors
+                   and record['previous_sha256']==intent['candidate_sha256'])
+                or (observed==after and record['previous_reviews']==current
+                    and _journal_serving_anchors(record,'previous')==current_anchors
+                    and record['previous_sha256']==receipt['candidate_sha256'])):
+            raise ValueError('committed relay removal recovery observed side changed')
+        if record['current_reviews'] or record['current_web_review'] is not None:
+            raise ValueError('committed relay removal recovery target is not clean')
+    else:
+        raise ValueError('invalid committed relay removal phase')
+    if (_web_frontend_review_digest(after)!=receipt['web_digest']
+            or after.get('socket_generation')!=snapshot['transaction_id']
+            or before.get('socket_generation')==after.get('socket_generation')
+            or {k:v for k,v in before.items() if k!='socket_generation'}!={
+                k:v for k,v in after.items() if k!='socket_generation'}):
+        raise ValueError('committed relay removal changed serving Web routes')
+    owners=frontend.web_relay_serving_control_reviews(current,serving_anchors=current_anchors)
+    if ({(r['owner_id'],r['lease_id'],r['server_epoch']) for r in owners.values()}!=
+            {(r['owner_id'],r['lease_id'],before['server_epoch']) for r in before['routes']}
+            or any(r['server_epoch']!=before['server_epoch'] for r in controls)):
+        raise ValueError('committed relay removal serving ownership changed')
+    return before,after,owners
+
+
 def _journal_same_serving_controls(record):
+    if 'committed_removal' in record:
+        _validate_committed_removal_journal(record)
+        return True
     from frp_frontend import web_relay_control_successor_reviews
     prior=_journal_serving_anchors(record,'previous')
     current=_journal_serving_anchors(record,'current')
@@ -3791,6 +3871,8 @@ def _read_private_relay_frontend_journal(base):
             fields|={'promotion_intent','promotion_controls'}
             if 'promotion_serving_anchors' in record:
                 fields.add('promotion_serving_anchors')
+        if 'committed_removal' in record:
+            fields.add('committed_removal')
         for side in ('previous','current'):
             key=side+'_serving_anchors'
             if key in record:
@@ -3799,6 +3881,7 @@ def _read_private_relay_frontend_journal(base):
     if version not in (1,2,3) or set(record)!=fields:
         raise ValueError('invalid private relay frontend recovery journal')
     promotion=(_validate_web_promotion_journal(record) if 'promotion_intent' in record else None)
+    removal=(_validate_committed_removal_journal(record) if 'committed_removal' in record else None)
     if 'worker_predecessor' in record:
         _validate_web_worker_overlap(record)
     if version in (2,3):
@@ -3877,6 +3960,7 @@ def _read_private_relay_frontend_journal(base):
                 raise ValueError('public Web review requires installed resource journal')
             from frp_frontend import web_relay_serving_control_reviews
             serving=(promotion[2] if promotion is not None and web==promotion[1]
+                     else removal[2] if removal is not None and web in removal[:2]
                      else web_relay_serving_control_reviews(record[reviews],serving_anchors=anchors))
             owners={(r['owner_id'],r['lease_id'],r['server_epoch']) for r in serving.values()}
             if (any(r['server_epoch']!=web['server_epoch'] for r in record[reviews])
@@ -6146,7 +6230,7 @@ def _plan_installed_reboot_web_retirement(observed,target,record,resources):
         if any(os.fsencode(p) in target for p in _web_resource_paths(prior['resource_record'])):
             raise ValueError('cold recovery target references Web predecessor')
     for key in ('web_predecessor','retained_predecessors','promotion_intent','promotion_controls',
-                'promotion_serving_anchors'):
+                'promotion_serving_anchors','committed_removal'):
         if key in record:
             result[key]=record[key]
     anchors=_journal_serving_anchors(record,'previous' if observed==record['previous'] else 'current')
@@ -6407,7 +6491,7 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
             journal.update(schema_version=3,resource_record=record['resource_record'],
                            resource_phase='RETIRING',termination_identity=record['termination_identity'])
             for key in ('web_predecessor','retained_predecessors','promotion_intent','promotion_controls',
-                        'promotion_serving_anchors'):
+                        'promotion_serving_anchors','committed_removal'):
                 if key in record:
                     journal[key]=record[key]
             anchors=_journal_serving_anchors(record,
@@ -6527,7 +6611,9 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                                       web_resources=None,predecessor_resources=None,
                                       successor_probe=None,fence_predecessor=None,
                                       promotion_pair=None,commit_promotion=None,
-                                      retiring_control_review=None,serving_anchors=None):
+                                      retiring_control_review=None,serving_anchors=None,
+                                      committed_removal=None,previous_serving_anchors=None,
+                                      observe_committed_selection=None):
     """Apply a reviewed frontend generation and compensate on failure.
 
     The native lifecycle owns all three adapters, not an HTTP request.
@@ -6541,7 +6627,7 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
     """
     from frp_control_locks import ExclusiveFileLock,lifecycle_lock_path
     from copy import deepcopy
-    from frp_frontend import web_relay_control_successor_reviews
+    from frp_frontend import web_relay_control_successor_reviews,web_relay_committed_removal_reviews
     base=_root(root).resolve(strict=True)
     if (not all(callable(fn) for fn in
             (review_current,reload_exact,verify_exact))
@@ -6578,8 +6664,22 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
         if predecessor_resources is None or web_input is None:
             raise ValueError('settled relay transition requires exact prior journal')
         render_options['serving_anchors']=serving_anchors
+    removing=committed_removal is not None
+    committed_removal=deepcopy(committed_removal)
+    prior_anchors=deepcopy(previous_serving_anchors) if removing else serving_anchors
+    if (removing!=callable(observe_committed_selection)
+            or removing and (promoting or retiring_control_review is not None
+                or predecessor_resources is None or web_input is None)
+            or not removing and previous_serving_anchors is not None):
+        raise ValueError('committed relay removal requires exact separate owner')
     def same_controls():
+        if removing:
+            return web_relay_committed_removal_reviews(previous,current,
+                previous_anchors=prior_anchors,current_anchors=serving_anchors,
+                selection=committed_removal)
         return web_relay_control_successor_reviews(previous,current,serving_anchors=serving_anchors)
+    if removing and not same_controls():
+        raise ValueError('committed relay removal review changed')
     web=_web_frontend_review(web_input,current,**render_options) if web_input is not None else None
     web_digest=_web_frontend_review_digest(web)
     if web is not None and not callable(web_review_current):
@@ -6618,6 +6718,8 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
         raise McpTlsError('web resources require native generation authority',
                           failure_class='PROXY_CONFIG_INVALID')
     def current_matches():
+        if removing and observe_committed_selection()!=committed_removal:
+            return False
         if _relay_frontend_review_digest(review_current())!=current_digest:
             return False
         if web is None:
@@ -6642,7 +6744,7 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                     or prior_journal['resource_phase']!='ACTIVE'
                     or prior_journal['candidate_sha256']!=expected_sha256
                     or prior_journal['current_reviews']!=previous
-                    or _journal_serving_anchors(prior_journal,'current')!=serving_anchors
+                    or _journal_serving_anchors(prior_journal,'current')!=prior_anchors
                     or not same_controls()
                     or prior_journal['resource_record']['digest']!=predecessor_resources.record_digest
                     or getattr(web_resources,'predecessor_digest',None)!=predecessor_resources.record_digest
@@ -6654,6 +6756,18 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                                   failure_class='PROXY_CONFIG_INVALID')
             predecessor_resources.assert_record_current()
             prior_web=prior_journal['current_web_review']
+            if removing:
+                intent=committed_removal['promotion_intent']
+                commit=committed_removal['promotion_commit']
+                if (prior_journal.get('promotion_intent')!=intent
+                        or intent['candidate_sha256']!=expected_sha256
+                        or _web_frontend_review_digest(prior_web)!=intent['current_web_digest']
+                        or commit['boot_id']!=_native_boot_id()
+                        or generation.verified_generation!=(expected_sha256,
+                            frozenset(tuple(w) for w in commit['workers']))
+                        or observe_committed_selection()!=committed_removal):
+                    raise McpTlsError('committed relay removal requires exact promoted generation',
+                                      failure_class='PROXY_CONFIG_INVALID')
             if promoting:
                 from frp_frontend import _validate_web_relay_promotion_intent
                 old_lease,new_lease=promotion_pair
@@ -6748,9 +6862,15 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
             retained=_web_next_retained_chain(prior_journal,generation)
             if retained:
                 journal['retained_predecessors']=retained
+        if prior_anchors is not None:
+            journal['previous_serving_anchors']=deepcopy(prior_anchors)
         if serving_anchors is not None:
-            journal.update(previous_serving_anchors=deepcopy(serving_anchors),
-                           current_serving_anchors=deepcopy(serving_anchors))
+            journal['current_serving_anchors']=deepcopy(serving_anchors)
+        if removing:
+            journal['committed_removal']={'selection':deepcopy(committed_removal),
+                'prior_controls':deepcopy(previous),'prior_anchors':deepcopy(prior_anchors),
+                'candidate_sha256':journal['candidate_sha256'],'web_digest':web_digest}
+            _validate_committed_removal_journal(journal)
         if promoting:
             journal.update(promotion_intent=deepcopy(intent),promotion_controls=deepcopy(current))
             if serving_anchors is not None:
