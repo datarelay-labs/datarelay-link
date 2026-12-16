@@ -699,3 +699,33 @@ execution and delayed launch tests 2/2 PASS before final refinement
 evidence, not full installed qualification or total filesystem quota.
 Next: bounded stdin under the original lease and durable cross-restart
 receipt/retention floor, Server-self and public surface reconciliation.
+
+## UEI-3 source checkpoint — stdin lease and persistent receipt floor
+
+Native stdin uses bounded nonblocking writes with the original live
+account/lease predicate checked before each write and before EOF. Each
+request retains its initial monotonic lease ceiling even if renewal
+extends the parent. Partial acceptance is recorded, stdin is closed on
+expiry, and the same input must not be replayed. A durable pending
+receipt marker precedes irreversible input and native metadata updates.
+The marker is cleared only after the replacement is durable; restart
+reconciles surviving dirty records as UNKNOWN after exact unit observation.
+Retirement persists a private tombstone before deleting the receipt
+payload; startup resumes interrupted deletion and cannot reuse that key.
+Tombstones are intentionally retained; pruning requires a separately
+proven replay floor. This is not a claim of atomic clock-check/write at
+the kernel syscall boundary or protection against total disk loss/rollback.
+
+Focused fixture sj_98a77f90782e477b179fb2665d4ecc78 exit 0,
+5/5 PASS (1.530s): injected lease withdrawal after first native stdin
+write, partial byte accounting and closed input; metadata rename/fsync
+failure across fresh owner recovery, interrupted retirement recovery and
+replay refusal; existing durability, absence and native supervisor
+regressions. Public signed lifecycle fixture
+sj_ff177a778c313e0b940f326fb1d8b086 exit 0, 1/1 PASS (41.711s):
+start/poll/input/EOF/stop, 33.241s renewable job, sequence 16,
+unchanged fixed runtime cap 47.255s and concurrent Command.
+Next: unify Server-self full-control execution with the existing native
+account/authority/job lifecycle without widening its opt-in scopes;
+account lifecycle, public surface reconciliation, migration floor and
+integrated qualification. No installed/whole-product qualification claim.

@@ -171,6 +171,89 @@ class LongJobTests(unittest.TestCase):
         self.assertEqual((receipt['state'],receipt['reason']),('OUTPUT_LIMIT','output_limit'))
         self.assertEqual((out,err),(b'A'*cap,b'B'*cap))
 
+    @unittest.skipUnless(sys.platform.startswith('linux') and os.geteuid()==0,
+                         'native stdin lease fixture requires Linux root')
+    def test_uei_native_input_expiry_accounts_partial_and_closes(self):
+        import pwd
+        import drlink_mcp_full_control as full
+        if not Path('/run/systemd/system').is_dir():self.skipTest('native systemd unavailable')
+        users=[u for u in pwd.getpwall() if 1000<=u.pw_uid<60000 and Path(u.pw_dir).is_dir()]
+        if not users:self.skipTest('existing non-root local account unavailable')
+        user=next((u for u in users if u.pw_name=='aella'),users[0])
+        workspace=Path(self._tmp.name)/'workspace';workspace.mkdir()
+        os.chown(workspace,user.pw_uid,user.pw_gid);Path(self._tmp.name).chmod(0o711)
+        profile=full.approve_execution_profile(user.pw_name,{user.pw_name:{
+            'administrative':False,'roots':[str(workspace)],'cwd':str(workspace)}})
+        account=full.approved_execution_account(profile)
+        lease=[time.monotonic()+10]
+        self.sup.start('stdin-expiry','sleep 15',owner='p1',host_id='h1',
+            execution_timeout=20,account=account,cwd=str(workspace),patterns=[str(workspace)+'/**'],
+            authority={'attempt':'stdin-expiry'},authority_deadline=time.monotonic()+20,
+            authority_check=lambda:time.monotonic()<lease[0],lease_deadline=lambda:lease[0])
+        until=time.monotonic()+4
+        while self.sup._load('stdin-expiry')['state']=='STARTING' and time.monotonic()<until:time.sleep(.05)
+        self.assertEqual(self.sup._load('stdin-expiry')['state'],'RUNNING')
+        writes=[]
+        real_write=os.write
+        fd=self.sup._procs['stdin-expiry'].stdin.fileno()
+        def expire_after_write(target,data):
+            n=real_write(target,data)
+            if target==fd:
+                writes.append(n);lease[0]=time.monotonic()-1
+            return n
+        with self.sup._lock,mock.patch('drlink_agent_jobs.os.write',side_effect=expire_after_write):
+            with self.assertRaisesRegex(JobError,'authority expired or revoked'):
+                self.sup.input('stdin-expiry','p1',data=b'x'*65536,eof=True)
+            meta=self.sup._load('stdin-expiry')
+            self.assertEqual(len(writes),1)
+            self.assertGreater(writes[0],0)
+            self.assertEqual(meta['input_total'],writes[0])
+            self.assertFalse(meta['stdin_open'])
+            self.assertFalse(self.sup._pending_receipt('stdin-expiry').exists())
+        receipt,_,_=drain(self.sup,'stdin-expiry','p1')
+        self.assertEqual((receipt['state'],receipt['reason']),('STOPPED','authority_revoked'))
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'native durable receipt recovery')
+    def test_uei_dirty_receipt_and_retirement_survive_restart(self):
+        from frp_control_locks import durable_replace
+        key='dirty-restart'
+        meta={'job_key':key,'owner':'p1','host_id':'h1','state':'DONE',
+            'finished_at':time.time()-30,'retention_ttl':1,'exit_status':0,
+            'native':{'nonce':'1'*32,'invocation':'2'*32,
+                'boot':Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+                'submission_phase':'submitting','output_mode':'bounded-pipe-v1'}}
+        with self.sup._lock:
+            (self.root/key).mkdir()
+            for name in ('stdout','stderr'):(self.root/key/name).write_bytes(b'partial')
+            def failed_sync(tmp,path):
+                durable_replace(tmp,path)
+                return False
+            with mock.patch('frp_control_locks.durable_replace',side_effect=failed_sync):
+                with self.assertRaisesRegex(JobError,'durability unconfirmed'):self.sup._save(meta)
+            self.assertTrue(self.sup._pending_receipt(key).exists())
+        self.sup.detach()
+        self.sup=JobSupervisor(str(self.root))
+        with self.sup._lock,mock.patch.object(self.sup,'_native_observe',return_value=None):
+            with self.assertRaisesRegex(JobError,'receipt durability unconfirmed'):self.sup.poll(key,'p1')
+            self.assertEqual(self.sup.recover()['unknown'],[key])
+            self.assertEqual(self.sup.poll(key,'p1')['state'],'UNKNOWN')
+            self.assertFalse(self.sup._pending_receipt(key).exists())
+            # Simulate interruption after durable tombstone but before the
+            # old payload can be removed.
+            with mock.patch.object(self.sup,'_remove_retired_payload',side_effect=OSError('fixture crash')):
+                with self.assertRaisesRegex(JobError,'retention deletion unconfirmed'):
+                    self.sup.reap_expired(now=time.time()+30)
+            self.assertTrue(self.sup._retired_key(key))
+            self.assertTrue((self.root/key).exists())
+        self.sup.detach()
+        self.sup=JobSupervisor(str(self.root))
+        with self.sup._lock:
+            self.sup.recover()
+            self.assertFalse((self.root/key).exists())
+            self.assertTrue(self.sup._retired_key(key))
+            with self.assertRaisesRegex(JobError,'cannot be replayed'):
+                self.sup.start(key,'true',owner='p1',host_id='h1',execution_timeout=10)
+
     @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux native recovery contract')
     def test_uei_prepared_recovery_never_replays_or_fabricates_uncertain_output(self):
         import shutil

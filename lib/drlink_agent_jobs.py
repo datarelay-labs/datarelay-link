@@ -332,6 +332,7 @@ class JobSupervisor:
         self._procs: Dict[str, subprocess.Popen] = {}
         self._stdin_open: Dict[str, bool] = {}
         self._native_authorities = {}
+        self._native_input_deadlines = {}
         self._native_submissions = set()
         self._native_output = {}
         self._native_storage_fault = False
@@ -369,10 +370,25 @@ class JobSupervisor:
         except (OSError, ValueError) as exc:
             raise JobError("not_found", "job not found") from exc
 
+    def _pending_receipt(self,key):
+        return self._dir(key)/'receipt.pending'
+
+    def _mark_native_pending(self,key):
+        # Durable dirty intent precedes any replacement or irreversible stdin
+        # operation. A surviving marker cannot authorize terminal success.
+        from frp_control_locks import fsync_dir
+        marker=self._pending_receipt(key)
+        fd=os.open(str(marker),os.O_WRONLY|os.O_CREAT|os.O_NOFOLLOW,0o600)
+        with os.fdopen(fd,'wb') as fh:
+            fh.write(b'native-receipt-v1\n');fh.flush();os.fsync(fh.fileno())
+        if not fsync_dir(marker.parent):
+            raise OSError('native receipt intent directory fsync failed')
+
     def _save(self, meta: dict) -> None:
         path = self._dir(meta["job_key"]) / "meta.json"
         tmp = path.with_suffix(".tmp")
         try:
+            if meta.get('native'):self._mark_native_pending(meta['job_key'])
             fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 json.dump(meta, fh, sort_keys=True)
@@ -380,8 +396,16 @@ class JobSupervisor:
                 os.fsync(fh.fileno())
             from frp_control_locks import durable_replace
             durable=durable_replace(tmp, path)
-            if meta.get('native') and not durable:
-                raise OSError('native metadata directory fsync failed')
+            if meta.get('native'):
+                if not durable:
+                    raise OSError('native metadata directory fsync failed')
+                # The new metadata is already durable before clearing intent.
+                # A crash before marker unlink fsync may only cause a safe
+                # conservative UNKNOWN on recovery, never fabricated DONE.
+                from frp_control_locks import fsync_dir
+                self._pending_receipt(meta['job_key']).unlink()
+                if not fsync_dir(path.parent):
+                    raise OSError('native receipt intent cleanup unconfirmed')
         except OSError as exc:
             if not meta.get('native'):raise
             # A renamed but unconfirmed file is not a terminal receipt.
@@ -396,6 +420,7 @@ class JobSupervisor:
         self._native_storage_fault=True
         self._native_unconfirmed_receipts.add(key)
         self._native_authorities.pop(key,None)
+        self._native_input_deadlines.pop(key,None)
 
     def _notify_pollers(self, key):
         waiter = self._poll_waiters.get(key)
@@ -427,6 +452,8 @@ class JobSupervisor:
 
     def _owned(self, key: str, owner: str) -> dict:
         self._check_key(key)
+        if self._retired_key(key):
+            raise JobError('not_found','Retired job receipt unavailable')
         meta = self._load(key)
         if not isinstance(owner, str) or not owner or meta.get("owner") != owner:
             raise JobError("forbidden", "job is not owned by this principal")
@@ -436,7 +463,7 @@ class JobSupervisor:
     def start(self, job_key, command, *, owner, host_id, execution_timeout,
               retention_ttl: int = DEFAULT_RETENTION_TTL, account=None, cwd=None, patterns=None,
               authority=None, authority_deadline=None, authority_check=None, launch_deadline=None,
-              renewable=False) -> dict:
+              renewable=False, lease_deadline=None) -> dict:
         key = self._check_key(job_key)
         if not isinstance(owner, str) or not owner or not isinstance(host_id, str) or not host_id:
             raise JobError("invalid", "owner and host are required")
@@ -465,6 +492,8 @@ class JobSupervisor:
             # caller must supply the already authenticated short lease and
             # the current, fail-closed lease/account predicate. No public
             # negotiation exposes this internal primitive yet.
+            if lease_deadline is not None and not callable(lease_deadline):
+                raise JobError('forbidden','Invalid native input lease accessor')
             if renewable and (not self.owner_watchdog_ready()
                               or launch_deadline is None):
                 raise JobError('forbidden','Renewable native execution requires current owner and initial lease')
@@ -484,6 +513,8 @@ class JobSupervisor:
             fingerprint=identity_digest(binding)
         with self._lock:
             jdir = self._dir(key)
+            if self._retired_key(key):
+                raise JobError('conflict','Retired native attempt cannot be replayed')
             if jdir.exists():
                 meta = self._load(key)
                 if (meta.get("owner") != owner or meta.get("fingerprint") != fingerprint
@@ -506,7 +537,7 @@ class JobSupervisor:
                 # delete its durable record and invite replay.
                 return self._spawn_native(key,command,owner,host_id,execution_timeout,
                     retention_ttl,fingerprint,account,cwd,authority,authority_deadline,authority_check,
-                    launch_deadline,owner_binding,renewable)
+                    launch_deadline,owner_binding,renewable,lease_deadline)
             try:
                 return self._spawn(key, command, owner, host_id, execution_timeout,
                                    retention_ttl, fingerprint)
@@ -632,7 +663,7 @@ class JobSupervisor:
             raise JobError('recovery_required','Native cgroup termination unconfirmed')
 
     def _spawn_native(self,key,command,owner,host_id,execution_timeout,retention_ttl,fingerprint,
-                      account,cwd,authority,authority_deadline,authority_check,launch_deadline,owner_binding,renewable):
+                      account,cwd,authority,authority_deadline,authority_check,launch_deadline,owner_binding,renewable,lease_deadline):
         from frp_control_locks import fsync_dir
         if not fsync_dir(self.root):
             self._native_storage_failure(key)
@@ -649,6 +680,7 @@ class JobSupervisor:
                         'output_mode':'bounded-pipe-v1'}}
         self._save(meta)
         self._native_authorities[key]=(authority_deadline,authority_check)
+        if lease_deadline is not None:self._native_input_deadlines[key]=lease_deadline
         jdir=self._dir(key)
         try:
             with open(jdir/'stdout','xb') as out,open(jdir/'stderr','xb') as err:
@@ -756,7 +788,8 @@ class JobSupervisor:
               and meta['native'].get('submission_phase')!='prepared'):
             # A restarted owner cannot prove that all previous pipe bytes
             # were saved. Never turn an observed exit into complete output.
-            state,reason='UNKNOWN','native_owner_restarted'
+            state='UNKNOWN'
+            if reason!='native_receipt_interrupted':reason='native_owner_restarted'
             exit_status,sig=None,None
         if proc is not None:
             try:proc.wait(timeout=3)
@@ -765,6 +798,7 @@ class JobSupervisor:
         self._native_output.pop(key,None)
         self._procs.pop(key,None)
         self._native_authorities.pop(key,None)
+        self._native_input_deadlines.pop(key,None)
         self._native_submissions.discard(key)
         try:
             self._truncate_outputs(key)
@@ -894,6 +928,13 @@ class JobSupervisor:
                 "persisted Agent job state cannot be enumerated; refusing job admission",
             ) from exc
         for name in names:
+            if name=='.retired':
+                self._retired_root(create=False)
+                continue
+            if self._retired_key(name):
+                # The tombstone was fsynced before any payload deletion.
+                # Recovery may resume a partially removed retired tree.
+                continue
             try:
                 out.append(self._load(name))
             except JobError as exc:
@@ -1000,6 +1041,11 @@ class JobSupervisor:
             if meta["state"] not in ACTIVE_STATES:
                 return meta
             if meta.get("native"):
+                if self._pending_receipt(key).exists():
+                    # Startup recovery owns reconciliation; an active owner
+                    # must not feed its watchdog on a dirty record.
+                    if key in self._procs:self._native_storage_failure(key)
+                    raise JobError('recovery_required','Native job receipt durability unconfirmed')
                 return self._refresh_native(meta)
             pgid = meta["pgid"]
             for name in ("stdout", "stderr"):
@@ -1097,7 +1143,7 @@ class JobSupervisor:
                 if meta['state']!='RUNNING' or not native.get('invocation'):
                     raise JobError('closed','Native job stdin not ready')
                 data=base64.b64decode(args['data_b64'],validate=True)
-                return self.input(key,owner,data=data,eof=args['eof'])
+                return self.input(key,owner,data=data,eof=args['eof'],authority_deadline=deadline)
             if action=='job_stop':
                 if meta['state']=='STARTING' and not native.get('invocation'):
                     raise JobError('recovery_required','Native submission not yet confirmed')
@@ -1160,7 +1206,18 @@ class JobSupervisor:
         res.update(stdout=out, stderr=err)
         return res
 
-    def input(self, job_key, owner, *, data: bytes = b"", eof: bool = False) -> dict:
+    def _native_input_current(self,key,deadline):
+        authority=self._native_authorities.get(key)
+        if authority is None:return False
+        hard,check=authority
+        try:
+            lease=self._native_input_deadlines.get(key)
+            return (time.monotonic()<min(hard,deadline,lease() if lease else hard)
+                    and bool(check()))
+        except Exception:return False
+
+    def input(self, job_key, owner, *, data: bytes = b"", eof: bool = False,
+              authority_deadline=None) -> dict:
         key = self._check_key(job_key)
         with self._lock:
             meta = self._owned(key, owner)
@@ -1181,8 +1238,44 @@ class JobSupervisor:
             # path has the same deadline and exact partial-byte accounting.
             written = 0
             status = 0
+            native=bool(meta.get('native'))
+            # Never hand a renewable native pipe to a five-second blocking
+            # writer. Check the original lease/account before each atomic
+            # nonblocking write and before EOF. The input deadline cannot
+            # grow during one request even if a fresh lease arrives.
+            deadline=time.monotonic()+5
+            if native:
+                authority=self._native_authorities.get(key)
+                lease=self._native_input_deadlines.get(key)
+                try:
+                    deadline=min(deadline,authority[0],lease() if lease else authority[0],
+                                 authority_deadline if authority_deadline is not None else deadline)
+                except Exception:deadline=0
+            if native:
+                try:self._mark_native_pending(key)
+                except OSError as exc:
+                    self._native_storage_failure(key)
+                    self._close_stdin(key)
+                    raise JobError('recovery_required','Native stdin intent durability unconfirmed') from exc
             try:
-                receipt = write_bounded_input(fd, raw)
+                if native:
+                    if not self._native_input_current(key,deadline):
+                        status=5
+                    while status==0 and written<len(raw):
+                        if not self._native_input_current(key,deadline):
+                            status=5;break
+                        _,ready,_=select.select([], [fd], [], min(.02,max(0,deadline-time.monotonic())))
+                        if not ready:continue
+                        if not self._native_input_current(key,deadline):
+                            status=5;break
+                        try:n=os.write(fd,raw[written:written+4096])
+                        except BlockingIOError:continue
+                        if not n:status=2;break
+                        written+=n
+                    if status==0 and not self._native_input_current(key,deadline):status=5
+                    receipt=(status,written)
+                else:
+                    receipt = write_bounded_input(fd, raw)
                 if receipt is not None:
                     status, written = receipt
                 else:
@@ -1225,12 +1318,20 @@ class JobSupervisor:
                     # Logical revocation even if physical closure fails.
                     meta["stdin_open"] = False
                     self._save(meta)
+                if status == 5:
+                    raise JobError("forbidden","Native stdin authority expired or revoked; do not replay input")
                 if status == 1:
                     raise JobError("timeout", "job stdin is not draining")
                 if status == 3:
                     raise JobError("closed", "job closed its stdin")
                 raise JobError("recovery_required", "job stdin write could not be confirmed")
             if eof:
+                if native and not self._native_input_current(key,deadline):
+                    self._stdin_open[key]=False
+                    self._close_stdin(key)
+                    meta['stdin_open']=False
+                    self._save(meta)
+                    raise JobError('forbidden','Native stdin authority expired before EOF; do not replay input')
                 try:
                     self._close_stdin(key)
                 except JobError:
@@ -1270,7 +1371,33 @@ class JobSupervisor:
         """Reconcile jobs left by a previous Agent process; never guess an outcome."""
         adopted, unknown, completed = [], [], []
         with self._lock:
+            # Reconcile interrupted retention only after verifying the
+            # already-persisted retirement keys, never infer from absence.
+            retired=self._retired_root(create=False)
+            if retired is not None:
+                for marker in retired.iterdir():
+                    key=self._check_key(marker.name)
+                    if self._retired_key(key) and self._dir(key).exists():
+                        from frp_control_locks import fsync_dir
+                        if not fsync_dir(retired):
+                            raise JobError('recovery_required','Retired attempt durability unconfirmed')
+                        self._remove_retired_payload(key)
             for meta in self._all_meta():
+                if meta.get('native') and self._pending_receipt(meta['job_key']).exists():
+                    key=meta['job_key']
+                    # The dirty record might represent a crash after rename
+                    # or a partial stdin write. Do not adopt the old lease.
+                    # Observe exact systemd ownership before any stop.
+                    observed=self._native_observe(meta)
+                    if meta['native'].get('submission_phase')=='prepared':
+                        if observed is not None:
+                            raise JobError('recovery_required','Dirty prepared attempt has unexpected unit')
+                        self._recover_prepared_native(meta)
+                    if key in self._procs:
+                        raise JobError('recovery_required','Dirty receipt requires a fresh owner')
+                    self._native_finish(meta,'UNKNOWN',reason='native_receipt_interrupted',observed=observed)
+                    unknown.append(key)
+                    continue
                 if meta.get("state") not in ACTIVE_STATES:
                     if meta.get('native') and not self._cleanup_native_unit(meta):
                         self._native_storage_failure(meta['job_key'])
@@ -1302,13 +1429,60 @@ class JobSupervisor:
                     unknown.append(key)
         return {"adopted": sorted(adopted), "unknown": sorted(unknown), "completed": sorted(completed)}
 
+    def _retired_root(self,*,create=False):
+        from frp_control_locks import fsync_dir
+        path=self.root/'.retired'
+        if create:
+            path.mkdir(mode=0o700,exist_ok=True)
+            if not fsync_dir(self.root):
+                raise OSError('retired attempt root durability unconfirmed')
+        if not path.exists() and not path.is_symlink():return None
+        info=path.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode&0o077:
+            raise JobError('recovery_required','Unsafe retired attempt root')
+        return path
+
+    def _retired_key(self,key):
+        path=self._retired_root(create=False)
+        if path is None:return False
+        marker=path/key
+        try:
+            info=marker.lstat()
+        except FileNotFoundError:return False
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid()
+                or info.st_mode&0o077 or info.st_size!=1 or marker.read_bytes()!=b'1'):
+            raise JobError('recovery_required','Invalid retired attempt tombstone')
+        return True
+
+    def _retire_native(self,key):
+        from frp_control_locks import fsync_dir
+        path=self._retired_root(create=True)
+        marker=path/key
+        if not self._retired_key(key):
+            fd=os.open(str(marker),os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+            with os.fdopen(fd,'wb') as fh:
+                fh.write(b'1');fh.flush();os.fsync(fh.fileno())
+        if not fsync_dir(path):
+            raise OSError('retired attempt tombstone durability unconfirmed')
+        # The permanent, tiny key tombstone prevents replay even if the
+        # receipt directory is partially deleted or the owner restarts.
+        self._remove_retired_payload(key)
+
+    def _remove_retired_payload(self,key):
+        from frp_control_locks import fsync_dir
+        if self._dir(key).exists():
+            shutil.rmtree(str(self._dir(key)))
+        if not fsync_dir(self.root):
+            raise OSError('native retention directory fsync failed')
+
     def reap_expired(self, now: Optional[float] = None) -> list:
         now = _now() if now is None else now
         removed = []
         with self._lock:
             for meta in self._all_meta():
                 if (meta.get("state") in ACTIVE_STATES or not meta.get("finished_at")
-                        or meta["job_key"] in self._native_unconfirmed_receipts):
+                        or meta["job_key"] in self._native_unconfirmed_receipts
+                        or (meta.get('native') and self._pending_receipt(meta['job_key']).exists())):
                     continue
                 if meta["finished_at"] + meta["retention_ttl"] <= now:
                     if meta.get('native'):
@@ -1316,11 +1490,8 @@ class JobSupervisor:
                             continue
                         # A confirmed receipt is still the attempt identity.
                         # Do not report deletion if any part of it fails.
-                        from frp_control_locks import fsync_dir
                         try:
-                            shutil.rmtree(str(self._dir(meta["job_key"])))
-                            if not fsync_dir(self.root):
-                                raise OSError('native retention directory fsync failed')
+                            self._retire_native(meta["job_key"])
                         except OSError as exc:
                             self._native_storage_failure(meta["job_key"])
                             raise JobError('recovery_required','Native retention deletion unconfirmed') from exc
@@ -1342,6 +1513,7 @@ class JobSupervisor:
                 self._close_stdin(key)
             self._procs.clear()
             self._native_authorities.clear()
+            self._native_input_deadlines.clear()
             self._native_submissions.clear()
             # Detached fixture capture remains bounded until the old native
             # unit stops; no new owner adopts the old in-memory drain.
@@ -1422,7 +1594,8 @@ class JobSupervisor:
         raise JobError("invalid", "unsupported job operation")
 
     def _public(self,meta: dict) -> dict:
-        if meta.get('native') and meta['job_key'] in self._native_unconfirmed_receipts:
+        if meta.get('native') and (meta['job_key'] in self._native_unconfirmed_receipts
+                or self._pending_receipt(meta['job_key']).exists()):
             raise JobError('recovery_required','Native job receipt durability unconfirmed')
         return {
             "job_key": meta["job_key"], "state": meta["state"], "pid": meta.get("pid"),

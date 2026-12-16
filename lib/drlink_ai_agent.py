@@ -489,6 +489,10 @@ class _RunningExecutionLease:
         with self.lock:
             return not self.revoked and time.monotonic()<self.deadline
 
+    def input_deadline(self):
+        with self.lock:
+            return 0.0 if self.revoked else self.deadline
+
     def due(self):
         with self.lock:
             return not self.revoked and not self.inflight and time.monotonic()>=self.next_check
@@ -813,7 +817,7 @@ class AgentLoop:
                 execution_timeout=duration,account=account,cwd=cwd,patterns=patterns,
                 authority={'job_id':job['id'],'attempt_id':job['attempt_id'],'grant_digest':full.identity_digest(grant)},
                 authority_deadline=deadline,authority_check=current,launch_deadline=min(deadline,lease.deadline),
-                renewable=renewable)
+                renewable=renewable,lease_deadline=lease.input_deadline)
         # Only the bounded synchronous command closes stdin immediately.
         # A renewable Job preserves the existing interactive input contract.
         if not renewable and receipt['state'] in ('STARTING','RUNNING'):
