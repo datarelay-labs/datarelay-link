@@ -1822,7 +1822,7 @@ def renew_remote_service_acme_if_due(plane,*,reload=True,now=None,max_orders=4):
                 result["deferred"]+=1
                 continue
             policy=record.get("acme_renewal")
-            if not policy or policy["retry_after"]>timestamp:
+            if not policy or policy["retry_after"]>timestamp or record.get("pending_replacement") is not None:
                 result["deferred"]+=1
                 continue
             review=review_remote_service_acme(plane,policy["hostname"],
@@ -1843,9 +1843,11 @@ def renew_remote_service_acme_if_due(plane,*,reload=True,now=None,max_orders=4):
             # Only the exact still-current scope and policy may receive
             # backoff. No certificate revision change or material mutation.
             try:
-                with acquire_lifecycle_lock(root):
+                with acquire_lifecycle_lock(root), _remote_certificate_registry_lock(root):
                     latest=_read_remote_service_record(path)
-                    if latest["revision"]==record["revision"] and latest.get("acme_renewal")==policy:
+                    # Manual successor staging preserves the serving revision.
+                    # A stale timer must not mutate that newly reviewed record.
+                    if latest==record and latest.get("pending_replacement") is None:
                         failures=min(policy["failures"]+1,100)
                         delay=RENEWAL_BACKOFF_SCHEDULE[min(failures-1,len(RENEWAL_BACKOFF_SCHEDULE)-1)]
                         latest["acme_renewal"]={**policy,"failures":failures,"retry_after":timestamp+delay}

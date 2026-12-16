@@ -290,6 +290,49 @@ class ScopeTests(unittest.TestCase):
                 finally:
                     plane.close()
 
+    def test_automatic_acme_failure_does_not_mutate_concurrent_manual_successor(self):
+        from drlink_control_plane import ControlPlane
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/"etc/drlink").mkdir(parents=True)
+            (root/"etc/drlink/config.json").write_text(json.dumps({"role":"server",
+                "public_ip":"control.example.com","publication_domain":"example.com",
+                "deployment_mode":"single443","frp_control_public_port":443,
+                "web_relay_port_start":18000,"web_relay_port_end":18009,"web_relay_public_ingress":True}))
+            with patch.dict(os.environ,{"FRP_DEPLOY_TEST_ROOT":tmp,"DRLINK_SKIP_ACTIVATION":"1"}):
+                plane=ControlPlane(tmp)
+                try:
+                    owner="a"*32
+                    host="portal.example.com"
+                    plane.upsert_client(owner,label="portal",hostname="portal")
+                    plane.reserve_pending_web_publication(owner,"portal",destination="this-host",
+                        service="https",enabled=True,tls_mode="server")
+                    review=tls.review_remote_service_acme(plane,host,auto_renew=True)
+                    first=tls._stage_remote_service_material(root,*self.material((host,)),
+                        renewal_policy=tls._remote_acme_policy(review))
+                    path=tls._remote_service_store(root)/(first["scope_id"]+".json")
+                    saved=[]
+                    def concurrent_manual_import(*args,**kwargs):
+                        journal=root/"etc/drlink/private-relay-frontend-transition.json"
+                        journal.write_text("retained generation evidence")
+                        candidate=tls._stage_remote_service_material(root,*self.material((host,)))
+                        self.assertEqual(candidate["state"],"PENDING_REPLACEMENT")
+                        saved.append(path.read_bytes())
+                        raise tls.McpTlsError("issuance interrupted by manual successor")
+                    with patch.object(tls,"RENEWAL_DAYS_BEFORE_EXPIRY",100), \
+                            patch.object(tls,"issue_reviewed_remote_service_acme",side_effect=concurrent_manual_import) as issue:
+                        result=tls.renew_remote_service_acme_if_due(plane,reload=False,now=int(time.time()))
+                        self.assertEqual(result["failed"],1)
+                        issue.assert_called_once()
+                        self.assertEqual(path.read_bytes(),saved[0])
+                        (root/"etc/drlink/private-relay-frontend-transition.json").unlink()
+                        self.assertEqual(tls.renew_remote_service_acme_if_due(plane,reload=False)["attempted"],0)
+                        self.assertEqual(path.read_bytes(),saved[0])
+                        issue.assert_called_once()
+                finally:
+                    plane.close()
+
     def test_acme_failure_restores_frontend_without_staging(self):
         from drlink_control_plane import ControlPlane
         with tempfile.TemporaryDirectory() as tmp:
