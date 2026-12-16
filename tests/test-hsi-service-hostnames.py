@@ -1069,8 +1069,28 @@ class HsiServiceHostnames(unittest.TestCase):
                     with self.assertRaisesRegex(OSError,"simulated intent write failure"):
                         prepare()
                 self.assertEqual(ledger(),snapshot)
+                promotion_request={**body,"protocol_version":4}
+                def promotion_status(observe,*,promote=None,request=promotion_request):
+                    reply=f.authenticated_web_relay_promotion(self.plane,verifier,{},
+                        json.dumps(request).encode(),promote=promote,observe=observe)
+                    sig=reply.pop("response_hmac")
+                    self.assertEqual(sig,mgmt.hmac_hex(identity["mgmt_mac_key"],mgmt.canonical_json(reply)))
+                    self.assertEqual(reply["replacement"],candidate["replacement"])
+                    self.assertEqual(reply["activation"],"NOT_ACTIVE")
+                    return reply
+                self.assertEqual(promotion_status(lambda *_:new_lease)["promotion_state"],"UNVERIFIED")
+                admitted=mock.Mock(side_effect=lambda lease:self.assertEqual(lease,new_lease))
+                with self.assertRaisesRegex(ValueError,"scope conflict"):
+                    promotion_status(lambda *_:None,promote=admitted,
+                        request={**promotion_request,"scope_digest":"0"*64})
+                admitted.assert_not_called()
+                self.assertEqual(promotion_status(lambda *_:new_lease,promote=admitted)["promotion_state"],"UNVERIFIED")
+                admitted.assert_called_once_with(new_lease)
                 updated=prepare()
                 new["lease"]=updated
+                with self.assertRaisesRegex(ValueError,"already consumed"):
+                    promotion_status(lambda *_:None,promote=admitted)
+                admitted.assert_called_once()
                 receipt=updated["promotion_intent"]
                 self.assertEqual(receipt["transaction_id"],"5"*32)
                 self.assertEqual(receipt["candidate_sha256"],"4"*64)
@@ -1165,6 +1185,15 @@ class HsiServiceHostnames(unittest.TestCase):
                     self.assertEqual(ledger()[old_lease["lease_id"]],old_lease)
                     self.assertEqual(f._web_relay_role(ledger(),old_lease),"DRAINING")
                     self.assertEqual(f._web_relay_role(ledger(),committed),"SERVING")
+                    self.assertEqual(promotion_status(lambda *_:None)["promotion_state"],"UNVERIFIED")
+                    self.assertEqual(promotion_status(lambda *_:old_lease)["promotion_state"],"UNVERIFIED")
+                    signed_selection=promotion_status(lambda *_:committed)
+                    self.assertEqual(signed_selection["promotion_state"],"SERVING")
+                    self.assertEqual(signed_selection["selection_digest"],
+                        f._web_ingress_digest(f.web_relay_committed_control_projection(ledger(),committed)))
+                    with self.assertRaisesRegex(ValueError,"already consumed"):
+                        promotion_status(lambda *_:committed,promote=admitted)
+                    admitted.assert_called_once()
                     self.assertFalse(f.web_relay_lease_current(self.plane,allocator,old_lease))
                     self.assertTrue(f.web_relay_draining_current(self.plane,allocator,old_lease))
                     self.assertFalse(f.web_relay_preparation_current(self.plane,allocator,committed))
@@ -1252,6 +1281,10 @@ class HsiServiceHostnames(unittest.TestCase):
                         self.assertEqual(ledger(),snapshot)
                         retained=release(absent)
                         self.assertEqual(f.web_relay_committed_control_projection(ledger(),retained),selected)
+                        settled=promotion_status(lambda *_:retained)
+                        self.assertEqual(settled["promotion_state"],"SETTLED")
+                        self.assertEqual(settled["selection_digest"],signed_selection["selection_digest"])
+                        self.assertEqual(settled["ready_routes"],signed_selection["ready_routes"])
                         # A read-only serving check racing the anchor commit
                         # cannot drop the still-identical admitted connection.
                         # Exact mutation CAS intentionally remains strict.
@@ -3134,6 +3167,16 @@ class HsiServiceHostnames(unittest.TestCase):
                     generation.verified_generation=(sha(active),frozenset({old}))
                     generation.verified_web_review=first_review
                     generation.verified_web_peer=first.peer
+                    if committed_removal:
+                        first.peer._route_listener_current=lambda *_:True
+                        def prior_removal_proof(expected,retiring,current,**kw):
+                            self.assertEqual(expected["reviews"],previous_controls)
+                            self.assertEqual(retiring,review)
+                            self.assertEqual(current,reviews)
+                            self.assertEqual(kw["committed_selection"],projection)
+                            self.assertEqual(kw["current_anchors"],anchors)
+                            return True
+                        generation.verify_routes.verify_removal_prior=prior_removal_proof
                     second=stage(successor,active,candidate,first.record_digest)
                     pair=tls._read_web_resource_inventory(root)
                     probe=object.__new__(tls.NativeWebRouteProof)

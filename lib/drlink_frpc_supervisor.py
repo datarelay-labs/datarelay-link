@@ -203,6 +203,44 @@ class PrivateWebRelayAgent:
         self._process=None
         self._child_group=None
         self._retired=False
+        self._serving_selection_digest=None
+        self._promotion_attempted=False
+
+    def local_current(self):
+        """Only local ownership/deadline evidence; never Server admission."""
+        receipt=self._lease_receipt or {}
+        return (self._attempted and not self._retired and self._process is not None
+                and self._process.poll() is None and time.time()<self._expires_at
+                and time.monotonic()<self._deadline
+                and time.time()<receipt.get('renew_until',self._expires_at)
+                and time.monotonic()<(getattr(self,'_operational_deadline',None) or self._deadline))
+
+    def observe_serving_promotion(self,*,promote=False):
+        """Use authenticated management only; no cached preparation becomes serving."""
+        import drlink_mgmt_sync as mgmt
+        if not self.local_current() or 'replacement' not in self._lease_receipt:
+            raise ValueError('private Agent replacement is not locally current')
+        if promote:
+            if getattr(self,'_promotion_attempted',False) or getattr(self,'_serving_selection_digest',None) is not None:
+                raise ValueError('private Agent promotion already consumed')
+            self._promotion_attempted=True
+        receipt=mgmt.request_private_web_relay_promotion(root=str(self.root),
+            lease=self._lease_receipt,promote=promote)
+        if not self.local_current():
+            raise ValueError('private Agent deadline passed during promotion observation')
+        previous=getattr(self,'_serving_selection_digest',None)
+        if receipt['promotion_state']!='UNVERIFIED':
+            digest=receipt['selection_digest']
+            if previous is not None and digest!=previous:
+                raise ValueError('private Agent serving promotion changed')
+            self._serving_selection_digest=digest
+            if receipt['renew_until']>self._lease_receipt['renew_until']:
+                self._operational_deadline=min(self._deadline,time.monotonic()+
+                    receipt['renew_until']-time.time())
+                self._lease_receipt={**self._lease_receipt,'renew_until':receipt['renew_until']}
+        elif previous is not None:
+            raise ValueError('private Agent serving promotion unconfirmed')
+        return receipt
 
     def start(self,lease,*,control_tls_name=None):
         """Acquire once through verified HTTPS; do not retry ambiguous delivery."""
@@ -294,6 +332,11 @@ class PrivateWebRelayAgent:
         if native_authority:
             import drlink_mgmt_sync as mgmt
             def authority_current(_):
+                promoted=getattr(self,'_serving_selection_digest',None)
+                if promoted is not None:
+                    receipt=self.observe_serving_promotion()
+                    return (receipt['promotion_state'] in ('SERVING','SETTLED')
+                            and receipt['selection_digest']==promoted)
                 preparation='replacement' in (self._lease_receipt or {})
                 receipt=mgmt.request_private_web_relay_lease_action(root=str(self.root),
                     lease=self._lease_receipt,action='status',
@@ -312,7 +355,7 @@ class PrivateWebRelayAgent:
                 deadline=getattr(self,'_operational_deadline',None) or self._deadline
                 valid=time.time()<until and time.monotonic()<deadline
                 if (valid and native_authority and 'renew_until' in receipt
-                        and 'replacement' not in receipt
+                        and ('replacement' not in receipt or getattr(self,'_serving_selection_digest',None) is not None)
                         and until<self._expires_at
                         and min(until-time.time(),deadline-time.monotonic())<=300):
                     renewed=mgmt.request_private_web_relay_renewal(root=str(self.root),lease=receipt)

@@ -174,6 +174,8 @@ def _reconcile_once(root: Optional[str] = None) -> dict:
                 hint={**result,"web_relay_review_v3":True}
                 if heartbeat.get("web_relay_renew_v1") is True:
                     hint["web_relay_renew_v1"]=True
+                    if heartbeat.get("web_relay_promotion_v4") is True:
+                        hint["web_relay_promotion_v4"]=True
                 return hint
             return result
 
@@ -247,7 +249,9 @@ def _store_relay_receipt(base,value,*,initial=False,marker=None):
     if marker not in (None,'managed-attempt.json','relay-local-stopped.json','relay-retired.json',
                       'relay-replacement-intent.json','relay-replacement-receipt.json',
                       'relay-replacement-cancelled.json','relay-replacement-started.json',
-                      'relay-replacement-local-stopped.json','relay-replacement-parent.json'):
+                      'relay-replacement-local-stopped.json','relay-replacement-parent.json',
+                      'relay-promotion-intent.json','relay-promotion-confirmed.json',
+                      'relay-promotion-settled.json','relay-promotion-adopted.json'):
         raise ValueError('invalid private Relay receipt marker')
     path=base/(marker or ('relay-attempt.json' if initial else 'relay-receipt.json'))
     fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
@@ -300,6 +304,8 @@ class SharedPrivateRelaySession:
         self.successor_lease=None
         self.successor_local_stopped=False
         self.successor_stop_required=False
+        self.promotion_requested=False
+        self.promotion_confirmation=None
 
     def reserve_successor(self):
         """Prepare one successor reservation under the current live owner.
@@ -311,7 +317,7 @@ class SharedPrivateRelaySession:
         import drlink_mgmt_sync as mgmt
         from frp_frontend import _validate_web_relay_replacement
         base=self.agent.workspace
-        if (not self.managed or not self.renewable or self.finished
+        if (not self.managed or not self.renewable or self.finished or self.promotion_requested
                 or not self.reserve_started or self.lease is None
                 or self.managed_attempt is None
                 or os.path.lexists(base/'relay-replacement-intent.json')):
@@ -437,8 +443,131 @@ class SharedPrivateRelaySession:
         self.successor_local_stopped=True
         self.successor_stop_required=False
 
+    def _observe_promotion(self,*,promote=False):
+        candidate=self.successor_agent
+        lease=self.successor_lease
+        if (not self.promotion_requested or candidate is None or lease is None
+                or self.successor_local_stopped or self.finished):
+            raise ValueError('managed Relay promotion ownership unavailable')
+        # Do not retry the mutation. Local deadlines bound the uncertain
+        # pair even if the Server cannot be reached.
+        if not candidate.local_current():
+            raise ValueError('managed Relay successor local deadline expired')
+        receipt=candidate.observe_serving_promotion(promote=promote)
+        if receipt['promotion_state']=='UNVERIFIED':
+            if receipt['phase']!='RESERVED' or not self.agent.local_current():
+                raise ValueError('managed Relay uncertain promotion retired or expired')
+            return {'state':'PROMOTION_PENDING','activation':'NOT_ACTIVE'}
+        confirmation={'lease_id':lease['lease_id'],'replacement':lease['replacement'],
+            'selection_digest':receipt['selection_digest'],'ready_routes':receipt['ready_routes']}
+        intended=_managed_receipt(self.agent.workspace/'relay-promotion-intent.json')
+        if intended!={'lease_id':lease['lease_id'],'replacement':lease['replacement'],
+                      'ready_routes':confirmation['ready_routes']}:
+            raise ValueError('managed Relay promotion route set changed')
+        if self.promotion_confirmation is not None and confirmation!=self.promotion_confirmation:
+            raise ValueError('managed Relay promotion receipt changed')
+        base=self.agent.workspace
+        marker='relay-promotion-confirmed.json'
+        if self.promotion_confirmation is None:
+            _store_relay_receipt(base,confirmation,marker=marker)
+            self.promotion_confirmation=confirmation
+        if receipt['promotion_state']!='SETTLED':
+            # A local predecessor may not outlive its credential/deadline
+            # merely because a Server drain is pending.
+            if not self.agent.local_current():
+                result=self.agent.stop()
+                if (result.get('state')!='RETIRE_REQUIRED' or self.agent._process is not None
+                        or self.agent._directory is not None):
+                    raise ValueError('managed Relay expired predecessor stop unconfirmed')
+            return {'state':'PROMOTION_DRAINING','activation':'NOT_ACTIVE'}
+        # The signed live selection is settled only after the Server proved
+        # its predecessor's independent retirement. Stop the exact local
+        # predecessor, not the still-serving candidate.
+        old=self.agent
+        result=old.stop()
+        if (result!={'lease_id':self.lease['lease_id'],'state':'RETIRE_REQUIRED','activation':'NOT_ACTIVE'}
+                or old._process is not None or old._directory is not None
+                or not candidate.local_current()):
+            raise ValueError('managed Relay predecessor local retirement unconfirmed')
+        settled={**confirmation,'predecessor_lease_id':self.lease['lease_id']}
+        _store_relay_receipt(base,settled,marker='relay-promotion-settled.json')
+        _store_relay_receipt(candidate.workspace,settled,marker='relay-promotion-adopted.json')
+        _store_relay_receipt(base,{'state':'RETIRED','lease_id':self.lease['lease_id']},
+                             marker='relay-retired.json')
+        self.agent=candidate
+        self.lease=dict(candidate._lease_receipt)
+        self.managed_attempt=lease['replacement']['attempt']
+        self.successor_agent=None
+        self.successor_lease=None
+        self.successor_local_stopped=False
+        self.successor_stop_required=False
+        self.promotion_requested=False
+        self.promotion_confirmation=None
+        return {'state':'PROMOTION_SETTLED','activation':'NOT_ACTIVE'}
+
+    def promote_reserved_successor(self):
+        """One explicit mutation after exact preparation; reconcile by status only."""
+        import drlink_mgmt_sync as mgmt
+        if (not self.managed or not self.renewable or self.finished
+                or self.promotion_requested or self.successor_agent is None
+                or self.successor_local_stopped or self.successor_stop_required):
+            raise ValueError('managed Relay promotion unavailable')
+        candidate=self.successor_agent
+        lease=self.successor_lease
+        with ExitStack() as locks:
+            for name in ('client-software-upgrade.lock','client-synchronize.lock'):
+                locks.enter_context(_relay_lock(self.state.with_name(name)))
+            if (_relay_pending(self.state) or load_lifecycle_intent(str(self.agent.root))!='running'
+                    or self.agent.reconcile()['state']!='CHILD_STARTED'
+                    or not candidate.local_current()):
+                raise ValueError('managed Relay promotion pair unavailable')
+            status=mgmt.request_private_web_relay_lease_action(root=str(self.agent.root),
+                lease=lease,action='status',observe_preparation=True)
+            if (status['preparation_state']!='PREPARED' or not status['preparation_current']
+                    or not status['ready_routes']):
+                raise ValueError('managed Relay successor is not prepared')
+            marker={'lease_id':lease['lease_id'],'replacement':lease['replacement'],
+                    'ready_routes':status['ready_routes']}
+            _store_relay_receipt(self.agent.workspace,marker,marker='relay-promotion-intent.json')
+            self.promotion_requested=True
+            try:
+                return self._observe_promotion(promote=True)
+            except mgmt.MgmtSyncError:
+                # Unknown outcome: the durable marker consumes the write.
+                # Never replay it or fall back to candidate preparation.
+                return {'state':'PROMOTION_PENDING','activation':'NOT_ACTIVE'}
+
+    def reconcile_promoted_successor(self):
+        """Reobserve under the same local maintenance/synchronization fence."""
+        with ExitStack() as locks:
+            for name in ('client-software-upgrade.lock','client-synchronize.lock'):
+                locks.enter_context(_relay_lock(self.state.with_name(name)))
+            if (_relay_pending(self.state) or load_lifecycle_intent(str(self.agent.root))!='running'):
+                raise ValueError('managed Relay promotion observation unavailable')
+            return self._reconcile_promoted_successor_locked()
+
+    def _reconcile_promoted_successor_locked(self):
+        """Read-only outcome reconciliation; never send a second promote."""
+        import drlink_mgmt_sync as mgmt
+        if not self.promotion_requested or self.successor_agent is None:
+            raise ValueError('managed Relay promotion not attempted')
+        try:
+            return self._observe_promotion()
+        except mgmt.MgmtSyncError:
+            if (not self.successor_agent.local_current()
+                    or self.promotion_confirmation is None and not self.agent.local_current()):
+                raise ValueError('managed Relay uncertain promotion deadline expired') from None
+            if not self.agent.local_current():
+                result=self.agent.stop()
+                if (result.get('state')!='RETIRE_REQUIRED' or self.agent._process is not None
+                        or self.agent._directory is not None):
+                    raise ValueError('managed Relay expired predecessor stop unconfirmed')
+            return {'state':'PROMOTION_PENDING','activation':'NOT_ACTIVE'}
+
     def reconcile_successor(self):
         """Observe the owned child without promoting it or renewing its lease."""
+        if self.promotion_requested:
+            return self.reconcile_promoted_successor()
         if self.successor_agent is None or self.successor_local_stopped or self.finished:
             raise ValueError('managed Relay successor child unavailable')
         if self.successor_stop_required:
@@ -484,6 +613,8 @@ class SharedPrivateRelaySession:
                     finally:
                         mgmt.request_private_web_relay_lease_action(
                             root=str(self.agent.root),lease=self.lease,action='revoke')
+                    if successor_clear and self.successor_agent is not None:
+                        _complete_stopped_relay_successor(self.agent.workspace,self.successor_agent.workspace)
                     self.revocation_confirmed=successor_clear
             finally:
                 # Retained Server leases can be explicitly retired after
@@ -521,6 +652,11 @@ class SharedPrivateRelaySession:
                         self.retire()
                         return
                     self.agent.start(self.lease)
+                if self.promotion_requested:
+                    # Old authority becomes drain-only after commit. Do
+                    # not run its ordinary serving reconciliation now.
+                    self._reconcile_promoted_successor_locked()
+                    return
                 if self.agent.reconcile()['state']!='CHILD_STARTED':
                     self.retire()
                     return
@@ -554,7 +690,8 @@ class ManagedPrivateRelayLifecycle:
     explicit run. The normal installed worker can recover fenced attempts
     only through durable local stop evidence and confirmed Server absence.
     """
-    def __init__(self,root,agent_factory,*,retry_seconds=30,prepare_owner=None,require_hint=False,recover_stopped=False):
+    def __init__(self,root,agent_factory,*,retry_seconds=30,prepare_owner=None,require_hint=False,recover_stopped=False,
+                 successor_factory=None):
         self.root=str(root)
         self.agent_factory=agent_factory
         self.prepare_owner=prepare_owner
@@ -563,6 +700,8 @@ class ManagedPrivateRelayLifecycle:
             raise ValueError('automatic stopped recovery requires normal installed owner')
         self.recover_stopped=recover_stopped
         self.renewable=False
+        self.promotion_supported=False
+        self.successor_factory=successor_factory
         self.retry_seconds=retry_seconds
         self.session=None
         self.finished=False
@@ -631,6 +770,39 @@ class ManagedPrivateRelayLifecycle:
         self.finished=True
         self._finish()
 
+    def _advance_replacement(self):
+        """One bounded explicit-owner rollover, never replay a consumed write."""
+        session=self.session
+        if (not self.promotion_supported or not self.renewable or self.successor_factory is None
+                or session is None or session.finished or session.promotion_requested
+                or not session.renewable or session.lease is None):
+            return
+        # Start early enough for the existing one-shot credential delivery,
+        # two verified generations and bounded drain. No new timer/service.
+        remaining=session.lease['expires_at']-time.time()
+        if not 120<remaining<=600:
+            return
+        base=session.agent.workspace
+        if session.successor_agent is None:
+            if os.path.lexists(base/'relay-replacement-intent.json'):
+                # Lost reserve or launch is consumed; preserve the serving
+                # lease until its ordinary exact retirement. No retry.
+                return
+            try:
+                lease=session.reserve_successor()
+                candidate=self.successor_factory(lease['replacement']['attempt']['attempt_id'])
+                session.start_reserved_successor(candidate)
+            except Exception:
+                return
+        if session.successor_local_stopped or session.successor_stop_required:
+            return
+        try:
+            session.promote_reserved_successor()
+        except Exception:
+            # A not-yet-prepared candidate can be observed again. Once
+            # the durable promotion intent exists, tick only reads status.
+            return
+
     def tick(self,*,stopping=lambda:False):
         if self.finished or self.suspended or stopping():
             return
@@ -687,6 +859,8 @@ class ManagedPrivateRelayLifecycle:
             return
         if self.session.finished:
             self._finish()
+        elif not stopping():
+            self._advance_replacement()
 
 
 def _managed_receipt(path):
@@ -830,6 +1004,168 @@ def _managed_relay_history_clear(base):
         return False
 
 
+def _review_adopted_relay_history(attempt,intent):
+    """Only a completely settled parent may reduce cold history to one lease."""
+    from frp_frontend import _validate_web_relay_replacement
+    receipt=_managed_receipt(attempt/'relay-promotion-adopted.json')
+    lease=_managed_receipt(attempt/'relay-receipt.json')
+    link=_validate_web_relay_replacement(lease['replacement'])
+    if (set(receipt)!={'lease_id','replacement','selection_digest','ready_routes','predecessor_lease_id'}
+            or receipt['lease_id']!=lease['lease_id'] or receipt['replacement']!=link
+            or receipt['predecessor_lease_id']!=link['predecessor_lease_id']
+            or link['attempt']!=intent['managed_attempt']
+            or lease['server_epoch']!=intent['server_epoch']
+            or _managed_receipt(attempt/'relay-replacement-parent.json')!={
+                'state':'REPLACEMENT_PARENT','replacement':link,'lease_id':lease['lease_id']}):
+        raise ValueError('managed Relay adopted history changed')
+    parent=attempt.parent/('attempt-'+link['predecessor_attempt']['attempt_id'])
+    import stat
+    info=parent.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.geteuid()
+            or stat.S_IMODE(info.st_mode)!=0o700 or parent.resolve(strict=True)!=parent):
+        raise ValueError('managed Relay adopted parent ownership unavailable')
+    parent_intent=_managed_receipt(parent/'managed-attempt.json')
+    old=_managed_receipt(parent/'relay-receipt.json')
+    if (parent_intent.get('managed_attempt')!=link['predecessor_attempt']
+            or parent_intent.get('server_epoch')!=intent['server_epoch']
+            or parent_intent.get('plan_digest')!=intent['plan_digest']
+            or old['lease_id']!=link['predecessor_lease_id']
+            or old['scope_digest']!=link['predecessor_scope_digest']
+            or old['owner_id']!=lease['owner_id']
+            or _managed_receipt(parent/'relay-promotion-settled.json')!=receipt
+            or _managed_receipt(parent/'relay-retired.json')!={
+                'state':'RETIRED','lease_id':old['lease_id']}):
+        raise ValueError('managed Relay adopted parent retirement unavailable')
+    import re
+    if (not isinstance(receipt['selection_digest'],str)
+            or not re.fullmatch(r'[0-9a-f]{64}',receipt['selection_digest'])
+            or not isinstance(receipt['ready_routes'],list) or not 1<=len(receipt['ready_routes'])<=256
+            or any(not isinstance(r,dict) or set(r)!={'publication_id','generation'}
+                or not isinstance(r['publication_id'],str) or not 0<len(r['publication_id'])<=128
+                or type(r['generation']) is not int or r['generation']<1 for r in receipt['ready_routes'])
+            or len({r['publication_id'] for r in receipt['ready_routes']})!=len(receipt['ready_routes'])
+            or _managed_receipt(parent/'relay-promotion-confirmed.json')!={
+                k:v for k,v in receipt.items() if k!='predecessor_lease_id'}):
+        raise ValueError('managed Relay adopted receipt invalid')
+    # A validated historical promotion substitutes the initial review only
+    # for exact stopped recovery. This is not a new reservation receipt.
+    return {'protocol_version':3,'managed_next_sequence':link['attempt']['sequence'],
+            'managed_lifecycle':True,'state':'REVIEWED_INTENT','retained_lease':None,
+            'owner_id':lease['owner_id'],'server_epoch':intent['server_epoch'],
+            'plan_digest':intent['plan_digest']}
+
+
+def _review_stopped_relay_pair(parent,child):
+    """Exact local-stop evidence for a consumed replacement, no cold PID inference."""
+    from frp_frontend import _validate_web_relay_replacement
+    parent_intent=_managed_receipt(parent/'managed-attempt.json')
+    child_intent=_managed_receipt(child/'managed-attempt.json')
+    prior=_managed_receipt(parent/'relay-receipt.json')
+    lease=_managed_receipt(child/'relay-receipt.json')
+    link=_validate_web_relay_replacement(lease['replacement'])
+    expected={'state':'ATTEMPT','server_epoch':parent_intent['server_epoch'],
+              'plan_digest':parent_intent['plan_digest'],'managed_attempt':link['attempt']}
+    if (parent.parent!=child.parent or child_intent!=expected
+            or child.name!='attempt-'+link['attempt']['attempt_id']
+            or parent.name!='attempt-'+link['predecessor_attempt']['attempt_id']
+            or parent_intent.get('managed_attempt')!=link['predecessor_attempt']
+            or prior['lease_id']!=link['predecessor_lease_id']
+            or prior['scope_digest']!=link['predecessor_scope_digest']
+            or prior['owner_id']!=lease['owner_id']
+            or prior['server_epoch']!=lease['server_epoch']
+            or prior['server_epoch']!=parent_intent['server_epoch']
+            or _managed_receipt(parent/'relay-local-stopped.json')!={
+                'state':'LOCAL_STOPPED','reserve_started':True,'lease_id':prior['lease_id']}
+            or _managed_receipt(parent/'relay-replacement-intent.json')!={
+                'state':'REPLACEMENT_ATTEMPT','owner_id':prior['owner_id'],
+                'server_epoch':prior['server_epoch'],'plan_digest':parent_intent['plan_digest'],
+                'replacement':link}
+            or _managed_receipt(parent/'relay-replacement-receipt.json')!=lease
+            or _managed_receipt(parent/'relay-replacement-started.json')!={
+                'state':'MATERIAL_ATTEMPT','replacement':link,'lease_id':lease['lease_id'],
+                'scope_digest':lease['scope_digest'],'workspace':child.name}
+            or _managed_receipt(parent/'relay-replacement-local-stopped.json')!={
+                'state':'LOCAL_STOPPED','replacement':link,'lease_id':lease['lease_id']}
+            or _managed_receipt(child/'relay-replacement-parent.json')!={
+                'state':'REPLACEMENT_PARENT','replacement':link,'lease_id':lease['lease_id']}):
+        raise ValueError('managed Relay stopped pair identity changed')
+    allowed={'managed-attempt.json','relay-receipt.json','relay-replacement-parent.json','relay-retired.json'}
+    if any(p.name not in allowed for p in child.iterdir()):
+        raise ValueError('managed Relay successor material absence unconfirmed')
+    allowed={'managed-attempt.json','relay-attempt.json','relay-receipt.json','relay-local-stopped.json',
+             'relay-replacement-parent.json','relay-promotion-adopted.json','relay-replacement-intent.json',
+             'relay-replacement-receipt.json','relay-replacement-started.json',
+             'relay-replacement-local-stopped.json','relay-replacement-cancelled.json',
+             'relay-promotion-intent.json','relay-promotion-confirmed.json'}
+    if any(p.name not in allowed for p in parent.iterdir()):
+        raise ValueError('managed Relay predecessor material absence unconfirmed')
+    if os.path.lexists(parent/'relay-promotion-adopted.json'):
+        _review_adopted_relay_history(parent,parent_intent)
+    else:
+        review=_managed_receipt(parent/'relay-attempt.json')
+        if (review.get('protocol_version')!=3 or review.get('managed_lifecycle') is not True
+                or review.get('state')!='REVIEWED_INTENT' or review.get('retained_lease') is not None
+                or review.get('owner_id')!=prior['owner_id']
+                or review.get('managed_next_sequence')!=link['predecessor_attempt']['sequence']
+                or review.get('server_epoch')!=prior['server_epoch']
+                or review.get('plan_digest')!=parent_intent['plan_digest']):
+            raise ValueError('managed Relay stopped pair original review changed')
+    return parent_intent,prior,lease
+
+
+def _complete_stopped_relay_successor(parent,child):
+    _,_,lease=_review_stopped_relay_pair(parent,child)
+    cancelled=_managed_receipt(parent/'relay-replacement-cancelled.json')
+    if (cancelled.get('lease_retained') is not False or cancelled.get('state')!='CANCELLED'
+            or cancelled.get('protocol_version')!=3 or cancelled.get('activation')!='NOT_ACTIVE'
+            or cancelled.get('lease_id')!=lease['lease_id']
+            or cancelled.get('replacement')!=lease['replacement']
+            or cancelled.get('owner_id')!=lease['owner_id']
+            or cancelled.get('server_epoch')!=lease['server_epoch']
+            or cancelled.get('managed_attempt')!=lease['replacement']['attempt']
+            or cancelled.get('plan_digest')!=_managed_receipt(parent/'managed-attempt.json')['plan_digest']):
+        raise ValueError('managed Relay successor cancellation not confirmed')
+    receipt={'state':'RETIRED','lease_id':lease['lease_id']}
+    path=child/'relay-retired.json'
+    if os.path.lexists(path):
+        if _managed_receipt(path)!=receipt:
+            raise ValueError('managed Relay successor retirement changed')
+    else:
+        _store_relay_receipt(child,receipt,marker='relay-retired.json')
+
+
+def _reconcile_stopped_relay_pair(root,pending):
+    """Fence only the exact pair with both local-stop receipts, never replay launch/promote."""
+    import drlink_mgmt_sync as mgmt
+    try:
+        children=[p for p,_ in pending if os.path.lexists(p/'relay-replacement-parent.json')]
+        # A promoted successor may itself have a parent. Select by the
+        # exact new parent/child attempt link, not directory order.
+        matches=[]
+        for child in children:
+            link=_managed_receipt(child/'relay-replacement-parent.json')['replacement']
+            for parent,_ in pending:
+                if parent.name=='attempt-'+link['predecessor_attempt']['attempt_id']:
+                    matches.append((parent,child))
+        if len(matches)!=1:
+            raise ValueError('managed Relay stopped pair unavailable')
+        parent,child=matches[0]
+        intent,prior,lease=_review_stopped_relay_pair(parent,child)
+        cleared=_cancel_unissued_relay_successor(root,parent,prior,
+            intent['server_epoch'],intent['plan_digest'],intent['managed_attempt'])
+        if not cleared:
+            # For a committed pair the Server cannot release either side
+            # until both have been fenced. Exact revoke is idempotent and
+            # does not release a port; absence still needs signed review.
+            mgmt.request_private_web_relay_lease_action(root=root,lease=prior,action='revoke')
+            return {'state':'WAITING_SERVER_RETIREMENT','remaining':2}
+        _complete_stopped_relay_successor(parent,child)
+        # Continue through the existing single-attempt absence proof.
+        return reconcile_stopped_managed_relay(root,parent.parent)
+    except (OSError,ValueError,TypeError,KeyError,mgmt.MgmtSyncError):
+        return {'state':'RECOVERY_REQUIRED','remaining':2}
+
+
 def reconcile_stopped_managed_relay(root,base):
     """Reconcile only durable local-stop evidence, under all owner barriers.
 
@@ -844,8 +1180,10 @@ def reconcile_stopped_managed_relay(root,base):
     pending=list(_managed_relay_attempts(base))
     if not pending:
         return {'state':'CLEAR','remaining':0}
-    # Managed operation serializes attempts. Multiple unfinished attempts
-    # indicate an inconsistent history, not a recoverable normal state.
+    # At most one exact replacement pair may be stopped-recovered.
+    # Missing local evidence still requires explicit recovery.
+    if len(pending)==2:
+        return _reconcile_stopped_relay_pair(root,pending)
     if len(pending)!=1:
         return {'state':'RECOVERY_REQUIRED','remaining':len(pending)}
     attempt,intent=pending[0]
@@ -862,7 +1200,22 @@ def reconcile_stopped_managed_relay(root,base):
         # remain for explicit recovery, never delete or inspect their contents.
         allowed={'managed-attempt.json','relay-attempt.json','relay-receipt.json',
                  'relay-local-stopped.json','relay-replacement-intent.json',
-                 'relay-replacement-receipt.json','relay-replacement-cancelled.json'}
+                 'relay-replacement-receipt.json','relay-replacement-cancelled.json',
+                 'relay-replacement-parent.json','relay-promotion-adopted.json',
+                 'relay-replacement-started.json','relay-replacement-local-stopped.json',
+                 'relay-promotion-intent.json','relay-promotion-confirmed.json'}
+        if os.path.lexists(attempt/'relay-replacement-started.json'):
+            started=_managed_receipt(attempt/'relay-replacement-started.json')
+            link=started['replacement']
+            from frp_frontend import _validate_web_relay_replacement
+            _validate_web_relay_replacement(link)
+            child=attempt.parent/('attempt-'+link['attempt']['attempt_id'])
+            if not os.path.lexists(child/'relay-retired.json'):
+                raise ValueError('managed Relay successor retirement unconfirmed')
+            _complete_stopped_relay_successor(attempt,child)
+        elif any(os.path.lexists(attempt/name) for name in (
+                'relay-replacement-local-stopped.json','relay-promotion-intent.json','relay-promotion-confirmed.json')):
+            raise ValueError('unidentified managed Relay promotion history')
         if any(path.name not in allowed for path in attempt.iterdir()):
             raise ValueError('managed Relay material absence unconfirmed')
         lease=None
@@ -872,8 +1225,12 @@ def reconcile_stopped_managed_relay(root,base):
         if not stopped['reserve_started'] and os.path.lexists(attempt/'relay-receipt.json'):
             raise ValueError('unexpected reservation receipt')
         if stopped['reserve_started']:
-            prior=_managed_receipt(attempt/'relay-attempt.json')
             fenced=intent.get('managed_attempt')
+            adopted=attempt/'relay-promotion-adopted.json'
+            if os.path.lexists(adopted):
+                prior=_review_adopted_relay_history(attempt,intent)
+            else:
+                prior=_managed_receipt(attempt/'relay-attempt.json')
             if (prior.get('protocol_version')!=(3 if fenced else 2)
                     or fenced is not None and prior.get('managed_next_sequence')!=fenced['sequence']
                     or prior.get('managed_lifecycle') is not True
@@ -1042,8 +1399,7 @@ def _normal_installed_managed_relay(root):
                     # Only sequence-fenced, durably stopped attempts can
                     # participate in normal recovery. Historical unfenced
                     # ambiguity and unknown children remain explicit.
-                    if (len(attempts)!=1 or 'managed_attempt' not in attempts[0][1]
-                            or not os.path.lexists(attempts[0][0]/'relay-local-stopped.json')
+                    if (len(attempts)>2 or any('managed_attempt' not in intent for _,intent in attempts)
                             or reconcile_stopped_managed_relay(root,base).get('state')!='CLEAR'
                             or not _managed_relay_history_clear(base)):
                         owner.close()
@@ -1059,7 +1415,12 @@ def _normal_installed_managed_relay(root):
         workspace=PrivateWebRelayAgent.provision_installed_attempt(secrets.token_hex(16))
         return PrivateWebRelayAgent('/',workspace=workspace,
             binary=PrivateWebRelayAgent.INSTALLED_BINARY,installed=True)
-    return ManagedPrivateRelayLifecycle('/',create,prepare_owner=prepare,require_hint=True,recover_stopped=True)
+    def successor(attempt_id):
+        workspace=PrivateWebRelayAgent.provision_installed_attempt(attempt_id)
+        return PrivateWebRelayAgent('/',workspace=workspace,
+            binary=PrivateWebRelayAgent.INSTALLED_BINARY,installed=True)
+    return ManagedPrivateRelayLifecycle('/',create,prepare_owner=prepare,require_hint=True,recover_stopped=True,
+                                        successor_factory=successor)
 
 
 def installed_managed_relay_start():
@@ -1150,6 +1511,7 @@ def _worker_loop(root: Optional[str] = None, *, relay=None) -> int:
                         relay.suspend()
                     else:
                         relay.renewable=(result or {}).get("web_relay_renew_v1") is True
+                        relay.promotion_supported=(result or {}).get("web_relay_promotion_v4") is True
                         relay.resume()
                 elif relay is not None and (failed or status == "PAUSED"):
                     # Never catch a failed teardown as a heartbeat failure.

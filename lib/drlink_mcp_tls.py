@@ -5116,19 +5116,24 @@ class NativeRelayRouteProof:
     def __call__(self,expected,*,deadline=None):
         return self._observe(expected,deadline=deadline)
 
-    def verify_removal_prior(self,expected,retiring,current,*,deadline=None,serving_anchors=None):
+    def verify_removal_prior(self,expected,retiring,current,*,deadline=None,serving_anchors=None,
+                             committed_selection=None,current_anchors=None):
         """Prove surviving controls in the *unchanged* prior configuration.
 
         A retired preparation may already be dead. Do not require its
         positive TLS probe, nor claim its SNI absent before reload.
         All retained and unrelated control/management checks still apply.
         """
-        from frp_frontend import web_relay_control_successor_reviews
+        from frp_frontend import web_relay_control_successor_reviews,web_relay_committed_removal_reviews
         previous=expected['reviews']
-        if (retiring not in previous or 'replacement' not in retiring
-                or current!=[r for r in previous if r!=retiring]
-                or len(previous)!=len(current)+1
-                or not web_relay_control_successor_reviews(previous,current,serving_anchors=serving_anchors)):
+        if committed_selection is not None:
+            valid=web_relay_committed_removal_reviews(previous,current,
+                previous_anchors=serving_anchors,current_anchors=current_anchors,selection=committed_selection)
+        else:
+            valid=('replacement' in retiring and current_anchors is None
+                   and web_relay_control_successor_reviews(previous,current,serving_anchors=serving_anchors))
+        if (retiring not in previous or current!=[r for r in previous if r!=retiring]
+                or len(previous)!=len(current)+1 or not valid):
             return False
         return self._observe(expected,deadline=deadline,retiring=retiring)
 
@@ -5751,7 +5756,7 @@ class NativeRelayFrontendGeneration:
             return True
         return _retired_web_routes_absent(self,expected,proof.management,proof.port,deadline=deadline)
 
-    def verify_control_removal_prior(self,expected,retiring,current):
+    def verify_control_removal_prior(self,expected,retiring,current,*,committed_selection=None,current_anchors=None):
         """Reobserve an already-proven prior cohort for exact control removal.
 
         Unlike verify_exact, this cannot establish or refresh an unverified
@@ -5785,6 +5790,17 @@ class NativeRelayFrontendGeneration:
             control={k:expected[k] for k in ('config_sha256','review_digest','reviews')}
             anchors=_journal_serving_anchors(record,'current')
             options={'serving_anchors':anchors} if anchors is not None else {}
+            if committed_selection is not None:
+                from frp_frontend import _validate_web_relay_committed_selection
+                prior,candidate=_validate_web_relay_committed_selection(committed_selection)
+                if (retiring!=prior or candidate not in current
+                        or record.get('promotion_intent')!=committed_selection['promotion_intent']
+                        or committed_selection['promotion_commit']['boot_id']!=_native_boot_id()
+                        or frozenset(tuple(w) for w in committed_selection['promotion_commit']['workers'])!=identity[1]):
+                    return False
+                options.update(committed_selection=committed_selection,current_anchors=current_anchors)
+            elif current_anchors is not None:
+                return False
             if proof.verify_removal_prior(control,retiring,current,deadline=deadline,**options) is not True:
                 return False
             confirmed=(self._source_boundary_current(workers,expected)
@@ -6808,9 +6824,15 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                 or _web_frontend_marker(old)!=_web_frontend_review_digest(prior_web)
                 or rolling and old!=prior_journal['candidate']):
             raise McpTlsError('private relay prior frontend changed',failure_class='PROXY_CONFIG_INVALID')
-        prior_confirmed=(generation.verify_control_removal_prior(
-            _expected_relay_generation(old,previous,prior_web),retiring_control_review,current)
-            if retiring_control_review is not None else confirm(old,previous,prior_web))
+        if removing:
+            prior_confirmed=generation.verify_control_removal_prior(
+                _expected_relay_generation(old,previous,prior_web),
+                committed_removal['predecessor_material']['control_review'],current,
+                committed_selection=committed_removal,current_anchors=serving_anchors)
+        else:
+            prior_confirmed=(generation.verify_control_removal_prior(
+                _expected_relay_generation(old,previous,prior_web),retiring_control_review,current)
+                if retiring_control_review is not None else confirm(old,previous,prior_web))
         if not prior_confirmed:
             raise McpTlsError('private relay prior running frontend unconfirmed',
                               failure_class='PROXY_CONFIG_INVALID')

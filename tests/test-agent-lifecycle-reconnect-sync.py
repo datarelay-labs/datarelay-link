@@ -868,6 +868,259 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
             stop.assert_called_once()
             renew.assert_not_called()
 
+    def test_promoted_successor_lost_reply_reconciles_without_replay_and_adopts(self):
+        import drlink_mgmt_sync as mgmt
+        from drlink_frpc_supervisor import PrivateWebRelayAgent
+        import time
+        root=Path(self.root)
+        (root/'etc/frp').mkdir(parents=True,exist_ok=True)
+        base=root/'promotion-attempts'
+        base.mkdir(mode=0o700)
+        old_path=base/('attempt-'+'a'*32)
+        new_path=base/('attempt-'+'b'*32)
+        old_path.mkdir(mode=0o700)
+        new_path.mkdir(mode=0o700)
+        now=int(time.time())
+        old_attempt={'attempt_id':'a'*32,'sequence':1}
+        new_attempt={'attempt_id':'b'*32,'sequence':2}
+        old_lease=dict(lease_id='c'*32,owner_id='d'*32,scope_digest='e'*64,
+            server_epoch='epoch',expires_at=now+1800,renew_until=now+600)
+        link=dict(predecessor_lease_id=old_lease['lease_id'],
+            predecessor_scope_digest=old_lease['scope_digest'],
+            predecessor_attempt=old_attempt,attempt=new_attempt)
+        lease={**old_lease,'lease_id':'1'*32,'scope_digest':'2'*64,'replacement':link}
+        def agent(path,receipt):
+            a=object.__new__(PrivateWebRelayAgent)
+            a.root=root
+            a.workspace=path
+            a._attempted=True
+            a._retired=False
+            a._promotion_attempted=False
+            a._serving_selection_digest=None
+            a._lease_id=receipt['lease_id']
+            a._lease_receipt=receipt
+            a._expires_at=receipt['expires_at']
+            a._deadline=time.monotonic()+1800
+            a._operational_deadline=time.monotonic()+600
+            a._process=mock.Mock()
+            a._process.poll.return_value=None
+            a._directory=None
+            def stop():
+                a._process=None
+                a._retired=True
+                return {'lease_id':receipt['lease_id'],'state':'RETIRE_REQUIRED','activation':'NOT_ACTIVE'}
+            a.stop=mock.Mock(side_effect=stop)
+            return a
+        old=agent(old_path,old_lease)
+        new=agent(new_path,lease)
+        relay=lifecycle.SharedPrivateRelaySession(old,epoch='epoch',digest='f'*64,
+            managed=True,renewable=True,managed_attempt=old_attempt)
+        relay.lease=old_lease
+        relay.attempted=True
+        relay.reserve_started=True
+        relay.successor_agent=new
+        relay.successor_lease=lease
+        for path,attempt,received in ((old_path,old_attempt,old_lease),(new_path,new_attempt,lease)):
+            lifecycle._store_relay_receipt(path,{'state':'ATTEMPT','server_epoch':'epoch',
+                'plan_digest':relay.digest,'managed_attempt':attempt},marker='managed-attempt.json')
+            lifecycle._store_relay_receipt(path,received)
+        lifecycle._store_relay_receipt(new_path,{'state':'REPLACEMENT_PARENT','lease_id':lease['lease_id'],
+            'replacement':link},marker='relay-replacement-parent.json')
+        routes=[{'publication_id':'pub','generation':1}]
+        response={k:lease[k] for k in ('lease_id','owner_id','scope_digest','server_epoch',
+            'expires_at','renew_until','replacement')}
+        response.update(protocol_version=4,phase='RESERVED',promotion_state='SERVING',
+            selection_digest='3'*64,ready_routes=routes,activation='NOT_ACTIVE')
+        prep=dict(preparation_state='PREPARED',preparation_current=True,ready_routes=routes)
+        with mock.patch.object(lifecycle,'load_lifecycle_intent',return_value='running'), \
+                mock.patch.object(old,'reconcile',return_value={'state':'CHILD_STARTED'}), \
+                mock.patch.object(mgmt,'request_private_web_relay_lease_action',return_value=prep), \
+                mock.patch.object(mgmt,'request_private_web_relay_promotion') as call:
+            def lost(**kwargs):
+                self.assertTrue(kwargs['promote'])
+                self.assertTrue((old_path/'relay-promotion-intent.json').is_file())
+                raise mgmt.MgmtAmbiguousWriteError('lost promotion response')
+            call.side_effect=lost
+            self.assertEqual(relay.promote_reserved_successor()['state'],'PROMOTION_PENDING')
+            self.assertEqual(len(list(lifecycle._managed_relay_attempts(base))),2)
+            with self.assertRaisesRegex(ValueError,'promotion unavailable'):
+                relay.promote_reserved_successor()
+            with self.assertRaisesRegex(ValueError,'already consumed'):
+                new.observe_serving_promotion(promote=True)
+            call.assert_called_once()
+            old.stop.assert_not_called()
+            new.stop.assert_not_called()
+            call.side_effect=None
+            call.return_value={**response,'promotion_state':'UNVERIFIED','selection_digest':None,'ready_routes':[]}
+            self.assertEqual(relay.reconcile_promoted_successor()['state'],'PROMOTION_PENDING')
+            self.assertFalse(call.call_args.kwargs['promote'])
+            call.return_value=response
+            self.assertEqual(relay.reconcile_promoted_successor()['state'],'PROMOTION_DRAINING')
+            old.stop.assert_not_called()
+            self.assertEqual(new._serving_selection_digest,response['selection_digest'])
+            call.return_value={**response,'selection_digest':'4'*64}
+            with self.assertRaisesRegex(ValueError,'promotion changed'):
+                relay.reconcile_promoted_successor()
+            call.return_value={**response,'promotion_state':'SETTLED'}
+            self.assertEqual(relay.reconcile_promoted_successor()['state'],'PROMOTION_SETTLED')
+            self.assertIs(relay.agent,new)
+            self.assertEqual(relay.managed_attempt,new_attempt)
+            old.stop.assert_called_once()
+            new.stop.assert_not_called()
+            self.assertFalse(relay.promotion_requested)
+            self.assertEqual(len(list(lifecycle._managed_relay_attempts(base))),1)
+            self.assertEqual(new.reconcile()['state'],'CHILD_STARTED')
+            self.assertEqual(sum(c.kwargs['promote'] for c in call.call_args_list),1)
+            historical=lifecycle._review_adopted_relay_history(new_path,
+                lifecycle._managed_receipt(new_path/'managed-attempt.json'))
+            self.assertEqual(historical['owner_id'],lease['owner_id'])
+            self.assertEqual(historical['managed_next_sequence'],2)
+            (old_path/'relay-promotion-settled.json').unlink()
+            with self.assertRaises(OSError):
+                lifecycle._review_adopted_relay_history(new_path,
+                    lifecycle._managed_receipt(new_path/'managed-attempt.json'))
+
+    def test_stopped_replacement_pair_recovery_requires_both_local_receipts(self):
+        import drlink_mgmt_sync as mgmt
+        import time
+        base=Path(self.root)/'stopped-pair'
+        base.mkdir(mode=0o700)
+        parent=base/('attempt-'+'a'*32)
+        child=base/('attempt-'+'b'*32)
+        parent.mkdir(mode=0o700)
+        child.mkdir(mode=0o700)
+        now=int(time.time())
+        old_attempt={'attempt_id':'a'*32,'sequence':1}
+        new_attempt={'attempt_id':'b'*32,'sequence':2}
+        old=dict(lease_id='c'*32,owner_id='d'*32,scope_digest='e'*64,
+                 server_epoch='epoch',expires_at=now+1800,renew_until=now+600)
+        link=dict(predecessor_lease_id=old['lease_id'],predecessor_scope_digest=old['scope_digest'],
+                  predecessor_attempt=old_attempt,attempt=new_attempt)
+        new={**old,'lease_id':'1'*32,'scope_digest':'2'*64,'replacement':link}
+        digest='f'*64
+        def store(path,value,marker=None):
+            if marker=='relay-attempt.json':
+                lifecycle._store_relay_receipt(path,value,initial=True)
+            else:
+                lifecycle._store_relay_receipt(path,value,marker=marker)
+        for path,attempt,lease in ((parent,old_attempt,old),(child,new_attempt,new)):
+            store(path,dict(state='ATTEMPT',server_epoch='epoch',plan_digest=digest,managed_attempt=attempt),
+                  'managed-attempt.json')
+            store(path,lease)
+        store(parent,dict(protocol_version=3,managed_next_sequence=1,managed_lifecycle=True,
+            state='REVIEWED_INTENT',retained_lease=None,owner_id=old['owner_id'],
+            server_epoch='epoch',plan_digest=digest),'relay-attempt.json')
+        store(parent,dict(state='REPLACEMENT_ATTEMPT',owner_id=old['owner_id'],server_epoch='epoch',
+                          plan_digest=digest,replacement=link),'relay-replacement-intent.json')
+        store(parent,new,'relay-replacement-receipt.json')
+        store(parent,dict(state='MATERIAL_ATTEMPT',replacement=link,lease_id=new['lease_id'],
+                          scope_digest=new['scope_digest'],workspace=child.name),'relay-replacement-started.json')
+        store(child,dict(state='REPLACEMENT_PARENT',replacement=link,lease_id=new['lease_id']),
+              'relay-replacement-parent.json')
+        store(parent,dict(state='LOCAL_STOPPED',reserve_started=True,lease_id=old['lease_id']),
+              'relay-local-stopped.json')
+        cancelled=dict(protocol_version=3,owner_id=old['owner_id'],server_epoch='epoch',
+            plan_digest=digest,managed_attempt=new_attempt,state='CANCELLED',lease_id=new['lease_id'],
+            lease_retained=True,activation='NOT_ACTIVE',replacement=link)
+        ready=dict(protocol_version=2,managed_lifecycle=True,owner_id=old['owner_id'],
+                   server_epoch='epoch',retained_lease=None)
+        with mock.patch.object(mgmt,'cancel_managed_web_relay_attempt',return_value=cancelled) as cancel, \
+                mock.patch.object(mgmt,'request_private_web_relay_lease_action') as revoke, \
+                mock.patch.object(mgmt,'request_private_web_relay_review',return_value=ready), \
+                mock.patch.object(mgmt,'request_private_web_relay_promotion') as promote:
+            self.assertEqual(lifecycle.reconcile_stopped_managed_relay(self.root,base)['state'],'RECOVERY_REQUIRED')
+            cancel.assert_not_called()
+            revoke.assert_not_called()
+            store(parent,dict(state='LOCAL_STOPPED',lease_id=new['lease_id'],replacement=link),
+                  'relay-replacement-local-stopped.json')
+            (child/'unknown-material').write_text('fixture')
+            self.assertEqual(lifecycle.reconcile_stopped_managed_relay(self.root,base)['state'],'RECOVERY_REQUIRED')
+            cancel.assert_not_called()
+            (child/'unknown-material').unlink()
+            self.assertEqual(lifecycle.reconcile_stopped_managed_relay(self.root,base),
+                {'state':'WAITING_SERVER_RETIREMENT','remaining':2})
+            self.assertEqual(revoke.call_args.kwargs['lease'],old)
+            self.assertFalse((child/'relay-retired.json').exists())
+            cancel.return_value={**cancelled,'lease_retained':False}
+            self.assertEqual(lifecycle.reconcile_stopped_managed_relay(self.root,base),
+                {'state':'CLEAR','remaining':0})
+            self.assertEqual(lifecycle._managed_receipt(child/'relay-retired.json'),
+                {'state':'RETIRED','lease_id':new['lease_id']})
+            self.assertEqual(lifecycle._managed_receipt(parent/'relay-retired.json'),
+                {'state':'RETIRED','lease_id':old['lease_id']})
+            promote.assert_not_called()
+
+    def test_selected_managed_rollover_never_replays_consumed_intent(self):
+        import time
+        base=Path(self.root)/'rollover'
+        base.mkdir(mode=0o700)
+        session=mock.Mock()
+        session.finished=False
+        session.renewable=True
+        session.promotion_requested=False
+        session.successor_agent=None
+        session.successor_local_stopped=False
+        session.successor_stop_required=False
+        session.agent.workspace=base
+        session.lease={'expires_at':int(time.time())+500}
+        lease={'replacement':{'attempt':{'attempt_id':'b'*32}}}
+        def reserve():
+            (base/'relay-replacement-intent.json').write_text('{}')
+            return lease
+        session.reserve_successor.side_effect=reserve
+        def start(candidate):
+            session.successor_agent=candidate
+        session.start_reserved_successor.side_effect=start
+        def promote():
+            session.promotion_requested=True
+        session.promote_reserved_successor.side_effect=promote
+        factory=mock.Mock(return_value=mock.Mock())
+        managed=lifecycle.ManagedPrivateRelayLifecycle(self.root,mock.Mock(),successor_factory=factory)
+        managed.session=session
+        managed.renewable=True
+        managed._advance_replacement()
+        session.reserve_successor.assert_not_called()
+        managed.promotion_supported=True
+        managed._advance_replacement()
+        session.reserve_successor.assert_called_once()
+        factory.assert_called_once_with('b'*32)
+        session.start_reserved_successor.assert_called_once_with(factory.return_value)
+        session.promote_reserved_successor.assert_called_once()
+        managed._advance_replacement()
+        session.promote_reserved_successor.assert_called_once()
+        session.successor_agent=None
+        session.promotion_requested=False
+        managed._advance_replacement()
+        session.reserve_successor.assert_called_once()
+
+    def test_promotion_client_binds_pair_routes_and_state(self):
+        import drlink_mgmt_sync as mgmt
+        import time
+        now=int(time.time())
+        owner='a'*32
+        link=dict(predecessor_lease_id='c'*32,predecessor_scope_digest='d'*64,
+            predecessor_attempt=dict(attempt_id='e'*32,sequence=1),attempt=dict(attempt_id='f'*32,sequence=2))
+        lease=dict(lease_id='b'*32,owner_id=owner,server_epoch='epoch',
+            scope_digest='1'*64,expires_at=now+1800,renew_until=now+600,replacement=link)
+        reply={**lease,'protocol_version':4,'phase':'RESERVED','promotion_state':'SERVING',
+            'selection_digest':'2'*64,'ready_routes':[{'publication_id':'pub','generation':1}],
+            'activation':'NOT_ACTIVE'}
+        with mock.patch.object(mgmt,'resolve_mgmt_base_url',return_value='https://control.example.com'), \
+                mock.patch.object(mgmt,'_agent_identity',return_value={'machine_id':owner}), \
+                mock.patch.object(mgmt,'_request_json',return_value=reply) as request:
+            self.assertEqual(mgmt.request_private_web_relay_promotion(root=self.root,lease=lease,promote=True),reply)
+            self.assertTrue(request.call_args.args[1].endswith('/promote'))
+            self.assertEqual(request.call_args.args[2]['replacement'],link)
+            self.assertEqual(mgmt.request_private_web_relay_promotion(root=self.root,lease=lease),reply)
+            self.assertTrue(request.call_args.args[1].endswith('/status'))
+            for altered in ({'replacement':{**link,'predecessor_scope_digest':'0'*64}},
+                {'phase':'RETIRING'},{'selection_digest':None},{'ready_routes':[]},
+                {'promotion_state':'UNVERIFIED'},{'renew_until':lease['renew_until']-1},
+                {'ready_routes':[{'publication_id':'pub','generation':True}]}):
+                request.return_value={**reply,**altered}
+                with self.assertRaises(mgmt.MgmtSyncError):
+                    mgmt.request_private_web_relay_promotion(root=self.root,lease=lease)
+
     def test_renewal_receipt_is_exact_and_agent_preserves_live_child(self):
         import drlink_mgmt_sync as mgmt
         from drlink_frpc_supervisor import PrivateWebRelayAgent

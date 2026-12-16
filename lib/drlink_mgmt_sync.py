@@ -559,6 +559,8 @@ def _canonical_operation(method: str, path: str) -> Optional[tuple[str, str]]:
         return MGMT.MGMT_OP_WEB_RELAY_RESERVE, parsed
     if method_u == "POST" and parsed == "/v1/web-relay/material":
         return MGMT.MGMT_OP_WEB_RELAY_MATERIAL, parsed
+    if method_u == "POST" and parsed == "/v1/web-relay/promote":
+        return MGMT.MGMT_OP_WEB_RELAY_PROMOTE, parsed
     if method_u == "POST" and parsed == "/v1/web-relay/renew":
         return MGMT.MGMT_OP_WEB_RELAY_RENEW, parsed
     if method_u == "POST" and parsed == "/v1/web-relay/status":
@@ -921,7 +923,7 @@ def _request_json(
 ) -> dict:
     parsed_url = urlparse(url)
     path = parsed_url.path
-    relay_write = method.upper()=="POST" and path in ("/v1/web-relay/review","/v1/web-relay/session","/v1/web-relay/material","/v1/web-relay/status","/v1/web-relay/renew","/v1/web-relay/revoke")
+    relay_write = method.upper()=="POST" and path in ("/v1/web-relay/review","/v1/web-relay/session","/v1/web-relay/material","/v1/web-relay/status","/v1/web-relay/renew","/v1/web-relay/revoke","/v1/web-relay/promote")
     if relay_write:
         # Credential delivery must never use a lab insecure override, HTTP,
         # redirects or unsigned test-root compatibility responses.
@@ -1405,6 +1407,60 @@ def request_private_web_relay_renewal(*,root,lease):
             or not lease["renew_until"]<response["renew_until"]<=min(lease["expires_at"],int(time.time())+900)):
         raise MgmtAmbiguousWriteError("Private relay renewal receipt invalid.")
     return {**lease,"renew_until":response["renew_until"]}
+
+
+def request_private_web_relay_promotion(*,root,lease,promote=False):
+    """One signed mutation, or a distinct read-only exact successor status."""
+    import re
+    from frp_frontend import _validate_web_relay_replacement
+    base=resolve_mgmt_base_url(root)
+    parsed=urlparse(base or "")
+    owner=_agent_identity(root).get("machine_id")
+    if (type(promote) is not bool or parsed.scheme!="https" or not parsed.hostname
+            or parsed.path not in ("","/") or parsed.username is not None or parsed.password is not None
+            or parsed.params or parsed.query or parsed.fragment
+            or not isinstance(lease,dict) or lease.get("owner_id")!=owner
+            or not isinstance(owner,str) or not re.fullmatch(r"[0-9a-f]{32}",owner)
+            or not isinstance(lease.get("lease_id"),str) or not re.fullmatch(r"[0-9a-f]{32}",lease["lease_id"])
+            or not isinstance(lease.get("scope_digest"),str) or not re.fullmatch(r"[0-9a-f]{64}",lease["scope_digest"])
+            or not isinstance(lease.get("server_epoch"),str) or not lease["server_epoch"]
+            or type(lease.get("expires_at")) is not int or type(lease.get("renew_until")) is not int):
+        raise MgmtSyncError("Private relay promotion scope invalid.")
+    try:
+        link=_validate_web_relay_replacement(lease.get("replacement"))
+        if lease["lease_id"]==link["predecessor_lease_id"] or lease["scope_digest"]==link["predecessor_scope_digest"]:
+            raise ValueError("promotion identity collision")
+    except (ValueError,TypeError,KeyError):
+        raise MgmtSyncError("Private relay promotion pair invalid.") from None
+    body={"protocol_version":4,**{k:lease[k] for k in ("lease_id","server_epoch","scope_digest")},
+          "replacement":link}
+    path="/v1/web-relay/promote" if promote else "/v1/web-relay/status"
+    reply=_request_json("POST",base.rstrip("/")+path,body,root=root,timeout=60.0)
+    expected={k:lease[k] for k in ("lease_id","owner_id","server_epoch","scope_digest","expires_at","replacement")}
+    expected.update(protocol_version=4,activation="NOT_ACTIVE")
+    if (not isinstance(reply,dict) or set(reply)!=set(expected)|{
+            "renew_until","phase","promotion_state","selection_digest","ready_routes"}
+            or any(reply[k]!=v for k,v in expected.items())
+            or type(reply["protocol_version"]) is not int
+            or reply["phase"] not in ("RESERVED","RETIRING")
+            or type(reply["renew_until"]) is not int
+            or not lease["renew_until"]<=reply["renew_until"]<=lease["expires_at"]
+            or reply["promotion_state"] not in ("UNVERIFIED","SERVING","SETTLED")):
+        raise MgmtAmbiguousWriteError("Private relay promotion response scope mismatch.")
+    routes=reply["ready_routes"]
+    confirmed=reply["promotion_state"]!="UNVERIFIED"
+    digest=reply["selection_digest"]
+    if (not isinstance(routes,list) or len(routes)>256
+            or any(not isinstance(r,dict) or set(r)!={"publication_id","generation"}
+                or not isinstance(r["publication_id"],str) or not 0<len(r["publication_id"])<=128
+                or type(r["generation"]) is not int or r["generation"]<1 for r in routes)
+            or len({r["publication_id"] for r in routes})!=len(routes)
+            or confirmed!=bool(routes)
+            or confirmed and (reply["phase"]!="RESERVED" or not isinstance(digest,str)
+                or not re.fullmatch(r"[0-9a-f]{64}",digest))
+            or not confirmed and digest is not None):
+        raise MgmtAmbiguousWriteError("Private relay promotion observation invalid.")
+    return reply
 
 
 def request_private_web_relay_lease_action(*,root,lease,action,observe_ingress=False,observe_preparation=False):
@@ -3528,6 +3584,9 @@ def server_report_agent_lifecycle(plane, auth: MgmtAuthContext, body: dict) -> d
                     Path(plane.root or '/')/'etc/drlink/config.json')):
                 result["web_relay_review_v3"]=True
                 result["web_relay_renew_v1"]=True
+                # Existing explicit selected qualification only. Older
+                # Agents ignore the additive hint, no default activation.
+                result["web_relay_promotion_v4"]=True
         except (OSError,ValueError,TypeError,KeyError):
             pass  # optional Relay discovery must not suppress ordinary presence
     return result
@@ -4158,7 +4217,7 @@ def handle_allocator_http(
     # Reserve the signing operation names without exposing an installed API.
     # The qualified relay lifecycle must own dispatch, confidential delivery,
     # process staging and cleanup together before these routes are registered.
-    if parsed in ("/v1/web-relay/session","/v1/web-relay/material","/v1/web-relay/status","/v1/web-relay/renew","/v1/web-relay/revoke"):
+    if parsed in ("/v1/web-relay/session","/v1/web-relay/material","/v1/web-relay/status","/v1/web-relay/renew","/v1/web-relay/revoke","/v1/web-relay/promote"):
         return None
     bound = _canonical_operation(method, parsed)
     if bound is None:

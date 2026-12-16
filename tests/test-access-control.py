@@ -1637,6 +1637,14 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
                                         generation.web_probe=None
                                     return True
                                 generation._verify_route_behavior=remove_prove
+                                def prior_removal(expected,retiring,current,**kwargs):
+                                    self.assertEqual(expected['reviews'],[review,extra])
+                                    self.assertEqual(retiring,review)
+                                    self.assertEqual(current,[extra])
+                                    self.assertEqual(kwargs['committed_selection'],selected)
+                                    self.assertEqual(kwargs['current_anchors'],[selected])
+                                    return True
+                                generation.verify_routes.verify_removal_prior.side_effect=prior_removal
                                 def release(plane,allocator,retired,current,*,supervisor_absence):
                                     self.assertEqual(retired,old_lane["lease"])
                                     self.assertEqual(current,new_lane["lease"])

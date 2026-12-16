@@ -2553,6 +2553,93 @@ def renew_authenticated_web_relay_lease(plane,verifier,headers,raw,*,owned_lease
         return plane.operate('web-relay-renew','Extended existing private relay operational deadline',writer)
 
 
+def authenticated_web_relay_promotion(plane,verifier,headers,raw,*,promote=None,observe):
+    """Exact signed successor promotion or read-only reconciliation.
+
+    The qualified native lifecycle owns the mutation; no material is
+    returned, and status never stages, reloads or retries a promotion.
+    Consume the existing management nonce before invoking either observer.
+    """
+    import drlink_mgmt_sync as mgmt
+    import frp_mgmt_auth as identity
+    if (not isinstance(verifier,mgmt.AllocatorMgmtVerifier) or plane.conn.in_transaction
+            or not isinstance(raw,bytes) or not 0<len(raw)<=4096
+            or not callable(observe) or promote is not None and not callable(promote)):
+        raise ValueError('invalid relay promotion boundary')
+    request=json.loads(raw.decode('utf-8'),object_pairs_hook=_unique_json)
+    fields={'protocol_version','lease_id','server_epoch','scope_digest','replacement'}
+    if (not isinstance(request,dict) or set(request)!=fields
+            or type(request['protocol_version']) is not int or request['protocol_version']!=4
+            or not isinstance(request['lease_id'],str) or not re.fullmatch(r'[0-9a-f]{32}',request['lease_id'])
+            or not isinstance(request['scope_digest'],str) or not re.fullmatch(r'[0-9a-f]{64}',request['scope_digest'])
+            or not isinstance(request['server_epoch'],str) or not request['server_epoch']):
+        raise ValueError('invalid relay promotion request')
+    link=_validate_web_relay_replacement(request['replacement'])
+    if request['lease_id']==link['predecessor_lease_id'] or request['scope_digest']==link['predecessor_scope_digest']:
+        raise ValueError('relay promotion identity collision')
+    op=identity.MGMT_OP_WEB_RELAY_PROMOTE if promote is not None else identity.MGMT_OP_WEB_RELAY_STATUS
+    path='/v1/web-relay/promote' if promote is not None else '/v1/web-relay/status'
+    auth=mgmt._authenticate_mgmt_api(verifier,headers,raw,op=op,method='POST',path=path)
+    mgmt._require_managed_host(plane,auth.machine_id)
+    mgmt._commit_auth_nonce(verifier,auth)
+    def snapshot(*,observed=None,admit=False):
+        with auth.allocator.registry_lock():
+            state=auth.allocator.load_registry()
+            plane.conn.execute('BEGIN')
+            try:
+                if _relay_management_identity(state.get('clients',{}).get(auth.machine_id))!=_relay_management_identity(auth.client):
+                    raise ValueError('relay enrollment changed after authentication')
+                records,_=_web_relay_leases_locked(plane)
+                lease=records.get(request['lease_id'])
+                if (lease is None or lease['scope']['owner_id']!=auth.machine_id
+                        or lease['scope']['server_epoch']!=request['server_epoch']
+                        or lease['scope']['digest']!=request['scope_digest']
+                        or lease.get('replacement')!=link):
+                    raise ValueError('relay promotion scope conflict')
+                if admit:
+                    if ('promotion_intent' in lease or 'promotion_commit' in lease
+                            or 'runtime_claim' not in lease):
+                        raise ValueError('relay promotion already consumed or unavailable')
+                    _review_current_web_relay_scope_locked(plane,auth,lease,state,preparation=True)
+                    return lease
+                status='UNVERIFIED'
+                digest=None
+                routes=[]
+                try:
+                    _review_current_web_relay_scope_locked(plane,auth,lease,state)
+                    if (not _web_relay_serving_observation_same(lease,observed)
+                            or 'promotion_commit' not in lease):
+                        raise ValueError('relay promotion serving proof unavailable')
+                    projection=web_relay_committed_control_projection(records,lease)
+                    digest=_web_ingress_digest(projection)
+                    status='SETTLED' if 'promotion_anchor' in lease else 'SERVING'
+                    routes=[{'publication_id':r['publication_id'],'generation':r['generation']}
+                            for r in sorted(lease['scope']['routes'].values(),key=lambda r:r['publication_id'])]
+                    if not routes:
+                        raise ValueError('relay promotion routes unavailable')
+                except (ValueError,KeyError,TypeError):
+                    status='UNVERIFIED'
+                    digest=None
+                    routes=[]
+                return mgmt._with_response_mac({
+                    'protocol_version':4,'lease_id':lease['lease_id'],'owner_id':auth.machine_id,
+                    'server_epoch':request['server_epoch'],'scope_digest':request['scope_digest'],
+                    'replacement':link,'expires_at':lease['expires_at'],
+                    'renew_until':lease['renew_until'],'phase':lease['phase'],
+                    'promotion_state':status,'selection_digest':digest,'ready_routes':routes,
+                    'activation':'NOT_ACTIVE'},auth)
+            finally:
+                plane.conn.execute('ROLLBACK')
+    if promote is not None:
+        lease=snapshot(admit=True)
+        promote(lease)
+    try:
+        observed=observe(auth.machine_id,request)
+    except Exception:
+        observed=None
+    return snapshot(observed=observed)
+
+
 def authenticated_web_relay_lease_action(plane,verifier,headers,raw,*,action,observe_ingress=None,observe_preparation=None):
     """Signed, owner-scoped status or durable revocation.
 
