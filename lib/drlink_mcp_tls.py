@@ -2535,6 +2535,7 @@ def _refresh_frontend_config_locked(base, *, enabled, acme_challenge_hostname, b
 
 _PRIVATE_RELAY_FRONTEND_MARKER = b'# DRLINK_PRIVATE_RELAY_CONTROL_SHA256='
 _PRIVATE_WEB_FRONTEND_MARKER = b'# DRLINK_PRIVATE_WEB_INGRESS_SHA256='
+_PRIVATE_RELAY_ANCHOR_MARKER = b'# DRLINK_PRIVATE_RELAY_ANCHORS_SHA256='
 
 
 def _web_frontend_review(web,control_reviews,*,promotion_pair=None,serving_anchors=None):
@@ -2712,6 +2713,43 @@ def _web_promotion_review_digests(previous,current,predecessor,candidate):
                 r[k]!=routes[r['publication_id']][k] for k in binding) for r in review['routes']):
             raise ValueError('Web promotion route binding changed')
     return previous_digest,current_digest
+
+
+def _relay_anchor_digest(reviews,anchors):
+    """Canonical bounded anchor projection; signed control reviews stay intact."""
+    import frp_frontend as frontend
+    if anchors is None:
+        return None
+    if not isinstance(anchors,list) or not anchors:
+        raise ValueError('invalid journal serving anchor collection')
+    frontend._web_relay_reviewed_anchors(reviews,anchors)
+    if anchors!=sorted(anchors,key=lambda a:a['material_receipt']['control_review']['lease_id']):
+        raise ValueError('noncanonical journal serving anchor order')
+    return frontend._web_ingress_digest(anchors)
+
+
+def _relay_anchor_marker(raw):
+    lines=[line for line in raw.splitlines() if line.startswith(_PRIVATE_RELAY_ANCHOR_MARKER)]
+    if not lines:
+        return None
+    if len(lines)!=1:
+        raise ValueError('ambiguous relay serving anchor marker')
+    value=lines[0][len(_PRIVATE_RELAY_ANCHOR_MARKER):].decode('ascii')
+    if not re.fullmatch(r'[0-9a-f]{64}',value):
+        raise ValueError('invalid relay serving anchor marker')
+    return value
+
+
+def _journal_serving_anchors(record,side):
+    return record.get(side+'_serving_anchors')
+
+
+def _journal_same_serving_controls(record):
+    from frp_frontend import web_relay_control_successor_reviews
+    prior=_journal_serving_anchors(record,'previous')
+    current=_journal_serving_anchors(record,'current')
+    return prior==current and web_relay_control_successor_reviews(
+        record['previous_reviews'],record['current_reviews'],serving_anchors=prior)
 
 
 def _web_frontend_marker(raw):
@@ -3483,10 +3521,17 @@ def _validate_web_promotion_journal(record):
     if (record['promotion_controls']!=controls or not controls
             or after.get('socket_generation')!=intent['transaction_id']):
         raise ValueError('Web promotion journal review changed')
+    anchors=record.get('promotion_serving_anchors')
+    _relay_anchor_digest(controls,anchors)
+    if phase in ('APPLYING','ACTIVE') and (
+            anchors!=_journal_serving_anchors(record,'previous')
+            or anchors!=_journal_serving_anchors(record,'current')):
+        raise ValueError('Web promotion journal serving anchors changed')
     frontend.validate_web_relay_control_routes(controls,public_host=controls[0]['control_host'],
-                                              frontend_port=controls[0]['control_port'])
-    owners=frontend.web_relay_serving_control_reviews(controls)
-    linked=[r for r in controls if 'replacement' in r]
+                                              frontend_port=controls[0]['control_port'],
+                                              serving_anchors=anchors)
+    owners=frontend.web_relay_serving_control_reviews(controls,serving_anchors=anchors)
+    linked=[r for r in controls if 'replacement' in r and r not in owners.values()]
     if len(linked)!=1:
         raise ValueError('Web promotion journal pair unavailable')
     candidate=linked[0]
@@ -3508,13 +3553,11 @@ def _validate_web_promotion_journal(record):
 
 
 def _validate_web_worker_overlap(record):
-    from frp_frontend import web_relay_control_successor_reviews
     receipt=_validate_web_worker_receipt(record['worker_predecessor'])
     if (record['schema_version']!=3 or record['resource_phase'] not in ('APPLYING','ACTIVE')
             or (record['previous_web_review'] is not None)!=('web_predecessor' in record)
             or record['retired_web_reviews']
-            or not record['previous_reviews'] or not web_relay_control_successor_reviews(
-                record['previous_reviews'],record['current_reviews'])
+            or not record['previous_reviews'] or not _journal_same_serving_controls(record)
             or record['current_web_review'] is None
             or receipt['prior_sha256']!=record['previous_sha256']
             or receipt['candidate_sha256']!=record['candidate_sha256']
@@ -3565,11 +3608,9 @@ def _validate_web_journal_predecessor(base,record,snapshot):
             or prior['reaped'] and not _web_resource_paths_absent(old)):
         raise ValueError('Web predecessor durable resource binding mismatch')
     if phase in ('APPLYING','ACTIVE'):
-        from frp_frontend import web_relay_control_successor_reviews
         current=record['current_web_review']
         if (record['previous_web_review']!=web or record['previous_sha256']!=old['candidate_sha256']
-                or not record['previous_reviews'] or not web_relay_control_successor_reviews(
-                    record['previous_reviews'],record['current_reviews'])
+                or not record['previous_reviews'] or not _journal_same_serving_controls(record)
                 or current is None or current.get('socket_generation')==web.get('socket_generation')
                 or ('promotion_intent' not in record and
                     {k:v for k,v in current.items() if k!='socket_generation'}!={
@@ -3748,6 +3789,13 @@ def _read_private_relay_frontend_journal(base):
             fields.add('retained_predecessors')
         if 'promotion_intent' in record:
             fields|={'promotion_intent','promotion_controls'}
+            if 'promotion_serving_anchors' in record:
+                fields.add('promotion_serving_anchors')
+        for side in ('previous','current'):
+            key=side+'_serving_anchors'
+            if key in record:
+                fields.add(key)
+                _relay_anchor_digest(record[side+'_reviews'],record[key])
     if version not in (1,2,3) or set(record)!=fields:
         raise ValueError('invalid private relay frontend recovery journal')
     promotion=(_validate_web_promotion_journal(record) if 'promotion_intent' in record else None)
@@ -3811,7 +3859,11 @@ def _read_private_relay_frontend_journal(base):
                 or _relay_frontend_marker(content)!=(
                     _relay_frontend_review_digest(record[reviews]) if record[reviews] else None)):
             raise ValueError('private relay frontend recovery journal identity mismatch')
-        web=record.get('previous_web_review' if name=='previous' else 'current_web_review')
+        side='previous' if name=='previous' else 'current'
+        anchors=_journal_serving_anchors(record,side)
+        if _relay_anchor_marker(content)!=_relay_anchor_digest(record[reviews],anchors):
+            raise ValueError('private relay journal serving anchor identity mismatch')
+        web=record.get(side+'_web_review')
         if (_web_frontend_marker(content)!=_web_frontend_review_digest(web)
                 or web is not None and not record[reviews]):
             raise ValueError('private web frontend recovery journal identity mismatch')
@@ -3819,13 +3871,13 @@ def _read_private_relay_frontend_journal(base):
             from frp_frontend import validate_web_relay_control_routes
             first=record[reviews][0]
             validate_web_relay_control_routes(record[reviews],public_host=first['control_host'],
-                frontend_port=first['control_port'])
+                frontend_port=first['control_port'],serving_anchors=anchors)
         if web is not None:
             if web.get('public_http') and (base!=Path('/') or version!=3):
                 raise ValueError('public Web review requires installed resource journal')
             from frp_frontend import web_relay_serving_control_reviews
             serving=(promotion[2] if promotion is not None and web==promotion[1]
-                     else web_relay_serving_control_reviews(record[reviews]))
+                     else web_relay_serving_control_reviews(record[reviews],serving_anchors=anchors))
             owners={(r['owner_id'],r['lease_id'],r['server_epoch']) for r in serving.values()}
             if (any(r['server_epoch']!=web['server_epoch'] for r in record[reviews])
                     or owners!={(r['owner_id'],r['lease_id'],web['server_epoch']) for r in web['routes']}):
@@ -5780,7 +5832,7 @@ class NativeInstalledRelayFrontendGeneration(NativeRelayFrontendGeneration):
             raise ValueError('installed relay source topology changed')
         return (self.topology.DIRECTORY,self.topology.uid,self.topology.identity[2:])
 
-    def render_candidate(self,control_reviews,web_input=None,*,web_resources=None,promotion_pair=None):
+    def render_candidate(self,control_reviews,web_input=None,*,web_resources=None,promotion_pair=None,serving_anchors=None):
         if not self._master_current():
             raise ValueError('installed relay frontend owner changed')
         options={}
@@ -5795,6 +5847,8 @@ class NativeInstalledRelayFrontendGeneration(NativeRelayFrontendGeneration):
             if web_input is None:
                 raise ValueError('detached Web promotion requires staged resources')
             options['promotion_pair']=promotion_pair
+        if serving_anchors is not None:
+            options['serving_anchors']=serving_anchors
         result=render_reviewed_relay_generation(self.base,control_reviews,
                                                installed_source_topology=self.topology,**options)
         if not self._master_current():
@@ -6091,9 +6145,15 @@ def _plan_installed_reboot_web_retirement(observed,target,record,resources):
     for prior in _retained_web_snapshots(record):
         if any(os.fsencode(p) in target for p in _web_resource_paths(prior['resource_record'])):
             raise ValueError('cold recovery target references Web predecessor')
-    for key in ('web_predecessor','retained_predecessors','promotion_intent','promotion_controls'):
+    for key in ('web_predecessor','retained_predecessors','promotion_intent','promotion_controls',
+                'promotion_serving_anchors'):
         if key in record:
             result[key]=record[key]
+    anchors=_journal_serving_anchors(record,'previous' if observed==record['previous'] else 'current')
+    if anchors is not None:
+        result['previous_serving_anchors']=anchors
+    if _relay_anchor_marker(target) is not None:
+        raise ValueError('cold recovery target retains serving anchors')
     return result
 
 
@@ -6346,9 +6406,16 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
                                   failure_class='PROXY_RELOAD_FAILED')
             journal.update(schema_version=3,resource_record=record['resource_record'],
                            resource_phase='RETIRING',termination_identity=record['termination_identity'])
-            for key in ('web_predecessor','retained_predecessors','promotion_intent','promotion_controls'):
+            for key in ('web_predecessor','retained_predecessors','promotion_intent','promotion_controls',
+                        'promotion_serving_anchors'):
                 if key in record:
                     journal[key]=record[key]
+            anchors=_journal_serving_anchors(record,
+                'previous' if observed==record['previous'] else 'current')
+            if anchors is not None:
+                journal['previous_serving_anchors']=anchors
+            if _relay_anchor_marker(target) is not None:
+                raise ValueError('private relay recovery target retains serving anchors')
         _require_installed_web_transaction(installed,record,resources)
         _store_private_relay_frontend_journal(base,journal)
         if installed is not None:
@@ -6421,7 +6488,10 @@ def render_reviewed_relay_generation(base,control_reviews,web_input=None,*,insta
         raise ValueError('installed Web generation requires exact resource owner')
     if promotion_pair is not None and web_input is None:
         raise ValueError('detached Web promotion requires Web review')
+    anchor_digest=_relay_anchor_digest(control_reviews,serving_anchors)
     if serving_anchors is not None:
+        if web_input is None:
+            raise ValueError('settled relay rendering requires exact Web review')
         from frp_frontend import web_relay_serving_control_reviews
         web_relay_serving_control_reviews(control_reviews,serving_anchors=serving_anchors)
     web=(_web_frontend_review(web_input,control_reviews,promotion_pair=promotion_pair,
@@ -6443,6 +6513,8 @@ def render_reviewed_relay_generation(base,control_reviews,web_input=None,*,insta
     if control_reviews:
         candidate=(_PRIVATE_RELAY_FRONTEND_MARKER+
             _relay_frontend_review_digest(control_reviews).encode('ascii')+b'\n'+candidate)
+    if anchor_digest is not None:
+        candidate=_PRIVATE_RELAY_ANCHOR_MARKER+anchor_digest.encode('ascii')+b'\n'+candidate
     if web is not None:
         candidate=(_PRIVATE_WEB_FRONTEND_MARKER+
             _web_frontend_review_digest(web).encode('ascii')+b'\n'+candidate)
@@ -6455,7 +6527,7 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                                       web_resources=None,predecessor_resources=None,
                                       successor_probe=None,fence_predecessor=None,
                                       promotion_pair=None,commit_promotion=None,
-                                      retiring_control_review=None):
+                                      retiring_control_review=None,serving_anchors=None):
     """Apply a reviewed frontend generation and compensate on failure.
 
     The native lifecycle owns all three adapters, not an HTTP request.
@@ -6500,6 +6572,14 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
         raise ValueError('Web serving promotion requires paired commit owner')
     promotion_pair=deepcopy(promotion_pair)
     render_options={'promotion_pair':promotion_pair} if promoting else {}
+    serving_anchors=deepcopy(serving_anchors)
+    if serving_anchors is not None:
+        _relay_anchor_digest(current,serving_anchors)
+        if predecessor_resources is None or web_input is None:
+            raise ValueError('settled relay transition requires exact prior journal')
+        render_options['serving_anchors']=serving_anchors
+    def same_controls():
+        return web_relay_control_successor_reviews(previous,current,serving_anchors=serving_anchors)
     web=_web_frontend_review(web_input,current,**render_options) if web_input is not None else None
     web_digest=_web_frontend_review_digest(web)
     if web is not None and not callable(web_review_current):
@@ -6513,7 +6593,7 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
             or 'replacement' not in retiring_control_review
             or current!=[r for r in previous if r!=retiring_control_review]
             or len(current)!=len(previous)-1
-            or not web_relay_control_successor_reviews(previous,current)):
+            or not same_controls()):
         raise ValueError('Web control removal requires exact preparation successor')
     if (rolling and (web is None or not native or not callable(fence_predecessor)
                      or not isinstance(successor_probe,NativeWebRouteProof)
@@ -6562,7 +6642,8 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                     or prior_journal['resource_phase']!='ACTIVE'
                     or prior_journal['candidate_sha256']!=expected_sha256
                     or prior_journal['current_reviews']!=previous
-                    or not web_relay_control_successor_reviews(previous,current)
+                    or _journal_serving_anchors(prior_journal,'current')!=serving_anchors
+                    or not same_controls()
                     or prior_journal['resource_record']['digest']!=predecessor_resources.record_digest
                     or getattr(web_resources,'predecessor_digest',None)!=predecessor_resources.record_digest
                     or _web_active_resource_inventory(prior_journal)!={
@@ -6667,13 +6748,18 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
             retained=_web_next_retained_chain(prior_journal,generation)
             if retained:
                 journal['retained_predecessors']=retained
+        if serving_anchors is not None:
+            journal.update(previous_serving_anchors=deepcopy(serving_anchors),
+                           current_serving_anchors=deepcopy(serving_anchors))
         if promoting:
             journal.update(promotion_intent=deepcopy(intent),promotion_controls=deepcopy(current))
+            if serving_anchors is not None:
+                journal['promotion_serving_anchors']=deepcopy(serving_anchors)
             _validate_web_promotion_journal(journal)
         _require_installed_web_transaction(installed,resources=resources,stage=web_resources)
         if (resources is not None and type(generation) in (
                 NativeRelayFrontendGeneration,NativeInstalledRelayFrontendGeneration)
-                and previous and web_relay_control_successor_reviews(previous,current)
+                and previous and same_controls()
                 and web_input['plan'].get('topology',{}).get('idle_timeout_seconds') is not None):
             journal['worker_predecessor']=generation.prepare_worker_overlap(journal,
                 idle_seconds=web_input['plan']['topology']['idle_timeout_seconds'])

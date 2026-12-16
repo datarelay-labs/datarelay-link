@@ -2859,7 +2859,10 @@ class HsiServiceHostnames(unittest.TestCase):
     def test_native_web_control_successor_keeps_serving_lease_during_new_sni_proof(self):
         self._exercise_native_web_successor(control_addition=True)
 
-    def _exercise_native_web_successor(self,*,control_addition):
+    def test_native_settled_anchor_journal_survives_successor_and_recovery(self):
+        self._exercise_native_web_successor(control_addition=True,settled=True)
+
+    def _exercise_native_web_successor(self,*,control_addition,settled=False):
         import base64
         import hashlib
         import signal
@@ -2889,8 +2892,37 @@ class HsiServiceHostnames(unittest.TestCase):
                       "predecessor_attempt":{"attempt_id":"e"*32,"sequence":1},
                       "attempt":{"attempt_id":"f"*32,"sequence":2}}
                 extra=review_for("1"*32,"2"*64,18003,link)
+                anchors=None
+                if settled:
+                    historical=review
+                    review=extra
+                    def material(r):
+                        return dict(csr_sha256="a"*64,agent_certificate_sha256="b"*64,
+                            server_certificate_sha256="c"*64,issued_at=20,control_review=r)
+                    previous_material=material(historical)
+                    current_material=material(review)
+                    intent=dict(schema_version=1,transaction_id="9"*32,predecessor_claim_id="6"*32,
+                        candidate_claim_id="7"*32,prior_sha256="3"*64,candidate_sha256="4"*64,
+                        previous_web_digest="5"*64,current_web_digest="6"*64,
+                        predecessor_material_digest=frp_frontend._web_ingress_digest(previous_material),
+                        candidate_material_digest=frp_frontend._web_ingress_digest(current_material))
+                    commit=dict(schema_version=1,intent_digest=frp_frontend._web_ingress_digest(intent),
+                        boot_id=tls._native_boot_id(),workers=[[100,"10"]])
+                    retirement=dict(claim_id="6"*32,scope_digest=historical["scope_digest"],
+                        material_digest=intent["predecessor_material_digest"],
+                        direct_digest=frp_frontend._web_ingress_digest({}),retired_at=30)
+                    anchor=dict(schema_version=1,predecessor_material=previous_material,
+                        predecessor_retirement=retirement,commit_digest=frp_frontend._web_ingress_digest(commit))
+                    anchor["digest"]=frp_frontend._web_ingress_digest(anchor)
+                    anchors=[dict(created_at=10,replacement=link,runtime_claim={"claim_id":"7"*32,"claimed_at":21},
+                        material_receipt=current_material,promotion_intent=intent,promotion_commit=commit,
+                        promotion_anchor=anchor)]
+                    extra=review_for("3"*32,"4"*64,18004,
+                        {"predecessor_lease_id":review["lease_id"],"predecessor_scope_digest":review["scope_digest"],
+                         "predecessor_attempt":link["attempt"],"attempt":{"attempt_id":"8"*32,"sequence":3}})
+                selection={"serving_anchors":anchors} if settled else {}
                 reviews=[review,extra] if control_addition else [review]
-                if control_addition:
+                if control_addition and not settled:
                     self.assertEqual(frp_frontend.validate_web_relay_control_routes(reviews,
                         public_host="control.example.com",frontend_port=443),
                         {review["control_tls_name"]:18002,extra["control_tls_name"]:18003})
@@ -2967,17 +2999,33 @@ class HsiServiceHostnames(unittest.TestCase):
                         mock.patch("drlink_frpc_supervisor.process_start",side_effect=lambda pid:starts.get(pid,"")), \
                         mock.patch.object(signal,"pidfd_send_signal",create=True) as send:
                     prior=tls._PRIVATE_RELAY_FRONTEND_MARKER+tls._relay_frontend_review_digest([review]).encode()+b"\nprior"
-                    active,port=tls.render_reviewed_relay_generation(root,[review],web)
-                    candidate,_=tls.render_reviewed_relay_generation(root,reviews,successor)
+                    if settled:
+                        prior=tls._PRIVATE_RELAY_ANCHOR_MARKER+tls._relay_anchor_digest([review],anchors).encode()+b"\n"+prior
+                    active,port=tls.render_reviewed_relay_generation(root,[review],web,**selection)
+                    candidate,_=tls.render_reviewed_relay_generation(root,reviews,successor,**selection)
                     path.write_bytes(active)
                     first=stage(web,prior,active)
                     first_record=tls._read_web_resource_record(root)
-                    first_review=tls._web_frontend_review(web,[review])
+                    first_review=tls._web_frontend_review(web,[review],**selection)
                     journal=dict(schema_version=3,previous=encode(prior),candidate=encode(active),
                         previous_sha256=sha(prior),candidate_sha256=sha(active),
                         previous_reviews=[review],current_reviews=[review],previous_web_review=None,
                         current_web_review=first_review,retired_web_reviews=[],resource_record=first_record,
                         resource_phase="ACTIVE",termination_identity=None)
+                    if settled:
+                        journal.update(previous_serving_anchors=deepcopy(anchors),
+                                       current_serving_anchors=deepcopy(anchors))
+                        for side in ("previous","current"):
+                            damaged=deepcopy(journal)
+                            damaged.pop(side+"_serving_anchors")
+                            tls._store_private_relay_frontend_journal(root,damaged)
+                            with self.assertRaises(ValueError):
+                                tls._read_private_relay_frontend_journal(root)
+                        damaged=deepcopy(journal)
+                        damaged["current_serving_anchors"][0]["promotion_commit"]["workers"]=[[101,"11"]]
+                        tls._store_private_relay_frontend_journal(root,damaged)
+                        with self.assertRaises(ValueError):
+                            tls._read_private_relay_frontend_journal(root)
                     tls._store_private_relay_frontend_journal(root,journal)
                     generation.verified_generation=(sha(active),frozenset({old}))
                     generation.verified_web_review=first_review
@@ -3031,7 +3079,10 @@ class HsiServiceHostnames(unittest.TestCase):
                         review_current=lambda:reviews,reload_exact=generation.reload_exact,
                         verify_exact=generation.verify_exact,reviewed_web_ingress=successor,
                         web_review_current=lambda:deepcopy(successor),web_resources=second,
-                        predecessor_resources=first,successor_probe=probe,fence_predecessor=fence)
+                        predecessor_resources=first,successor_probe=probe,fence_predecessor=fence,**selection)
+                    if settled:
+                        with self.assertRaises(ValueError):
+                            tls.transition_private_relay_frontend(root,**{**args,"serving_anchors":None})
                     if fail:
                         with self.assertRaisesRegex(tls.McpTlsError,"paired quarantine required"):
                             tls.transition_private_relay_frontend(root,**args)
@@ -3045,6 +3096,23 @@ class HsiServiceHostnames(unittest.TestCase):
                     record=tls._read_private_relay_frontend_journal(root)
                     self.assertEqual(record["resource_phase"],"APPLYING" if fail else "ACTIVE")
                     self.assertEqual(record["current_reviews"],reviews)
+                    if settled:
+                        self.assertEqual(record["previous_serving_anchors"],anchors)
+                        self.assertEqual(record["current_serving_anchors"],anchors)
+                        self.assertEqual(tls._relay_anchor_marker(candidate),tls._relay_anchor_digest(reviews,anchors))
+                        # A clean recovery target must not carry a live
+                        # serving marker; observed-side proof remains exact.
+                        target=b"clean fixture"
+                        retiring=tls._plan_installed_reboot_web_retirement(candidate,target,record,
+                            record["resource_record"])
+                        self.assertEqual(retiring["previous_serving_anchors"],anchors)
+                        self.assertNotIn("current_serving_anchors",retiring)
+                        tls._store_private_relay_frontend_journal(root,retiring)
+                        self.assertEqual(tls._read_private_relay_frontend_journal(root)["resource_phase"],"RETIRING")
+                        restored=dict(record)
+                        restored["previous"]=encode(record["previous"])
+                        restored["candidate"]=encode(record["candidate"])
+                        tls._store_private_relay_frontend_journal(root,restored)
                     self.assertEqual(record["current_web_review"]["routes"],first_review["routes"])
                     self.assertEqual(record["web_predecessor"]["resource_record"],first_record)
                     self.assertEqual(tls._read_web_resource_inventory(root),pair)
