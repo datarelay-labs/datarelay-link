@@ -1042,11 +1042,26 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform=="linux","native generation successor staging")
     def test_shared_web_successor_stages_and_discards_without_displacing_active_scheduler(self):
+        self._exercise_shared_web_successor(rollover=False)
+
+    @unittest.skipUnless(sys.platform=="linux","native generation successor drain")
+    def test_shared_web_successor_drains_only_policy_admitted_connections(self):
+        self._exercise_shared_web_successor(rollover=True)
+
+    @unittest.skipUnless(sys.platform=="linux","native predecessor deadline")
+    def test_shared_web_successor_drain_deadline_closes_old_connections(self):
+        self._exercise_shared_web_successor(rollover=True,expire=True)
+
+    def _exercise_shared_web_successor(self,*,rollover,expire=False):
         import base64
         import hashlib
         import pwd
         import socket
+        import signal
         import threading
+        from drlink_frpc_supervisor import process_start
+        import frp_egress_runtime as runtime
+        import time
         from copy import deepcopy
         from unittest import mock
         import drlink_mcp_tls as tls
@@ -1092,7 +1107,13 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
         generation.path=path
         generation._initialize_generation_state(mock.Mock(spec=tls.NativeRelayRouteProof),1)
         generation.verify_routes.management_contract=mock.Mock(source_address="10.0.0.1")
-        generation._workers=lambda:{(111,"10")}
+        old_worker=(os.getpid(),process_start(os.getpid()))
+        next_worker=(os.getpid()+1000000,"20")
+        cohort={old_worker}
+        titles={old_worker:b"nginx: worker process",next_worker:b"nginx: worker process"}
+        generation._workers=lambda:set(cohort)
+        generation._master_current=lambda:True
+        generation._worker_title=lambda worker:titles.get(worker)
         generation.verify_exact=mock.Mock(return_value=True)
         generation.reload_exact=mock.Mock()
         owner=object.__new__(self.plugin.SharedRelayFrontendOwner)
@@ -1107,6 +1128,7 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
                 mock.patch.object(frontend,"_web_relay_scope_ports",return_value=[18001]), \
                 mock.patch("frp_server_config.load_config",return_value=cfg), \
                 mock.patch.object(tls,"_render_current_frontend_config",return_value=("candidate",443)), \
+                mock.patch.object(tls,"_validate_frontend_candidate"), \
                 mock.patch.object(tls,"_assert_local_web_destinations"):
             active=frontend.NativeWebIngressResources(supervisor._plane,plan,workspace=workspace,
                 relay_bindings=bindings,directory=directory,worker_uid=os.geteuid(),http_port=18480,
@@ -1137,6 +1159,160 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
             scheduler=self.plugin.SharedRelayIngressScheduler(supervisor,peer,{
                 "pub":{"lease_id":lease_id,"route":lease_route,"mode":"HTTP"}},capacity=2)
             supervisor._ingress=scheduler
+            if rollover:
+                # Exercise canonical post-admission path with controlled
+                # callback decision and transport, not a mock of the drain.
+                generation.pidfd=42
+                generation.reload_exact=tls.NativeRelayFrontendGeneration.reload_exact.__get__(generation)
+                generation.verify_exact=tls.NativeRelayFrontendGeneration.verify_exact.__get__(generation)
+                generation._source_boundary_current=mock.Mock(return_value=True)
+                entered=threading.Event()
+                pending=threading.Event()
+                allow_pending=threading.Event()
+                connections=[]
+                authorized_callbacks=[]
+                lock=threading.Lock()
+                def prove(expected,deadline=None):
+                    probe=generation.web_probe
+                    if probe is not None:
+                        generation.verified_web_peer=probe.peer
+                        generation.web_probe=None
+                    return True
+                generation._verify_route_behavior=prove
+                def reload(fd,sig):
+                    cohort.add(next_worker)
+                    titles[old_worker]=b"nginx: worker process is shutting down"
+                def ingress_relay(*args,**kwargs):
+                    conn,receipt=kwargs["accepted"]
+                    with lock:
+                        idx=len(connections)
+                        connections.append(conn)
+                    bindings=mock.Mock()
+                    if idx==1:
+                        def wait(*_):
+                            pending.set()
+                            allow_pending.wait(5)
+                            return True
+                        bindings.wait_admission.side_effect=wait
+                    else:
+                        bindings.wait_admission.return_value=True
+                    return supervisor._relay_admitted_ingress(supervisor._lanes[lease_id],bindings,
+                        ("key",conn,mock.Mock()),scheduler=kwargs["scheduler"],listener=kwargs["listener"],
+                        proxy_name="proxy",frontend_peer=kwargs["frontend_peer"])
+                def transport(ingress,upstream,*,authorize_fn,idle_timeout):
+                    authorized_callbacks.append(authorize_fn)
+                    entered.set()
+                    while authorize_fn():
+                        chunk=ingress.recv(1)
+                        if not chunk:
+                            break
+                        if authorize_fn():
+                            ingress.sendall(b"y")
+                    return "fixture"
+                supervisor.relay_frontend_ingress=mock.Mock(side_effect=ingress_relay)
+                # Original accepted socket uses actual SO_PEERCRED. The
+                # candidate's worker identity is simulated by the HUP fixture.
+                starts={old_worker[0]:old_worker[1],next_worker[0]:next_worker[1]}
+                with mock.patch("drlink_frpc_supervisor.process_start",side_effect=lambda pid:starts.get(pid,"")), \
+                        mock.patch.object(signal,"pidfd_send_signal",side_effect=reload,create=True), \
+                        mock.patch.object(runtime,"relay_bidirectional",side_effect=transport):
+                    scheduler.start()
+                    replacement=None
+                    try:
+                        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as first, \
+                                socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as unadmitted:
+                            first.settimeout(5)
+                            unadmitted.settimeout(5)
+                            first.connect(peer.listeners["pub"][1])
+                            self.assertTrue(entered.wait(5))
+                            unadmitted.connect(peer.listeners["pub"][1])
+                            self.assertTrue(pending.wait(5))
+                            owner.stage_web_successor(http_port=18480)
+                            successor=owner._web_successor["resources"]
+                            new_peer=owner._web_successor["peer"]
+                            # For new connections only, simulate the next
+                            # worker's receipt rather than spawn another nginx.
+                            new_peer.accept=lambda l,r:(l.accept()[0],(next_worker[0],new_peer.uid,next_worker[1]))
+                            result=owner.apply_staged_web_successor()
+                            replacement=supervisor._ingress
+                            self.assertEqual(result["state"],"SCHEDULED")
+                            self.assertIs(supervisor._draining_ingress,scheduler)
+                            self.assertIsNot(replacement,scheduler)
+                            self.assertTrue(scheduler.draining())
+                            self.assertFalse(scheduler.lease_admission_current(lease_id))
+                            self.assertTrue(replacement.lease_admission_current(lease_id))
+                            self.assertTrue(authorized_callbacks[0]())
+                            self.assertFalse(scheduler.draining_connection_current(
+                                connections[0],lease_id,peer.listeners["pub"][0],"wrong-proxy",peer))
+                            self.assertFalse(scheduler.draining_connection_current(
+                                connections[0],lease_id,peer.listeners["pub"][0],"proxy",new_peer))
+                            self.assertFalse(scheduler.draining_connection_current(
+                                connections[1],lease_id,peer.listeners["pub"][0],"proxy",peer))
+                            self.assertFalse(scheduler.pin_admitted(connections[1],lease_id,
+                                peer.listeners["pub"][0],"proxy",peer))
+                            self.assertEqual(unadmitted.recv(1),b"")
+                            # Both accepted FDs occupy the aggregate cap;
+                            # a successor cannot exceed it.
+                            with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as full:
+                                full.settimeout(5)
+                                full.connect(new_peer.listeners["pub"][1])
+                                self.assertEqual(full.recv(1),b"")
+                            allow_pending.set()
+                            deadline=time.monotonic()+5
+                            while scheduler.active_count()!=1 and time.monotonic()<deadline:
+                                time.sleep(.01)
+                            self.assertEqual(scheduler.active_count(),1)
+                            first.sendall(b"x")
+                            self.assertEqual(first.recv(1),b"y")
+                            with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as new_client:
+                                new_client.settimeout(5)
+                                new_client.connect(new_peer.listeners["pub"][1])
+                                new_client.sendall(b"x")
+                                self.assertEqual(new_client.recv(1),b"y")
+                                self.assertEqual(scheduler.active_count()+replacement.active_count(),2)
+                                self.assertFalse(owner.reap_web_predecessor())
+                                # The old pin cannot bypass live lease authority.
+                                supervisor._authority_current.return_value=False
+                                self.assertFalse(authorized_callbacks[0]())
+                                supervisor._authority_current.return_value=True
+                                if expire:
+                                    deadline_ns=scheduler._drain_receipt["deadline_ns"]
+                                    with mock.patch.object(tls.time,"monotonic_ns",return_value=deadline_ns):
+                                        self.assertFalse(authorized_callbacks[0]())
+                                        self.assertEqual(first.recv(1),b"")
+                                    # A live predecessor past its deadline
+                                    # may also invalidate current admission.
+                                    # No release or uninterrupted-service
+                                    # assertion is valid in that condition.
+                                    self.assertEqual(len(tls._read_web_resource_inventory(root)),2)
+                                    return
+                                else:
+                                    # Exact lease fence interrupts the old socket.
+                                    self.assertTrue(scheduler.fence_lease(lease_id))
+                                    self.assertEqual(first.recv(1),b"")
+                                self.assertFalse(authorized_callbacks[0]())
+                                deadline=time.monotonic()+5
+                                while not scheduler.reaped() and time.monotonic()<deadline:
+                                    time.sleep(.01)
+                                self.assertTrue(scheduler.reaped())
+                                self.assertFalse(owner.reap_web_predecessor())
+                                cohort.remove(old_worker)
+                                starts[old_worker[0]]="reused"
+                                self.assertTrue(owner.reap_web_predecessor())
+                                self.assertIsNone(supervisor._draining_ingress)
+                                self.assertTrue(scheduler.paths_absent())
+                                self.assertEqual(len(tls._read_web_resource_inventory(root)),1)
+                                self.assertIs(supervisor._web_resources,successor)
+                                new_client.sendall(b"x")
+                                self.assertEqual(new_client.recv(1),b"y")
+                    finally:
+                        allow_pending.set()
+                        scheduler.retire()
+                        scheduler._thread.join(5)
+                        if replacement is not None:
+                            replacement.retire()
+                            replacement._thread.join(5)
+                return
             entered=threading.Event()
             def relay(*args,**kwargs):
                 connection,_=kwargs["accepted"]
@@ -1193,6 +1369,9 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
             finally:
                 scheduler.retire()
                 scheduler._thread.join(5)
+            deadline=time.monotonic()+5
+            while not scheduler.reaped() and time.monotonic()<deadline:
+                time.sleep(.01)
             self.assertTrue(scheduler.reaped())
 
     def test_installed_qualification_stage_waits_for_complete_reviewed_lane_set(self):

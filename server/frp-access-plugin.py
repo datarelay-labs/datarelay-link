@@ -800,6 +800,7 @@ class PrivateWebRelaySupervisor:
         self._lanes={}
         self._lock=threading.RLock()
         self._ingress=None
+        self._draining_ingress=None
         self._direct_ingress={}
 
     def _authority_current(self,lane):
@@ -983,14 +984,10 @@ class PrivateWebRelaySupervisor:
                 raise ValueError("private relay runtime not owned by this supervisor")
             lane["stopping"].set()
             lane["fence"].retire()
-            ingress=getattr(self,"_ingress",None)
-            if ingress is not None and ingress.owns_lease(lease_id):
-                # Fence exact lease connections before child shutdown.
-                # The current frontend journal is still atomic, so retain
-                # its existing full-generation retirement until handover
-                # can prove independent resource ownership.
-                ingress.fence_lease(lease_id)
-                ingress.retire()
+            for ingress in (getattr(self,"_ingress",None),getattr(self,"_draining_ingress",None)):
+                if ingress is not None and ingress.owns_lease(lease_id):
+                    ingress.fence_lease(lease_id)
+                    ingress.retire()
             for (owned_lease,_),owner in getattr(self,"_direct_ingress",{}).items():
                 if owned_lease==lease_id:
                     owner.retire()
@@ -1091,10 +1088,10 @@ class PrivateWebRelaySupervisor:
                 return False
             else:
                 return False
-        scheduler=getattr(self,"_ingress",None)
-        if scheduler is not None and scheduler.owns_lease(lease["lease_id"]):
-            if not scheduler.reaped() or not scheduler.paths_absent():
-                return False
+        for scheduler in (getattr(self,"_ingress",None),getattr(self,"_draining_ingress",None)):
+            if scheduler is not None and scheduler.owns_lease(lease["lease_id"]):
+                if not scheduler.reaped() or not scheduler.paths_absent():
+                    return False
         return all(owner.absent() for key,owner in self._direct_ingress.items()
                    if key[0]==lease["lease_id"])
 
@@ -1117,10 +1114,10 @@ class PrivateWebRelaySupervisor:
             if (getattr(self,"_web_resources",None) is not None
                     or bool(tls._read_web_resource_inventory(Path(self._plane.root).resolve()))):
                 raise ValueError("shared web generation resource retirement unconfirmed")
-            ingress=getattr(self,"_ingress",None)
-            if (ingress is not None and ingress.owns_lease(lease_id)
-                    and (not ingress.reaped() or not ingress.paths_absent())):
-                raise ValueError("private relay ingress workers or listeners remain owned")
+            for ingress in (getattr(self,"_ingress",None),getattr(self,"_draining_ingress",None)):
+                if (ingress is not None and ingress.owns_lease(lease_id)
+                        and (not ingress.reaped() or not ingress.paths_absent())):
+                    raise ValueError("private relay ingress workers or listeners remain owned")
             if (lane is None or not lane["stopping"].is_set()
                     or lane["lease"]["phase"]!="RETIRING"
                     or lane["server"] is not None or lane["directory"] is not None
@@ -1328,6 +1325,7 @@ class PrivateWebRelaySupervisor:
                     or frontend_peer.generation.base!=Path(self._plane.root).resolve()
                     or not self._authority_current(lane)
                     or self._ingress is not scheduler or scheduler.peer is not frontend_peer
+                    or scheduler.draining()
                     or not scheduler.connection_current(accepted[0],lease_id,listener,proxy_name)):
                 raise ValueError("isolated frontend ingress authority unavailable")
             plane,error,_=self._cache.open_isolated()
@@ -1364,14 +1362,36 @@ class PrivateWebRelaySupervisor:
         try:
             if not bindings.wait_admission(key,ingress,upstream):
                 return {"state":"DENIED","activation":"NOT_ACTIVE"}
-            # Reuse the existing bounded transport (native implementation
-            # when selected); not the Egress policy evaluator. The canonical
-            # Remote Access decision was made above by the native callback.
+            # Canonical callback admission is required before pinning. A
+            # successor cannot inherit a pending or arbitrary connection.
+            lease_id=lane["lease"]["lease_id"]
+            web=isinstance(frontend_peer,frontend.NativeWebIngressFrontendPeer)
+            if tls_origin is not None:
+                options=({'installed_peer':frontend_peer}
+                         if Path(self._plane.root).resolve()==Path('/') else {})
+                context,hostname=frontend.native_origin_tls_context(self._plane.root,tls_origin,**options)
+            if web and not scheduler.pin_admitted(ingress,lease_id,listener,proxy_name,frontend_peer):
+                return {"state":"DENIED","activation":"NOT_ACTIVE"}
             def authorized():
-                return (self._authority_current(lane)
-                        and getattr(self,"_ingress",None) is scheduler
-                        and scheduler.connection_current(ingress,lane["lease"]["lease_id"],listener,proxy_name) and
-                        (frontend_peer is None or (
+                if not self._authority_current(lane):
+                    return False
+                if web:
+                    try:
+                        if (getattr(self,"_ingress",None) is scheduler and not scheduler.draining()
+                                and scheduler.connection_current(ingress,lease_id,listener,proxy_name)
+                                and frontend_peer.current()):
+                            return True
+                    except (OSError,ValueError,KeyError,TypeError):
+                        pass
+                    # A proof may race the one-way admission fence. Retry
+                    # only against the explicitly retained predecessor.
+                    return (getattr(self,"_draining_ingress",None) is scheduler
+                            and scheduler.draining()
+                            and scheduler.draining_connection_current(
+                                ingress,lease_id,listener,proxy_name,frontend_peer))
+                return (getattr(self,"_ingress",None) is scheduler
+                        and scheduler.connection_current(ingress,lease_id,listener,proxy_name)
+                        and (frontend_peer is None or (
                             frontend_peer.current(frontend_peer.route)
                             if isinstance(frontend_peer,frontend.NativeDirectIngressListener)
                             else frontend_peer.current())))
@@ -1379,9 +1399,6 @@ class PrivateWebRelaySupervisor:
                 return {"state":"DENIED","activation":"NOT_ACTIVE"}
             timeout=idle_timeout if idle_timeout is not None else frontend.DEFAULT_REMOTE_SERVICE_IDLE_TIMEOUT_SECONDS
             if tls_origin is not None:
-                options=({'installed_peer':frontend_peer}
-                         if Path(self._plane.root).resolve()==Path('/') else {})
-                context,hostname=frontend.native_origin_tls_context(self._plane.root,tls_origin,**options)
                 outcome=frontend.relay_verified_https_origin(ingress,upstream,
                     context=context,hostname=hostname,authorize_fn=authorized,idle_timeout=timeout)
             else:
@@ -1670,6 +1687,15 @@ class SharedRelayIngressScheduler:
         # A fenced lease cannot acquire a new connection on this scheduler;
         # its recorded listeners remain owned until the generation retires.
         self._active={}
+        self._receipts={}
+        self._admitted=set()
+        self._drain_receipt=None
+        self._drain_resource=None
+        self._predecessor=getattr(supervisor,"_draining_ingress",None)
+        if self._predecessor is not None and (not self._predecessor.draining()
+                or self._predecessor is self or direct or peer is None
+                or self._predecessor._capacity!=capacity):
+            raise ValueError("invalid successor scheduler capacity authority")
         self._fenced_leases=set()
         self._capacity=capacity
         self._closed=False
@@ -1742,6 +1768,7 @@ class SharedRelayIngressScheduler:
     def lease_admission_current(self,lease_id):
         with self._lock:
             return (not self._stop.is_set() and not self._failed
+                    and self._drain_receipt is None
                     and lease_id not in self._fenced_leases and self.owns_lease(lease_id))
 
     def connection_current(self,conn,lease_id,listener,proxy_name):
@@ -1756,6 +1783,132 @@ class SharedRelayIngressScheduler:
             return any(item["lease_id"]==lease_id and item["route"]["proxy_name"]==proxy_name
                        and self._web_listeners[rid][0] is listener
                        for rid,item in self.routes.items())
+
+    def _forget_connection(self,conn):
+        # Caller holds scheduler lock.
+        self._active.pop(conn,None)
+        self._receipts.pop(conn,None)
+        self._admitted.discard(conn)
+
+    def active_count(self):
+        with self._lock:
+            return len(self._active)
+
+    def draining(self):
+        return self._drain_receipt is not None
+
+    def pin_admitted(self,conn,lease_id,listener,proxy_name,peer):
+        """Pin the accepted receipt only after the existing callback decision."""
+        if peer is not self.peer or not peer.current():
+            return False
+        with self._lock:
+            if (self._drain_receipt is not None or self._stop.is_set() or self._failed
+                    or lease_id in self._fenced_leases
+                    or self._active.get(conn)!=(lease_id,listener,proxy_name)
+                    or conn not in self._receipts):
+                return False
+            self._admitted.add(conn)
+            return True
+
+    def begin_drain(self,receipt,resources):
+        """Freeze accepts and all non-admitted sockets before native HUP."""
+        import socket
+        import drlink_mcp_tls as tls
+        from copy import deepcopy
+        if (self.direct or self.peer is not resources.peer or not resources.transferred
+                or self.supervisor._ingress is not self
+                or getattr(self.supervisor,"_draining_ingress",None) is not self):
+            return False
+        journal=tls._read_private_relay_frontend_journal(self.peer.generation.base)
+        if (journal is None or journal["resource_phase"]!="APPLYING"
+                or journal.get("worker_predecessor")!=receipt
+                or journal["web_predecessor"]["resource_record"]["digest"]!=resources.record_digest
+                or receipt["prior_sha256"]!=self.peer.digest):
+            return False
+        with self._lock:
+            if self._stop.is_set() or self._failed or self._drain_receipt is not None:
+                return False
+            self._drain_resource=resources
+            self._drain_receipt=deepcopy(receipt)
+            for conn in self._active:
+                if conn not in self._admitted:
+                    try:
+                        conn.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+        return True
+
+    def _drain_authority(self):
+        import drlink_mcp_tls as tls
+        import time
+        try:
+            receipt=self._drain_receipt
+            resources=self._drain_resource
+            generation=self.peer.generation
+            journal=tls._read_private_relay_frontend_journal(generation.base)
+            if (receipt is None or resources is None or self._stop.is_set() or self._failed
+                    or self.supervisor._draining_ingress is not self
+                    or time.monotonic_ns()>=receipt["deadline_ns"]
+                    or receipt["boot_id"]!=tls._native_boot_id()
+                    or not generation._master_current()
+                    or journal is None or journal["resource_phase"] not in ("APPLYING","ACTIVE")
+                    or journal.get("worker_predecessor")!=receipt
+                    or journal["web_predecessor"]["reaped"]
+                    or journal["web_predecessor"]["resource_record"]["digest"]!=resources.record_digest
+                    or generation.path.read_bytes() not in (
+                        (journal["candidate"],) if journal["resource_phase"]=="ACTIVE"
+                        else (journal["previous"],journal["candidate"]))):
+                return False
+            if journal["resource_phase"]=="ACTIVE":
+                workers=generation._admission_workers()
+                if (not workers or generation.reload_pending
+                        or generation.verified_generation!=(journal["candidate_sha256"],frozenset(workers))
+                        or generation.verified_web_review!=journal["current_web_review"]
+                        or generation.verified_web_peer is None
+                        or generation.verified_web_peer.digest!=journal["candidate_sha256"]):
+                    return False
+            resources.assert_record_current()
+            return resources._directory_current() and resources._material_current()
+        except (OSError,ValueError,KeyError,TypeError,AttributeError,tls.McpTlsError):
+            return False
+
+    def draining_connection_current(self,conn,lease_id,listener,proxy_name,peer):
+        """No new policy admission: revalidate only the frozen accepted peer."""
+        import socket
+        import struct
+        from drlink_frpc_supervisor import process_start
+        if peer is not self.peer or not self._drain_authority():
+            return False
+        with self._lock:
+            if (lease_id in self._fenced_leases or conn not in self._admitted
+                    or self._active.get(conn)!=(lease_id,listener,proxy_name)):
+                return False
+            original=self._receipts.get(conn)
+        try:
+            route=next(item["route"] for item in self.routes.values()
+                       if item["lease_id"]==lease_id and item["route"]["proxy_name"]==proxy_name)
+            pid,uid,_=struct.unpack("3i",conn.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
+            start=process_start(pid)
+            return (original==(pid,uid,start) and uid==peer.uid and bool(start)
+                    and [pid,start] in self._drain_receipt["workers"]
+                    and (pid,start) in peer.generation._workers()
+                    and peer.generation._worker_title((pid,start)) in (
+                        b"nginx: worker process",b"nginx: worker process is shutting down")
+                    and conn.family==socket.AF_UNIX
+                    and conn.getsockname()==peer.listeners[route["publication_id"]][1]
+                    and peer._route_listener_current(route,listener)
+                    and self._drain_authority()
+                    and self.connection_current(conn,lease_id,listener,proxy_name))
+        except (OSError,ValueError,KeyError,TypeError,StopIteration):
+            return False
+
+    def _drain_wait(self):
+        # No accept loop runs while draining. Keep listener ownership until
+        # all admitted sockets close, or the exact bounded receipt expires.
+        while not self._stop.is_set() and self.active_count():
+            if not self._drain_authority():
+                break
+            self._stop.wait(0.05)
 
     def fence_lease(self,lease_id):
         """Reject new traffic and interrupt only this lease's accepted sockets.
@@ -1786,7 +1939,7 @@ class SharedRelayIngressScheduler:
                 and all(owner.current(owner.route) for owner in self.direct.values()))
 
     def current(self):
-        return (not self._stop.is_set() and not self._failed
+        return (not self._stop.is_set() and not self._failed and not self.draining()
                 and self._thread.is_alive() and self._authority_current())
 
     def _dispatch(self):
@@ -1798,10 +1951,15 @@ class SharedRelayIngressScheduler:
                 for key,owner in self.direct.items():
                     selector.register(owner.listener,selectors.EVENT_READ,("direct",key))
                 while not self._stop.is_set():
+                    if self.draining():
+                        self._drain_wait()
+                        break
                     if not self._authority_current():
+                        if self.draining():
+                            continue
                         break
                     for key,_ in selector.select(timeout=0.1):
-                        if self._stop.is_set():
+                        if self._stop.is_set() or self.draining():
                             break
                         kind,route_key=key.data
                         owner=self.direct[route_key] if kind=="direct" else None
@@ -1824,19 +1982,22 @@ class SharedRelayIngressScheduler:
                         try:
                             conn.settimeout(3)
                             with self._lock:
-                                if (self._stop.is_set() or item["lease_id"] in self._fenced_leases
-                                        or len(self._active)>=self._capacity):
+                                if (self._stop.is_set() or self._drain_receipt is not None
+                                        or item["lease_id"] in self._fenced_leases
+                                        or len(self._active)+(self._predecessor.active_count()
+                                            if self._predecessor is not None else 0)>=self._capacity):
                                     conn.close()
                                     continue
                                 self._active[conn]=(item["lease_id"],listener,item["route"]["proxy_name"])
+                                self._receipts[conn]=receipt
                             if not self._pool.submit(lambda c=conn,r=receipt,l=listener,i=item:
                                                      self._serve(c,r,l,i)):
                                 with self._lock:
-                                    self._active.pop(conn,None)
+                                    self._forget_connection(conn)
                                 conn.close()
                         except BaseException:
                             with self._lock:
-                                self._active.pop(conn,None)
+                                self._forget_connection(conn)
                             conn.close()
                             raise
         except Exception as exc:
@@ -1868,7 +2029,7 @@ class SharedRelayIngressScheduler:
         finally:
             conn.close()
             with self._lock:
-                self._active.pop(conn,None)
+                self._forget_connection(conn)
 
     def retire(self):
         import socket
@@ -1935,6 +2096,7 @@ class SharedRelayFrontendOwner:
         self.blocked=False
         self._web_stage=None
         self._web_successor=None
+        self._web_predecessor=None
         with supervisor._lock:
             raw=generation.path.read_bytes()
             if (tls._relay_frontend_marker(raw) is not None
@@ -2146,7 +2308,10 @@ class SharedRelayFrontendOwner:
                     return self.retire_web_generation()
                 try:
                     if scheduler is not None:
-                        return self.recheck_web_ingress()
+                        result=self.recheck_web_ingress()
+                        if getattr(self,"_web_predecessor",None) is not None:
+                            result["predecessor"]="REAPED" if self.reap_web_predecessor() else "DRAINING"
+                        return result
                     stage["resources"].review(self.supervisor._plane)
                     if self.generation.web_probe is None:
                         raise ValueError("staged Web generation proof unavailable")
@@ -2252,6 +2417,8 @@ class SharedRelayFrontendOwner:
             active=self._web_stage
             scheduler=getattr(self.supervisor,"_ingress",None)
             if (self.blocked or getattr(self,"_web_successor",None) is not None
+                    or getattr(self,"_web_predecessor",None) is not None
+                    or getattr(self.supervisor,"_draining_ingress",None) is not None
                     or self.generation.web_probe is not None):
                 raise ValueError("shared web staging unavailable")
             raw=self.generation.path.read_bytes()
@@ -2480,6 +2647,81 @@ class SharedRelayFrontendOwner:
                     self.supervisor._web_resources=None
                 raise
 
+    def apply_staged_web_successor(self):
+        """Internal same-scope rollover, no new public management operation."""
+        import drlink_mcp_tls as tls
+        supervisor=self.supervisor
+        with supervisor._lock:
+            old=self._web_stage
+            stage=getattr(self,"_web_successor",None)
+            prior=getattr(supervisor,"_ingress",None)
+            if (self.blocked or old is None or stage is None or prior is None
+                    or getattr(self,"_web_predecessor",None) is not None
+                    or getattr(supervisor,"_draining_ingress",None) is not None
+                    or prior.peer is not old["peer"] or prior.direct or not prior.current()
+                    or stage.get("probe") is None):
+                raise ValueError("shared Web successor unavailable")
+            resources=stage["resources"]
+            def review():
+                if supervisor.shared_control_reviews()!=self.reviews:
+                    raise ValueError("shared Web successor lease review changed")
+                return resources.review(supervisor._plane)
+            def fence(receipt):
+                # Retain exact predecessor before freezing old accepts.
+                self._web_predecessor=old
+                supervisor._draining_ingress=prior
+                return prior.begin_drain(receipt,old["resources"])
+            try:
+                result=tls.transition_private_relay_frontend(self.generation.base,
+                    expected_sha256=self.sha256,previous_reviews=self.reviews,
+                    current_reviews=self.reviews,review_current=supervisor.shared_control_reviews,
+                    reload_exact=self.generation.reload_exact,verify_exact=self.generation.verify_exact,
+                    reviewed_web_ingress=review(),web_review_current=review,web_resources=resources,
+                    predecessor_resources=old["resources"],successor_probe=stage["probe"],
+                    fence_predecessor=fence)
+                if (result["config_sha256"]!=stage["candidate_sha256"]
+                        or supervisor._draining_ingress is not prior or not prior.draining()):
+                    raise ValueError("shared Web successor receipt mismatch")
+                # The old scheduler owns its accepted connections and FDs.
+                # Only the new scheduler can admit after the committed ACTIVE.
+                self._web_stage=stage
+                self._web_successor=None
+                self.sha256=result["config_sha256"]
+                supervisor._web_resources=resources
+                supervisor._ingress=None
+                scheduled=self.start_ingress(stage["peer"],capacity=prior._capacity)
+                return {**scheduled,"config_sha256":self.sha256,
+                        "web_review_digest":result["web_review_digest"],"predecessor":"DRAINING"}
+            except BaseException:
+                self.blocked=True
+                self.retire_ingress()
+                raise
+
+    def reap_web_predecessor(self):
+        """Only the exact drained scheduler and native proof release resources."""
+        import drlink_mcp_tls as tls
+        with self.supervisor._lock:
+            stage=getattr(self,"_web_predecessor",None)
+            scheduler=getattr(self.supervisor,"_draining_ingress",None)
+            current=getattr(self.supervisor,"_ingress",None)
+            if (self.blocked or stage is None or scheduler is None or current is None
+                    or scheduler.peer is not stage["peer"] or current is scheduler
+                    or current._predecessor is not scheduler or not current.current()):
+                raise ValueError("shared Web predecessor ownership unavailable")
+            if not scheduler.reaped():
+                return False
+            if not tls.reap_web_generation_predecessor(self.generation,stage["resources"]):
+                return False
+            if not scheduler.paths_absent():
+                raise ValueError("shared Web predecessor paths remain")
+            # Keep the cap reference until the exact old scheduler has
+            # drained; then release history from memory.
+            with current._lock:
+                current._predecessor=None
+            self.supervisor._draining_ingress=None
+            self._web_predecessor=None
+            return True
+
     def recheck_web_ingress(self):
         """Recheck authority without accepting on scheduler-owned listeners."""
         import drlink_mcp_tls as tls
@@ -2525,7 +2767,8 @@ class SharedRelayFrontendOwner:
             if stage is None:
                 raise ValueError("shared web generation owner missing")
             scheduler=self.retire_ingress()
-            if scheduler is not None and not scheduler.reaped():
+            predecessor=getattr(self.supervisor,"_draining_ingress",None)
+            if any(item is not None and not item.reaped() for item in (scheduler,predecessor)):
                 return {"state":"DRAINING","activation":"NOT_ACTIVE"}
             if not stage["resources"].transferred:
                 stage["resources"].close_untransferred()
@@ -2549,12 +2792,14 @@ class SharedRelayFrontendOwner:
                 verify_exact=self.generation.verify_exact,retained_reviews=reviews)
             if (tls._read_web_resource_record(self.generation.base) is not None
                     or tls._read_private_relay_frontend_journal(self.generation.base) is not None
-                    or scheduler is not None and not scheduler.paths_absent()):
+                    or any(item is not None and not item.paths_absent() for item in (scheduler,predecessor))):
                 raise ValueError("shared web retirement remains unconfirmed")
             self.supervisor._ingress=None
+            self.supervisor._draining_ingress=None
             self.supervisor._web_resources=None
             self._web_stage=None
             self._web_successor=None
+            self._web_predecessor=None
             self.sha256=result.get("config_sha256",self.sha256)
             self.reviews=[]
             # A verified empty frontend can serve future reviewed reservations.
@@ -2674,8 +2919,9 @@ class SharedRelayFrontendOwner:
         """Nonblocking fence; port release still requires independent absence."""
         with self.supervisor._lock:
             scheduler=getattr(self.supervisor,"_ingress",None)
-            if scheduler is not None:
-                scheduler.retire()
+            for item in (scheduler,getattr(self.supervisor,"_draining_ingress",None)):
+                if item is not None:
+                    item.retire()
             return scheduler
 
     def reap_ingress(self,*,absence):
@@ -2689,6 +2935,8 @@ class SharedRelayFrontendOwner:
             raise ValueError("shared ingress absence proof required")
         with self.supervisor._lock:
             scheduler=getattr(self.supervisor,"_ingress",None)
+            if getattr(self.supervisor,"_draining_ingress",None) is not None:
+                raise ValueError("paired Web ingress requires generation retirement")
             if scheduler is None:
                 return False
             if scheduler.peer is None:
