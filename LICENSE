@@ -1,16 +1,14 @@
-Data Relay Source Available License 1.0
+Data Relay Source Available License 1.1
 
 Copyright (c) 2026 Data Relay Labs.
 All rights reserved except as expressly granted by this License.
 
 IMPORTANT: THIS IS A SOURCE-AVAILABLE LICENSE, NOT AN OPEN-SOURCE LICENSE.
 
-This License is intended to allow free personal use, research, evaluation,
-internal commercial use, internal modification, and customer-owned deployment,
-while prohibiting productization, resale, OEM/embedding, white-labeling,
-commercial redistribution, competitive products, and SaaS/MSP offerings of the
-Software's functionality unless Data Relay Labs grants a separate written
-commercial license.
+This License permits free personal, non-commercial use. Business,
+organizational and commercial use, including internal operations and
+customer-owned deployments, requires a separate written commercial license
+from Data Relay Labs.
 
 1. DEFINITIONS
 
@@ -54,46 +52,23 @@ Software.
 service-provider offerings in which a third party receives access to, or the
 primary benefit of, the Software's functionality.
 
-2. PERMITTED USES
+2. PERMITTED PERSONAL USE
 
-Subject to this License, You may, free of charge:
+Subject to this License, individuals may, free of charge, use, inspect, study,
+and modify the Software solely for their personal, non-commercial purposes,
+including personal education, research, testing, and evaluation. They may make
+copies reasonably necessary for those permitted purposes and redistribute
+source or modifications solely on a personal, non-commercial basis under this
+License with all copyright, license and attribution notices intact.
 
-(a) use the Software for personal purposes;
+3. BUSINESS, ORGANIZATIONAL AND COMMERCIAL USE
 
-(b) use the Software for education, academic or non-commercial research,
-    testing, and evaluation;
-
-(c) use the Software for Internal Use, including commercial Internal Use;
-
-(d) view, study, and modify the source code for the purposes permitted above;
-
-(e) make copies reasonably necessary for backup, development, testing,
-    deployment, and operation under the permitted purposes; and
-
-(f) redistribute source code or modifications on a non-commercial basis for
-    collaboration, research, or contribution, provided that the complete
-    copyright and license notices are retained and the redistribution is made
-    under this License without additional rights that conflict with it.
-
-Use of the Software solely as an internal tool incidental to another business
-or service is permitted when third parties are not sold, licensed, or provided
-access to Data Relay Link functionality itself.
-
-3. CUSTOMER-OWNED DEPLOYMENTS
-
-You may provide installation, integration, migration, maintenance, training, or
-support services for a Customer-Owned Deployment, including for a fee, provided
-that:
-
-(a) the customer directly uses and controls the deployed Software;
-
-(b) the customer receives and remains subject to this License;
-
-(c) You do not sell, sublicense, white-label, or otherwise commercialize the
-    Software itself; and
-
-(d) You do not operate the Software for that customer as a Managed Service that
-    provides Data Relay Link functionality as the service being sold.
+Use by or on behalf of a business, institution or other organization, or for
+commercial or professional purposes, requires a separate written commercial
+license from the Licensor before such use. This includes internal operations,
+organizational evaluation and testing, customer-owned deployment, and paid
+installation, integration, maintenance, training or support involving the
+Software. Commercial terms are negotiated separately.
 
 4. PROHIBITED PRODUCTIZATION
 
@@ -147,7 +122,7 @@ Licensor.
 7. MODIFICATIONS AND DERIVATIVE WORKS
 
 You may create modifications and derivative works only within the permissions
-of Sections 2 and 3.
+of Section 2 or an applicable written commercial license.
 
 A modification or derivative work does not remove or reduce the restrictions of
 this License. You may not use a modification or derivative work to avoid the
@@ -157,7 +132,8 @@ embedding, white-labeling, or commercial redistribution restrictions.
 8. COMMERCIAL LICENSE EXCEPTION
 
 The Licensor may grant separate written commercial licenses permitting rights
-otherwise prohibited by this License, including resale, OEM, embedding,
+otherwise prohibited by this License, including business, organizational and
+commercial use, internal operations, customer-owned deployment, resale, OEM, embedding,
 white-labeling, commercial redistribution, derivative commercial products,
 SaaS, MSP, hosted services, or other productization.
 
@@ -186,7 +162,8 @@ Upon termination, You must stop exercising rights granted by this License.
 The Software may include or depend on third-party components governed by their
 own licenses. Those third-party licenses continue to apply to those components.
 Nothing in this License restricts rights that You independently receive under a
-third-party license.
+third-party license. This version applies to materials distributed under it and
+does not revoke rights already granted under earlier licenses.
 
 12. DISCLAIMER OF WARRANTY
 
@@ -218,15 +195,12 @@ the Software, You accept and agree to comply with this License.
 SUMMARY (NON-BINDING)
 
 Free / permitted:
-- Personal use
-- Education and research
-- Evaluation and testing
-- Internal commercial use
-- Internal modification
-- Customer-owned deployment
-- Paid installation/integration/support for customer-owned deployments
+- Personal, non-commercial use, including personal study and evaluation
+- Modification for permitted personal use
 
 Not permitted without a separate commercial license:
+- Business, organizational and commercial use, including internal operations
+- Customer-owned deployments and paid services involving the Software
 - Resale
 - OEM / embedding
 - White-labeling
