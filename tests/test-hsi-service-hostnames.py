@@ -644,6 +644,152 @@ class HsiServiceHostnames(unittest.TestCase):
             cancel(third)
             release(lease)
 
+    def test_managed_replacement_retains_exact_predecessor_and_distinct_ports(self):
+        import frp_mgmt_auth as mgmt
+        import drlink_mgmt_sync as sync
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives import serialization
+        from copy import deepcopy
+        f=frp_frontend
+        config={"role":"server","public_ip":"control.example.com","publication_domain":"web.example.com",
+                "deployment_mode":"single443","web_relay_port_start":18000,"web_relay_port_end":18009}
+        Path(self.tmp,"etc/drlink/config.json").write_text(json.dumps(config))
+        v24.set_service_object(self.plane,"web-origin",type="tcp",port=19080,application="http",oneshot=True)
+        self.plane.reserve_pending_web_publication(OWNER_A,"portal",destination="this-host",
+            service="web-origin",enabled=True)
+        pem=ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(
+            serialization.Encoding.PEM,serialization.PublicFormat.SubjectPublicKeyInfo).decode()
+        identity={"mgmt_status":"enrolled","mgmt_alg":mgmt.MGMT_ALG,"mgmt_pubkey":pem,
+                  "mgmt_fingerprint":mgmt.pubkey_fingerprint(pem),"mgmt_mac_key":"a"*64,
+                  "mgmt_enrolled_at":"fixture"}
+        allocator=mock.Mock()
+        allocator.registry_lock.side_effect=contextlib.nullcontext
+        allocator.load_registry.return_value={"clients":{OWNER_A:dict(identity)}}
+        auth=sync.MgmtAuthContext(OWNER_A,dict(identity),"fixture",1,allocator=allocator)
+        verifier=sync.AllocatorMgmtVerifier(allocator)
+        plan=f.plan_pending_web_ingress(self.plane)
+        epoch=plan["server_epoch"]
+        pool=range(18000,18010)
+        revision=self.plane.current_revision()
+        def attempt(seq):
+            return {"attempt_id":format(seq,"032x"),"sequence":seq}
+        def request(seq):
+            return {"protocol_version":3,"server_epoch":epoch,"plan_digest":plan["digest"],
+                    "managed_attempt":attempt(seq)}
+        def reserve(seq,prior=None):
+            return f._allocate_web_relay_lease(self.plane,auth,plan,private_ports=pool,
+                lease_seconds=900,shared_control=True,managed_attempt=attempt(seq),
+                renewable=True,predecessor_lease=prior)
+        def records():
+            return f._web_relay_leases_locked(self.plane)[0]
+        def cancel(seq):
+            reply=f.authenticated_web_relay_lease_action(self.plane,verifier,{},
+                json.dumps({**request(seq),"protocol_version":2}).encode(),action="revoke")
+            mac=reply.pop("response_hmac")
+            self.assertEqual(mac,mgmt.hmac_hex(identity["mgmt_mac_key"],mgmt.canonical_json(reply)))
+            return reply
+        def release(lease):
+            return f.release_retired_web_relay_lease(self.plane,allocator,records()[lease["lease_id"]],
+                supervisor_absence=lambda _:True)
+        def retire(lease):
+            return f.retire_web_relay_lease(self.plane,allocator,lease["lease_id"],
+                expected_scope_digest=lease["scope"]["digest"])
+        def material(lease,control):
+            _,csr=f.new_web_relay_agent_csr(OWNER_A,lease["lease_id"])
+            body={"protocol_version":1,"lease_id":lease["lease_id"],"server_epoch":epoch,
+                  "scope_digest":lease["scope"]["digest"],"csr_pem":csr,
+                  "control_review_digest":control["digest"]}
+            return f.issue_authenticated_web_relay_material(self.plane,verifier,{},
+                json.dumps(body).encode(),shared_control=True)
+        with mock.patch.object(f,"_managed_relay_selected",return_value=True), \
+                mock.patch.object(f,"_web_relay_port_unoccupied",return_value=True), \
+                mock.patch.object(sync,"_authenticate_mgmt_api",return_value=auth), \
+                mock.patch.object(sync,"_commit_auth_nonce"):
+            first,control=reserve(1)
+            with self.assertRaisesRegex(ValueError,"claimed Web-only predecessor"):
+                reserve(2,first)
+            self.assertEqual(f._managed_relay_next(f._managed_relay_head(self.plane,OWNER_A,epoch)),2)
+            prior=f.claim_web_relay_runtime(self.plane,allocator,material(first,control)["lease"])
+            prior_ports=set(f._web_relay_lease_ports(prior))
+            with self.assertRaises(ValueError):
+                reserve(2,{**prior,"runtime_claim":{**prior["runtime_claim"],"claim_id":"0"*32}})
+            with self.assertRaisesRegex(ValueError,"consumed or stale"):
+                reserve(3,prior)
+            with self.assertRaisesRegex(ValueError,"already holds"):
+                reserve(2)
+            candidate,endpoint=reserve(2,prior)
+            self.assertEqual(records()[prior["lease_id"]],prior)
+            candidate_ports=set(f._web_relay_lease_ports(candidate))
+            self.assertFalse(prior_ports&candidate_ports)
+            self.assertEqual(f.web_relay_leased_ports(self.plane),prior_ports|candidate_ports)
+            self.assertNotEqual(endpoint["control_tls_name"],control["control_tls_name"])
+            self.assertEqual(candidate["replacement"]["predecessor_lease_id"],prior["lease_id"])
+            self.assertEqual(candidate["replacement"]["predecessor_attempt"],attempt(1))
+            self.assertTrue(f.web_relay_lease_current(self.plane,allocator,prior))
+            self.assertFalse(f.web_relay_lease_current(self.plane,allocator,candidate))
+            with self.assertRaisesRegex(ValueError,"not current"):
+                material(candidate,endpoint)
+            with self.assertRaises(ValueError):
+                f.claim_web_relay_runtime(self.plane,allocator,candidate)
+            with self.assertRaises(ValueError):
+                reserve(3,prior)
+            with self.assertRaises(ValueError):
+                cancel(1)
+            review=f.review_authenticated_web_relay_plan(self.plane,verifier,{},
+                b'{"protocol_version":3}',private_ports=pool,available=True)
+            self.assertEqual(review["retained_lease"]["lease_id"],prior["lease_id"])
+            self.assertEqual(review["managed_next_sequence"],3)
+            # Renewal must not be lost merely because the candidate owns
+            # the high-water attempt. It must still target the exact lane.
+            renew_request={"protocol_version":1,"lease_id":prior["lease_id"],"server_epoch":epoch,
+                "scope_digest":prior["scope"]["digest"],"expected_until":prior["renew_until"]}
+            with mock.patch("time.time",return_value=prior["created_at"]+600):
+                updated,_=f.renew_authenticated_web_relay_lease(self.plane,verifier,{},
+                    json.dumps(renew_request).encode(),owned_lease=lambda _:prior)
+            prior=updated
+            self.assertGreater(prior["renew_until"],renew_request["expected_until"])
+            self.assertEqual(cancel(2)["lease_id"],candidate["lease_id"])
+            self.assertEqual(records()[prior["lease_id"]],prior)
+            self.assertEqual(records()[candidate["lease_id"]]["phase"],"RETIRING")
+            # Corrupted durable links, changed port-independent scope and
+            # missing predecessor are rejected by the common ledger reader.
+            current=records()[candidate["lease_id"]]
+            for altered in ({**current,"replacement":{**current["replacement"],
+                    "predecessor_scope_digest":"0"*64}},
+                    {**current,"replacement":{**current["replacement"],
+                    "attempt":attempt(9)}},
+                    {**current,"scope":{**current["scope"],"plan_digest":"0"*64}}):
+                self.plane.operate("fixture","Alter staged receipt",
+                    lambda:f._web_relay_store_lease(self.plane,altered))
+                with self.assertRaises(ValueError):
+                    records()
+                self.plane.operate("fixture","Restore staged receipt",
+                    lambda:f._web_relay_store_lease(self.plane,current))
+            release(candidate)
+            self.assertEqual(f.web_relay_leased_ports(self.plane),prior_ports)
+            self.assertFalse(cancel(2)["lease_retained"])
+            with self.assertRaisesRegex(ValueError,"consumed or stale"):
+                reserve(2,prior)
+            third,_=reserve(3,prior)
+            self.assertEqual(third["replacement"]["predecessor_attempt"],attempt(1))
+            retire(prior)
+            with self.assertRaisesRegex(ValueError,"replacement must retire"):
+                release(prior)
+            # Cold recovery denies both lanes, retaining every private port
+            # until independently proven teardown. Candidate releases first.
+            self.assertEqual(len(f.recover_web_relay_leases(self.plane,allocator)),2)
+            self.assertTrue(all(r["phase"]=="RETIRING" for r in records().values()))
+            self.assertTrue(f.web_relay_leased_ports(self.plane))
+            release(third)
+            self.assertEqual(f._managed_relay_head(self.plane,OWNER_A,epoch)["state"],"CANCELLED")
+            release(prior)
+            self.assertFalse(f.web_relay_leased_ports(self.plane))
+            fourth,_=reserve(4)
+            self.assertNotIn("replacement",fourth)
+            cancel(4)
+            release(fourth)
+            self.assertEqual(self.plane.current_revision(),revision)
+
     def test_verified_public_web_lease_uses_existing_remote_policy(self):
         import frp_mgmt_auth as mgmt
         import drlink_mgmt_sync as sync
