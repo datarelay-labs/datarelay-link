@@ -650,10 +650,8 @@ def _validate_access_rule(item: dict, *, family: str) -> dict:
                 _bundle_error("Rule '%s': job_timeout_seconds must be null or an integer from 1 to 86400." % name)
             out["job_timeout_seconds"] = cap
         if "execution" in item:
-            if out["destination"] != v24.SERVER_SELF_TARGET:
-                _bundle_error("Rule '%s': execution accounts apply only to server:self. Managed Hosts use central AI Access." % name)
             try:
-                out["execution"] = v24.normalize_ai_execution_binding(item["execution"])
+                out["execution"] = v24.normalize_uei_execution_binding(item["execution"])
             except ControlPlaneError as exc:
                 _bundle_error("Rule '%s': %s" % (name, exc))
         if "paths" in item:

@@ -1346,7 +1346,7 @@ class NativeServerRuntime:
     def profile_snapshot(self):
         import drlink_v24 as v24
         if (not self.supervisor.owner_watchdog_ready() or
-                any(os.environ.get("DRLINK_MCP_SERVER_"+key)!="1" for key in
+                any(os.environ.get("DRLINK_MCP_SERVER_"+key,"1")!="1" for key in
                     ("SELF_ENABLED","LOCAL_EXEC_ENABLED","FULL_CONTROL_ENABLED"))):
             raise FullControlDenied("Native Server execution owner or profile unavailable")
         try:
@@ -1357,7 +1357,11 @@ class NativeServerRuntime:
         for name in profile["accounts"]:
             try:
                 account = approved_execution_account(profile,name)
-                if account.uid==0 and os.environ.get("DRLINK_MCP_SERVER_ADMIN_ENABLED")!="1":
+                # Native approval explicitly carries administrative intent;
+                # absent legacy flags create no grant. Honor explicit legacy
+                # disable as an additional ceiling without requiring a drop-in.
+                if account.uid==0 and (not account.approved_administrative
+                        or os.environ.get("DRLINK_MCP_SERVER_ADMIN_ENABLED","1")!="1"):
                     continue
                 accounts[name] = account
             except (FullControlDenied,OSError):

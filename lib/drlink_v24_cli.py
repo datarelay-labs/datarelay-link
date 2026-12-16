@@ -1426,8 +1426,11 @@ def _show_ai_policy(plane: ControlPlane, rest: list[str]) -> int:
     lines.extend(rx.detail_lines(row["expires_at"], pad=True))
     binding = v24.ai_rule_execution(row)
     if binding:
-        lines.append("Accounts    : %s" % ", ".join(binding["accounts"]))
-        lines.append("Default account: %s" % binding["default"])
+        if binding=={"mode":"host-default"}:
+            lines.append("Execution   : host-default (approved nonadministrative account)")
+        else:
+            lines.append("Accounts    : %s" % ", ".join(binding["accounts"]))
+            lines.append("Default account: %s" % binding["default"])
         lines.append("Execution eligibility: target-local approval required")
     if pol.get("mode"):
         lines.append("Mode        : %s" % str(pol["mode"]).upper())
@@ -1891,9 +1894,9 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             return run_wizard(plane, "ai-access", name)
         kv = v24.parse_kv_tokens(
             extra,
-            allowed={"source", "destination", "permission", "paths", "accounts", "default-account", "job-timeout", "enabled", "expires"},
+            allowed={"source", "destination", "permission", "paths", "accounts", "default-account", "execution", "job-timeout", "enabled", "expires"},
             resource="AI Access",
-            allowed_hint="source, destination, permission, paths, accounts, default-account, job-timeout <seconds|inherit>, enabled|disabled, expires",
+            allowed_hint="source, destination, permission, paths, execution host-default, accounts, default-account, job-timeout <seconds|inherit>, enabled|disabled, expires",
         )
         enabled = None
         if "enabled" in kv:
@@ -1904,7 +1907,11 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         if "paths" in kv:
             paths = v24.parse_ai_paths_field(kv.get("paths"))
         execution = None
-        if "accounts" in kv or "default-account" in kv:
+        if "execution" in kv:
+            if kv["execution"]!="host-default" or "accounts" in kv or "default-account" in kv:
+                raise ControlPlaneError("Use execution host-default OR accounts and default-account. No changes were applied.")
+            execution={"mode":"host-default"}
+        elif "accounts" in kv or "default-account" in kv:
             if "accounts" not in kv or "default-account" not in kv:
                 raise ControlPlaneError("Supply accounts and default-account together. No changes were applied.")
             execution = v24.normalize_ai_execution_binding({

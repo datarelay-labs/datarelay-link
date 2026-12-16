@@ -845,3 +845,41 @@ Next: complete shared account lifecycle/public CLI, Wizard, Bundle,
 explicit migration workflow and non-widening upgrade/rollback/restore
 floor. Source unit changes are not installed-candidate or packaging
 qualification. All other lanes preserved.
+
+## UEI-3 source checkpoint — local operator workflow and Rule surfaces
+
+The existing local Server/Agent approval transactions are exposed by
+role-aware system execution [status|configure|withdraw] and the Server
+MCP settings wizard. One reviewed local workflow requires the installed
+host's interactive root operator, explicit existing accounts, roots,
+default cwd, administrative intent and final confirmation. The protected
+Server writer compares reviewed identity with the locked commit snapshot.
+Agent withdrawal now has a distinct durable generation rather than
+reusing the initial None CAS token; previous null withdrawals remain
+denied. Old unbound rules/account profiles are not auto-approved.
+
+The existing AI Access CRUD, CLI grammar/catalog, Rule Wizard and
+ConfigurationBundle use the same host-default or explicit account binding.
+Host-default selects only an approved nonadministrative default;
+explicit account names require one negotiated Managed Host or server:self.
+Legacy unqualified dispatch does not use account-bound Rules. Retarget
+requires a fresh binding; Bundle never imports local OS eligibility.
+Server native mode uses its protected approval as the explicit local
+authority; absent historical environment flags are not required to grant
+it, explicit legacy disables remain ceilings. No new legacy enable flags
+or service account changes. Status distinguishes stored approval from
+live owner/OS qualification.
+
+Combined targeted suite sj_6598bbf19c68702a002c9e2b5ad5988f exit 0:
+AI Access 31/31, strict Bundle 17/17, Bridge/approval 9/9, actual
+signed Managed Host File dispatch 1/1 (14.247s; local withdrawal
+marker 0.405s). Includes new host-default public CLI/grammar/Wizard/
+Bundle roundtrip, explicit alternate denial, malformed/mixed/null
+binding refusal, local review/cancel and noninteractive mutation denial,
+Server/Agent withdrawal/reapproval. Actual signed fixture uses existing
+Python account file worker where Rust file ABI unavailable; no claim of
+full native packaged qualification. Remaining global security floor
+(install/upgrade/rollback/restore, old binary/config rewrites), generated
+public surface parity and integrated native/platform qualification.
+
+Public grammar and rule discovery sj_d860e48f41055d021cee519aacfe3876 PASS, 15/15 discovery tests. Actual Rust HTTP/systemd fixture without historical execution enable flags sj_3f93ee642a39c76c5c99e43a89298a0f PASS (17.014s), adapter stall 5.851s, durable restart and live withdrawal. Total targeted unittest cases 74/74 plus grammar parity.

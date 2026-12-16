@@ -149,16 +149,39 @@ def load_approved_agent_execution(root=None):
     return _approved_profile_from_state(state,machine)
 
 
-def _approved_profile_from_state(state,machine):
+def _approved_agent_record(state,machine):
     import drlink_v24 as v24
-    record = state.get('execution_identity')
-    if record is None:
+    import hashlib,re
+    if "execution_identity" not in state:
         return None
-    if (not isinstance(record,dict) or set(record)!={'machine_id','profile'}
-            or record['machine_id']!=machine):
-        raise ControlPlaneError('Execution approval belongs to a different Agent')
-    profile = v24.normalize_approved_execution_profile(record['profile'])
-    return profile
+    record=state["execution_identity"]
+    # Earlier source checkpoints stored null on withdrawal. Retain denial
+    # and derive a distinct review token, never mistake it for first setup.
+    if record is None:
+        return {"machine_id":machine,"generation":hashlib.sha256(
+            ("withdrawn-agent:"+machine).encode()).hexdigest(),"profile":None}
+    if (not isinstance(record,dict) or set(record) not in
+            ({"machine_id","profile"},{"machine_id","generation","profile"})
+            or record["machine_id"]!=machine):
+        raise ControlPlaneError("Execution approval belongs to a different Agent")
+    profile=record["profile"]
+    if profile is not None:
+        profile=v24.normalize_approved_execution_profile(profile)
+    generation=record.get("generation",profile["generation"] if profile else None)
+    if (not isinstance(generation,str) or not re.fullmatch("[0-9a-f]{64}",generation)
+            or profile is not None and profile["generation"]!=generation):
+        raise ControlPlaneError("Invalid Agent execution approval generation")
+    return {"machine_id":machine,"generation":generation,"profile":profile}
+
+
+def load_agent_execution_record(root=None):
+    _,state,machine=_read_protected_execution_state(root)
+    return _approved_agent_record(state,machine)
+
+
+def _approved_profile_from_state(state,machine):
+    record=_approved_agent_record(state,machine)
+    return record["profile"] if record else None
 
 
 def persist_approved_agent_execution(root, profile, *, expected_generation):
@@ -176,26 +199,28 @@ def persist_approved_agent_execution(root, profile, *, expected_generation):
     with ExclusiveFileLock(path.with_name('client-software-upgrade.lock')), \
          ExclusiveFileLock(path.with_name('client-synchronize.lock')):
         path,state,machine = _read_protected_execution_state(root)
-        current = _approved_profile_from_state(state,machine)
+        current = _approved_agent_record(state,machine)
         original = json.dumps(state,sort_keys=True,separators=(',',':'))
         if (current['generation'] if current else None)!=expected_generation:
             raise ControlPlaneError('Execution approval changed; review current setup')
         if profile is None:
-            # Persist explicit withdrawn state, not a legacy service-account grant.
-            state['execution_identity'] = None
+            import secrets
+            generation=secrets.token_hex(32)
         else:
             profile = v24.normalize_approved_execution_profile(profile)
-            if current is not None and profile['generation']==current['generation'] and profile!=current:
+            generation=profile['generation']
+            if current is not None and generation==current['generation'] and profile!=current['profile']:
                 raise ControlPlaneError('Changed execution approval needs a new generation')
             for name in profile['accounts']:
                 full.approved_execution_account(profile,name)
-            state['execution_identity'] = {'machine_id':machine,'profile':profile}
+        record={'machine_id':machine,'generation':generation,'profile':profile}
+        state['execution_identity']=record
         observed_path,observed,observed_machine = _read_protected_execution_state(root)
         if (observed_path!=path or observed_machine!=machine or
                 json.dumps(observed,sort_keys=True,separators=(',',':'))!=original):
             raise ControlPlaneError('Agent state changed before execution setup commit')
         _atomic_write_json(path,state,durable=True)
-        if load_approved_agent_execution(root)!=profile:
+        if load_agent_execution_record(root)!=record:
             raise ControlPlaneError('Execution approval persistence could not be verified')
     return profile
 

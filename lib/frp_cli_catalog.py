@@ -1693,6 +1693,7 @@ def domain_help(topic, role):
             "  set ai-access <RULE> source <IDENTITY> \\\n"
             "      destination <DEST> permission <PERM|GROUP> enabled\n"
             "  set ai-access <RULE> enabled|disabled\n"
+            "  set ai-access <RULE> execution host-default\n"
             "  set ai-access <RULE> job-timeout <seconds|inherit>\n"
             "  set ai-access enabled|disabled\n"
             "The final enabled|disabled form controls global enforcement; it does not create or change a Rule.\n"

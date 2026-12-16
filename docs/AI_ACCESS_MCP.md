@@ -231,7 +231,7 @@ For each qualified execution operation, resolve target and current identity, the
 
 **Paths:** direct file operations enforce rule scopes and OS permissions; qualified execution targets additionally enforce their approved local direct-file ceilings; all files is `/**` in policy and `/` as an OS root. Full management defaults to full direct-file paths only with explicit review; narrower custom paths remain possible. Initial cwd is not a shell sandbox. For qualified commands, omitted cwd selects the target-approved per-account default (normally its accessible HOME); if no safe approved default exists return a diagnostic, never guess or fall back to root. Explicit invalid/out-of-scope cwd fails. A filesystem-wide grant may resolve legitimate existing directory aliases to their canonical cwd; scoped file operations retain traversal/symlink protections. For a general shell, the actual account's OS authority applies regardless of direct-file paths.
 
-**UEI rule selection (target):** an explicitly reviewed host-default reference selects only the host's approved nonadministrative default; an explicit account binding authorizes only the approved choices for the selected target. Optional alternatives and administrators are separately allowed, never inferred from the host's service account or ordinary host-default reference. Dynamic group selection resolves each host independently. A host default change invalidates old grants; subsequent ordinary requests use the newly reviewed default only if a complete Rule authorizes it. No automatic administrator selection or legacy inherited-identity migration. Existing Server-self explicit bindings retain their verified semantics.
+**UEI rule selection (development source, qualification pending):** an explicitly reviewed host-default reference selects only the host's approved nonadministrative default; an explicit account binding authorizes only the approved choices for the selected target. Optional alternatives and administrators are separately allowed, never inferred from the host's service account or ordinary host-default reference. Dynamic group selection resolves each host independently. A host default change invalidates old grants; subsequent ordinary requests use the newly reviewed default only if a complete Rule authorizes it. No automatic administrator selection or legacy inherited-identity migration. Existing Server-self explicit bindings retain their verified semantics.
 
 **Discovery and normal use:** `get_server`, `get_host` and `list_hosts` expose only the authenticated identity’s effective target account choices, default and readiness; no raw UID/GID/SID, grant or launcher details in ordinary UX. UEI adds optional `run_as` to applicable existing Managed Host command/file/process/job-start tools; omit it for normal work. Job continuation cannot switch account. Explicit unsupported options fail closed. Never auto-escalate after a denial or reauthenticate OAuth for ordinary policy edits. Existing tool names and target identity selection remain.
 
@@ -367,3 +367,20 @@ Release qualification must retain real interoperability evidence for every host 
 ### Upgrade data retention
 
 Pre-v2.4 capability/action records are not an effective authorization source and are retained for recovery and audit. The current CLI shows their count separately; it never lists them as active rules, completes their names or edits/deletes them through the current rule command. Recreate an explicitly reviewed current rule only when needed. Existing canonical rules and saved credentials remain unchanged. No old allow/deny order is automatically translated into a broader WHITELIST grant.
+
+
+### UEI local setup and Rule intent — source checkpoint
+
+The Linux development source exposes `system execution [status|configure|withdraw]`
+on Server and Agent Host; the existing Server MCP setup calls the same reviewed
+workflow. Status reports stored approval, not runtime qualification. A local
+administrator chooses existing accounts, roots, default cwd and explicit
+administrative intent, then reviews and confirms. Withdrawal retains a
+generation marker. No user account, OS permissions or central AI Access Rule
+are automatically created. The Rule CLI supports `execution host-default` or
+paired `accounts` and `default-account`; Wizard and ConfigurationBundle use
+the same stored forms. Host-default cannot select an administrator or an
+alternate. Explicit names for a remote target require one negotiated host
+with reported approval. Unqualified legacy execution cannot consume the
+new bound Rule. Legacy unbound Rules are not automatically migrated.
+No installed-product or non-Linux qualification is implied.

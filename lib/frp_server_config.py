@@ -651,7 +651,7 @@ def server_execution_migration_required(root=None):
     return True
 
 
-def persist_server_execution_approval(root, *, expected_generation, default=None, accounts=None):
+def persist_server_execution_approval(root, *, expected_generation, default=None, accounts=None, reviewed_profile=None):
     """Local operator transaction only. No remote request may call this writer.
 
     Every replacement/withdrawal allocates a fresh generation under the
@@ -674,6 +674,9 @@ def persist_server_execution_approval(root, *, expected_generation, default=None
             raise ConfigError("Server execution approval changed; review current generation")
         profile=None if accounts is None else approve_execution_profile(default,accounts)
         if profile is not None:
+            if reviewed_profile is not None and (profile["default"]!=reviewed_profile["default"]
+                    or profile["accounts"]!=reviewed_profile["accounts"]):
+                raise ConfigError("Local identity changed after review")
             for name in profile["accounts"]:approved_execution_account(profile,name)
         generation=profile["generation"] if profile is not None else secrets.token_hex(32)
         record={"machine_id":Path("/etc/machine-id").read_text().strip(),

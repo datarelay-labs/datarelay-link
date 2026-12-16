@@ -97,9 +97,7 @@ class RustNativeMcpE2E(unittest.TestCase):
             env={"DRLINK_MCP_NATIVE_OWNER_UNIT":unit,"DRLINK_MCP_ROOT":str(root),
                 "DRLINK_MCP_CONTROL_SOCKET":str(control),"DRLINK_MCP_CONTROL_PROGRAM":str(ROOT/"lib/drlink_mcp_control.py"),
                 "DRLINK_MCP_PORT":str(port),"DRLINK_MCP_LISTEN":"127.0.0.1",
-                "DRLINK_MCP_NATIVE_PUBLIC_URL":"https://uei-owner.example.invalid/mcp",
-                "DRLINK_MCP_SERVER_SELF_ENABLED":"1","DRLINK_MCP_SERVER_LOCAL_EXEC_ENABLED":"1",
-                "DRLINK_MCP_SERVER_FULL_CONTROL_ENABLED":"1","DRLINK_MCP_SERVER_ADMIN_ENABLED":"0"}
+                "DRLINK_MCP_NATIVE_PUBLIC_URL":"https://uei-owner.example.invalid/mcp"}
             def observe(unit):
                 result=subprocess.run(["/usr/bin/systemctl","show",unit,"--no-pager",
                     "-p","MainPID,ActiveState,Result,ControlGroup,BindsTo,InvocationID"],

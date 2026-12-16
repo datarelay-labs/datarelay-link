@@ -1600,7 +1600,7 @@
     "roles": "server",
     "category": "AI Access",
     "summary": "Create or edit an AI Access rule",
-    "detail": "Bare set ai-access opens the guided Rule name prompt; a new name creates a Rule and an existing name edits it. set ai-access enabled/disabled controls global enforcement for the entire policy; the Rule-local set ai-access <RULE> enabled/disabled form changes only that Rule. The global tokens enabled and disabled are reserved and cannot be Rule names. A named Rule edits or creates one rule; selecting a new destination replaces the old one. For This Server (server:self) only, supply accounts and default-account together; local Server approval is still required. Managed Hosts retain existing Agent execution and central AI Access. File scope examples: /**, /home/**, /home/**,/opt/**. The calculated security impact of an edit is checked before mutation. A y/N confirmation is required when that impact broadens or materially narrows access; safe creation and no-change paths need no additional confirmation. AI Access is WHITELIST-only; the first rule initializes this mode without a mode field. Explicit destination managed-hosts:trusted includes all current and future trusted Managed Hosts; never server:self. Optional expires 24h|<RFC3339 time with offset>|never limits a WHITELIST allow Rule; it stops new connections or requests only, and admitted sessions or jobs are not guaranteed to end.",
+    "detail": "Bare set ai-access opens the guided Rule name prompt; a new name creates a Rule and an existing name edits it. set ai-access enabled/disabled controls global enforcement for the entire policy; the Rule-local set ai-access <RULE> enabled/disabled form changes only that Rule. The global tokens enabled and disabled are reserved and cannot be Rule names. A named Rule edits or creates one rule; selecting a new destination replaces the old one. Use execution host-default for an explicitly reviewed nonadministrative target-local default, or accounts and default-account together for This Server or one negotiated Managed Host. Stored intent does not establish local execution eligibility; unqualified hosts deny the new binding. File scope examples: /**, /home/**, /home/**,/opt/**. The calculated security impact of an edit is checked before mutation. A y/N confirmation is required when that impact broadens or materially narrows access; safe creation and no-change paths need no additional confirmation. AI Access is WHITELIST-only; the first rule initializes this mode without a mode field. Explicit destination managed-hosts:trusted includes all current and future trusted Managed Hosts; never server:self. Optional expires 24h|<RFC3339 time with offset>|never limits a WHITELIST allow Rule; it stops new connections or requests only, and admitted sessions or jobs are not guaranteed to end.",
     "examples": [
       "set ai-access",
       "set ai-access <RULE>",
@@ -1633,6 +1633,7 @@
       "paths": null,
       "accounts": null,
       "default-account": null,
+      "execution": ["host-default"],
       "expires": null,
       "enabled": false,
       "disabled": false
@@ -4027,6 +4028,24 @@
     "hidden": false,
     "risk": "irreversible",
     "confirmation": "y_n",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": ["system", "execution"],
+    "roles": "any",
+    "category": "System",
+    "summary": "Review local execution account approval",
+    "detail": "Configure existing OS accounts on this host or explicitly withdraw approval. The local administrator reviews default account, approved alternatives, administrative opt-in and directories; AI Access remains separate. Status reports stored approval, not a live execution test. Linux native provider only.",
+    "examples": ["system execution", "system execution status", "system execution configure", "system execution withdraw"],
+    "args": [{"name": "<ACTION>", "complete": ["status", "configure", "withdraw"], "required": false}],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": true,
+    "hidden": false,
+    "risk": "security_change",
+    "confirmation": "conditional_y_n",
     "surface": "",
     "flags": []
   },
