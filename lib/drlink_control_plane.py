@@ -183,7 +183,7 @@ AI_CAPABILITIES = (
 FILE_CAPABILITIES = frozenset({"read_file", "write_file", "delete_file", "upload_file", "download_file"})
 UEI_FILE_CAPABILITIES = FILE_CAPABILITIES | {"list_processes"}
 UEI_SHORT_CAPABILITIES = UEI_FILE_CAPABILITIES | {"exec"}
-UEI_WORKERS = frozenset({"file-v1", "native-short-v1"})
+UEI_WORKERS = frozenset({"file-v1", "native-short-v1", "native-job-v1"})
 UEI_RUNNING_LEASE_SECONDS = 8
 AI_MUTATING_CAPABILITIES = frozenset({"exec", "write_file", "delete_file", "upload_file"})
 AI_TERMINAL_JOB_STATUSES = frozenset(
@@ -6894,8 +6894,12 @@ class ControlPlane:
         if capability in ('write_file','upload_file'):
             allowed |= {'content','encoding'}
         if capability=='exec':
-            allowed |= {'command','cwd'}
+            allowed |= {'command','cwd','execution_timeout'}
             command=arguments.get('command')
+            if 'execution_timeout' in arguments:
+                duration=arguments['execution_timeout']
+                if type(duration) is not int or not 1<=duration<=86400:
+                    raise ControlPlaneError('Invalid account-bound job duration')
             if (not isinstance(command,str) or not command.strip() or '\x00' in command
                     or len(command.encode('utf-8'))>64*1024
                     or ('cwd' in arguments and not isinstance(arguments['cwd'],str))):
@@ -6911,7 +6915,9 @@ class ControlPlane:
                 or endpoint['status']=='orphaned' or not bound or bound['id']!=client_id
                 or not managed_host_liveness_fresh(client['last_seen'])
                 or client['ai_execution_version']!=1 or client['ai_execution_worker'] not in UEI_WORKERS
-                or (capability=='exec' and client['ai_execution_worker']!='native-short-v1')
+                or (capability=='exec' and client['ai_execution_worker'] not in ('native-short-v1','native-job-v1'))
+                or (capability=='exec' and 'execution_timeout' in arguments
+                    and client['ai_execution_worker']!='native-job-v1')
                 or not client['ai_execution_profile_json'] or not client['ai_execution_enrollment']
                 or not self._managed_host_admitted(client)):
             raise ControlPlaneError('Account-bound execution not ready')
@@ -6929,18 +6935,22 @@ class ControlPlane:
         refs = v24.ai_authorization_references(self,{'principal_row':principal,'endpoint_row':endpoint,
             'authorization_policy_row_version':policy['row_version'],'matched_rules':[rule['name']],
             'matched_rule_versions':[{'id':rule['id'],'row_version':rule['row_version']}]})
-        return {'version':1,'principal':principal_id,'endpoint':endpoint_object_id,'client':client_id,
+        grant={'version':1,'principal':principal_id,'endpoint':endpoint_object_id,'client':client_id,
             'enrollment':client['ai_execution_enrollment'],'epoch':client['ai_execution_epoch'],
             'account':grant['account'],'identity':grant['execution_identity'],'rule':grant['winner'],
             'references':refs,'capability':capability,'operand':operand,'patterns':grant['patterns'],
             'arguments_digest':hashlib.sha256(json.dumps(arguments,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode('ascii')).hexdigest(),
             'rule_expiry':expiry.row_expires_at(rule)}
+        if capability=='exec' and 'execution_timeout' in arguments:
+            grant['execution_timeout']=arguments['execution_timeout']
+        return grant
 
     def enqueue_uei_job(self, *, principal_id, endpoint_object_id, client_id, capability, arguments, correlation_id=None):
         with self.batch():
             grant = self._uei_job_authority(principal_id,endpoint_object_id,client_id,capability,arguments)
             job_id = self.enqueue_ai_job(principal_id=principal_id,endpoint_object_id=endpoint_object_id,
-                client_id=client_id,capability=capability,arguments=arguments,patterns=grant['patterns'],timeout=30,
+                client_id=client_id,capability=capability,arguments=arguments,patterns=grant['patterns'],
+                timeout=grant.get('execution_timeout',30),
                 correlation_id=correlation_id,authz_valid_until=grant['rule_expiry'],
                 authz_context={'operand':grant['operand'],'references':grant['references'],'execution':grant})
         return job_id
@@ -6987,9 +6997,15 @@ class ControlPlane:
                 # First renewal must arrive within the bounded original claim;
                 # subsequent grants must be renewed before their own expiry.
                 claimed=_parse_ai_job_ts(row['claimed_at'])
-                hard=min(_parse_ai_job_ts(row['deadline_at']),claimed+timedelta(seconds=30))
+                duration=grant.get('execution_timeout',30)
+                if (type(duration) is not int or not 1<=duration<=86400
+                        or row['timeout_seconds']!=duration or payload.get('timeout')!=duration):
+                    raise ControlPlaneError('Execution renewal duration changed')
+                hard=min(_parse_ai_job_ts(row['deadline_at']),claimed+timedelta(seconds=duration))
                 if grant['rule_expiry'] is not None:hard=min(hard,_parse_ai_job_ts(grant['rule_expiry']))
-                prior=_parse_ai_job_ts(until) if until else hard
+                # Initial long-job authorization must arrive within the
+                # same short admission window as a normal Command.
+                prior=_parse_ai_job_ts(until) if until else min(hard,claimed+timedelta(seconds=30))
                 if now>=prior or now>=hard:raise ControlPlaneError('Execution renewal expired')
                 client=self.conn.execute('SELECT * FROM clients WHERE id=?',(client_id,)).fetchone()
                 if (not client or not client['ai_execution_profile_json'] or client['ai_execution_enrollment']!=enrollment
@@ -7123,7 +7139,8 @@ class ControlPlane:
                             or payload.get('patterns')!=current['patterns'] or authz['operand']!=current['operand']
                             or authz['references']!=current['references'] or payload.get('authz_valid_until')!=current['rule_expiry']
                             or not row['deadline_at'] or row['deadline_at']!=payload.get('deadline_at')
-                            or row['timeout_seconds']!=30 or payload.get('timeout')!=30):
+                            or row['timeout_seconds']!=current.get('execution_timeout',30)
+                            or payload.get('timeout')!=current.get('execution_timeout',30)):
                         raise ControlPlaneError('Account-bound queued grant changed')
                     lapse = None
                 except (ControlPlaneError,ValueError,TypeError,KeyError):

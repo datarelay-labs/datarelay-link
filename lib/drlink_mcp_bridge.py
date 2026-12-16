@@ -1624,7 +1624,8 @@ class MCPBridge:
         if uei_client is not None and uei_client['ai_execution_version'] != 0 and name != 'get_host':
             # All negotiated operations enter this branch before the historical
             # Server-local path evaluation or inherited-identity dispatch.
-            if name not in UEI_SHORT_CAPABILITIES or authz_operand is not None:
+            if (name not in UEI_SHORT_CAPABILITIES or authz_operand is not None
+                    or 'execution_timeout' in arguments):
                 return _text_result('DENY: account-bound operation is not ready',is_error=True)
             if resolved_id is not None and (target['id']!=resolved_id or uei_client['id']!=requested_endpoint):
                 return _text_result('DENY: endpoint changed during authorization',is_error=True)

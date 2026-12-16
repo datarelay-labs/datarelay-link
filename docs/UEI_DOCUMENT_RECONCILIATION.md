@@ -629,3 +629,19 @@ Next: integrate signed long-job claim/renewal and Async Job start/poll/input/
 stop with this same owner, ensure hard-bound output during supervisor stalls,
 durable cross-restart/retention and upgrade/rollback/restore security floor,
 Server-self adapter and public schema. Do not advertise incomplete support.
+
+## UEI-3 source checkpoint — signed renewable attempt
+
+Existing durable ai_jobs claim and signed renewal bind the requested
+execution_timeout to the original account, policy references, enrollment,
+attempt and argument digest. Only native-job-v1 negotiation permits the
+renewable path. Agent uses bounded transport tasks, sharing JobSupervisor
+for process ownership and capacity; ordinary exec cannot select the long
+duration. No public Async Job operation is enabled by this increment.
+Actual native signed fixture sj_4608e31501f2760c63d1df888499bdee: 1/1 PASS
+(37.447s), workload stopped at 33.138s after Rule revision, sequence 16,
+same InvocationID and fixed RuntimeMaxUSec=47.232s, concurrent short
+command PASS. Previous regression checkpoint f5588610 remains distinct.
+Next: public Async Job start and signed follow-up operations against
+the immutable original attempt, output stall bound and persistent floor,
+Server-self adapter and integrated qualification.

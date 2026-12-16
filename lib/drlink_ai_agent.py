@@ -547,6 +547,9 @@ class AgentLoop:
         job_supervisor=None,
     ):
         self._job_supervisor = job_supervisor
+        # Only bounded transport-task handles; durable job identity, process
+        # ownership, quotas and receipts remain in the existing supervisor.
+        self._renewable_workers = set()
         self.base_url = (base_url or "").rstrip("/")
         self.token = token or ""
         self.agent_root = agent_root
@@ -592,14 +595,17 @@ class AgentLoop:
                         self._job_supervisor=default_supervisor()
                     if (self._job_supervisor is not None and self._job_supervisor.native_short_ready()
                             and (Path(self.agent_root).resolve()!=Path('/') or self._job_supervisor.owner_watchdog_ready())):
-                        worker='native-short-v1'
+                        worker=('native-job-v1' if self._job_supervisor.owner_watchdog_ready()
+                                else 'native-short-v1')
                 except (OSError,JobError,RuntimeError):
                     pass
             payload = mgmt.claim_ai_jobs_on_server(
                 root=self.agent_root, limit=1, wait_ms=0,
                 execution={'version':1,'profile':profile,'worker':worker},
             )
-            expected=('native_short_ready' if worker=='native-short-v1' else 'file_ready') if profile is not None else 'not_ready'
+            states={'file-v1':'file_ready','native-short-v1':'native_short_ready',
+                    'native-job-v1':'native_job_ready'}
+            expected=states[worker] if profile is not None else 'not_ready'
             if (payload.get('execution') != {'version':1,'state':expected}
                     or not isinstance(payload.get('jobs'),list) or len(payload['jobs'])>1
                     or (profile is None and payload['jobs'])):
@@ -709,6 +715,8 @@ class AgentLoop:
         keys={'version','principal','endpoint','client','enrollment','epoch','account','identity',
               'rule','references','capability','operand','patterns','arguments_digest','rule_expiry',
               'job_id','attempt_id','claim_token','deadline_at','issued_at'}
+        renewable=isinstance(grant,dict) and 'execution_timeout' in grant
+        if renewable:keys.add('execution_timeout')
         if (not isinstance(grant,dict) or set(grant)!=keys or type(grant['version']) is not int
                 or grant['version']!=1 or type(grant['epoch']) is not int or grant['epoch']<1
                 or any(not isinstance(grant[k],str) or not grant[k] for k in ('principal','endpoint','client','enrollment'))
@@ -722,6 +730,13 @@ class AgentLoop:
                 or grant.get('arguments_digest')!=hashlib.sha256(json.dumps(args,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode('ascii')).hexdigest()):
             raise ControlPlaneError('Execution argument binding changed')
         command=job['capability']=='exec'
+        duration=grant.get('execution_timeout',30)
+        if (renewable and (not command or type(duration) is not int or not 1<=duration<=86400
+                           or args.get('execution_timeout')!=duration or job.get('timeout')!=duration
+                           or self._job_supervisor is None or duration>self._job_supervisor.max_execution_seconds
+                           or not self._job_supervisor.owner_watchdog_ready())
+                or (not renewable and 'execution_timeout' in args)):
+            raise ControlPlaneError('Account-bound renewable execution not ready or duration changed')
         if job['capability']!='list_processes' and grant.get('operand')!=args.get('cwd' if command else 'path'):
             raise ControlPlaneError('Execution path binding changed')
         lease=None
@@ -751,8 +766,8 @@ class AgentLoop:
             account=full.approved_execution_account(profile,name)
             if job['capability'] not in ('list_processes','exec') and not posix_execution_path_allowed(args.get('path'),[root.rstrip('/')+'/**' for root in account.roots]):
                 raise ControlPlaneError('Execution path outside approved account roots')
-            # Fixed short absolute authority window, not the future renewable
-            # Command/Job lease. Never launch with malformed or expired time.
+            # The original immutable hard deadline is distinct from the
+            # renewable short authority lease. Neither can extend the other.
             now=datetime.now(timezone.utc)
             def moment(value):
                 if not isinstance(value,str):raise ControlPlaneError('Invalid execution deadline')
@@ -760,12 +775,12 @@ class AgentLoop:
                 if parsed.tzinfo is None:raise ControlPlaneError('Invalid execution deadline')
                 return parsed
             issued=moment(grant.get('issued_at'))
-            end=min(moment(job['deadline_at']),issued+timedelta(seconds=30))
+            end=min(moment(job['deadline_at']),issued+timedelta(seconds=duration))
             if grant.get('rule_expiry') is not None:end=min(end,moment(grant['rule_expiry']))
             remaining=(end-now).total_seconds()
             if issued>now or remaining<=0:
                 raise ControlPlaneError('Execution authority expired')
-            deadline=time.monotonic()+min(30,remaining)
+            deadline=time.monotonic()+min(duration,remaining)
             if not command:
                 return full.execute_account_file_action(account,job['capability'],args,patterns,timeout=min(30,remaining),
                     authority_deadline=deadline)
@@ -787,25 +802,31 @@ class AgentLoop:
             # receipts and no inherited shell. Release the configuration lock
             # immediately after admission so local withdrawal can stop work.
             receipt=supervisor.start(job['id'],args.get('command'),owner=grant['principal'],host_id=machine,
-                execution_timeout=30,account=account,cwd=cwd,patterns=patterns,
+                execution_timeout=duration,account=account,cwd=cwd,patterns=patterns,
                 authority={'job_id':job['id'],'attempt_id':job['attempt_id'],'grant_digest':full.identity_digest(grant)},
-                authority_deadline=deadline,authority_check=current,launch_deadline=min(deadline,lease.deadline))
-        # A bounded synchronous command has no interactive stdin contract.
-        if receipt['state'] in ('STARTING','RUNNING'):
+                authority_deadline=deadline,authority_check=current,launch_deadline=min(deadline,lease.deadline),
+                renewable=renewable)
+        # Only the bounded synchronous command closes stdin immediately.
+        # A renewable Job preserves the existing interactive input contract.
+        if not renewable and receipt['state'] in ('STARTING','RUNNING'):
             try:supervisor.input(job['id'],grant['principal'],eof=True)
             except JobError as exc:
                 if exc.code!='closed':raise
         output={'stdout':bytearray(),'stderr':bytearray()};cursors={'stdout':0,'stderr':0}
-        while True:
-            if receipt['state'] in ('STARTING','RUNNING') and lease.due():
-                try:lease.renew()
-                except Exception:lease.revoke()
-            receipt=supervisor.poll(job['id'],grant['principal'],stdout_cursor=cursors['stdout'],stderr_cursor=cursors['stderr'],wait_ms=100)
-            for stream in output:
-                page=receipt[stream];output[stream].extend(base64.b64decode(page['data_b64'],validate=True));cursors[stream]=page['next_cursor']
-            if receipt['state'] not in ('STARTING','RUNNING') and all(not receipt[s]['data_b64'] for s in output):break
-            if time.monotonic()>deadline+6:
-                raise ControlPlaneError('Native command terminal receipt unconfirmed')
+        try:
+            while True:
+                if self.stop_event.is_set():lease.revoke()
+                if receipt['state'] in ('STARTING','RUNNING') and lease.due():
+                    try:lease.renew()
+                    except Exception:lease.revoke()
+                receipt=supervisor.poll(job['id'],grant['principal'],stdout_cursor=cursors['stdout'],stderr_cursor=cursors['stderr'],wait_ms=100)
+                for stream in output:
+                    page=receipt[stream];output[stream].extend(base64.b64decode(page['data_b64'],validate=True));cursors[stream]=page['next_cursor']
+                if receipt['state'] not in ('STARTING','RUNNING') and all(not receipt[s]['data_b64'] for s in output):break
+                if time.monotonic()>deadline+6:
+                    raise ControlPlaneError('Native command terminal receipt unconfirmed')
+        finally:
+            lease.revoke()
         out,out_truncated=_bound(bytes(output['stdout']),MAX_STDOUT_BYTES)
         err,err_truncated=_bound(bytes(output['stderr']),MAX_STDERR_BYTES)
         state=receipt['state'];code=receipt['exit_status']
@@ -815,48 +836,83 @@ class AgentLoop:
             'stdout_truncated':out_truncated or state=='OUTPUT_LIMIT','stderr_truncated':err_truncated or state=='OUTPUT_LIMIT',
             'duration_ms':int((receipt['finished_at']-receipt['started_at'])*1000),'fingerprint':_fingerprint(args['command'])}
 
+    def _run_renewable_attempt(self,job):
+        # A distinct bounded transport task keeps signed renewals flowing
+        # while the existing claim loop services other requests. It has no
+        # authority to start another attempt or persist a second job record.
+        from drlink_mgmt_sync import agent_management_transport
+        try:
+            with agent_management_transport():
+                self._execute_claim(job)
+        except Exception:
+            self._complete_with_retry(job['id'],{'result':'ERROR','error':'Renewable attempt transport unavailable'},
+                claim_token=job.get('claim_token'),attempt_id=job.get('attempt_id'),deadline_at=job.get('deadline_at'))
+
     def run_once(self) -> int:
-        jobs = self._claim()
+        self._renewable_workers={worker for worker in self._renewable_workers if worker.is_alive()}
+        jobs=self._claim()
         for job in jobs:
-            job_id = job.get("id")
-            claim_token = job.get("claim_token")
-            attempt_id = job.get("attempt_id")
-            if _deadline_passed(job.get("deadline_at")):
-                result = {
-                    "result": "DENY",
-                    "error": "job deadline expired before execution",
-                }
-                self._complete_with_retry(
-                    job_id, result, claim_token=claim_token,
-                    attempt_id=attempt_id, deadline_at=job.get("deadline_at"),
-                )
-                continue
-            try:
-                if self._account_bound_execution:
-                    result = self._execute_account_bound_operation(job)
-                elif 'execution' in job:
-                    raise ControlPlaneError('Account-bound grant cannot use legacy executor')
-                else:
-                    result = execute_local(
-                        job.get("capability") or "",job.get("arguments") or {},
-                        patterns=job.get("patterns") or [],timeout=job.get("timeout"))
-            except ControlPlaneError as exc:
-                result = {"result": "DENY", "error": str(exc)}
-            except Exception as exc:
-                result = {"result": "ERROR", "error": str(exc)}
+            grant=job.get('execution')
+            if self._account_bound_execution and isinstance(grant,dict) and 'execution_timeout' in grant:
+                supervisor=self._job_supervisor
+                if (supervisor is None or not supervisor.owner_watchdog_ready()
+                        or len(self._renewable_workers)>=supervisor.max_concurrent):
+                    self._complete_with_retry(job['id'],{'result':'DENY','error':'Renewable executor capacity unavailable'},
+                        claim_token=job.get('claim_token'),attempt_id=job.get('attempt_id'),deadline_at=job.get('deadline_at'))
+                    continue
+                worker=threading.Thread(target=self._run_renewable_attempt,args=(job,),
+                                        name='drlink-renewable-attempt',daemon=True)
+                worker.start()
+                self._renewable_workers.add(worker)
+            else:
+                self._execute_claim(job)
+        return len(jobs)
+
+    def _execute_claim(self,job):
+        job_id = job.get("id")
+        claim_token = job.get("claim_token")
+        attempt_id = job.get("attempt_id")
+        if _deadline_passed(job.get("deadline_at")):
+            result = {
+                "result": "DENY",
+                "error": "job deadline expired before execution",
+            }
             self._complete_with_retry(
                 job_id, result, claim_token=claim_token,
                 attempt_id=attempt_id, deadline_at=job.get("deadline_at"),
             )
-        return len(jobs)
+            return
+        try:
+            if self._account_bound_execution:
+                result = self._execute_account_bound_operation(job)
+            elif 'execution' in job:
+                raise ControlPlaneError('Account-bound grant cannot use legacy executor')
+            else:
+                result = execute_local(
+                    job.get("capability") or "",job.get("arguments") or {},
+                    patterns=job.get("patterns") or [],timeout=job.get("timeout"))
+        except ControlPlaneError as exc:
+            result = {"result": "DENY", "error": str(exc)}
+        except Exception as exc:
+            result = {"result": "ERROR", "error": str(exc)}
+        self._complete_with_retry(
+            job_id, result, claim_token=claim_token,
+            attempt_id=attempt_id, deadline_at=job.get("deadline_at"),
+        )
 
     def run(self) -> None:
-        if self.agent_root:
-            from drlink_mgmt_sync import agent_management_transport
-            with agent_management_transport():
+        try:
+            if self.agent_root:
+                from drlink_mgmt_sync import agent_management_transport
+                with agent_management_transport():
+                    self._run_loop()
+            else:
                 self._run_loop()
-        else:
-            self._run_loop()
+        finally:
+            self.stop_event.set()
+            deadline=time.monotonic()+18
+            for worker in self._renewable_workers:
+                worker.join(timeout=max(0,deadline-time.monotonic()))
 
     def _run_loop(self) -> None:
         from drlink_mcp_runtime import publish_runtime_metrics

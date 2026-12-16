@@ -610,6 +610,109 @@ class RealManagedHostExecutorTests(unittest.TestCase):
                 stop.set();self._threads[-1].join(timeout=20)
             supervisor.shutdown_children()
 
+    @unittest.skipUnless(sys.platform.startswith('linux') and os.geteuid()==0,
+                         'native renewable signed fixture requires Linux root')
+    def test_uei_signed_renewable_attempt_survives_short_ceiling(self):
+        import pwd,subprocess,uuid
+        import drlink_v24_runtime as runtime
+        import drlink_mcp_full_control as full
+        if not Path('/run/systemd/system').is_dir():
+            self.skipTest('native systemd unavailable')
+        users=[u for u in pwd.getpwall() if 1000<=u.pw_uid<60000 and Path(u.pw_dir).is_dir()]
+        if not users:self.skipTest('existing non-root local account unavailable')
+        user=next((u for u in users if u.pw_name=='aella'),users[0])
+        Path(self.agent_a_tmp).chmod(0o711)
+        os.chown(self.agent_a_root,user.pw_uid,user.pw_gid)
+        Path(self.agent_a_tmp,'etc/frp/client-state.json').chmod(0o600)
+        profile=full.approve_execution_profile(user.pw_name,{user.pw_name:{
+            'administrative':False,'roots':[str(self.agent_a_root)],'cwd':str(self.agent_a_root)}})
+        runtime.persist_approved_agent_execution(self.agent_a_tmp,profile,expected_generation=None)
+        rule=self.plane.conn.execute('SELECT id FROM ai_policy_rules WHERE name=?',('ops-'+HOST_A,)).fetchone()[0]
+        self.plane.conn.execute('UPDATE ai_policy_rules SET execution_json=?,row_version=row_version+1 WHERE id=?',
+            (json.dumps({'mode':'host-default'}),rule));self.plane.commit_if_autonomous()
+        endpoint=self.plane.get_object(HOST_A)['id']
+        def enqueue(args):
+            return self.plane.enqueue_uei_job(principal_id=self.principal['id'],
+                endpoint_object_id=endpoint,client_id=MACHINE_A,capability='exec',arguments=args)
+        short={'version':1,'profile':profile,'worker':'native-short-v1'}
+        mgmt.claim_ai_jobs_on_server(root=self.agent_a_tmp,execution=short)
+        with self.assertRaisesRegex(Exception,'not ready'):
+            enqueue({'command':'true','execution_timeout':50})
+        owner='drlink-uei-signed-fixture-'+uuid.uuid4().hex+'.service'
+        root=Path(self.agent_a_tmp)/'signed-jobs'
+        script="""import sys
+sys.path.insert(0,sys.argv[1])
+from drlink_agent_jobs import JobSupervisor,SystemdOwnerWatchdog
+from drlink_ai_agent import AgentLoop
+from pathlib import Path
+import os
+base,owner,server,root=sys.argv[2:]
+os.environ['DRLINK_MGMT_URL']=server
+sup=JobSupervisor(root)
+sup.recover()
+sup.attach_owner_watchdog(SystemdOwnerWatchdog(owner))
+AgentLoop(agent_root=base,job_supervisor=sup,wait_ms=0).run()
+"""
+        child=None
+        def wait_for(predicate,seconds,message):
+            until=time.monotonic()+seconds
+            while time.monotonic()<until:
+                if predicate():return
+                time.sleep(.1)
+            self.fail(message)
+        try:
+            subprocess.run(['/usr/bin/systemd-run','--quiet','--no-block','--unit='+owner,
+                '--property=Type=notify','--property=NotifyAccess=main','--property=WatchdogSec=6s',
+                '--property=TimeoutStartSec=30s','--property=TimeoutStopSec=2s','--property=LimitCORE=0',
+                '--property=Restart=no',sys.executable,'-c',script,str(ROOT/'lib'),self.agent_a_tmp,
+                owner,self.mgmt_url,str(root)],check=True,capture_output=True,timeout=5)
+            wait_for(lambda:self.plane.conn.execute('SELECT ai_execution_worker FROM clients WHERE id=?',
+                (MACHINE_A,)).fetchone()[0]=='native-job-v1',12,'verified owner did not negotiate renewable worker')
+            # No public schema or ordinary exec can select the internal duration.
+            self.assertTrue(self._call('exec',command='true',execution_timeout=50).get('isError'))
+            job_id=enqueue({'command':'printf run >> signed-long-start; sleep 38; printf unexpected > signed-long-after',
+                            'execution_timeout':50})
+            marker=self.agent_a_root/'signed-long-start'
+            wait_for(marker.exists,12,'signed renewable command never started')
+            started=time.monotonic()
+            meta=json.loads((root/job_id/'meta.json').read_text())
+            child='drlink-uei-job-'+meta['native']['nonce']+'.service'
+            def unit_properties():
+                result=subprocess.run(['/usr/bin/systemctl','show',child,'--no-pager',
+                    '-p','RuntimeMaxUSec,InvocationID,ActiveState'],check=True,capture_output=True,text=True,timeout=3)
+                return dict(line.split('=',1) for line in result.stdout.splitlines() if '=' in line)
+            initial=unit_properties()
+            self.assertEqual(initial['ActiveState'],'active')
+            self.assertTrue(meta['native']['renewable'])
+            self.assertTrue(initial['RuntimeMaxUSec']!='infinity')
+            other=enqueue({'command':'printf concurrent'})
+            wait_for(lambda:self.plane.get_ai_job(other)['status']=='done',12,'second claim stalled behind long attempt')
+            self.assertEqual(self.plane.get_ai_job(other)['result']['stdout'],'concurrent')
+            remaining=31-(time.monotonic()-started)
+            if remaining>0:time.sleep(remaining)
+            final=unit_properties()
+            self.assertEqual(final,initial)
+            row=self.plane.get_ai_job(job_id)
+            self.assertEqual(row['status'],'running')
+            self.assertGreater(row['uei_lease_sequence'],10)
+            self.assertEqual(marker.read_text(),'run')
+            self.plane.conn.execute('UPDATE ai_policy_rules SET row_version=row_version+1 WHERE id=?',(rule,))
+            self.plane.commit_if_autonomous()
+            wait_for(lambda:self.plane.get_ai_job(job_id)['status']=='done',10,'renewable attempt did not stop')
+            row=self.plane.get_ai_job(job_id)
+            self.assertEqual(row['result']['result'],'DENY')
+            self.assertEqual(row['uei_lease_revoked'],1)
+            self.assertFalse((self.agent_a_root/'signed-long-after').exists())
+            self.assertEqual(marker.read_text(),'run')
+            print('UEI signed long attempt: %.3fs; sequence=%d; unchanged fixed cap %s; concurrent claim PASS'
+                %(time.monotonic()-started,row['uei_lease_sequence'],initial['RuntimeMaxUSec']),flush=True)
+        finally:
+            # Only the unique disposable fixture and its recorded child.
+            for unit in (child,owner):
+                if unit:
+                    subprocess.run(['/usr/bin/systemctl','stop',unit],capture_output=True,timeout=5)
+                    subprocess.run(['/usr/bin/systemctl','reset-failed',unit],capture_output=True,timeout=5)
+
     def test_host_isolation_claim(self):
         job_id = self.plane.enqueue_ai_job(
             principal_id=None,
