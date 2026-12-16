@@ -1523,6 +1523,24 @@ class HsiServiceHostnames(unittest.TestCase):
                 self.assertIn(control["control_tls_name"]+" 127.0.0.1:18000;",combined)
                 self.assertEqual(combined.count("\nstream {"),1)
                 self.assertEqual(combined.count("\nhttp {"),1)
+                successor_id="1"*32 if control["lease_id"]!="1"*32 else "2"*32
+                candidate={**control,"lease_id":successor_id,"private_port":18009,
+                    "scope_digest":"f"*64,
+                    "control_tls_name":"drlink-relay-"+successor_id+"."+control["control_host"],
+                    "replacement":{"predecessor_lease_id":control["lease_id"],
+                        "predecessor_scope_digest":control["scope_digest"],
+                        "predecessor_attempt":{"attempt_id":"3"*32,"sequence":1},
+                        "attempt":{"attempt_id":"4"*32,"sequence":2}}}
+                candidate.pop("digest")
+                candidate["digest"]=frp_frontend._web_ingress_digest(candidate)
+                pair_opts={**opts,"relay_control_reviews":[control,candidate]}
+                paired=frp_frontend.render_nginx_conf(**pair_opts,reviewed_web_ingress=web)
+                new_mapping=candidate["control_tls_name"]+" 127.0.0.1:18009;"
+                self.assertIn(new_mapping,paired)
+                self.assertIn(control["control_tls_name"]+" 127.0.0.1:18000;",paired)
+                self.assertNotIn("listen 18009;",paired)
+                self.assertEqual(drlink_mcp_tls._web_frontend_review(web,[control,candidate]),
+                                 drlink_mcp_tls._web_frontend_review(web,[control]))
                 for port in (443,18000,6099):
                     with self.assertRaises(ValueError):
                         frp_frontend.render_nginx_conf(**opts,reviewed_web_ingress=dict(web,http_port=port))
@@ -2389,6 +2407,12 @@ class HsiServiceHostnames(unittest.TestCase):
             self.assertTrue(generation.reload_pending)
 
     def test_native_web_successor_commits_only_after_exact_new_cohort_proof(self):
+        self._exercise_native_web_successor(control_addition=False)
+
+    def test_native_web_control_successor_keeps_serving_lease_during_new_sni_proof(self):
+        self._exercise_native_web_successor(control_addition=True)
+
+    def _exercise_native_web_successor(self,*,control_addition):
         import base64
         import hashlib
         import signal
@@ -2404,7 +2428,34 @@ class HsiServiceHostnames(unittest.TestCase):
                 directory=root/"sockets"
                 directory.mkdir(mode=0o700)
                 owner="a"*32
-                review={"lease_id":"c"*32,"owner_id":owner,"server_epoch":"epoch"}
+                def review_for(lid,scope,port,link=None):
+                    r={"schema_version":1,"activation":"NOT_ACTIVE","deployment_mode":"single443",
+                       "lease_id":lid,"owner_id":owner,"server_epoch":"epoch","scope_digest":scope,
+                       "control_host":"control.example.com","control_port":443,
+                       "control_tls_name":"drlink-relay-"+lid+".control.example.com","private_port":port}
+                    if link is not None:
+                        r["replacement"]=link
+                    r["digest"]=frp_frontend._web_ingress_digest(r)
+                    return r
+                review=review_for("c"*32,"d"*64,18002)
+                link={"predecessor_lease_id":review["lease_id"],"predecessor_scope_digest":review["scope_digest"],
+                      "predecessor_attempt":{"attempt_id":"e"*32,"sequence":1},
+                      "attempt":{"attempt_id":"f"*32,"sequence":2}}
+                extra=review_for("1"*32,"2"*64,18003,link)
+                reviews=[review,extra] if control_addition else [review]
+                if control_addition:
+                    self.assertEqual(frp_frontend.validate_web_relay_control_routes(reviews,
+                        public_host="control.example.com",frontend_port=443),
+                        {review["control_tls_name"]:18002,extra["control_tls_name"]:18003})
+                    for invalid in ([extra],[review,review_for("3"*32,"4"*64,18004)],
+                            [review,review_for("3"*32,"4"*64,18004,{**link,"predecessor_scope_digest":"0"*64})],
+                            [review,extra,review_for("3"*32,"4"*64,18004,link)]):
+                        with self.assertRaises(ValueError):
+                            frp_frontend.validate_web_relay_control_routes(invalid,
+                                public_host="control.example.com",frontend_port=443)
+                    self.assertTrue(frp_frontend.web_relay_control_successor_reviews([review],reviews))
+                    self.assertTrue(frp_frontend.web_relay_control_successor_reviews(reviews,[review]))
+                    self.assertFalse(frp_frontend.web_relay_control_successor_reviews([review],[extra]))
                 route=dict(id="pub",owner_id=owner,hostname="portal.example.com",
                     proxy_name="proxy",generation=1,selector_digest="b"*64,
                     state="REVIEWED_INTENT",blockers=[],application="http",
@@ -2470,7 +2521,7 @@ class HsiServiceHostnames(unittest.TestCase):
                         mock.patch.object(signal,"pidfd_send_signal",create=True) as send:
                     prior=tls._PRIVATE_RELAY_FRONTEND_MARKER+tls._relay_frontend_review_digest([review]).encode()+b"\nprior"
                     active,port=tls.render_reviewed_relay_generation(root,[review],web)
-                    candidate,_=tls.render_reviewed_relay_generation(root,[review],successor)
+                    candidate,_=tls.render_reviewed_relay_generation(root,reviews,successor)
                     path.write_bytes(active)
                     first=stage(web,prior,active)
                     first_record=tls._read_web_resource_record(root)
@@ -2499,6 +2550,8 @@ class HsiServiceHostnames(unittest.TestCase):
                             self.assertIs(generation.verified_web_peer,first.peer)
                             return True
                         self.assertEqual(generation._admission_workers(),{new})
+                        self.assertEqual(expected["reviews"],reviews)
+                        self.assertEqual(expected["web_review"]["routes"],first_review["routes"])
                         if generation.web_probe is None:
                             return generation.verified_web_peer is second.peer
                         self.assertIs(generation.web_probe,probe)
@@ -2527,8 +2580,8 @@ class HsiServiceHostnames(unittest.TestCase):
                         starts[222]="20"
                         titles[old]=b"nginx: worker process is shutting down"
                     send.side_effect=reload
-                    args=dict(expected_sha256=sha(active),previous_reviews=[review],current_reviews=[review],
-                        review_current=lambda:[review],reload_exact=generation.reload_exact,
+                    args=dict(expected_sha256=sha(active),previous_reviews=[review],current_reviews=reviews,
+                        review_current=lambda:reviews,reload_exact=generation.reload_exact,
                         verify_exact=generation.verify_exact,reviewed_web_ingress=successor,
                         web_review_current=lambda:deepcopy(successor),web_resources=second,
                         predecessor_resources=first,successor_probe=probe,fence_predecessor=fence)
@@ -2544,6 +2597,8 @@ class HsiServiceHostnames(unittest.TestCase):
                         self.assertEqual(generation.previous_workers,{old})
                     record=tls._read_private_relay_frontend_journal(root)
                     self.assertEqual(record["resource_phase"],"APPLYING" if fail else "ACTIVE")
+                    self.assertEqual(record["current_reviews"],reviews)
+                    self.assertEqual(record["current_web_review"]["routes"],first_review["routes"])
                     self.assertEqual(record["web_predecessor"]["resource_record"],first_record)
                     self.assertEqual(tls._read_web_resource_inventory(root),pair)
                     self.assertEqual(path.read_bytes(),candidate)

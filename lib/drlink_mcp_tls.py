@@ -2543,9 +2543,8 @@ def _web_frontend_review(web,control_reviews):
         raise ValueError('invalid shared web generation input')
     plan=web['plan']
     selected=frontend.validate_web_ingress_relay_bindings(plan,web['relay_bindings'])
-    owners={r['owner_id']:r for r in control_reviews}
+    owners=frontend.web_relay_serving_control_reviews(control_reviews)
     if (set(owners)!={r['owner_id'] for r in selected}
-            or len(owners)!=len(control_reviews)
             or any(r['server_epoch']!=plan['server_epoch'] for r in control_reviews)):
         raise ValueError('web generation control review mismatch')
     routes=[]
@@ -3301,11 +3300,13 @@ def _store_private_relay_frontend_journal(base,record):
 
 
 def _validate_web_worker_overlap(record):
+    from frp_frontend import web_relay_control_successor_reviews
     receipt=record['worker_predecessor']
     if (record['schema_version']!=3 or record['resource_phase'] not in ('APPLYING','ACTIVE')
             or (record['previous_web_review'] is not None)!=('web_predecessor' in record)
             or record['retired_web_reviews']
-            or not record['previous_reviews'] or record['previous_reviews']!=record['current_reviews']
+            or not record['previous_reviews'] or not web_relay_control_successor_reviews(
+                record['previous_reviews'],record['current_reviews'])
             or record['current_web_review'] is None
             or not isinstance(receipt,dict) or set(receipt)!={
                 'boot_id','prior_sha256','candidate_sha256','workers','started_ns','deadline_ns'}
@@ -3375,9 +3376,11 @@ def _validate_web_journal_predecessor(base,record,snapshot):
             or prior['reaped'] and not _web_resource_paths_absent(old)):
         raise ValueError('Web predecessor durable resource binding mismatch')
     if phase in ('APPLYING','ACTIVE'):
+        from frp_frontend import web_relay_control_successor_reviews
         current=record['current_web_review']
         if (record['previous_web_review']!=web or record['previous_sha256']!=old['candidate_sha256']
-                or not record['previous_reviews'] or record['previous_reviews']!=record['current_reviews']
+                or not record['previous_reviews'] or not web_relay_control_successor_reviews(
+                    record['previous_reviews'],record['current_reviews'])
                 or current is None or current.get('socket_generation')==web.get('socket_generation')
                 or {k:v for k,v in current.items() if k!='socket_generation'}!={
                     k:v for k,v in web.items() if k!='socket_generation'}
@@ -3481,11 +3484,19 @@ def _read_private_relay_frontend_journal(base):
         if (_web_frontend_marker(content)!=_web_frontend_review_digest(web)
                 or web is not None and not record[reviews]):
             raise ValueError('private web frontend recovery journal identity mismatch')
+        if any('replacement' in r for r in record[reviews]):
+            from frp_frontend import validate_web_relay_control_routes
+            first=record[reviews][0]
+            validate_web_relay_control_routes(record[reviews],public_host=first['control_host'],
+                frontend_port=first['control_port'])
         if web is not None:
             if web.get('public_http') and (base!=Path('/') or version!=3):
                 raise ValueError('public Web review requires installed resource journal')
-            owners={(r['owner_id'],r['lease_id'],r['server_epoch']) for r in record[reviews]}
-            if owners!={(r['owner_id'],r['lease_id'],web['server_epoch']) for r in web['routes']}:
+            from frp_frontend import web_relay_serving_control_reviews
+            serving=web_relay_serving_control_reviews(record[reviews])
+            owners={(r['owner_id'],r['lease_id'],r['server_epoch']) for r in serving.values()}
+            if (any(r['server_epoch']!=web['server_epoch'] for r in record[reviews])
+                    or owners!={(r['owner_id'],r['lease_id'],web['server_epoch']) for r in web['routes']}):
                 raise ValueError('private web frontend journal lease mismatch')
         record[name]=content
     return record
@@ -5973,6 +5984,7 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
     """
     from frp_control_locks import ExclusiveFileLock,lifecycle_lock_path
     from copy import deepcopy
+    from frp_frontend import web_relay_control_successor_reviews
     base=_root(root).resolve(strict=True)
     if (not all(callable(fn) for fn in
             (review_current,reload_exact,verify_exact))
@@ -6052,7 +6064,8 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                     or prior_journal['resource_phase']!='ACTIVE'
                     or ('web_predecessor' in prior_journal and not prior_journal['web_predecessor']['reaped'])
                     or prior_journal['candidate_sha256']!=expected_sha256
-                    or prior_journal['current_reviews']!=previous or previous!=current
+                    or prior_journal['current_reviews']!=previous
+                    or not web_relay_control_successor_reviews(previous,current)
                     or prior_journal['resource_record']['digest']!=predecessor_resources.record_digest
                     or getattr(web_resources,'predecessor_digest',None)!=predecessor_resources.record_digest
                     or len(inventory)!=2
@@ -6138,7 +6151,8 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
         _require_installed_web_transaction(installed,resources=resources,stage=web_resources)
         if (resources is not None and type(generation) in (
                 NativeRelayFrontendGeneration,NativeInstalledRelayFrontendGeneration)
-                and previous==current and previous and web_input['plan'].get('topology',{}).get('idle_timeout_seconds') is not None):
+                and previous and web_relay_control_successor_reviews(previous,current)
+                and web_input['plan'].get('topology',{}).get('idle_timeout_seconds') is not None):
             journal['worker_predecessor']=generation.prepare_worker_overlap(journal,
                 idle_seconds=web_input['plan']['topology']['idle_timeout_seconds'])
         if rolling and 'worker_predecessor' not in journal:

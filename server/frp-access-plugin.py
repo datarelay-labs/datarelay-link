@@ -2596,6 +2596,51 @@ class SharedRelayFrontendOwner:
         self.stage_web_ingress(http_port=port)
         return self.apply_staged_web_ingress()
 
+    def _published_preparation_id(self):
+        linked=[r["lease_id"] for r in self.reviews if "replacement" in r]
+        if len(linked)>1:
+            raise ValueError("shared Web preparation review collision")
+        return linked[0] if linked else None
+
+    def _current_web_control_reviews(self):
+        candidate=self._published_preparation_id()
+        if candidate is None:
+            return self.supervisor.shared_control_reviews()
+        return self.supervisor.shared_control_reviews(preparation_lease_id=candidate)
+
+    def stage_web_control_successor(self,lease_id):
+        """Add exactly one prepared control SNI, retaining all serving bindings.
+
+        No Agent credentials are delivered here. The existing paired Web
+        generation writer provides durable rollback/quarantine and worker
+        drain; the new scheduler still selects only the predecessor lease.
+        """
+        import frp_frontend as frontend
+        with self.supervisor._lock:
+            active=self._web_stage
+            lane=self.supervisor._lanes.get(lease_id)
+            if (active is None or lane is None or not lane.get("preparation_only",False)
+                    or self._published_preparation_id() is not None
+                    or not self.supervisor._control_authority_current(lane)):
+                raise ValueError("shared Web control successor unavailable")
+            lease=lane["lease"]
+            link=lease.get("replacement")
+            if link is None:
+                raise ValueError("shared Web control successor link unavailable")
+            self._owned_web_replacement_predecessor(lease["scope"]["owner_id"],link)
+            resources=active["resources"]
+            if resources.ipv6:
+                # Installed managed public Web is IPv4 only. A fixture
+                # requiring IPv6 must explicitly supply its source proof.
+                raise ValueError("managed Web control successor requires IPv4 owner")
+            current=self.supervisor.shared_control_reviews(preparation_lease_id=lease_id)
+            if (not frontend.web_relay_control_successor_reviews(self.reviews,current)
+                    or len(current)!=len(self.reviews)+1
+                    or lease["material_receipt"]["control_review"] not in current):
+                raise ValueError("shared Web control successor review changed")
+            return self._stage_web_ingress(http_port=resources.http_port,ipv6_source=None,
+                destinations=resources.destinations,successor=True,preparation_lease_id=lease_id)
+
     def stage_web_ingress(self,*,http_port,ipv6_source=None,destinations=None):
         """Derive all resources from current supervised leases, not request data.
 
@@ -2614,7 +2659,7 @@ class SharedRelayFrontendOwner:
         return self._stage_web_ingress(http_port=http_port,ipv6_source=ipv6_source,
                                        destinations=destinations,successor=True)
 
-    def _stage_web_ingress(self,*,http_port,ipv6_source,destinations,successor):
+    def _stage_web_ingress(self,*,http_port,ipv6_source,destinations,successor,preparation_lease_id=None):
         import hashlib
         import pwd
         import drlink_mcp_tls as tls
@@ -2658,9 +2703,18 @@ class SharedRelayFrontendOwner:
                     or tls._read_private_relay_frontend_journal(self.generation.base) is not None
                     or not self.generation.verify_exact(self._expected())):
                 raise ValueError("shared web prior generation unavailable")
-            reviews=self.supervisor.shared_control_reviews()
-            if tls._relay_frontend_review_digest(reviews)!=tls._relay_frontend_review_digest(self.reviews):
+            current=self._current_web_control_reviews()
+            if tls._relay_frontend_review_digest(current)!=tls._relay_frontend_review_digest(self.reviews):
                 raise ValueError("shared control reviews changed")
+            reviews=current
+            if preparation_lease_id is not None:
+                if not successor or self._published_preparation_id() is not None:
+                    raise ValueError("shared control successor unavailable")
+                reviews=self.supervisor.shared_control_reviews(preparation_lease_id=preparation_lease_id)
+                if (len(reviews)!=len(current)+1
+                        or not frontend.web_relay_control_successor_reviews(current,reviews)
+                        or not any(r["lease_id"]==preparation_lease_id and "replacement" in r for r in reviews)):
+                    raise ValueError("shared control successor review changed")
             plane=self.supervisor._plane
             plan=frontend.plan_pending_web_ingress(plane)
             bindings={}
@@ -2715,6 +2769,8 @@ class SharedRelayFrontendOwner:
                     **resource_options)
                 stage={"resources":resources,"prior_sha256":self.sha256,
                        "candidate_sha256":None,"peer":None}
+                if preparation_lease_id is not None:
+                    stage.update(control_reviews=reviews,preparation_lease_id=preparation_lease_id)
                 if successor:
                     self._web_successor=stage
                 else:
@@ -2870,8 +2926,19 @@ class SharedRelayFrontendOwner:
                     or stage.get("probe") is None):
                 raise ValueError("shared Web successor unavailable")
             resources=stage["resources"]
+            from copy import deepcopy
+            previous=deepcopy(self.reviews)
+            candidate=deepcopy(stage.get("control_reviews",previous))
+            preparation=stage.get("preparation_lease_id",self._published_preparation_id())
+            import frp_frontend as frontend
+            if not frontend.web_relay_control_successor_reviews(previous,candidate):
+                raise ValueError("shared Web successor control review changed")
+            def control_review():
+                if preparation is None:
+                    return supervisor.shared_control_reviews()
+                return supervisor.shared_control_reviews(preparation_lease_id=preparation)
             def review():
-                if supervisor.shared_control_reviews()!=self.reviews:
+                if control_review()!=candidate:
                     raise ValueError("shared Web successor lease review changed")
                 return resources.review(supervisor._plane)
             def fence(receipt):
@@ -2881,8 +2948,8 @@ class SharedRelayFrontendOwner:
                 return prior.begin_drain(receipt,old["resources"])
             try:
                 result=tls.transition_private_relay_frontend(self.generation.base,
-                    expected_sha256=self.sha256,previous_reviews=self.reviews,
-                    current_reviews=self.reviews,review_current=supervisor.shared_control_reviews,
+                    expected_sha256=self.sha256,previous_reviews=previous,
+                    current_reviews=candidate,review_current=control_review,
                     reload_exact=self.generation.reload_exact,verify_exact=self.generation.verify_exact,
                     reviewed_web_ingress=review(),web_review_current=review,web_resources=resources,
                     predecessor_resources=old["resources"],successor_probe=stage["probe"],
@@ -2895,6 +2962,7 @@ class SharedRelayFrontendOwner:
                 self._web_stage=stage
                 self._web_successor=None
                 self.sha256=result["config_sha256"]
+                self.reviews=candidate
                 supervisor._web_resources=resources
                 supervisor._ingress=None
                 scheduled=self.start_ingress(stage["peer"],capacity=prior._capacity)
@@ -2942,7 +3010,7 @@ class SharedRelayFrontendOwner:
                     raise ValueError("shared web scheduler unavailable")
                 resources=stage["resources"]
                 web=resources.review(self.supervisor._plane)
-                current=self.supervisor.shared_control_reviews()
+                current=self._current_web_control_reviews()
                 if tls._relay_frontend_review_digest(current)!=tls._relay_frontend_review_digest(self.reviews):
                     raise ValueError("shared web lease review changed")
                 review=tls._web_frontend_review(web,current)

@@ -1052,7 +1052,11 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
     def test_shared_web_successor_drain_deadline_closes_old_connections(self):
         self._exercise_shared_web_successor(rollover=True,expire=True)
 
-    def _exercise_shared_web_successor(self,*,rollover,expire=False):
+    @unittest.skipUnless(sys.platform=="linux","native control successor staging")
+    def test_shared_web_control_successor_keeps_existing_scheduler_lease_binding(self):
+        self._exercise_shared_web_successor(rollover=True,control_addition=True)
+
+    def _exercise_shared_web_successor(self,*,rollover,expire=False,control_addition=False):
         import base64
         import hashlib
         import pwd
@@ -1077,7 +1081,21 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
         path=root/"etc/drlink/frontend.conf"
         owner_id="a"*32
         lease_id="c"*32
-        review={"lease_id":lease_id,"owner_id":owner_id,"server_epoch":"epoch"}
+        def control_review(lid,scope,port,link=None):
+            r={"schema_version":1,"activation":"NOT_ACTIVE","deployment_mode":"single443",
+               "lease_id":lid,"owner_id":owner_id,"server_epoch":"epoch","scope_digest":scope,
+               "control_host":"control.example.com","control_port":443,
+               "control_tls_name":"drlink-relay-"+lid+".control.example.com","private_port":port}
+            if link is not None:
+                r["replacement"]=link
+            r["digest"]=frontend._web_ingress_digest(r)
+            return r
+        review=control_review(lease_id,"d"*64,18002)
+        candidate_id="1"*32
+        link={"predecessor_lease_id":lease_id,"predecessor_scope_digest":review["scope_digest"],
+              "predecessor_attempt":{"attempt_id":"e"*32,"sequence":1},
+              "attempt":{"attempt_id":"f"*32,"sequence":2}}
+        extra=control_review(candidate_id,"2"*64,18003,link)
         prior=tls._PRIVATE_RELAY_FRONTEND_MARKER+tls._relay_frontend_review_digest([review]).encode()+b"\nprior"
         path.write_bytes(prior)
         route=dict(id="pub",owner_id=owner_id,hostname="portal.example.com",proxy_name="proxy",
@@ -1098,10 +1116,22 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
         supervisor.shared_control_reviews=mock.Mock(return_value=[review])
         lease_route=dict(publication_id="pub",owner_id=owner_id,proxy_name="proxy",generation=1,
                          selector_digest="b"*64,relay_port=18001,server_epoch="epoch")
-        lease={"lease_id":lease_id,"scope":{"plan_digest":plan["digest"],
-                "routes":{"proxy":lease_route}},"material_receipt":{"control_review":review}}
+        lease={"lease_id":lease_id,"scope":{"plan_digest":plan["digest"],"owner_id":owner_id,
+                "digest":review["scope_digest"],"routes":{"proxy":lease_route}},
+                "material_receipt":{"control_review":review}}
         supervisor._lanes={lease_id:{"lease":lease,
             "source_bindings":mock.Mock(spec=frontend.NativeWebIngressSourceBindings)}}
+        if control_addition:
+            candidate={"lease_id":candidate_id,"replacement":link,
+                "scope":{"owner_id":owner_id,"digest":extra["scope_digest"],"plan_digest":plan["digest"],
+                         "routes":{"proxy":{**lease_route,"relay_port":18004}}},
+                "material_receipt":{"control_review":extra}}
+            supervisor._lanes[candidate_id]={"lease":candidate,"preparation_only":True}
+            supervisor._authority_current.side_effect=lambda lane:not lane.get("preparation_only",False)
+            supervisor._control_authority_current=mock.Mock(return_value=True)
+            supervisor._verified_public_web_lease=mock.Mock(return_value=lease)
+            supervisor.shared_control_reviews.side_effect=lambda **kw: (
+                [review,extra] if kw.get("preparation_lease_id")==candidate_id else [review])
         generation=object.__new__(tls.NativeRelayFrontendGeneration)
         generation.base=root
         generation.path=path
@@ -1227,7 +1257,13 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
                             self.assertTrue(entered.wait(5))
                             unadmitted.connect(peer.listeners["pub"][1])
                             self.assertTrue(pending.wait(5))
-                            owner.stage_web_successor(http_port=18480)
+                            if control_addition:
+                                owner.stage_web_control_successor(candidate_id)
+                                self.assertEqual(owner._web_successor["control_reviews"],[review,extra])
+                                self.assertEqual(owner._web_successor["resources"].bindings,bindings)
+                                self.assertEqual(owner.reviews,[review])
+                            else:
+                                owner.stage_web_successor(http_port=18480)
                             successor=owner._web_successor["resources"]
                             new_peer=owner._web_successor["peer"]
                             # For new connections only, simulate the next
@@ -1241,6 +1277,12 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
                             self.assertTrue(scheduler.draining())
                             self.assertFalse(scheduler.lease_admission_current(lease_id))
                             self.assertTrue(replacement.lease_admission_current(lease_id))
+                            if control_addition:
+                                self.assertEqual(owner.reviews,[review,extra])
+                                self.assertEqual(owner._current_web_control_reviews(),[review,extra])
+                                self.assertEqual(generation.verified_web_review["routes"][0]["lease_id"],lease_id)
+                                self.assertFalse(replacement.owns_lease(candidate_id))
+                                self.assertFalse(replacement.lease_admission_current(candidate_id))
                             self.assertTrue(authorized_callbacks[0]())
                             self.assertFalse(scheduler.draining_connection_current(
                                 connections[0],lease_id,peer.listeners["pub"][0],"wrong-proxy",peer))
@@ -1272,9 +1314,12 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
                                 self.assertEqual(scheduler.active_count()+replacement.active_count(),2)
                                 self.assertFalse(owner.reap_web_predecessor())
                                 # The old pin cannot bypass live lease authority.
+                                saved_effect=supervisor._authority_current.side_effect
+                                supervisor._authority_current.side_effect=None
                                 supervisor._authority_current.return_value=False
                                 self.assertFalse(authorized_callbacks[0]())
                                 supervisor._authority_current.return_value=True
+                                supervisor._authority_current.side_effect=saved_effect
                                 if expire:
                                     deadline_ns=scheduler._drain_receipt["deadline_ns"]
                                     with mock.patch.object(tls.time,"monotonic_ns",return_value=deadline_ns):

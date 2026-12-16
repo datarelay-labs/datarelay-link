@@ -1371,11 +1371,13 @@ def _web_relay_leases_locked(plane):
                 review=receipt['control_review']
                 if (not isinstance(review,dict)
                         or validate_web_relay_control_routes([review],public_host=review.get('control_host'),
-                            frontend_port=review.get('control_port'))!={review.get('control_tls_name'):lease['scope']['control_port']}
+                            frontend_port=review.get('control_port'),
+                            retained_replacement=lease.get('replacement'))!={review.get('control_tls_name'):lease['scope']['control_port']}
                         or review['lease_id']!=lease['lease_id']
                         or review['owner_id']!=lease['scope']['owner_id']
                         or review['server_epoch']!=lease['scope']['server_epoch']
-                        or review['scope_digest']!=lease['scope']['digest']):
+                        or review['scope_digest']!=lease['scope']['digest']
+                        or review.get('replacement')!=lease.get('replacement')):
                     raise ValueError('invalid retained relay control review')
         if 'runtime_claim' in lease:
             claim=lease['runtime_claim']
@@ -2478,11 +2480,81 @@ def review_web_relay_control_endpoint(plane,lease,*,config=None):
             'server_epoch':scope['server_epoch'],'scope_digest':scope['digest'],
             'control_host':host,'control_port':port,'control_tls_name':name,
             'private_port':scope['control_port']}
+    if 'replacement' in lease:
+        from copy import deepcopy
+        review['replacement']=deepcopy(lease['replacement'])
     review['digest']=_web_ingress_digest(review)
     return review
 
 
-def validate_web_relay_control_routes(reviews,*,public_host,frontend_port,reserved_ports=(),reserved_hosts=()):
+def web_relay_serving_control_reviews(reviews,*,retained_replacement=None):
+    """Select serving predecessor only in an exact linked control pair.
+
+    A candidate review authorizes a control mapping, never a Web binding.
+    The isolated singleton exception is for the lease ledger's own receipt
+    validation only. Rendering must supply the actual predecessor review.
+    """
+    groups={}
+    for review in reviews:
+        groups.setdefault(review['owner_id'],[]).append(review)
+    serving={}
+    pairs=0
+    for owner,group in groups.items():
+        linked=[r for r in group if 'replacement' in r]
+        if not linked:
+            if len(group)!=1:
+                raise ValueError('private relay control owner collision')
+            serving[owner]=group[0]
+            continue
+        if len(linked)!=1:
+            raise ValueError('private relay control replacement collision')
+        candidate=linked[0]
+        link=_validate_web_relay_replacement(candidate['replacement'])
+        if (candidate['lease_id']==link['predecessor_lease_id']
+                or candidate['scope_digest']==link['predecessor_scope_digest']):
+            raise ValueError('private relay control replacement identity collision')
+        if len(group)==1 and retained_replacement==link:
+            serving[owner]=candidate
+            continue
+        if len(group)!=2 or retained_replacement is not None:
+            raise ValueError('private relay control predecessor unavailable')
+        prior=next(r for r in group if r is not candidate)
+        if (prior['lease_id']!=link['predecessor_lease_id']
+                or prior['scope_digest']!=link['predecessor_scope_digest']
+                or prior['server_epoch']!=candidate['server_epoch']
+                or prior['control_host']!=candidate['control_host']
+                or prior['control_port']!=candidate['control_port']
+                or prior['private_port']==candidate['private_port']):
+            raise ValueError('private relay control replacement binding changed')
+        pairs+=1
+        if pairs>1:
+            raise ValueError('only one control replacement may be prepared')
+        serving[owner]=prior
+    return serving
+
+
+def web_relay_control_successor_reviews(previous,current):
+    """Same serving reviews, with at most one exact linked control addition/removal."""
+    try:
+        if previous==current:
+            return True
+        before=web_relay_serving_control_reviews(previous)
+        after=web_relay_serving_control_reviews(current)
+        if before!=after:
+            return False
+        a={r['lease_id']:r for r in previous}
+        b={r['lease_id']:r for r in current}
+        if len(a)!=len(previous) or len(b)!=len(current):
+            return False
+        if any(a[k]!=b[k] for k in a.keys()&b.keys()):
+            return False
+        delta=[r for k,r in a.items() if k not in b]+[r for k,r in b.items() if k not in a]
+        return len(delta)==1 and 'replacement' in delta[0]
+    except (ValueError,KeyError,TypeError):
+        return False
+
+
+def validate_web_relay_control_routes(reviews,*,public_host,frontend_port,reserved_ports=(),reserved_hosts=(),retained_replacement=None):
     """Pure frontend input validator; never discover or activate routes.
 
     A trusted lifecycle must re-review exact live claims and child ownership
@@ -2499,15 +2571,14 @@ def validate_web_relay_control_routes(reviews,*,public_host,frontend_port,reserv
     used_names={str(h).lower() for h in reserved_hosts if h}|{host}
     used_ports=set(reserved_ports)|{frontend_port}
     routes={}
-    owners=set()
     for r in reviews:
-        if (not isinstance(r,dict) or set(r)!=fields
+        if (not isinstance(r,dict) or set(r)-{'replacement'}!=fields
                 or type(r['schema_version']) is not int or r['schema_version']!=1
                 or r['activation']!='NOT_ACTIVE' or r['deployment_mode']!='single443'
                 or r['digest']!=_web_ingress_digest({k:v for k,v in r.items() if k!='digest'})
                 or not isinstance(r['lease_id'],str) or not re.fullmatch(r'[0-9a-f]{32}',r['lease_id'])
                 or not isinstance(r['owner_id'],str) or not re.fullmatch(r'[0-9a-f]{32}',r['owner_id'])
-                or r['owner_id'] in owners or not isinstance(r['server_epoch'],str) or not r['server_epoch']
+                or not isinstance(r['server_epoch'],str) or not r['server_epoch']
                 or not isinstance(r['scope_digest'],str) or not re.fullmatch(r'[0-9a-f]{64}',r['scope_digest'])
                 or r['control_host']!=host or type(r['control_port']) is not int or r['control_port']!=frontend_port
                 or r['control_tls_name']!='drlink-relay-'+r['lease_id']+'.'+host
@@ -2516,10 +2587,10 @@ def validate_web_relay_control_routes(reviews,*,public_host,frontend_port,reserv
                 or type(r['private_port']) is not int or not 1024<r['private_port']<=65535
                 or r['private_port'] in used_ports):
             raise ValueError('private relay control review or route collision')
-        owners.add(r['owner_id'])
         used_names.add(r['control_tls_name'])
         used_ports.add(r['private_port'])
         routes[r['control_tls_name']]=r['private_port']
+    web_relay_serving_control_reviews(reviews,retained_replacement=retained_replacement)
     return routes
 
 
@@ -5597,10 +5668,9 @@ def render_nginx_conf(
             raise ValueError('high-port Web qualification does not coexist with legacy routes')
         if web['plan']['topology']['deployment_mode']!='single443':
             raise ValueError('shared web ingress requires single443 plan')
-        reviewed_owners={r['owner_id'] for r in relay_control_reviews
-                         if r['server_epoch']==web['plan']['server_epoch']}
-        if (reviewed_owners!={r['owner_id'] for r in selected}
-                or len(reviewed_owners)!=len(relay_control_reviews)):
+        reviewed_owners=web_relay_serving_control_reviews(relay_control_reviews)
+        if (set(reviewed_owners)!={r['owner_id'] for r in selected}
+                or any(r['server_epoch']!=web['plan']['server_epoch'] for r in relay_control_reviews)):
             raise ValueError('shared web ingress owner or Server epoch mismatch')
         required_certs={r['certificate']['scope_id'] for r in selected if 'certificate' in r}
         required_trust={r['id'] for r in selected if r.get('origin_tls_name')}
