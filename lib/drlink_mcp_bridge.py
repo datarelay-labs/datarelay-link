@@ -1146,6 +1146,9 @@ class MCPBridge:
 
     def _call_server_self(self, principal, name: str, arguments: dict) -> dict:
         """Server-target policy is independent of enrolled Managed Host identity."""
+        from drlink_control_db import execution_maintenance_pending
+        if name not in ("get_server","get_system_info") and execution_maintenance_pending(self.root):
+            return _text_result("DENY: AI execution unavailable during Server maintenance",is_error=True)
         if not self._native_server_selected and name not in ("get_server","get_system_info"):
             from frp_server_config import server_execution_migration_required,ConfigError
             reason=None

@@ -876,6 +876,20 @@ def retain_uei_security_floor(conn: sqlite3.Connection) -> None:
                  (str(UEI_SECURITY_FLOOR),))
 
 
+def uei_recovery_epoch(conn: sqlite3.Connection):
+    row=conn.execute("SELECT value FROM system_meta WHERE key='uei_recovery_epoch'").fetchone()
+    return row[0] if row else None
+
+
+def execution_maintenance_pending(root=None):
+    """The existing durable Server transaction marker fences AI admission.
+    Network and enrollment operations do not use this guard."""
+    marker=Path(root or "/")/"var/lib/drlink/server-update-pending.json"
+    try:marker.lstat()
+    except FileNotFoundError:return False
+    return True
+
+
 def integrity_check(conn: sqlite3.Connection) -> None:
     row = conn.execute("PRAGMA integrity_check").fetchone()
     if not row or str(row[0]).lower() != "ok":

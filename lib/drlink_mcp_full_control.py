@@ -790,7 +790,8 @@ class FullControlRuntime:
             return True
         try:
             from frp_server_config import server_execution_migration_required
-            if server_execution_migration_required(self.policy_root):
+            from drlink_control_db import execution_maintenance_pending
+            if execution_maintenance_pending(self.policy_root) or server_execution_migration_required(self.policy_root):
                 return False
             plane = self._policy_plane()
             try:
@@ -812,7 +813,8 @@ class FullControlRuntime:
             denied = []
             try:
                 from frp_server_config import server_execution_migration_required
-                if server_execution_migration_required(self.policy_root):
+                from drlink_control_db import execution_maintenance_pending
+                if execution_maintenance_pending(self.policy_root) or server_execution_migration_required(self.policy_root):
                     raise FullControlDenied("Native execution migration requires legacy job revocation")
                 plane = self._policy_plane()
                 try:

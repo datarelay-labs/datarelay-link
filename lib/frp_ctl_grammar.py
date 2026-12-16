@@ -3714,13 +3714,14 @@ def _match_restore(tokens, role, names=None):
         if len(tokens) == 1:
             return incomplete("Missing resource.", ["restore backup <path>"], ["backup"])
         return incomplete("Missing backup path.", ["restore backup <path>"])
-    if tokens[1] == "backup":
-        if len(tokens) != 3:
-            return incomplete("Unexpected arguments.", ["restore backup <path>"])
-        return {"status": "ok", "action": "restore_backup", "path": tokens[2], "passthrough": []}
-    if len(tokens) != 2:
-        return incomplete("Unexpected arguments.", ["system restore <PATH>"])
-    return {"status": "ok", "action": "restore_backup", "path": tokens[1], "passthrough": []}
+    rest=tokens[2:] if tokens[1]=="backup" else tokens[1:]
+    if len(rest)==2 and rest[1]=="withdraw-execution":
+        return {"status":"ok","action":"restore_backup","path":rest[0],
+                "withdraw_execution":"1","passthrough":[]}
+    if len(rest)!=1:
+        return incomplete("Unexpected arguments.",["system restore <PATH> [withdraw-execution]"])
+    return {"status":"ok","action":"restore_backup","path":rest[0],"passthrough":[]}
+
 
 
 def _match_add(tokens, role, names=None):

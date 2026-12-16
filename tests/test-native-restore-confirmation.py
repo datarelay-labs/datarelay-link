@@ -21,7 +21,7 @@ def extract_function(source, name):
 
 
 class NativeRestoreConfirmation(unittest.TestCase):
-    def run_boundary(self, answer="", *, tty=False, preflight=0, bypass=False):
+    def run_boundary(self, answer="", *, tty=False, preflight=0, bypass=False, withdraw=False):
         source = (ROOT / "tools/frpctl").read_text()
         function = "frpctl_confirm_restore() {" + source.split(
             "frpctl_confirm_restore() {", 1)[1].split("\n}\n", 1)[0] + "\n}\n"
@@ -43,7 +43,9 @@ class NativeRestoreConfirmation(unittest.TestCase):
 frpctl_restore_preflight() { printf 'preflight\\n' >> "$CALLS"; return "$PREFLIGHT_RC"; }
 frpctl_require_server() { return 0; }
 frpctl_load_passthrough() { :; }
-frpctl_json_get() { printf '/fixture/not-an-archive'; }
+frpctl_json_get() {
+  if [[ "$2" == withdraw_execution ]]; then printf '%s' "$WITHDRAW"; else printf '/fixture/not-an-archive'; fi
+}
 frpctl_read() {
   printf '%s' "$1" >&2
   if [[ -n "${FRP_CTL_TEST_INPUT:-}" ]]; then printf y; return 0; fi
@@ -67,7 +69,7 @@ if [[ "$dispatch_rc" != 0 ]]; then exit "$dispatch_rc"; fi
 exit "$_FRP_CTL_RC"
 """)
             env = dict(os.environ, CALLS=str(marker), PREFLIGHT_RC=str(preflight),
-                       BYPASS="1" if bypass else "0")
+                       BYPASS="1" if bypass else "0",WITHDRAW="1" if withdraw else "0")
             # Test-only automation knobs must not substitute for an actual TTY.
             if bypass:
                 env.update(FRP_CTL_TEST_INPUT="y", FRP_RESTORE_YES="1",
@@ -108,6 +110,14 @@ exit "$_FRP_CTL_RC"
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(calls, ["preflight",
                                 "mock-invocation:frp-restore --yes /fixture/not-an-archive"])
+
+    def test_execution_withdrawal_requires_same_interactive_boundary(self):
+        result,calls=self.run_boundary("yes",tty=True,withdraw=True)
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+        self.assertEqual(calls,["preflight","mock-invocation:frp-restore --yes --withdraw-execution /fixture/not-an-archive"])
+        result,calls=self.run_boundary("yes",withdraw=True,bypass=True)
+        self.assertNotEqual(result.returncode,0)
+        self.assertEqual(calls,[])
 
     def test_actual_tty_no_and_default_cancel_without_mock_invocation(self):
         for answer in ("n", ""):

@@ -42,6 +42,7 @@ def seed_valid_tree(root: Path, marker: str) -> None:
     (root / "etc/drlink/config.json").write_text(
         json.dumps(
             {
+                "public_ip": "192.0.2.10",
                 "port_start": 6000,
                 "port_end": 6098,
                 "egress_listen_port": 6102,
@@ -232,6 +233,92 @@ class CorruptCurrentRestoreTests(unittest.TestCase):
             self.assertIsNone(plane.get_client("b" * 32))
         finally:
             plane.close()
+
+    @unittest.skipUnless(os.geteuid()==0 and sys.platform.startswith("linux"),
+                         "protected UEI restore requires local root")
+    def test_uei_reviewed_restore_and_rollback_never_restore_execution_authority(self):
+        from frp_server_config import persist_server_execution_approval,load_server_execution_record
+        from drlink_control_plane import ControlPlane
+        from drlink_control_db import ControlPlaneError,has_uei_execution_state,uei_recovery_epoch
+        import drlink_v24 as v24
+        original=persist_server_execution_approval(self.root,expected_generation=None)
+        plane=ControlPlane(str(self.root))
+        try:
+            plane.set_ai_principal("restore-bot",enabled=True)
+            plane.rotate_ai_credential("restore-bot")
+            principal=plane.get_principal("restore-bot")
+            v24.set_permission_object(plane,"restore-ops",permissions=["command-exec"],oneshot=True)
+            v24.set_ai_access_rule(plane,"restore-rule",source="restore-bot",destination="server:self",
+                permission="restore-ops",paths=["/tmp/**"],execution={"mode":"host-default"},enabled=True,oneshot=True,confirm=True)
+            with plane.batch():
+                job=plane.enqueue_ai_job(principal_id=principal["id"],endpoint_object_id="fixture",
+                    client_id="client-good",capability="exec",arguments={"command":"true"},patterns=["/tmp/**"],timeout=30)
+            previous_revision=plane.current_revision()
+        finally:plane.close()
+        archive=self._make_valid_backup()
+        import hashlib
+        digest=hashlib.sha256(archive.read_bytes()).hexdigest()
+        def invoke(*args,env=None):
+            return subprocess.run([sys.executable,str(self.restore_tool),*args,str(archive)],
+                env=env or self.env,capture_output=True,text=True,timeout=45)
+        before=load_server_execution_record(self.root)
+        blocked=invoke("--yes")
+        self.assertNotEqual(blocked.returncode,0)
+        self.assertIn("UEI_SECURITY_FLOOR",blocked.stderr)
+        active=invoke("--yes","--withdraw-execution")
+        self.assertNotEqual(active.returncode,0)
+        self.assertIn("terminal or expired",active.stderr)
+        self.assertEqual(load_server_execution_record(self.root),before)
+        self.assertFalse((self.root/"var/lib/drlink/server-update-pending.json").exists())
+        plane=ControlPlane(str(self.root))
+        try:
+            with plane.batch():
+                plane.conn.execute("UPDATE ai_jobs SET status='expired' WHERE id=?",(job,))
+                plane.conn.execute("UPDATE clients SET label='changed-after-backup' WHERE id='client-good'")
+            plane.upsert_client("b"*32,label="new-client",hostname="new-client")
+        finally:plane.close()
+        sentinel=self.root/"var/lib/drlink/server-jobs/retained-receipt"
+        sentinel.parent.mkdir();sentinel.write_bytes(b"durable-live-receipt")
+        valid=invoke("--validate","--withdraw-execution")
+        self.assertEqual(valid.returncode,0,valid.stdout+valid.stderr)
+        self.assertEqual(load_server_execution_record(self.root),before)
+        success=invoke("--yes","--withdraw-execution")
+        self.assertEqual(success.returncode,0,success.stdout+success.stderr)
+        def inspect(expected_label,prior_generation):
+            record=load_server_execution_record(self.root)
+            self.assertIsNone(record["profile"])
+            self.assertNotEqual(record["generation"],prior_generation)
+            plane=ControlPlane(str(self.root))
+            try:
+                self.assertTrue(has_uei_execution_state(plane.conn))
+                self.assertEqual(uei_recovery_epoch(plane.conn),record["generation"])
+                self.assertEqual(plane.get_client("client-good")["label"],expected_label)
+                self.assertFalse(plane.get_principal("restore-bot")["enabled"])
+                self.assertIsNone(plane.get_principal("restore-bot")["credential_hash"])
+                self.assertEqual(plane.conn.execute("SELECT enabled FROM ai_policy_rules WHERE name='restore-rule'").fetchone()[0],0)
+                self.assertFalse(plane.conn.execute("SELECT 1 FROM ai_jobs WHERE status IN ('queued','running')").fetchone())
+                self.assertEqual(plane.conn.execute("SELECT uei_lease_revoked FROM ai_jobs WHERE id=?",(job,)).fetchone()[0],1)
+                with self.assertRaisesRegex(ControlPlaneError,"Compatible account-bound"):
+                    plane.assert_legacy_ai_claim_allowed("client-good")
+                self.assertGreater(plane.current_revision(),previous_revision)
+            finally:plane.close()
+            self.assertEqual(sentinel.read_bytes(),b"durable-live-receipt")
+            self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(),digest)
+            self.assertFalse((self.root/"var/lib/drlink/server-update-pending.json").exists())
+            return record["generation"]
+        generation=inspect("good",original["generation"])
+        plane=ControlPlane(str(self.root))
+        try:
+            with plane.batch():
+                plane.conn.execute("UPDATE clients SET label='before-failed-restore' WHERE id='client-good'")
+        finally:plane.close()
+        # Failure after data cutover: rollback restores network data but must
+        # never restore pre-recovery AI approval or credentials.
+        env=dict(self.env,FRP_RESTORE_HOOK_RESTART_FAIL="1")
+        failed=invoke("--yes","--withdraw-execution",env=env)
+        self.assertNotEqual(failed.returncode,0)
+        self.assertIn("previous state was restored",failed.stderr)
+        inspect("before-failed-restore",generation)
 
     def test_valid_backup_corrupted_registry(self):
         archive = self._make_valid_backup()

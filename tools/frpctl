@@ -3514,9 +3514,9 @@ frpctl_restore_backup_dir() {
 # Read-only preflight for system restore. Prints operator summary.
 # Exit 0 = ok to confirm/continue, 2 = version mismatch / refuse, 1 = other error.
 frpctl_restore_preflight() {
-  local archive="$1"
+  local archive="$1" withdraw="${2:-0}"
   local root="${FRP_DEPLOY_TEST_ROOT:-${FRP_CTL_TEST_ROOT:-}}"
-  python3 - "$archive" "$root" "${_FRPCTL_DIR}" <<'PY'
+  python3 - "$archive" "$root" "${_FRPCTL_DIR}" "$withdraw" <<'PY'
 import json, sys, tarfile, importlib.util, os
 from pathlib import Path
 
@@ -3648,6 +3648,11 @@ if restore_mod is not None:
     tmp = None
     try:
         tmp, extracted = restore_mod.validate_to_temp(archive, require_semantic=True)
+        withdraw=sys.argv[4]=="1"
+        if restore_mod.assert_execution_restore_floor(root,extracted,withdraw=withdraw):
+            restore_mod._assert_execution_quiescent(root)
+            print("Execution recovery: local approval will be withdrawn; restored AI identities and Rules disabled; AI credentials revoked. Reapproval and new credentials required.")
+            print()
         impact = restore_mod.calculate_restore_access_security_impact(root, extracted)
         if impact:
             print("Access security impact")
@@ -3772,7 +3777,7 @@ PY
 }
 
 frpctl_confirm_restore() {
-  local archive="$1"
+  local archive="$1" withdraw="${2:-0}"
   local ans=""
   if [[ ! -t 0 ]]; then
     echo "ERROR: restore requires interactive TTY confirmation." >&2
@@ -3780,7 +3785,7 @@ frpctl_confirm_restore() {
     echo "No changes were applied." >&2
     return 1
   fi
-  frpctl_restore_preflight "$archive"
+  frpctl_restore_preflight "$archive" "$withdraw"
   local rc=$?
   if [[ "$rc" -eq 2 ]]; then
     return 2
@@ -5041,11 +5046,12 @@ frpctl_dispatch_canonical() {
       frpctl_require_server || return 1
       frpctl_load_passthrough "$result"
       _restore_path="$(frpctl_json_get "$result" path)"
+      _restore_withdraw="$(frpctl_json_get "$result" withdraw_execution)"
       _restore_rc=0
       # Capture with `cmd || rc=$?` — plain `rc=$?` after a failing call is
       # lost under `set -e`, and a non-zero `return` here is swallowed by the
       # canonical dispatcher which only exports `_FRP_CTL_RC`.
-      frpctl_confirm_restore "$_restore_path" || _restore_rc=$?
+      frpctl_confirm_restore "$_restore_path" "$_restore_withdraw" || _restore_rc=$?
       if [[ "$_restore_rc" -eq 3 ]]; then
         return 0
       fi
@@ -5056,7 +5062,11 @@ frpctl_dispatch_canonical() {
       # Product-owned interactive confirmation already completed. Pass --yes so
       # frp-restore's authoritative security-impact gate does not double-prompt;
       # it still recalculates against live state immediately before cutover.
-      frpctl_run frp-restore --yes "$_restore_path"
+      if [[ "$_restore_withdraw" == "1" ]]; then
+        frpctl_run frp-restore --yes --withdraw-execution "$_restore_path"
+      else
+        frpctl_run frp-restore --yes "$_restore_path"
+      fi
       ;;
     doctor)
       if ! type frp_doctor_main >/dev/null 2>&1; then

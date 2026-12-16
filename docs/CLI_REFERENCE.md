@@ -759,3 +759,21 @@ implicit default-DENY-only policy model
 ```
 
 Use the Network/Service/Permission Object model, AI Identity, Remote Service, and plane-specific policy semantics defined by the Master: Remote Access supports BLACKLIST/WHITELIST; Internet Access and AI Access are WHITELIST-only and deny-by-default.
+
+### UEI disaster recovery — development source
+
+Validate an archive with `system backup validate <PATH>`. A UEI archive
+is forensic evidence, not renewed authority. When the live or archived
+state has UEI history, use `system restore <PATH> withdraw-execution`
+and review the interactive confirmation. The internal restore backend
+uses `--withdraw-execution`. Restore requires readable, quiescent
+current execution history; outstanding attempts or reservations deny.
+The existing transaction preserves the original archive and native
+receipt directory, restores network/enrollment configuration, but
+withdraws local execution approval, disables restored AI identities and
+Rules and revokes AI credentials. Automatic rollback likewise does
+not revive execution authority. Reapprove local execution and review
+central AI Access and credentials before enabling execution again.
+Database-only restore of UEI authority, recovery with missing/corrupt
+live execution history, and installed candidate qualification are not
+yet supported. No change to the public TTY confirmation requirement.

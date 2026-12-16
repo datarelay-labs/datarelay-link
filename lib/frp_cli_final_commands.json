@@ -782,15 +782,21 @@
     "roles": "server",
     "category": "System",
     "summary": "Restore from a backup archive",
-    "detail": "Same-version restore only unless a migration exists. Shows a product-owned preflight and requires interactive y/N confirmation before mutation; non-interactive restore fails closed. Creates a pre-restore snapshot, replaces server state, and restarts services with automatic rollback on failure. First run system backup validate <PATH> (read-only). After restore inspect show status and system diagnostics. If restore or rollback fails, preserve the archive and error evidence before further recovery.",
+    "detail": "Same-version restore only unless a migration exists. Shows a product-owned preflight and requires interactive y/N confirmation before mutation; non-interactive restore fails closed. Creates a pre-restore snapshot and restarts services with automatic rollback on failure. UEI authority requires explicit withdraw-execution and quiescent current execution history; local approval is withdrawn, restored AI identities and Rules disabled, and AI credentials revoked on restore and rollback. First run system backup validate <PATH> (read-only). After restore inspect show status and system diagnostics. If restore or rollback fails, preserve the archive and error evidence before further recovery.",
     "examples": [
-      "system restore /var/lib/drlink/backups/b.tar.gz"
+      "system restore /var/lib/drlink/backups/b.tar.gz",
+      "system restore /var/lib/drlink/backups/b.tar.gz withdraw-execution"
     ],
     "args": [
       {
         "name": "<path>",
         "complete": "path",
         "required": true
+      },
+      {
+        "name": "[withdraw-execution]",
+        "complete": ["withdraw-execution"],
+        "required": false
       }
     ],
     "tail": null,

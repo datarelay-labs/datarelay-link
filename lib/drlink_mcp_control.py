@@ -328,6 +328,9 @@ UEI_SECURITY_FLOOR = 1
 
 def _load_server_approval(base):
     from frp_server_config import load_server_execution_record,ConfigError
+    from drlink_control_db import execution_maintenance_pending
+    if execution_maintenance_pending(base):
+        return None
     try:
         record=load_server_execution_record(base)
         return record["profile"] if record is not None else None

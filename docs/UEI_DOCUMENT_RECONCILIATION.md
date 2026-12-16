@@ -924,3 +924,42 @@ previous HEAD be03c617 in temporary archived source
 sj_971382cf4d76f7ad6e0ff784e2c41fc1. Do not weaken existing tests or
 claim full restoration qualification. No packaged artifact, service,
 account, permission, production or release changes.
+
+## UEI-3 source checkpoint — reviewed quiescent withdrawal recovery
+
+Full disaster recovery now has an explicit withdrawal mode, rather
+than blanket refusal of UEI archives. Existing lifecycle/control locks,
+pre-restore backup and pending marker are reused. Reject unresolved
+live attempts/reservations; verify again after a durable marker and
+MCP owner stop in the real service path. A SQLite writer barrier drains
+prior claim mutations. The marker fences local/remote AI admission and
+renewal, without changing network/enrollment authority. Stage independent
+sanitized config and checkpointed DB copies for candidate and rollback;
+do not publish historical local approval, credential or job authority.
+Both copies retain a fresh recovery epoch, local withdrawal marker,
+disabled AI identities/Rules, revoked bearer/OAuth credentials, cleared
+negotiation readiness and terminalized/revoked old jobs. Restore/rollback
+verify this state before marker removal. Preserve the existing native
+receipt directory, original backup and pre-restore snapshot. Restored
+legacy AI claims are denied globally in that recovered DB; network
+connectivity stays separate. Public system restore PATH withdraw-execution
+uses the same interactive confirmation and preflight.
+
+Actual isolated full backup/restore fixture success and injected restart
+failure/automatic rollback: sj_e5a840f4d2e792d1c5be583eea248de5 PASS;
+final focused recheck sj_4d73dabf7ed56bd1786207290c761364 PASS (1 restore,
+6 interactive boundary, 1 software/floor; public grammar parity PASS).
+Combined targeted suite sj_cb02529450ef5f381ecdcdbb47a8e361 PASS:
+8/8 full restore including the new test; 8 existing restore preflight
+checks; 15/15 atomic cutover; 31/31 AI Access; 9/9 Bridge (63 unittest
+cases plus 8 preflight checks). Prior three restore fixture errors fixed
+by specifying required TEST-NET public_ip; no acceptance test relaxed.
+The retained receipt assertion uses a fixture file, not an actual
+installed-job restart. Real systemd stop/restart path and cross-host
+upgrade/rollback are NOT_RUN in this increment. Current history must
+be readable and quiescent; missing/corrupt history and interrupted
+pending recovery remain fail-closed. Database-only UEI restore remains
+denied. No auto-approval or production/service changes. Next: complete
+installed updater-before-candidate bootstrap guard, global migration
+legacy denial and safe missing-history recovery policy; verify actual
+artifact closure and full native install/upgrade/rollback/restore.

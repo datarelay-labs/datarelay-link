@@ -1737,7 +1737,7 @@ def domain_help(topic, role):
                     "  system update check-engine",
                     "  system backup",
                     "  system backup validate <PATH>",
-                    "  system restore <PATH>",
+                    "  system restore <PATH> [withdraw-execution]",
                     "  system revisions",
                     "  system revision <REVISION>",
                     "  system diff <REVISION_A> <REVISION_B>",
