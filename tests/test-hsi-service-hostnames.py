@@ -2049,6 +2049,194 @@ class HsiServiceHostnames(unittest.TestCase):
             self.assertEqual(generation.previous_workers,{new})
             self.assertTrue(generation.reload_pending)
 
+    def test_native_web_successor_commits_only_after_exact_new_cohort_proof(self):
+        import base64
+        import hashlib
+        import signal
+        import socket
+        from copy import deepcopy
+        from types import SimpleNamespace
+        tls=drlink_mcp_tls
+        for fail in (False,True):
+            with self.subTest(probe_failure=fail):
+                root=Path(self.tmp)/("failed" if fail else "success")
+                (root/"etc/drlink").mkdir(parents=True)
+                path=root/"etc/drlink/frontend.conf"
+                directory=root/"sockets"
+                directory.mkdir(mode=0o700)
+                owner="a"*32
+                review={"lease_id":"c"*32,"owner_id":owner,"server_epoch":"epoch"}
+                route=dict(id="pub",owner_id=owner,hostname="portal.example.com",
+                    proxy_name="proxy",generation=1,selector_digest="b"*64,
+                    state="REVIEWED_INTENT",blockers=[],application="http",
+                    public_scheme="http",tls_mode=None)
+                plan=dict(schema_version=1,activation="NOT_ACTIVE",transport="LOOPBACK_QUALIFICATION_ONLY",
+                    server_epoch="epoch",topology={"idle_timeout_seconds":60},routes=[route])
+                plan["digest"]=frp_frontend._web_ingress_digest(plan)
+                bindings={"pub":dict(owner_id=owner,generation=1,proxy_name="proxy",
+                    selector_digest="b"*64,address="127.0.0.1",port=18001)}
+                web=dict(plan=plan,relay_bindings=bindings,certificate_files={},origin_trust_files={},
+                    http_port=18480,ipv6=False,socket_generation="a"*32)
+                successor=dict(web,socket_generation="b"*32)
+                generation=object.__new__(tls.NativeRelayFrontendGeneration)
+                generation.base=root
+                generation.path=path
+                generation.pidfd=42
+                generation._initialize_generation_state(object.__new__(tls.NativeRelayRouteProof),0.1)
+                old,new=(111,"10"),(222,"20")
+                cohort={old}
+                starts={111:"10"}
+                titles={old:b"nginx: worker process",new:b"nginx: worker process"}
+                generation._workers=lambda:set(cohort)
+                generation._master_current=lambda:True
+                generation._worker_title=lambda w:titles.get(w)
+                generation._source_boundary_current=mock.Mock(return_value=True)
+                def sha(raw):
+                    return hashlib.sha256(raw).hexdigest()
+                def encode(raw):
+                    return base64.b64encode(raw).decode()
+                def stage(w,prior,candidate,predecessor=None):
+                    gid=w["socket_generation"]
+                    material=root/("shared-web-"+gid)
+                    material.mkdir(mode=0o700)
+                    def identity(p):
+                        info=Path(p).lstat()
+                        return [info.st_dev,info.st_ino]
+                    listener=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+                    self.addCleanup(listener.close)
+                    sockpath=frp_frontend.native_ingress_socket_path(directory,{"publication_id":"pub"},
+                        socket_generation=gid)
+                    listener.bind(sockpath)
+                    listener.listen(1)
+                    record=dict(schema_version=1,transaction_id=gid,plan_digest=plan["digest"],
+                        prior_sha256=sha(prior),candidate_sha256=sha(candidate),phase="STAGED",
+                        directory=str(directory),directory_identity=identity(directory),material_dir=str(material),
+                        material_identity=identity(material),worker_uid=os.geteuid(),files={},
+                        sockets={sockpath:identity(sockpath)},pending=None,socket_generation=gid)
+                    resource=object.__new__(frp_frontend.NativeWebIngressResources)
+                    resource.root=root
+                    resource.listeners={'pub':listener}
+                    resource.transaction_id=gid
+                    resource.transferred=predecessor is None
+                    resource.predecessor_digest=predecessor
+                    resource.record_digest=tls._store_web_resource_record(root,record,
+                        previous_digest=None,predecessor_digest=predecessor)
+                    resource.assert_record_current=mock.Mock()
+                    resource.candidate_sha256=sha(candidate)
+                    resource.peer=SimpleNamespace(generation=generation,digest=sha(candidate),current=lambda:True)
+                    return resource
+                with mock.patch.object(tls,"_render_current_frontend_config",return_value=("candidate frontend",443)), \
+                        mock.patch.object(tls,"_validate_frontend_candidate"), \
+                        mock.patch("drlink_frpc_supervisor.process_start",side_effect=lambda pid:starts.get(pid,"")), \
+                        mock.patch.object(signal,"pidfd_send_signal",create=True) as send:
+                    prior=tls._PRIVATE_RELAY_FRONTEND_MARKER+tls._relay_frontend_review_digest([review]).encode()+b"\nprior"
+                    active,port=tls.render_reviewed_relay_generation(root,[review],web)
+                    candidate,_=tls.render_reviewed_relay_generation(root,[review],successor)
+                    path.write_bytes(active)
+                    first=stage(web,prior,active)
+                    first_record=tls._read_web_resource_record(root)
+                    first_review=tls._web_frontend_review(web,[review])
+                    journal=dict(schema_version=3,previous=encode(prior),candidate=encode(active),
+                        previous_sha256=sha(prior),candidate_sha256=sha(active),
+                        previous_reviews=[review],current_reviews=[review],previous_web_review=None,
+                        current_web_review=first_review,retired_web_reviews=[],resource_record=first_record,
+                        resource_phase="ACTIVE",termination_identity=None)
+                    tls._store_private_relay_frontend_journal(root,journal)
+                    generation.verified_generation=(sha(active),frozenset({old}))
+                    generation.verified_web_review=first_review
+                    generation.verified_web_peer=first.peer
+                    second=stage(successor,active,candidate,first.record_digest)
+                    pair=tls._read_web_resource_inventory(root)
+                    probe=object.__new__(tls.NativeWebRouteProof)
+                    probe.generation=generation
+                    probe.peer=second.peer
+                    probe.used=False
+                    probe.sources=["192.168.1.2"]
+                    probe.destinations={}
+                    probe.port=port
+                    def prove(expected,deadline=None):
+                        if expected["config_sha256"]==sha(active):
+                            self.assertIsNone(generation.web_probe)
+                            self.assertIs(generation.verified_web_peer,first.peer)
+                            return True
+                        self.assertEqual(generation._admission_workers(),{new})
+                        if generation.web_probe is None:
+                            return generation.verified_web_peer is second.peer
+                        self.assertIs(generation.web_probe,probe)
+                        self.assertEqual(tls._read_private_relay_frontend_journal(root)["resource_phase"],"APPLYING")
+                        if fail:
+                            return False
+                        generation.web_probe=None
+                        generation.verified_web_peer=second.peer
+                        return True
+                    generation._verify_route_behavior=prove
+                    fenced=[]
+                    def fence(receipt):
+                        record=tls._read_private_relay_frontend_journal(root)
+                        self.assertEqual(record["resource_phase"],"APPLYING")
+                        self.assertEqual(record["web_predecessor"]["resource_record"],first_record)
+                        self.assertEqual(record["worker_predecessor"],receipt)
+                        self.assertEqual(path.read_bytes(),active)
+                        self.assertIsNone(generation.web_probe)
+                        fenced.append(receipt)
+                        return True
+                    def reload(fd,sig):
+                        self.assertEqual((fd,sig),(42,signal.SIGHUP))
+                        self.assertEqual(len(fenced),1)
+                        self.assertEqual(path.read_bytes(),candidate)
+                        cohort.add(new)
+                        starts[222]="20"
+                        titles[old]=b"nginx: worker process is shutting down"
+                    send.side_effect=reload
+                    args=dict(expected_sha256=sha(active),previous_reviews=[review],current_reviews=[review],
+                        review_current=lambda:[review],reload_exact=generation.reload_exact,
+                        verify_exact=generation.verify_exact,reviewed_web_ingress=successor,
+                        web_review_current=lambda:deepcopy(successor),web_resources=second,
+                        predecessor_resources=first,successor_probe=probe,fence_predecessor=fence)
+                    if fail:
+                        with self.assertRaisesRegex(tls.McpTlsError,"paired quarantine required"):
+                            tls.transition_private_relay_frontend(root,**args)
+                        self.assertIsNone(generation.verified_generation)
+                    else:
+                        result=tls.transition_private_relay_frontend(root,**args)
+                        self.assertEqual(result["config_sha256"],sha(candidate))
+                        self.assertEqual(generation.verified_generation,(sha(candidate),frozenset({new})))
+                        self.assertIs(generation.verified_web_peer,second.peer)
+                        self.assertEqual(generation.previous_workers,{old})
+                    record=tls._read_private_relay_frontend_journal(root)
+                    self.assertEqual(record["resource_phase"],"APPLYING" if fail else "ACTIVE")
+                    self.assertEqual(record["web_predecessor"]["resource_record"],first_record)
+                    self.assertEqual(tls._read_web_resource_inventory(root),pair)
+                    self.assertEqual(path.read_bytes(),candidate)
+                    self.assertFalse(second.transferred)
+                    self.assertEqual(len(fenced),1)
+                    send.assert_called_once()
+                    if not fail:
+                        # No listener ownership is released while its FD or
+                        # its exact worker identity is still live.
+                        with self.assertRaisesRegex(ValueError,"scheduler teardown"):
+                            tls.reap_web_generation_predecessor(generation,first)
+                        first.listeners["pub"].close()
+                        self.assertFalse(tls.reap_web_generation_predecessor(generation,first))
+                        self.assertEqual(tls._read_web_resource_inventory(root),pair)
+                        cohort.remove(old)
+                        starts[111]="11"
+                        # Crash after durable reaped receipt, before ledger
+                        # reduction: retry must not remove current resources.
+                        with mock.patch.object(tls,"_write_web_resource_inventory",side_effect=SystemExit(137)):
+                            with self.assertRaises(SystemExit):
+                                tls.reap_web_generation_predecessor(generation,first)
+                        retained=tls._read_private_relay_frontend_journal(root)
+                        self.assertTrue(retained["web_predecessor"]["reaped"])
+                        self.assertEqual(tls._read_web_resource_inventory(root),pair)
+                        self.assertTrue(tls.reap_web_generation_predecessor(generation,first))
+                        self.assertEqual(tls._read_web_resource_inventory(root),
+                            {second.transaction_id:pair[second.transaction_id]})
+                        self.assertTrue(tls._web_resource_paths_absent(first_record))
+                        self.assertEqual(second.listeners["pub"].getsockopt(socket.SOL_SOCKET,socket.SO_ACCEPTCONN),1)
+                        self.assertEqual(path.read_bytes(),candidate)
+                        self.assertTrue(tls.reap_web_generation_predecessor(generation,first))
+
     def test_bound_web_journal_keeps_original_resource_identity_through_retirement(self):
         self._assert_bound_web_journal_identity(None)
 

@@ -3303,7 +3303,8 @@ def _store_private_relay_frontend_journal(base,record):
 def _validate_web_worker_overlap(record):
     receipt=record['worker_predecessor']
     if (record['schema_version']!=3 or record['resource_phase'] not in ('APPLYING','ACTIVE')
-            or record['previous_web_review'] is not None or record['retired_web_reviews']
+            or (record['previous_web_review'] is not None)!=('web_predecessor' in record)
+            or record['retired_web_reviews']
             or not record['previous_reviews'] or record['previous_reviews']!=record['current_reviews']
             or record['current_web_review'] is None
             or not isinstance(receipt,dict) or set(receipt)!={
@@ -4954,10 +4955,11 @@ class NativeRelayFrontendGeneration:
         return title if process_start(pid)==start else None
 
     def prepare_worker_overlap(self,journal,*,idle_seconds):
-        """Capture only a verified control predecessor, before changing bytes."""
+        """Capture only the exact verified predecessor before changing bytes."""
         from frp_frontend import remote_service_idle_timeout_seconds
         if (self._worker_overlap is not None or self.reload_pending or self.previous_workers
-                or self.verified_web_review is not None or not self._master_current()):
+                or self.verified_web_review!=journal['previous_web_review']
+                or not self._master_current()):
             raise ValueError('Web worker predecessor is not quiescent')
         workers=self._workers()
         if (not workers or self.verified_generation!=(journal['previous_sha256'],frozenset(workers))
@@ -5956,7 +5958,8 @@ def render_reviewed_relay_generation(base,control_reviews,web_input=None,*,insta
 def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,current_reviews,
                                       review_current,reload_exact,verify_exact,
                                       reviewed_web_ingress=None,web_review_current=None,
-                                      web_resources=None):
+                                      web_resources=None,predecessor_resources=None,
+                                      successor_probe=None,fence_predecessor=None):
     """Apply a reviewed frontend generation and compensate on failure.
 
     The native lifecycle owns all three adapters, not an HTTP request.
@@ -6001,16 +6004,24 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                           failure_class='PROXY_CONFIG_INVALID')
     generation=getattr(verify_exact,'__self__',None)
     native=isinstance(generation,NativeRelayFrontendGeneration)
+    rolling=predecessor_resources is not None
+    if (rolling and (web is None or not native or not callable(fence_predecessor)
+                     or not isinstance(successor_probe,NativeWebRouteProof)
+                     or generation.web_probe is not None)
+            or not rolling and (successor_probe is not None or fence_predecessor is not None)):
+        raise McpTlsError('Web successor requires exact predecessor lifecycle',
+                          failure_class='PROXY_CONFIG_INVALID')
+    probe=successor_probe if rolling else getattr(generation,'web_probe',None)
     if web is not None and native:
         from frp_frontend import NativeWebIngressResources
         if (not isinstance(web_resources,NativeWebIngressResources)
                 or web_resources.root!=base or web_resources.transferred
                 or web_resources.peer is None or web_resources.peer.generation is not generation
                 or reload_exact!=generation.reload_exact
-                or not isinstance(generation.web_probe,NativeWebRouteProof)
-                or generation.web_probe.peer is not web_resources.peer
-                or generation.web_probe.used or web['ipv6']!=(len(generation.web_probe.sources)==2)
-                or generation.web_probe.destinations!=web.get('destinations',{})):
+                or not isinstance(probe,NativeWebRouteProof)
+                or probe.peer is not web_resources.peer
+                or probe.used or web['ipv6']!=(len(probe.sources)==2)
+                or probe.destinations!=web.get('destinations',{})):
             raise McpTlsError('native web generation requires exact staged resource owner',
                               failure_class='PROXY_CONFIG_INVALID')
     elif web_resources is not None:
@@ -6028,9 +6039,40 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
         return verify_exact(_expected_relay_generation(raw,deepcopy(reviews),
             deepcopy(web_review),deepcopy(retired_web))) is True
     with ExclusiveFileLock(lifecycle_lock_path(base),timeout=30):
-        if _read_private_relay_frontend_journal(base) is not None:
-            raise McpTlsError('private relay frontend recovery required',failure_class='PROXY_CONFIG_INVALID')
-        resources=_read_web_resource_record(base)
+        prior_journal=_read_private_relay_frontend_journal(base)
+        inventory=_read_web_resource_inventory(base)
+        prior_web=None
+        if rolling:
+            from frp_frontend import NativeWebIngressResources
+            if (type(predecessor_resources) is not NativeWebIngressResources
+                    or predecessor_resources.root!=base or not predecessor_resources.transferred
+                    or predecessor_resources.peer is not generation.verified_web_peer
+                    or not predecessor_resources.peer.current()
+                    or prior_journal is None or prior_journal['schema_version']!=3
+                    or prior_journal['resource_phase']!='ACTIVE'
+                    or ('web_predecessor' in prior_journal and not prior_journal['web_predecessor']['reaped'])
+                    or prior_journal['candidate_sha256']!=expected_sha256
+                    or prior_journal['current_reviews']!=previous or previous!=current
+                    or prior_journal['resource_record']['digest']!=predecessor_resources.record_digest
+                    or getattr(web_resources,'predecessor_digest',None)!=predecessor_resources.record_digest
+                    or len(inventory)!=2
+                    or inventory.get(predecessor_resources.transaction_id)!=prior_journal['resource_record']
+                    or probe.generation is not generation):
+                raise McpTlsError('Web successor predecessor authority changed',
+                                  failure_class='PROXY_CONFIG_INVALID')
+            predecessor_resources.assert_record_current()
+            prior_web=prior_journal['current_web_review']
+            if (not prior_web or not web.get('socket_generation')
+                    or prior_web.get('socket_generation')==web.get('socket_generation')
+                    or {k:v for k,v in prior_web.items() if k!='socket_generation'}!={
+                        k:v for k,v in web.items() if k!='socket_generation'}):
+                raise McpTlsError('Web successor scope changed',failure_class='PROXY_CONFIG_INVALID')
+            resources=inventory.get(web_resources.transaction_id)
+            _require_installed_web_transaction(installed,prior_journal,prior_journal['resource_record'])
+        else:
+            if prior_journal is not None or len(inventory)>1:
+                raise McpTlsError('private relay frontend recovery required',failure_class='PROXY_CONFIG_INVALID')
+            resources=next(iter(inventory.values()),None)
         if web_resources is not None:
             web_resources.assert_record_current()
             if (resources is None or resources['phase']!='STAGED'
@@ -6043,9 +6085,10 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
         old=path.read_bytes()
         if (hashlib.sha256(old).hexdigest()!=expected_sha256
                 or _relay_frontend_marker(old)!=(previous_digest if previous else None)
-                or _web_frontend_marker(old) is not None):
+                or _web_frontend_marker(old)!=_web_frontend_review_digest(prior_web)
+                or rolling and old!=prior_journal['candidate']):
             raise McpTlsError('private relay prior frontend changed',failure_class='PROXY_CONFIG_INVALID')
-        if not confirm(old,previous):
+        if not confirm(old,previous,prior_web):
             raise McpTlsError('private relay prior running frontend unconfirmed',
                               failure_class='PROXY_CONFIG_INVALID')
         if not current_matches():
@@ -6057,8 +6100,8 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
             candidate,port=render_reviewed_relay_generation(base,current,web_input)
         if resources is not None:
             if (hashlib.sha256(candidate).hexdigest()!=resources['candidate_sha256']
-                    or generation.web_probe.peer.digest!=resources['candidate_sha256']
-                    or generation.web_probe.port!=port):
+                    or probe.peer.digest!=resources['candidate_sha256']
+                    or probe.port!=port):
                 raise McpTlsError('native web staged candidate changed',failure_class='PROXY_CONFIG_INVALID')
             termination=Path(_record_web_tls_socket(resources))
             # Never adopt a stale socket as our future Nginx listener.
@@ -6083,19 +6126,32 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
             'candidate_sha256':hashlib.sha256(candidate).hexdigest(),
             'previous_reviews':previous,'current_reviews':current}
         if web is not None:
-            journal.update(schema_version=2,previous_web_review=None,
+            journal.update(schema_version=2,previous_web_review=prior_web,
                            current_web_review=web,retired_web_reviews=[])
         if resources is not None:
             journal.update(schema_version=3,resource_record=resources,
                            resource_phase='APPLYING',termination_identity=None)
+        if rolling:
+            journal['web_predecessor']={'resource_record':prior_journal['resource_record'],
+                'review':prior_web,'termination_identity':prior_journal['termination_identity'],
+                'reaped':False}
         _require_installed_web_transaction(installed,resources=resources,stage=web_resources)
         if (resources is not None and type(generation) in (
                 NativeRelayFrontendGeneration,NativeInstalledRelayFrontendGeneration)
                 and previous==current and previous and web_input['plan'].get('topology',{}).get('idle_timeout_seconds') is not None):
             journal['worker_predecessor']=generation.prepare_worker_overlap(journal,
                 idle_seconds=web_input['plan']['topology']['idle_timeout_seconds'])
+        if rolling and 'worker_predecessor' not in journal:
+            raise McpTlsError('Web successor requires bounded worker overlap',
+                              failure_class='PROXY_CONFIG_INVALID')
         _store_private_relay_frontend_journal(base,journal)
         try:
+            if rolling:
+                # Fence old accepts only after durable paired intent. The
+                # old verified peer remains selected during prior proof.
+                if fence_predecessor(deepcopy(journal['worker_predecessor'])) is not True:
+                    raise ValueError('Web predecessor admission fence unconfirmed')
+                generation.web_probe=probe
             if 'worker_predecessor' in journal:
                 generation._arm_worker_overlap(journal['worker_predecessor'])
             _require_installed_web_transaction(installed,journal,resources,stage=web_resources)
@@ -6134,7 +6190,7 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                         or generation.verified_web_peer is not web_resources.peer
                         or not generation._master_current()
                         or path.read_bytes()!=candidate
-                        or _read_web_resource_record(base)!=resources
+                        or _read_web_resource_inventory(base)!=inventory
                         or _read_private_relay_frontend_journal(base)!=expected_record):
                     raise ValueError('web candidate promotion authority changed')
                 journal['resource_phase']='ACTIVE'
@@ -6143,6 +6199,16 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                         {**expected_record,'resource_phase':'ACTIVE'}):
                     raise ValueError('active web journal commit unconfirmed')
         except Exception:
+            if rolling:
+                # Cannot safely restore a published peer by writing old
+                # bytes or discarding the successor. Retain paired journal
+                # and both ownership snapshots for exact cold retirement.
+                generation.web_probe=None
+                generation.verified_generation=None
+                generation.verified_web_peer=None
+                generation.verified_web_review=None
+                raise McpTlsError('Web successor transition unconfirmed; paired quarantine required',
+                                  failure_class='PROXY_RELOAD_FAILED') from None
             try:
                 # Never overwrite an independent writer's configuration.
                 observed=path.read_bytes()
@@ -6190,6 +6256,90 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
             # route proof are required before a new generation.
             result.update(web_review_digest=web_digest,web_review=web)
         return result
+
+
+def reap_web_generation_predecessor(generation,predecessor):
+    """Retire one drained native predecessor without touching current ingress.
+
+    Caller owns the supervisor lifecycle and has joined its old scheduler.
+    This independently checks the exact worker identities and owned listener
+    descriptors, then persists a reaped receipt before clearing the ledger.
+    """
+    import base64
+    from copy import deepcopy
+    from drlink_frpc_supervisor import process_start
+    from frp_frontend import NativeWebIngressResources
+    from frp_control_locks import ExclusiveFileLock,lifecycle_lock_path
+    if (type(generation) not in (NativeRelayFrontendGeneration,NativeInstalledRelayFrontendGeneration)
+            or type(predecessor) is not NativeWebIngressResources
+            or predecessor.root!=generation.base or not predecessor.transferred
+            or predecessor.peer is None or predecessor.peer.generation is not generation
+            or any(listener.fileno()!=-1 for listener in predecessor.listeners.values())):
+        raise ValueError('Web predecessor scheduler teardown unconfirmed')
+    base=generation.base
+    with ExclusiveFileLock(lifecycle_lock_path(base),timeout=30):
+        record=_read_private_relay_frontend_journal(base)
+        if (record is None or record['resource_phase']!='ACTIVE'
+                or 'web_predecessor' not in record or 'worker_predecessor' not in record):
+            raise ValueError('Web predecessor retirement journal unavailable')
+        prior=record['web_predecessor']
+        old=prior['resource_record']
+        current=record['resource_record']
+        inventory=_read_web_resource_inventory(base)
+        snapshots={old['transaction_id']:old,current['transaction_id']:current}
+        if (old['digest']!=predecessor.record_digest
+                or old['transaction_id']!=predecessor.transaction_id
+                or old['candidate_sha256']!=predecessor.peer.digest
+                or any(snapshots.get(k)!=v for k,v in inventory.items())
+                or inventory.get(current['transaction_id'])!=current
+                or inventory.get(old['transaction_id'])!=old and not prior['reaped']):
+            raise ValueError('Web predecessor retirement ownership changed')
+        receipt=record['worker_predecessor']
+        workers={tuple(w) for w in receipt['workers']}
+        def prior_absent():
+            return (receipt['boot_id']==_native_boot_id() and generation._master_current()
+                    and not workers&generation._workers()
+                    and not any(process_start(pid)==start for pid,start in workers))
+        if not prior_absent():
+            return False
+        expected=_expected_relay_generation(record['candidate'],record['current_reviews'],
+                                            record['current_web_review'])
+        if not generation.verify_exact(expected):
+            raise ValueError('Web successor running proof unconfirmed')
+        def current_proof():
+            live=generation._workers()
+            return (bool(live) and prior_absent() and not generation.reload_pending
+                    and not generation.previous_workers and generation._worker_overlap is None
+                    and generation.path.read_bytes()==record['candidate']
+                    and generation.verified_generation==(record['candidate_sha256'],frozenset(live))
+                    and generation.verified_web_review==record['current_web_review']
+                    and generation.verified_web_peer is not predecessor.peer
+                    and generation.verified_web_peer is not None
+                    and generation.verified_web_peer.digest==record['candidate_sha256']
+                    and _read_private_relay_frontend_journal(base)==record)
+        with ExclusiveFileLock(_web_resource_record_path(base).with_suffix('.json.lock')):
+            if not current_proof() or _read_web_resource_inventory(base)!=inventory:
+                raise ValueError('Web predecessor retirement proof changed')
+            if base==Path('/'):
+                _require_installed_web_transaction(generation,record,current)
+            if not prior['reaped']:
+                _remove_bound_web_snapshot(base,old,prior['termination_identity'],record['candidate'])
+                if not current_proof() or not _web_resource_paths_absent(old):
+                    raise ValueError('Web predecessor resource absence unconfirmed')
+                disk=deepcopy(record)
+                disk['previous']=base64.b64encode(record['previous']).decode('ascii')
+                disk['candidate']=base64.b64encode(record['candidate']).decode('ascii')
+                disk['web_predecessor']['reaped']=True
+                _store_private_relay_frontend_journal(base,disk)
+                record=deepcopy(record)
+                record['web_predecessor']['reaped']=True
+            if not current_proof() or not _web_resource_paths_absent(old):
+                raise ValueError('Web predecessor clearance proof changed')
+            if _read_web_resource_inventory(base)!=inventory:
+                raise ValueError('Web predecessor ledger changed')
+            if old['transaction_id'] in inventory:
+                _write_web_resource_inventory(base,{current['transaction_id']:current})
+        return True
 
 
 def _assert_ordinary_frontend_candidate(root,snapshot):
