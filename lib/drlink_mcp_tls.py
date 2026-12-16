@@ -905,6 +905,17 @@ def _remote_service_record(path: Path) -> dict:
     return _remote_service_record_view(path.stem, _read_remote_service_record(path))
 
 
+def _confirm_remote_service_record(path, record, *, sync_directory=False):
+    # A visible rename is not proof of durability. Never replay or silently
+    # roll back a potentially committed revision after an uncertain write.
+    if sync_directory and not fsync_dir(path.parent):
+        raise McpTlsError("Remote Service certificate durability unconfirmed; review status again",
+                          failure_class="STAGING_FAILED")
+    if _read_remote_service_record(path)!=record:
+        raise McpTlsError("Remote Service certificate commit unconfirmed; review status again",
+                          failure_class="STAGING_FAILED")
+
+
 def _write_remote_service_record(path, record):
     raw = json.dumps(record, sort_keys=True).encode("ascii")
     if len(raw) > _REMOTE_SERVICE_RECORD_LIMIT:
@@ -916,7 +927,10 @@ def _write_remote_service_record(path, record):
             stream.write(raw)
             stream.flush()
             os.fsync(stream.fileno())
-        durable_replace(tmp, path)
+        if not durable_replace(tmp, path):
+            raise McpTlsError("Remote Service certificate durability unconfirmed; review status again",
+                              failure_class="STAGING_FAILED")
+        _confirm_remote_service_record(path,record)
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
@@ -1068,6 +1082,7 @@ def change_remote_service_certificate(root, *, scope, revision, operation):
                                   failure_class="CERT_SCOPE_CONFLICT")
             if operation == "revoke":
                 if record["state"] == "REVOKED":
+                    _confirm_remote_service_record(path,record,sync_directory=True)
                     return _remote_service_record_view(scope, record)
                 # Keep a public tombstone for exact-SAN precedence. Never
                 # fall back to a wildcard or keep a rollback key after revoke.
@@ -1505,7 +1520,9 @@ def _stage_remote_service_material_owned(root,cert,key,chain=None,*,expected_rev
         with acquire_lifecycle_lock(_root(root),timeout=30):
             store.mkdir(mode=0o700, parents=True, exist_ok=True)
             _check_remote_service_store(store)
-            fsync_dir(store.parent)
+            if not fsync_dir(store.parent):
+                raise McpTlsError("Remote Service certificate store durability unconfirmed; review status again",
+                                  failure_class="STAGING_FAILED")
             inventory = remote_service_certificate_status(root)
             for current in inventory:
                 if current["scope_id"] == scope:
@@ -1526,8 +1543,10 @@ def _stage_remote_service_material_owned(root,cert,key,chain=None,*,expected_rev
                 if not retain_successor or renewal_policy is not None:
                     raise McpTlsError("manual certificate successor awaits operator promotion",failure_class="CERT_SCOPE_CONFLICT")
                 if pending["current"]==current_material:
+                    _confirm_remote_service_record(path,old,sync_directory=True)
                     return _pending_remote_service_view(scope,pending)
                 if old["current"]==current_material:
+                    _confirm_remote_service_record(path,old,sync_directory=True)
                     return _remote_service_record_view(scope,old)
                 pending={"base_revision":old["revision"],"revision":secrets.token_hex(32),"current":current_material}
                 updated={**old,"version":3,"pending_replacement":pending}
@@ -1546,6 +1565,7 @@ def _stage_remote_service_material_owned(root,cert,key,chain=None,*,expected_rev
                             view = _remote_service_record_view(scope, old)
                             if review_candidate is not None:
                                 review_candidate(inventory, view)
+                            _confirm_remote_service_record(path,old,sync_directory=True)
                             return view
                         previous=old["previous"]
                     else:

@@ -646,6 +646,65 @@ class ScopeTests(unittest.TestCase):
             self.assertNotIn("pending_replacement",withdrawn)
             self.assertNotIn(b"PRIVATE KEY",path.read_bytes())
 
+    def test_certificate_commit_does_not_claim_success_after_directory_sync_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            host="portal.example.com"
+            first=tls._stage_remote_service_material(root,*self.material((host,)))
+            material=self.material((host,))
+            path=tls._remote_service_store(root)/(first["scope_id"]+".json")
+            def replace_without_sync(src,dst):
+                os.replace(src,dst)
+                return False
+            with patch.object(tls,"durable_replace",side_effect=replace_without_sync):
+                with self.assertRaisesRegex(tls.McpTlsError,"durability unconfirmed"):
+                    tls._stage_remote_service_material(root,*material)
+            observed=tls.remote_service_certificate_status(root)[0]
+            self.assertNotEqual(observed["revision"],first["revision"])
+            before=path.read_bytes()
+            actual_sync=tls.fsync_dir
+            with patch.object(tls,"fsync_dir",side_effect=lambda directory: False if Path(directory)==path.parent else actual_sync(directory)):
+                with self.assertRaisesRegex(tls.McpTlsError,"durability unconfirmed"):
+                    tls._stage_remote_service_material(root,*material)
+            self.assertTrue(path.read_bytes()==before)
+            self.assertEqual(tls._stage_remote_service_material(root,*material),observed)
+            self.assertTrue(path.read_bytes()==before)
+
+    def test_candidate_promotion_and_rollback_refuse_uncertain_frontend(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/"etc/drlink").mkdir(parents=True)
+            host="portal.example.com"
+            first=tls._stage_remote_service_material(root,*self.material((host,)))
+            journal=root/"etc/drlink/private-relay-frontend-transition.json"
+            journal.write_text("retained generation evidence")
+            candidate=tls._stage_remote_service_material(root,*self.material((host,)))
+            journal.unlink()
+            frontend=root/"etc/drlink/frontend.conf"
+            frontend.symlink_to(frontend.with_name("missing.conf"))
+            path=tls._remote_service_store(root)/(first["scope_id"]+".json")
+            before=path.read_bytes()
+            def promote():
+                return tls.resolve_remote_service_certificate_candidate(root,scope=first["scope_id"],
+                    revision=first["revision"],candidate_revision=candidate["revision"],operation="promote")
+            with self.assertRaisesRegex(tls.McpTlsError,"verified Relay retirement"):
+                promote()
+            self.assertTrue(frontend.is_symlink())
+            self.assertTrue(path.read_bytes()==before)
+            frontend.unlink()
+            promoted=promote()
+            self.assertEqual(promoted["revision"],candidate["revision"])
+            frontend.symlink_to(frontend.with_name("missing.conf"))
+            before=path.read_bytes()
+            with self.assertRaisesRegex(tls.McpTlsError,"verified Relay retirement"):
+                tls.change_remote_service_certificate(root,scope=first["scope_id"],
+                    revision=promoted["revision"],operation="rollback")
+            self.assertTrue(path.read_bytes()==before)
+            frontend.unlink()
+            restored=tls.change_remote_service_certificate(root,scope=first["scope_id"],
+                revision=promoted["revision"],operation="rollback")
+            self.assertEqual(restored["fingerprint_sha256"],first["fingerprint_sha256"])
+
     def test_rotation_rollback_and_revoke_compare_and_swap(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)

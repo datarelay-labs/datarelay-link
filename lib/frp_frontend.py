@@ -1893,13 +1893,26 @@ def assert_web_relay_quiescent(root,*,allow_legacy_unreadable=False):
             raise ValueError('private Relay recovery required before maintenance')
     frontend=directory/'frontend.conf'
     try:
-        with frontend.open('rb') as stream:
-            for line in stream:
-                if (b'DRLINK_PRIVATE_RELAY_CONTROL_SHA256=' in line
-                        or b'DRLINK_PRIVATE_WEB_INGRESS_SHA256=' in line):
-                    raise ValueError('private Relay frontend retirement required before maintenance')
-    except FileNotFoundError:
-        _LOG.debug('No frontend configuration retained at maintenance preflight')
+        observed=lstat_if_present(frontend)
+        if observed is None:
+            _LOG.debug('No frontend configuration retained at maintenance preflight')
+        else:
+            if not stat.S_ISREG(observed.st_mode):
+                raise ValueError('private Relay frontend evidence unavailable before maintenance')
+            def identity(info):
+                return (info.st_dev,info.st_ino,info.st_mode,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+            with os.fdopen(os.open(frontend,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb') as stream:
+                if identity(os.fstat(stream.fileno()))!=identity(observed):
+                    raise ValueError('private Relay frontend evidence unavailable before maintenance')
+                for line in stream:
+                    if (b'DRLINK_PRIVATE_RELAY_CONTROL_SHA256=' in line
+                            or b'DRLINK_PRIVATE_WEB_INGRESS_SHA256=' in line):
+                        raise ValueError('private Relay frontend retirement required before maintenance')
+                if (identity(os.fstat(stream.fileno()))!=identity(observed)
+                        or identity(frontend.lstat())!=identity(observed)):
+                    raise ValueError('private Relay frontend evidence changed before maintenance')
+    except OSError as exc:
+        raise ValueError('private Relay frontend evidence unavailable before maintenance') from exc
     legacy=False
     try:
         cfg=load_config(directory/'config.json')

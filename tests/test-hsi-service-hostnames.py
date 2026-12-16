@@ -2420,6 +2420,21 @@ class HsiServiceHostnames(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"retired and released"):
             frp_frontend.assert_web_relay_quiescent(root)
 
+    def test_relay_maintenance_rejects_nonregular_frontend_evidence(self):
+        root=Path(self.tmp)
+        frontend=root/"etc/drlink/frontend.conf"
+        absent=frontend.with_name("missing-frontend.conf")
+        frontend.symlink_to(absent)
+        with self.assertRaisesRegex(ValueError,"frontend.*unavailable"):
+            frp_frontend.assert_web_relay_quiescent(root)
+        self.assertTrue(frontend.is_symlink())
+        frontend.unlink()
+        frontend.mkdir()
+        with self.assertRaisesRegex(ValueError,"frontend.*unavailable"):
+            frp_frontend.assert_web_relay_quiescent(root)
+        frontend.rmdir()
+        frp_frontend.assert_web_relay_quiescent(root)
+
     def test_private_relay_pool_explicit_and_disjoint(self):
         from frp_infrastructure_ports import web_relay_port_pool,protected_listen_ports
         self.assertEqual(web_relay_port_pool({}),set())
