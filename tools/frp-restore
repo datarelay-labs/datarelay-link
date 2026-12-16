@@ -442,6 +442,22 @@ def assert_execution_restore_floor(root: Path, extracted: Path, *, withdraw=Fals
     from frp_server_config import server_execution_floor_required,ConfigError
     from drlink_control_db import has_uei_execution_state,payload_floor_constant
     import sqlite3
+    # An interrupted UEI cutover is evidence, not a fresh restore opportunity.
+    # This also fences a legacy archive when the live DB was lost mid-cutover.
+    marker=root/"var/lib/drlink/server-update-pending.json"
+    try:
+        marker.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        try:
+            if marker.is_symlink() or not marker.is_file():raise ValueError("unsafe journal")
+            pending=json.loads(marker.read_text(encoding="utf-8"))
+            if not isinstance(pending,dict):raise ValueError("invalid journal")
+        except (OSError,ValueError) as exc:
+            raise RestoreError("RECOVERY_REQUIRED: preserve unreadable Server maintenance journal") from exc
+        if "execution_recovery_epoch" in pending:
+            raise RestoreError("RECOVERY_REQUIRED: interrupted UEI restore; preserve journal and snapshots for reviewed recovery")
     payload=extracted/"payload"
     try:
         cfg=json.loads((payload/"etc/drlink/config.json").read_text(encoding="utf-8"))
@@ -458,6 +474,12 @@ def assert_execution_restore_floor(root: Path, extracted: Path, *, withdraw=Fals
                     or payload_floor_constant(root/"usr/local/lib/drlink/drlink_control_db.py")>=1):
                 raise
             retained=False
+        # A missing DB on an installed UEI-capable Server is unknown
+        # history, not proof of an unused execution identity.
+        installed_floor=payload_floor_constant(root/"usr/local/lib/drlink/drlink_control_db.py")
+        unknown_history=installed_floor>=1 and not (root/CONTROL_DB_REL).is_file()
+        if unknown_history:
+            raise RestoreError("RECOVERY_REQUIRED: current UEI execution history is missing; preserve evidence and recover on a reviewed isolated host")
         needed=incoming or retained
         if needed and not withdraw:
             if incoming:
@@ -478,13 +500,14 @@ def _assert_execution_quiescent(root: Path):
     import sqlite3
     from drlink_control_db import utc_now_iso
     db=root/CONTROL_DB_REL
-    if not db.is_file():
-        raise RestoreError("UEI recovery requires readable current execution history")
+    if db.is_symlink() or not db.is_file():
+        raise RestoreError("RECOVERY_REQUIRED: UEI recovery requires readable current execution history")
     # Drain a pre-marker writer before checking. New claim/renew/admission
     # paths see the existing pending marker; do not hold this SQLite lock
     # across file replacement.
-    conn=sqlite3.connect(db.resolve().as_uri()+"?mode=rw",uri=True,timeout=5,isolation_level=None)
+    conn=None
     try:
+        conn=sqlite3.connect(db.resolve().as_uri()+"?mode=rw",uri=True,timeout=5,isolation_level=None)
         conn.execute("BEGIN IMMEDIATE")
         now=utc_now_iso()
         if conn.execute("SELECT 1 FROM ai_jobs WHERE status IN ('queued','running') "
@@ -494,10 +517,11 @@ def _assert_execution_quiescent(root: Path):
             if conn.execute("SELECT 1 FROM managed_job_reservations WHERE terminal_state IS NULL AND expires_at>? LIMIT 1",(now,)).fetchone():
                 raise RestoreError("UEI recovery requires completed or expired Managed Host reservations")
     except sqlite3.Error as exc:
-        raise RestoreError("Unable to prove execution quiescence") from exc
+        raise RestoreError("RECOVERY_REQUIRED: unable to prove execution quiescence; preserve current execution history") from exc
     finally:
-        if conn.in_transaction:conn.rollback()
-        conn.close()
+        if conn is not None:
+            if conn.in_transaction:conn.rollback()
+            conn.close()
 
 
 def _prepare_withdrawn_execution_payload(extracted: Path, directory: Path, generation: str):

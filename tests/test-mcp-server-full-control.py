@@ -911,6 +911,20 @@ class FullControlBridgeAuthorizationTests(unittest.TestCase):
             with self.assertRaisesRegex(ConfigError,"UEI_SECURITY_FLOOR"):
                 restore_software(self.root,snapshot)
             self.assertEqual(config.read_bytes(),before)
+            # A compatible binary snapshot still cannot resurrect an older
+            # local account generation. The check precedes all file changes.
+            shutil.copytree(new,snapshot/"files",dirs_exist_ok=True)
+            saved=snapshot/"files/etc/drlink/config.json";saved.parent.mkdir(parents=True,exist_ok=True)
+            stale=json.loads(before);stale["server_execution_identity"]["generation"]="a"*64
+            saved.write_text(json.dumps(stale))
+            (snapshot/"metadata.json").write_text(json.dumps({"present":[
+                {"path":"etc/drlink/config.json","mode":384}],"absent":[]}))
+            with self.assertRaisesRegex(ConfigError,"cannot replace local execution approval"):
+                restore_software(self.root,snapshot)
+            self.assertEqual(config.read_bytes(),before)
+            saved.write_bytes(before)
+            self.assertIsNotNone(restore_software(self.root,snapshot))
+            self.assertEqual(config.read_bytes(),before)
             agent=scratch/"agent-state.json";agent.write_text(json.dumps({"machine_id":"fixture"}))
             assert_agent_execution_payload_compatible(agent,old)
             agent.write_text(json.dumps({"machine_id":"fixture","execution_identity":None}))
@@ -947,6 +961,34 @@ class FullControlBridgeAuthorizationTests(unittest.TestCase):
                 self.assertTrue(server_execution_floor_required(payload))
                 with self.assertRaisesRegex(restore.RestoreError,"backup contains negotiated"):
                     restore.assert_execution_restore_floor(self.root,candidate)
+                journal=self.root/"var/lib/drlink/server-update-pending.json"
+                journal.write_text(json.dumps({"operation":"restore","phase":"commit",
+                    "execution_recovery_epoch":"b"*64}))
+                evidence=journal.read_bytes()
+                with self.assertRaisesRegex(restore.RestoreError,"interrupted UEI restore"):
+                    restore.assert_execution_restore_floor(self.root,candidate,withdraw=True)
+                result=subprocess.run(["bash",str(repo/"tools/frp-project-update"),
+                    "--source",str(repo),"--check"],env=dict(os.environ,
+                    FRP_SERVER_TEST_ROOT=str(self.root),FRP_RELEASE_CHANNEL="development"),
+                    capture_output=True,text=True,timeout=15)
+                self.assertNotEqual(result.returncode,0)
+                self.assertIn("RECOVERY_REQUIRED",result.stderr)
+                self.assertEqual(journal.read_bytes(),evidence)
+                journal.unlink()
+                # Completely missing or corrupt installed execution history
+                # must not be interpreted as a fresh pre-UEI installation.
+                lost=scratch/"lost";installed=lost/"usr/local/lib/drlink"
+                installed.mkdir(parents=True)
+                shutil.copy2(repo/"lib/drlink_control_db.py",installed)
+                with self.assertRaisesRegex(restore.RestoreError,"current UEI execution history is missing"):
+                    restore.assert_execution_restore_floor(lost,candidate,withdraw=True)
+                broken=lost/"var/lib/drlink/drlink.db";broken.parent.mkdir(parents=True)
+                broken.write_bytes(b"not sqlite")
+                with self.assertRaisesRegex(restore.RestoreError,"execution recovery preflight unavailable"):
+                    restore.assert_execution_restore_floor(lost,candidate,withdraw=True)
+                with self.assertRaisesRegex(restore.RestoreError,"RECOVERY_REQUIRED"):
+                    restore._assert_execution_quiescent(lost)
+                self.assertEqual(broken.read_bytes(),b"not sqlite")
             finally:candidate_plane.close()
 
     @unittest.skipUnless(sys.platform.startswith("linux") and os.geteuid()==0,

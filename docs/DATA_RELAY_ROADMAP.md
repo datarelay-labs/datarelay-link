@@ -6,16 +6,39 @@
 
 ## P0 Unified Execution Identity (UEI) — owner decision 2026-12-16
 
-**Status: UEI-1 design baseline established; UEI-2 common identity/grant implementation in progress. No installed qualification.** [Issue #45](https://github.com/datarelay-labs/datarelay-link/issues/45#issuecomment-7764789291) and [NRA coordination #302](https://github.com/datarelay-labs/datarelay-link/issues/302#issuecomment-7764790369) supersede the 2026-11-28 Server-self-only direction. Preserve existing integrated Web work at clean checkpoint `3c720e80`, all active PRs and pending Next Action; no parallel product implementation branch. [UEI design](CONTROL_PLANE_ARCHITECTURE.md#unified-execution-identity-uei-target) and [document reconciliation](UEI_DOCUMENT_RECONCILIATION.md) govern the pre-implementation gate.
+**Status: UEI-1 design baseline established; UEI-2/3 bounded source implementation closure, integrated qualification pending. No installed qualification.** [Issue #45](https://github.com/datarelay-labs/datarelay-link/issues/45#issuecomment-7764789291) and [NRA coordination #302](https://github.com/datarelay-labs/datarelay-link/issues/302#issuecomment-7764790369) supersede the 2026-11-28 Server-self-only direction. Preserve existing integrated Web work at clean checkpoint `3c720e80`, all active PRs and pending Next Action; no parallel product implementation branch. [UEI design](CONTROL_PLANE_ARCHITECTURE.md#unified-execution-identity-uei-target) and [document reconciliation](UEI_DOCUMENT_RECONCILIATION.md) govern the pre-implementation gate.
 
 | Work package | Outcome / gate | Status |
 |---|---|---|
 | UEI-1 | Selected existing privileged owner + account-scoped native launcher, Linux containment/watchdog evidence; pre-implementation target docs synchronized, actual generated/runtime interfaces follow implementation | DESIGN_BASELINE_READY |
-| UEI-2 | Common account/grant, protected Agent approval, signed File/Process and bounded Native Command dispatch via existing JobSupervisor verified on isolated Linux fixtures; renewable Async Job and Server-self lifecycle integration, global cutover and public surfaces pending | IN_PROGRESS |
-| UEI-3 | Bounded native Command containment, signed short renewal, pre-exec lease deadline, process-local durability fencing and Linux owner watchdog/dependency integrated in source; actual signed transport-loss/reconnect fixture passed; watchdog-bound renewable native long-job primitive verified; signed renewable attempt verified; Async Job start/poll/input/stop integrated and signed fixture verified; installed qualification, independent bounded output spool fixture verified; native stdin lease boundary and durable receipt/retirement recovery fixture verified; Server-self common supervisor adapter and Rust/control owner watchdog verified through actual isolated native HTTP MCP and systemd; protected Server approval generation transaction and canonical native unit/runtime-directory source integrated; actual isolated crash/restart and withdrawal verified; shared local operator setup and public Rule CLI/Wizard/Bundle source connected and targeted regression verified; retained compatibility floor and reviewed quiescent withdrawal recovery (full DR and automatic rollback fixture verified); installed-updater pre-bootstrap floor v2 checks and verified Native owner global legacy admission cutover implemented and targeted fixtures passed; corrupt/missing history recovery, interrupted cutover and installed candidate/full surface qualification pending | IN_PROGRESS |
+| UEI-2 | Common account/grant, protected Agent approval, signed File/Process and bounded Native Command dispatch via existing JobSupervisor verified on isolated Linux fixtures; renewable Async Job, Server-self lifecycle, public surfaces and cutover integrated in source. Exact-candidate qualification pending | SOURCE_IMPLEMENTED |
+| UEI-3 | Bounded native Command containment, signed short renewal, pre-exec lease deadline, process-local durability fencing and Linux owner watchdog/dependency integrated in source; actual signed transport-loss/reconnect fixture passed; watchdog-bound renewable native long-job primitive verified; signed renewable attempt verified; Async Job start/poll/input/stop integrated and signed fixture verified; installed qualification, independent bounded output spool fixture verified; native stdin lease boundary and durable receipt/retirement recovery fixture verified; Server-self common supervisor adapter and Rust/control owner watchdog verified through actual isolated native HTTP MCP and systemd; protected Server approval generation transaction and canonical native unit/runtime-directory source integrated; actual isolated crash/restart and withdrawal verified; shared local operator setup and public Rule CLI/Wizard/Bundle source connected and targeted regression verified; retained compatibility floor and reviewed quiescent withdrawal recovery (full DR and automatic rollback fixture verified); installed-updater pre-bootstrap floor v2 checks and verified Native owner global legacy admission cutover implemented and targeted fixtures passed; unknown execution history and interrupted restore fail closed with retained evidence and operator recovery; software rollback cannot replace approval generation. Installed candidate/full surface qualification pending | SOURCE_IMPLEMENTED |
 | UEI-4 | One integrated audit/freeze, exact-HEAD CI, native OS/VM qualification, existing full real/user E2E, performance and final doc/surface parity | PENDING |
 
 Link is not IAM/PAM/PEDM. Configure one existing default OS account per host, optional alternatives only when needed. Preserve existing AI Identity, AI Access, OAuth, CLI, Wizard, OS environment and permissions. Do not change Agent service account, prepend sudo, modify HOME alone, repair ownership after execution, create duplicate runtime/policy, or grant implicit root/SYSTEM. No production, account-permission change or release authorization. No feature implementation before UEI-1 document gate; no source-only claim of installed support.
+
+### Owner-approved execution sequence — 2026-12-17
+
+Close the admitted source inventory, then progress in four large work
+packages. Do not add speculative runtime, IAM, or automatic disaster-recovery
+scope. WP1 closes the bounded supported UEI source implementation (not installed
+acceptance); WP2 reconciles existing integration lanes/PRs, audits source,
+builds one canonical development candidate and runs exact-candidate CI and
+functional/security checks; WP3 measures and tunes against the existing
+30/100-Agent, MCP latency and Egress CPU thresholds; WP4 qualifies native
+install/upgrade/rollback/restore, public surfaces, four MCP clients and
+the required long-running/two same-HEAD Full Real E2E gates.
+Mandatory failures found during WP2–4 remain required fixes, not invitations
+to expand feature scope. Release and production changes are not authorized.
+
+Recovery policy at source closure: reviewed withdrawal restore with readable
+quiescent current history; if current execution authority cannot be established
+or an interrupted UEI journal remains, fail closed with RECOVERY_REQUIRED.
+Preserve backups/journal/receipts for reviewed operator recovery; no automatic
+reconstruction or replay of unknown execution authority. Complete loss of
+current history is not an installed restore PASS. See Product Master and
+CLI Reference. Revisit this boundary only if mandatory integrated acceptance
+finds a gap in the approved product contract.
 
 ## Current owner decision — integrated Native Runtime Architecture (NRA-0–6; expanded 2026-12-14 KST)
 

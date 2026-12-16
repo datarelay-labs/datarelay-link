@@ -53,6 +53,9 @@ if [[ ${EUID} -ne 0 && -z "${FRP_SERVER_TEST_ROOT:-}" ]]; then
   exit 1
 fi
 
+# Even an explicitly selected release line must not bypass a pending
+# recovery journal. The ordinary updater cannot resume a DR transaction.
+frp_txn_validate_role server || exit 1
 if ! frp_resolve_project_update_identity; then
   exit 1
 fi

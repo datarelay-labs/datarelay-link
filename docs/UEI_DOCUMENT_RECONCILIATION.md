@@ -1005,3 +1005,32 @@ account or permission changes. Remaining: safe missing/corrupt current
 history and interrupted pending recovery policy, audit of transactional
 rollback across cutover, full qualified artifact install/upgrade/rollback/
 restore, global product surface and final integrated native verification.
+
+## UEI-3 bounded source closure — 2026-12-17 owner sequence WP1
+
+The owner selected the four large work packages after the roadmap review.
+Close the admitted source inventory now; no speculative automatic recovery
+engine or additional Rust migration. The missing/corrupt-current-history
+case and interrupted UEI restore journal explicitly fail closed
+(RECOVERY_REQUIRED). Ordinary updater prelaunch validates the retained
+journal even with a selected release line; interrupted journal/snapshots
+are evidence for reviewed operator recovery, not automatically cleared
+or resumed. A compatible software rollback also verifies that the
+protected local approval record/generation is unchanged before replacing
+files. Existing legacy snapshots remain supported with valid config.
+This disposition is a bounded implementation decision, not installed
+full-disk-loss recovery qualification or an authorization to disable
+mandatory acceptance.
+
+Focused final source tests sj_2cddb3b88bdfb3df0ee5b5d90099db28 2/2 PASS
+(includes lost/corrupt current history, interrupted marker preservation,
+pre-bootstrap updater rejection, compatible snapshot stale-generation
+refusal and unchanged-generation success). Affected regression
+sj_84e64fe4125a700e10ad0a886010b8c9 PASS: 8/8 full restore,
+6/6 interactive boundary, 8 restore preflight checks, existing
+installer transaction rollback shell suite PASS. Correct legacy
+installer fixture config.json to valid JSON; no validation weakened.
+No live service/account/permission changes. WP2 is source reconciliation
+and exact-candidate audit/build/CI, WP3 measured performance/tuning,
+WP4 native installed/user acceptance. Required test-discovered defects
+remain in scope; no release or production approval.

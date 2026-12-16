@@ -777,3 +777,14 @@ central AI Access and credentials before enabling execution again.
 Database-only restore of UEI authority, recovery with missing/corrupt
 live execution history, and installed candidate qualification are not
 yet supported. No change to the public TTY confirmation requirement.
+
+**RECOVERY_REQUIRED boundary:** if current execution history is missing,
+corrupt or cannot establish quiescence, or an interrupted UEI restore
+journal is present, stop the ordinary restore/update workflow. Retain
+the pending journal, pre-restore snapshot, original archive and native
+receipts; collect current service/host execution evidence and obtain
+reviewed operator recovery. Do not delete the journal, edit the DB, or
+install an older binary to bypass the floor. Reconcile all remote
+execution attempts before enabling fresh AI Access. Automatic recovery
+of lost execution history is not qualified. Use a separately reviewed
+new-host recovery/re-enrollment plan when the old authority is unrecoverable.
