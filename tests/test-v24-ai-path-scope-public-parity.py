@@ -136,7 +136,19 @@ class AiPathScopePublicParity(unittest.TestCase):
         settings={"DRLINK_MCP_SERVER_"+key:"1" for key in ("SELF_ENABLED","LOCAL_EXEC_ENABLED","FULL_CONTROL_ENABLED","ADMIN_ENABLED")}
         settings["DRLINK_MCP_SERVER_ALLOWED_ROOTS"]=str(self.vendor)
         settings["DRLINK_MCP_SERVER_EXEC_ACCOUNTS"]=json.dumps({name:{"uid":os.geteuid(),"cwd":str(self.vendor),"roots":[str(self.vendor)]}})
-        with patch.object(self.plane,"_native_mcp_runtime_settings",return_value=settings):
+        settings.update(DRLINK_MCP_SERVER_EXEC_USER="",DRLINK_MCP_SERVER_DEFAULT_CWD="",
+                        DRLINK_MCP_SERVER_READ_USER="")
+        import drlink_mcp_full_control as full
+        # The prior #355 diagnostic convergence requires a matching trusted
+        # stored profile as well as running settings. Keep the real parser and
+        # consistency check; substitute only the fixture's protected-file read.
+        with patch.object(self.plane,"_native_mcp_runtime_settings",return_value=settings), \
+             patch.object(full,"read_managed_profile",return_value=None):
+            rc,out,err=self._run("test","ai-access","source","bot","destination","server:self","permission","command-only")
+            self.assertEqual(rc,0,err)
+            self.assertIn("command-exec: NOT TESTED",out)
+        with patch.object(self.plane,"_native_mcp_runtime_settings",return_value=settings), \
+             patch.object(full,"read_managed_profile",return_value=settings):
             rc,out,err=self._run("test","ai-access","source","bot","destination","server:self","permission","command-only")
             self.assertEqual(rc,0,err)
             self.assertIn("Policy Result:\n  ALLOW",out)
@@ -295,6 +307,72 @@ class AiPathScopePublicParity(unittest.TestCase):
         row=self.plane.conn.execute("SELECT * FROM ai_policy_rules WHERE name='native-ops'").fetchone()
         self.assertEqual(row["destination_ref_kind"],"server")
         self.assertEqual(v24.ai_rule_execution(row),{"default":"root","accounts":["root"]})
+
+    def test_uei_approved_profile_grants_are_exact_and_nonwidening(self):
+        import copy,json
+        v24.set_permission_object(self.plane,'uei-ops',permissions=['command-exec','file-read'],oneshot=True)
+        v24.set_ai_access_rule(self.plane,'uei-target',source='bot',destination='ubuntu-prod',
+            permission='uei-ops',paths=[self.vendor_glob],enabled=True,confirm=True)
+        def entry(name,uid,admin=False):
+            return {'identity':{'name':name,'uid':uid,'gid':uid,'home':'/home/'+name,
+                'groups':[uid],'shell':'/bin/sh','source':'a'*64},'administrative':admin,
+                'roots':[str(self.vendor)],'cwd':str(self.vendor)}
+        profile={'version':1,'generation':'b'*64,'default':'developer','accounts':{
+            'developer':entry('developer',1000),'other':entry('other',1001),'root':entry('root',0,True)}}
+        kwargs=dict(identity='bot',destination='ubuntu-prod',capability='exec',
+            local_accounts=['developer','other','root'],operand=str(self.vendor))
+        def resolve(**options):
+            return v24.resolve_ai_execution_grant(self.plane,**dict(kwargs,approved_profile=profile,**options))
+        def binding(value):
+            self.plane.conn.execute('UPDATE ai_policy_rules SET execution_json=?,row_version=row_version+1 WHERE name=?',
+                (json.dumps(value),'uei-target'))
+            self.plane.conn.commit()
+        # Current public schema still refuses host-default until UEI dispatch is
+        # wired. Exercise the future stored representation in the isolated DB.
+        self.assertEqual(resolve(legacy_account='root')['action'],'DENY')
+        self.assertEqual(v24.resolve_ai_execution_grant(self.plane,**kwargs)['reason_code'],'EXECUTION_PROFILE_REQUIRED')
+        binding({'mode':'host-default'})
+        result=resolve()
+        self.assertEqual(result['account'],'developer')
+        self.assertEqual(result['accounts'],['developer'])
+        self.assertEqual(result['execution_identity']['generation'],profile['generation'])
+        self.assertEqual(resolve(run_as='other')['action'],'DENY')
+        self.assertEqual(resolve(operand=None)['account'],'developer')
+        self.assertEqual(resolve(operand=str(self.vendor/'..'/'outside'))['action'],'DENY')
+        # Existing server path aliases must not affect an authenticated remote
+        # target's lexical scope. The Agent still verifies actual paths.
+        remote_alias = self.vendor/'remote-directory'
+        remote_alias.symlink_to(self.etc,target_is_directory=True)
+        self.assertEqual(resolve(operand=str(remote_alias))['action'],'ALLOW')
+        self.assertEqual(resolve(operand=str(self.etc))['action'],'DENY')
+        rule_id = result['winner']['id']
+        self.plane.conn.execute('UPDATE ai_policy_path_scopes SET pattern=? WHERE rule_id=?',('/**',rule_id))
+        self.plane.conn.commit()
+        self.assertEqual(resolve(operand=str(self.etc))['action'],'DENY')
+        self.plane.conn.execute('UPDATE ai_policy_path_scopes SET pattern=? WHERE rule_id=?',(self.vendor_glob,rule_id))
+        self.plane.conn.commit()
+
+        self.assertEqual(resolve(run_as='root')['action'],'DENY')
+        profile['default']='root'
+        self.assertEqual(resolve()['action'],'DENY')
+        profile['default']='developer'
+        binding({'default':'developer','accounts':['developer','root']})
+        self.assertEqual(resolve(run_as='root')['account'],'root')
+        first=resolve()['execution_identity']
+        profile['generation']='c'*64
+        self.assertNotEqual(resolve()['execution_identity'],first)
+        profile['accounts']['root']['administrative']=False
+        self.assertEqual(resolve()['reason_code'],'INVALID_EXECUTION_PROFILE')
+        profile['accounts']['root']['administrative']=True
+        binding({'mode':'host-default','accounts':['root']})
+        self.assertEqual(resolve()['action'],'DENY')
+        self.plane.conn.execute('UPDATE ai_policy_rules SET execution_json=? WHERE name=?',
+            ('{"mode":"host-default","mode":"host-default"}','uei-target'))
+        self.plane.conn.commit()
+        self.assertEqual(resolve()['action'],'DENY')
+        binding({'mode':'host-default'})
+        self.plane.record_ai_executor_platform('a'*32,'windows')
+        self.assertEqual(resolve()['reason_code'],'UNSUPPORTED_EXECUTION_PROFILE_PLATFORM')
 
     def test_execution_binding_cli_bundle_roundtrip_and_omitted_edit(self):
         import yaml

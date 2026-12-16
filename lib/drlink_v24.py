@@ -5217,6 +5217,76 @@ def normalize_ai_execution_binding(value: dict) -> dict:
     return {"default": default, "accounts": sorted(accounts)}
 
 
+def normalize_approved_execution_profile(value: dict) -> dict:
+    """Canonical UEI approval evidence from the target's protected local owner.
+
+    Shape validation is not attestation. A remote receiver must authenticate
+    the target, freshness and approval generation via existing signed transport.
+    No model-supplied profile may reach the resolver.
+    """
+    def fail():
+        raise ControlPlaneError("Invalid approved execution profile")
+    def account_name(name):
+        return isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}[$]?", name)
+    def hex_digest(item):
+        return isinstance(item, str) and re.fullmatch(r"[0-9a-f]{64}", item)
+    def os_id(item):
+        return type(item) is int and 0 <= item < 2**32-1
+    def posix_path(item):
+        return (isinstance(item, str) and item.startswith('/') and not item.startswith('//')
+                and '\x00' not in item and len(item) <= 4096
+                and (item == '/' or all(part not in ('', '.', '..') for part in item[1:].split('/'))))
+    if (not isinstance(value, dict) or set(value) != {'version','generation','default','accounts'}
+            or type(value['version']) is not int or value['version'] != 1
+            or not hex_digest(value['generation']) or not account_name(value['default'])
+            or not isinstance(value['accounts'], dict) or not 1 <= len(value['accounts']) <= 128
+            or value['default'] not in value['accounts']):
+        fail()
+    entries = {}
+    for name, entry in value['accounts'].items():
+        if (not account_name(name) or not isinstance(entry, dict)
+                or set(entry) != {'identity','administrative','roots','cwd'}
+                or type(entry['administrative']) is not bool or not posix_path(entry['cwd'])
+                or not isinstance(entry['roots'], list) or not 1 <= len(entry['roots']) <= 128
+                or not all(posix_path(root) for root in entry['roots'])
+                or len(set(entry['roots'])) != len(entry['roots'])):
+            fail()
+        ident = entry['identity']
+        if (not isinstance(ident, dict) or set(ident) != {'name','uid','gid','home','groups','shell','source'}
+                or ident['name'] != name or not os_id(ident['uid']) or not os_id(ident['gid'])
+                or not posix_path(ident['home']) or not isinstance(ident['shell'], str)
+                or '\x00' in ident['shell'] or len(ident['shell']) > 4096
+                or not hex_digest(ident['source']) or not isinstance(ident['groups'], list)
+                or not 1 <= len(ident['groups']) <= 65536 or not all(os_id(g) for g in ident['groups'])
+                or ident['groups'] != sorted(set(ident['groups'])) or ident['gid'] not in ident['groups']
+                or (ident['uid'] == 0 and not entry['administrative'])):
+            fail()
+        if not any(root == '/' or entry['cwd'] == root or entry['cwd'].startswith(root + '/') for root in entry['roots']):
+            fail()
+        entries[name] = {'identity': dict(ident, groups=list(ident['groups'])),
+                         'administrative': entry['administrative'],
+                         'roots': sorted(entry['roots']), 'cwd': entry['cwd']}
+    return {'version':1,'generation':value['generation'],'default':value['default'],'accounts':entries}
+
+
+def normalize_uei_execution_binding(value: dict) -> dict:
+    """Target contract; public rule mutation stays on the legacy schema until cutover."""
+    if isinstance(value, dict) and value == {'mode':'host-default'}:
+        return {'mode':'host-default'}
+    return normalize_ai_execution_binding(value)
+
+
+def _parse_uei_execution_binding(raw: str) -> dict:
+    def unique(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError("Duplicate execution binding field")
+            result[key] = value
+        return result
+    return normalize_uei_execution_binding(json.loads(raw, object_pairs_hook=unique))
+
+
 def ai_rule_execution(row) -> Optional[dict]:
     raw = row["execution_json"]
     if raw is None:
@@ -6189,7 +6259,7 @@ def resolve_ai_execution_grant(
     local_accounts, run_as: Optional[str] = None, operand: Optional[str] = None,
     legacy_account: Optional[str] = None, rule_id: Optional[str] = None,
     validate_operand=None, reader_account: Optional[str] = None,
-    legacy_rule_ids=None, principal_id: Optional[str] = None,
+    legacy_rule_ids=None, principal_id: Optional[str] = None, approved_profile=None,
 ) -> dict:
     """Resolve identity, permission, account and scope from one SQLite snapshot."""
     conn = plane_db.conn
@@ -6206,7 +6276,7 @@ def resolve_ai_execution_grant(
             plane_db, identity=identity, destination=destination, capability=capability,
             local_accounts=local_accounts, run_as=run_as, operand=operand,
             legacy_account=legacy_account, rule_id=rule_id, validate_operand=validate_operand,
-            reader_account=reader_account, legacy_rule_ids=legacy_rule_ids)
+            reader_account=reader_account, legacy_rule_ids=legacy_rule_ids, approved_profile=approved_profile)
     finally:
         if owned:
             conn.execute("ROLLBACK")
@@ -6217,7 +6287,7 @@ def _resolve_ai_execution_grant(
     local_accounts, run_as: Optional[str] = None, operand: Optional[str] = None,
     legacy_account: Optional[str] = None, rule_id: Optional[str] = None,
     validate_operand=None, reader_account: Optional[str] = None,
-    legacy_rule_ids=None,
+    legacy_rule_ids=None, approved_profile=None,
 ) -> dict:
     """Resolve a complete capability/account/path grant; no cross-rule union.
 
@@ -6226,7 +6296,7 @@ def _resolve_ai_execution_grant(
     singleton. An omitted command operand is discovery, not permission to skip
     the final cwd check at launch. Files always need a concrete path.
     """
-    from drlink_control_plane import FILE_CAPABILITIES, path_allowed, windows_path_allowed
+    from drlink_control_plane import FILE_CAPABILITIES, path_allowed, windows_path_allowed, posix_execution_path_allowed
     def deny(code, choices=()):
         return {"action": "DENY", "reason_code": code, "account": None,
                 "accounts": sorted(set(choices)), "patterns": [], "winner": None}
@@ -6238,39 +6308,74 @@ def _resolve_ai_execution_grant(
     if evaluation["result"] != "ALLOW":
         return deny("AI_ACCESS_DENIED")
     local = set(local_accounts)
+    if approved_profile is not None:
+        try:
+            approved_profile = normalize_approved_execution_profile(approved_profile)
+        except ControlPlaneError:
+            return deny("INVALID_EXECUTION_PROFILE")
+        local &= set(approved_profile['accounts'])
+    elif destination != SERVER_SELF_TARGET:
+        # This is the UEI resolver, not the historical unbound Agent dispatch.
+        # An account list by itself is not approved remote identity evidence.
+        return deny("EXECUTION_PROFILE_REQUIRED")
     matcher = path_allowed
     if destination != SERVER_SELF_TARGET:
         endpoint = plane_db.get_object(destination)
         client = plane_db.client_for_endpoint(endpoint["id"]) if endpoint is not None else None
-        if client is not None and "ai_executor_platform" in client.keys() and client["ai_executor_platform"] == "windows":
+        if approved_profile is not None:
+            if client is None or ("ai_executor_platform" in client.keys() and client["ai_executor_platform"] == "windows"):
+                return deny("UNSUPPORTED_EXECUTION_PROFILE_PLATFORM")
+            matcher = posix_execution_path_allowed
+        elif client is not None and "ai_executor_platform" in client.keys() and client["ai_executor_platform"] == "windows":
             matcher = windows_path_allowed
     grants = []
     for row in _matched_ai_rule_rows(plane_db, evaluation["matched_rules"]):
         if rule_id is not None and row["id"] != rule_id:
             continue
         try:
-            binding = ai_rule_execution(row)
-        except ControlPlaneError:
+            if approved_profile is not None:
+                raw = row['execution_json']
+                binding = _parse_uei_execution_binding(raw) if raw is not None else None
+            else:
+                binding = ai_rule_execution(row)
+        except (ControlPlaneError, ValueError, TypeError):
             continue
         readonly = _ai_rule_permissions(plane_db, row) <= {"host-info", "process-read", "file-read"}
-        migrated_rule = legacy_rule_ids is not None and row["id"] in legacy_rule_ids
-        legacy_grant = (binding is None and legacy_account is not None and
-                        (legacy_rule_ids is None or (migrated_rule and
-                         legacy_rule_ids[row["id"]] == legacy_execution_rule_fingerprint(plane_db, row))))
-        if legacy_grant:
-            if readonly and (reader_account is None or reader_account != legacy_account):
+        if approved_profile is not None:
+            # The approved-profile contract never treats a missing binding or
+            # legacy reader/administrator as permission. Resolve only this rule.
+            if binding is None:
                 continue
-            binding = {"default": legacy_account, "accounts": [legacy_account]}
-        elif migrated_rule and binding is None:
-            # A changed legacy rule must be explicitly rebound, never switch
-            # to a new reader or default merely because the old grant is stale.
-            continue
-        elif readonly:
-            if reader_account is None or (binding is not None and reader_account not in binding["accounts"]):
+            if binding == {'mode':'host-default'}:
+                default = approved_profile['default']
+                if approved_profile['accounts'][default]['administrative']:
+                    continue
+                binding = {'default':default,'accounts':[default]}
+            if readonly:
+                default = binding['default']
+                if (len(binding['accounts']) != 1 or default not in approved_profile['accounts']
+                        or approved_profile['accounts'][default]['administrative']):
+                    continue
+            # Do not fall through to the legacy reader or singleton mapping.
+        else:
+            migrated_rule = legacy_rule_ids is not None and row["id"] in legacy_rule_ids
+            legacy_grant = (binding is None and legacy_account is not None and
+                            (legacy_rule_ids is None or (migrated_rule and
+                             legacy_rule_ids[row["id"]] == legacy_execution_rule_fingerprint(plane_db, row))))
+            if legacy_grant:
+                if readonly and (reader_account is None or reader_account != legacy_account):
+                    continue
+                binding = {"default": legacy_account, "accounts": [legacy_account]}
+            elif migrated_rule and binding is None:
+                # A changed legacy rule must be explicitly rebound, never switch
+                # to a new reader or default merely because the old grant is stale.
                 continue
-            binding = {"default": reader_account, "accounts": [reader_account]}
-        elif binding is None:
-            continue
+            elif readonly:
+                if reader_account is None or (binding is not None and reader_account not in binding["accounts"]):
+                    continue
+                binding = {"default": reader_account, "accounts": [reader_account]}
+            elif binding is None:
+                continue
         eligible = set(binding["accounts"]) & local
         patterns = _path_scopes_for_rules(plane_db, [row])
         selected = run_as if run_as is not None else binding["default"]
@@ -6281,7 +6386,24 @@ def _resolve_ai_execution_grant(
         if capability in FILE_CAPABILITIES or capability == "exec":
             if not patterns:
                 continue
-            if validate_operand is not None:
+            if approved_profile is not None:
+                # Local roots and rule paths are conjunctive. For remote POSIX
+                # the central check is lexical; native target validates actual
+                # paths and account again before use. No server realpath of
+                # a remote directory; omitted cwd means approved default cwd.
+                def allows(name):
+                    spec = approved_profile['accounts'][name]
+                    value = spec['cwd'] if operand is None and capability == 'exec' else operand
+                    ceiling = [root.rstrip('/')+'/**' for root in spec['roots']]
+                    if not posix_execution_path_allowed(value, ceiling):
+                        return False
+                    if not matcher(value, patterns):
+                        return False
+                    return validate_operand is None or validate_operand(name, patterns, value)
+                eligible = {name for name in eligible if allows(name)}
+                if selected not in eligible:
+                    continue
+            elif validate_operand is not None:
                 if not validate_operand(selected, patterns, operand):
                     continue
             elif operand is not None and not matcher(operand, patterns):
@@ -6295,10 +6417,17 @@ def _resolve_ai_execution_grant(
     # Same account and operand may match multiple complete rules. Use exactly
     # one deterministic grant, recording the rule that actually authorizes it.
     account, row, patterns, _ = grants[0]
-    return {"action": "ALLOW", "reason_code": "ALLOWED", "account": account,
-            "accounts": sorted(set().union(*(g[3] for g in grants))),
-            "patterns": patterns, "winner": {"id": row["id"], "name": row["name"],
-                                                "row_version": row["row_version"]}}
+    result = {"action": "ALLOW", "reason_code": "ALLOWED", "account": account,
+              "accounts": sorted(set().union(*(g[3] for g in grants))),
+              "patterns": patterns, "winner": {"id": row["id"], "name": row["name"],
+                                                  "row_version": row["row_version"]}}
+    if approved_profile is not None:
+        # Internal grant evidence; never expose in discovery or tool output.
+        spec = approved_profile['accounts'][account]
+        result['execution_identity'] = {'generation':approved_profile['generation'],
+            'account_digest':hashlib.sha256(json.dumps(spec,sort_keys=True,separators=(',',':'),
+                                                     ensure_ascii=True).encode('ascii')).hexdigest()}
+    return result
 
 
 def authorize_ai_capability_v24(

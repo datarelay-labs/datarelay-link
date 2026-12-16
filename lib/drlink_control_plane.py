@@ -9355,6 +9355,29 @@ def path_allowed(operand: str, patterns: list[str]) -> bool:
     return False
 
 
+def posix_execution_path_allowed(operand: str, patterns: list[str]) -> bool:
+    """Lexical UEI target path check: never resolve a remote path on the Server.
+
+    Only canonical absolute POSIX paths and existing exact/tree rule scopes.
+    The selected target independently enforces real no-follow/OS checks.
+    """
+    def canonical(value):
+        return (isinstance(value, str) and value.startswith('/') and not value.startswith('//')
+                and len(value) <= 4096 and '%' not in value and '\\' not in value
+                and not any(ord(c)<32 or c in '*?[]' for c in value)
+                and (value == '/' or all(part not in ('','.','..') for part in value[1:].split('/'))))
+    if not canonical(operand):
+        return False
+    for pattern in patterns:
+        if not isinstance(pattern, str):
+            continue
+        tree = pattern.endswith('/**')
+        base = (pattern[:-3] or '/') if tree else pattern
+        if canonical(base) and (operand == base or (tree and operand.startswith(base.rstrip('/')+'/'))):
+            return True
+    return False
+
+
 def windows_absolute_path(operand: str) -> Optional[str]:
     """Conservative lexical Windows drive path dialect, shared with native Agent.
 

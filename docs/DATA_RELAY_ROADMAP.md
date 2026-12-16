@@ -6,12 +6,12 @@
 
 ## P0 Unified Execution Identity (UEI) — owner decision 2026-12-16
 
-**Status: UEI-1 architecture and pre-implementation document design baseline established; UEI-2 implementation next. No installed qualification.** [Issue #45](https://github.com/datarelay-labs/datarelay-link/issues/45#issuecomment-7764789291) and [NRA coordination #302](https://github.com/datarelay-labs/datarelay-link/issues/302#issuecomment-7764790369) supersede the 2026-11-28 Server-self-only direction. Preserve existing integrated Web work at clean checkpoint `3c720e80`, all active PRs and pending Next Action; no parallel product implementation branch. [UEI design](CONTROL_PLANE_ARCHITECTURE.md#unified-execution-identity-uei-target) and [document reconciliation](UEI_DOCUMENT_RECONCILIATION.md) govern the pre-implementation gate.
+**Status: UEI-1 design baseline established; UEI-2 common identity/grant implementation in progress. No installed qualification.** [Issue #45](https://github.com/datarelay-labs/datarelay-link/issues/45#issuecomment-7764789291) and [NRA coordination #302](https://github.com/datarelay-labs/datarelay-link/issues/302#issuecomment-7764790369) supersede the 2026-11-28 Server-self-only direction. Preserve existing integrated Web work at clean checkpoint `3c720e80`, all active PRs and pending Next Action; no parallel product implementation branch. [UEI design](CONTROL_PLANE_ARCHITECTURE.md#unified-execution-identity-uei-target) and [document reconciliation](UEI_DOCUMENT_RECONCILIATION.md) govern the pre-implementation gate.
 
 | Work package | Outcome / gate | Status |
 |---|---|---|
 | UEI-1 | Selected existing privileged owner + account-scoped native launcher, Linux containment/watchdog evidence; pre-implementation target docs synchronized, actual generated/runtime interfaces follow implementation | DESIGN_BASELINE_READY |
-| UEI-2 | Common account/grant contract, native worker reuse, command/file/process/job dispatch, default and optional run_as, CLI/Wizard/Bundle/discovery | PENDING |
+| UEI-2 | Common account/grant contract and account-scoped file worker foundation implemented; signed claim/dispatch, local configuration persistence, Command/Job, CLI/Wizard/Bundle/discovery and generated surface integration pending | IN_PROGRESS |
 | UEI-3 | Native descendant containment, local expiry/revocation, account lifecycle, durable job recovery, upgrade/rollback/restore security floor | PENDING |
 | UEI-4 | One integrated audit/freeze, exact-HEAD CI, native OS/VM qualification, existing full real/user E2E, performance and final doc/surface parity | PENDING |
 

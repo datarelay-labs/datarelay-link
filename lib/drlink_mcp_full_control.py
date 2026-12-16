@@ -85,8 +85,21 @@ class Account:
     home: str
     roots: tuple[str, ...]
     default_directory: str | None = None
+    approved_identity: str | None = None
+    approved_administrative: bool = False
 
     def launch_options(self) -> dict:
+        if self.approved_identity is not None:
+            identity = _local_account_identity(self.name)
+            if (identity_digest(identity) != self.approved_identity or
+                    identity['uid'] != self.uid or identity['gid'] != self.gid or
+                    identity['home'] != self.home or
+                    (identity['uid'] == 0 and not self.approved_administrative)):
+                raise FullControlDenied("Approved execution account identity changed")
+            if os.geteuid() != 0 and set(os.getgroups()) | {os.getegid()} != set(identity['groups']):
+                raise FullControlDenied("Current process groups differ from approved execution account")
+            if os.geteuid() == 0:
+                return {"user": self.uid, "group": self.gid, "extra_groups": identity['groups']}
         if os.geteuid() == 0:
             return {"user": self.uid, "group": self.gid,
                     "extra_groups": os.getgrouplist(self.name, self.gid)}
@@ -99,6 +112,124 @@ class Account:
         return {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
                 "HOME": self.home, "USER": self.name, "LOGNAME": self.name,
                 "LANG": "C.UTF-8", "SHELL": "/bin/sh", "GIT_TERMINAL_PROMPT": "0"}
+
+
+def identity_digest(value: dict) -> str:
+    """Canonical identity evidence, not a credential or authentication token."""
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
+                                     ensure_ascii=True).encode("ascii")).hexdigest()
+
+
+def _local_account_source():
+    # Linux local account database only. Source metadata is conservative: even
+    # an unrelated rewrite invalidates approval. Never read shadow/passwords.
+    if not sys.platform.startswith("linux"):
+        raise FullControlDenied("Local execution identity provider is not qualified")
+    result = {}
+    for name in ("passwd", "group", "nsswitch.conf"):
+        path = Path("/etc") / name
+        try:
+            info = path.lstat()
+        except OSError as exc:
+            raise FullControlDenied("Local execution account source unavailable") from exc
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise FullControlDenied("Local execution account source is not trusted")
+        result[name] = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+    return result
+
+
+def _local_account_identity(name: str) -> dict:
+    """Resolve actual local POSIX identity under one observed account-source snapshot."""
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}[$]?", name):
+        raise FullControlDenied("Invalid execution account name")
+    before = _local_account_source()
+    try:
+        entry = pwd.getpwnam(name)
+        groups = sorted(set(os.getgrouplist(name, entry.pw_gid)) | {entry.pw_gid})
+        # An NSS-provided name alone is not proof of local-account continuity.
+        # Restrict this implementation to the local passwd record, never read
+        # the password field into the persisted identity or disclose it.
+        with open('/etc/passwd', encoding='utf-8') as source:
+            records = [line.rstrip('\n').split(':') for line in source if line.split(':', 1)[0] == name]
+        if len(records) != 1 or len(records[0]) != 7:
+            raise FullControlDenied("Execution account provider is not qualified")
+        local = records[0]
+        if (local[0], int(local[2]), int(local[3]), local[5], local[6]) != (
+                entry.pw_name, entry.pw_uid, entry.pw_gid, entry.pw_dir, entry.pw_shell):
+            raise FullControlDenied("Local execution account identity is ambiguous")
+        if not Path(entry.pw_dir).is_absolute() or not Path(entry.pw_dir).is_dir():
+            raise FullControlDenied("Execution account home is unavailable")
+    except (KeyError, OSError, ValueError, UnicodeError) as exc:
+        raise FullControlDenied("Local execution account identity unavailable") from exc
+    after = _local_account_source()
+    if before != after:
+        raise FullControlDenied("Local execution account source changed during resolution")
+    return {"name": name, "uid": entry.pw_uid, "gid": entry.pw_gid,
+            "home": entry.pw_dir, "groups": groups, "shell": entry.pw_shell,
+            "source": identity_digest(after)}
+
+
+def approve_execution_profile(default: str, accounts: dict) -> dict:
+    """Create a versioned approval record for an already reviewed local setup.
+
+    Internal operator-side contract, not a public MCP method. Persistence and
+    replacement are owned by the existing local configuration transaction.
+    Never infer an account from the service identity.
+    """
+    import drlink_v24 as v24
+    if (not isinstance(default, str) or not isinstance(accounts, dict) or not accounts
+            or len(accounts) > 128 or default not in accounts):
+        raise FullControlDenied("Review one approved default execution account")
+    selected = {}
+    for name, spec in accounts.items():
+        if (not isinstance(spec, dict) or set(spec) != {'administrative', 'roots', 'cwd'} or
+                type(spec['administrative']) is not bool or not isinstance(spec['roots'], list) or
+                not spec['roots'] or not isinstance(spec['cwd'], str)):
+            raise FullControlDenied("Invalid reviewed execution account settings")
+        evidence = _local_account_identity(name)
+        if evidence['uid'] == 0 and not spec['administrative']:
+            raise FullControlDenied("Administrative account requires explicit approval")
+        try:
+            roots = sorted(set(str(Path(root).resolve(strict=True)) for root in spec['roots']
+                               if isinstance(root, str) and Path(root).is_absolute()))
+            if len(roots) != len(set(spec['roots'])) or not all(Path(root).is_dir() for root in roots):
+                raise FullControlDenied("Invalid local execution roots")
+            if not Path(spec['cwd']).is_absolute():
+                raise FullControlDenied("An absolute default directory is required")
+            cwd = str(Path(spec['cwd']).resolve(strict=True))
+            account = Account(name,evidence['uid'],evidence['gid'],evidence['home'],tuple(roots),cwd,
+                              identity_digest(evidence),spec['administrative'])
+            allowed_cwd(cwd,[root.rstrip('/')+'/**' for root in roots],account)
+            account.launch_options()
+        except (OSError, TypeError, ValueError) as exc:
+            raise FullControlDenied("Invalid reviewed execution account directories") from exc
+        selected[name] = {"identity": evidence, "administrative": spec['administrative'],
+                          "roots": roots, "cwd": cwd}
+    try:
+        return v24.normalize_approved_execution_profile({"version":1,"generation":secrets.token_hex(32),
+                                                         "default":default,"accounts":selected})
+    except ControlPlaneError as exc:
+        raise FullControlDenied(str(exc)) from exc
+
+
+def approved_execution_account(profile: dict, name: str | None = None) -> Account:
+    """Resolve an immutable reviewed approval, rejecting current identity drift."""
+    import drlink_v24 as v24
+    try:
+        profile = v24.normalize_approved_execution_profile(profile)
+    except ControlPlaneError as exc:
+        raise FullControlDenied(str(exc)) from exc
+    name = profile['default'] if name is None else name
+    if not isinstance(name, str) or name not in profile['accounts']:
+        raise FullControlDenied("Execution account not locally approved")
+    spec = profile['accounts'][name]
+    evidence = spec['identity']
+    account = Account(name,evidence['uid'],evidence['gid'],evidence['home'],tuple(spec['roots']),
+                      spec['cwd'],identity_digest(evidence),spec['administrative'])
+    # Both resolution and the actual launch boundary re-observe identity.
+    account.launch_options()
+    allowed_cwd(spec['cwd'],[root.rstrip('/')+'/**' for root in spec['roots']],account)
+    return account
 
 
 PROFILE_PREFIX = "DRLINK_MCP_SERVER_"
@@ -1054,7 +1185,12 @@ def _execute_native_file_action(binary, action, arguments, patterns, account):
 def execute_file_action(action: str, arguments: dict, patterns: list[str],
                         *, account_name: str | None = None) -> dict:
     """Reuse the Agent operation implementation in the selected OS-account child."""
-    account = configured_account(account_name)
+    return execute_account_file_action(configured_account(account_name), action, arguments, patterns)
+
+
+def execute_account_file_action(account: Account, action: str, arguments: dict, patterns: list[str]) -> dict:
+    """Shared account-scoped File/Process Worker; account is executor-owned."""
+    account.launch_options()
     if action not in FILE_ACTIONS:
         raise FullControlDenied("Unknown Native file/process action")
     if not isinstance(arguments, dict):
