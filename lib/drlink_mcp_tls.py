@@ -2645,6 +2645,53 @@ def _web_frontend_review_digest(review):
     return _web_ingress_digest(review)
 
 
+def _web_promotion_review_digests(previous,current,predecessor,candidate):
+    """Bind a single serving-owner transport change to both exact leases.
+
+    Pure validation for durable promotion intent. All logical publication,
+    policy, listener, certificate and origin-trust fields must remain equal.
+    Unaffected owners are byte-for-byte equal. No authorization or mutation.
+    The regular same-serving rollover validator is deliberately unchanged.
+    """
+    import frp_frontend as frontend
+    previous_digest=_web_frontend_review_digest(previous)
+    current_digest=_web_frontend_review_digest(current)
+    link=frontend._validate_web_relay_replacement(candidate.get('replacement'))
+    if (previous_digest is None or current_digest is None
+            or not frontend._web_relay_predecessor_matches(predecessor,link)
+            or not frontend._web_relay_same_replacement_scope(predecessor,candidate)
+            or not previous.get('socket_generation') or not current.get('socket_generation')
+            or previous['socket_generation']==current['socket_generation']
+            or {k:v for k,v in previous.items() if k not in ('routes','socket_generation')}!={
+                k:v for k,v in current.items() if k not in ('routes','socket_generation')}):
+        raise ValueError('Web promotion changed logical generation')
+    owner=predecessor['scope']['owner_id']
+    if (previous['server_epoch']!=predecessor['scope']['server_epoch']
+            or previous['plan_digest']!=predecessor['scope']['plan_digest']):
+        raise ValueError('Web promotion plan differs from lease')
+    before={r['publication_id']:r for r in previous['routes']}
+    after={r['publication_id']:r for r in current['routes']}
+    old_routes={r['publication_id']:r for r in predecessor['scope']['routes'].values()}
+    new_routes={r['publication_id']:r for r in candidate['scope']['routes'].values()}
+    if (set(before)!=set(after) or not old_routes or set(old_routes)!=set(new_routes)
+            or {rid for rid,r in before.items() if r['owner_id']==owner}!=set(old_routes)):
+        raise ValueError('Web promotion route coverage changed')
+    binding=('publication_id','owner_id','proxy_name','generation','selector_digest','relay_port')
+    for rid,old in before.items():
+        new=after[rid]
+        if rid not in old_routes:
+            if old!=new:
+                raise ValueError('Web promotion changed unrelated route')
+            continue
+        if (old['lease_id']!=predecessor['lease_id'] or new['lease_id']!=candidate['lease_id']
+                or old['relay_port']==new['relay_port']
+                or any(old[k]!=old_routes[rid][k] or new[k]!=new_routes[rid][k] for k in binding)
+                or {k:v for k,v in old.items() if k not in ('lease_id','relay_port')}!={
+                    k:v for k,v in new.items() if k not in ('lease_id','relay_port')}):
+            raise ValueError('Web promotion route binding changed')
+    return previous_digest,current_digest
+
+
 def _web_frontend_marker(raw):
     lines=[line for line in raw.splitlines() if line.startswith(_PRIVATE_WEB_FRONTEND_MARKER)]
     if not lines:

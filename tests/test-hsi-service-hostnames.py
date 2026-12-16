@@ -957,6 +957,114 @@ class HsiServiceHostnames(unittest.TestCase):
                 self.assertEqual(len(ready["ready_routes"]),1)
                 with self.assertRaisesRegex(ValueError,"pair changed"):
                     status(None,{**body,"replacement":{**body["replacement"],"predecessor_scope_digest":"0"*64}})
+                # Reserve a durable serving-promotion intent only after exact
+                # candidate observation. The frontend/Scheduler commit is a
+                # separate stage: an intent alone must not grant admission.
+                from copy import deepcopy
+                old_lease=old["lease"]
+                new_lease=new["lease"]
+                bindings={r["publication_id"]:{k:r[k] for k in (
+                    "owner_id","generation","proxy_name","selector_digest")}
+                    | {"address":"127.0.0.1","port":r["relay_port"]}
+                    for r in old_lease["scope"]["routes"].values()}
+                web={"plan":plan,"relay_bindings":bindings,"certificate_files":{},
+                     "origin_trust_files":{},"http_port":18480,"ipv6":False,
+                     "socket_generation":"1"*32}
+                if plan["topology"].get("public_http") is True:
+                    web.update(http_port=80,public_http=True)
+                before=drlink_mcp_tls._web_frontend_review(web,[review,control])
+                after=deepcopy(before)
+                after["socket_generation"]="5"*32
+                for route in after["routes"]:
+                    route.update(lease_id=new_lease["lease_id"],
+                        relay_port=new_lease["scope"]["routes"][route["proxy_name"]]["relay_port"])
+                options=dict(previous_web_review=before,current_web_review=after,
+                    prior_sha256="3"*64,candidate_sha256="4"*64,
+                    transaction_id="5"*32,observe_ready=lambda:deepcopy(new_lease))
+                def prepare(**changes):
+                    return f.record_web_relay_promotion_intent(self.plane,allocator,
+                        old_lease,new_lease,**(options|changes))
+                def ledger():
+                    return f._web_relay_leases_locked(self.plane)[0]
+                snapshot=ledger()
+                revision=self.plane.current_revision()
+                for changes in ({"observe_ready":lambda:old_lease},
+                                {"observe_ready":lambda:None},
+                                {"candidate_sha256":"3"*64},
+                                {"transaction_id":"bad"},
+                                {"transaction_id":"6"*32},
+                                {"current_web_review":before}):
+                    with self.assertRaises(ValueError):
+                        prepare(**changes)
+                    self.assertEqual(ledger(),snapshot)
+                for field,value in (("hostname","other.example.com"),
+                                    ("lease_id",old_lease["lease_id"]),
+                                    ("relay_port",old_lease["scope"]["routes"][
+                                        after["routes"][0]["proxy_name"]]["relay_port"]),
+                                    ("selector_digest","f"*64)):
+                    altered=deepcopy(after)
+                    altered["routes"][0][field]=value
+                    with self.assertRaises(ValueError):
+                        prepare(current_web_review=altered)
+                    self.assertEqual(ledger(),snapshot)
+                # Unrelated owner routes and topology cannot change even
+                # when a valid replacement route exists in the same review.
+                multi_before=deepcopy(before)
+                multi_after=deepcopy(after)
+                other={**before["routes"][0],"publication_id":"other",
+                    "owner_id":OWNER_B,"lease_id":"7"*32,"relay_port":21000,
+                    "hostname":"other.example.com","proxy_name":"other"}
+                for web_review in (multi_before,multi_after):
+                    web_review["routes"]=sorted(web_review["routes"]+[deepcopy(other)],
+                                                key=lambda r:r["publication_id"])
+                self.assertEqual(len(drlink_mcp_tls._web_promotion_review_digests(
+                    multi_before,multi_after,old_lease,new_lease)),2)
+                multi_after["routes"][next(i for i,r in enumerate(multi_after["routes"])
+                    if r["publication_id"]=="other")]["relay_port"]=21001
+                with self.assertRaisesRegex(ValueError,"unrelated route"):
+                    drlink_mcp_tls._web_promotion_review_digests(
+                        multi_before,multi_after,old_lease,new_lease)
+                # A write followed by failure must not leave a partial
+                # promotion intent or change the predecessor.
+                real_store=f._web_relay_store_lease
+                def failed_store(plane,lease):
+                    real_store(plane,lease)
+                    raise OSError("simulated intent write failure")
+                with mock.patch.object(f,"_web_relay_store_lease",side_effect=failed_store):
+                    with self.assertRaisesRegex(OSError,"simulated intent write failure"):
+                        prepare()
+                self.assertEqual(ledger(),snapshot)
+                updated=prepare()
+                new["lease"]=updated
+                receipt=updated["promotion_intent"]
+                self.assertEqual(receipt["transaction_id"],"5"*32)
+                self.assertEqual(receipt["candidate_sha256"],"4"*64)
+                self.assertEqual(receipt["previous_web_digest"],
+                    drlink_mcp_tls._web_frontend_review_digest(before))
+                self.assertEqual(receipt["current_web_digest"],
+                    drlink_mcp_tls._web_frontend_review_digest(after))
+                with contextlib.closing(ControlPlane(self.tmp)) as reopened:
+                    self.assertEqual(f._web_relay_leases_locked(reopened)[0][candidate["lease_id"]],updated)
+                self.assertEqual(ledger()[prior["lease_id"]],old_lease)
+                self.assertEqual(self.plane.current_revision(),revision)
+                self.assertTrue(f.web_relay_lease_current(self.plane,allocator,old_lease))
+                self.assertTrue(f.web_relay_preparation_current(self.plane,allocator,updated))
+                self.assertFalse(f.web_relay_lease_current(self.plane,allocator,updated))
+                with self.assertRaises(ValueError):
+                    f.record_web_relay_promotion_intent(self.plane,allocator,
+                        old_lease,updated,**(options|{"observe_ready":lambda:updated}))
+                # Corrupt intent must fail closed, not change serving selection.
+                for field,value in (("candidate_claim_id","0"*32),
+                                    ("predecessor_claim_id","0"*32),
+                                    ("candidate_sha256","3"*64)):
+                    damaged=deepcopy(updated)
+                    damaged["promotion_intent"][field]=value
+                    self.plane.operate("fixture","Alter promotion intent",
+                        lambda:f._web_relay_store_lease(self.plane,damaged))
+                    with self.assertRaises(ValueError):
+                        ledger()
+                    self.plane.operate("fixture","Restore promotion intent",
+                        lambda:f._web_relay_store_lease(self.plane,updated))
                 # Candidate has no public policy grant even when claimed.
                 self.plane.conn.execute("BEGIN")
                 try:

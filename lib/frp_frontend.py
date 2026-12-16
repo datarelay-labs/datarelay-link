@@ -1325,6 +1325,95 @@ def _web_relay_same_replacement_scope(prior,candidate):
     return scope_identity(prior)==scope_identity(candidate)
 
 
+def _validate_web_relay_promotion_intent(intent,prior,candidate):
+    """Validate a durable transition intent, not a serving or admission grant.
+
+    The candidate retains its immutable signed replacement link and stays
+    preparation-only until a separately verified frontend/scheduler commit.
+    Retired pairs retain the intent for recovery until exact lease release.
+    """
+    hex32={'transaction_id','predecessor_claim_id','candidate_claim_id'}
+    hex64={'prior_sha256','candidate_sha256','previous_web_digest',
+           'current_web_digest','predecessor_material_digest','candidate_material_digest'}
+    if (not isinstance(intent,dict) or set(intent)!=hex32|hex64|{'schema_version'}
+            or type(intent['schema_version']) is not int or intent['schema_version']!=1
+            or any(not isinstance(intent[k],str) or not re.fullmatch(r'[0-9a-f]{32}',intent[k])
+                   for k in hex32)
+            or any(not isinstance(intent[k],str) or not re.fullmatch(r'[0-9a-f]{64}',intent[k])
+                   for k in hex64)
+            or intent['prior_sha256']==intent['candidate_sha256']
+            or intent['previous_web_digest']==intent['current_web_digest']
+            or 'runtime_claim' not in prior or 'runtime_claim' not in candidate
+            or intent['predecessor_claim_id']!=prior['runtime_claim']['claim_id']
+            or intent['candidate_claim_id']!=candidate['runtime_claim']['claim_id']
+            or intent['predecessor_material_digest']!=_web_ingress_digest(prior['material_receipt'])
+            or intent['candidate_material_digest']!=_web_ingress_digest(candidate['material_receipt'])):
+        raise ValueError('invalid durable relay promotion intent')
+    return intent
+
+
+def record_web_relay_promotion_intent(plane,allocator,predecessor,candidate,*,
+        previous_web_review,current_web_review,prior_sha256,candidate_sha256,
+        transaction_id,observe_ready):
+    """Write one exact candidate intent in the existing operational ledger.
+
+    The internal owner holds the supervisor lock and supplies the detached
+    candidate review and a fresh native readiness observation. Neither this
+    writer nor its receipt changes the serving selection, opens a listener,
+    consumes a management request, or authorizes candidate traffic. The
+    eventual frontend transaction must bind both review and config digests.
+    A cold restart quarantines the pair rather than replaying this intent.
+    """
+    import drlink_mgmt_sync as mgmt
+    from drlink_mcp_tls import _web_promotion_review_digests
+    if plane.conn.in_transaction or not callable(observe_ready):
+        raise ValueError('relay promotion intent requires independent ownership')
+    if (not isinstance(predecessor,dict) or not isinstance(candidate,dict)
+            or not _web_relay_predecessor_matches(predecessor,
+                _validate_web_relay_replacement(candidate.get('replacement')))
+            or not _web_relay_same_replacement_scope(predecessor,candidate)
+            or 'runtime_claim' not in candidate or 'promotion_intent' in candidate
+            or 'control_review' not in candidate.get('material_receipt',{})):
+        raise ValueError('relay promotion pair unavailable')
+    previous_digest,current_digest=_web_promotion_review_digests(
+        previous_web_review,current_web_review,predecessor,candidate)
+    if current_web_review['socket_generation']!=transaction_id:
+        raise ValueError('relay promotion resource transaction changed')
+    intent={'schema_version':1,'transaction_id':transaction_id,
+            'prior_sha256':prior_sha256,'candidate_sha256':candidate_sha256,
+            'previous_web_digest':previous_digest,'current_web_digest':current_digest,
+            'predecessor_claim_id':predecessor['runtime_claim']['claim_id'],
+            'candidate_claim_id':candidate['runtime_claim']['claim_id'],
+            'predecessor_material_digest':_web_ingress_digest(predecessor['material_receipt']),
+            'candidate_material_digest':_web_ingress_digest(candidate['material_receipt'])}
+    _validate_web_relay_promotion_intent(intent,predecessor,candidate)
+    # Readiness can perform native/registry observations: never call it
+    # from inside the allocator lock or a SQLite write transaction.
+    observed=observe_ready()
+    if not _web_relay_runtime_same(observed,candidate):
+        raise ValueError('relay promotion native readiness changed')
+    with allocator.registry_lock():
+        state=allocator.load_registry()
+        def writer():
+            records,_=_web_relay_leases_locked(plane)
+            prior=records.get(predecessor['lease_id'])
+            current=records.get(candidate['lease_id'])
+            if (not _web_relay_runtime_same(prior,predecessor)
+                    or current!=candidate or observed!=current):
+                raise ValueError('relay promotion pair changed after observation')
+            scope=current['scope']
+            owner=scope['owner_id']
+            auth=mgmt.MgmtAuthContext(owner,state['clients'][owner],'',0,allocator=allocator)
+            _review_current_web_relay_scope_locked(plane,auth,prior,state)
+            _review_current_web_relay_scope_locked(plane,auth,current,state,preparation=True)
+            _validate_web_relay_promotion_intent(intent,prior,current)
+            updated={**current,'promotion_intent':intent}
+            _web_relay_store_lease(plane,updated)
+            return updated
+        return plane.operate('web-relay-promotion-intent',
+                             'Recorded exact candidate promotion intent; not active',writer)
+
+
 def _web_relay_owner_records(records,owner):
     return [r for r in records.values() if r['scope']['owner_id']==owner]
 
@@ -1344,7 +1433,7 @@ def _web_relay_leases_locked(plane):
                                   (_WEB_RELAY_LEASE_PREFIX+'*',)):
         lease=json.loads(row['value'],object_pairs_hook=_unique_json)
         fields={'schema_version','lease_id','phase','scope','created_at','expires_at'}
-        if (not isinstance(lease,dict) or set(lease)-{'material_receipt','runtime_claim','direct_ingress','retirement_receipt','renew_until','replacement'}!=fields
+        if (not isinstance(lease,dict) or set(lease)-{'material_receipt','runtime_claim','direct_ingress','retirement_receipt','renew_until','replacement','promotion_intent'}!=fields
                 or type(lease['schema_version']) is not int or lease['schema_version']!=1
                 or not isinstance(lease['lease_id'],str)
                 or not re.fullmatch(r'[0-9a-f]{32}',lease['lease_id'])
@@ -1399,6 +1488,8 @@ def _web_relay_leases_locked(plane):
                     or type(receipt['retired_at']) is not int
                     or receipt['retired_at']<lease['runtime_claim']['claimed_at']):
                 raise ValueError('invalid durable relay retirement receipt')
+        if 'promotion_intent' in lease and 'replacement' not in lease:
+            raise ValueError('relay promotion intent requires a replacement candidate')
         scope=lease['scope']
         ports=_web_relay_lease_ports(lease)
         owner=scope.get('owner_id')
@@ -1426,6 +1517,8 @@ def _web_relay_leases_locked(plane):
                 or 'material_receipt' in candidate
                     and 'control_review' not in candidate['material_receipt']):
             raise ValueError('invalid retained relay replacement binding')
+        if 'promotion_intent' in candidate:
+            _validate_web_relay_promotion_intent(candidate['promotion_intent'],predecessor,candidate)
         head=_managed_relay_head(plane,owner,candidate['scope']['server_epoch'])
         if (head is None or head['lease_id']!=candidate['lease_id']
                 or head['attempt']!=link['attempt'] or head.get('replacement')!=link
