@@ -333,6 +333,49 @@ class ScopeTests(unittest.TestCase):
                 finally:
                     plane.close()
 
+    def test_acme_receipt_durability_precedes_any_frontend_or_ca_operation(self):
+        from drlink_control_plane import ControlPlane
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/'etc/drlink').mkdir(parents=True)
+            (root/'etc/drlink/config.json').write_text(json.dumps({
+                'role':'server','public_ip':'control.example.com','publication_domain':'example.com',
+                'deployment_mode':'single443','frp_control_public_port':443,
+                'web_relay_port_start':18000,'web_relay_port_end':18009,'web_relay_public_ingress':True}))
+            conf=root/'etc/drlink/frontend.conf'
+            conf.write_text('# prior frontend\n')
+            with patch.dict(os.environ,{'FRP_DEPLOY_TEST_ROOT':tmp,'DRLINK_SKIP_ACTIVATION':'1'}):
+                plane=ControlPlane(tmp)
+                try:
+                    owner='a'*32
+                    plane.upsert_client(owner,label='one',hostname='one')
+                    plane.reserve_pending_web_publication(owner,'portal',destination='this-host',
+                        service='https',enabled=True,tls_mode='server')
+                    review=tls.review_remote_service_acme(plane,'portal.example.com')
+                    original=tls.load_state(plane)
+                    path=tls._issuance_receipt_path(root)
+                    def unsynced(src,dst):
+                        os.replace(src,dst)
+                        return False
+                    cert,key,chain=self.material(('portal.example.com',))
+                    with patch.object(tls,'preflight_hostname',return_value={'ok':True}), \
+                         patch.object(tls,'durable_replace',side_effect=unsynced), \
+                         patch.object(tls,'prepare_acme_http01_frontend') as prepare, \
+                         patch.object(tls,'issue_acme_certificate',return_value={'fullchain_pem':cert+chain,'key_pem':key}) as issue:
+                        with self.assertRaisesRegex(tls.McpTlsError,'receipt durability'):
+                            tls.issue_reviewed_remote_service_acme(plane,review,reload=False)
+                        prepare.assert_not_called()
+                        issue.assert_not_called()
+                    self.assertTrue(path.is_file())
+                    self.assertEqual(conf.read_text(),'# prior frontend\n')
+                    self.assertEqual(tls.load_state(plane),original)
+                    self.assertEqual(tls.remote_service_certificate_status(root),[])
+                    with patch.object(tls,'fsync_dir',return_value=False):
+                        with self.assertRaisesRegex(tls.McpTlsError,'receipt deletion durability'):
+                            tls._clear_issuance_receipt(root)
+                finally:
+                    plane.close()
+
     def test_acme_failure_restores_frontend_without_staging(self):
         from drlink_control_plane import ControlPlane
         with tempfile.TemporaryDirectory() as tmp:

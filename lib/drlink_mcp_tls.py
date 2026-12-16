@@ -7989,20 +7989,62 @@ def _issuance_active_digests(root):
             for name in ("meta.json", "fullchain.pem", "privkey.pem")}
 
 
+def _read_issuance_receipt_bytes(path):
+    """Read only the exact bounded regular recovery record, never a link."""
+    with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb') as stream:
+        info=os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid()
+                or stat.S_IMODE(info.st_mode)!=0o600 or info.st_nlink!=1
+                or info.st_size>64*1024):
+            raise ValueError('unsafe TLS issuance receipt')
+        raw=stream.read(64*1024+1)
+        after=os.fstat(stream.fileno())
+        def identity(st):
+            return (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns,st.st_mode,st.st_uid,st.st_nlink)
+        if (len(raw)>64*1024 or identity(info)!=identity(after)
+                or identity(after)!=identity(path.lstat())):
+            raise ValueError('TLS issuance receipt changed during read')
+        return raw
+
+
 def _store_issuance_receipt(root, receipt):
     ensure_tree(root)
     path = _issuance_receipt_path(root)
-    if path.is_symlink():
-        raise McpTlsError("TLS issuance receipt ownership unavailable",
-                          failure_class="TLS_ISSUANCE_RECOVERY_REQUIRED")
-    # Non-secret digests only. Fsync data before the atomic rename.
+    if os.path.lexists(path):
+        try:
+            _read_issuance_receipt_bytes(path)
+        except (OSError,ValueError) as exc:
+            raise McpTlsError("TLS issuance receipt ownership unavailable",
+                              failure_class="TLS_ISSUANCE_RECOVERY_REQUIRED") from exc
+    # A visible receipt is not a durable admission fence. Persist the tree
+    # entries too, including a newly created TLS state directory.
+    base=_root(root).resolve()
+    for parent in path.parent.resolve().parents:
+        if parent!=base and base not in parent.parents:
+            break
+        if not fsync_dir(parent):
+            raise McpTlsError("TLS issuance receipt durability unconfirmed",
+                              failure_class="TLS_ISSUANCE_RECOVERY_REQUIRED")
+        if parent==base:
+            break
+    raw=json.dumps(receipt,sort_keys=True).encode('utf-8')
+    if len(raw)>64*1024:
+        raise McpTlsError("TLS issuance receipt exceeds bound",failure_class="TLS_ISSUANCE_RECOVERY_REQUIRED")
     fd, tmp = tempfile.mkstemp(prefix=".issuance-", dir=path.parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(receipt, handle, sort_keys=True)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(raw)
             handle.flush()
             os.fsync(handle.fileno())
-        durable_replace(tmp, path)
+        if not durable_replace(tmp, path):
+            raise McpTlsError("TLS issuance receipt durability unconfirmed",
+                              failure_class="TLS_ISSUANCE_RECOVERY_REQUIRED")
+        if _read_issuance_receipt_bytes(path)!=raw:
+            raise McpTlsError("TLS issuance receipt readback unconfirmed",
+                              failure_class="TLS_ISSUANCE_RECOVERY_REQUIRED")
+    except (OSError,ValueError) as exc:
+        raise McpTlsError("TLS issuance receipt persistence unconfirmed",
+                          failure_class="TLS_ISSUANCE_RECOVERY_REQUIRED") from exc
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
@@ -8011,8 +8053,12 @@ def _store_issuance_receipt(root, receipt):
 def _clear_issuance_receipt(root):
     path = _issuance_receipt_path(root)
     path.unlink(missing_ok=True)
-    if path.parent.exists():
-        fsync_dir(path.parent)
+    if path.parent.exists() and not fsync_dir(path.parent):
+        raise McpTlsError("TLS issuance receipt deletion durability unconfirmed",
+                          failure_class="TLS_ISSUANCE_RECOVERY_REQUIRED")
+    if os.path.lexists(path):
+        raise McpTlsError("TLS issuance receipt deletion unconfirmed",
+                          failure_class="TLS_ISSUANCE_RECOVERY_REQUIRED")
 
 
 def _recover_abandoned_issuance(plane, root, *, reload):
@@ -8030,9 +8076,8 @@ def _recover_abandoned_issuance(plane, root, *, reload):
                               failure_class="TLS_ISSUANCE_RECOVERY_REQUIRED")
         return
     try:
-        if path.is_symlink() or not path.is_file():
-            raise ValueError("invalid receipt path")
-        receipt = json.loads(path.read_text(encoding="utf-8"))
+        from frp_frontend import _unique_json
+        receipt = json.loads(_read_issuance_receipt_bytes(path),object_pairs_hook=_unique_json)
         def digest(value):
             return value is None or (isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value))
         if (not isinstance(receipt, dict) or set(receipt) != {"schema", "attempt_id", "active", "frontend"}
@@ -8187,6 +8232,7 @@ def _issue_and_activate_owned(plane, root, *, reload, health_port, health_ca,
                hostname=host, mode=mode)
 
     acme_frontend_snapshot = None
+    material_committed = False
     try:
         if mode == MODE_AUTO_ACME:
             pre = preflight_hostname(host, require_public_dns=True)
@@ -8224,15 +8270,20 @@ def _issue_and_activate_owned(plane, root, *, reload, health_port, health_ca,
                 health_ca=health_ca, validate_proxy_cfg=validate_proxy_cfg,
                 _renewal=renewal_now is not None,
             )
+            material_committed = True
+            _clear_issuance_receipt(root)
             if renewal_now is not None:
                 _audit(plane, "renewal_succeeded", hostname=host, mode=mode,
                        extra={"fingerprint": result.get("fingerprint_sha256")})
             _audit(plane, "acme_issuance_succeeded" if mode == MODE_AUTO_ACME else "certificate_issuance_succeeded",
                    hostname=host, mode=mode,
                    extra={"fingerprint": result.get("fingerprint_sha256"), "issuer": result.get("issuer")})
-            _clear_issuance_receipt(root)
             return result
     except Exception as exc:
+        if material_committed:
+            # Activation already committed. A cleanup/audit failure is not
+            # supersession and cannot authorize compensating the live state.
+            raise
         with acquire_lifecycle_lock(root):
             # Both compensation and failure bookkeeping are owned writes.
             # A clear/reconfigure/import or restore must never be overwritten.

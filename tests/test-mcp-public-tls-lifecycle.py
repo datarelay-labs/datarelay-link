@@ -1391,6 +1391,33 @@ spec:
         self.assertEqual(mcp_tls.load_state(self.plane), replacement)
         self.assertIsNone(replacement["pending_intent"])
 
+    def test_committed_issuance_cleanup_failure_does_not_reclassify_or_restore(self):
+        host='mcp.example.test'
+        mcp_tls.configure_intent(self.plane,mode=mcp_tls.MODE_AUTO_ACME,hostname=host)
+        cert,key=_synth_leaf(host)
+        meta=mcp_tls.validate_cert_key_pair(cert,key,hostname=host)
+        meta.update(mode=mcp_tls.MODE_AUTO_ACME,hostname=host,fullchain_pem=cert,key_pem=key)
+        with (mock.patch.object(mcp_tls,'preflight_hostname',return_value={'ok':True}),
+              mock.patch.object(mcp_tls,'issue_acme_certificate',return_value=meta),
+              mock.patch.object(mcp_tls,'_clear_issuance_receipt',side_effect=mcp_tls.McpTlsError(
+                  'TLS issuance receipt deletion durability unconfirmed',failure_class='TLS_ISSUANCE_RECOVERY_REQUIRED')) as clear,
+              mock.patch.object(mcp_tls,'_converge_superseded_acme_frontend') as converge):
+            with self.assertRaises(mcp_tls.McpTlsError) as ctx:
+                mcp_tls.issue_and_activate(self.plane,self.tmp,reload=False)
+            self.assertEqual(ctx.exception.failure_class,'TLS_ISSUANCE_RECOVERY_REQUIRED')
+            clear.assert_called_once()
+            converge.assert_not_called()
+        committed=mcp_tls.load_state(self.plane)
+        self.assertEqual(committed['fingerprint_sha256'],meta['fingerprint_sha256'])
+        self.assertIsNone(committed['pending_intent'])
+        self.assertTrue(mcp_tls._issuance_receipt_path(self.tmp).is_file())
+        with mock.patch.object(mcp_tls,'issue_acme_certificate') as issue:
+            with self.assertRaises(mcp_tls.McpTlsError) as ctx:
+                mcp_tls.issue_and_activate(self.plane,self.tmp,reload=False)
+            self.assertEqual(ctx.exception.failure_class,'TLS_ISSUANCE_RECOVERY_REQUIRED')
+            issue.assert_not_called()
+        self.assertEqual(mcp_tls.load_state(self.plane),committed)
+
     def test_issuance_rejects_concurrent_attempt_and_purge(self):
         host = "mcp.example.test"
         mcp_tls.configure_intent(self.plane, mode=mcp_tls.MODE_AUTO_ACME, hostname=host)
