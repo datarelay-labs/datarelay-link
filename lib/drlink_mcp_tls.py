@@ -1021,6 +1021,20 @@ def _reviewed_retained_certificate_material(plane,review,hostname):
     return meta["fullchain_pem"],material["key_pem"].encode("ascii")
 
 
+def _selected_retained_certificate_record(root,scope,record,pending):
+    """Material-only projection; callers own the exact promotion authority."""
+    if os.path.lexists(_issuance_receipt_path(_root(root))):
+        raise McpTlsError("TLS issuance recovery required before certificate promotion",
+                          failure_class="TLS_ISSUANCE_RECOVERY_REQUIRED")
+    names,host,cert=_remote_service_cert_identity(pending["current"],scope)
+    validate_remote_service_certificate(cert,pending["current"]["key_pem"],hostname=host)
+    for item in remote_service_certificate_status(root):
+        if item["scope_id"]!=scope and (item["state"]=="INVALID" or set(item.get("sans",()))&set(names)):
+            raise McpTlsError("conflicting or invalid staged certificate scope",failure_class="CERT_SCOPE_CONFLICT")
+    return {"version":2,"revision":pending["revision"],"state":"STAGED",
+            "current":pending["current"],"previous":record["current"]}
+
+
 def resolve_remote_service_certificate_candidate(root, *, scope, revision, candidate_revision, operation):
     """Explicit dual-CAS resolution of the retained successor, never live activation."""
     from frp_frontend import assert_web_relay_quiescent
@@ -1040,16 +1054,7 @@ def resolve_remote_service_certificate_candidate(root, *, scope, revision, candi
                 except ValueError as exc:
                     raise McpTlsError("certificate promotion requires verified Relay retirement",
                                       failure_class="CERT_SCOPE_CONFLICT") from exc
-                if os.path.lexists(_issuance_receipt_path(base)):
-                    raise McpTlsError("TLS issuance recovery required before certificate promotion",
-                                      failure_class="TLS_ISSUANCE_RECOVERY_REQUIRED")
-                names,host,cert=_remote_service_cert_identity(pending["current"],scope)
-                validate_remote_service_certificate(cert,pending["current"]["key_pem"],hostname=host)
-                for item in remote_service_certificate_status(base):
-                    if item["scope_id"]!=scope and (item["state"]=="INVALID" or set(item.get("sans",()))&set(names)):
-                        raise McpTlsError("conflicting or invalid staged certificate scope",failure_class="CERT_SCOPE_CONFLICT")
-                updated={"version":2,"revision":candidate_revision,"state":"STAGED",
-                         "current":pending["current"],"previous":record["current"]}
+                updated=_selected_retained_certificate_record(base,scope,record,pending)
             else:
                 updated={k:v for k,v in record.items() if k!="pending_replacement"}
                 updated["version"]=2
@@ -3024,7 +3029,7 @@ def _web_promotion_review_digests(previous,current,predecessor,candidate):
     previous_digest,current_digest,changed=_web_promotion_transport_change(
         previous,current,owner,predecessor['lease_id'],candidate['lease_id'])
     if (previous['server_epoch']!=predecessor['scope']['server_epoch']
-            or previous['plan_digest']!=predecessor['scope']['plan_digest']):
+            or previous['plan_digest']!=frontend.web_relay_effective_plan_digest(predecessor)):
         raise ValueError('Web promotion plan differs from lease')
     binding=('publication_id','owner_id','proxy_name','generation','selector_digest','relay_port')
     for review,lease in ((previous,predecessor),(current,candidate)):
@@ -3977,9 +3982,159 @@ def _validate_web_worker_overlap(record):
     return receipt
 
 
-def _web_resource_review_matches(snapshot,web):
+def _web_certificate_transition_intent(review,cohort,consents,before,after,snapshot,*,
+                                       control_reviews,serving_anchors=None):
+    """Exact non-secret journal identity for one authorized certificate change.
+
+    Construct from the existing detached resource and complete live-owner
+    consent set, not from an HTTP request or a replacement transport pair.
+    The receipt is recovery evidence, not a serving lease or an ACTIVE proof.
+    """
+    import frp_frontend as frontend
+    from copy import deepcopy
+    if (review['digest']!=frontend._web_ingress_digest({k:v for k,v in review.items() if k!='digest'})
+            or review['prior']['digest']!=before['plan_digest']
+            or review['successor']['digest']!=after['plan_digest']
+            or cohort['certificate_review_digest']!=review['digest']):
+        raise ValueError('certificate transition detached review changed')
+    authority={'lease_set':cohort,'candidate_sha256':snapshot['candidate_sha256']}
+    authorization=frontend.assert_web_certificate_successor_consents(authority,consents)
+    result={'schema_version':1,'scope_id':review['scope_id'],'base_revision':review['base_revision'],
+        'candidate_revision':review['candidate_revision'],'affected_publications':review['affected_publications'],
+        'cohort':cohort,'consents':consents,'authorization':authorization,
+        'control_reviews':control_reviews,'serving_anchors':serving_anchors,
+        'prior_web_review':before,'current_web_digest':_web_frontend_review_digest(after),
+        'transaction_id':snapshot['transaction_id'],'prior_sha256':snapshot['prior_sha256'],
+        'candidate_sha256':snapshot['candidate_sha256']}
+    result=deepcopy(result)
+    result['digest']=frontend._web_ingress_digest(result)
+    _validate_web_certificate_transition_intent(result,snapshot,after)
+    return result
+
+
+def _validate_web_certificate_transition_intent(intent,snapshot,web):
+    """Validate a self-contained exact certificate journal receipt.
+
+    This also works for a retained predecessor during cold retirement. No
+    replay, authorization reconstruction, key material or live DB access.
+    """
+    import frp_frontend as frontend
+    fields={'schema_version','scope_id','base_revision','candidate_revision','affected_publications',
+        'cohort','consents','authorization','control_reviews','serving_anchors',
+        'prior_web_review','current_web_digest',
+        'transaction_id','prior_sha256','candidate_sha256','digest'}
+    def digest(v):
+        return isinstance(v,str) and re.fullmatch(r'[0-9a-f]{64}',v) is not None
+    if (not isinstance(intent,dict) or set(intent)!=fields
+            or type(intent['schema_version']) is not int or intent['schema_version']!=1
+            or not all(digest(intent[k]) for k in ('scope_id','base_revision','candidate_revision',
+                'prior_sha256','candidate_sha256','current_web_digest','digest'))
+            or intent['digest']!=frontend._web_ingress_digest({k:v for k,v in intent.items() if k!='digest'})
+            or intent['base_revision']==intent['candidate_revision']
+            or any(intent[k]!=snapshot[k] for k in ('transaction_id','prior_sha256','candidate_sha256'))
+            or not isinstance(snapshot.get('certificate_successor'),dict)
+            or not isinstance(intent['affected_publications'],list) or not intent['affected_publications']
+            or len(intent['affected_publications'])>256):
+        raise ValueError('invalid certificate transition journal intent')
+    cohort=intent['cohort']
+    cohort_fields={'schema_version','state','certificate_review_digest','prior_plan_digest',
+        'successor_plan_digest','lease_digests','lease_identities','binding_digest','digest'}
+    if (not isinstance(cohort,dict) or set(cohort)!=cohort_fields
+            or type(cohort['schema_version']) is not int or cohort['schema_version']!=1
+            or cohort['state']!='NOT_ACTIVE'
+            or not all(digest(cohort[k]) for k in ('certificate_review_digest','prior_plan_digest',
+                'successor_plan_digest','binding_digest','digest'))
+            or cohort['digest']!=frontend._web_ingress_digest({k:v for k,v in cohort.items() if k!='digest'})
+            or cohort['prior_plan_digest']==cohort['successor_plan_digest']
+            or not isinstance(cohort['lease_identities'],dict) or not isinstance(cohort['lease_digests'],dict)
+            or not 1<=len(cohort['lease_digests'])<=256
+            or set(cohort['lease_identities'])!=set(cohort['lease_digests'])
+            or any(not isinstance(lid,str) or not re.fullmatch(r'[0-9a-f]{32}',lid) or not digest(d)
+                   for lid,d in cohort['lease_digests'].items())
+            or snapshot['certificate_successor']!={'review_digest':cohort['certificate_review_digest'],
+                'prior_plan_digest':cohort['prior_plan_digest'],'lease_set_digest':cohort['digest']}
+            or snapshot['plan_digest']!=cohort['successor_plan_digest']):
+        raise ValueError('certificate transition cohort identity changed')
+    before=intent['prior_web_review']
+    _web_frontend_review_digest(before)
+    if (_web_frontend_review_digest(web)!=intent['current_web_digest']
+            or before['plan_digest']!=cohort['prior_plan_digest']
+            or web['plan_digest']!=cohort['successor_plan_digest']
+            or web.get('socket_generation')!=snapshot['transaction_id']
+            or not before.get('socket_generation') or before['socket_generation']==web['socket_generation']
+            or {k:v for k,v in before.items() if k not in ('plan_digest','socket_generation','routes')}!=
+               {k:v for k,v in web.items() if k not in ('plan_digest','socket_generation','routes')}):
+        raise ValueError('certificate transition changed Web topology')
+    old={r['publication_id']:r for r in before['routes']}
+    new={r['publication_id']:r for r in web['routes']}
+    if set(old)!=set(new):
+        raise ValueError('certificate transition changed Web publication set')
+    affected=[]
+    owners={}
+    bindings={}
+    for rid,prior in old.items():
+        successor=new[rid]
+        lid=prior['lease_id']
+        owner=prior['owner_id']
+        if lid in owners and owners[lid]!=owner:
+            raise ValueError('certificate transition conflicting lease owner')
+        owners[lid]=owner
+        bindings[rid]={'owner_id':owner,'generation':prior['generation'],'proxy_name':prior['proxy_name'],
+            'selector_digest':prior['selector_digest'],'address':'127.0.0.1','port':prior['relay_port']}
+        cert=prior['certificate']
+        if cert is None or cert['scope_id']!=intent['scope_id']:
+            if prior!=successor:
+                raise ValueError('certificate transition changed unrelated route')
+            continue
+        if (successor['certificate'] is None or successor['certificate']['scope_id']!=intent['scope_id']
+                or {k:v for k,v in prior.items() if k!='certificate'}!=
+                   {k:v for k,v in successor.items() if k!='certificate'}):
+            raise ValueError('certificate transition changed route authority')
+        affected.append(rid)
+    if (sorted(affected)!=intent['affected_publications'] or not affected
+            or frontend._web_ingress_digest(bindings)!=cohort['binding_digest']
+            or set(owners)!=set(cohort['lease_identities']) or len(set(owners.values()))!=len(owners)):
+        raise ValueError('certificate transition incomplete serving authority')
+    for lid,owner in owners.items():
+        identity=cohort['lease_identities'][lid]
+        if (not isinstance(identity,dict) or set(identity)!={'owner_id','scope_digest','server_epoch'}
+                or identity['owner_id']!=owner or identity['server_epoch']!=web['server_epoch']
+                or not digest(identity['scope_digest'])):
+            raise ValueError('certificate transition lease identity changed')
+    controls=intent['control_reviews']
+    anchors=intent['serving_anchors']
+    _relay_frontend_review_digest(controls)
+    _relay_anchor_digest(controls,anchors)
+    selected=frontend.web_relay_serving_control_reviews(controls,serving_anchors=anchors)
+    if (len(controls)!=len(selected) or len(selected)!=len(owners)
+            or {r['lease_id']:{k:r[k] for k in ('owner_id','server_epoch','scope_digest')}
+                for r in selected.values()}!=cohort['lease_identities']):
+        raise ValueError('certificate transition settled control authority changed')
+    expected=frontend.assert_web_certificate_successor_consents(
+        {'lease_set':cohort,'candidate_sha256':snapshot['candidate_sha256']},intent['consents'])
+    if intent['authorization']!=expected:
+        raise ValueError('certificate transition complete authorization changed')
+    return intent
+
+
+def _validate_web_certificate_transition_commit(commit,intent):
+    from frp_frontend import _validate_web_relay_promotion_commit
+    return _validate_web_relay_promotion_commit(commit,intent)
+
+
+def _web_resource_review_matches(snapshot,web,certificate_transition=None):
     from frp_frontend import native_ingress_socket_path
-    return (web is not None and 'certificate_successor' not in snapshot and web['plan_digest']==snapshot['plan_digest']
+    if web is None:
+        return False
+    if 'certificate_successor' in snapshot:
+        if certificate_transition is None:
+            return False
+        if _web_frontend_review_digest(web)!=certificate_transition['current_web_digest']:
+            return False
+        _validate_web_certificate_transition_intent(certificate_transition,snapshot,web)
+    elif certificate_transition is not None:
+        return False
+    return (web['plan_digest']==snapshot['plan_digest']
             and web.get('socket_generation')==snapshot.get('socket_generation')
             and set(snapshot['sockets'])=={native_ingress_socket_path(snapshot['directory'],r,
                 socket_generation=web.get('socket_generation')) for r in web['routes']})
@@ -3996,7 +4151,7 @@ def _validate_web_termination_receipt(web,identity,*,required):
 def _validate_web_journal_predecessor(base,record,snapshot):
     """Bind a published predecessor independently of its successor."""
     prior=record['web_predecessor']
-    if (not isinstance(prior,dict) or set(prior)-{'scheduler_drained'}!={
+    if (not isinstance(prior,dict) or set(prior)-{'scheduler_drained','certificate_transition','certificate_commit'}!={
             'resource_record','review','termination_identity','reaped'}
             or type(prior['reaped']) is not bool
             or 'scheduler_drained' in prior and prior['scheduler_drained'] is not True):
@@ -4005,12 +4160,16 @@ def _validate_web_journal_predecessor(base,record,snapshot):
     web=prior['review']
     _web_frontend_review_digest(web)
     if (old['phase']!='STAGED' or old['pending'] is not None
-            or not _web_resource_review_matches(old,web)
+            or not _web_resource_review_matches(old,web,prior.get('certificate_transition'))
             or old['candidate_sha256']!=snapshot['prior_sha256']
             or old['transaction_id']==snapshot['transaction_id']):
         raise ValueError('invalid Web predecessor journal binding')
     _validate_web_resource_inventory(base,{old['transaction_id']:old,
                                             snapshot['transaction_id']:snapshot})
+    if 'certificate_successor' in old:
+        _validate_web_certificate_transition_commit(prior.get('certificate_commit'),prior['certificate_transition'])
+    elif 'certificate_transition' in prior or 'certificate_commit' in prior:
+        raise ValueError('unexpected certificate predecessor authority')
     _validate_web_termination_receipt(web,prior['termination_identity'],required=True)
     actual=_read_web_resource_record(base,old['transaction_id'])
     phase=record['resource_phase']
@@ -4023,7 +4182,7 @@ def _validate_web_journal_predecessor(base,record,snapshot):
         if (record['previous_web_review']!=web or record['previous_sha256']!=old['candidate_sha256']
                 or not record['previous_reviews'] or not _journal_same_serving_controls(record)
                 or current is None or current.get('socket_generation')==web.get('socket_generation')
-                or ('promotion_intent' not in record and
+                or ('promotion_intent' not in record and 'certificate_transition' not in record and
                     {k:v for k,v in current.items() if k!='socket_generation'}!={
                     k:v for k,v in web.items() if k!='socket_generation'})
                 or record['retired_web_reviews'] or phase=='APPLYING' and prior['reaped']):
@@ -4046,6 +4205,8 @@ def _web_active_resource_inventory(journal):
     if journal is None or journal['schema_version']!=3 or journal['resource_phase']!='ACTIVE':
         raise ValueError('Web successor requires exact ACTIVE journal')
     current=journal['resource_record']
+    if 'certificate_successor' in current and 'certificate_commit' not in journal:
+        raise ValueError('certificate generation requires committed serving authority')
     records={current['transaction_id']:current}
     for prior in _retained_web_snapshots(journal):
         if prior['reaped']:
@@ -4126,7 +4287,7 @@ def _validate_retained_predecessors(base,record):
             if index!=0:
                 raise ValueError('control-only cohort must precede Web generations')
             continue
-        if (not isinstance(web,dict) or set(web)-{'scheduler_drained'}!={
+        if (not isinstance(web,dict) or set(web)-{'scheduler_drained','certificate_transition','certificate_commit'}!={
                 'resource_record','review','termination_identity','reaped'}
                 or type(web['reaped']) is not bool
                 or web.get('scheduler_drained') is not True and not web['reaped']):
@@ -4138,9 +4299,13 @@ def _validate_retained_predecessors(base,record):
                 or snapshot['candidate_sha256']!=receipt['prior_sha256']
                 or prior_receipt is not None and snapshot['prior_sha256']!=prior_receipt['prior_sha256']
                 or snapshot.get('boot_id',boot)!=boot
-                or not _web_resource_review_matches(snapshot,web['review'])
+                or not _web_resource_review_matches(snapshot,web['review'],web.get('certificate_transition'))
                 or snapshot['transaction_id'] in snapshots):
             raise ValueError('invalid retained Web resource binding')
+        if 'certificate_successor' in snapshot:
+            _validate_web_certificate_transition_commit(web.get('certificate_commit'),web['certificate_transition'])
+        elif 'certificate_transition' in web or 'certificate_commit' in web:
+            raise ValueError('unexpected retained certificate authority')
         actual=_read_web_resource_record(base,snapshot['transaction_id'])
         if (actual is not None and actual!=snapshot
                 or actual is None and not web['reaped'] and record['resource_phase']!='RETIRING'
@@ -4204,6 +4369,10 @@ def _read_private_relay_frontend_journal(base):
                 fields.add('promotion_serving_anchors')
         if 'committed_removal' in record:
             fields.add('committed_removal')
+        if 'certificate_transition' in record:
+            fields.add('certificate_transition')
+        if 'certificate_commit' in record:
+            fields.add('certificate_commit')
         for side in ('previous','current'):
             key=side+'_serving_anchors'
             if key in record:
@@ -4228,23 +4397,52 @@ def _read_private_relay_frontend_journal(base):
                          if 'web_predecessor' in record else None)
             if 'retained_predecessors' in record:
                 _validate_retained_predecessors(base,record)
+            certificate_transition=record.get('certificate_transition')
+            if 'certificate_successor' in snapshot:
+                if (certificate_transition is None or predecessor is None
+                        or 'promotion_intent' in record or 'committed_removal' in record
+                        or predecessor['review']!=certificate_transition['prior_web_review']):
+                    raise ValueError('detached certificate journal requires exact separate authority')
+                if record['resource_phase'] in ('APPLYING','ACTIVE'):
+                    if ('worker_predecessor' not in record
+                            or record['previous_reviews']!=certificate_transition['control_reviews']
+                            or record['current_reviews']!=certificate_transition['control_reviews']
+                            or _journal_serving_anchors(record,'previous')!=certificate_transition['serving_anchors']
+                            or _journal_serving_anchors(record,'current')!=certificate_transition['serving_anchors']):
+                        raise ValueError('certificate transition journal control or worker authority changed')
+                elif record['previous_reviews'] and (
+                        record['previous_reviews']!=certificate_transition['control_reviews']
+                        or _journal_serving_anchors(record,'previous')!=certificate_transition['serving_anchors']):
+                    raise ValueError('certificate transition retirement control authority changed')
+                if 'certificate_commit' in record:
+                    if record['resource_phase']=='APPLYING':
+                        raise ValueError('certificate commit before native ACTIVE proof')
+                    commit=_validate_web_certificate_transition_commit(record['certificate_commit'],certificate_transition)
+                    worker=record.get('worker_predecessor')
+                    if (snapshot.get('boot_id',commit['boot_id'])!=commit['boot_id']
+                            or record['resource_phase']=='ACTIVE' and (worker is None
+                                or worker['boot_id']!=commit['boot_id']
+                                or {tuple(w) for w in worker['workers']}&{tuple(w) for w in commit['workers']})):
+                        raise ValueError('certificate commit native cohort changed')
+            elif certificate_transition is not None or 'certificate_commit' in record:
+                raise ValueError('unexpected certificate journal authority')
             if record['resource_phase'] in ('APPLYING','ACTIVE'):
                 web=record['current_web_review']
-                if (not _web_resource_review_matches(snapshot,web)
+                if (not _web_resource_review_matches(snapshot,web,certificate_transition)
                         or snapshot['prior_sha256']!=record['previous_sha256']
                         or snapshot['candidate_sha256']!=record['candidate_sha256']
                         or (record['previous_web_review'] is not None)!=(predecessor is not None)):
                     raise ValueError('web journal initial generation mismatch')
             else:
                 if (record['current_web_review'] is not None
-                        or not any(_web_resource_review_matches(snapshot,w)
+                        or not any(_web_resource_review_matches(snapshot,w,certificate_transition)
                                    for w in record['retired_web_reviews'])):
                     raise ValueError('web journal retirement identity mismatch')
             all_reviews=[w for w in (record['previous_web_review'],record['current_web_review'],
                                       *record['retired_web_reviews']) if w is not None]
-            matching=[w for w in all_reviews if _web_resource_review_matches(snapshot,w)]
+            matching=[w for w in all_reviews if _web_resource_review_matches(snapshot,w,certificate_transition)]
             if (not matching or any(
-                    not _web_resource_review_matches(snapshot,w)
+                    not _web_resource_review_matches(snapshot,w,certificate_transition)
                     and not any(w==old['review'] for old in _retained_web_snapshots(record))
                     for w in all_reviews if predecessor is not None
                     or w['plan_digest']==snapshot['plan_digest'])):
@@ -6574,7 +6772,7 @@ def _plan_installed_reboot_web_retirement(observed,target,record,resources):
         if any(os.fsencode(p) in target for p in _web_resource_paths(prior['resource_record'])):
             raise ValueError('cold recovery target references Web predecessor')
     for key in ('web_predecessor','retained_predecessors','promotion_intent','promotion_controls',
-                'promotion_serving_anchors','committed_removal'):
+                'promotion_serving_anchors','committed_removal','certificate_transition','certificate_commit'):
         if key in record:
             result[key]=record[key]
     anchors=_journal_serving_anchors(record,'previous' if observed==record['previous'] else 'current')
@@ -6877,7 +7075,7 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
             journal.update(schema_version=3,resource_record=record['resource_record'],
                            resource_phase='RETIRING',termination_identity=record['termination_identity'])
             for key in ('web_predecessor','retained_predecessors','promotion_intent','promotion_controls',
-                        'promotion_serving_anchors','committed_removal'):
+                        'promotion_serving_anchors','committed_removal','certificate_transition','certificate_commit'):
                 if key in record:
                     journal[key]=record[key]
             anchors=_journal_serving_anchors(record,
@@ -7001,7 +7199,7 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                                       promotion_pair=None,commit_promotion=None,
                                       retiring_control_review=None,serving_anchors=None,
                                       committed_removal=None,previous_serving_anchors=None,
-                                      observe_committed_selection=None):
+                                      observe_committed_selection=None,certificate_owner=None):
     """Apply a reviewed frontend generation and compensate on failure.
 
     The native lifecycle owns all three adapters, not an HTTP request.
@@ -7040,8 +7238,19 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
     previous_digest=_relay_frontend_review_digest(previous)
     current_digest=_relay_frontend_review_digest(current)
     web_input=deepcopy(reviewed_web_ingress)
-    if web_resources is not None and getattr(web_resources,'certificate_successor',None) is not None:
-        raise McpTlsError('detached certificate generation requires separate authority commit',failure_class='PROXY_CONFIG_INVALID')
+    certifying=certificate_owner is not None
+    detached=web_resources is not None and getattr(web_resources,'certificate_successor',None) is not None
+    if detached or certifying:
+        from frp_frontend import NativeWebCertificateTransition
+        if (not detached or type(certificate_owner) is not NativeWebCertificateTransition
+                or certificate_owner.resources is not web_resources
+                or certificate_owner.predecessor is not predecessor_resources
+                or certificate_owner.generation is not getattr(verify_exact,'__self__',None)
+                or reload_exact!=certificate_owner.generation.reload_exact
+                or promotion_pair is not None or commit_promotion is not None
+                or retiring_control_review is not None or committed_removal is not None
+                or previous!=current):
+            raise McpTlsError('detached certificate generation requires separate authority commit',failure_class='PROXY_CONFIG_INVALID')
     promoting=promotion_pair is not None
     if promoting!=callable(commit_promotion) or promoting and (
             predecessor_resources is None or web_input is None):
@@ -7108,6 +7317,8 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
         raise McpTlsError('web resources require native generation authority',
                           failure_class='PROXY_CONFIG_INVALID')
     def current_matches():
+        if certifying:
+            certificate_owner.assert_current()
         if removing and observe_committed_selection()!=committed_removal:
             return False
         if _relay_frontend_review_digest(review_current())!=current_digest:
@@ -7170,7 +7381,7 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                         or intent['previous_web_digest']!=before_digest
                         or intent['current_web_digest']!=after_digest):
                     raise McpTlsError('Web promotion intent changed',failure_class='PROXY_CONFIG_INVALID')
-            elif (not prior_web or not web.get('socket_generation')
+            elif not certifying and (not prior_web or not web.get('socket_generation')
                     or prior_web.get('socket_generation')==web.get('socket_generation')
                     or {k:v for k,v in prior_web.items() if k!='socket_generation'}!={
                         k:v for k,v in web.items() if k!='socket_generation'}):
@@ -7190,6 +7401,8 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                 raise McpTlsError('native web staged ownership changed',failure_class='PROXY_CONFIG_INVALID')
         elif resources is not None:
             raise McpTlsError('private relay frontend recovery required',failure_class='PROXY_CONFIG_INVALID')
+        certificate_intent=(certificate_owner.build_intent(prior_web,web,resources,current,serving_anchors)
+                            if certifying else None)
         old=path.read_bytes()
         if (hashlib.sha256(old).hexdigest()!=expected_sha256
                 or _relay_frontend_marker(old)!=(previous_digest if previous else None)
@@ -7256,6 +7469,9 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
             journal['web_predecessor']={'resource_record':prior_journal['resource_record'],
                 'review':prior_web,'termination_identity':prior_journal['termination_identity'],
                 'reaped':False}
+            for key in ('certificate_transition','certificate_commit'):
+                if key in prior_journal:
+                    journal['web_predecessor'][key]=deepcopy(prior_journal[key])
             retained=_web_next_retained_chain(prior_journal,generation)
             if retained:
                 journal['retained_predecessors']=retained
@@ -7268,6 +7484,8 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                 'prior_controls':deepcopy(previous),'prior_anchors':deepcopy(prior_anchors),
                 'candidate_sha256':journal['candidate_sha256'],'web_digest':web_digest}
             _validate_committed_removal_journal(journal)
+        if certifying:
+            journal['certificate_transition']=deepcopy(certificate_intent)
         if promoting:
             journal.update(promotion_intent=deepcopy(intent),promotion_controls=deepcopy(current))
             if serving_anchors is not None:
@@ -7339,6 +7557,18 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                 if (_read_private_relay_frontend_journal(base)!=
                         {**expected_record,'resource_phase':'ACTIVE'}):
                     raise ValueError('active web journal commit unconfirmed')
+                if certifying:
+                    # No new scheduler or credential authority exists until
+                    # selected material, the full SQLite cohort and the same
+                    # native journal commit are all confirmed. Any ambiguity
+                    # enters the existing paired retirement path.
+                    commit=certificate_owner.commit()
+                    journal['certificate_commit']=deepcopy(commit)
+                    _store_private_relay_frontend_journal(base,journal)
+                    if (_read_private_relay_frontend_journal(base)!=
+                            {**expected_record,'resource_phase':'ACTIVE','certificate_commit':commit}
+                            or certificate_owner.confirm_journal_commit() is not True):
+                        raise ValueError('certificate generation commit unconfirmed')
                 if promoting:
                     # The exact ACTIVE frontend proof precedes the ledger
                     # commit. Failure retains both generations; no scheduler

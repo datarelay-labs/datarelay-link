@@ -2077,7 +2077,12 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
                         # the resource owner, PEM copies, socket and journal
                         # ownership below are the real implementation.
                         supervisor._allocator=mock.Mock()
-                        lease_proof={'digest':'9'*64}
+                        lease_proof={'schema_version':1,'state':'NOT_ACTIVE','certificate_review_digest':proof['digest'],
+                            'prior_plan_digest':plan['digest'],'successor_plan_digest':detached['digest'],
+                            'lease_digests':{lease_id:frontend._web_ingress_digest(lease)},
+                            'lease_identities':{lease_id:{k:review[k] for k in ('owner_id','scope_digest','server_epoch')}},
+                            'binding_digest':frontend._web_ingress_digest(bindings)}
+                        lease_proof['digest']=frontend._web_ingress_digest(lease_proof)
                         # A change after candidate material/listeners are created
                         # must compensate only the unpublished resources.
                         with mock.patch.object(tls,'review_retained_web_certificate_successor',return_value=proof), \
@@ -2133,7 +2138,80 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
                         forged={k:v for k,v in retained.items() if k not in ('digest','certificate_successor')}
                         with self.assertRaises(ValueError):
                             tls._store_web_resource_record(root,forged,previous_digest=retained['digest'])
-                        self.assertFalse(tls._web_resource_review_matches(retained,tls._web_frontend_review(resources._review_owned_resources(),owner.reviews)))
+                        after=tls._web_frontend_review(resources._review_owned_resources(),owner.reviews)
+                        self.assertFalse(tls._web_resource_review_matches(retained,after))
+                        # Recovery journal is the exact same schema read by
+                        # installed cold retirement, not a synthetic new store.
+                        signed_consent={'protocol_version':5,'lease_id':lease_id,'server_epoch':review['server_epoch'],
+                            'scope_digest':review['scope_digest'],'certificate_review_digest':proof['digest'],
+                            'lease_set_digest':lease_proof['digest'],'successor_plan_digest':detached['digest'],
+                            'candidate_sha256':retained['candidate_sha256'],'owner_id':owner_id,
+                            'lease_digest':lease_proof['lease_digests'][lease_id],
+                            'state':'AUTHORIZED_NOT_ACTIVE','activation':'NOT_ACTIVE'}
+                        signed_consent['digest']=frontend._web_ingress_digest(signed_consent)
+                        complete={lease_id:signed_consent}
+                        intent=tls._web_certificate_transition_intent(proof,lease_proof,complete,
+                            before['current_web_review'],after,retained,control_reviews=owner.reviews)
+                        self.assertTrue(tls._web_resource_review_matches(retained,after,intent))
+                        with self.assertRaisesRegex(ValueError,'every serving owner'):
+                            tls._web_certificate_transition_intent(proof,lease_proof,{},before['current_web_review'],
+                                after,retained,control_reviews=owner.reviews)
+                        altered=deepcopy(after)
+                        altered['routes'][0]['relay_port']+=1
+                        with self.assertRaisesRegex(ValueError,'route authority'):
+                            tls._web_certificate_transition_intent(proof,lease_proof,complete,before['current_web_review'],
+                                altered,retained,control_reviews=owner.reviews)
+                        candidate_raw,_=tls.render_reviewed_relay_generation(root,owner.reviews,resources._review_owned_resources())
+                        boot=tls._native_boot_id()
+                        started=time.monotonic_ns()
+                        disk=dict(schema_version=3,previous=base64.b64encode(raw).decode(),
+                            candidate=base64.b64encode(candidate_raw).decode(),previous_sha256=digest,
+                            candidate_sha256=retained['candidate_sha256'],previous_reviews=owner.reviews,
+                            current_reviews=owner.reviews,previous_web_review=before['current_web_review'],
+                            current_web_review=after,retired_web_reviews=[],resource_record=retained,
+                            resource_phase='APPLYING',termination_identity=None,certificate_transition=intent,
+                            web_predecessor={'resource_record':snapshot,'review':before['current_web_review'],
+                                'termination_identity':before['termination_identity'],'reaped':False},
+                            worker_predecessor={'boot_id':boot,'prior_sha256':digest,
+                                'candidate_sha256':retained['candidate_sha256'],'workers':[list(old_worker)],
+                                'started_ns':started,'deadline_ns':started+60*10**9})
+                        commit={'schema_version':1,'intent_digest':frontend._web_ingress_digest(intent),
+                            'boot_id':boot,'workers':[list(next_worker)]}
+                        try:
+                            tls._store_private_relay_frontend_journal(root,disk)
+                            applying=tls._read_private_relay_frontend_journal(root)
+                            self.assertEqual(applying['certificate_transition'],intent)
+                            tls._store_private_relay_frontend_journal(root,{**disk,'certificate_commit':commit})
+                            with self.assertRaisesRegex(ValueError,'before native ACTIVE'):
+                                tls._read_private_relay_frontend_journal(root)
+                            no_intent={k:v for k,v in disk.items() if k!='certificate_transition'}
+                            tls._store_private_relay_frontend_journal(root,no_intent)
+                            with self.assertRaises(ValueError):
+                                tls._read_private_relay_frontend_journal(root)
+                            active_disk={**disk,'resource_phase':'ACTIVE','termination_identity':[3,4]}
+                            tls._store_private_relay_frontend_journal(root,active_disk)
+                            uncertain=tls._read_private_relay_frontend_journal(root)
+                            with self.assertRaisesRegex(ValueError,'committed serving authority'):
+                                tls._web_active_resource_inventory(uncertain)
+                            invalid={**commit,'workers':[list(old_worker)]}
+                            tls._store_private_relay_frontend_journal(root,{**active_disk,'certificate_commit':invalid})
+                            with self.assertRaisesRegex(ValueError,'native cohort changed'):
+                                tls._read_private_relay_frontend_journal(root)
+                            tls._store_private_relay_frontend_journal(root,{**active_disk,'certificate_commit':commit})
+                            committed=tls._read_private_relay_frontend_journal(root)
+                            self.assertEqual(committed['certificate_commit'],commit)
+                            for transition in (applying,uncertain,committed):
+                                for observed in (transition['previous'],transition['candidate']):
+                                    retiring=tls._plan_installed_reboot_web_retirement(observed,b'clean',transition,retained)
+                                    tls._store_private_relay_frontend_journal(root,retiring)
+                                    recovered=tls._read_private_relay_frontend_journal(root)
+                                    self.assertEqual(recovered['resource_phase'],'RETIRING')
+                                    self.assertEqual(recovered['certificate_transition'],intent)
+                                    self.assertEqual(recovered.get('certificate_commit'),transition.get('certificate_commit'))
+                        finally:
+                            tls._store_private_relay_frontend_journal(root,tls._web_journal_disk(before))
+                        self.assertEqual(tls._read_private_relay_frontend_journal(root),before)
+                        self.assertTrue(scheduler.current())
                         with self.assertRaisesRegex(tls.McpTlsError,'separate authority commit'):
                             tls.transition_private_relay_frontend(root,expected_sha256=digest,
                                 previous_reviews=owner.reviews,current_reviews=owner.reviews,review_current=lambda:owner.reviews,

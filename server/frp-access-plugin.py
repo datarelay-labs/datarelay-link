@@ -1214,7 +1214,7 @@ class PrivateWebRelaySupervisor:
                 and r["generation"]==route["generation"]
                 and r["owner_id"]==route["owner_id"]
                 and r["tls_mode"]=="passthrough" and r["application"]=="https"]
-            if (len(matches)!=1 or lane["lease"]["scope"]["plan_digest"]!=plan["digest"]
+            if (len(matches)!=1 or frontend.web_relay_effective_plan_digest(lane["lease"])!=plan["digest"]
                     or not isinstance(lane.get("source_bindings"),frontend.NativeWebIngressSourceBindings)):
                 raise ValueError("direct fixture requires exact reviewed passthrough route")
             key=(lease_id,proxy_name)
@@ -1337,7 +1337,7 @@ class PrivateWebRelaySupervisor:
                 raise ValueError("installed public Web ingress proof unavailable")
             review=peer.generation.verified_web_review
             if (review is None or review.get("public_http") is not True or review["http_port"]!=80
-                    or review["plan_digest"]!=lease["scope"]["plan_digest"]
+                    or review["plan_digest"]!=frontend.web_relay_effective_plan_digest(lease)
                     or review["server_epoch"]!=lease["scope"]["server_epoch"]):
                 raise ValueError("installed public Web generation review changed")
             return deepcopy(lease)
@@ -3142,7 +3142,7 @@ class SharedRelayFrontendOwner:
             lease=lane['lease']
             if not supervisor._authority_current(lane) or not self.contains(lease):
                 continue
-            if lease['scope']['plan_digest']!=plan['digest']:
+            if frontend.web_relay_effective_plan_digest(lease)!=plan['digest']:
                 return None
             found.extend(r['publication_id'] for r in lease['scope']['routes'].values())
         if len(found)!=len(expected) or set(found)!=expected:
@@ -3399,7 +3399,7 @@ class SharedRelayFrontendOwner:
                 reserved.update(frontend._web_relay_scope_ports(lease["scope"]))
                 if not self.supervisor._authority_current(lane) or not self.contains(lease):
                     continue
-                if (lease["scope"]["plan_digest"]!=plan["digest"]
+                if (frontend.web_relay_effective_plan_digest(lease)!=plan["digest"]
                         or not isinstance(lane.get("source_bindings"),frontend.NativeWebIngressSourceBindings)):
                     raise ValueError("shared web lease source authority changed")
                 for r in lease["scope"]["routes"].values():
@@ -3732,14 +3732,19 @@ class SharedRelayFrontendOwner:
         """Internal paired promotion; not an installed dispatch operation."""
         return self._apply_staged_web_successor(promotion=True)
 
-    def _apply_staged_web_successor(self,*,promotion):
+    def apply_staged_web_certificate_successor(self):
+        """Internal all-owner certificate transaction; not installed dispatch."""
+        return self._apply_staged_web_successor(promotion=False,certificate=True)
+
+    def _apply_staged_web_successor(self,*,promotion,certificate=False):
         import drlink_mcp_tls as tls
         supervisor=self.supervisor
         with supervisor._lock:
             old=self._web_stage
             stage=getattr(self,"_web_successor",None)
             prior=getattr(supervisor,"_ingress",None)
-            if stage is not None and stage.get("certificate_successor") is not None:
+            detached=stage is not None and stage.get("certificate_successor") is not None
+            if detached!=certificate or certificate and promotion:
                 raise ValueError("certificate successor requires separate authority commit")
             if (self.blocked or old is None or stage is None or prior is None
                     or getattr(self,"_web_predecessor",None) is not None
@@ -3766,6 +3771,19 @@ class SharedRelayFrontendOwner:
             if not valid:
                 raise ValueError("shared Web successor control review changed")
             promotion_options={"serving_anchors":anchors} if anchors is not None else {}
+            certificate_owner=None
+            if certificate:
+                from frp_control_locks import acquire_lifecycle_lock
+                with acquire_lifecycle_lock(self.generation.base,timeout=30):
+                    authority=self._current_certificate_successor_authority()
+                    consents=stage.get('certificate_consents',{})
+                    frontend.assert_web_certificate_successor_consents(authority,consents)
+                    certificate_owner=frontend.NativeWebCertificateTransition(supervisor._plane,supervisor._allocator,
+                        generation=self.generation,resources=resources,predecessor=old['resources'],
+                        review=stage['certificate_successor'],cohort=authority['lease_set'],consents=consents,
+                        leases=[lane['lease'] for lane in supervisor._lanes.values()],
+                        control_reviews=candidate,serving_anchors=anchors)
+                promotion_options['certificate_owner']=certificate_owner
             if removing is not None:
                 promotion_options.update(committed_removal=removing,
                     previous_serving_anchors=stage.get("prior_serving_anchors"),
@@ -3840,6 +3858,13 @@ class SharedRelayFrontendOwner:
                 if (result["config_sha256"]!=stage["candidate_sha256"]
                         or supervisor._draining_ingress is not prior or not prior.draining()):
                     raise ValueError("shared Web successor receipt mismatch")
+                if certificate_owner is not None:
+                    committed=certificate_owner.committed_leases
+                    if (committed is None or set(committed)!=set(supervisor._lanes)
+                            or resources.certificate_commit!=certificate_owner.commit_receipt):
+                        raise ValueError('certificate generation serving cohort commit unavailable')
+                    for lid,value in committed.items():
+                        supervisor._lanes[lid]['lease']=value
                 # The old scheduler owns its accepted connections and FDs.
                 # Only the new scheduler can admit after the committed ACTIVE.
                 self._web_stage=stage

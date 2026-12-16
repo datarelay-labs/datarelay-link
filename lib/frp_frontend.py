@@ -843,63 +843,74 @@ def review_web_certificate_lease_set(plane, allocator, certificate_review, *, le
                                      relay_bindings, control_reviews):
     """Fence the complete serving cohort for a detached certificate generation.
 
-    A certificate-only change invalidates the global plan digest of *every*
-    signed lease, including owners outside the affected SAN scope. Observe
-    the whole durable cohort on one registry/SQL snapshot. This receipt is
-    not a lease, a new scope, or permission to activate the successor.
-    Caller owns the supervisor and lifecycle locks.
+    Caller owns the supervisor and lifecycle locks. This is not a lease grant.
     """
-    import drlink_mcp_tls as tls
-    import drlink_mgmt_sync as mgmt
     if plane.conn.in_transaction:
         raise ValueError('certificate lease review requires independent snapshot')
     with allocator.registry_lock():
         state=allocator.load_registry()
         plane.conn.execute('BEGIN')
         try:
-            review=tls.assert_retained_web_certificate_successor_current(plane,certificate_review)
-            records,_=_web_relay_leases_locked(plane)
-            observed={item['lease_id']:item for item in leases}
-            if not records or len(observed)!=len(leases) or records!=observed:
-                raise ValueError('certificate successor requires exact complete durable lease cohort')
-            bindings={}
-            controls=[]
-            for lid,lease in sorted(records.items()):
-                scope=lease['scope']
-                control=lease.get('material_receipt',{}).get('control_review')
-                if (lease['phase']!='RESERVED' or _web_relay_role(records,lease)!='SERVING'
-                        or 'replacement' in lease and 'promotion_anchor' not in lease
-                        or 'direct_ingress' in lease or 'runtime_claim' not in lease
-                        or control is None or scope['plan_digest']!=review['prior']['digest']):
-                    raise ValueError('certificate successor requires settled claimed serving leases')
-                owner=scope['owner_id']
-                auth=mgmt.MgmtAuthContext(owner,state['clients'][owner],'',0,allocator=allocator)
-                _review_current_web_relay_scope_locked(plane,auth,lease,state)
-                owned=_web_relay_publication_bindings(lease)
-                if set(bindings)&set(owned):
-                    raise ValueError('certificate successor duplicate lease publication')
-                bindings.update(owned)
-                controls.append(control)
-            if (bindings!=relay_bindings or sorted(controls,key=lambda r:r['lease_id'])!=
-                    sorted(control_reviews,key=lambda r:r['lease_id'])):
-                raise ValueError('certificate successor serving bindings or control reviews changed')
-            validate_web_ingress_relay_bindings(review['prior'],bindings)
-            validate_web_ingress_relay_bindings(review['successor'],bindings)
-            # Bind immutable identities and operational lifetime without
-            # duplicating credentials or changing a signed scope.
-            receipt={'schema_version':1,'state':'NOT_ACTIVE',
-                'certificate_review_digest':review['digest'],
-                'prior_plan_digest':review['prior']['digest'],
-                'successor_plan_digest':review['successor']['digest'],
-                'lease_digests':{lid:_web_ingress_digest(lease) for lid,lease in sorted(records.items())},
-                'lease_identities':{lid:{'owner_id':lease['scope']['owner_id'],
-                    'scope_digest':lease['scope']['digest'],'server_epoch':lease['scope']['server_epoch']}
-                    for lid,lease in sorted(records.items())},
-                'binding_digest':_web_ingress_digest(bindings)}
-            receipt['digest']=_web_ingress_digest(receipt)
-            return receipt
+            return _review_web_certificate_lease_set_locked(plane,allocator,state,certificate_review,
+                leases=leases,relay_bindings=relay_bindings,control_reviews=control_reviews)
         finally:
             plane._rollback_open_transaction()
+
+
+def _review_web_certificate_lease_set_locked(plane,allocator,state,certificate_review,*,
+                                            leases,relay_bindings,control_reviews):
+    import drlink_mcp_tls as tls
+    import drlink_mgmt_sync as mgmt
+    if not plane.conn.in_transaction:
+        raise ValueError('certificate cohort requires owned policy snapshot')
+    review=tls.assert_retained_web_certificate_successor_current(plane,certificate_review)
+    records,_=_web_relay_leases_locked(plane)
+    observed={item['lease_id']:item for item in leases}
+    if not records or len(observed)!=len(leases) or records!=observed:
+        raise ValueError('certificate successor requires exact complete durable lease cohort')
+    bindings={}
+    controls=[]
+    for lid,lease in sorted(records.items()):
+        scope=lease['scope']
+        control=lease.get('material_receipt',{}).get('control_review')
+        if (lease['phase']!='RESERVED' or _web_relay_role(records,lease)!='SERVING'
+                or 'replacement' in lease and 'promotion_anchor' not in lease
+                or 'direct_ingress' in lease or 'runtime_claim' not in lease
+                or control is None or web_relay_effective_plan_digest(lease)!=review['prior']['digest']):
+            raise ValueError('certificate successor requires settled claimed serving leases')
+        owner=scope['owner_id']
+        if 'renew_until' in lease:
+            head=_managed_relay_head(plane,owner,scope['server_epoch'])
+            if (head is None or head['state']!='RESERVED' or head['lease_id']!=lid
+                    or head['plan_digest']!=scope['plan_digest']
+                    or head.get('replacement')!=lease.get('replacement')
+                    or head['owner_binding']!=scope['enrollment_binding']):
+                raise ValueError('certificate successor requires settled managed attempt')
+        auth=mgmt.MgmtAuthContext(owner,state['clients'][owner],'',0,allocator=allocator)
+        _review_current_web_relay_scope_locked(plane,auth,lease,state)
+        owned=_web_relay_publication_bindings(lease)
+        if set(bindings)&set(owned):
+            raise ValueError('certificate successor duplicate lease publication')
+        bindings.update(owned)
+        controls.append(control)
+    if (bindings!=relay_bindings or sorted(controls,key=lambda r:r['lease_id'])!=
+            sorted(control_reviews,key=lambda r:r['lease_id'])):
+        raise ValueError('certificate successor serving bindings or control reviews changed')
+    validate_web_ingress_relay_bindings(review['prior'],bindings)
+    validate_web_ingress_relay_bindings(review['successor'],bindings)
+    # Bind immutable identities and operational lifetime without
+    # duplicating credentials or changing a signed scope.
+    receipt={'schema_version':1,'state':'NOT_ACTIVE',
+        'certificate_review_digest':review['digest'],
+        'prior_plan_digest':review['prior']['digest'],
+        'successor_plan_digest':review['successor']['digest'],
+        'lease_digests':{lid:_web_ingress_digest(lease) for lid,lease in sorted(records.items())},
+        'lease_identities':{lid:{'owner_id':lease['scope']['owner_id'],
+            'scope_digest':lease['scope']['digest'],'server_epoch':lease['scope']['server_epoch']}
+            for lid,lease in sorted(records.items())},
+        'binding_digest':_web_ingress_digest(bindings)}
+    receipt['digest']=_web_ingress_digest(receipt)
+    return receipt
 
 
 def assert_pending_web_ingress_plan_current(plane, plan):
@@ -1417,6 +1428,68 @@ def web_relay_operational_deadline(lease):
     return lease.get('renew_until',lease['expires_at'])
 
 
+def _web_relay_certificate_runtime_digest(lease):
+    # All authority-bearing runtime fields are immutable after settled claim.
+    # Operational renewal and retirement do not change the signed identity.
+    keys=('schema_version','lease_id','scope','created_at','expires_at','material_receipt',
+          'runtime_claim','replacement','promotion_intent','promotion_commit','promotion_anchor')
+    return _web_ingress_digest({k:lease[k] for k in keys if k in lease})
+
+
+def web_relay_effective_plan_digest(lease):
+    """Original signed scope or a separately committed certificate-only binding.
+
+    The signed scope, Agent credential, enrollment and runtime claim stay
+    byte-identical. Only the exact successor plan authorized by that owner
+    and the native commit may be reviewed; never infer equivalence from a
+    changed plan or a certificate fingerprint alone.
+    """
+    scope=lease['scope']
+    if 'certificate_authority' not in lease:
+        return scope['plan_digest']
+    authority=lease['certificate_authority']
+    fields={'schema_version','prior_plan_digest','plan_digest','runtime_digest',
+            'consent','native_commit','intent_digest','digest'}
+    def digest(v):
+        return isinstance(v,str) and re.fullmatch(r'[0-9a-f]{64}',v) is not None
+    if (not isinstance(authority,dict) or set(authority)!=fields
+            or type(authority['schema_version']) is not int or authority['schema_version']!=1
+            or not all(digest(authority[k]) for k in ('prior_plan_digest','plan_digest',
+                'runtime_digest','intent_digest','digest'))
+            or authority['digest']!=_web_ingress_digest({k:v for k,v in authority.items() if k!='digest'})
+            or authority['prior_plan_digest']==authority['plan_digest']
+            or authority['runtime_digest']!=_web_relay_certificate_runtime_digest(lease)
+            or 'direct_ingress' in lease or 'runtime_claim' not in lease
+            or 'control_review' not in lease.get('material_receipt',{})
+            or 'replacement' in lease and 'promotion_anchor' not in lease):
+        raise ValueError('invalid committed certificate lease authority')
+    _validate_web_relay_commit_receipt(authority['native_commit'],authority['intent_digest'])
+    consent=authority['consent']
+    if (not isinstance(consent,dict) or set(consent)!={'protocol_version','lease_id','server_epoch',
+            'scope_digest','certificate_review_digest','lease_set_digest','successor_plan_digest',
+            'candidate_sha256','owner_id','lease_digest','state','activation','digest'}
+            or type(consent['protocol_version']) is not int or consent['protocol_version']!=5
+            or consent['digest']!=_web_ingress_digest({k:v for k,v in consent.items() if k!='digest'})
+            or not all(digest(consent[k]) for k in ('certificate_review_digest','lease_set_digest',
+                'successor_plan_digest','candidate_sha256','lease_digest','digest'))
+            or consent['lease_id']!=lease['lease_id'] or consent['owner_id']!=scope['owner_id']
+            or consent['server_epoch']!=scope['server_epoch'] or consent['scope_digest']!=scope['digest']
+            or consent['successor_plan_digest']!=authority['plan_digest']
+            or consent['state']!='AUTHORIZED_NOT_ACTIVE' or consent['activation']!='NOT_ACTIVE'):
+        raise ValueError('certificate lease consent identity changed')
+    return authority['plan_digest']
+
+
+def _web_relay_effective_scope(lease):
+    scope=lease['scope']
+    effective=web_relay_effective_plan_digest(lease)
+    if effective==scope['plan_digest']:
+        return scope
+    projection={**scope,'plan_digest':effective}
+    projection['digest']=_web_ingress_digest({k:v for k,v in projection.items() if k!='digest'})
+    return projection
+
+
 def _web_relay_runtime_same(current,observed):
     """Ignore only monotonic extension of the renewable operational deadline.
 
@@ -1483,7 +1556,7 @@ def _web_relay_same_replacement_scope(prior,candidate):
     # Initial replacement changes transport ports only, not route selection,
     # enrollment or the reviewed publication intent.
     def scope_identity(lease):
-        scope=lease['scope']
+        scope=_web_relay_effective_scope(lease)
         return {**{k:v for k,v in scope.items() if k not in (
                     'digest','control_port','callback_port','inventory_port','routes')},
                 'routes':{name:{k:v for k,v in route.items() if k!='relay_port'}
@@ -1612,10 +1685,14 @@ def record_web_relay_promotion_intent(plane,allocator,predecessor,candidate,*,
 
 
 def _validate_web_relay_promotion_commit(receipt,intent):
+    return _validate_web_relay_commit_receipt(receipt,_web_ingress_digest(intent))
+
+
+def _validate_web_relay_commit_receipt(receipt,intent_digest):
     if (not isinstance(receipt,dict) or set(receipt)!={
             'schema_version','intent_digest','boot_id','workers'}
             or type(receipt['schema_version']) is not int or receipt['schema_version']!=1
-            or receipt['intent_digest']!=_web_ingress_digest(intent)
+            or receipt['intent_digest']!=intent_digest
             or not isinstance(receipt['boot_id'],str)
             or not re.fullmatch(r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}',receipt['boot_id'])
             or receipt['boot_id']=='00000000-0000-0000-0000-000000000000'
@@ -1772,7 +1849,7 @@ def _web_relay_leases_locked(plane):
                                   (_WEB_RELAY_LEASE_PREFIX+'*',)):
         lease=json.loads(row['value'],object_pairs_hook=_unique_json)
         fields={'schema_version','lease_id','phase','scope','created_at','expires_at'}
-        if (not isinstance(lease,dict) or set(lease)-{'material_receipt','runtime_claim','direct_ingress','retirement_receipt','renew_until','replacement','promotion_intent','promotion_commit','promotion_anchor'}!=fields
+        if (not isinstance(lease,dict) or set(lease)-{'material_receipt','runtime_claim','direct_ingress','retirement_receipt','renew_until','replacement','promotion_intent','promotion_commit','promotion_anchor','certificate_authority'}!=fields
                 or type(lease['schema_version']) is not int or lease['schema_version']!=1
                 or not isinstance(lease['lease_id'],str)
                 or not re.fullmatch(r'[0-9a-f]{32}',lease['lease_id'])
@@ -1835,6 +1912,8 @@ def _web_relay_leases_locked(plane):
             _validate_web_relay_promotion_commit(lease['promotion_commit'],lease['promotion_intent'])
         if 'promotion_anchor' in lease:
             _validate_web_relay_promotion_anchor(lease)
+        if 'certificate_authority' in lease:
+            web_relay_effective_plan_digest(lease)
         scope=lease['scope']
         ports=_web_relay_lease_ports(lease)
         owner=scope.get('owner_id')
@@ -1855,7 +1934,8 @@ def _web_relay_leases_locked(plane):
             if 'promotion_anchor' in anchor:
                 head=_managed_relay_head(plane,owner,anchor['scope']['server_epoch'])
                 if (head is None or head['owner_binding']!=anchor['scope']['enrollment_binding']
-                        or head['plan_digest']!=anchor['scope']['plan_digest']
+                        or head['plan_digest']!=(anchor['scope']['plan_digest'] if head['lease_id']==anchor['lease_id']
+                                                else web_relay_effective_plan_digest(anchor))
                         or not (head['lease_id']==anchor['lease_id']
                             and head.get('replacement')==anchor['replacement']
                             and (head['state']=='RESERVED' or anchor['phase']=='RETIRING')
@@ -2101,7 +2181,9 @@ def _managed_replacement_anchor(plane,auth,plan,records,head,prior,attempt):
     owned=_web_relay_owner_records(records,auth.machine_id)
     if (len(owned)!=1 or prior is None or prior not in owned or head is None
             or head['owner_binding']!=_relay_management_identity(auth.client)
-            or head['plan_digest']!=plan['digest']
+            or web_relay_effective_plan_digest(prior)!=plan['digest']
+            or head['plan_digest']!=(prior['scope']['plan_digest'] if head['lease_id']==prior['lease_id']
+                                    else web_relay_effective_plan_digest(prior))
             or attempt['sequence']!=_managed_relay_next(head)):
         raise ValueError('managed replacement predecessor changed')
     if (head['state']=='RESERVED' and head['lease_id']==prior['lease_id']
@@ -2388,7 +2470,7 @@ def assert_current_public_web_admission(plane,binding,lease):
     if scope['routes'].get(binding.get('proxy_name'))!=binding:
         raise ValueError('verified Web lease route mismatch')
     plan=plan_pending_web_ingress(plane)
-    if (scope['plan_digest']!=plan['digest'] or scope['server_epoch']!=plan['server_epoch']
+    if (web_relay_effective_plan_digest(current)!=plan['digest'] or scope['server_epoch']!=plan['server_epoch']
             or plan['topology'].get('public_http') is not True):
         raise ValueError('verified Web plan changed')
     selected=[r for r in plan['routes'] if r['id']==binding['publication_id']]
@@ -2502,7 +2584,7 @@ def retain_direct_ingress(plane,allocator,lease,owner):
             current=records.get(lease['lease_id'])
             proxy=owner.route['proxy_name']
             if (current!=lease or current['phase']!='RESERVED'
-                    or 'runtime_claim' not in current or
+                    or 'runtime_claim' not in current or 'certificate_authority' in current or
                     not current['created_at']<=int(time.time())<web_relay_operational_deadline(current)
                     or proxy in current.get('direct_ingress',{})
                     or not owner.current(current['scope']['routes'].get(proxy))):
@@ -2687,7 +2769,8 @@ def renew_authenticated_web_relay_lease(plane,verifier,headers,raw,*,owned_lease
             _review_current_web_relay_scope_locked(plane,auth,lease,state)
             head=_managed_relay_head(plane,auth.machine_id,request['server_epoch'])
             if (head is None or head['owner_binding']!=_relay_management_identity(auth.client)
-                    or head['plan_digest']!=lease['scope']['plan_digest']
+                    or head['plan_digest']!=(lease['scope']['plan_digest'] if head['lease_id']==lease['lease_id']
+                                               else web_relay_effective_plan_digest(lease))
                     or not (head['state']=='RESERVED' and head['lease_id']==lease['lease_id']
                             or head.get('replacement') is not None
                             and _web_relay_predecessor_matches(lease,head['replacement']))):
@@ -2797,6 +2880,165 @@ def assert_web_certificate_successor_consents(current,consents):
             'consent_digests':{lid:consents[lid]['digest'] for lid in sorted(consents)}}
     result['digest']=_web_ingress_digest(result)
     return result
+
+
+class NativeWebCertificateTransition:
+    """One exact native certificate successor transaction, no installed dispatch.
+
+    The existing supervisor and lifecycle transaction own this object.
+    Detached consent does not select material. ACTIVE native proof precedes
+    the selected certificate write and atomic all-owner ledger update.
+    Any uncertain cross-authority commit retains both generations for the
+    ordinary fail-closed retirement path; never replay or invent rollback.
+    """
+    def __init__(self,plane,allocator,*,generation,resources,predecessor,review,cohort,consents,
+                 leases,control_reviews,serving_anchors=None):
+        from copy import deepcopy
+        import drlink_mcp_tls as tls
+        if (type(generation) not in (tls.NativeRelayFrontendGeneration,tls.NativeInstalledRelayFrontendGeneration)
+                or generation.base!=Path(plane.root or '/').resolve()
+                or type(resources) is not NativeWebIngressResources
+                or type(predecessor) is not NativeWebIngressResources
+                or resources.root!=generation.base or predecessor.root!=generation.base
+                or resources.peer is None or resources.peer.generation is not generation
+                or resources.transferred or not predecessor.transferred
+                or resources.predecessor_digest!=predecessor.record_digest
+                or resources.certificate_successor!=review
+                or resources.certificate_lease_set_digest!=cohort['digest']
+                or predecessor.plan!=review['prior'] or resources.plan!=review['successor']
+                or predecessor.bindings!=resources.bindings):
+            raise ValueError('certificate transition requires exact native resource owners')
+        if generation.base==Path('/'):
+            tls._installed_control_transaction_owner(generation.base,generation.reload_exact,generation.verify_exact)
+        self.plane=plane
+        self.allocator=allocator
+        self.generation=generation
+        self.resources=resources
+        self.predecessor=predecessor
+        self.review,self.cohort,self.consents=deepcopy((review,cohort,consents))
+        self.leases,self.control_reviews,self.serving_anchors=deepcopy((leases,control_reviews,serving_anchors))
+        self.intent=None
+        self.committed_leases=None
+        self.commit_receipt=None
+        self.assert_current()
+
+    def assert_current(self):
+        fresh=review_web_certificate_lease_set(self.plane,self.allocator,self.review,
+            leases=self.leases,relay_bindings=self.resources.bindings,control_reviews=self.control_reviews)
+        if fresh!=self.cohort:
+            raise ValueError('certificate transition serving cohort changed')
+        self.resources.assert_record_current()
+        return assert_web_certificate_successor_consents(
+            {'lease_set':fresh,'candidate_sha256':self.resources.candidate_sha256},self.consents)
+
+    def build_intent(self,before,after,snapshot,controls,anchors):
+        import drlink_mcp_tls as tls
+        if (self.intent is not None or controls!=self.control_reviews or anchors!=self.serving_anchors
+                or snapshot['digest']!=self.resources.record_digest):
+            raise ValueError('certificate transition intent owner changed')
+        self.assert_current()
+        self.intent=tls._web_certificate_transition_intent(self.review,self.cohort,self.consents,
+            before,after,snapshot,control_reviews=controls,serving_anchors=anchors)
+        return self.intent
+
+    def commit(self):
+        import drlink_mcp_tls as tls
+        import drlink_mgmt_sync as mgmt
+        from copy import deepcopy
+        plane=self.plane
+        generation=self.generation
+        resources=self.resources
+        intent=self.intent
+        if plane.conn.in_transaction or intent is None or self.commit_receipt is not None:
+            raise ValueError('certificate transition commit ownership unavailable')
+        def native_proof():
+            record=tls._read_private_relay_frontend_journal(generation.base)
+            workers=generation._admission_workers()
+            if (record is None or record.get('resource_phase')!='ACTIVE'
+                    or record.get('certificate_transition')!=intent or 'certificate_commit' in record
+                    or record['resource_record']['digest']!=resources.record_digest
+                    or record['candidate_sha256']!=resources.candidate_sha256
+                    or generation.path.read_bytes()!=record['candidate']
+                    or not workers or generation.reload_pending
+                    or generation.verified_generation!=(resources.candidate_sha256,frozenset(workers))
+                    or generation.verified_web_review!=record['current_web_review']
+                    or generation.verified_web_peer is not resources.peer
+                    or not generation._master_current() or not resources.peer.current()
+                    or {tuple(w) for w in record['worker_predecessor']['workers']}&workers):
+                raise ValueError('certificate transition exact native ACTIVE proof unavailable')
+            resources.assert_record_current()
+            if generation.base==Path('/'):
+                tls._require_installed_web_transaction(generation,record,record['resource_record'],stage=resources)
+            receipt={'schema_version':1,'intent_digest':_web_ingress_digest(intent),
+                     'boot_id':tls._native_boot_id(),'workers':[list(w) for w in sorted(workers)]}
+            tls._validate_web_certificate_transition_commit(receipt,intent)
+            return record,receipt
+        observed,commit=native_proof()
+        with self.allocator.registry_lock():
+            state=self.allocator.load_registry()
+            def writer():
+                fresh=_review_web_certificate_lease_set_locked(plane,self.allocator,state,self.review,
+                    leases=self.leases,relay_bindings=resources.bindings,control_reviews=self.control_reviews)
+                if (fresh!=self.cohort or assert_web_certificate_successor_consents(
+                        {'lease_set':fresh,'candidate_sha256':resources.candidate_sha256},self.consents)!=intent['authorization']
+                        or native_proof()!=(observed,commit)):
+                    raise ValueError('certificate transition authority changed before selection')
+                scope=intent['scope_id']
+                record,pending=tls._read_retained_certificate_successor(generation.base,scope,
+                    intent['base_revision'],intent['candidate_revision'])
+                selected=tls._selected_retained_certificate_record(generation.base,scope,record,pending)
+                path=tls._remote_service_store(generation.base)/(scope+'.json')
+                # Atomic material record first; any subsequent DB or journal
+                # uncertainty invalidates old scopes and is quarantined, not
+                # automatically reversed over possibly committed material.
+                tls._write_remote_service_record(path,selected)
+                if plan_pending_web_ingress(plane)!=self.review['successor']:
+                    raise ValueError('certificate selected plan differs from signed successor')
+                updated={}
+                for lease in self.leases:
+                    lid=lease['lease_id']
+                    authority={'schema_version':1,'prior_plan_digest':fresh['prior_plan_digest'],
+                        'plan_digest':fresh['successor_plan_digest'],
+                        'runtime_digest':_web_relay_certificate_runtime_digest(lease),
+                        'consent':deepcopy(self.consents[lid]),'native_commit':deepcopy(commit),
+                        'intent_digest':commit['intent_digest']}
+                    authority['digest']=_web_ingress_digest(authority)
+                    value={**lease,'certificate_authority':authority}
+                    web_relay_effective_plan_digest(value)
+                    _web_relay_store_lease(plane,value)
+                    updated[lid]=value
+                # A write is not sufficient: review every new effective scope
+                # against current selected material and unchanged policy.
+                if _web_relay_leases_locked(plane)[0]!=updated:
+                    raise ValueError('certificate successor lease commit incomplete')
+                for lease in updated.values():
+                    owner=lease['scope']['owner_id']
+                    auth=mgmt.MgmtAuthContext(owner,state['clients'][owner],'',0,allocator=self.allocator)
+                    _review_current_web_relay_scope_locked(plane,auth,lease,state)
+                if native_proof()!=(observed,commit):
+                    raise ValueError('certificate transition native proof changed before commit')
+                return updated
+            updated=plane.operate('web-certificate-generation-commit',
+                'Selected reviewed certificate and atomically bound every serving lease; no scheduler handoff',writer)
+            if _web_relay_leases_locked(plane)[0]!=updated or plan_pending_web_ingress(plane)!=self.review['successor']:
+                raise ValueError('certificate generation commit readback unconfirmed')
+        self.committed_leases=updated
+        self.commit_receipt=commit
+        return commit
+
+    def confirm_journal_commit(self):
+        import drlink_mcp_tls as tls
+        record=tls._read_private_relay_frontend_journal(self.generation.base)
+        if (self.commit_receipt is None or self.committed_leases is None or record is None
+                or record.get('resource_phase')!='ACTIVE' or record.get('certificate_transition')!=self.intent
+                or record.get('certificate_commit')!=self.commit_receipt
+                or record['resource_record']['digest']!=self.resources.record_digest):
+            raise ValueError('certificate transition durable journal commit unavailable')
+        with self.allocator.registry_lock():
+            if _web_relay_leases_locked(self.plane)[0]!=self.committed_leases:
+                raise ValueError('certificate transition committed lease cohort changed')
+        self.resources.certificate_commit=self.commit_receipt
+        return True
 
 
 def authenticated_web_relay_promotion(plane,verifier,headers,raw,*,promote=None,observe):
@@ -3729,7 +3971,7 @@ def _review_current_web_relay_scope_locked(plane,auth,lease,state,*,preparation=
     reviewed=_review_web_relay_scope_locked(plane,auth,plan,state=state,relay_bindings=bindings,
         control_port=scope['control_port'],callback_port=scope['callback_port'],
         inventory_port=scope['inventory_port'])
-    if reviewed!=scope:
+    if reviewed!=_web_relay_effective_scope(lease):
         raise ValueError('relay lease authority changed')
     control_review=lease.get('material_receipt',{}).get('control_review')
     if control_review is not None and review_web_relay_control_endpoint(plane,lease)!=control_review:
@@ -4618,6 +4860,14 @@ class NativeWebIngressResources:
     def _assert_plan_current(self,plane):
         if getattr(self,'certificate_successor',None) is None:
             assert_pending_web_ingress_plan_current(plane,self.plan)
+        elif getattr(self,'certificate_commit',None) is not None:
+            import drlink_mcp_tls as tls
+            record=tls._read_private_relay_frontend_journal(self.root)
+            if (record is None or record.get('resource_phase')!='ACTIVE'
+                    or record.get('certificate_commit')!=self.certificate_commit
+                    or record['resource_record']['digest']!=self.record_digest):
+                raise ValueError('certificate resource committed generation changed')
+            assert_pending_web_ingress_plan_current(plane,self.plan)
         else:
             import drlink_mcp_tls as tls
             fresh=tls.assert_retained_web_certificate_successor_current(plane,self.certificate_successor)
@@ -4696,7 +4946,8 @@ class NativeWebIngressResources:
         return self.peer
 
     def transfer(self,peer):
-        if getattr(self,'certificate_successor',None) is not None:
+        if (getattr(self,'certificate_successor',None) is not None
+                and getattr(self,'certificate_commit',None) is None):
             raise ValueError('detached certificate generation cannot transfer before authority commit')
         self.assert_record_current()
         if self.transferred or self.candidate_sha256!=peer.digest or peer is not self.peer or not peer.current():
@@ -4710,6 +4961,7 @@ class NativeWebIngressResources:
                 or record['candidate_sha256']!=peer.digest
                 or record['resource_record']['digest']!=self.record_digest
                 or record['current_web_review']!=peer.generation.verified_web_review
+                or record.get('certificate_commit')!=getattr(self,'certificate_commit',None)
                 or record['candidate']!=peer.generation.path.read_bytes()):
             raise ValueError('web resource handoff lacks committed active generation')
         self.transferred=True

@@ -750,7 +750,7 @@ class HsiServiceHostnames(unittest.TestCase):
             cancel(third)
             release(lease)
 
-    def test_certificate_successor_binds_all_durable_serving_leases(self):
+    def test_certificate_successor_binds_all_durable_serving_leases(self,commit_fault=False):
         import runpy
         import frp_mgmt_auth as mgmt
         import drlink_mgmt_sync as sync
@@ -763,9 +763,11 @@ class HsiServiceHostnames(unittest.TestCase):
         (root/'etc/drlink/config.json').write_text(json.dumps({
             'role':'server','public_ip':'control.example.com','publication_domain':'web.example.com',
             'deployment_mode':'single443','frp_control_public_port':443,
-            'web_relay_port_start':18000,'web_relay_port_end':18015}))
+            'web_relay_port_start':18000,'web_relay_port_end':18015,
+            'isolated_source_socket_dir':str(root/'sockets'),
+            'isolated_source_worker':__import__('pwd').getpwuid(os.geteuid()).pw_name}))
         self.plane.reserve_pending_web_publication(OWNER_A,'portal',destination='this-host',
-            service='https',enabled=True,tls_mode='server')
+            service='http',enabled=True,public_scheme='https',tls_mode='server')
         self.plane.reserve_pending_web_publication(OWNER_B,'other',destination='this-host',
             service='http',enabled=True)
         material_class=runpy.run_path(str(ROOT/'tests/test-hsi-certificate-scope.py'))['ScopeTests']
@@ -789,9 +791,11 @@ class HsiServiceHostnames(unittest.TestCase):
         leases=[]
         for owner in (OWNER_A,OWNER_B):
             auth=sync.MgmtAuthContext(owner,dict(clients[owner]),'fixture',1,allocator=allocator)
-            with mock.patch.object(f,'_web_relay_port_unoccupied',return_value=True):
+            with mock.patch.object(f,'_web_relay_port_unoccupied',return_value=True), \
+                    mock.patch.object(f,'_managed_relay_selected',return_value=True):
                 lease,control=f._allocate_web_relay_lease(self.plane,auth,plan,
-                    private_ports=range(18000,18016),lease_seconds=900,shared_control=True)
+                    private_ports=range(18000,18016),lease_seconds=900,shared_control=True,
+                    managed_attempt={'attempt_id':owner,'sequence':1},renewable=True)
             _,csr=f.new_web_relay_agent_csr(owner,lease['lease_id'])
             body={'protocol_version':1,'lease_id':lease['lease_id'],'server_epoch':lease['scope']['server_epoch'],
                 'scope_digest':lease['scope']['digest'],'csr_pem':csr,'control_review_digest':control['digest']}
@@ -847,9 +851,69 @@ class HsiServiceHostnames(unittest.TestCase):
             nonces.add((owner,nonce))
         allocator.verify_mgmt_against_client.side_effect=verify
         allocator.commit_nonce.side_effect=consume
-        current={'lease_set':receipt,'candidate_sha256':'9'*64}
+        # Real owned material/listeners and durable resource records. The
+        # nginx reload/worker/route observations are isolated fixtures.
+        import hashlib
+        import socket
+        import signal
+        from drlink_frpc_supervisor import process_start
+        directory=root/'sockets';directory.mkdir(mode=0o700)
+        workspace=root/'workspace';workspace.mkdir(mode=0o700)
+        path=root/'etc/drlink/frontend.conf'
+        prior_raw=tls._PRIVATE_RELAY_FRONTEND_MARKER+tls._relay_frontend_review_digest(controls).encode()+b'\nprior'
+        path.write_bytes(prior_raw)
+        generation=object.__new__(tls.NativeRelayFrontendGeneration)
+        generation.base=root.resolve();generation.path=path
+        generation._initialize_generation_state(mock.Mock(spec=tls.NativeRelayRouteProof),2)
+        generation._master_current=lambda:True
+        generation._source_boundary_current=mock.Mock(return_value=True)
+        generation.pidfd=42
+        old_worker=(os.getpid(),process_start(os.getpid()))
+        next_worker=(os.getpid()+1000000,'20')
+        workers={old_worker};titles={old_worker:b'nginx: worker process',next_worker:b'nginx: worker process'}
+        starts={old_worker[0]:old_worker[1],next_worker[0]:next_worker[1]}
+        generation._workers=lambda:set(workers)
+        generation._worker_title=lambda worker:titles.get(worker)
+        render=mock.patch.object(tls,'_render_current_frontend_config',return_value=('fixture',443))
+        render.start();self.addCleanup(render.stop)
+        active=f.NativeWebIngressResources(self.plane,plan,workspace=workspace,relay_bindings=bindings,
+            directory=directory,worker_uid=os.geteuid(),http_port=18480,
+            prior_sha256=hashlib.sha256(prior_raw).hexdigest())
+        active.provision(self.plane)
+        self.addCleanup(lambda:[listener.close() for listener in active.listeners.values()])
+        active_web=active.review(self.plane)
+        raw,_=tls.render_reviewed_relay_generation(root,controls,active_web)
+        digest=hashlib.sha256(raw).hexdigest()
+        peer=active.prepare_peer(generation,digest)
+        active_review=tls._web_frontend_review(active_web,controls)
+        path.write_bytes(raw)
+        old_tls=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+        self.addCleanup(old_tls.close)
+        old_tls_path=f.native_web_tls_socket_path(directory,socket_generation=active.socket_generation)
+        old_tls.bind(old_tls_path);old_tls.listen(1)
+        info=Path(old_tls_path).lstat()
+        snapshot=tls._read_web_resource_record(root,active.transaction_id)
+        prior_journal={'schema_version':3,'previous':base64.b64encode(prior_raw).decode(),
+            'candidate':base64.b64encode(raw).decode(),'previous_sha256':active.prior_sha256,
+            'candidate_sha256':digest,'previous_reviews':controls,'current_reviews':controls,
+            'previous_web_review':None,'current_web_review':active_review,'retired_web_reviews':[],
+            'resource_record':snapshot,'resource_phase':'ACTIVE','termination_identity':[info.st_dev,info.st_ino]}
+        tls._store_private_relay_frontend_journal(root,prior_journal)
+        generation.verified_generation=(digest,frozenset(workers))
+        generation.verified_web_review=active_review;generation.verified_web_peer=peer
+        active.transfer(peer)
+        resources=f.NativeWebIngressResources(self.plane,review['successor'],workspace=workspace,
+            relay_bindings=bindings,directory=directory,worker_uid=os.geteuid(),http_port=18480,
+            prior_sha256=digest,predecessor=active,certificate_successor=review,
+            certificate_lease_set_digest=receipt['digest'])
+        resources.provision(self.plane)
+        self.addCleanup(lambda:[listener.close() for listener in resources.listeners.values()])
+        candidate_raw,_=tls.render_reviewed_relay_generation(root,controls,resources.review(self.plane))
+        candidate_sha=hashlib.sha256(candidate_raw).hexdigest()
+        successor_peer=resources.prepare_peer(generation,candidate_sha)
+        current={'lease_set':receipt,'candidate_sha256':candidate_sha}
         def current_review():
-            return {'lease_set':observe(),'candidate_sha256':'9'*64}
+            return {'lease_set':observe(),'candidate_sha256':candidate_sha}
         def signed(lease,owner=None,**overrides):
             owner=owner or lease['scope']['owner_id']
             body={'protocol_version':5,'lease_id':lease['lease_id'],
@@ -905,6 +969,120 @@ class HsiServiceHostnames(unittest.TestCase):
             observe(leases=[leases[0],retired])
         self.assertEqual(f._web_relay_leases_locked(self.plane)[0][retired['lease_id']],retired)
         self.assertEqual(tls.select_remote_service_certificate(root,'portal.web.example.com')['revision'],first['revision'])
+        # Restore the deliberately retired test row for the positive/failed
+        # commit cases. No installed state or external service is touched.
+        self.plane.operate('fixture-restore','Restore isolated test lease',lambda:f._web_relay_store_lease(self.plane,leases[1]))
+        transaction=f.NativeWebCertificateTransition(self.plane,allocator,generation=generation,
+            resources=resources,predecessor=active,review=review,cohort=receipt,consents=consents,
+            leases=leases,control_reviews=controls)
+        with self.assertRaisesRegex(ValueError,'commit ownership unavailable'):
+            transaction.commit()
+        with self.assertRaisesRegex(ValueError,'before authority commit'):
+            resources.transfer(successor_peer)
+        probe=tls.NativeWebRouteProof(generation,successor_peer,source_address='10.0.0.1',port=443)
+        new_tls=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+        self.addCleanup(new_tls.close)
+        def reload(fd,sig):
+            self.assertEqual(tls._read_private_relay_frontend_journal(root)['resource_phase'],'APPLYING')
+            self.assertEqual(tls.select_remote_service_certificate(root,'portal.web.example.com')['revision'],first['revision'])
+            titles[old_worker]=b'nginx: worker process is shutting down';workers.add(next_worker)
+            new_tls.bind(f.native_web_tls_socket_path(directory,socket_generation=resources.socket_generation))
+            new_tls.listen(1)
+        def prove(expected,deadline=None):
+            if generation.web_probe is not None:
+                generation.verified_web_peer=generation.web_probe.peer
+                generation.web_probe.used=True
+                generation.web_probe=None
+            return True
+        generation._verify_route_behavior=prove
+        original_store=f._web_relay_store_lease
+        stores=[]
+        def fail_second_store(plane,value):
+            stores.append(value['lease_id'])
+            if len(stores)==2:
+                raise OSError('fixture interrupted second owner ledger write')
+            return original_store(plane,value)
+        def apply():
+            return tls.transition_private_relay_frontend(root,expected_sha256=digest,
+                previous_reviews=controls,current_reviews=controls,review_current=lambda:controls,
+                reload_exact=generation.reload_exact,verify_exact=generation.verify_exact,
+                reviewed_web_ingress=resources.review(self.plane),web_review_current=lambda:resources.review(self.plane),
+                web_resources=resources,predecessor_resources=active,successor_probe=probe,
+                fence_predecessor=lambda receipt:True,certificate_owner=transaction)
+        with mock.patch('drlink_frpc_supervisor.process_start',side_effect=lambda pid:starts.get(pid,'')), \
+                mock.patch.object(signal,'pidfd_send_signal',side_effect=reload), \
+                mock.patch.object(tls,'_validate_frontend_candidate'):
+            if commit_fault:
+                with mock.patch.object(f,'_web_relay_store_lease',side_effect=fail_second_store):
+                    with self.assertRaisesRegex(tls.McpTlsError,'paired quarantine required'):
+                        apply()
+                self.assertEqual(len(stores),2)
+                self.assertEqual(f._web_relay_leases_locked(self.plane),before)
+                self.assertEqual(self.plane.current_revision(),revision)
+                self.assertEqual(tls.select_remote_service_certificate(root,'portal.web.example.com')['revision'],candidate['revision'])
+                failed=tls._read_private_relay_frontend_journal(root)
+                self.assertEqual(failed['resource_phase'],'ACTIVE')
+                self.assertNotIn('certificate_commit',failed)
+                self.assertIsNone(generation.verified_generation)
+                self.assertIsNone(transaction.committed_leases)
+                self.assertFalse(resources.transferred)
+                self.assertFalse(any(f.web_relay_lease_current(self.plane,allocator,l) for l in leases))
+                with self.assertRaisesRegex(ValueError,'before authority commit'):
+                    resources.transfer(successor_peer)
+                # Real canonical cold retirement planning retains exact
+                # certificate intent and both resource generations.
+                recovery=tls._plan_installed_reboot_web_retirement(failed['candidate'],b'clean',failed,failed['resource_record'])
+                tls._store_private_relay_frontend_journal(root,recovery)
+                self.assertEqual(tls._read_private_relay_frontend_journal(root)['resource_phase'],'RETIRING')
+                return
+            result=apply()
+            self.assertEqual(result['config_sha256'],candidate_sha)
+            committed=tls._read_private_relay_frontend_journal(root)
+            self.assertEqual(committed['certificate_commit'],transaction.commit_receipt)
+            self.assertEqual(f.plan_pending_web_ingress(self.plane),review['successor'])
+            self.assertEqual(tls.select_remote_service_certificate(root,'portal.web.example.com')['revision'],candidate['revision'])
+            updated=transaction.committed_leases
+            self.assertEqual(set(updated),{lease['lease_id'] for lease in leases})
+            for lease in leases:
+                value=updated[lease['lease_id']]
+                self.assertEqual(value['scope'],lease['scope'])
+                self.assertEqual({k:v for k,v in value.items() if k!='certificate_authority'},lease)
+                self.assertEqual(f.web_relay_effective_plan_digest(value),review['successor']['digest'])
+                self.assertTrue(f.web_relay_lease_current(self.plane,allocator,value))
+                self.assertFalse(f.web_relay_lease_current(self.plane,allocator,lease))
+                tampered=deepcopy(value);tampered['runtime_claim']['claim_id']='0'*32
+                with self.assertRaisesRegex(ValueError,'committed certificate lease authority'):
+                    f.web_relay_effective_plan_digest(tampered)
+            resources.transfer(successor_peer)
+            self.assertTrue(resources.transferred)
+            self.assertEqual(resources.review(self.plane)['plan'],review['successor'])
+            self.assertEqual(self.plane.current_revision(),revision)
+            # Renew the original signed scope after certificate selection.
+            # The separate authority is not a new credential or lease cap.
+            old=updated[leases[0]['lease_id']]
+            owner=old['scope']['owner_id']
+            auth=sync.MgmtAuthContext(owner,dict(clients[owner]),'fixture',1,allocator=allocator)
+            request={'protocol_version':1,'lease_id':old['lease_id'],'server_epoch':old['scope']['server_epoch'],
+                'scope_digest':old['scope']['digest'],'expected_until':old['renew_until']}
+            with mock.patch.object(f,'_managed_relay_selected',return_value=True), \
+                    mock.patch.object(sync,'_authenticate_mgmt_api',return_value=auth), \
+                    mock.patch.object(sync,'_commit_auth_nonce'), \
+                    mock.patch('time.time',return_value=old['created_at']+600):
+                renewed,_=f.renew_authenticated_web_relay_lease(self.plane,verifier,{},json.dumps(request).encode(),owned_lease=lambda _:old)
+                self.assertEqual(renewed['certificate_authority'],old['certificate_authority'])
+                self.assertGreater(renewed['renew_until'],old['renew_until'])
+                self.assertEqual(renewed['scope'],old['scope'])
+                self.assertTrue(f.web_relay_lease_current(self.plane,allocator,renewed))
+                with mock.patch.object(f,'_web_relay_port_unoccupied',return_value=True):
+                    next_lease,_=f._allocate_web_relay_lease(self.plane,auth,review['successor'],
+                        private_ports=range(18000,18016),lease_seconds=900,shared_control=True,
+                        managed_attempt={'attempt_id':'f'*32,'sequence':2},renewable=True,predecessor_lease=renewed)
+                self.assertTrue(f._web_relay_same_replacement_scope(renewed,next_lease))
+                self.assertEqual(next_lease['scope']['plan_digest'],review['successor']['digest'])
+                self.assertNotIn('certificate_authority',next_lease)
+
+    def test_certificate_successor_commit_uncertainty_fences_all_leases(self):
+        self.test_certificate_successor_binds_all_durable_serving_leases(commit_fault=True)
 
     def test_managed_replacement_retains_exact_predecessor_and_distinct_ports(self):
         import frp_mgmt_auth as mgmt
