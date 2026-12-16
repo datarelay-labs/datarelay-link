@@ -410,12 +410,15 @@ class JobSupervisor:
                 raise JobError("quota", "agent job concurrency limit reached")
             if sum(1 for m in active if m.get("owner") == owner) >= self.max_per_owner:
                 raise JobError("quota", "principal job concurrency limit reached")
+            owner_binding=(self._owner_watchdog.binding()
+                           if native and self._owner_watchdog is not None else None)
             os.mkdir(str(jdir), 0o700)
             if native:
                 # Preserve launch intent even on ambiguous submission; never
                 # delete its durable record and invite replay.
                 return self._spawn_native(key,command,owner,host_id,execution_timeout,
-                    retention_ttl,fingerprint,account,cwd,authority,authority_deadline,authority_check,launch_deadline)
+                    retention_ttl,fingerprint,account,cwd,authority,authority_deadline,authority_check,
+                    launch_deadline,owner_binding)
             try:
                 return self._spawn(key, command, owner, host_id, execution_timeout,
                                    retention_ttl, fingerprint)
@@ -490,6 +493,11 @@ class JobSupervisor:
         except (OSError,subprocess.SubprocessError,ValueError) as exc:
             raise JobError('recovery_required','Native job observation unavailable') from exc
         if fields.get('LoadState')=='not-found':
+            # A failed/partial manager response is not absence evidence.
+            if (result.returncode or fields.get('ActiveState')!='inactive'
+                    or fields.get('SubState')!='dead' or fields.get('InvocationID')!=''
+                    or fields.get('ControlGroup')!=''):
+                raise JobError('recovery_required','Native job absence unconfirmed')
             return None
         native=meta['native']
         owner=native.get("owner_binding")
@@ -536,12 +544,11 @@ class JobSupervisor:
             raise JobError('recovery_required','Native cgroup termination unconfirmed')
 
     def _spawn_native(self,key,command,owner,host_id,execution_timeout,retention_ttl,fingerprint,
-                      account,cwd,authority,authority_deadline,authority_check,launch_deadline):
+                      account,cwd,authority,authority_deadline,authority_check,launch_deadline,owner_binding):
         from frp_control_locks import fsync_dir
         if not fsync_dir(self.root):
             self._native_storage_failure(key)
             raise JobError('recovery_required','Native launch intent directory durability unconfirmed')
-        owner_binding=self._owner_watchdog.binding() if self._owner_watchdog is not None else None
         started=_now();nonce=uuid.uuid4().hex
         meta={'job_key':key,'owner':owner,'host_id':host_id,'state':'STARTING','fingerprint':fingerprint,
               'pid':None,'pgid':None,'pid_start_ticks':None,'started_at':started,
@@ -550,7 +557,7 @@ class JobSupervisor:
               'stop_requested':False,'input_total':0,'stdin_open':False,
               'native':{'nonce':nonce,'invocation':None,'boot':Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
                         'account':account.name,'identity':account.approved_identity,'authority':authority,
-                        'owner_binding':owner_binding}}
+                        'owner_binding':owner_binding,'submission_phase':'prepared'}}
         self._save(meta)
         self._native_authorities[key]=(authority_deadline,authority_check)
         jdir=self._dir(key)
@@ -594,6 +601,17 @@ class JobSupervisor:
                     '/usr/bin/python3','-I','-c',guard,str(min(launch_deadline,authority_deadline-runtime_limit-1)),
                     str(account.uid),str(account.gid),json.dumps(sorted(set(options['extra_groups'])|{account.gid})),cwd,command,
                     str(owner_binding['pid']) if owner_binding else '',owner_binding['pid_start'] if owner_binding else '']
+                # All output paths and the irreversible submission boundary
+                # must survive before any systemd request can be issued.
+                try:
+                    os.fsync(out.fileno());os.fsync(err.fileno())
+                except OSError as exc:
+                    self._native_storage_failure(key)
+                    raise JobError('recovery_required','Native submission output durability unconfirmed') from exc
+                meta['native']['submission_phase']='submitting'
+                self._save(meta)
+                if time.monotonic()>=launch_deadline or not authority_check():
+                    raise JobError('forbidden','Native execution authority expired or revoked')
                 proc=subprocess.Popen(argv,stdin=subprocess.PIPE,stdout=out,stderr=err,close_fds=True)
                 self._procs[key]=proc;self._stdin_open[key]=True;self._native_submissions.add(key)
             # Preserve STARTING until systemd reports an actual invocation.
@@ -616,11 +634,11 @@ class JobSupervisor:
             self._procs.pop(key,None)
         self._native_authorities.pop(key,None)
         self._native_submissions.discard(key)
-        self._truncate_outputs(key)
         try:
+            self._truncate_outputs(key)
             for stream in ('stdout','stderr'):
                 with open(self._dir(key)/stream,'rb') as fh:os.fsync(fh.fileno())
-        except OSError as exc:
+        except (OSError,JobError) as exc:
             self._native_storage_failure(key)
             raise JobError('recovery_required','Native terminal output durability unconfirmed') from exc
         meta.update(state=state,exit_status=exit_status,signal=sig,reason=reason,finished_at=_now(),stdin_open=False)
@@ -631,21 +649,56 @@ class JobSupervisor:
         return meta
 
     def _cleanup_native_unit(self,meta):
+        # Retention may only remove the receipt after the manager confirms
+        # absence. Never reset a same-name unit from a different boot or a
+        # terminal record that never durably bound an invocation.
         try:
             current=self._native_observe(meta)
-            if current is not None and current['ActiveState']=='failed' and not current.get('ControlGroup'):
-                subprocess.run(['/usr/bin/systemctl','reset-failed',self._native_unit(meta)],
-                               check=True,capture_output=True,timeout=3)
+            if current is None:
+                return True
+            native=meta['native']
+            if (native['boot']!=Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+                    or not native.get('invocation')
+                    or current['ActiveState']!='failed' or current.get('ControlGroup')):
+                return False
+            subprocess.run(['/usr/bin/systemctl','reset-failed',self._native_unit(meta)],
+                           check=True,capture_output=True,timeout=3)
+            return self._native_observe(meta) is None
         except (JobError,OSError,subprocess.SubprocessError):
-            # A durable receipt remains authoritative. Retry on recovery or
-            # retention sweep; never substitute a different unit by name.
+            # A durable receipt remains available. Retain it for subsequent
+            # recovery/retention reconciliation; never guess absence.
             _LOG.warning('Native terminal unit cleanup unconfirmed')
+            return False
+
+    def _recover_prepared_native(self,meta):
+        # Only the durable pre-submission phase can establish that no command
+        # output was possible. Old/ambiguous records never fabricate output.
+        if meta['native'].get('submission_phase')!='prepared':
+            return
+        key=meta['job_key']
+        try:
+            for stream in ('stdout','stderr'):
+                path=self._dir(key)/stream
+                if path.exists():
+                    if path.is_symlink() or not path.is_file() or path.stat().st_size:
+                        raise OSError('unexpected prepared output')
+                else:
+                    fd=os.open(str(path),os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+                    with os.fdopen(fd,'wb') as fh:
+                        fh.flush();os.fsync(fh.fileno())
+        except OSError as exc:
+            self._native_storage_failure(key)
+            raise JobError('recovery_required','Native prepared output unconfirmed') from exc
 
     def _refresh_native(self,meta):
         key=meta['job_key'];native=meta['native'];proc=self._procs.get(key)
         if native['boot']!=Path('/proc/sys/kernel/random/boot_id').read_text().strip():
+            self._recover_prepared_native(meta)
             return self._native_finish(meta,'UNKNOWN',reason='boot_changed')
         observed=self._native_observe(meta,allow_pending=True)
+        if native.get('submission_phase')=='prepared' and (observed is not None or proc is not None):
+            self._native_storage_failure(key)
+            raise JobError('recovery_required','Native prepared intent has unexpected submission evidence')
         if ((observed is not None and observed['InvocationID']=='')
                 or (observed is None and proc is not None and proc.poll() is None)):
             # A pending submission is not absence or a running identity.
@@ -656,6 +709,7 @@ class JobSupervisor:
                     raise JobError("recovery_required","Pending native authority no longer current")
             return meta
         if observed is None:
+            self._recover_prepared_native(meta)
             return self._native_finish(meta,'UNKNOWN',reason='native_outcome_unconfirmed')
         if not native['invocation']:
             native['invocation']=observed['InvocationID'];meta['state']='RUNNING'
@@ -1044,8 +1098,9 @@ class JobSupervisor:
         with self._lock:
             for meta in self._all_meta():
                 if meta.get("state") not in ACTIVE_STATES:
-                    if meta.get('native') and meta['native']['boot']==Path('/proc/sys/kernel/random/boot_id').read_text().strip():
-                        self._cleanup_native_unit(meta)
+                    if meta.get('native') and not self._cleanup_native_unit(meta):
+                        self._native_storage_failure(meta['job_key'])
+                        raise JobError('recovery_required','Native terminal unit absence unconfirmed during recovery')
                     continue
                 key = meta["job_key"]
                 if meta.get("native"):
@@ -1082,9 +1137,21 @@ class JobSupervisor:
                         or meta["job_key"] in self._native_unconfirmed_receipts):
                     continue
                 if meta["finished_at"] + meta["retention_ttl"] <= now:
-                    if meta.get('native') and meta['native']['boot']==Path('/proc/sys/kernel/random/boot_id').read_text().strip():
-                        self._cleanup_native_unit(meta)
-                    shutil.rmtree(str(self._dir(meta["job_key"])), ignore_errors=True)
+                    if meta.get('native'):
+                        if not self._cleanup_native_unit(meta):
+                            continue
+                        # A confirmed receipt is still the attempt identity.
+                        # Do not report deletion if any part of it fails.
+                        from frp_control_locks import fsync_dir
+                        try:
+                            shutil.rmtree(str(self._dir(meta["job_key"])))
+                            if not fsync_dir(self.root):
+                                raise OSError('native retention directory fsync failed')
+                        except OSError as exc:
+                            self._native_storage_failure(meta["job_key"])
+                            raise JobError('recovery_required','Native retention deletion unconfirmed') from exc
+                    else:
+                        shutil.rmtree(str(self._dir(meta["job_key"])), ignore_errors=True)
                     removed.append(meta["job_key"])
         return sorted(removed)
 

@@ -584,3 +584,23 @@ new listener; no second execution. No mocked renewal receipt. This tests
 actual HTTP listener loss, not installed TLS/WAN blackhole or restart
 qualification. Continue durable recovery/retention and renewable Async
 Job implementation. No public or installed changes.
+
+## UEI-3 source checkpoint — native submission and retention recovery
+
+The existing supervisor persists prepared intent, synchronizes output files,
+then persists submitting before issuing the native request. Prepared-only
+recovery may restore empty output files; uncertain submissions never invent
+missing output. Owner binding is verified before creating the job directory.
+Manager absence requires a successful, complete inactive/dead observation.
+Retention keeps native receipts until exact unit absence is verified;
+reset-failed only for the same boot and bound invocation. Unconfirmed
+terminal recovery or deletion fences admission. No second registry.
+The process-local durability fence is still not a cross-restart security
+floor; atomic crash-safe retention, independent output stall bounds, and
+renewable long jobs remain open.
+
+Final source job sj_dbb976dfc3bf4b279fb6c095d66ea3da: supervisor 40/40
+PASS (53.404s), signed/native/actual TCP-loss fixtures 3/3 PASS (21.323s).
+Offline descendant stop 7.844s, watchdog hang stop 5.733s, actual TCP
+disconnect stop 1.963s and no replay. Expected injected-fault cleanup
+warnings present; no installed or whole-product qualification.

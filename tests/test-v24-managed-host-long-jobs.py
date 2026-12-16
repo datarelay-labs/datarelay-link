@@ -125,6 +125,69 @@ class LongJobTests(unittest.TestCase):
         self.assertEqual(result['reason'],'native_owner_restarted')
         submission.wait(timeout=5)
 
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux native recovery contract')
+    def test_uei_prepared_recovery_never_replays_or_fabricates_uncertain_output(self):
+        import shutil
+        def create(key,phase):
+            meta={'job_key':key,'owner':'p1','host_id':'h1','state':'STARTING',
+                  'retention_ttl':60,'native':{'nonce':'1'*32,'invocation':None,
+                  'boot':Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+                  'submission_phase':phase}}
+            (self.root/key).mkdir()
+            self.sup._save(meta)
+            return meta
+        with self.sup._lock,mock.patch.object(self.sup,'_native_observe',return_value=None):
+            create('prepared','prepared')
+            self.assertEqual(self.sup.recover()['unknown'],['prepared'])
+            result=self.sup.poll('prepared','p1')
+            self.assertEqual(result['state'],'UNKNOWN')
+            self.assertEqual((self.root/'prepared'/'stdout').read_bytes(),b'')
+            self.assertEqual((self.root/'prepared'/'stderr').read_bytes(),b'')
+            self.assertNotIn('prepared',self.sup._procs)
+            create('uncertain','submitting')
+            try:
+                with self.assertRaisesRegex(JobError,'output durability unconfirmed'):
+                    self.sup.recover()
+                self.assertFalse((self.root/'uncertain'/'stdout').exists())
+                self.assertEqual(self.sup._load('uncertain')['state'],'STARTING')
+                self.assertTrue(self.sup._native_storage_fault)
+            finally:
+                shutil.rmtree(self.root/'uncertain')
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux systemd observation contract')
+    def test_uei_retention_requires_verified_unit_absence(self):
+        import subprocess
+        key='native-retention'
+        meta={'job_key':key,'owner':'p1','state':'DONE','finished_at':time.time()-30,
+              'retention_ttl':1,'native':{'nonce':'2'*32,'invocation':'3'*32,
+              'boot':Path('/proc/sys/kernel/random/boot_id').read_text().strip()}}
+        absence={'LoadState':'not-found','ActiveState':'inactive','SubState':'dead',
+                 'InvocationID':'','ControlGroup':''}
+        def result(fields,rc=0):
+            return subprocess.CompletedProcess([],rc,''.join(k+'='+v+'\n' for k,v in fields.items()),'')
+        with self.sup._lock:
+            (self.root/key).mkdir();self.sup._save(meta)
+            for fields,rc in [(absence,1),(dict(absence,ControlGroup='/unexpected'),0),
+                              (dict(absence,ActiveState='active'),0),({'LoadState':'not-found'},0)]:
+                with mock.patch('drlink_agent_jobs.subprocess.run',return_value=result(fields,rc)):
+                    self.assertEqual(self.sup.reap_expired(),[])
+                    self.assertTrue((self.root/key/'meta.json').exists())
+            active={'LoadState':'loaded','Description':'DataRelay UEI '+meta['native']['nonce'],
+                    'ActiveState':'active','SubState':'running','InvocationID':'3'*32,
+                    'ControlGroup':'/active'}
+            with mock.patch('drlink_agent_jobs.subprocess.run',return_value=result(active)) as run:
+                self.assertEqual(self.sup.reap_expired(),[])
+                self.assertEqual(run.call_count,1)
+                self.assertTrue((self.root/key/'meta.json').exists())
+            failed=dict(active,ActiveState='failed',SubState='failed',ControlGroup='')
+            with mock.patch('drlink_agent_jobs.subprocess.run',
+                            side_effect=[result(failed),result({}),result(failed)]):
+                self.assertEqual(self.sup.reap_expired(),[])
+            self.assertTrue((self.root/key/'meta.json').exists())
+            with mock.patch('drlink_agent_jobs.subprocess.run',return_value=result(absence)):
+                self.assertEqual(self.sup.reap_expired(),[key])
+                self.assertFalse((self.root/key).exists())
+
     @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux systemd observation contract')
     def test_uei_pending_submission_is_not_a_running_identity(self):
         import subprocess
