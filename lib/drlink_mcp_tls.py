@@ -2979,17 +2979,22 @@ def _store_web_resource_record(base,record,*,previous_digest,installed_generatio
         if (existing['digest'] if existing else None)!=previous_digest:
             raise ValueError('web resource record changed independently')
         if existing is None and records:
-            if len(records)!=1 or predecessor_digest is None:
+            if predecessor_digest is None or len(records)>=_WEB_GENERATION_LIMIT:
                 raise ValueError('web generation predecessor authority required')
-            predecessor=next(iter(records.values()))
+            predecessor=next((r for r in records.values() if r['digest']==predecessor_digest),None)
             _assert_web_candidate_predecessor(base,predecessor,record,predecessor_digest,
                                              installed_generation=installed_generation)
+            if _web_active_resource_inventory(_read_private_relay_frontend_journal(base))!=records:
+                raise ValueError('web generation predecessor inventory changed')
         elif predecessor_digest is not None:
             raise ValueError('unexpected web generation predecessor')
-        if existing is not None and len(records)==2 and existing['phase']!='STAGED':
-            predecessor=next(r for key,r in records.items() if key!=generation)
-            _assert_web_candidate_predecessor(base,predecessor,record,predecessor['digest'],
-                                             installed_generation=installed_generation)
+        if existing is not None and len(records)>1 and existing['phase']!='STAGED':
+            journal=_read_private_relay_frontend_journal(base)
+            predecessor=journal['resource_record'] if journal is not None else None
+            _assert_web_candidate_predecessor(base,predecessor,record,
+                predecessor['digest'] if predecessor else None,installed_generation=installed_generation)
+            if _web_active_resource_inventory(journal)!={k:v for k,v in records.items() if k!=generation}:
+                raise ValueError('web generation predecessor inventory changed')
         if existing is not None and record.get('socket_generation')!=existing.get('socket_generation'):
             raise ValueError('Web resource socket generation cannot change ownership')
         if existing is not None and (base==Path('/') or record.get('socket_generation') is not None):
@@ -3016,7 +3021,8 @@ def _assert_web_candidate_predecessor(base,predecessor,candidate,expected_digest
     journal=_read_private_relay_frontend_journal(base)
     observed=(base/'etc/drlink/frontend.conf').read_bytes()
     if (journal is None or journal['schema_version']!=3 or journal['resource_phase']!='ACTIVE'
-            or journal['resource_record']!=predecessor or predecessor['digest']!=expected_digest
+            or predecessor is None or journal['resource_record']!=predecessor
+            or predecessor['digest']!=expected_digest
             or observed!=journal['candidate']
             or candidate['prior_sha256']!=journal['candidate_sha256']
             or candidate['transaction_id']==predecessor['transaction_id']
@@ -3041,12 +3047,14 @@ def _clear_web_resource_record(base,expected_digest,*,generation_id=None,install
         if record is None or record['digest']!=expected_digest:
             raise ValueError('web resource ownership changed before clearance')
         remaining={k:v for k,v in records.items() if k!=record['transaction_id']}
-        if len(records)==2:
-            predecessor=next(iter(remaining.values()))
-            # Only an unpublished successor is removable in the current
-            # transaction model. Do not clear the serving predecessor.
-            _assert_web_candidate_predecessor(base,predecessor,record,predecessor['digest'],
-                                             installed_generation=installed_generation)
+        if len(records)>1:
+            journal=_read_private_relay_frontend_journal(base)
+            predecessor=journal['resource_record'] if journal is not None else None
+            # Only an unpublished successor is removable in this path.
+            _assert_web_candidate_predecessor(base,predecessor,record,
+                predecessor['digest'] if predecessor else None,installed_generation=installed_generation)
+            if _web_active_resource_inventory(journal)!=remaining:
+                raise ValueError('unpublished successor predecessor inventory changed')
             if not _web_resource_paths_absent(record):
                 raise ValueError('unpublished successor resource absence unconfirmed')
         _write_web_resource_inventory(base,remaining)
@@ -3057,10 +3065,12 @@ def _discard_unpublished_web_candidate(base,record,observed,*,installed_generati
     from frp_control_locks import ExclusiveFileLock,lifecycle_lock_path
     with ExclusiveFileLock(lifecycle_lock_path(base),timeout=30):
         inventory=_read_web_resource_inventory(base)
-        others=[r for r in inventory.values() if r['transaction_id']!=record['transaction_id']]
-        if len(others)!=1 or inventory.get(record['transaction_id'])!=record:
+        others={k:v for k,v in inventory.items() if k!=record['transaction_id']}
+        journal=_read_private_relay_frontend_journal(base)
+        if (inventory.get(record['transaction_id'])!=record
+                or _web_active_resource_inventory(journal)!=others):
             raise ValueError('unpublished successor ownership changed')
-        predecessor=others[0]
+        predecessor=journal['resource_record']
         _assert_web_candidate_predecessor(base,predecessor,record,predecessor['digest'],
                                          installed_generation=installed_generation)
         path=base/'etc/drlink/frontend.conf'
@@ -3094,7 +3104,7 @@ def _recovery_web_resource_pair(base,journal,inventory,observed):
         if (len(extras)!=1 or journal['resource_phase']!='ACTIVE'
                 or observed!=journal['candidate']
                 or inventory.get(current['transaction_id'])!=current
-                or 'web_predecessor' in journal and not journal['web_predecessor']['reaped']):
+                or _web_active_resource_inventory(journal)!={k:v for k,v in inventory.items() if k not in extras}):
             raise ValueError('overlapping Web recovery lacks exact ACTIVE predecessor')
         successor=next(iter(extras.values()))
         if (successor['prior_sha256']!=journal['candidate_sha256']
@@ -3394,9 +3404,10 @@ def _validate_web_termination_receipt(web,identity,*,required):
 def _validate_web_journal_predecessor(base,record,snapshot):
     """Bind a published predecessor independently of its successor."""
     prior=record['web_predecessor']
-    if (not isinstance(prior,dict) or set(prior)!={
+    if (not isinstance(prior,dict) or set(prior)-{'scheduler_drained'}!={
             'resource_record','review','termination_identity','reaped'}
-            or type(prior['reaped']) is not bool):
+            or type(prior['reaped']) is not bool
+            or 'scheduler_drained' in prior and prior['scheduler_drained'] is not True):
         raise ValueError('invalid Web predecessor journal receipt')
     old=_validate_web_resource_record(base,prior['resource_record'])
     web=prior['review']
@@ -3440,6 +3451,55 @@ def _retained_web_snapshots(record):
     return history
 
 
+def _web_active_resource_inventory(journal):
+    if journal is None or journal['schema_version']!=3 or journal['resource_phase']!='ACTIVE':
+        raise ValueError('Web successor requires exact ACTIVE journal')
+    current=journal['resource_record']
+    records={current['transaction_id']:current}
+    for prior in _retained_web_snapshots(journal):
+        if prior['reaped']:
+            continue
+        if prior.get('scheduler_drained') is not True:
+            raise ValueError('Web predecessor scheduler has not drained')
+        old=prior['resource_record']
+        if old['transaction_id'] in records:
+            raise ValueError('duplicate Web predecessor ownership')
+        records[old['transaction_id']]=old
+    return records
+
+
+def _web_worker_receipts(journal):
+    return [entry['worker'] for entry in journal.get('retained_predecessors',[])] + (
+        [journal['worker_predecessor']] if 'worker_predecessor' in journal else [])
+
+
+def _web_next_retained_chain(journal,generation):
+    """Carry the exact historical chain, not an arbitrary live process set."""
+    from copy import deepcopy
+    from drlink_frpc_supervisor import process_start
+    receipts=_web_worker_receipts(journal)
+    all_reaped=all(p['reaped'] for p in _retained_web_snapshots(journal))
+    if all_reaped and not any(process_start(pid)==start for r in receipts for pid,start in r['workers']):
+        return []
+    if not receipts or 'worker_predecessor' not in journal:
+        raise ValueError('retained Web ownership lacks worker receipt')
+    if ('web_predecessor' in journal and not journal['web_predecessor']['reaped']
+            and journal['web_predecessor'].get('scheduler_drained') is not True):
+        raise ValueError('Web predecessor scheduler has not drained')
+    entries=deepcopy(journal.get('retained_predecessors',[]))
+    entries.append({'worker':deepcopy(journal['worker_predecessor']),
+                    'web':deepcopy(journal.get('web_predecessor'))})
+    if len(entries)>_WEB_RETAINED_LIMIT:
+        raise ValueError('retained Web generation capacity exhausted')
+    live={tuple(w) for r in receipts for w in r['workers']
+          if process_start(w[0])==w[1]}
+    if live and (generation._worker_overlap!=journal.get('worker_predecessor')
+                 or getattr(generation,'_retained_worker_overlaps',[])!=receipts[:-1]
+                 or not live<=generation.previous_workers):
+        raise ValueError('retained Web runtime ownership unavailable')
+    return entries
+
+
 def _validate_retained_predecessors(base,record):
     """Historical cohorts are immutable recovery evidence, not admission grants.
 
@@ -3475,9 +3535,10 @@ def _validate_retained_predecessors(base,record):
             if index!=0:
                 raise ValueError('control-only cohort must precede Web generations')
             continue
-        if (not isinstance(web,dict) or set(web)!={
+        if (not isinstance(web,dict) or set(web)-{'scheduler_drained'}!={
                 'resource_record','review','termination_identity','reaped'}
-                or type(web['reaped']) is not bool):
+                or type(web['reaped']) is not bool
+                or web.get('scheduler_drained') is not True and not web['reaped']):
             raise ValueError('invalid retained Web resource receipt')
         snapshot=_validate_web_resource_record(base,web['resource_record'])
         _web_frontend_review_digest(web['review'])
@@ -5058,6 +5119,7 @@ class NativeRelayFrontendGeneration:
         self.timeout=timeout
         self.previous_workers=set()
         self._worker_overlap=None
+        self._retained_worker_overlaps=[]
         self.reload_pending=False
         self.verified_generation=None
         self.verified_web_review=None
@@ -5096,11 +5158,17 @@ class NativeRelayFrontendGeneration:
     def prepare_worker_overlap(self,journal,*,idle_seconds):
         """Capture only the exact verified predecessor before changing bytes."""
         from frp_frontend import remote_service_idle_timeout_seconds
-        if (self._worker_overlap is not None or self.reload_pending or self.previous_workers
-                or self.verified_web_review!=journal['previous_web_review']
+        if (self.reload_pending or self.verified_web_review!=journal['previous_web_review']
                 or not self._master_current()):
             raise ValueError('Web worker predecessor is not quiescent')
-        workers=self._workers()
+        entries=journal.get('retained_predecessors',[])
+        prior=_read_private_relay_frontend_journal(self.base)
+        if entries:
+            if prior is None or entries!=_web_next_retained_chain(prior,self):
+                raise ValueError('Web retained predecessor chain changed')
+        elif self._worker_overlap is not None or self.previous_workers:
+            raise ValueError('Web worker predecessor is not quiescent')
+        workers=self._admission_workers()
         if (not workers or self.verified_generation!=(journal['previous_sha256'],frozenset(workers))
                 or hashlib.sha256(self.path.read_bytes()).hexdigest()!=journal['previous_sha256']
                 or any(self._worker_title(w)!=b'nginx: worker process' for w in workers)):
@@ -5117,14 +5185,36 @@ class NativeRelayFrontendGeneration:
         from copy import deepcopy
         journal=_read_private_relay_frontend_journal(self.base)
         workers={tuple(w) for w in receipt['workers']}
+        retained=[e['worker'] for e in (journal or {}).get('retained_predecessors',[])]
         if (journal is None or journal.get('worker_predecessor')!=receipt
                 or journal['resource_phase']!='APPLYING'
                 or receipt['boot_id']!=_native_boot_id()
                 or self.verified_generation!=(receipt['prior_sha256'],frozenset(workers))
-                or self._workers()!=workers or self.previous_workers or self.reload_pending
-                or hashlib.sha256(self.path.read_bytes()).hexdigest()!=receipt['prior_sha256']):
+                or self.reload_pending
+                or hashlib.sha256(self.path.read_bytes()).hexdigest()!=receipt['prior_sha256']
+                or not self._pre_reload_cohorts_current(workers,retained)):
             raise ValueError('durable Web worker overlap authority changed')
         self._worker_overlap=deepcopy(receipt)
+        self._retained_worker_overlaps=deepcopy(retained)
+
+    def _pre_reload_cohorts_current(self,current,retained):
+        from drlink_frpc_supervisor import process_start
+        previous={tuple(w) for r in retained for w in r['workers']}
+        if not current or current&previous or self.previous_workers-previous:
+            return False
+        known=[*self._retained_worker_overlaps]
+        if self._worker_overlap is not None:
+            known.append(self._worker_overlap)
+        known_workers={tuple(w) for r in known for w in r['workers']}
+        for _ in range(3):
+            live={w for w in previous if process_start(w[0])==w[1]}
+            observed=self._workers()
+            if (live<=known_workers and live<=self.previous_workers and observed==current|live
+                    and all(self._worker_title(w)==b'nginx: worker process' for w in current)
+                    and all(self._worker_title(w)==b'nginx: worker process is shutting down' for w in live)
+                    and self._workers()==observed and self._master_current()):
+                return True
+        return False
 
     def _admission_workers(self):
         """Current cohort only; exclude every exact draining predecessor.
@@ -5136,35 +5226,58 @@ class NativeRelayFrontendGeneration:
         runtime admission receipt from disk. Strict retirement uses _workers.
         """
         from drlink_frpc_supervisor import process_start
-        workers=self._workers()
+        # Read retained state before the immediate overlap. A verified
+        # retirement clears the immediate receipt first; an already running
+        # admission observation may still use its immutable old snapshot.
+        retained_memory=getattr(self,'_retained_worker_overlaps',[])
         receipt=getattr(self,'_worker_overlap',None)
+        workers=self._workers()
         if receipt is None:
             return workers
         journal=_read_private_relay_frontend_journal(self.base)
-        if (journal is None or journal.get('worker_predecessor')!=receipt
-                or journal['resource_phase'] not in ('APPLYING','ACTIVE')
+        observed_sha=hashlib.sha256(self.path.read_bytes()).hexdigest()
+        if (journal is None or journal['resource_phase'] not in ('APPLYING','ACTIVE')
                 or receipt['boot_id']!=_native_boot_id()
-                or hashlib.sha256(self.path.read_bytes()).hexdigest()!=receipt['candidate_sha256']):
+                or observed_sha!=receipt['candidate_sha256']):
             raise ValueError('Web worker overlap authority changed')
-        predecessor={tuple(w) for w in receipt['workers']}
+        retained=[e['worker'] for e in journal.get('retained_predecessors',[])]
+        prior_pending=(journal['resource_phase']=='APPLYING'
+                and journal['previous_sha256']==observed_sha
+                and retained==[*retained_memory,receipt]
+                and self.verified_generation is not None
+                and self.verified_generation[0]==observed_sha)
+        if not prior_pending:
+            if journal.get('worker_predecessor')!=receipt:
+                raise ValueError('Web worker overlap authority changed')
+            if retained!=retained_memory:
+                raise ValueError('retained Web worker overlap authority changed')
+        else:
+            # The new durable intent precedes the scheduler admission fence.
+            # Until that fence and the HUP, only the unchanged, independently
+            # verified old configuration and its exact cohort remain valid.
+            retained=retained_memory
+        predecessor={tuple(w) for r in [*retained,receipt] for w in r['workers']}
+        immediate={tuple(w) for w in receipt['workers']}
         # A normal old-worker exit may race procfs observation. Retry only
         # the bounded read; never accept a live predecessor missing from
         # the owned master, or a changed current cohort.
-        for _ in range(3):
+        for attempt in range(3):
             live={w for w in predecessor if process_start(w[0])==w[1]}
             if live!=workers&predecessor:
-                latest=self._workers()
-                if latest==workers:
+                # Membership and process-start observations can straddle a
+                # genuine exit. Re-read both, not just the member list. A
+                # persistent discrepancy still fails closed at the bound.
+                if attempt==2:
                     raise ValueError('Web predecessor worker membership changed')
-                workers=latest
+                workers=self._workers()
                 continue
             # A paired ACTIVE journal is committed only after the old Web
             # scheduler was fenced and the new cohort independently proven.
             # Its scheduler still checks deadline_ns on every admitted old
             # connection. A lingering FRP control TCP stream is not evidence
             # against the new cohort, and never authorizes resource reaping.
-            paired_active=(journal['resource_phase']=='ACTIVE' and 'web_predecessor' in journal)
-            if live and ((not paired_active and time.monotonic_ns()>=receipt['deadline_ns'])
+            active=(journal['resource_phase']=='ACTIVE' or prior_pending)
+            if live and ((not active and live&immediate and time.monotonic_ns()>=receipt['deadline_ns'])
                     or any(self._worker_title(w)!=b'nginx: worker process is shutting down' for w in live)):
                 latest=self._workers()
                 if latest==workers:
@@ -5281,11 +5394,14 @@ class NativeRelayFrontendGeneration:
                 # Compensation/retirement must still wait for *all* prior
                 # workers, including draining ones, and prove route absence.
                 self._worker_overlap=None
+                self._retained_worker_overlaps=[]
             elif (journal is None or journal.get('worker_predecessor')!=overlap
                     or journal['resource_phase']!='APPLYING'
                     or self.path.read_bytes()!=journal['candidate']
-                    or self.reload_pending or self.previous_workers
-                    or workers!={tuple(w) for w in overlap['workers']}):
+                    or self.reload_pending
+                    or [e['worker'] for e in journal.get('retained_predecessors',[])]!=self._retained_worker_overlaps
+                    or not self._pre_reload_cohorts_current(
+                        {tuple(w) for w in overlap['workers']},self._retained_worker_overlaps)):
                 raise ValueError('Web worker overlap cannot be replayed')
         self.previous_workers.update(workers)
         self.verified_generation=None
@@ -5378,6 +5494,7 @@ class NativeRelayFrontendGeneration:
                             # Return to the ordinary exact-cohort fast path;
                             # the durable receipt remains recovery evidence.
                             self._worker_overlap=None
+                            self._retained_worker_overlaps=[]
                         self.reload_pending=False
                         from copy import deepcopy
                         self.verified_web_review=deepcopy(web)
@@ -6202,13 +6319,13 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                     or not predecessor_resources.peer.current()
                     or prior_journal is None or prior_journal['schema_version']!=3
                     or prior_journal['resource_phase']!='ACTIVE'
-                    or ('web_predecessor' in prior_journal and not prior_journal['web_predecessor']['reaped'])
                     or prior_journal['candidate_sha256']!=expected_sha256
                     or prior_journal['current_reviews']!=previous
                     or not web_relay_control_successor_reviews(previous,current)
                     or prior_journal['resource_record']['digest']!=predecessor_resources.record_digest
                     or getattr(web_resources,'predecessor_digest',None)!=predecessor_resources.record_digest
-                    or len(inventory)!=2
+                    or _web_active_resource_inventory(prior_journal)!={
+                        k:v for k,v in inventory.items() if k!=web_resources.transaction_id}
                     or inventory.get(predecessor_resources.transaction_id)!=prior_journal['resource_record']
                     or probe.generation is not generation):
                 raise McpTlsError('Web successor predecessor authority changed',
@@ -6288,6 +6405,9 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
             journal['web_predecessor']={'resource_record':prior_journal['resource_record'],
                 'review':prior_web,'termination_identity':prior_journal['termination_identity'],
                 'reaped':False}
+            retained=_web_next_retained_chain(prior_journal,generation)
+            if retained:
+                journal['retained_predecessors']=retained
         _require_installed_web_transaction(installed,resources=resources,stage=web_resources)
         if (resources is not None and type(generation) in (
                 NativeRelayFrontendGeneration,NativeInstalledRelayFrontendGeneration)
@@ -6412,46 +6532,110 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
         return result
 
 
-def reap_web_generation_predecessor(generation,predecessor):
-    """Retire one drained native predecessor without touching current ingress.
-
-    Caller owns the supervisor lifecycle and has joined its old scheduler.
-    This independently checks the exact worker identities and owned listener
-    descriptors, then persists a reaped receipt before clearing the ledger.
-    """
-    import base64
-    from copy import deepcopy
-    from drlink_frpc_supervisor import process_start
+def _closed_web_predecessor_owner(generation,predecessor):
     from frp_frontend import NativeWebIngressResources
-    from frp_control_locks import ExclusiveFileLock,lifecycle_lock_path
     if (type(generation) not in (NativeRelayFrontendGeneration,NativeInstalledRelayFrontendGeneration)
             or type(predecessor) is not NativeWebIngressResources
             or predecessor.root!=generation.base or not predecessor.transferred
             or predecessor.peer is None or predecessor.peer.generation is not generation
             or any(listener.fileno()!=-1 for listener in predecessor.listeners.values())):
         raise ValueError('Web predecessor scheduler teardown unconfirmed')
+
+
+def _web_journal_disk(record):
+    import base64
+    from copy import deepcopy
+    disk=deepcopy(record)
+    for key in ('previous','candidate'):
+        disk[key]=base64.b64encode(record[key]).decode('ascii')
+    return disk
+
+
+def _web_predecessor_owner_matches(prior,resource):
+    old=prior['resource_record']
+    return (old['digest']==resource.record_digest
+            and old['transaction_id']==resource.transaction_id
+            and old['candidate_sha256']==resource.peer.digest)
+
+
+def mark_web_predecessor_scheduler_drained(generation,predecessor):
+    """The scheduler owner has joined every accepted Web socket and worker.
+
+    Retain all Nginx resources and exact PID/start receipts; this is NOT
+    worker absence, negative-route proof, lease retirement or port release.
+    """
+    from frp_control_locks import ExclusiveFileLock,lifecycle_lock_path
+    _closed_web_predecessor_owner(generation,predecessor)
+    base=generation.base
+    with ExclusiveFileLock(lifecycle_lock_path(base),timeout=30):
+        record=_read_private_relay_frontend_journal(base)
+        if (record is None or record['resource_phase']!='ACTIVE'
+                or 'web_predecessor' not in record or 'worker_predecessor' not in record
+                or not _web_predecessor_owner_matches(record['web_predecessor'],predecessor)
+                or record['worker_predecessor']['boot_id']!=_native_boot_id()
+                or generation.path.read_bytes()!=record['candidate']):
+            raise ValueError('Web predecessor drain authority changed')
+        current=record['resource_record']
+        expected=_expected_relay_generation(record['candidate'],record['current_reviews'],
+                                            record['current_web_review'])
+        if not generation.verify_exact(expected):
+            raise ValueError('Web successor running proof unconfirmed')
+        if (_read_private_relay_frontend_journal(base)!=record
+                or generation.verified_web_peer is None
+                or generation.verified_web_peer is predecessor.peer
+                or generation.verified_web_peer.digest!=record['candidate_sha256']
+                or generation.path.read_bytes()!=record['candidate']):
+            raise ValueError('Web predecessor drain receipt changed')
+        if base==Path('/'):
+            _require_installed_web_transaction(generation,record,current)
+        if record['web_predecessor'].get('scheduler_drained') is not True:
+            disk=_web_journal_disk(record)
+            disk['web_predecessor']['scheduler_drained']=True
+            _store_private_relay_frontend_journal(base,disk)
+            record['web_predecessor']['scheduler_drained']=True
+            if _read_private_relay_frontend_journal(base)!=record:
+                raise ValueError('Web predecessor scheduler drain persistence unconfirmed')
+        return True
+
+
+def reap_web_generation_predecessor(generation,predecessor,*,retained=()):
+    """Retire the drained Web chain after *all* exact old workers are absent.
+
+    Keeping the bounded contiguous chain until all old control streams have
+    exited avoids a gap in crash recovery. Every supplied resource has an
+    independently closed scheduler; no current listener is touched.
+    """
+    from copy import deepcopy
+    from drlink_frpc_supervisor import process_start
+    from frp_control_locks import ExclusiveFileLock,lifecycle_lock_path
+    owners=[*retained,predecessor]
+    for owner in owners:
+        _closed_web_predecessor_owner(generation,owner)
+    if len({owner.transaction_id for owner in owners})!=len(owners):
+        raise ValueError('duplicate Web predecessor owner')
     base=generation.base
     with ExclusiveFileLock(lifecycle_lock_path(base),timeout=30):
         record=_read_private_relay_frontend_journal(base)
         if (record is None or record['resource_phase']!='ACTIVE'
                 or 'web_predecessor' not in record or 'worker_predecessor' not in record):
             raise ValueError('Web predecessor retirement journal unavailable')
-        prior=record['web_predecessor']
-        old=prior['resource_record']
+        priors=_retained_web_snapshots(record)
         current=record['resource_record']
         inventory=_read_web_resource_inventory(base)
-        snapshots={old['transaction_id']:old,current['transaction_id']:current}
-        if (old['digest']!=predecessor.record_digest
-                or old['transaction_id']!=predecessor.transaction_id
-                or old['candidate_sha256']!=predecessor.peer.digest
+        snapshots={current['transaction_id']:current}
+        snapshots.update({p['resource_record']['transaction_id']:p['resource_record'] for p in priors})
+        if (len(priors)!=len(owners)
+                or any(not _web_predecessor_owner_matches(p,o) for p,o in zip(priors,owners))
                 or any(snapshots.get(k)!=v for k,v in inventory.items())
                 or inventory.get(current['transaction_id'])!=current
-                or inventory.get(old['transaction_id'])!=old and not prior['reaped']):
+                or any(not p['reaped'] and inventory.get(p['resource_record']['transaction_id'])
+                       !=p['resource_record'] for p in priors)):
             raise ValueError('Web predecessor retirement ownership changed')
-        receipt=record['worker_predecessor']
-        workers={tuple(w) for w in receipt['workers']}
+        receipts=_web_worker_receipts(record)
+        workers={tuple(w) for r in receipts for w in r['workers']}
         def prior_absent():
-            return (receipt['boot_id']==_native_boot_id() and generation._master_current()
+            return (all(r['boot_id']==_native_boot_id() for r in receipts)
+                    and generation._master_current()
                     and not workers&generation._workers()
                     and not any(process_start(pid)==start for pid,start in workers))
         if not prior_absent():
@@ -6464,10 +6648,11 @@ def reap_web_generation_predecessor(generation,predecessor):
             live=generation._workers()
             return (bool(live) and prior_absent() and not generation.reload_pending
                     and not generation.previous_workers and generation._worker_overlap is None
+                    and not getattr(generation,'_retained_worker_overlaps',[])
                     and generation.path.read_bytes()==record['candidate']
                     and generation.verified_generation==(record['candidate_sha256'],frozenset(live))
                     and generation.verified_web_review==record['current_web_review']
-                    and generation.verified_web_peer is not predecessor.peer
+                    and all(generation.verified_web_peer is not owner.peer for owner in owners)
                     and generation.verified_web_peer is not None
                     and generation.verified_web_peer.digest==record['candidate_sha256']
                     and _read_private_relay_frontend_journal(base)==record)
@@ -6476,22 +6661,25 @@ def reap_web_generation_predecessor(generation,predecessor):
                 raise ValueError('Web predecessor retirement proof changed')
             if base==Path('/'):
                 _require_installed_web_transaction(generation,record,current)
-            if not prior['reaped']:
-                _remove_bound_web_snapshot(base,old,prior['termination_identity'],record['candidate'])
-                if not current_proof() or not _web_resource_paths_absent(old):
-                    raise ValueError('Web predecessor resource absence unconfirmed')
-                disk=deepcopy(record)
-                disk['previous']=base64.b64encode(record['previous']).decode('ascii')
-                disk['candidate']=base64.b64encode(record['candidate']).decode('ascii')
-                disk['web_predecessor']['reaped']=True
+            if any(not p['reaped'] for p in priors):
+                for prior in priors:
+                    if not prior['reaped']:
+                        _remove_bound_web_snapshot(base,prior['resource_record'],
+                            prior['termination_identity'],record['candidate'])
+                    if not current_proof() or not _web_resource_paths_absent(prior['resource_record']):
+                        raise ValueError('Web predecessor resource absence unconfirmed')
+                disk=_web_journal_disk(record)
+                for prior in _retained_web_snapshots(disk):
+                    prior['reaped']=True
                 _store_private_relay_frontend_journal(base,disk)
                 record=deepcopy(record)
-                record['web_predecessor']['reaped']=True
-            if not current_proof() or not _web_resource_paths_absent(old):
+                for prior in _retained_web_snapshots(record):
+                    prior['reaped']=True
+            if not current_proof() or not all(_web_resource_paths_absent(p['resource_record']) for p in priors):
                 raise ValueError('Web predecessor clearance proof changed')
             if _read_web_resource_inventory(base)!=inventory:
                 raise ValueError('Web predecessor ledger changed')
-            if old['transaction_id'] in inventory:
+            if inventory!={current['transaction_id']:current}:
                 _write_web_resource_inventory(base,{current['transaction_id']:current})
         return True
 

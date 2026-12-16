@@ -2367,7 +2367,7 @@ class HsiServiceHostnames(unittest.TestCase):
             self.assertEqual(generation._admission_workers(),set())
             titles[new]=b"nginx: worker process"
             with mock.patch.object(tls.time,"monotonic_ns",return_value=journal["worker_predecessor"]["deadline_ns"]):
-                self.assertEqual(generation._admission_workers(),set())
+                self.assertEqual(generation._admission_workers(),{new})
             # Expiry cannot manufacture retirement. A disappeared exact
             # predecessor (including PID reuse) restores only current proof.
             cohort.remove(old)
@@ -3311,7 +3311,7 @@ class HsiServiceHostnames(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"inventory size"):
                 tls._validate_web_resource_inventory(root,{**inventory,"extra":records[0]})
             def snapshot(i):
-                return dict(resource_record=records[i],review=webs[i],termination_identity=None,reaped=False)
+                return dict(resource_record=records[i],review=webs[i],termination_identity=None,reaped=False,scheduler_drained=True)
             journal=dict(schema_version=3,previous=encoded(raw[3]),candidate=encoded(raw[4]),
                 previous_sha256=sha(raw[3]),candidate_sha256=sha(raw[4]),
                 previous_reviews=[review],current_reviews=[review],previous_web_review=webs[2],

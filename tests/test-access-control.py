@@ -1056,7 +1056,11 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
     def test_shared_web_control_successor_keeps_existing_scheduler_lease_binding(self):
         self._exercise_shared_web_successor(rollover=True,control_addition=True)
 
-    def _exercise_shared_web_successor(self,*,rollover,expire=False,control_addition=False):
+    @unittest.skipUnless(sys.platform=="linux","native retained worker generations")
+    def test_shared_web_four_generations_keep_old_control_workers_owned(self):
+        self._exercise_shared_web_successor(rollover=True,control_addition=True,multi=True)
+
+    def _exercise_shared_web_successor(self,*,rollover,expire=False,control_addition=False,multi=False):
         import base64
         import hashlib
         import pwd
@@ -1209,9 +1213,19 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
                         generation.web_probe=None
                     return True
                 generation._verify_route_behavior=prove
+                reload_count=[0]
+                def fixture_next_worker():
+                    return (next_worker[0]+reload_count[0],str(20+reload_count[0]))
                 def reload(fd,sig):
-                    cohort.add(next_worker)
-                    titles[old_worker]=b"nginx: worker process is shutting down"
+                    receipt=tls._read_private_relay_frontend_journal(root)["worker_predecessor"]
+                    current={tuple(w) for w in receipt["workers"]}
+                    for worker in current:
+                        titles[worker]=b"nginx: worker process is shutting down"
+                    new=fixture_next_worker()
+                    reload_count[0]+=1
+                    starts[new[0]]=new[1]
+                    titles[new]=b"nginx: worker process"
+                    cohort.add(new)
                 def ingress_relay(*args,**kwargs):
                     conn,receipt=kwargs["accepted"]
                     with lock:
@@ -1246,6 +1260,24 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
                 with mock.patch("drlink_frpc_supervisor.process_start",side_effect=lambda pid:starts.get(pid,"")), \
                         mock.patch.object(signal,"pidfd_send_signal",side_effect=reload,create=True), \
                         mock.patch.object(runtime,"relay_bidirectional",side_effect=transport):
+                    control_worker=(next_worker[0]+99,"5")
+                    if multi:
+                        # Simulate the exact original control-only cohort
+                        # retained by the initial Web publication. Its FRP
+                        # connection has no associated Web scheduler.
+                        starts[control_worker[0]]=control_worker[1]
+                        titles[control_worker]=b"nginx: worker process is shutting down"
+                        cohort.add(control_worker)
+                        now=time.monotonic_ns()
+                        original_receipt=dict(boot_id=tls._native_boot_id(),
+                            prior_sha256=active.prior_sha256,candidate_sha256=digest,
+                            workers=[list(control_worker)],started_ns=now-10**9,
+                            deadline_ns=now+59*10**9)
+                        journal["worker_predecessor"]=original_receipt
+                        tls._store_private_relay_frontend_journal(root,journal)
+                        generation._worker_overlap=deepcopy(original_receipt)
+                        generation.previous_workers={control_worker}
+                        self.assertEqual(generation._admission_workers(),{old_worker})
                     scheduler.start()
                     replacement=None
                     try:
@@ -1351,6 +1383,93 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
                                     time.sleep(.01)
                                 self.assertTrue(scheduler.reaped())
                                 self.assertFalse(owner.reap_web_predecessor())
+                                if multi:
+                                    self.assertIsNone(supervisor._draining_ingress)
+                                    self.assertEqual(len(owner._retained_web_stages),1)
+                                    self.assertIn(old_worker,cohort)
+                                    self.assertTrue(tls._read_private_relay_frontend_journal(root)[
+                                        "web_predecessor"]["scheduler_drained"])
+                                    new_client.close()
+                                    deadline=time.monotonic()+5
+                                    while replacement.active_count() and time.monotonic()<deadline:
+                                        time.sleep(.01)
+                                    self.assertEqual(replacement.active_count(),0)
+                                    # A second and third HUP while every old
+                                    # control worker remains alive. The actual
+                                    # scheduler/Unix sockets are not mocked.
+                                    for count in (3,4):
+                                        prior_scheduler=replacement
+                                        before=tls._read_web_resource_inventory(root)
+                                        owner.stage_web_successor(http_port=18480)
+                                        self.assertEqual(len(tls._read_web_resource_inventory(root)),count)
+                                        if count==3:
+                                            # Cancel unpublished stage without
+                                            # discarding retained resources.
+                                            self.assertTrue(owner.discard_staged_web_successor())
+                                            self.assertEqual(tls._read_web_resource_inventory(root),before)
+                                            owner.stage_web_successor(http_port=18480)
+                                        new_peer=owner._web_successor["peer"]
+                                        new_worker=fixture_next_worker()
+                                        new_peer.accept=lambda l,r,w=new_worker,p=new_peer:(
+                                            l.accept()[0],(w[0],p.uid,w[1]))
+                                        owner.apply_staged_web_successor()
+                                        replacement=supervisor._ingress
+                                        self.assertEqual(generation._admission_workers(),{new_worker})
+                                        self.assertEqual(len(cohort),count+1)
+                                        history=tls._read_private_relay_frontend_journal(root)[
+                                            "retained_predecessors"]
+                                        self.assertEqual(len(history),count-1)
+                                        self.assertIsNone(history[0]["web"])
+                                        self.assertEqual(history[0]["worker"]["workers"],[list(control_worker)])
+                                        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as client:
+                                            client.settimeout(5)
+                                            client.connect(new_peer.listeners["pub"][1])
+                                            client.sendall(b"x")
+                                            self.assertEqual(client.recv(1),b"y")
+                                        deadline=time.monotonic()+5
+                                        while not prior_scheduler.reaped() and time.monotonic()<deadline:
+                                            time.sleep(.01)
+                                        self.assertTrue(prior_scheduler.reaped())
+                                        self.assertFalse(owner.reap_web_predecessor())
+                                        self.assertIsNone(supervisor._draining_ingress)
+                                        self.assertEqual(len(owner._retained_web_stages),count-1)
+                                        self.assertEqual(len(tls._read_web_resource_inventory(root)),count)
+                                    # Reject fifth resource generation before
+                                    # creating material or signalling HUP.
+                                    with self.assertRaisesRegex(ValueError,"predecessor proof unavailable"):
+                                        owner.stage_web_successor(http_port=18480)
+                                    self.assertEqual(len(tls._read_web_resource_inventory(root)),4)
+                                    self.assertFalse(owner.blocked)
+                                    # Keep the oldest alive while other old
+                                    # workers disappear: no resource release.
+                                    for worker in list(cohort-{control_worker,old_worker,new_worker}):
+                                        cohort.remove(worker)
+                                        starts[worker[0]]="reused"
+                                    self.assertFalse(owner.reap_web_predecessor())
+                                    self.assertEqual(len(tls._read_web_resource_inventory(root)),4)
+                                    cohort.remove(old_worker)
+                                    starts[old_worker[0]]="reused"
+                                    # A remaining control-only cohort still
+                                    # blocks conservative chain reclamation.
+                                    self.assertFalse(owner.reap_web_predecessor())
+                                    self.assertEqual(len(tls._read_web_resource_inventory(root)),4)
+                                    cohort.remove(control_worker)
+                                    starts[control_worker[0]]="reused"
+                                    self.assertTrue(owner.reap_web_predecessor())
+                                    self.assertEqual(len(tls._read_web_resource_inventory(root)),1)
+                                    self.assertEqual(owner._retained_web_stages,[])
+                                    # Once all exact old workers and resources
+                                    # are gone, a new sequence can be staged
+                                    # and discarded without inheriting history.
+                                    owner.stage_web_successor(http_port=18480)
+                                    self.assertTrue(owner.discard_staged_web_successor())
+                                    self.assertEqual(len(tls._read_web_resource_inventory(root)),1)
+                                    with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as client:
+                                        client.settimeout(5)
+                                        client.connect(new_peer.listeners["pub"][1])
+                                        client.sendall(b"x")
+                                        self.assertEqual(client.recv(1),b"y")
+                                    return
                                 cohort.remove(old_worker)
                                 starts[old_worker[0]]="reused"
                                 self.assertTrue(owner.reap_web_predecessor())
