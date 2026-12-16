@@ -770,3 +770,36 @@ Python supervisor sweeps through the existing private control transport,
 load only a protected local approved Server profile, wire installed startup
 and recovery with no legacy fallback once the security floor is set;
 then account lifecycle, CLI/Wizard/Bundle, upgrade/rollback/restore and UEI-4.
+
+## UEI-3 source checkpoint — Rust main-owner watchdog
+
+The Rust MCP main process sends systemd READY and WATCHDOG only after a
+fresh advancing completed JobSupervisor sweep from its exact Python
+control child. The private request verifies both Unix peer identities,
+systemd MainPID/invocation, parent PID/start token, Type=notify,
+NotifyAccess=main and six-second watchdog; no notification socket is
+inherited by the child. The Rust read-only proof exchange is bounded
+to 900 ms and is not a replayable detached request. Stale or repeated
+proofs do not feed the watchdog; loss of fresh evidence exits the owner.
+Workload Cgroups bind to that exact owner unit, retaining the fixed
+execution cap and native receipt/retirement recovery. No second engine.
+
+Explicit native owner selection loads a machine-bound approved profile
+from the existing protected Server config.json and private durable
+server-jobs state. Missing/withdrawn approval denies native execution;
+foreign/invalid approval fails startup. The installed service remains
+unchanged pending reviewed account lifecycle and non-widening
+migration. Source uses the existing Rust/Python boundary; no new
+public permission, runtime service or live account changes.
+
+Actual isolated Rust HTTP MCP + systemd Type=notify/NoNewPrivileges
+fixture sj_b42ea0dcaf7afd70911e0fbd74156a30 PASS (14.853s): approved
+nonroot discovery and command, two detached descendants, seven seconds
+healthy owner, wrong local peer denial, frozen Python adapter stopped
+both descendants in 5.758s and owner left active state. Rust unit
+suite sj_97c3f9af2efe09bf97047da8e6af71ce 17/17 PASS; existing Agent
+watchdog/native supervisor sj_3bece2628bd023daa29b9ef7aab626d9 2/2 PASS.
+Local debug binary only; packaged binary/provenance rebuild deferred
+to coordinated source freeze. Native installed unit migration, abrupt
+main-process crash stale socket recovery, persistent approval writer,
+global downgrade/restore floor and public setup remain pending.

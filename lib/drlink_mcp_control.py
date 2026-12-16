@@ -323,7 +323,79 @@ def _source_observer_for_peer(observer,pid,request):
     return observer if installed_native_source_peer_current(pid,unit) else None
 
 
-def serve_control_socket(path: str, root: str | None = None, *, observe_native_source=False) -> None:
+def _load_server_approval(base):
+    """Read the existing protected Server configuration, not caller settings."""
+    import drlink_v24 as v24
+    from drlink_mcp_full_control import _strict_profile_json
+    path=base/"etc/drlink/config.json"
+    for directory in (base,base/"etc",path.parent):
+        info=directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022:
+            raise ControlPlaneError("Unsafe Server execution config directory")
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+    with os.fdopen(fd,"rb") as stream:
+        info=os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022 or info.st_nlink!=1:
+            raise ControlPlaneError("Unsafe Server execution config")
+        raw=stream.read(MAX_FRAME+1)
+        def token(st):
+            return (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+        if len(raw)>MAX_FRAME or token(info)!=token(os.fstat(stream.fileno())) or token(info)!=token(path.lstat()):
+            raise ControlPlaneError("Server execution config changed during read")
+    try:
+        config=_strict_profile_json(raw.decode("utf-8"))
+        if not isinstance(config,dict):raise ValueError("Invalid config")
+        record=config.get("server_execution_identity")
+        if record is None:return None
+        if not isinstance(record,dict) or set(record)!={"machine_id","profile"}:
+            raise ValueError("Invalid Server approval record")
+        machine=Path("/etc/machine-id").read_text().strip()
+        if not machine or record["machine_id"]!=machine:
+            raise ValueError("Server approval belongs to another machine")
+        return v24.normalize_approved_execution_profile(record["profile"])
+    except (ValueError,TypeError,UnicodeError,ControlPlaneError) as exc:
+        raise ControlPlaneError("Invalid Server execution approval") from exc
+
+
+def _native_server_runtime(root,unit,parent_pid):
+    from drlink_agent_jobs import ParentOwnerWatchdog,JobSupervisor
+    from drlink_mcp_full_control import NativeServerRuntime
+    base=Path(root or "/").absolute()
+    if base.resolve(strict=True)!=base:
+        raise ControlError("Server root must be canonical")
+    # Check before the supervisor can create/chmod anything. Existing
+    # runtime directory is required; no permission repair or symlink follow.
+    runtime=base/"var/lib/drlink"
+    for directory in (runtime,*runtime.parents):
+        info=directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022:
+            if not (directory==Path("/tmp") and info.st_uid==0 and stat.S_ISDIR(info.st_mode) and info.st_mode&stat.S_ISVTX):
+                raise ControlError("Unsafe Server job state directory")
+    jobroot=runtime/"server-jobs"
+    try:info=jobroot.lstat()
+    except FileNotFoundError:pass
+    else:
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid!=0 or stat.S_IMODE(info.st_mode)!=0o700:
+            raise ControlError("Unsafe existing Server job state")
+    watchdog=ParentOwnerWatchdog(unit,parent_pid)
+    # A withdrawn/absent approval is valid but denies execution. Malformed
+    # or foreign records must not be accepted at startup.
+    _load_server_approval(base)
+    supervisor=JobSupervisor(str(jobroot))
+    try:
+        supervisor._assert_native_root()
+        supervisor.recover()
+        supervisor.attach_owner_watchdog(watchdog)
+        runtime=NativeServerRuntime(supervisor=supervisor,
+            profile_reader=lambda:_load_server_approval(base),policy_root=str(base))
+        return runtime,watchdog
+    except BaseException:
+        supervisor.detach()
+        raise
+
+
+def serve_control_socket(path: str, root: str | None = None, *, observe_native_source=False,
+                         native_owner_unit=None, native_owner_pid=None) -> None:
     # The Rust listener starts only after this authority creates its private
     # socket. Reject invalid retention before DB recovery or socket creation.
     ai_job_spool_retention_seconds()
@@ -354,7 +426,17 @@ def serve_control_socket(path: str, root: str | None = None, *, observe_native_s
             if info.st_uid!=os.geteuid() or stat.S_IMODE(info.st_mode)!=0o700:
                 raise SystemExit("native source observer requires owner-only socket directory")
             observer=NativeManagementSourceObserver(base)
-    bridge = bridge_module.MCPBridge(root=root, auto_agents=False)
+    runtime=watchdog=None
+    if native_owner_unit is not None or native_owner_pid is not None:
+        if not native_owner_unit or native_owner_pid is None:
+            raise ControlError("Incomplete Native Server owner")
+        runtime,watchdog=_native_server_runtime(root,native_owner_unit,native_owner_pid)
+        root=str(Path(root or "/").absolute())
+    try:
+        bridge = bridge_module.MCPBridge(root=root, auto_agents=False,native_server_runtime=runtime)
+    except BaseException:
+        if runtime is not None:runtime.close()
+        raise
 
     class Handler(socketserver.StreamRequestHandler):
         def handle(self):
@@ -372,6 +454,12 @@ def serve_control_socket(path: str, root: str | None = None, *, observe_native_s
                 self.request.settimeout(None)
                 if not isinstance(request, dict):
                     response = {"ok": False, "kind": "invalid_request"}
+                elif request.get("op")=="native_owner_sweep":
+                    # Private exact parent only, no public dispatch mapping.
+                    if watchdog is None or set(request)!={"op"} or peer_pid!=watchdog.pid:
+                        response={"ok":False,"kind":"invalid_request"}
+                    else:
+                        response={"ok":True,"proof":watchdog.proof(peer_pid)}
                 else:
                     selected_observer=_source_observer_for_peer(observer,peer_pid,request)
                     scope = getattr(bridge.plane, "request_scope", None)
@@ -419,9 +507,12 @@ def main(argv=None) -> int:
     parser.add_argument("--socket", required=True)
     parser.add_argument("--root")
     parser.add_argument("--observe-native-source",action="store_true")
+    parser.add_argument("--native-owner-unit")
+    parser.add_argument("--native-owner-pid",type=int)
     args = parser.parse_args(argv)
     try:
-        serve_control_socket(args.socket, args.root,observe_native_source=args.observe_native_source)
+        serve_control_socket(args.socket, args.root,observe_native_source=args.observe_native_source,
+            native_owner_unit=args.native_owner_unit,native_owner_pid=args.native_owner_pid)
     except ControlPlaneError as exc:
         raise SystemExit("configuration error: %s" % exc) from None
     return 0

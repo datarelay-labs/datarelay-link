@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpListener;
 mod control_transport;
+mod owner_watchdog;
 #[path = "../../drlink-mcp-runtime/src/file_ops.rs"]
 mod file_ops;
 mod file_worker;
@@ -1354,7 +1355,7 @@ async fn options_cors() -> Response {
     response
 }
 
-async fn run_control_adapter(socket: &PathBuf) -> Result<Child, String> {
+async fn run_control_adapter(socket: &PathBuf, owner: Option<&owner_watchdog::OwnerWatchdog>) -> Result<Child, String> {
     if socket.exists() {
         return Err(
             "control socket already exists; refusing to attach to an unknown authority".into(),
@@ -1376,6 +1377,11 @@ async fn run_control_adapter(socket: &PathBuf) -> Result<Child, String> {
     }
     if env::var("DRLINK_MCP_NATIVE_SOURCE_OBSERVER").as_deref() == Ok("1") {
         command.arg("--observe-native-source");
+    }
+    if let Some(owner) = owner {
+        command.arg("--native-owner-unit").arg(owner.unit())
+            .arg("--native-owner-pid").arg(std::process::id().to_string())
+            .env_remove("NOTIFY_SOCKET");
     }
     command
         .stdin(Stdio::null())
@@ -1432,7 +1438,14 @@ async fn run_server() {
         env::var("DRLINK_MCP_CONTROL_SOCKET")
             .unwrap_or_else(|_| "/run/drlink/mcp-control.sock".into()),
     );
-    let mut child = match run_control_adapter(&socket).await {
+    let mut owner = match owner_watchdog::OwnerWatchdog::from_environment() {
+        Ok(owner) => owner,
+        Err(error) => {
+            eprintln!("DRLink MCP owner configuration failed: {error}");
+            std::process::exit(1);
+        }
+    };
+    let mut child = match run_control_adapter(&socket, owner.as_ref()).await {
         Ok(child) => child,
         Err(error) => {
             eprintln!("DRLink MCP startup failed: {error}");
@@ -1464,8 +1477,27 @@ async fn run_server() {
         remove_owned_control_socket(&socket, socket_identity);
         std::process::exit(1);
     }
+    let listener = match bind_listener(&listen, port).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            eprintln!("DRLink MCP startup failed: {error}");
+            terminate_child(child).await;
+            remove_owned_control_socket(&socket, socket_identity);
+            std::process::exit(1);
+        }
+    };
+    let child_pid = child.id().unwrap_or(0);
+    if let Some(watchdog) = owner.as_mut() {
+        if let Err(error) = watchdog.activate(&bootstrap.control, child_pid).await {
+            eprintln!("DRLink MCP native owner startup failed: {error}");
+            terminate_child(child).await;
+            remove_owned_control_socket(&socket, socket_identity);
+            std::process::exit(1);
+        }
+    }
     let server_result = tokio::select! {
-        result = serve(&listen, port, socket.clone(), public_base) => result,
+        result = serve(listener, socket.clone(), public_base) => result,
+        result = owner_watchdog::maintain(owner, &bootstrap.control, child_pid) => result,
         status = child.wait() => Err(match status {
             Ok(status) => format!("local control adapter exited unexpectedly ({status})"),
             Err(_) => "local control adapter could not be monitored".to_string(),
@@ -1481,18 +1513,14 @@ async fn run_server() {
     remove_owned_control_socket(&socket, socket_identity);
 }
 
-async fn serve(
-    listen: &str,
-    port: u16,
-    socket: PathBuf,
-    public_base: String,
-) -> Result<(), String> {
+async fn bind_listener(listen: &str, port: u16) -> Result<TcpListener, String> {
     let address: SocketAddr = format!("{}:{}", listen, port)
         .parse()
         .map_err(|_| "invalid listen address".to_string())?;
-    let listener = TcpListener::bind(address)
-        .await
-        .map_err(|_| "cannot bind MCP listener".to_string())?;
+    TcpListener::bind(address).await.map_err(|_| "cannot bind MCP listener".to_string())
+}
+
+async fn serve(listener: TcpListener, socket: PathBuf, public_base: String) -> Result<(), String> {
     let state = AppState {
         control: ControlTransport::new(socket),
         public_base,

@@ -58,17 +58,21 @@ class SystemdOwnerWatchdog:
     can notify systemd. An unverified owner cannot admit a bound command.
     """
 
-    def __init__(self, unit=NATIVE_OWNER_UNIT):
+    def __init__(self, unit=NATIVE_OWNER_UNIT, *, parent_pid=None):
         if (not sys.platform.startswith("linux") or os.geteuid()!=0
                 or not re.fullmatch(r"[A-Za-z0-9_.@-]+\.service",unit)):
             raise JobError("configuration","Native owner systemd context unavailable")
         self.unit=unit
-        self.pid=os.getpid()
+        self.pid=os.getpid() if parent_pid is None else parent_pid
+        if parent_pid is not None and (type(parent_pid) is not int or parent_pid<=1 or parent_pid!=os.getppid()):
+            raise JobError("configuration","Native owner parent identity unavailable")
+        self.parent_owned=parent_pid is not None
         self.pid_start=_pid_start_token(self.pid)
         self.invocation=os.environ.get("INVOCATION_ID","")
         address=os.environ.get("NOTIFY_SOCKET","")
         if (not self.pid_start or not re.fullmatch("[0-9a-f]{32}",self.invocation)
-                or not address.startswith(("/","@")) or len(address.encode())>107
+                or (self.parent_owned and address)
+                or (not self.parent_owned and (not address.startswith(("/","@")) or len(address.encode())>107))
                 or os.environ.get("WATCHDOG_USEC")!=str(NATIVE_OWNER_WATCHDOG_SECONDS*1000000)
                 or os.environ.get("WATCHDOG_PID",str(self.pid))!=str(self.pid)):
             raise JobError("configuration","Native owner watchdog context invalid")
@@ -88,12 +92,15 @@ class SystemdOwnerWatchdog:
                     or fields.get("WatchdogUSec")!="6s" or fields.get("NotifyAccess")!="main"
                     or fields.get("Type")!="notify"
                     or fields.get("ActiveState") not in (("activating","active") if activating else ("active",))
+                    or (self.parent_owned and os.getppid()!=self.pid)
                     or _pid_start_token(self.pid)!=self.pid_start):
                 raise ValueError("owner identity or watchdog settings changed")
         except (OSError,ValueError,subprocess.SubprocessError) as exc:
             raise JobError("configuration","Native owner service identity not verified") from exc
 
     def _notify(self,message):
+        if self.parent_owned:
+            raise JobError("configuration","Only the native main process can notify systemd")
         with socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM) as sock:
             sock.settimeout(.2)
             sock.sendto(message,self.address)
@@ -128,6 +135,47 @@ class SystemdOwnerWatchdog:
             raise JobError("recovery_required","Native owner watchdog not current")
         self.verify()
         return {"unit":self.unit,"invocation":self.invocation,"pid":self.pid,"pid_start":self.pid_start}
+
+class ParentOwnerWatchdog(SystemdOwnerWatchdog):
+    """Control adapter proves completed sweeps; only its verified Rust parent
+    can send systemd READY/WATCHDOG. No independent heartbeat or shared token.
+    """
+    def __init__(self, unit, parent_pid):
+        super().__init__(unit,parent_pid=parent_pid)
+        self._proof=(0,0.0)
+
+    def activate(self):
+        self.verify(activating=True)
+        self.last=time.monotonic()
+        self.ready=True
+
+    def fresh(self):
+        sequence,completed=self._proof
+        return (self.ready and sequence>0 and os.getppid()==self.pid
+                and 0<=time.monotonic()-completed<NATIVE_OWNER_WATCHDOG_SECONDS
+                and _pid_start_token(self.pid)==self.pid_start)
+
+    def completed_sweep(self,started):
+        now=time.monotonic()
+        sequence,completed=self._proof
+        # Once expired, never revive a previously stalled owner. A new
+        # systemd invocation and recovery are required.
+        if (self.ready and os.getppid()==self.pid and
+                0<=now-(completed or self.last)<NATIVE_OWNER_WATCHDOG_SECONDS
+                and 0<=now-started<=NATIVE_OWNER_SWEEP_SECONDS and
+                _pid_start_token(self.pid)==self.pid_start):
+            self._proof=(sequence+1,now)
+
+    def proof(self,peer_pid):
+        if peer_pid!=self.pid or not self.fresh():
+            raise JobError("recovery_required","Native owner sweep not current")
+        sequence,completed=self._proof
+        age=time.monotonic()-completed
+        if not 0<=age<=NATIVE_OWNER_SWEEP_SECONDS:
+            raise JobError("recovery_required","Native owner sweep too old")
+        return {"sequence":sequence,"owner_pid":self.pid,"invocation":self.invocation,
+                "age_ms":int(age*1000)}
+
 
 _WRAPPER = ('/bin/sh -c "$1"; rc=$?; printf %s "$rc" > "$2.tmp" '
             '&& mv "$2.tmp" "$2"; exit "$rc"')

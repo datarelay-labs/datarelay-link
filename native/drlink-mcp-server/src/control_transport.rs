@@ -59,12 +59,19 @@ impl ControlTransport {
         // A caller that never reaches admission sends nothing.
         tokio::spawn(async move {
             let _permit = permit;
-            exchange(socket, request).await
+            exchange(socket, request, None).await
         }).await.map_err(|_| UNAVAILABLE.to_string())?
+    }
+    // Read-only watchdog evidence has a short independent deadline. It is
+    // never queued behind a public call or detached after timeout.
+    pub async fn owner_sweep(&self, child_pid: u32) -> Result<Value, String> {
+        timeout(Duration::from_millis(900), exchange(self.socket.clone(),
+            serde_json::json!({"op":"native_owner_sweep"}), Some(child_pid)))
+            .await.map_err(|_| UNAVAILABLE.to_string())?
     }
 }
 
-async fn exchange(socket: PathBuf, request: Value) -> Result<Value, String> {
+async fn exchange(socket: PathBuf, request: Value, expected_pid: Option<u32>) -> Result<Value, String> {
     let mut bytes = serde_json::to_vec(&request)
         .map_err(|_| "invalid control request".to_string())?;
     // The newline is included in the existing adapter MAX_FRAME limit.
@@ -75,6 +82,12 @@ async fn exchange(socket: PathBuf, request: Value) -> Result<Value, String> {
     let mut stream = timeout(Duration::from_secs(5), UnixStream::connect(socket))
         .await.map_err(|_| UNAVAILABLE.to_string())?
         .map_err(|_| UNAVAILABLE.to_string())?;
+    if let Some(pid) = expected_pid {
+        let peer = stream.peer_cred().map_err(|_| UNAVAILABLE.to_string())?;
+        if peer.uid() != 0 || peer.pid().map(|p| p as u32) != Some(pid) {
+            return Err("native owner control peer changed".to_string());
+        }
+    }
     timeout(Duration::from_secs(5), async {
         stream.write_all(&bytes).await?;
         stream.shutdown().await

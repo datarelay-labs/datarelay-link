@@ -52,6 +52,131 @@ class CimdMetadataHandler(BaseHTTPRequestHandler):
 
 
 class RustNativeMcpE2E(unittest.TestCase):
+    @unittest.skipUnless(sys.platform.startswith("linux") and os.geteuid()==0,
+                         "native Server owner fixture requires Linux root")
+    def test_uei_native_server_parent_watchdog(self):
+        import signal,uuid
+        import drlink_mcp_full_control as full
+        if not Path("/run/systemd/system").is_dir():
+            self.skipTest("systemd unavailable")
+        binary=Path(os.environ.get("DRLINK_MCP_SERVER_BINARY",
+            str(ROOT/"native/drlink-mcp-server/target/release/drlink-mcp-server")))
+        self.assertTrue(binary.is_file())
+        users=[u for u in pwd.getpwall() if 1000<=u.pw_uid<60000 and Path(u.pw_dir).is_dir()]
+        if not users:self.skipTest("nonroot account unavailable")
+        user=next((u for u in users if u.pw_name=="aella"),users[0])
+        with tempfile.TemporaryDirectory(prefix="uei-rust-owner-") as directory:
+            root=Path(directory);root.chmod(0o711)
+            work=root/"workspace";work.mkdir();os.chown(work,user.pw_uid,user.pw_gid)
+            config=root/"etc/drlink/config.json";config.parent.mkdir(parents=True)
+            (root/"var/lib/drlink").mkdir(parents=True)
+            profile=full.approve_execution_profile(user.pw_name,{user.pw_name:{
+                "administrative":False,"roots":[str(work)],"cwd":str(work)}})
+            record={"machine_id":Path("/etc/machine-id").read_text().strip(),"profile":profile}
+            config.write_text(json.dumps({"server_execution_identity":record}))
+            config.chmod(0o600)
+            plane=ControlPlane(str(root))
+            try:
+                identity="uei-rust-owner"
+                plane.set_ai_principal(identity,enabled=True)
+                bearer=plane.rotate_ai_credential(identity)["token"]
+                v24.set_permission_object(plane,"owner-ops",permissions=["host-info","command-exec"],
+                    oneshot=True)
+                v24.set_ai_access_rule(plane,"owner-self",mode="whitelist",source=identity,
+                    destination="server:self",permission="owner-ops",paths=[str(work)+"/**"],
+                    enabled=True,oneshot=True)
+                plane.conn.execute("UPDATE ai_policy_rules SET execution_json=?,row_version=row_version+1 WHERE name=?",
+                    (json.dumps({"mode":"host-default"}),"owner-self"))
+                plane.conn.commit()
+            finally:plane.close()
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1",0));port=probe.getsockname()[1]
+            control=root/"control.sock"
+            unit="drlink-uei-rust-owner-"+uuid.uuid4().hex+".service"
+            env={"DRLINK_MCP_NATIVE_OWNER_UNIT":unit,"DRLINK_MCP_ROOT":str(root),
+                "DRLINK_MCP_CONTROL_SOCKET":str(control),"DRLINK_MCP_CONTROL_PROGRAM":str(ROOT/"lib/drlink_mcp_control.py"),
+                "DRLINK_MCP_PORT":str(port),"DRLINK_MCP_LISTEN":"127.0.0.1",
+                "DRLINK_MCP_NATIVE_PUBLIC_URL":"https://uei-owner.example.invalid/mcp",
+                "DRLINK_MCP_SERVER_SELF_ENABLED":"1","DRLINK_MCP_SERVER_LOCAL_EXEC_ENABLED":"1",
+                "DRLINK_MCP_SERVER_FULL_CONTROL_ENABLED":"1","DRLINK_MCP_SERVER_ADMIN_ENABLED":"0"}
+            def observe(unit):
+                result=subprocess.run(["/usr/bin/systemctl","show",unit,"--no-pager",
+                    "-p","MainPID,ActiveState,Result,ControlGroup,BindsTo,InvocationID"],
+                    check=True,capture_output=True,text=True,timeout=3)
+                return dict(line.split("=",1) for line in result.stdout.splitlines() if "=" in line)
+            def wait_until(predicate,seconds,detail):
+                end=time.monotonic()+seconds
+                while time.monotonic()<end:
+                    if predicate():return
+                    time.sleep(.05)
+                self.fail(detail)
+            def call(name,args):
+                body={"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+                    "name":name,"arguments":args,"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities":{}}}}
+                req=urllib.request.Request("http://127.0.0.1:%d/mcp"%port,
+                    data=json.dumps(body).encode(),headers={"Content-Type":"application/json",
+                    "Authorization":"Bearer "+bearer,"MCP-Protocol-Version":"2026-07-28",
+                    "Mcp-Method":"tools/call","Mcp-Name":name},method="POST")
+                with urllib.request.urlopen(req,timeout=5) as response:
+                    result=json.load(response)["result"]
+                self.assertFalse(result.get("isError"),result)
+                return result["structuredContent"]
+            def alive(pid):
+                try:return Path("/proc/%d/stat"%pid).read_text().rsplit(")",1)[1].split()[0] not in ("Z","X")
+                except FileNotFoundError:return False
+            child_unit=None
+            try:
+                subprocess.run(["/usr/bin/systemd-run","--quiet","--no-block","--unit="+unit,
+                    "--property=Type=notify","--property=NotifyAccess=main","--property=WatchdogSec=6s",
+                    "--property=TimeoutStartSec=30s","--property=TimeoutStopSec=2s",
+                    "--property=NoNewPrivileges=true","--property=LimitCORE=0","--property=Restart=no",
+                    *["--setenv="+k+"="+v for k,v in env.items()],str(binary)],
+                    check=True,capture_output=True,timeout=5)
+                wait_until(lambda:observe(unit)["ActiveState"]=="active",12,"Rust owner startup failed: "+unit)
+                owner=observe(unit);parent=int(owner["MainPID"])
+                ctx=call("get_server",{})["execution_context"]
+                self.assertEqual(ctx["default_account"],user.pw_name)
+                # Same UID but wrong PID cannot request a sweep proof.
+                with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as sock:
+                    sock.settimeout(2);sock.connect(str(control))
+                    sock.sendall(b'{"op":"native_owner_sweep"}\n')
+                    self.assertFalse(json.loads(sock.makefile("rb").readline())["ok"])
+                import shlex
+                workload="import os,time; p=os.fork(); os.setsid() if p==0 else None; open('pid-'+str(os.getpid()),'w').write(str(os.getpid())); time.sleep(30)"
+                job=call("server_exec",{"cwd":str(work),"command":"python3 -c "+shlex.quote(workload),
+                    "wait_ms":0,"timeout_seconds":40})["job_id"]
+                wait_until(lambda:len(list(work.glob("pid-*")))==2,6,"native descendants did not start")
+                pids=[int(p.read_text()) for p in work.glob("pid-*")]
+                meta=json.loads((root/"var/lib/drlink/server-jobs"/job/"meta.json").read_text())
+                child_unit="drlink-uei-job-"+meta["native"]["nonce"]+".service"
+                self.assertEqual(meta["native"]["owner_binding"]["pid"],parent)
+                self.assertIn(unit,observe(child_unit)["BindsTo"].split())
+                self.assertNotEqual(os.getsid(pids[0]),os.getsid(pids[1]))
+                # A healthy parent must survive more than one watchdog interval.
+                time.sleep(7)
+                self.assertEqual(observe(unit)["InvocationID"],owner["InvocationID"])
+                self.assertTrue(all(alive(pid) for pid in pids))
+                # Freeze only this isolated control child, not any installed service.
+                children=Path("/proc/%d/task/%d/children"%(parent,parent)).read_text().split()
+                # Tokio may spawn the child from a worker thread.
+                if not children:
+                    children=[pid for task in Path("/proc/%d/task"%parent).iterdir()
+                        for pid in (task/"children").read_text().split()]
+                adapter=[int(pid) for pid in set(children)
+                    if b"drlink_mcp_control.py" in Path("/proc/%s/cmdline"%pid).read_bytes()]
+                self.assertEqual(len(adapter),1)
+                start=time.monotonic();os.kill(adapter[0],signal.SIGSTOP)
+                wait_until(lambda:all(not alive(pid) for pid in pids),10,"detached descendants survived owner stall")
+                wait_until(lambda:observe(unit)["ActiveState"]!="active",4,"Rust owner remained active")
+                self.assertLess(time.monotonic()-start,12)
+                print("UEI actual Rust MCP owner: verified parent, live HTTP job, child stall containment %.3fs"%(time.monotonic()-start),flush=True)
+            finally:
+                for name in (child_unit,unit):
+                    if name:
+                        subprocess.run(["/usr/bin/systemctl","stop",name],capture_output=True,timeout=8)
+                        subprocess.run(["/usr/bin/systemctl","reset-failed",name],capture_output=True,timeout=5)
+
     def test_invalid_retention_rejects_native_listener_startup(self):
         binary = Path(os.environ.get(
             "DRLINK_MCP_SERVER_BINARY",
