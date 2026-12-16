@@ -803,9 +803,9 @@ class PrivateWebRelaySupervisor:
         self._draining_ingress=None
         self._direct_ingress={}
 
-    def _authority_current(self,lane,*,preparation=False):
+    def _authority_current(self,lane,*,preparation=False,draining=False):
         import frp_frontend as frontend
-        if lane.get("preparation_only",False)!=preparation:
+        if preparation and draining or lane.get("preparation_only",False)!=preparation:
             return False
         if lane["stopping"].is_set() or lane["fence"].retired:
             return False
@@ -820,7 +820,8 @@ class PrivateWebRelaySupervisor:
             plane,error,_=self._cache.open_isolated()
             if error is not None or plane is None or Path(plane.root or "/").resolve()!=Path(self._plane.root).resolve():
                 return False
-            verify=frontend.web_relay_preparation_current if preparation else frontend.web_relay_lease_current
+            verify=(frontend.web_relay_preparation_current if preparation else
+                    frontend.web_relay_draining_current if draining else frontend.web_relay_lease_current)
             return verify(plane,self._allocator,lane["lease"])
         except Exception:
             return False
@@ -831,7 +832,8 @@ class PrivateWebRelaySupervisor:
     def _control_authority_current(self,lane):
         if lane.get("preparation_only",False):
             return self._authority_current(lane,preparation=True)
-        return self._authority_current(lane)
+        return (self._authority_current(lane)
+                or lane.get("draining_only",False) and self._authority_current(lane,draining=True))
 
     def _inventory(self,lane):
         import frp_frontend as frontend
@@ -1319,7 +1321,8 @@ class PrivateWebRelaySupervisor:
                     or self._installed_observer is None
                     or Path(self._plane.root or "/").resolve()!=Path("/")
                     or self._lanes.get(lease["lease_id"]) is not lane
-                    or lane.get("preparation_only",False) or "replacement" in lease
+                    or lane.get("preparation_only",False) or lane.get("draining_only",False)
+                    or "replacement" in lease and "promotion_commit" not in lease
                     or type(peer) is not frontend.NativeWebIngressFrontendPeer
                     or type(peer.generation) is not tls.NativeInstalledRelayFrontendGeneration
                     or not peer.installed_resources.transferred
@@ -1424,7 +1427,12 @@ class PrivateWebRelaySupervisor:
                 return {"state":"DENIED","activation":"NOT_ACTIVE"}
             def authorized():
                 if not self._authority_current(lane):
-                    return False
+                    # Only a socket already pinned by the canonical
+                    # callback may use the predecessor's drain authority.
+                    if not (web and scheduler.draining()
+                            and lane.get("draining_only",False)
+                            and self._authority_current(lane,draining=True)):
+                        return False
                 if web:
                     try:
                         if (getattr(self,"_ingress",None) is scheduler and not scheduler.draining()
@@ -2410,26 +2418,30 @@ class SharedRelayFrontendOwner:
                         _LOG.warning("replacement material cleanup incomplete; ports quarantined")
                 raise
 
-    def _replacement_native_ready(self,current):
-        """Check the candidate child, not an Agent claim or public traffic."""
+    def _replacement_native_child_ready(self,current):
+        """Exact live candidate Login and listeners, never a public grant."""
         import frp_frontend as frontend
         supervisor=self.supervisor
         lane=supervisor._lanes[current["lease_id"]]
         routes=current["scope"]["routes"]
         ports=[r["relay_port"] for r in routes.values()]
-        scheduler=supervisor._ingress
         def exact():
             return (supervisor._lanes.get(current["lease_id"]) is lane
                     and frontend._web_relay_runtime_same(lane["lease"],current)
                     and lane.get("preparation_only",False)
                     and supervisor._control_authority_current(lane)
-                    and supervisor._ingress is scheduler and scheduler.current()
-                    and not scheduler.owns_lease(current["lease_id"])
                     and lane["fence"].online_control_current(supervisor._inventory(lane))
                     and lane["peer"].listening_ports_current(ports))
-        # Same owned child before and after native observation. Do not
-        # rerun the expensive SNI/management proof for every private port.
         return bool(routes) and exact() and exact()
+
+    def _replacement_native_ready(self,current):
+        """Readiness while the predecessor remains the active scheduler."""
+        supervisor=self.supervisor
+        scheduler=supervisor._ingress
+        def exact():
+            return (supervisor._ingress is scheduler and scheduler.current()
+                    and not scheduler.owns_lease(current["lease_id"]))
+        return exact() and self._replacement_native_child_ready(current) and exact()
 
     def verified_web_replacement_ready(self,lease):
         """Candidate Login + exact FRPS proxy listeners; no serving switch."""
@@ -2674,7 +2686,8 @@ class SharedRelayFrontendOwner:
                         except (ValueError,OSError):
                             _LOG.warning("unpublished relay candidate teardown incomplete; ports quarantined")
                     continue
-                if not self.supervisor._authority_current(lane):
+                if not (self.supervisor._control_authority_current(lane)
+                        if lane.get("draining_only",False) else self.supervisor._authority_current(lane)):
                     stale.append(lease_id)
             stage=self._web_stage
             scheduler=getattr(self.supervisor,"_ingress",None)
@@ -3149,6 +3162,13 @@ class SharedRelayFrontendOwner:
 
     def apply_staged_web_successor(self):
         """Internal same-scope rollover, no new public management operation."""
+        return self._apply_staged_web_successor(promotion=False)
+
+    def apply_staged_web_serving_promotion(self):
+        """Internal paired promotion; not an installed dispatch operation."""
+        return self._apply_staged_web_successor(promotion=True)
+
+    def _apply_staged_web_successor(self,*,promotion):
         import drlink_mcp_tls as tls
         supervisor=self.supervisor
         with supervisor._lock:
@@ -3161,7 +3181,7 @@ class SharedRelayFrontendOwner:
                     or prior.peer is not old["peer"] or prior.direct or not prior.current()
                     or stage.get("probe") is None):
                 raise ValueError("shared Web successor unavailable")
-            if "promotion_lease_id" in stage:
+            if ("promotion_lease_id" in stage)!=promotion:
                 raise ValueError("serving promotion requires paired journal and ledger commit")
             resources=stage["resources"]
             from copy import deepcopy
@@ -3171,6 +3191,37 @@ class SharedRelayFrontendOwner:
             import frp_frontend as frontend
             if not frontend.web_relay_control_successor_reviews(previous,candidate):
                 raise ValueError("shared Web successor control review changed")
+            promotion_options={}
+            if promotion:
+                new_lane=supervisor._lanes.get(stage["promotion_lease_id"])
+                if new_lane is None:
+                    raise ValueError("serving promotion candidate unavailable")
+                new_lease=new_lane["lease"]
+                old_lane=supervisor._lanes.get(new_lease.get("replacement",{}).get("predecessor_lease_id"))
+                if (old_lane is None or not new_lane.get("preparation_only",False)
+                        or "promotion_commit" in new_lease
+                        or stage.get("promotion_intent") is None
+                        or new_lease.get("promotion_intent")!=stage["promotion_intent"]
+                        or not prior.lease_admission_current(old_lane["lease"]["lease_id"])
+                        or prior.owns_lease(new_lease["lease_id"])
+                        or not supervisor._authority_current(old_lane)
+                        or not self._replacement_native_child_ready(new_lease)):
+                    raise ValueError("serving promotion pair changed")
+                old_lease=old_lane["lease"]
+                def commit():
+                    if (supervisor._draining_ingress is not prior or not prior.draining()
+                            or not supervisor._authority_current(old_lane)
+                            or not self._replacement_native_child_ready(new_lease)):
+                        return False
+                    # Mark the old lane before SQLite commit so a concurrent
+                    # already-pinned socket can switch to drain-only checks.
+                    old_lane["draining_only"]=True
+                    updated=frontend.commit_web_relay_promotion(supervisor._plane,supervisor._allocator,
+                        old_lease,new_lease,generation=self.generation,peer=stage["peer"])
+                    new_lane["lease"]=updated
+                    new_lane["preparation_only"]=False
+                    return True
+                promotion_options=dict(promotion_pair=(old_lease,new_lease),commit_promotion=commit)
             def control_review():
                 if preparation is None:
                     return supervisor.shared_control_reviews()
@@ -3191,7 +3242,7 @@ class SharedRelayFrontendOwner:
                     reload_exact=self.generation.reload_exact,verify_exact=self.generation.verify_exact,
                     reviewed_web_ingress=review(),web_review_current=review,web_resources=resources,
                     predecessor_resources=old["resources"],successor_probe=stage["probe"],
-                    fence_predecessor=fence)
+                    fence_predecessor=fence,**promotion_options)
                 if (result["config_sha256"]!=stage["candidate_sha256"]
                         or supervisor._draining_ingress is not prior or not prior.draining()):
                     raise ValueError("shared Web successor receipt mismatch")
@@ -3267,12 +3318,21 @@ class SharedRelayFrontendOwner:
                 current=self._current_web_control_reviews()
                 if tls._relay_frontend_review_digest(current)!=tls._relay_frontend_review_digest(self.reviews):
                     raise ValueError("shared web lease review changed")
-                review=tls._web_frontend_review(web,current)
+                options={}
+                if "promotion_lease_id" in stage:
+                    new=self.supervisor._lanes[stage["promotion_lease_id"]]["lease"]
+                    old=self.supervisor._lanes[new["replacement"]["predecessor_lease_id"]]["lease"]
+                    if ("promotion_commit" not in new or new.get("promotion_intent")!=stage.get("promotion_intent")
+                            or not self.supervisor._authority_current(self.supervisor._lanes[new["lease_id"]])):
+                        raise ValueError("shared Web serving promotion authority changed")
+                    options["promotion_pair"]=(old,new)
+                review=tls._web_frontend_review(web,current,**options)
                 record=tls._read_private_relay_frontend_journal(self.generation.base)
                 raw=self.generation.path.read_bytes()
                 if (record is None or record["schema_version"]!=3
                         or record["resource_phase"]!="ACTIVE"
                         or record["current_web_review"]!=review
+                        or record.get("promotion_intent")!=stage.get("promotion_intent")
                         or record["candidate_sha256"]!=self.sha256
                         or record["candidate"]!=raw
                         or not self.generation.verify_exact(tls._expected_relay_generation(raw,current,review))):

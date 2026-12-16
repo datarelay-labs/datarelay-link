@@ -1354,13 +1354,8 @@ def project_web_relay_promotion_bindings(bindings,predecessor,candidate):
     return deepcopy({**bindings,**new})
 
 
-def _validate_web_relay_promotion_intent(intent,prior,candidate):
-    """Validate a durable transition intent, not a serving or admission grant.
-
-    The candidate retains its immutable signed replacement link and stays
-    preparation-only until a separately verified frontend/scheduler commit.
-    Retired pairs retain the intent for recovery until exact lease release.
-    """
+def _validate_web_relay_promotion_intent_shape(intent):
+    """Non-secret intent identity shared by ledger and frontend journal."""
     hex32={'transaction_id','predecessor_claim_id','candidate_claim_id'}
     hex64={'prior_sha256','candidate_sha256','previous_web_digest',
            'current_web_digest','predecessor_material_digest','candidate_material_digest'}
@@ -1371,8 +1366,15 @@ def _validate_web_relay_promotion_intent(intent,prior,candidate):
             or any(not isinstance(intent[k],str) or not re.fullmatch(r'[0-9a-f]{64}',intent[k])
                    for k in hex64)
             or intent['prior_sha256']==intent['candidate_sha256']
-            or intent['previous_web_digest']==intent['current_web_digest']
-            or 'runtime_claim' not in prior or 'runtime_claim' not in candidate
+            or intent['previous_web_digest']==intent['current_web_digest']):
+        raise ValueError('invalid durable relay promotion intent')
+    return intent
+
+
+def _validate_web_relay_promotion_intent(intent,prior,candidate):
+    """Validate exact immutable pair identity; not an admission grant."""
+    _validate_web_relay_promotion_intent_shape(intent)
+    if ('runtime_claim' not in prior or 'runtime_claim' not in candidate
             or intent['predecessor_claim_id']!=prior['runtime_claim']['claim_id']
             or intent['candidate_claim_id']!=candidate['runtime_claim']['claim_id']
             or intent['predecessor_material_digest']!=_web_ingress_digest(prior['material_receipt'])
@@ -1443,14 +1445,111 @@ def record_web_relay_promotion_intent(plane,allocator,predecessor,candidate,*,
                              'Recorded exact candidate promotion intent; not active',writer)
 
 
+def _validate_web_relay_promotion_commit(receipt,intent):
+    if (not isinstance(receipt,dict) or set(receipt)!={
+            'schema_version','intent_digest','boot_id','workers'}
+            or type(receipt['schema_version']) is not int or receipt['schema_version']!=1
+            or receipt['intent_digest']!=_web_ingress_digest(intent)
+            or not isinstance(receipt['boot_id'],str)
+            or not re.fullmatch(r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}',receipt['boot_id'])
+            or receipt['boot_id']=='00000000-0000-0000-0000-000000000000'
+            or not isinstance(receipt['workers'],list) or not 1<=len(receipt['workers'])<=256
+            or any(not isinstance(w,list) or len(w)!=2 or type(w[0]) is not int or w[0]<=1
+                   or not isinstance(w[1],str) or not re.fullmatch(r'[0-9]+',w[1])
+                   for w in receipt['workers'])
+            or receipt['workers']!=sorted(receipt['workers'])
+            or len({w[0] for w in receipt['workers']})!=len(receipt['workers'])):
+        raise ValueError('invalid durable relay promotion commit')
+    return receipt
+
+
+def commit_web_relay_promotion(plane,allocator,predecessor,candidate,*,generation,peer):
+    """Commit exactly one serving selection after the ACTIVE native proof.
+
+    Caller owns the existing supervisor and frontend lifecycle transaction.
+    No scheduler or listener is transferred here. On uncertainty the caller
+    must fence both generations; cold recovery never replays a commit.
+    """
+    from pathlib import Path
+    import drlink_mcp_tls as tls
+    import drlink_mgmt_sync as mgmt
+    if (plane.conn.in_transaction
+            or type(generation) not in (tls.NativeRelayFrontendGeneration,
+                                        tls.NativeInstalledRelayFrontendGeneration)
+            or generation.base!=Path(plane.root or '/').resolve()
+            or peer is None or peer.generation is not generation
+            or generation.base==Path('/') and (
+                type(generation) is not tls.NativeInstalledRelayFrontendGeneration
+                or type(peer) is not NativeWebIngressFrontendPeer)):
+        raise ValueError('relay promotion requires native generation owner')
+    intent=_validate_web_relay_promotion_intent(candidate.get('promotion_intent'),predecessor,candidate)
+    if 'promotion_commit' in candidate:
+        raise ValueError('relay promotion already committed')
+    def proof():
+        record=tls._read_private_relay_frontend_journal(generation.base)
+        workers=generation._admission_workers()
+        if (record is None or record.get('resource_phase')!='ACTIVE'
+                or record.get('promotion_intent')!=intent
+                or record['candidate_sha256']!=intent['candidate_sha256']
+                or generation.path.read_bytes()!=record['candidate']
+                or not workers or generation.reload_pending
+                or generation.verified_generation!=(intent['candidate_sha256'],frozenset(workers))
+                or generation.verified_web_review!=record['current_web_review']
+                or generation.verified_web_peer is not peer or peer.digest!=intent['candidate_sha256']
+                or not generation._master_current() or not peer.current()):
+            raise ValueError('relay promotion native generation proof unavailable')
+        before,after,_=tls._validate_web_promotion_journal(record)
+        if (tls._web_promotion_review_digests(before,after,predecessor,candidate)!=(
+                intent['previous_web_digest'],intent['current_web_digest'])
+                or any(r['material_receipt']['control_review'] not in record['promotion_controls']
+                       for r in (predecessor,candidate))
+                or {tuple(w) for w in record['worker_predecessor']['workers']}&workers):
+            raise ValueError('relay promotion exact cohort changed')
+        return record,{'schema_version':1,'intent_digest':_web_ingress_digest(intent),
+                       'boot_id':tls._native_boot_id(),'workers':[list(w) for w in sorted(workers)]}
+    observed,receipt=proof()
+    _validate_web_relay_promotion_commit(receipt,intent)
+    with allocator.registry_lock():
+        state=allocator.load_registry()
+        def writer():
+            records,_=_web_relay_leases_locked(plane)
+            prior=records.get(predecessor['lease_id'])
+            current=records.get(candidate['lease_id'])
+            if (not _web_relay_runtime_same(prior,predecessor) or current!=candidate
+                    or _web_relay_role(records,prior)!='SERVING'
+                    or _web_relay_role(records,current)!='PREPARING'):
+                raise ValueError('relay promotion pair changed before commit')
+            scope=current['scope']
+            owner=scope['owner_id']
+            auth=mgmt.MgmtAuthContext(owner,state['clients'][owner],'',0,allocator=allocator)
+            _review_current_web_relay_scope_locked(plane,auth,prior,state)
+            _review_current_web_relay_scope_locked(plane,auth,current,state,preparation=True)
+            if proof()!=(observed,receipt):
+                raise ValueError('relay promotion proof changed before commit')
+            updated={**current,'promotion_commit':receipt}
+            _web_relay_store_lease(plane,updated)
+            return updated
+        return plane.operate('web-relay-promotion-commit',
+            'Committed exact serving lease selection; predecessor drain only',writer)
+
+
+def _web_relay_role(records,lease):
+    if 'replacement' in lease:
+        return 'SERVING' if 'promotion_commit' in lease else 'PREPARING'
+    if any(r.get('replacement',{}).get('predecessor_lease_id')==lease['lease_id']
+           and 'promotion_commit' in r for r in records.values()):
+        return 'DRAINING'
+    return 'SERVING'
+
+
 def _web_relay_owner_records(records,owner):
     return [r for r in records.values() if r['scope']['owner_id']==owner]
 
 
 def _web_relay_retained_owner(records,owner):
-    """Legacy review never chooses a staged successor as the serving lease."""
+    """Never choose a preparation-only successor; retain exact serving identity."""
     owned=_web_relay_owner_records(records,owner)
-    return next((r for r in owned if 'replacement' not in r),None)
+    return next((r for r in owned if _web_relay_role(records,r)=='SERVING'),None)
 
 
 def _web_relay_leases_locked(plane):
@@ -1462,7 +1561,7 @@ def _web_relay_leases_locked(plane):
                                   (_WEB_RELAY_LEASE_PREFIX+'*',)):
         lease=json.loads(row['value'],object_pairs_hook=_unique_json)
         fields={'schema_version','lease_id','phase','scope','created_at','expires_at'}
-        if (not isinstance(lease,dict) or set(lease)-{'material_receipt','runtime_claim','direct_ingress','retirement_receipt','renew_until','replacement','promotion_intent'}!=fields
+        if (not isinstance(lease,dict) or set(lease)-{'material_receipt','runtime_claim','direct_ingress','retirement_receipt','renew_until','replacement','promotion_intent','promotion_commit'}!=fields
                 or type(lease['schema_version']) is not int or lease['schema_version']!=1
                 or not isinstance(lease['lease_id'],str)
                 or not re.fullmatch(r'[0-9a-f]{32}',lease['lease_id'])
@@ -1519,6 +1618,10 @@ def _web_relay_leases_locked(plane):
                 raise ValueError('invalid durable relay retirement receipt')
         if 'promotion_intent' in lease and 'replacement' not in lease:
             raise ValueError('relay promotion intent requires a replacement candidate')
+        if 'promotion_commit' in lease:
+            if 'promotion_intent' not in lease:
+                raise ValueError('relay promotion commit requires exact intent')
+            _validate_web_relay_promotion_commit(lease['promotion_commit'],lease['promotion_intent'])
         scope=lease['scope']
         ports=_web_relay_lease_ports(lease)
         owner=scope.get('owner_id')
@@ -2035,7 +2138,7 @@ def assert_current_public_web_admission(plane,binding,lease):
     records,_=_web_relay_leases_locked(plane)
     current=records.get(lease.get('lease_id'))
     if (not _web_relay_runtime_same(current,lease) or current['phase']!='RESERVED'
-            or 'replacement' in current or 'runtime_claim' not in current
+            or _web_relay_role(records,current)!='SERVING' or 'runtime_claim' not in current
             or 'control_review' not in current.get('material_receipt',{})
             or not current['created_at']<=int(time.time())<web_relay_operational_deadline(current)):
         raise ValueError('verified Web lease is not current')
@@ -2057,7 +2160,7 @@ def assert_current_public_web_admission(plane,binding,lease):
     return True
 
 
-def _web_relay_authority_current(plane,allocator,lease,*,preparation=False):
+def _web_relay_authority_current(plane,allocator,lease,*,preparation=False,draining=False):
     """Current-authority callback, false on expiry, revoke or changed route."""
     import time
     import drlink_mgmt_sync as mgmt
@@ -2076,7 +2179,8 @@ def _web_relay_authority_current(plane,allocator,lease,*,preparation=False):
                 scope=current['scope']
                 client=state['clients'][scope['owner_id']]
                 auth=mgmt.MgmtAuthContext(scope['owner_id'],client,'',0,allocator=allocator)
-                _review_current_web_relay_scope_locked(plane,auth,current,state,preparation=preparation)
+                _review_current_web_relay_scope_locked(plane,auth,current,state,
+                    preparation=preparation,draining=draining)
                 return True
             finally:
                 plane.conn.execute('ROLLBACK')
@@ -2091,6 +2195,11 @@ def web_relay_lease_current(plane,allocator,lease):
 def web_relay_preparation_current(plane,allocator,lease):
     """Control/child preparation only; public authority always rejects this pair."""
     return _web_relay_authority_current(plane,allocator,lease,preparation=True)
+
+
+def web_relay_draining_current(plane,allocator,lease):
+    """Predecessor runtime only; never authorizes a new callback/admission."""
+    return _web_relay_authority_current(plane,allocator,lease,draining=True)
 
 
 def claim_web_relay_runtime(plane,allocator,lease,*,preparation_predecessor=None):
@@ -2546,6 +2655,13 @@ def release_retired_web_relay_lease(plane,allocator,lease,*,supervisor_absence):
             if not all(_web_relay_port_unoccupied(p) for p in _web_relay_lease_ports(current)):
                 raise ValueError('retired relay ports remain occupied')
             if 'replacement' in current:
+                if 'promotion_commit' in current:
+                    # Until independent old-control retirement is implemented,
+                    # never remove a committed successor and thereby restore
+                    # predecessor admission. Whole-pair quarantine is safe.
+                    prior=records.get(current['replacement']['predecessor_lease_id'])
+                    if prior is None or prior['phase']!='RETIRING':
+                        raise ValueError('promoted relay pair requires predecessor quarantine')
                 # Closing a never-activated candidate consumes its attempt
                 # permanently while retaining the predecessor anchor.
                 head=_managed_relay_head(plane,current['scope']['owner_id'],
@@ -2947,15 +3063,22 @@ def validate_web_relay_agent_material(key,response,*,owner_id,lease_id,server_ep
 _WEB_RELAY_MATERIAL_PATH = '/v1/web-relay/material'
 
 
-def _review_current_web_relay_scope_locked(plane,auth,lease,state,*,preparation=False):
+def _review_current_web_relay_scope_locked(plane,auth,lease,state,*,preparation=False,draining=False):
     import time
     scope=lease['scope']
-    if (lease['phase']!='RESERVED' or ('replacement' in lease)!=preparation
+    records,_=_web_relay_leases_locked(plane)
+    expected='PREPARING' if preparation else 'DRAINING' if draining else 'SERVING'
+    if (preparation and draining or lease['phase']!='RESERVED'
+            or records.get(lease['lease_id'])!=lease or _web_relay_role(records,lease)!=expected
             or scope['owner_id']!=auth.machine_id
             or not lease['created_at']<=int(time.time())<web_relay_operational_deadline(lease)):
         raise ValueError('relay lease is not current')
+    if draining:
+        current=_web_relay_retained_owner(records,scope['owner_id'])
+        if (current is None or current['phase']!='RESERVED'
+                or not current['created_at']<=int(time.time())<web_relay_operational_deadline(current)):
+            raise ValueError('relay drain successor is not current')
     if preparation:
-        records,_=_web_relay_leases_locked(plane)
         link=lease['replacement']
         prior=records.get(link['predecessor_lease_id'])
         if records.get(lease['lease_id'])!=lease or not _web_relay_predecessor_matches(prior,link):
@@ -4798,6 +4921,7 @@ def read_private_native_relay_inventory(scope,peer,*,inventory_password):
     """
     import base64
     import http.client
+    import time
     _validate_web_relay_scope(scope)
     if not isinstance(peer,LinuxRelayProcessPeer):
         raise ValueError('native inventory requires supervised process identity')
@@ -4808,14 +4932,25 @@ def read_private_native_relay_inventory(scope,peer,*,inventory_password):
     try:
         conn.connect()
         conn.auto_open=0
-        if not peer.owns(conn.sock,peer_port=port):
+        # TCP connect may finish before the supervised child accepts.
+        # Observe only this already-connected socket, without sending
+        # credentials or reconnecting while ownership is unconfirmed.
+        connected=conn.sock
+        deadline=time.monotonic()+0.5
+        while not peer.owns(connected,peer_port=port):
+            if (conn.sock is not connected or not peer._current()
+                    or time.monotonic()>=deadline):
+                raise ValueError('native inventory process identity mismatch')
+            time.sleep(0.01)
+        if conn.sock is not connected:
             raise ValueError('native inventory process identity mismatch')
         authorization='Basic '+base64.b64encode(
             ('drlink-relay:'+inventory_password).encode('ascii')).decode('ascii')
         conn.request('GET','/api/clients',headers={'Authorization':authorization,
             'Accept':'application/json','Connection':'keep-alive'})
         response=conn.getresponse()
-        if response.status!=200 or conn.sock is None or not peer.owns(conn.sock,peer_port=port):
+        if (response.status!=200 or conn.sock is not connected
+                or not peer.owns(connected,peer_port=port)):
             raise ValueError('native inventory response is not authenticated')
         raw=response.read(1024*1024+1)
         if len(raw)>1024*1024:

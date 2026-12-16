@@ -839,6 +839,12 @@ class HsiServiceHostnames(unittest.TestCase):
     @unittest.skipUnless(sys.platform=="linux" and Path("/usr/local/bin/frps").is_file(),
                          "native stock FRPS fixture unavailable")
     def test_native_replacement_prepares_independent_children_without_public_grant(self):
+        self._exercise_native_replacement(commit=False)
+
+    def test_native_replacement_ledger_commits_only_after_exact_active_proof(self):
+        self._exercise_native_replacement(commit=True)
+
+    def _exercise_native_replacement(self,*,commit):
         import importlib.util
         import secrets
         import time
@@ -1101,6 +1107,101 @@ class HsiServiceHostnames(unittest.TestCase):
                     self.plane.conn.execute("ROLLBACK")
                 with self.assertRaisesRegex(ValueError,"already issued"):
                     issue(candidate,control,prior)
+                if commit:
+                    from types import SimpleNamespace
+                    tls=drlink_mcp_tls
+                    generation=object.__new__(tls.NativeRelayFrontendGeneration)
+                    generation.base=root
+                    generation.path=root/"etc/drlink/frontend.conf"
+                    generation.path.write_bytes(b"fixture proved candidate bytes")
+                    generation.reload_pending=False
+                    generation._master_current=lambda:True
+                    generation._admission_workers=lambda:{(222,"20")}
+                    generation.verified_generation=("4"*64,frozenset({(222,"20")}))
+                    generation.verified_web_review=after
+                    peer=SimpleNamespace(generation=generation,digest="4"*64,current=lambda:True)
+                    generation.verified_web_peer=peer
+                    journal={"schema_version":3,"resource_phase":"APPLYING",
+                        "promotion_intent":receipt,"promotion_controls":[review,control],
+                        "previous_reviews":[review,control],"current_reviews":[review,control],
+                        "previous_web_review":before,"current_web_review":after,
+                        "previous_sha256":"3"*64,"candidate_sha256":"4"*64,
+                        "candidate":generation.path.read_bytes(),
+                        "web_predecessor":{"review":before},
+                        "resource_record":{"transaction_id":"5"*32,
+                            "prior_sha256":"3"*64,"candidate_sha256":"4"*64},
+                        "worker_predecessor":{"workers":[[111,"10"]]}}
+                    def promote():
+                        return f.commit_web_relay_promotion(self.plane,allocator,
+                            old_lease,updated,generation=generation,peer=peer)
+                    snapshot=ledger()
+                    with mock.patch.object(tls,"_read_private_relay_frontend_journal",
+                                           side_effect=lambda *_:deepcopy(journal)):
+                        with self.assertRaisesRegex(ValueError,"proof unavailable"):
+                            promote()
+                        journal["resource_phase"]="ACTIVE"
+                        generation.verified_generation=None
+                        with self.assertRaisesRegex(ValueError,"proof unavailable"):
+                            promote()
+                        generation.verified_generation=("4"*64,frozenset({(222,"20")}))
+                        journal["worker_predecessor"]["workers"]=[[222,"20"]]
+                        with self.assertRaisesRegex(ValueError,"cohort changed"):
+                            promote()
+                        journal["worker_predecessor"]["workers"]=[[111,"10"]]
+                        with mock.patch.object(f,"_web_relay_store_lease",side_effect=failed_store):
+                            with self.assertRaisesRegex(OSError,"simulated intent write failure"):
+                                promote()
+                        self.assertEqual(ledger(),snapshot)
+                        committed=promote()
+                        with self.assertRaisesRegex(ValueError,"pair changed"):
+                            promote()
+                    self.assertEqual(committed["promotion_intent"],receipt)
+                    self.assertEqual(committed["promotion_commit"]["workers"],[[222,"20"]])
+                    self.assertEqual(committed["promotion_commit"]["intent_digest"],
+                        f._web_ingress_digest(receipt))
+                    self.assertEqual(ledger()[old_lease["lease_id"]],old_lease)
+                    self.assertEqual(f._web_relay_role(ledger(),old_lease),"DRAINING")
+                    self.assertEqual(f._web_relay_role(ledger(),committed),"SERVING")
+                    self.assertFalse(f.web_relay_lease_current(self.plane,allocator,old_lease))
+                    self.assertTrue(f.web_relay_draining_current(self.plane,allocator,old_lease))
+                    self.assertFalse(f.web_relay_preparation_current(self.plane,allocator,committed))
+                    self.assertTrue(f.web_relay_lease_current(self.plane,allocator,committed))
+                    self.assertFalse(f.web_relay_draining_current(self.plane,allocator,committed))
+                    self.assertEqual(f._web_relay_retained_owner(ledger(),OWNER_A),committed)
+                    self.assertEqual(self.plane.current_revision(),revision)
+                    self.plane.conn.execute("BEGIN")
+                    try:
+                        with self.assertRaisesRegex(ValueError,"not current"):
+                            f.assert_current_public_web_admission(self.plane,
+                                next(iter(old_lease["scope"]["routes"].values())),old_lease)
+                        # Actual installed public policy is not available in
+                        # this fixture; use existing plan condition explicitly.
+                        if plan["topology"].get("public_http") is True:
+                            self.assertTrue(f.assert_current_public_web_admission(self.plane,
+                                next(iter(committed["scope"]["routes"].values())),committed))
+                    finally:
+                        self.plane.conn.execute("ROLLBACK")
+                    with contextlib.closing(ControlPlane(self.tmp)) as reopened:
+                        self.assertEqual(f._web_relay_leases_locked(reopened)[0][committed["lease_id"]],committed)
+                    corrupted=deepcopy(committed)
+                    corrupted["promotion_commit"]["intent_digest"]="0"*64
+                    self.plane.operate("fixture","Corrupt promotion commit",
+                        lambda:f._web_relay_store_lease(self.plane,corrupted))
+                    with self.assertRaisesRegex(ValueError,"promotion commit"):
+                        ledger()
+                    self.plane.operate("fixture","Restore promotion commit",
+                        lambda:f._web_relay_store_lease(self.plane,committed))
+                    # Cold recovery must quarantine BOTH leases, not replay
+                    # the durable commit or restore old admission.
+                    retired=f.recover_web_relay_leases(self.plane,allocator)
+                    self.assertEqual({r["lease_id"] for r in retired},
+                        {old_lease["lease_id"],committed["lease_id"]})
+                    self.assertTrue(all(r["phase"]=="RETIRING" for r in retired))
+                    self.assertFalse(f.web_relay_lease_current(self.plane,allocator,committed))
+                    self.assertFalse(f.web_relay_draining_current(self.plane,allocator,old_lease))
+                    self.assertEqual(f.web_relay_leased_ports(self.plane),
+                        set(f._web_relay_lease_ports(old_lease)+f._web_relay_lease_ports(committed)))
+                    return
                 # Revoke only candidate; existing FRPS child remains live.
                 f.retire_web_relay_lease(self.plane,allocator,candidate["lease_id"],
                     expected_scope_digest=candidate["scope"]["digest"])
@@ -1389,6 +1490,41 @@ class HsiServiceHostnames(unittest.TestCase):
                 self.assertFalse(peer.listening_ports_current([port,unbound.getsockname()[1]]))
                 listener.close()
                 self.assertFalse(peer.listening_ports_current([port]))
+
+    def test_native_inventory_waits_for_same_owned_socket_before_credentials(self):
+        import http.client
+        peer=mock.Mock(spec=frp_frontend.LinuxRelayProcessPeer)
+        scope={"inventory_port":19000}
+        secret="a"*64
+        for observations,current,success in (
+                ([False,True,True],True,True),([False],False,False),
+                ([False,True,False],True,False)):
+            with self.subTest(observations=observations,current=current):
+                peer.reset_mock()
+                conn=mock.Mock()
+                connected=conn.sock
+                conn.getresponse.return_value.status=200
+                conn.getresponse.return_value.read.return_value=b"[]"
+                peer.owns.side_effect=observations
+                peer._current.return_value=current
+                with mock.patch.object(frp_frontend,"_validate_web_relay_scope"), \
+                        mock.patch.object(http.client,"HTTPConnection",return_value=conn), \
+                        mock.patch("time.sleep"):
+                    if success:
+                        self.assertEqual(frp_frontend.read_private_native_relay_inventory(
+                            scope,peer,inventory_password=secret),[])
+                    else:
+                        with self.assertRaisesRegex(ValueError,"inventory unavailable"):
+                            frp_frontend.read_private_native_relay_inventory(
+                                scope,peer,inventory_password=secret)
+                conn.connect.assert_called_once()
+                conn.close.assert_called_once()
+                self.assertTrue(all(c.args==(connected,) and c.kwargs=={"peer_port":19000}
+                                    for c in peer.owns.call_args_list))
+                if len(observations)==1:
+                    conn.request.assert_not_called()
+                else:
+                    conn.request.assert_called_once()
 
     def test_private_relay_kernel_socket_identity_contract(self):
         import socket

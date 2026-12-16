@@ -1067,8 +1067,20 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
         self._exercise_shared_web_successor(rollover=False,control_addition=True,promotion=True,
                                             uncertain_intent=True)
 
+    def test_shared_web_serving_promotion_switches_scheduler_after_commit(self):
+        self._exercise_shared_web_successor(rollover=False,control_addition=True,promotion=True,
+                                            promotion_apply="success")
+
+    def test_shared_web_serving_promotion_commit_failure_fences_both(self):
+        self._exercise_shared_web_successor(rollover=False,control_addition=True,promotion=True,
+                                            promotion_apply="commit_failure")
+
+    def test_shared_web_serving_promotion_proof_failure_never_commits(self):
+        self._exercise_shared_web_successor(rollover=False,control_addition=True,promotion=True,
+                                            promotion_apply="proof_failure")
+
     def _exercise_shared_web_successor(self,*,rollover,expire=False,control_addition=False,multi=False,
-                                       promotion=False,uncertain_intent=False):
+                                       promotion=False,uncertain_intent=False,promotion_apply=None):
         import base64
         import hashlib
         import pwd
@@ -1229,9 +1241,13 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
                         kw["previous_web_review"],kw["current_web_review"],lease,candidate)
                     self.assertEqual(kw["transaction_id"],kw["current_web_review"]["socket_generation"])
                     self.assertEqual(kw["prior_sha256"],digest)
-                    return {**candidate,"promotion_intent":{"transaction_id":kw["transaction_id"],
+                    return {**candidate,"promotion_intent":{"schema_version":1,
+                        "transaction_id":kw["transaction_id"],"prior_sha256":kw["prior_sha256"],
                         "candidate_sha256":kw["candidate_sha256"],"previous_web_digest":previous,
-                        "current_web_digest":current}}
+                        "current_web_digest":current,"predecessor_claim_id":lease["runtime_claim"]["claim_id"],
+                        "candidate_claim_id":candidate["runtime_claim"]["claim_id"],
+                        "predecessor_material_digest":frontend._web_ingress_digest(lease["material_receipt"]),
+                        "candidate_material_digest":frontend._web_ingress_digest(candidate["material_receipt"])}}
                 scheduler.start()
                 try:
                     inventory=tls._read_web_resource_inventory(root)
@@ -1285,7 +1301,160 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError,"paired cancellation"):
                         owner.discard_staged_web_successor()
                     self.assertEqual(path.read_bytes(),raw)
-                    stage["resources"].close_untransferred()
+                    if promotion_apply is None:
+                        stage["resources"].close_untransferred()
+                        return
+                    # The real transition and journal writer use synthetic
+                    # Nginx worker observations; the ledger writer is tested
+                    # separately against real SQLite + two native FRPS children.
+                    generation.pidfd=42
+                    generation.reload_exact=tls.NativeRelayFrontendGeneration.reload_exact.__get__(generation)
+                    generation.verify_exact=tls.NativeRelayFrontendGeneration.verify_exact.__get__(generation)
+                    generation._source_boundary_current=mock.Mock(return_value=True)
+                    starts={old_worker[0]:old_worker[1],next_worker[0]:next_worker[1]}
+                    owner._replacement_native_child_ready=mock.Mock(return_value=True)
+                    def prove(expected,deadline=None):
+                        if generation.web_probe is None:
+                            return True
+                        self.assertIs(generation.web_probe,stage["probe"])
+                        applying=tls._read_private_relay_frontend_journal(root)
+                        self.assertEqual(applying["resource_phase"],"APPLYING")
+                        self.assertEqual(applying["promotion_intent"],stage["promotion_intent"])
+                        self.assertTrue(scheduler.draining())
+                        if promotion_apply=="proof_failure":
+                            return False
+                        generation.verified_web_peer=generation.web_probe.peer
+                        generation.web_probe=None
+                        return True
+                    generation._verify_route_behavior=prove
+                    def reload(*_):
+                        titles[old_worker]=b"nginx: worker process is shutting down"
+                        cohort.add(next_worker)
+                    def commit(plane,allocator,old,new,**kw):
+                        record=tls._read_private_relay_frontend_journal(root)
+                        self.assertEqual(record["resource_phase"],"ACTIVE")
+                        self.assertEqual(record["promotion_intent"],new["promotion_intent"])
+                        self.assertTrue(scheduler.draining())
+                        self.assertIs(supervisor._ingress,scheduler)
+                        self.assertFalse(stage["resources"].transferred)
+                        self.assertEqual(generation.verified_generation,
+                            (stage["candidate_sha256"],frozenset({next_worker})))
+                        if promotion_apply=="commit_failure":
+                            raise OSError("fixture commit failed")
+                        return {**new,"promotion_commit":{"fixture":True}}
+                    def authority(lane,**kw):
+                        if lane is supervisor._lanes[lease_id]:
+                            return (not supervisor._lanes[candidate_id]["lease"].get("promotion_commit")
+                                    or kw.get("draining",False))
+                        return not lane.get("preparation_only",False)
+                    supervisor._authority_current.side_effect=authority
+                    supervisor._control_authority_current.side_effect=lambda lane:True
+                    supervisor.shared_control_reviews.return_value=[review,extra]
+                    with mock.patch("drlink_frpc_supervisor.process_start",side_effect=lambda pid:starts.get(pid,"")), \
+                            mock.patch.object(signal,"pidfd_send_signal",side_effect=reload,create=True), \
+                            mock.patch.object(frontend,"commit_web_relay_promotion",side_effect=commit) as persist:
+                        if promotion_apply!="success":
+                            with self.assertRaisesRegex(tls.McpTlsError,"paired quarantine"):
+                                owner.apply_staged_web_serving_promotion()
+                            self.assertTrue(owner.blocked)
+                            self.assertFalse(scheduler.current())
+                            self.assertIsNone(generation.verified_generation)
+                            self.assertFalse(stage["resources"].transferred)
+                            self.assertEqual(persist.call_count,1 if promotion_apply=="commit_failure" else 0)
+                            self.assertEqual(tls._read_private_relay_frontend_journal(root)["resource_phase"],
+                                "ACTIVE" if promotion_apply=="commit_failure" else "APPLYING")
+                            stage["resources"].close_untransferred()
+                            return
+                        # Establish one actual Unix connection, pass the
+                        # canonical post-policy pin, and keep it alive through
+                        # the serving change. New callbacks use the new lane.
+                        entered=threading.Event()
+                        authorized=[]
+                        def relay(lid,**kwargs):
+                            conn,_=kwargs["accepted"]
+                            bindings=mock.Mock()
+                            bindings.wait_admission.return_value=True
+                            return supervisor._relay_admitted_ingress(supervisor._lanes[lid],bindings,
+                                ("key",conn,mock.Mock()),scheduler=kwargs["scheduler"],
+                                listener=kwargs["listener"],proxy_name="proxy",
+                                frontend_peer=kwargs["frontend_peer"])
+                        def transport(ingress,upstream,*,authorize_fn,idle_timeout):
+                            authorized.append(authorize_fn)
+                            entered.set()
+                            while authorize_fn():
+                                data=ingress.recv(1)
+                                if not data or not authorize_fn():
+                                    break
+                                ingress.sendall(b"y")
+                            return "fixture"
+                        supervisor.relay_frontend_ingress=mock.Mock(side_effect=relay)
+                        with contextlib.ExitStack() as stack:
+                            stack.enter_context(mock.patch.object(runtime,"relay_bidirectional",side_effect=transport))
+                            client=stack.enter_context(socket.socket(socket.AF_UNIX,socket.SOCK_STREAM))
+                            client.settimeout(5)
+                            client.connect(peer.listeners["pub"][1])
+                            self.assertTrue(entered.wait(5))
+                            self.assertTrue(authorized[0]())
+                            client.sendall(b"x")
+                            self.assertEqual(client.recv(1),b"y")
+                            result=owner.apply_staged_web_serving_promotion()
+                            replacement=supervisor._ingress
+                            try:
+                                self.assertTrue(authorized[0]())
+                                self.assertFalse(supervisor._authority_current(supervisor._lanes[lease_id]))
+                                client.sendall(b"x")
+                                self.assertEqual(client.recv(1),b"y")
+                            except BaseException:
+                                replacement.retire()
+                                replacement._thread.join(5)
+                                raise
+                        try:
+                            persist.assert_called_once()
+                            self.assertEqual(result["state"],"SCHEDULED")
+                            self.assertIs(supervisor._draining_ingress,scheduler)
+                            self.assertFalse(scheduler.lease_admission_current(lease_id))
+                            self.assertTrue(replacement.lease_admission_current(candidate_id))
+                            self.assertFalse(replacement.owns_lease(lease_id))
+                            self.assertTrue(stage["resources"].transferred)
+                            self.assertFalse(supervisor._lanes[candidate_id]["preparation_only"])
+                            self.assertTrue(supervisor._lanes[lease_id]["draining_only"])
+                            self.assertEqual(owner.recheck_web_ingress()["state"],"VERIFIED")
+                            record=tls._read_private_relay_frontend_journal(root)
+                            self.assertEqual(record["current_web_review"]["routes"][0]["lease_id"],candidate_id)
+                            self.assertEqual(record["current_web_review"]["routes"][0]["relay_port"],18004)
+                            # Journal tamper, including a removed intent, is
+                            # rejected by the ordinary durable reader.
+                            # Stop test traffic before modifying the on-disk
+                            # journal to avoid a concurrent observer race.
+                            replacement.retire()
+                            replacement._thread.join(5)
+                            scheduler.retire()
+                            scheduler._thread.join(5)
+                            disk={**record,"previous":base64.b64encode(record["previous"]).decode(),
+                                "candidate":base64.b64encode(record["candidate"]).decode()}
+                            without={k:v for k,v in disk.items() if k not in
+                                     ("promotion_intent","promotion_controls")}
+                            tls._store_private_relay_frontend_journal(root,without)
+                            with self.assertRaises(ValueError):
+                                tls._read_private_relay_frontend_journal(root)
+                            for field in ("prior_sha256","current_web_digest","transaction_id"):
+                                bad=deepcopy(disk)
+                                bad["promotion_intent"][field]="0"*len(bad["promotion_intent"][field])
+                                tls._store_private_relay_frontend_journal(root,bad)
+                                with self.assertRaises(ValueError):
+                                    tls._read_private_relay_frontend_journal(root)
+                            tls._store_private_relay_frontend_journal(root,disk)
+                            for observed in (record["previous"],record["candidate"]):
+                                retired=tls._plan_installed_reboot_web_retirement(observed,b"clean",record,
+                                    record["resource_record"])
+                                tls._store_private_relay_frontend_journal(root,retired)
+                                receipt=tls._read_private_relay_frontend_journal(root)
+                                self.assertEqual(receipt["resource_phase"],"RETIRING")
+                                self.assertEqual(receipt["promotion_intent"],record["promotion_intent"])
+                            tls._store_private_relay_frontend_journal(root,disk)
+                        finally:
+                            replacement.retire()
+                            replacement._thread.join(5)
                 finally:
                     scheduler.retire()
                     scheduler._thread.join(5)
