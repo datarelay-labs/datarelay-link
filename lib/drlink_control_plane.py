@@ -6563,10 +6563,10 @@ class ControlPlane:
         ``authz_context`` (the operand that was authorized) makes ``claim_ai_jobs`` re-evaluate the
         CURRENT AI Access policy before the job starts; the MCP Bridge always passes it.
         """
-        from drlink_control_db import execution_maintenance_pending,uei_recovery_epoch
+        from drlink_control_db import execution_maintenance_pending,uei_legacy_disabled
         if execution_maintenance_pending(self.root):
             raise ControlPlaneError("AI execution unavailable during Server maintenance")
-        if uei_recovery_epoch(self.conn) and not (isinstance(authz_context,dict) and isinstance(authz_context.get("execution"),dict)):
+        if uei_legacy_disabled(self.conn) and not (isinstance(authz_context,dict) and isinstance(authz_context.get("execution"),dict)):
             raise ControlPlaneError("Compatible account-bound execution is required after recovery")
         ensure_ai_jobs_safety_schema_once(self.conn)
         job_id = _new_id("job")
@@ -6675,8 +6675,8 @@ class ControlPlane:
         """
         if not self._managed_host_admitted(client):
             return False
-        from drlink_control_db import execution_maintenance_pending,uei_recovery_epoch
-        if execution_maintenance_pending(self.root) or uei_recovery_epoch(self.conn):
+        from drlink_control_db import execution_maintenance_pending,uei_legacy_disabled
+        if execution_maintenance_pending(self.root) or uei_legacy_disabled(self.conn):
             return False
         # A UEI profile report alone is not qualified execution readiness.
         # The account-bound claim and native lifecycle will supply this gate.
@@ -7103,8 +7103,8 @@ class ControlPlane:
                     'grant_digest':digest,'sequence':request['sequence'],'ttl_ms':ttl_ms}
 
     def assert_legacy_ai_claim_allowed(self, client_id: str) -> None:
-        from drlink_control_db import execution_maintenance_pending,uei_recovery_epoch
-        if execution_maintenance_pending(self.root) or uei_recovery_epoch(self.conn):
+        from drlink_control_db import execution_maintenance_pending,uei_legacy_disabled
+        if execution_maintenance_pending(self.root) or uei_legacy_disabled(self.conn):
             raise ControlPlaneError("Compatible account-bound execution is required after recovery or maintenance")
         row = self.conn.execute('SELECT ai_execution_version FROM clients WHERE id=?',(client_id,)).fetchone()
         if row is None or row['ai_execution_version']!=0:

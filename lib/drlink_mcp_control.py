@@ -323,7 +323,7 @@ def _source_observer_for_peer(observer,pid,request):
     return observer if installed_native_source_peer_current(pid,unit) else None
 
 
-UEI_SECURITY_FLOOR = 1
+UEI_SECURITY_FLOOR = 2
 
 
 def _load_server_approval(base):
@@ -341,9 +341,9 @@ def _load_server_approval(base):
 def _reject_legacy_server_after_approval(root):
     # Compatibility for installations not yet migrated. A retained approval
     # or withdrawal marker may never silently select legacy execution.
-    from frp_server_config import server_execution_migration_required,ConfigError
+    from frp_server_config import server_legacy_execution_disabled,ConfigError
     try:
-        if server_execution_migration_required(root):
+        if server_legacy_execution_disabled(root):
             raise ControlError("Native Server execution owner required after approval migration")
     except (ConfigError,OSError,ValueError) as exc:
         raise ControlError("Server execution configuration unavailable") from exc
@@ -428,6 +428,10 @@ def serve_control_socket(path: str, root: str | None = None, *, observe_native_s
         _reject_legacy_server_after_approval(root)
     try:
         bridge = bridge_module.MCPBridge(root=root, auto_agents=False,native_server_runtime=runtime)
+        if runtime is not None:
+            from drlink_control_db import activate_uei_global_cutover
+            with bridge.plane.batch():
+                activate_uei_global_cutover(bridge.plane.conn)
     except BaseException:
         if runtime is not None:runtime.close()
         raise

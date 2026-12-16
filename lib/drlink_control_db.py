@@ -22,7 +22,7 @@ from urllib.parse import quote
 SCHEMA_VERSION = 2
 # Independent of the historical database schema/version: execution authority
 # must not be downgraded to a service-account executor.
-UEI_SECURITY_FLOOR = 1
+UEI_SECURITY_FLOOR = 2
 APPLICATION_ID = 0x44524C4B  # 'DRLK'
 DEFAULT_DB_REL = "var/lib/drlink/drlink.db"
 BUSY_TIMEOUT_MS = 5000
@@ -819,18 +819,89 @@ def current_schema_version(conn: sqlite3.Connection) -> int:
     return int(row[0] or 0)
 
 
-def payload_floor_constant(path, name="UEI_SECURITY_FLOOR"):
-    """Inspect a verified staged payload as data; never import candidate code."""
+def _floor_constant_from_bytes(raw, name="UEI_SECURITY_FLOOR"):
     import ast
     try:
-        if path.is_symlink() or not path.is_file():return 0
-        tree=ast.parse(path.read_text(encoding="utf-8"))
+        tree=ast.parse(raw.decode("utf-8"))
         values=[node.value.value for node in tree.body if isinstance(node,ast.Assign)
             and len(node.targets)==1 and isinstance(node.targets[0],ast.Name)
             and node.targets[0].id==name and isinstance(node.value,ast.Constant)]
         return values[0] if len(values)==1 and type(values[0]) is int else 0
-    except (OSError,ValueError,SyntaxError,UnicodeError):
+    except (ValueError,SyntaxError,UnicodeError):
         return 0
+
+
+def payload_floor_constant(path, name="UEI_SECURITY_FLOOR"):
+    """Inspect a verified staged payload as data; never import candidate code."""
+    try:
+        if path.is_symlink() or not path.is_file():return 0
+        with path.open("rb") as stream:raw=stream.read(8*1024*1024+1)
+        return _floor_constant_from_bytes(raw,name) if len(raw)<=8*1024*1024 else 0
+    except OSError:return 0
+
+
+def execution_candidate_members(candidate, names, *, bundle=False):
+    """Inspect only exact generated payload members before invoking a candidate.
+
+    The caller already verified artifact SHA/provenance. This is compatibility,
+    not a substitute for authenticity or protection from arbitrary root code.
+    The generated heredoc encoding is parsed as data; no shell is evaluated.
+    """
+    import base64,binascii
+    names=set(names);found={}
+    candidate=Path(candidate)
+    if not bundle:
+        for name in names:
+            path=candidate/name
+            if path.is_symlink() or not path.is_file():continue
+            with path.open("rb") as stream:raw=stream.read(8*1024*1024+1)
+            if len(raw)>8*1024*1024:raise ControlPlaneError("UEI candidate member too large")
+            found[name]=raw
+        return found
+    headers={prefix+b' >"$TMP/'+name.encode("ascii")+b'" <<'+b"'B64'":name
+             for name in names for prefix in (b"base64 -d",b"_frp_b64d")}
+    if candidate.is_symlink() or not candidate.is_file():
+        raise ControlPlaneError("Unsafe candidate bootstrap")
+    member=None;pieces=[];size=0
+    with candidate.open("rb") as stream:
+        while True:
+            line=stream.readline(65537)
+            if not line:break
+            if len(line)>65536:raise ControlPlaneError("Unsupported bootstrap line")
+            line=line.rstrip(b"\r\n")
+            if member is not None:
+                if line==b"B64":
+                    try:found[member]=base64.b64decode(b"".join(pieces),validate=True)
+                    except binascii.Error as exc:raise ControlPlaneError("Invalid candidate member") from exc
+                    member=None;pieces=[];size=0
+                else:
+                    size+=len(line)
+                    if size>12*1024*1024:raise ControlPlaneError("UEI candidate member too large")
+                    pieces.append(line)
+                continue
+            name=headers.get(line)
+            if name is not None:
+                if name in found:raise ControlPlaneError("Duplicate candidate execution member")
+                member=name
+        if member is not None:raise ControlPlaneError("Incomplete candidate execution member")
+    return found
+
+
+def assert_execution_candidate_contract(candidate, role, *, bundle=False):
+    if role not in ("server","agent"):raise ControlPlaneError("Unknown candidate role")
+    modules=("lib/drlink_control_db.py","lib/drlink_mcp_control.py") if role=="server" else (
+        "lib/drlink_v24_runtime.py","lib/drlink_ai_agent.py")
+    unit="server/drlink-mcp-bridge.service"
+    names=(*modules,unit) if role=="server" else modules
+    members=execution_candidate_members(candidate,names,bundle=bundle)
+    compatible=all(_floor_constant_from_bytes(members.get(name,b""))>=UEI_SECURITY_FLOOR for name in modules)
+    if role=="server":
+        directives=set(members.get(unit,b"").splitlines())
+        compatible=compatible and {b"Type=notify",b"NotifyAccess=main",b"WatchdogSec=6s",
+            b"Environment=DRLINK_MCP_NATIVE_OWNER_UNIT=drlink-mcp-bridge.service"}<=directives
+    if not compatible:
+        raise ControlPlaneError("UEI_SECURITY_FLOOR: incompatible candidate before bootstrap execution")
+
 
 
 def has_uei_execution_state(conn: sqlite3.Connection) -> bool:
@@ -872,8 +943,32 @@ def has_uei_execution_state(conn: sqlite3.Connection) -> bool:
 def retain_uei_security_floor(conn: sqlite3.Connection) -> None:
     """Once authority is negotiated, retain the compatibility floor even after
     the last Rule/host/job is removed. Caller owns the existing transaction."""
-    conn.execute("INSERT OR IGNORE INTO system_meta(key,value) VALUES ('uei_security_floor',?)",
+    prior=conn.execute("SELECT value FROM system_meta WHERE key='uei_security_floor'").fetchone()
+    if prior is not None and (not str(prior[0]).isdigit() or int(prior[0])>UEI_SECURITY_FLOOR):
+        raise ControlPlaneError("Unsupported retained execution security floor")
+    conn.execute("INSERT OR REPLACE INTO system_meta(key,value) VALUES ('uei_security_floor',?)",
                  (str(UEI_SECURITY_FLOOR),))
+
+
+def uei_legacy_disabled(conn: sqlite3.Connection) -> bool:
+    return conn.execute("SELECT 1 FROM system_meta WHERE key IN ('uei_global_cutover','uei_recovery_epoch') LIMIT 1").fetchone() is not None
+
+
+def activate_uei_global_cutover(conn: sqlite3.Connection) -> None:
+    """Only the verified Native owner startup calls this, in the existing
+    writer transaction. Do not implicitly migrate an inherited-account job.
+    Existing native attempts retain their independent signed lease fences.
+    """
+    if uei_legacy_disabled(conn):
+        retain_uei_security_floor(conn)
+        return
+    for row in conn.execute("SELECT status,payload_json FROM ai_jobs WHERE status IN ('queued','running')"):
+        try:bound=isinstance(json.loads(row[1]).get("authz",{}).get("execution"),dict)
+        except (ValueError,TypeError,AttributeError):bound=False
+        if not bound:
+            raise ControlPlaneError("UEI cutover requires quiescent legacy AI jobs; no execution authority changed")
+    retain_uei_security_floor(conn)
+    conn.execute("INSERT INTO system_meta(key,value) VALUES ('uei_global_cutover',?)",(str(UEI_SECURITY_FLOOR),))
 
 
 def uei_recovery_epoch(conn: sqlite3.Connection):

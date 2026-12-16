@@ -6835,6 +6835,19 @@ PY
   return 1
 }
 
+frp_client_check_candidate_execution_floor() {
+  local candidate="$1" kind="$2" floor_lib
+  floor_lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  python3 - "$floor_lib" "$(frp_client_state_path)" "$candidate" "$kind" <<'PYFLOOR'
+import sys
+sys.path.insert(0,sys.argv[1])
+from drlink_v24_runtime import assert_agent_execution_candidate_compatible
+from drlink_control_db import ControlPlaneError
+try:assert_agent_execution_candidate_compatible(sys.argv[2],sys.argv[3],bundle=sys.argv[4]=="bundle")
+except (ControlPlaneError,OSError,ValueError) as exc:raise SystemExit(str(exc))
+PYFLOOR
+}
+
 frp_client_assert_execution_payload_compatible() {
   local payload="$1" floor_lib
   # Use the running source's existing Agent library. Do not import staged code.
@@ -7328,6 +7341,7 @@ frp_client_apply_upgrade() {
     return 1
   fi
 
+  frp_client_check_candidate_execution_floor "$source" source || return 1
   # Serialize against apply/sync/frp-update and other client mutations.
   frp_acquire_client_lock || return 1
   _frp_client_upgrade_release_lock() {
@@ -8111,6 +8125,10 @@ frp_client_fetch_and_upgrade() {
     return 1
   fi
 
+  if ! frp_client_check_candidate_execution_floor "$archive" bundle; then
+    frp_emit_failure_class INTEGRITY_FAILED
+    return 1
+  fi
   chmod 0755 "$archive"
   if [[ "$server_local" == "1" ]]; then
     echo "Applying qualified update from DRLink Server..."

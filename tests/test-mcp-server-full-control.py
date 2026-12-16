@@ -949,6 +949,93 @@ class FullControlBridgeAuthorizationTests(unittest.TestCase):
                     restore.assert_execution_restore_floor(self.root,candidate)
             finally:candidate_plane.close()
 
+    @unittest.skipUnless(sys.platform.startswith("linux") and os.geteuid()==0,
+                         "protected cutover fixture requires local root")
+    def test_uei_bootstrap_prelaunch_and_global_cutover(self):
+        import base64,shutil
+        from drlink_control_db import (activate_uei_global_cutover,uei_legacy_disabled,
+            ControlPlaneError,assert_execution_candidate_contract)
+        from frp_server_config import (assert_server_execution_candidate_compatible,
+            server_legacy_execution_disabled,server_execution_floor_required)
+        from drlink_v24_runtime import assert_agent_execution_candidate_compatible
+        from drlink_control_plane import ControlPlane
+        repo=Path(__file__).resolve().parents[1]
+        self.authorize()
+        self.plane.upsert_client("c"*32,label="old-agent",hostname="old-agent")
+        with self.plane.batch():
+            job=self.plane.enqueue_ai_job(principal_id=self.principal["id"],endpoint_object_id="fixture",
+                client_id="c"*32,capability="exec",arguments={"command":"true"},patterns=[],timeout=30)
+        with self.assertRaisesRegex(ControlPlaneError,"quiescent"):
+            with self.plane.batch():activate_uei_global_cutover(self.plane.conn)
+        self.assertFalse(uei_legacy_disabled(self.plane.conn))
+        with self.plane.batch():
+            self.plane.conn.execute("UPDATE ai_jobs SET status='expired' WHERE id=?",(job,))
+            activate_uei_global_cutover(self.plane.conn)
+        self.assertTrue(uei_legacy_disabled(self.plane.conn))
+        self.assertTrue(server_legacy_execution_disabled(self.root))
+        self.assertTrue(server_execution_floor_required(self.root))
+        self.assertIsNotNone(self.plane.get_client("c"*32))
+        with self.assertRaisesRegex(ControlPlaneError,"Compatible account-bound"):
+            self.plane.assert_legacy_ai_claim_allowed("c"*32)
+        with self.assertRaisesRegex(ControlPlaneError,"Compatible account-bound"):
+            self.plane.enqueue_ai_job(principal_id=self.principal["id"],endpoint_object_id="fixture",
+                client_id="c"*32,capability="exec",arguments={"command":"true"},patterns=[],timeout=30)
+        self.assertTrue(self.bridge.call_tool(self.principal,"server_run",{"cwd":str(self.root),
+            "argv":["/bin/true"]}).get("isError"))
+        reopened=ControlPlane(str(self.root))
+        try:self.assertTrue(uei_legacy_disabled(reopened.conn))
+        finally:reopened.close()
+        with tempfile.TemporaryDirectory(prefix="uei-bootstrap-") as d:
+            scratch=Path(d);old=scratch/"old";old.mkdir()
+            sentinel=scratch/"executed"
+            script=old/"install-server.sh"
+            script.write_text("#!/bin/bash\ntouch "+str(sentinel)+"\n")
+            with self.assertRaisesRegex(ControlPlaneError,"before bootstrap"):
+                assert_server_execution_candidate_compatible(self.root,old)
+            assert_server_execution_candidate_compatible(self.root,repo)
+            # Real supported source updater, isolated root, never invokes
+            # the incompatible candidate even for a check-only operation.
+            env=dict(os.environ,FRP_SERVER_TEST_ROOT=str(self.root),FRP_RELEASE_CHANNEL="development")
+            for extra in ([],["--check"]):
+                result=subprocess.run(["bash",str(repo/"tools/frp-project-update"),"--source",str(old),*extra],
+                    env=env,capture_output=True,text=True,timeout=15)
+                self.assertNotEqual(result.returncode,0)
+                self.assertIn("UEI_SECURITY_FLOOR",result.stderr)
+                self.assertFalse(sentinel.exists())
+            agent=scratch/"state.json";agent.write_text(json.dumps({"execution_identity":None}))
+            with self.assertRaisesRegex(ControlPlaneError,"before bootstrap"):
+                assert_agent_execution_candidate_compatible(agent,old)
+            assert_agent_execution_candidate_compatible(agent,repo)
+            for role,names,prefix in (
+                ("server",("lib/drlink_control_db.py","lib/drlink_mcp_control.py",
+                    "server/drlink-mcp-bridge.service"),"base64 -d"),
+                ("agent",("lib/drlink_v24_runtime.py","lib/drlink_ai_agent.py"),"_frp_b64d")):
+                bundle=scratch/(role+".sh")
+                parts=["#!/bin/bash","touch "+str(sentinel)]
+                for name in names:
+                    content=base64.b64encode((repo/name).read_bytes()).decode()
+                    parts.extend([prefix+' >"$TMP/'+name+'" <<'+chr(39)+"B64"+chr(39),
+                        *[content[i:i+76] for i in range(0,len(content),76)],"B64"])
+                bundle.write_text("\n".join(parts)+"\n")
+                check=(lambda:assert_server_execution_candidate_compatible(self.root,bundle,bundle=True)) if role=="server" else (
+                    lambda:assert_agent_execution_candidate_compatible(agent,bundle,bundle=True))
+                check()
+                self.assertFalse(sentinel.exists(),"inspection executed candidate")
+                older=[]
+                for name in names:
+                    content=base64.b64encode((repo/name).read_bytes().replace(
+                        b"UEI_SECURITY_FLOOR = 2",b"UEI_SECURITY_FLOOR = 1")).decode()
+                    older.extend([prefix+' >"$TMP/'+name+'" <<'+chr(39)+"B64"+chr(39),
+                        *[content[i:i+76] for i in range(0,len(content),76)],"B64"])
+                bundle.write_text("\n".join(parts[:2]+older)+"\n")
+                with self.assertRaisesRegex(ControlPlaneError,"before bootstrap"):check()
+                bundle.write_text("\n".join(parts[:2])+"\n")
+                with self.assertRaisesRegex(ControlPlaneError,"before bootstrap"):check()
+                self.assertFalse(sentinel.exists())
+        # Idempotent startup does not recreate authority.
+        with self.plane.batch():activate_uei_global_cutover(self.plane.conn)
+        self.assertTrue(uei_legacy_disabled(self.plane.conn))
+
     def test_disabling_identity_denies_new_commands(self):
         self.authorize()
         self.plane.set_ai_principal(self.principal["name"], enabled=False)

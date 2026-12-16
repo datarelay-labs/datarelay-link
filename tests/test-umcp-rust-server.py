@@ -143,6 +143,10 @@ class RustNativeMcpE2E(unittest.TestCase):
                 wait_until(lambda:not control.parent.exists(),5,"private runtime directory not retired")
             try:
                 owner=start_owner();parent=int(owner["MainPID"])
+                from drlink_control_db import uei_legacy_disabled
+                reopened=ControlPlane(str(root))
+                try:self.assertTrue(uei_legacy_disabled(reopened.conn))
+                finally:reopened.close()
                 ctx=call("get_server",{})["execution_context"]
                 self.assertEqual(ctx["default_account"],user.pw_name)
                 # Same UID but wrong PID cannot request a sweep proof.

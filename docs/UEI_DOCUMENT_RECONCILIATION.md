@@ -963,3 +963,45 @@ denied. No auto-approval or production/service changes. Next: complete
 installed updater-before-candidate bootstrap guard, global migration
 legacy denial and safe missing-history recovery policy; verify actual
 artifact closure and full native install/upgrade/rollback/restore.
+
+## UEI-3 source checkpoint — pre-bootstrap compatibility and global cutover
+
+Supported running Server updater checks local source or checksum-verified
+downloaded bootstrap before execution, including check-only. Agent updater
+checks candidate source before staging and verified downloaded bootstrap
+before executing it. Inspect exact generated base64 heredoc members as
+bounded data; do not execute shell or import candidate modules. The floor
+v2 declaration distinguishes this cutover implementation from earlier
+floor-v1 source snapshots. Existing staged/snapshot checks also require v2.
+This is a compatibility contract under existing trusted artifact verification,
+not proof of arbitrary candidate code behavior or a defense against an
+operator manually installing arbitrary old root software.
+
+The verified Native Server owner startup retains the existing DB floor
+and sets a durable global cutover marker before the private socket becomes
+available. Reject cutover while nonterminal legacy jobs exist; do not
+relabel inherited-account work as a signed native attempt. After marker,
+legacy AI queue/claim/readiness and Server-self legacy admission/monitor
+paths deny globally, without changing network/enrollment authority. The
+marker is idempotent and survives DB reopen. It is not an account approval.
+Recovery epoch already imposes the same legacy denial. The first transition
+still needs installed candidate qualification, including service activation,
+rollback handling, retained state and old in-flight work. The Agent local
+prelaunch floor is retained approval/withdrawal history; unsupported direct
+root installers and an unconverted installation are outside this guarantee.
+
+Actual source updater fixture (normal and check-only) refuses incompatible
+source before executing its sentinel; Server/Agent generated-format bundle
+inspection passes compatible members, denies floor-v1 and absent members
+without evaluating the candidate. Final focused sj_fa85aefb7d904a01fb1a4545dd4eee20
+PASS and floor/snapshot recheck sj_9c100895ccc6f5542c704a37183c7ccc 2/2 PASS.
+Combined regression sj_f2b67b000ca2d29088165199d98d6506: Bridge 10/10,
+AI Access 31/31, full DR 8/8 PASS; actual isolated Rust HTTP/systemd
+fixture sj_884b825ba6c602edfd02b7d55c5da8c0 PASS (17.349s, 5.608s
+containment, verified durable global cutover, restart and withdrawal).
+These precede final floor number bump; focused compatibility tests
+rechecked v2. No packaging rebuild, remote push, CI, installed service,
+account or permission changes. Remaining: safe missing/corrupt current
+history and interrupted pending recovery policy, audit of transactional
+rollback across cutover, full qualified artifact install/upgrade/rollback/
+restore, global product surface and final integrated native verification.

@@ -149,16 +149,14 @@ def load_approved_agent_execution(root=None):
     return _approved_profile_from_state(state,machine)
 
 
-UEI_SECURITY_FLOOR = 1
+UEI_SECURITY_FLOOR = 2
 
 
-def assert_agent_execution_payload_compatible(state_path,payload):
-    """Keep approved/withdrawn Agent state out of incompatible software."""
-    from drlink_control_db import payload_floor_constant
+def agent_execution_floor_required(state_path):
     path=Path(state_path)
     try:
         path.lstat()
-    except FileNotFoundError:return
+    except FileNotFoundError:return False
     if not path.is_file() or path.is_symlink():
         raise ControlPlaneError("Unsafe Agent state for execution floor")
     def unique(items):
@@ -171,9 +169,21 @@ def assert_agent_execution_payload_compatible(state_path,payload):
     except (OSError,ValueError,UnicodeError) as exc:
         raise ControlPlaneError("Unable to verify Agent execution floor") from exc
     if not isinstance(state,dict):raise ControlPlaneError("Invalid Agent state")
-    if "execution_identity" not in state:return
+    return "execution_identity" in state
+
+
+def assert_agent_execution_candidate_compatible(state_path,candidate,*,bundle=False):
+    from drlink_control_db import assert_execution_candidate_contract
+    if agent_execution_floor_required(state_path):
+        assert_execution_candidate_contract(candidate,"agent",bundle=bundle)
+
+
+def assert_agent_execution_payload_compatible(state_path,payload):
+    """Keep approved/withdrawn Agent state out of incompatible software."""
+    from drlink_control_db import payload_floor_constant
+    if not agent_execution_floor_required(state_path):return
     lib=Path(payload)/"usr/local/lib/drlink"
-    if min(payload_floor_constant(lib/name) for name in ("drlink_v24_runtime.py","drlink_ai_agent.py"))<1:
+    if min(payload_floor_constant(lib/name) for name in ("drlink_v24_runtime.py","drlink_ai_agent.py"))<UEI_SECURITY_FLOOR:
         raise ControlPlaneError("UEI_SECURITY_FLOOR: incompatible Agent execution payload; no downgrade or rollback allowed")
 
 

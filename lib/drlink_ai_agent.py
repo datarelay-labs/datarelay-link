@@ -1000,7 +1000,7 @@ class AgentLoop:
         return AI_AGENT_IDLE_POLL_SECONDS
 
 
-UEI_SECURITY_FLOOR = 1
+UEI_SECURITY_FLOOR = 2
 
 
 def main(argv=None):

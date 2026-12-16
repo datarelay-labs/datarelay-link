@@ -1103,9 +1103,9 @@ class MCPBridge:
         try:
             native=self._native_server_selected
             if not native:
-                from frp_server_config import server_execution_migration_required,ConfigError
+                from frp_server_config import server_legacy_execution_disabled,ConfigError
                 try:
-                    if server_execution_migration_required(self.root):return denied
+                    if server_legacy_execution_disabled(self.root):return denied
                 except (ConfigError,OSError,ValueError):return denied
             profile,accounts=self._full_control_runtime(full).profile_snapshot() if native else (None,full.eligible_accounts())
             def validate(account_name, patterns, value):
@@ -1150,10 +1150,10 @@ class MCPBridge:
         if name not in ("get_server","get_system_info") and execution_maintenance_pending(self.root):
             return _text_result("DENY: AI execution unavailable during Server maintenance",is_error=True)
         if not self._native_server_selected and name not in ("get_server","get_system_info"):
-            from frp_server_config import server_execution_migration_required,ConfigError
+            from frp_server_config import server_legacy_execution_disabled,ConfigError
             reason=None
             try:
-                if server_execution_migration_required(self.root):
+                if server_legacy_execution_disabled(self.root):
                     reason="Native Server execution owner required after approval migration"
             except (ConfigError,OSError,ValueError):
                 reason="Server execution configuration unavailable"

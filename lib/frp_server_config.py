@@ -671,9 +671,30 @@ def server_execution_floor_required(root=None):
 
 
 
+def server_legacy_execution_disabled(root=None):
+    from drlink_control_db import uei_legacy_disabled
+    import sqlite3
+    if server_execution_migration_required(root):return True
+    db=Path(root or "/")/"var/lib/drlink/drlink.db"
+    try:db.lstat()
+    except FileNotFoundError:return False
+    if db.is_symlink() or not db.is_file():raise ConfigError("Unsafe control database")
+    try:
+        conn=sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True,timeout=2)
+        try:return uei_legacy_disabled(conn)
+        finally:conn.close()
+    except sqlite3.Error as exc:raise ConfigError("Unable to verify execution cutover") from exc
+
+
+def assert_server_execution_candidate_compatible(root,candidate,*,bundle=False):
+    from drlink_control_db import assert_execution_candidate_contract
+    if server_execution_floor_required(root):
+        assert_execution_candidate_contract(candidate,"server",bundle=bundle)
+
+
 def assert_server_execution_payload_compatible(root,payload):
     """Supported software updates/rollbacks may not erase the execution floor."""
-    from drlink_control_db import payload_floor_constant
+    from drlink_control_db import payload_floor_constant,UEI_SECURITY_FLOOR
     if not server_execution_floor_required(root):return
     payload=Path(payload)
     lib=payload/"usr/local/lib/drlink"
@@ -682,7 +703,7 @@ def assert_server_execution_payload_compatible(root,payload):
         directives=unit.read_text(encoding="utf-8").splitlines() if unit.is_file() and not unit.is_symlink() else []
     except OSError:directives=[]
     if (min(payload_floor_constant(lib/name) for name in
-            ("drlink_control_db.py","drlink_mcp_control.py"))<1
+            ("drlink_control_db.py","drlink_mcp_control.py"))<UEI_SECURITY_FLOOR
             or not {"Type=notify","NotifyAccess=main","WatchdogSec=6s",
                     "Environment=DRLINK_MCP_NATIVE_OWNER_UNIT=drlink-mcp-bridge.service"}<=set(directives)):
         raise ConfigError("UEI_SECURITY_FLOOR: incompatible Server execution payload; no downgrade or rollback allowed")
