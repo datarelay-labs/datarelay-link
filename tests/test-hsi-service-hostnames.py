@@ -836,6 +836,153 @@ class HsiServiceHostnames(unittest.TestCase):
             release(fourth)
             self.assertEqual(self.plane.current_revision(),revision)
 
+    @unittest.skipUnless(sys.platform=="linux" and Path("/usr/local/bin/frps").is_file(),
+                         "native stock FRPS fixture unavailable")
+    def test_native_replacement_prepares_independent_children_without_public_grant(self):
+        import importlib.util
+        import secrets
+        import time
+        import frp_mgmt_auth as mgmt
+        import drlink_mgmt_sync as sync
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives import serialization
+        f=frp_frontend
+        root=Path(self.tmp)
+        for _ in range(64):
+            start=25000+secrets.randbelow(10000)
+            pool=range(start,start+10)
+            if all(f._web_relay_port_unoccupied(port) for port in pool):
+                break
+        else:
+            self.skipTest("isolated private port pool unavailable")
+        config={"role":"server","public_ip":"control.example.com","publication_domain":"web.example.com",
+                "deployment_mode":"single443","web_relay_port_start":start,"web_relay_port_end":start+9}
+        path=root/"etc/drlink/config.json"
+        path.write_text(json.dumps(config))
+        self.plane.reserve_pending_web_publication(OWNER_A,"portal",
+            destination="this-host",service="http",enabled=True)
+        pem=ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(
+            serialization.Encoding.PEM,serialization.PublicFormat.SubjectPublicKeyInfo).decode()
+        identity={"mgmt_status":"enrolled","mgmt_alg":mgmt.MGMT_ALG,"mgmt_pubkey":pem,
+                  "mgmt_fingerprint":mgmt.pubkey_fingerprint(pem),"mgmt_mac_key":"a"*64,
+                  "mgmt_enrolled_at":"fixture"}
+        allocator=mock.Mock()
+        allocator.registry_lock.side_effect=contextlib.nullcontext
+        allocator.load_registry.return_value={"clients":{OWNER_A:identity}}
+        auth=sync.MgmtAuthContext(OWNER_A,identity,"fixture",1,allocator=allocator)
+        verifier=sync.AllocatorMgmtVerifier(allocator)
+        spec=importlib.util.spec_from_file_location("native_replacement_access",ROOT/"server/frp-access-plugin.py")
+        plugin=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(plugin)
+        workspace=root/"runtime"
+        workspace.mkdir(mode=0o700)
+        cache=plugin.PolicyCache(path)
+        supervisor=plugin.PrivateWebRelaySupervisor(self.plane,allocator,cache,
+            workspace=workspace,frps_binary="/usr/local/bin/frps")
+        plan=f.plan_pending_web_ingress(self.plane)
+        def reserve(seq,prior=None):
+            return f._allocate_web_relay_lease(self.plane,auth,plan,private_ports=pool,
+                lease_seconds=900,shared_control=True,managed_attempt={"attempt_id":format(seq,"032x"),"sequence":seq},
+                renewable=True,predecessor_lease=prior)
+        def issue(lease,review,prior=None):
+            _,csr=f.new_web_relay_agent_csr(OWNER_A,lease["lease_id"])
+            body={"protocol_version":1,"lease_id":lease["lease_id"],"server_epoch":plan["server_epoch"],
+                  "scope_digest":lease["scope"]["digest"],"csr_pem":csr,"control_review_digest":review["digest"]}
+            options={}
+            if prior is not None:
+                body.update(protocol_version=2,replacement=lease["replacement"])
+                options["owned_predecessor"]=lambda owner,link:prior
+            return f.issue_authenticated_web_relay_material(self.plane,verifier,{},
+                json.dumps(body).encode(),shared_control=True,**options)
+        try:
+            with mock.patch.object(f,"_managed_relay_selected",return_value=True), \
+                    mock.patch.object(sync,"_authenticate_mgmt_api",return_value=auth), \
+                    mock.patch.object(sync,"_commit_auth_nonce"):
+                first,review=reserve(1)
+                original=issue(first,review)
+                self.assertEqual(supervisor.start(original)["state"],"PRIVATE_READY")
+                old=supervisor._lanes[first["lease_id"]]
+                prior=old["lease"]
+                candidate,control=reserve(2,prior)
+                issued=issue(candidate,control,prior)
+                with self.assertRaisesRegex(ValueError,"preparation identity"):
+                    supervisor.start(issued)
+                with self.assertRaises(ValueError):
+                    supervisor.start(issued,preparation_predecessor={**prior,"lease_id":"0"*32})
+                self.assertEqual(supervisor.start(issued,preparation_predecessor=prior)["state"],"PRIVATE_READY")
+                new=supervisor._lanes[candidate["lease_id"]]
+                self.assertNotEqual(old["process"].pid,new["process"].pid)
+                self.assertNotEqual(old["directory"].name,new["directory"].name)
+                self.assertTrue(supervisor._authority_current(old))
+                self.assertTrue(supervisor._control_authority_current(new))
+                self.assertFalse(supervisor._authority_current(new))
+                self.assertFalse(f.web_relay_lease_current(self.plane,allocator,new["lease"]))
+                self.assertTrue(f.web_relay_preparation_current(self.plane,allocator,new["lease"]))
+                self.assertEqual(supervisor.shared_control_reviews(),[review])
+                self.assertEqual(supervisor.shared_control_reviews(preparation_lease_id=candidate["lease_id"]),
+                                 [review,control])
+                for lane in (old,new):
+                    scope=lane["lease"]["scope"]
+                    self.assertEqual(supervisor._inventory(lane),[])
+                    self.assertTrue(supervisor._control_listener_current(lane))
+                # Candidate has no public policy grant even when claimed.
+                self.plane.conn.execute("BEGIN")
+                try:
+                    with self.assertRaisesRegex(ValueError,"not current"):
+                        f.assert_current_public_web_admission(self.plane,
+                            next(iter(new["lease"]["scope"]["routes"].values())),new["lease"])
+                finally:
+                    self.plane.conn.execute("ROLLBACK")
+                with self.assertRaisesRegex(ValueError,"already issued"):
+                    issue(candidate,control,prior)
+                # Revoke only candidate; existing FRPS child remains live.
+                f.retire_web_relay_lease(self.plane,allocator,candidate["lease_id"],
+                    expected_scope_digest=candidate["scope"]["digest"])
+                self.assertFalse(supervisor._control_authority_current(new))
+                self.assertTrue(supervisor._authority_current(old))
+                deadline=time.monotonic()+5
+                while supervisor.stop(candidate["lease_id"])["state"]=="DRAINING" and time.monotonic()<deadline:
+                    time.sleep(.01)
+                self.assertIsNotNone(new["process"].poll())
+                self.assertIsNone(old["process"].poll())
+                self.assertTrue(supervisor._authority_current(old))
+                self.assertEqual(supervisor.shared_control_reviews(),[review])
+                self.assertTrue(set(f._web_relay_lease_ports(candidate))<=f.web_relay_leased_ports(self.plane))
+                # Actual stopped runtime/port proof; simulate only the
+                # still-current frontend/SNI absence receipt. A candidate
+                # referenced by the current or prior config must be retained.
+                owner=object.__new__(plugin.SharedRelayFrontendOwner)
+                owner.supervisor=supervisor
+                owner.blocked=False
+                owner._web_stage={"owned":True}
+                owner.reviews=[review]
+                config_path=root/"etc/drlink/frontend.conf"
+                config_path.write_bytes(b"fixture current generation")
+                owner.generation=mock.Mock(base=root,path=config_path,
+                    verified_generation=("a"*64,frozenset({(123,"1")})))
+                supervisor._ingress=mock.Mock()
+                supervisor._ingress.current.return_value=True
+                supervisor._ingress.owns_lease.side_effect=lambda lid:lid==prior["lease_id"]
+                record={"resource_phase":"ACTIVE","candidate":config_path.read_bytes(),
+                    "candidate_sha256":"a"*64,"current_reviews":[review],
+                    "previous_reviews":[review,control]}
+                with mock.patch.object(drlink_mcp_tls,"_read_private_relay_frontend_journal",
+                                       return_value=record):
+                    self.assertEqual(owner._release_unpublished_web_replacements(),0)
+                    self.assertIn(candidate["lease_id"],supervisor._lanes)
+                    record["previous_reviews"]=[review]
+                    # If the local evidence is unavailable, release is not allowed.
+                    with mock.patch.object(supervisor,"_local_retirement_complete",return_value=False):
+                        self.assertEqual(owner._release_unpublished_web_replacements(),0)
+                    self.assertEqual(owner._release_unpublished_web_replacements(),1)
+                self.assertNotIn(candidate["lease_id"],supervisor._lanes)
+                self.assertEqual(f.web_relay_leased_ports(self.plane),set(f._web_relay_lease_ports(prior)))
+                self.assertIsNone(old["process"].poll())
+                self.assertTrue(supervisor._authority_current(old))
+        finally:
+            for lid in list(supervisor._lanes):
+                supervisor.stop(lid)
+
     def test_verified_public_web_lease_uses_existing_remote_policy(self):
         import frp_mgmt_auth as mgmt
         import drlink_mgmt_sync as sync

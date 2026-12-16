@@ -803,8 +803,10 @@ class PrivateWebRelaySupervisor:
         self._draining_ingress=None
         self._direct_ingress={}
 
-    def _authority_current(self,lane):
+    def _authority_current(self,lane,*,preparation=False):
         import frp_frontend as frontend
+        if lane.get("preparation_only",False)!=preparation:
+            return False
         if lane["stopping"].is_set() or lane["fence"].retired:
             return False
         process=lane.get("process")
@@ -818,12 +820,18 @@ class PrivateWebRelaySupervisor:
             plane,error,_=self._cache.open_isolated()
             if error is not None or plane is None or Path(plane.root or "/").resolve()!=Path(self._plane.root).resolve():
                 return False
-            return frontend.web_relay_lease_current(plane,self._allocator,lane["lease"])
+            verify=frontend.web_relay_preparation_current if preparation else frontend.web_relay_lease_current
+            return verify(plane,self._allocator,lane["lease"])
         except Exception:
             return False
         finally:
             if plane is not None:
                 self._cache.release_isolated(plane,False)
+
+    def _control_authority_current(self,lane):
+        if lane.get("preparation_only",False):
+            return self._authority_current(lane,preparation=True)
+        return self._authority_current(lane)
 
     def _inventory(self,lane):
         import frp_frontend as frontend
@@ -832,6 +840,32 @@ class PrivateWebRelaySupervisor:
             raise ValueError("private native relay process unavailable")
         return frontend.read_private_native_relay_inventory(lane["lease"]["scope"],peer,
             inventory_password=lane["inventory_password"])
+
+    def _control_listener_current(self,lane,*,timeout=0.5):
+        """Bounded accept-observation race, never substitute a free port.
+
+        TCP connect can complete before FRPS accepts its reverse socket.
+        Recheck the same connected tuple and exact child, not another port
+        or a replaced process. Require listener ownership as well.
+        """
+        import socket
+        peer=lane.get("peer")
+        port=lane["lease"]["scope"]["control_port"]
+        if peer is None or not peer.listening_ports_current([port]):
+            return False
+        deadline=time.monotonic()+timeout
+        try:
+            with socket.create_connection(("127.0.0.1",port),timeout=timeout) as conn:
+                while time.monotonic()<deadline:
+                    if peer.owns(conn,peer_port=port):
+                        return (lane.get("peer") is peer
+                                and peer.listening_ports_current([port]))
+                    if lane.get("peer") is not peer or not peer._current():
+                        return False
+                    time.sleep(0.01)
+        except OSError:
+            return False
+        return False
 
     def _transport(self,lane,connection):
         peer=lane.get("peer")
@@ -857,7 +891,7 @@ class PrivateWebRelaySupervisor:
                 raise ValueError("installed Relay selection changed; restart required")
         return shared_frontend
 
-    def start(self,issued,*,startup_timeout=8.0,shared_frontend=None):
+    def start(self,issued,*,startup_timeout=8.0,shared_frontend=None,preparation_predecessor=None):
         """Claim and stage exactly once; return metadata, never private material.
 
         Do not deliver Agent credentials until this succeeds. FRPS is bound
@@ -866,11 +900,10 @@ class PrivateWebRelaySupervisor:
         """
         import subprocess
         import frp_frontend as frontend
-        if getattr(self,"_installed_observer",None) is not None:
+        installed=getattr(self,"_installed_observer",None) is not None
+        if installed:
             self._installed_qualification_owner(shared_frontend)
-            if (shared_frontend.blocked or shared_frontend._web_stage is not None
-                    or not shared_frontend.generation.verify_exact(shared_frontend._expected())):
-                raise ValueError("installed relay qualification generation unconfirmed")
+        preparation=preparation_predecessor is not None
         if not isinstance(startup_timeout,(int,float)) or isinstance(startup_timeout,bool) or not 0<startup_timeout<=30:
             raise ValueError("invalid private relay startup bound")
         if (not isinstance(issued,dict) or set(issued)!={"lease","server_material","agent_response"}
@@ -879,18 +912,39 @@ class PrivateWebRelaySupervisor:
         with self._lock:
             lease=issued["lease"]
             lease_id=lease["lease_id"]
+            if ("replacement" in lease)!=preparation:
+                raise ValueError("private relay preparation identity required")
+            if preparation:
+                # Only the exact installed owner (or isolated native
+                # fixture) can prepare a second private child.
+                link=lease["replacement"]
+                if not frontend._web_relay_predecessor_matches(preparation_predecessor,link):
+                    raise ValueError("private relay preparation predecessor changed")
+                prior=self._lanes.get(link["predecessor_lease_id"])
+                if (prior is None or not frontend._web_relay_runtime_same(prior["lease"],preparation_predecessor)
+                        or not self._authority_current(prior)):
+                    raise ValueError("private relay preparation predecessor unavailable")
+                if installed and not frontend._web_relay_runtime_same(
+                        shared_frontend._owned_web_replacement_predecessor(lease["scope"]["owner_id"],link),
+                        preparation_predecessor):
+                    raise ValueError("installed relay preparation generation unconfirmed")
+            elif installed and (shared_frontend.blocked or shared_frontend._web_stage is not None
+                    or not shared_frontend.generation.verify_exact(shared_frontend._expected())):
+                raise ValueError("installed relay qualification generation unconfirmed")
             if lease_id in self._lanes:
                 raise ValueError("private relay runtime already owned")
             current=self._binary.stat()
             if (current.st_dev,current.st_ino)!=self._binary_identity or current.st_uid!=0 or current.st_mode&0o022:
                 raise ValueError("private relay binary identity changed")
-            claimed=frontend.claim_web_relay_runtime(self._plane,self._allocator,lease)
+            claim_options=({"preparation_predecessor":preparation_predecessor} if preparation else {})
+            claimed=frontend.claim_web_relay_runtime(self._plane,self._allocator,lease,**claim_options)
             scope=claimed["scope"]
             material=issued["server_material"]
             lane={"lease":claimed,"fence":frontend.WebRelaySessionFence(scope),
                   "stopping":threading.Event(),"peer":None,"process":None,
                   "server":None,"thread":None,"closed_callback":None,"directory":None,"inventory_password":None,
                   "material_staged":False,"material_removed":False,"child_group":None,
+                  "preparation_only":preparation,
                   "server_ca_pem":issued["agent_response"].get("peer_ca"),"source_bindings":None}
             if "control_review" in claimed["material_receipt"]:
                 lane["source_bindings"]=frontend.NativeWebIngressSourceBindings(scope,
@@ -909,7 +963,7 @@ class PrivateWebRelaySupervisor:
                 handler=make_handler(self._cache,material["callback_path"],
                     relay_session_fence=lane["fence"],
                     relay_transport_check=lambda connection:self._transport(lane,connection),
-                    relay_authority_check=lambda:self._authority_current(lane),
+                    relay_authority_check=lambda:self._control_authority_current(lane),
                     relay_native_inventory=lambda:self._inventory(lane),
                     relay_source_bindings=lane["source_bindings"],
                     relay_public_admission=(lambda route:self._verified_public_web_lease(lane,route))
@@ -947,15 +1001,10 @@ class PrivateWebRelaySupervisor:
                         raise ValueError("private native relay not empty before delivery")
                     # Check the control listener belongs to this exact child,
                     # not merely that its inventory HTTP port is available.
-                    import socket
-                    try:
-                        with socket.create_connection(("127.0.0.1",scope["control_port"]),timeout=0.5) as conn:
-                            if not lane["peer"].owns(conn,peer_port=scope["control_port"]):
-                                raise ValueError("private relay control listener identity mismatch")
-                    except OSError:
+                    if not self._control_listener_current(lane,timeout=min(0.5,max(0.01,deadline-time.monotonic()))):
                         time.sleep(0.05)
                         continue
-                    if not self._authority_current(lane):
+                    if not self._control_authority_current(lane):
                         raise ValueError("private relay authority changed during startup")
                     return {"lease_id":lease_id,"scope_digest":scope["digest"],
                             "state":"PRIVATE_READY","activation":"NOT_ACTIVE"}
@@ -1062,7 +1111,7 @@ class PrivateWebRelaySupervisor:
                         and lane.get("closed_callback") is None
                         and (lane["process"] is None or lane["process"].poll() is not None)):
                     continue
-                if lane["stopping"].is_set() or not self._authority_current(lane):
+                if lane["stopping"].is_set() or not self._control_authority_current(lane):
                     retired.append(self.stop(lease_id))
             return retired
 
@@ -1270,6 +1319,7 @@ class PrivateWebRelaySupervisor:
                     or self._installed_observer is None
                     or Path(self._plane.root or "/").resolve()!=Path("/")
                     or self._lanes.get(lease["lease_id"]) is not lane
+                    or lane.get("preparation_only",False) or "replacement" in lease
                     or type(peer) is not frontend.NativeWebIngressFrontendPeer
                     or type(peer.generation) is not tls.NativeInstalledRelayFrontendGeneration
                     or not peer.installed_resources.transferred
@@ -1408,34 +1458,32 @@ class PrivateWebRelaySupervisor:
         finally:
             bindings.close_connection(key,ingress,upstream)
 
-    def shared_control_reviews(self):
+    def shared_control_reviews(self,*,preparation_lease_id=None):
         """Snapshot current private children for a reviewed frontend transition.
 
         The caller must still fence configuration replacement and confirm
         the exact rendered mapping before delivering Agent material. Never
         reconstruct a live mapping solely from persisted leases after restart.
         """
-        import socket
         from copy import deepcopy
         with self._lock:
             reviews=[]
             for lane in self._lanes.values():
                 lease=lane["lease"]
                 review=lease.get("material_receipt",{}).get("control_review")
-                if review is None or not self._authority_current(lane):
+                preparation=lane.get("preparation_only",False)
+                if preparation and lease["lease_id"]!=preparation_lease_id:
+                    continue
+                if review is None or not self._control_authority_current(lane):
                     continue
                 if "runtime_claim" not in lease or lane["peer"] is None:
                     raise ValueError("private relay control ownership unavailable")
                 port=review["private_port"]
                 if port!=lease["scope"]["control_port"]:
                     raise ValueError("private relay control review changed")
-                try:
-                    with socket.create_connection(("127.0.0.1",port),timeout=0.5) as conn:
-                        if not lane["peer"].owns(conn,peer_port=port):
-                            raise ValueError("private relay control child identity mismatch")
-                except OSError:
-                    raise ValueError("private relay control listener unavailable") from None
-                if not self._authority_current(lane):
+                if not self._control_listener_current(lane):
+                    raise ValueError("private relay control child identity mismatch")
+                if not self._control_authority_current(lane):
                     raise ValueError("private relay control authority changed")
                 reviews.append(deepcopy(review))
             return reviews
@@ -1575,15 +1623,7 @@ class PrivateWebRelaySupervisor:
                                 or getattr(self,'_draining_ingress',None) is not None
                                 or self._ingress is None or self._ingress.direct):
                             raise ValueError('managed replacement requires current installed Web owner')
-                        def owned_predecessor(owner,link):
-                            lane=self._lanes.get(link['predecessor_lease_id'])
-                            if (lane is None or lane['lease']['scope']['owner_id']!=owner
-                                    or not shared_frontend.contains(lane['lease'])
-                                    or lane['lease']['scope']['digest']!=link['predecessor_scope_digest']):
-                                raise ValueError('managed replacement predecessor unavailable')
-                            route=next(iter(lane['lease']['scope']['routes'].values()))
-                            return self._verified_public_web_lease(lane,route)
-                        options['owned_predecessor']=owned_predecessor
+                        options['owned_predecessor']=shared_frontend._owned_web_replacement_predecessor
                     plan=frontend.plan_pending_web_ingress(self._plane)
                     from frp_control_locks import ExclusiveFileLock,lifecycle_lock_path
                     with ExclusiveFileLock(lifecycle_lock_path(self._plane.root),timeout=0):
@@ -2192,8 +2232,73 @@ class SharedRelayFrontendOwner:
                 raise ValueError("native relay shutdown incomplete; leases quarantined")
             return {"state":"RETIRE_REQUIRED","activation":"NOT_ACTIVE"}
 
-    def _release_unissued_web_replacements(self):
-        """Reclaim only never-issued linked candidates under exact current proof."""
+    def _owned_web_replacement_predecessor(self,owner,link):
+        """Exact serving lane, never an owner/lease assertion from the request."""
+        supervisor=self.supervisor
+        with supervisor._lock:
+            if (self.blocked or self._web_stage is None
+                    or getattr(self,"_web_successor",None) is not None
+                    or getattr(supervisor,"_draining_ingress",None) is not None
+                    or supervisor._ingress is None or supervisor._ingress.direct):
+                raise ValueError("managed replacement requires current Web owner")
+            lane=supervisor._lanes.get(link["predecessor_lease_id"])
+            if (lane is None or lane["lease"]["scope"]["owner_id"]!=owner
+                    or not self.contains(lane["lease"])
+                    or lane["lease"]["scope"]["digest"]!=link["predecessor_scope_digest"]):
+                raise ValueError("managed replacement predecessor unavailable")
+            route=next(iter(lane["lease"]["scope"]["routes"].values()))
+            return supervisor._verified_public_web_lease(lane,route)
+
+    def prepare_web_replacement(self,verifier,headers,raw):
+        """Internal material/child preparation; no credentials delivered yet.
+
+        Control SNI and Web generation coexistence must be proven by the
+        later lifecycle before returning the Agent response to HTTPS.
+        """
+        import frp_frontend as frontend
+        supervisor=self.supervisor
+        with supervisor._lock:
+            supervisor._installed_qualification_owner(self)
+            import json
+            if (not isinstance(raw,bytes) or not 0<len(raw)<=8192
+                    or json.loads(raw,object_pairs_hook=frontend._unique_json).get("protocol_version")!=2):
+                raise ValueError("managed replacement material protocol required")
+            issued=frontend.issue_authenticated_web_relay_material(supervisor._plane,
+                verifier,headers,raw,shared_control=True,
+                owned_predecessor=self._owned_web_replacement_predecessor)
+            lease=issued["lease"]
+            link=lease.get("replacement")
+            if link is None:
+                raise ValueError("managed replacement material receipt required")
+            try:
+                prior=self._owned_web_replacement_predecessor(lease["scope"]["owner_id"],link)
+                result=supervisor.start(issued,shared_frontend=self,preparation_predecessor=prior)
+                if result!={"lease_id":lease["lease_id"],"scope_digest":lease["scope"]["digest"],
+                            "state":"PRIVATE_READY","activation":"NOT_ACTIVE"}:
+                    raise ValueError("managed replacement child proof changed")
+                lane=supervisor._lanes[lease["lease_id"]]
+                if not lane["preparation_only"] or not supervisor._control_authority_current(lane):
+                    raise ValueError("managed replacement child authority changed")
+                # Never carry Server private material into the subsequent
+                # frontend transition. The Agent response stays internal
+                # until independent control-route proof succeeds.
+                return {"lease":lane["lease"],"agent_response":issued["agent_response"]}
+            except BaseException:
+                # Candidate failure must not stop the serving scheduler.
+                if lease["lease_id"] in supervisor._lanes:
+                    supervisor.stop(lease["lease_id"])
+                else:
+                    frontend.retire_web_relay_lease(supervisor._plane,supervisor._allocator,
+                        lease["lease_id"],expected_scope_digest=lease["scope"]["digest"])
+                raise
+
+    def _release_unpublished_web_replacements(self):
+        """Reap only never-published candidates under exact current proof.
+
+        For issued candidates require local runtime retirement receipt as
+        well as the negative SNI proof in the current generation verification.
+        A cold/unknown material owner is never inferred absent.
+        """
         import time
         import frp_frontend as frontend
         import drlink_mcp_tls as tls
@@ -2212,28 +2317,54 @@ class SharedRelayFrontendOwner:
             return 0
         with supervisor._allocator.registry_lock():
             records,_=frontend._web_relay_leases_locked(supervisor._plane)
-        def absent(lease):
+        def unpublished(lease):
             lid=lease["lease_id"]
             return ("replacement" in lease
-                    and not any(k in lease for k in ("material_receipt","runtime_claim","direct_ingress"))
-                    and lid not in supervisor._lanes
                     and not any(key[0]==lid for key in supervisor._direct_ingress)
-                    and not any(r["lease_id"]==lid for r in self.reviews)
+                    and not any(r["lease_id"]==lid for r in record["previous_reviews"]+self.reviews)
                     and self.generation.verified_generation==receipt
                     and self.generation.path.read_bytes()==record["candidate"]
-                    and supervisor._ingress is not None and supervisor._ingress.current())
+                    and tls._read_private_relay_frontend_journal(self.generation.base)==record
+                    and supervisor._ingress is not None and supervisor._ingress.current()
+                    and not supervisor._ingress.owns_lease(lid))
+        def absent(lease):
+            if not unpublished(lease):
+                return False
+            lane=supervisor._lanes.get(lease["lease_id"])
+            if lane is None:
+                return not any(k in lease for k in ("material_receipt","runtime_claim","direct_ingress"))
+            return (lane.get("preparation_only",False)
+                    and "retirement_receipt" in lease
+                    and supervisor._local_retirement_complete(lease))
         released=0
         for candidate in records.values():
-            if not absent(candidate) or (candidate["phase"]!="RETIRING"
+            if not unpublished(candidate) or (candidate["phase"]!="RETIRING"
                     and time.time()<frontend.web_relay_operational_deadline(candidate)):
                 continue
+            lid=candidate["lease_id"]
+            lane=supervisor._lanes.get(lid)
             try:
                 retired=frontend.retire_web_relay_lease(supervisor._plane,supervisor._allocator,
-                    candidate["lease_id"],expected_scope_digest=candidate["scope"]["digest"])
+                    lid,expected_scope_digest=candidate["scope"]["digest"])
+                if lane is not None:
+                    if not lane.get("preparation_only",False):
+                        continue
+                    if supervisor.stop(lid)["state"]=="DRAINING":
+                        continue
+                    retired=lane["lease"]
+                    if not supervisor._local_retirement_complete(retired):
+                        continue
+                    retired=supervisor.persist_local_retirement(retired)
+                if not absent(retired):
+                    continue
                 frontend.release_retired_web_relay_lease(supervisor._plane,supervisor._allocator,
                     retired,supervisor_absence=absent)
+                if lane is not None:
+                    del supervisor._lanes[lid]
                 released+=1
-            except ValueError:
+            except (ValueError,OSError):
+                # An incomplete candidate teardown retains its ports, never
+                # restarts a child or retires an otherwise valid predecessor.
                 continue
         return released
 
@@ -2364,8 +2495,17 @@ class SharedRelayFrontendOwner:
         """
         import drlink_mcp_tls as tls
         with self.supervisor._lock:
-            stale=[lease_id for lease_id,lane in self.supervisor._lanes.items()
-                   if not self.supervisor._authority_current(lane)]
+            stale=[]
+            for lease_id,lane in list(self.supervisor._lanes.items()):
+                if lane.get("preparation_only",False):
+                    if not self.supervisor._control_authority_current(lane):
+                        try:
+                            self.supervisor.stop(lease_id)
+                        except (ValueError,OSError):
+                            _LOG.warning("unpublished relay candidate teardown incomplete; ports quarantined")
+                    continue
+                if not self.supervisor._authority_current(lane):
+                    stale.append(lease_id)
             stage=self._web_stage
             scheduler=getattr(self.supervisor,"_ingress",None)
             if stage is not None:
@@ -2376,7 +2516,7 @@ class SharedRelayFrontendOwner:
                 try:
                     if scheduler is not None:
                         result=self.recheck_web_ingress()
-                        self._release_unissued_web_replacements()
+                        self._release_unpublished_web_replacements()
                         if getattr(self,"_web_predecessor",None) is not None:
                             result["predecessor"]="REAPED" if self.reap_web_predecessor() else "DRAINING"
                         return result

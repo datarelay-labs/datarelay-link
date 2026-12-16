@@ -1420,8 +1420,9 @@ def _web_relay_leases_locked(plane):
                 or predecessor not in owned or 'renew_until' not in candidate
                 or candidate['created_at']<predecessor['runtime_claim']['claimed_at']
                 or not _web_relay_same_replacement_scope(predecessor,candidate)
-                or 'direct_ingress' in predecessor or 'material_receipt' in candidate
-                or 'runtime_claim' in candidate):
+                or 'direct_ingress' in predecessor or 'direct_ingress' in candidate
+                or 'material_receipt' in candidate
+                    and 'control_review' not in candidate['material_receipt']):
             raise ValueError('invalid retained relay replacement binding')
         head=_managed_relay_head(plane,owner,candidate['scope']['server_epoch'])
         if (head is None or head['lease_id']!=candidate['lease_id']
@@ -1932,7 +1933,7 @@ def assert_current_public_web_admission(plane,binding,lease):
     return True
 
 
-def web_relay_lease_current(plane,allocator,lease):
+def _web_relay_authority_current(plane,allocator,lease,*,preparation=False):
     """Current-authority callback, false on expiry, revoke or changed route."""
     import time
     import drlink_mgmt_sync as mgmt
@@ -1951,7 +1952,7 @@ def web_relay_lease_current(plane,allocator,lease):
                 scope=current['scope']
                 client=state['clients'][scope['owner_id']]
                 auth=mgmt.MgmtAuthContext(scope['owner_id'],client,'',0,allocator=allocator)
-                _review_current_web_relay_scope_locked(plane,auth,current,state)
+                _review_current_web_relay_scope_locked(plane,auth,current,state,preparation=preparation)
                 return True
             finally:
                 plane.conn.execute('ROLLBACK')
@@ -1959,7 +1960,16 @@ def web_relay_lease_current(plane,allocator,lease):
         return False
 
 
-def claim_web_relay_runtime(plane,allocator,lease):
+def web_relay_lease_current(plane,allocator,lease):
+    return _web_relay_authority_current(plane,allocator,lease)
+
+
+def web_relay_preparation_current(plane,allocator,lease):
+    """Control/child preparation only; public authority always rejects this pair."""
+    return _web_relay_authority_current(plane,allocator,lease,preparation=True)
+
+
+def claim_web_relay_runtime(plane,allocator,lease,*,preparation_predecessor=None):
     """Durable one-shot child-start admission; never a listener or policy grant.
 
     A crash at any point after this commit makes the lane non-resumable.
@@ -1980,7 +1990,14 @@ def claim_web_relay_runtime(plane,allocator,lease):
                 raise ValueError('relay runtime claim conflict or already claimed')
             owner=current['scope']['owner_id']
             auth=mgmt.MgmtAuthContext(owner,state['clients'][owner],'',0,allocator=allocator)
-            _review_current_web_relay_scope_locked(plane,auth,current,state)
+            preparation=preparation_predecessor is not None
+            if preparation:
+                link=current.get('replacement')
+                if (link is None or not _web_relay_predecessor_matches(preparation_predecessor,link)
+                        or not _web_relay_runtime_same(records.get(link['predecessor_lease_id']),
+                                                       preparation_predecessor)):
+                    raise ValueError('relay preparation predecessor runtime changed')
+            _review_current_web_relay_scope_locked(plane,auth,current,state,preparation=preparation)
             now=int(time.time())
             if not current['material_receipt']['issued_at']<=now<web_relay_operational_deadline(current):
                 raise ValueError('relay runtime claim expired')
@@ -2698,13 +2715,20 @@ def validate_web_relay_agent_material(key,response,*,owner_id,lease_id,server_ep
 _WEB_RELAY_MATERIAL_PATH = '/v1/web-relay/material'
 
 
-def _review_current_web_relay_scope_locked(plane,auth,lease,state):
+def _review_current_web_relay_scope_locked(plane,auth,lease,state,*,preparation=False):
     import time
     scope=lease['scope']
-    if (lease['phase']!='RESERVED' or 'replacement' in lease
+    if (lease['phase']!='RESERVED' or ('replacement' in lease)!=preparation
             or scope['owner_id']!=auth.machine_id
             or not lease['created_at']<=int(time.time())<web_relay_operational_deadline(lease)):
         raise ValueError('relay lease is not current')
+    if preparation:
+        records,_=_web_relay_leases_locked(plane)
+        link=lease['replacement']
+        prior=records.get(link['predecessor_lease_id'])
+        if records.get(lease['lease_id'])!=lease or not _web_relay_predecessor_matches(prior,link):
+            raise ValueError('relay preparation pair changed')
+        _review_current_web_relay_scope_locked(plane,auth,prior,state)
     from frp_infrastructure_ports import web_relay_port_pool
     from frp_server_config import load_config
     configured=web_relay_port_pool(load_config(Path(plane.root or '/')/'etc/drlink/config.json'))
@@ -2726,7 +2750,7 @@ def _review_current_web_relay_scope_locked(plane,auth,lease,state):
         raise ValueError('relay shared control endpoint changed')
 
 
-def issue_authenticated_web_relay_material(plane,verifier,headers,raw,*,control_tls_name=None,control_endpoint=None,isolated_control=False,shared_control=False):
+def issue_authenticated_web_relay_material(plane,verifier,headers,raw,*,control_tls_name=None,control_endpoint=None,isolated_control=False,shared_control=False,owned_predecessor=None):
     """Internal lifecycle entry; no installed listener or API registration.
 
     A future qualified supervisor supplies the Server-owned TLS identity and
@@ -2745,8 +2769,16 @@ def issue_authenticated_web_relay_material(plane,verifier,headers,raw,*,control_
     fields={'protocol_version','lease_id','server_epoch','scope_digest','csr_pem'}
     if shared_control:
         fields.add('control_review_digest')
+    version=request.get('protocol_version') if isinstance(request,dict) else None
+    preparation=version==2
+    link=None
+    if preparation:
+        if not shared_control or not callable(owned_predecessor):
+            raise ValueError('relay material preparation requires native owner')
+        fields.add('replacement')
+        link=_validate_web_relay_replacement(request.get('replacement'))
     if (not isinstance(request,dict) or set(request)!=fields
-            or type(request['protocol_version']) is not int or request['protocol_version']!=1
+            or type(version) is not int or version not in (1,2)
             or not isinstance(request['lease_id'],str)
             or not re.fullmatch(r'[0-9a-f]{32}',request['lease_id'])
             or not isinstance(request['scope_digest'],str)
@@ -2766,6 +2798,12 @@ def issue_authenticated_web_relay_material(plane,verifier,headers,raw,*,control_
     mgmt._require_managed_host(plane,auth.machine_id)
     csr=_web_relay_read_csr(request['csr_pem'],auth.machine_id,request['lease_id'])
     mgmt._commit_auth_nonce(verifier,auth)
+    prior=None
+    if preparation:
+        prior=owned_predecessor(auth.machine_id,link)
+        if (not _web_relay_predecessor_matches(prior,link)
+                or prior['scope']['owner_id']!=auth.machine_id):
+            raise ValueError('relay material predecessor proof unavailable')
     with auth.allocator.registry_lock():
         state=auth.allocator.load_registry()
         def writer():
@@ -2775,7 +2813,10 @@ def issue_authenticated_web_relay_material(plane,verifier,headers,raw,*,control_
                     or lease['scope']['server_epoch']!=request['server_epoch']
                     or lease['scope']['digest']!=request['scope_digest']):
                 raise ValueError('relay material lease conflict')
-            _review_current_web_relay_scope_locked(plane,auth,lease,state)
+            if preparation and (lease.get('replacement')!=link
+                    or not _web_relay_runtime_same(records.get(link['predecessor_lease_id']),prior)):
+                raise ValueError('relay material preparation pair changed')
+            _review_current_web_relay_scope_locked(plane,auth,lease,state,preparation=preparation)
             if 'material_receipt' in lease:
                 raise ValueError('relay material already issued; retire lease before reprovisioning')
             review=review_web_relay_control_endpoint(plane,lease) if shared_control else None
