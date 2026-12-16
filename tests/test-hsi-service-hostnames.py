@@ -4040,10 +4040,10 @@ class HsiServiceHostnames(unittest.TestCase):
 
     def test_native_route_proof_does_not_start_next_probe_after_deadline(self):
         tls=drlink_mcp_tls
-        review={"lease_id":"a"*32,"control_tls_name":"relay.example.test","control_port":443}
+        review={"lease_id":"a"*32,"control_tls_name":"relay.example.com","control_port":443}
         proof=tls.NativeRelayRouteProof(port=443,
-            management={"hostname":"control.example.test","ca_pem":"fixture","fingerprint":"b"*64},
-            relay_peers=lambda:{"relay.example.test":{"review":review,"ca_pem":"fixture","fingerprint":"a"*64}},
+            management={"hostname":"control.example.com","ca_pem":"fixture","fingerprint":"b"*64},
+            relay_peers=lambda:{"relay.example.com":{"review":review,"ca_pem":"fixture","fingerprint":"a"*64}},
             retired_names=lambda:set(),management_contract=lambda _:True)
         expected={"reviews":[review],"review_digest":tls._relay_frontend_review_digest([review])}
         with mock.patch.object(tls.time,"monotonic",side_effect=[1.0,1.5,3.0]), \
@@ -4061,20 +4061,81 @@ class HsiServiceHostnames(unittest.TestCase):
                 observer.arm("a"*32,"/healthz",deadline=9.0)
         self.assertEqual(observer.pending,{})
 
+    def test_native_control_removal_prior_proof_keeps_all_surviving_checks(self):
+        tls=drlink_mcp_tls
+        f=frp_frontend
+        def review(lid,owner,digest,port,link=None):
+            r={"schema_version":1,"activation":"NOT_ACTIVE","deployment_mode":"single443",
+               "lease_id":lid,"owner_id":owner,"server_epoch":"epoch","scope_digest":digest,
+               "control_host":"control.example.com","control_port":443,
+               "control_tls_name":"drlink-relay-"+lid+".control.example.com","private_port":port}
+            if link is not None:
+                r["replacement"]=link
+            r["digest"]=f._web_ingress_digest(r)
+            return r
+        old=review("a"*32,"b"*32,"c"*64,18001)
+        link={"predecessor_lease_id":old["lease_id"],"predecessor_scope_digest":old["scope_digest"],
+              "predecessor_attempt":{"attempt_id":"d"*32,"sequence":1},
+              "attempt":{"attempt_id":"e"*32,"sequence":2}}
+        candidate=review("f"*32,"b"*32,"1"*64,18002,link)
+        other=review("2"*32,"3"*32,"4"*64,18003)
+        previous=[old,candidate,other]
+        current=[old,other]
+        peers={r["control_tls_name"]:{"review":r,"ca_pem":"fixture","fingerprint":"a"*64}
+               for r in previous}
+        management=mock.Mock(return_value=True)
+        proof=tls.NativeRelayRouteProof(port=443,
+            management={"hostname":"control.example.com","ca_pem":"fixture","fingerprint":"b"*64},
+            relay_peers=lambda:peers,retired_names=lambda:{"retired.example.com"},
+            management_contract=management)
+        expected={"reviews":previous,"review_digest":tls._relay_frontend_review_digest(previous)}
+        def positive(port,name,*args,**kwargs):
+            return name!=candidate["control_tls_name"]
+        with mock.patch.object(tls,"_probe_private_relay_tls",side_effect=positive) as control, \
+                mock.patch.object(tls,"_probe_relay_management_health",return_value=True) as health, \
+                mock.patch.object(tls,"_probe_absent_relay_sni",return_value=True) as absent:
+            self.assertFalse(proof(expected))
+            control.reset_mock()
+            self.assertTrue(proof.verify_removal_prior(expected,candidate,current))
+            self.assertEqual([c.args[1] for c in control.call_args_list],
+                             [old["control_tls_name"],other["control_tls_name"]])
+            absent.assert_called_once_with(443,"retired.example.com",deadline=None)
+            management.assert_called_once_with(expected)
+            self.assertFalse(proof.verify_removal_prior(expected,old,[candidate,other]))
+            self.assertFalse(proof.verify_removal_prior(expected,candidate,[old]))
+            self.assertFalse(proof.verify_removal_prior({**expected,"review_digest":"0"*64},candidate,current))
+            control.return_value=False
+            control.side_effect=lambda port,name,*args,**kw:name==old["control_tls_name"]
+            self.assertFalse(proof.verify_removal_prior(expected,candidate,current))
+            control.side_effect=positive
+            health.return_value=False
+            self.assertFalse(proof.verify_removal_prior(expected,candidate,current))
+            health.return_value=True
+            management.return_value=False
+            self.assertFalse(proof.verify_removal_prior(expected,candidate,current))
+            management.return_value=True
+            # Only the full successor proof establishes removed-SNI absence.
+            successor={"reviews":current,"review_digest":tls._relay_frontend_review_digest(current)}
+            absent.side_effect=lambda port,name,**kw:name!=candidate["control_tls_name"]
+            self.assertFalse(proof(successor))
+            absent.side_effect=None
+            absent.return_value=True
+            self.assertTrue(proof(successor))
+
     def test_native_relay_route_proof_requires_exact_peers_and_management_contract(self):
         tls=drlink_mcp_tls
-        review={"lease_id":"a"*32,"control_tls_name":"relay.example.test","control_port":443}
-        peers={"relay.example.test":{"review":review,"ca_pem":"fixture","fingerprint":"a"*64}}
+        review={"lease_id":"a"*32,"control_tls_name":"relay.example.com","control_port":443}
+        peers={"relay.example.com":{"review":review,"ca_pem":"fixture","fingerprint":"a"*64}}
         proof=tls.NativeRelayRouteProof(port=443,
-            management={"hostname":"control.example.test","ca_pem":"fixture","fingerprint":"b"*64},
-            relay_peers=lambda:peers,retired_names=lambda:{"retired.example.test"},
+            management={"hostname":"control.example.com","ca_pem":"fixture","fingerprint":"b"*64},
+            relay_peers=lambda:peers,retired_names=lambda:{"retired.example.com"},
             management_contract=lambda _:True)
         expected={"reviews":[review],"review_digest":tls._relay_frontend_review_digest([review])}
         with mock.patch.object(tls,"_probe_private_relay_tls",return_value=True), \
              mock.patch.object(tls,"_probe_relay_management_health",return_value=True), \
              mock.patch.object(tls,"_probe_absent_relay_sni",return_value=True) as absent:
             self.assertTrue(proof(expected))
-            absent.assert_called_once_with(443,"retired.example.test",deadline=None)
+            absent.assert_called_once_with(443,"retired.example.com",deadline=None)
             self.assertFalse(proof({**expected,"review_digest":"0"*64}))
             proof.management_contract=lambda _:False
             self.assertFalse(proof(expected))

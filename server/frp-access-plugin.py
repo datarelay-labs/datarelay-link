@@ -2474,6 +2474,179 @@ class SharedRelayFrontendOwner:
                 return None
             return {"lease":current,"ready":ready}
 
+    def _cancelled_web_preparation(self,lease_id):
+        """Resolve a durably revoked/expired exact preparation, never a serving lane."""
+        import time
+        import frp_frontend as frontend
+        supervisor=self.supervisor
+        lane=supervisor._lanes.get(lease_id)
+        if lane is None or not lane.get("preparation_only",False):
+            raise ValueError("published preparation ownership unavailable")
+        observed=lane["lease"]
+        link=frontend._validate_web_relay_replacement(observed.get("replacement"))
+        prior=supervisor._lanes.get(link["predecessor_lease_id"])
+        if (prior is None or not supervisor._authority_current(prior)
+                or not frontend._web_relay_predecessor_matches(prior["lease"],link)
+                or "promotion_commit" in observed
+                or not frontend._web_relay_same_replacement_scope(prior["lease"],observed)):
+            raise ValueError("published preparation predecessor changed")
+        with supervisor._allocator.registry_lock():
+            records,_=frontend._web_relay_leases_locked(supervisor._plane)
+        current=records.get(lease_id)
+        if (current is None or not frontend._web_relay_runtime_same(current,
+                {**observed,"phase":current["phase"]})
+                or "promotion_commit" in current
+                or frontend._web_relay_role(records,current)!="PREPARING"
+                or (current["phase"]!="RETIRING"
+                    and time.time()<frontend.web_relay_operational_deadline(current))):
+            raise ValueError("published preparation cancellation is not durable or expired")
+        if current["phase"]!="RETIRING":
+            current=frontend.retire_web_relay_lease(supervisor._plane,supervisor._allocator,
+                lease_id,expected_scope_digest=current["scope"]["digest"])
+        lane["lease"]=current
+        return current
+
+    def _cancel_staged_web_promotion(self,lease):
+        """Remove only a never-applied resource referenced by a retired intent.
+
+        The intent stays in the quarantined lease until exact release. The
+        ACTIVE predecessor journal and its scheduler must remain unchanged.
+        """
+        stage=getattr(self,"_web_successor",None)
+        if stage is None:
+            return
+        intent=lease.get("promotion_intent")
+        if (lease["phase"]!="RETIRING" or "promotion_commit" in lease
+                or intent is None or stage.get("promotion_lease_id")!=lease["lease_id"]
+                or stage.get("promotion_intent")!=intent
+                or stage["resources"].transaction_id!=intent["transaction_id"]
+                or stage["candidate_sha256"]!=intent["candidate_sha256"]
+                or stage["prior_sha256"]!=intent["prior_sha256"]):
+            raise ValueError("cancelled promotion stage identity changed")
+        self._discard_staged_web_successor(cancelled=lease)
+
+    def _stage_cancelled_web_preparation(self,lease):
+        """Remove exactly the unused control SNI; serving bindings stay equal."""
+        if (lease["phase"]!="RETIRING" or "promotion_commit" in lease
+                or self._published_preparation_id()!=lease["lease_id"]):
+            raise ValueError("published cancellation requires retired preparation")
+        resources=self._web_stage["resources"]
+        if resources.ipv6:
+            raise ValueError("managed Web cancellation requires IPv4 owner")
+        return self._stage_web_ingress(http_port=resources.http_port,ipv6_source=None,
+            destinations=resources.destinations,successor=True,cancelled_preparation=lease)
+
+    def _reap_cancelled_web_preparation(self):
+        """Stop the removed child, then release only after exact old cohort absence.
+
+        Negative SNI proof is furnished by the existing native generation
+        verifier. The durable previous review identifies the removed lane.
+        The candidate never owned a serving scheduler or Direct listener.
+        """
+        import frp_frontend as frontend
+        import drlink_mcp_tls as tls
+        supervisor=self.supervisor
+        stage=self._web_stage
+        lid=stage.get("cancelled_preparation_id") if stage is not None else None
+        if lid is None:
+            return False
+        lane=supervisor._lanes.get(lid)
+        scheduler=supervisor._ingress
+        record=tls._read_private_relay_frontend_journal(self.generation.base)
+        if (self.blocked or lane is None or scheduler is None
+                or not lane.get("preparation_only",False)
+                or "promotion_commit" in lane["lease"]
+                or lane["lease"]["phase"]!="RETIRING"
+                or record is None or record["resource_phase"]!="ACTIVE"
+                or record["current_reviews"]!=self.reviews
+                or record["candidate"]!=self.generation.path.read_bytes()
+                or record["candidate_sha256"]!=self.sha256
+                or record["resource_record"]["digest"]!=stage["resources"].record_digest
+                or any(r["lease_id"]==lid for r in record["current_reviews"])
+                or not any(r==lane["lease"]["material_receipt"]["control_review"]
+                           for r in record["previous_reviews"])
+                or any(r["lease_id"]==lid for r in record["current_web_review"]["routes"])
+                or scheduler.peer is not stage["peer"]
+                or not all(supervisor._authority_current(s) for s in supervisor._lanes.values()
+                           if not s.get("preparation_only",False) and not s.get("draining_only",False))
+                or any(key[0]==lid for key in supervisor._direct_ingress)
+                or any(s is not None and s.owns_lease(lid) for s in
+                       (scheduler,getattr(supervisor,"_draining_ingress",None)))):
+            raise ValueError("published cancellation retirement proof unavailable")
+        expected=tls._expected_relay_generation(record["candidate"],self.reviews,record["current_web_review"])
+        if not scheduler.current() or not self.generation.verify_exact(expected):
+            raise ValueError("published cancellation negative SNI proof unavailable")
+        if "retirement_receipt" not in lane["lease"] and supervisor.stop(lid)["state"]=="DRAINING":
+            return False
+        retired=lane["lease"]
+        if not supervisor._local_retirement_complete(retired):
+            return False
+        if "retirement_receipt" not in retired:
+            retired=supervisor.persist_local_retirement(retired)
+        # Older worker cohorts may still own control streams. Release is
+        # stricter than closing the removed child and must await their
+        # independently proven disappearance and resource reaping.
+        record=tls._read_private_relay_frontend_journal(self.generation.base)
+        if (getattr(supervisor,"_draining_ingress",None) is not None
+                or getattr(self,"_retained_web_stages",[])
+                or not all(p["reaped"] for p in tls._retained_web_snapshots(record))
+                or tls._read_web_resource_inventory(self.generation.base)!={
+                    stage["resources"].transaction_id:record["resource_record"]}):
+            return False
+        if not self.generation.verify_exact(expected):
+            raise ValueError("published cancellation final SNI proof unavailable")
+        receipt=self.generation.verified_generation
+        def absent(current):
+            return (current==retired and supervisor._local_retirement_complete(current)
+                    and self._web_stage is stage and supervisor._ingress is scheduler
+                    and scheduler.current() and not scheduler.owns_lease(lid)
+                    and self.generation.verified_generation==receipt and receipt is not None
+                    and self.generation.path.read_bytes()==record["candidate"]
+                    and tls._read_private_relay_frontend_journal(self.generation.base)==record)
+        frontend.release_retired_web_relay_lease(supervisor._plane,supervisor._allocator,
+            retired,supervisor_absence=absent)
+        del supervisor._lanes[lid]
+        del stage["cancelled_preparation_id"]
+        return True
+
+    def _reconcile_published_web_cancellation(self):
+        """One nonblocking pass; preserve a healthy serving scheduler."""
+        supervisor=self.supervisor
+        if self._web_stage is None or self.blocked:
+            return None
+        if self._web_stage.get("cancelled_preparation_id") is not None:
+            released=self._reap_cancelled_web_preparation()
+            if not released and (getattr(self,"_web_predecessor",None) is not None
+                                 or getattr(self,"_retained_web_stages",[])):
+                if self.reap_web_predecessor():
+                    released=self._reap_cancelled_web_preparation()
+            return {"state":"CANCELLED" if released else "CANCELLATION_DRAINING",
+                    "activation":"NOT_ACTIVE"}
+        lid=self._published_preparation_id()
+        if lid is None:
+            return None
+        lane=supervisor._lanes.get(lid)
+        if lane is None or not lane.get("preparation_only",False):
+            return None
+        if supervisor._control_authority_current(lane):
+            return None
+        lease=self._cancelled_web_preparation(lid)
+        if not self._detach_drained_web_predecessor():
+            return {"state":"CANCELLATION_DRAINING","activation":"NOT_ACTIVE"}
+        staged=getattr(self,"_web_successor",None)
+        if staged is not None:
+            if staged.get("cancelled_preparation_id")==lid:
+                # A pre-apply refusal may leave a detached cancellation
+                # resource. Discard only against the unchanged ACTIVE
+                # journal, never replay an uncertain published write.
+                self.discard_staged_web_successor()
+            else:
+                self._cancel_staged_web_promotion(lease)
+        self._stage_cancelled_web_preparation(lease)
+        self.apply_staged_web_successor()
+        self._reap_cancelled_web_preparation()
+        return {"state":"CANCELLATION_DRAINING","activation":"NOT_ACTIVE"}
+
     def _release_unpublished_web_replacements(self):
         """Reap only never-published candidates under exact current proof.
 
@@ -2670,17 +2843,36 @@ class SharedRelayFrontendOwner:
         """One supervised operational pass; never reissue a lease or replay a stage.
 
         The existing service owner calls this on expiry, revoke or a scheduled
-        reconciliation. A Web generation is atomic: fence and drain all its
-        listeners before removing its configuration and stopping remaining
-        children. A control-only generation can remove retired SNI first.
-        No uncertain port is reclaimed here.
+        reconciliation. Published preparation cancellation uses the exact
+        same-serving successor lifecycle. A failed serving generation still
+        requires paired quarantine; no uncertain port is reclaimed here.
         """
         import drlink_mcp_tls as tls
         with self.supervisor._lock:
+            # A published candidate cannot be stopped by the ordinary
+            # unpublished cleanup loop. Remove its exact SNI first.
+            if (self._web_stage is not None and not self.blocked
+                    and all(self.supervisor._authority_current(lane)
+                            for lane in self.supervisor._lanes.values()
+                            if not lane.get("preparation_only",False)
+                            and not lane.get("draining_only",False))):
+                try:
+                    cancellation=self._reconcile_published_web_cancellation()
+                    if cancellation is not None:
+                        return cancellation
+                except (ValueError,OSError,tls.McpTlsError):
+                    # Keep a failed/uncertain candidate quarantined. If the
+                    # actual generation has failed, use paired recovery.
+                    scheduler=getattr(self.supervisor,"_ingress",None)
+                    if not self.blocked and scheduler is not None and scheduler.current():
+                        return {"state":"CANCELLATION_PENDING","activation":"NOT_ACTIVE"}
+                    self.blocked=True
             stale=[]
             for lease_id,lane in list(self.supervisor._lanes.items()):
                 if lane.get("preparation_only",False):
-                    if not self.supervisor._control_authority_current(lane):
+                    if (lease_id!=self._published_preparation_id()
+                            and lease_id!=(self._web_stage or {}).get("cancelled_preparation_id")
+                            and not self.supervisor._control_authority_current(lane)):
                         try:
                             self.supervisor.stop(lease_id)
                         except (ValueError,OSError):
@@ -2859,7 +3051,8 @@ class SharedRelayFrontendOwner:
         return self._stage_web_ingress(http_port=http_port,ipv6_source=ipv6_source,
                                        destinations=destinations,successor=True)
 
-    def _stage_web_ingress(self,*,http_port,ipv6_source,destinations,successor,preparation_lease_id=None,promotion_pair=None):
+    def _stage_web_ingress(self,*,http_port,ipv6_source,destinations,successor,preparation_lease_id=None,
+                           promotion_pair=None,cancelled_preparation=None):
         import hashlib
         import pwd
         import drlink_mcp_tls as tls
@@ -2869,7 +3062,8 @@ class SharedRelayFrontendOwner:
         with self.supervisor._lock, ExclusiveFileLock(lifecycle_lock_path(self.generation.base),timeout=30):
             active=self._web_stage
             scheduler=getattr(self.supervisor,"_ingress",None)
-            if (self.blocked or getattr(self,"_web_successor",None) is not None
+            if (self.blocked or active is not None and active.get("cancelled_preparation_id") is not None
+                    or getattr(self,"_web_successor",None) is not None
                     or getattr(self,"_web_predecessor",None) is not None
                     or getattr(self.supervisor,"_draining_ingress",None) is not None
                     or self.generation.web_probe is not None):
@@ -2893,9 +3087,16 @@ class SharedRelayFrontendOwner:
                         or journal["resource_record"]["digest"]!=predecessor.record_digest
                         or inventory!=tls._web_active_resource_inventory(journal)
                         or len(inventory)>=tls._WEB_GENERATION_LIMIT
-                        or self.generation.verified_web_peer is not active["peer"]
-                        or not self.generation.verify_exact(tls._expected_relay_generation(
-                            raw,self.reviews,journal["current_web_review"]))):
+                        or self.generation.verified_web_peer is not active["peer"]):
+                    raise ValueError("shared web successor predecessor proof unavailable")
+                expected=tls._expected_relay_generation(raw,self.reviews,journal["current_web_review"])
+                if cancelled_preparation is not None:
+                    retiring=cancelled_preparation["material_receipt"]["control_review"]
+                    prior_confirmed=self.generation.verify_control_removal_prior(expected,retiring,
+                        [r for r in self.reviews if r!=retiring])
+                else:
+                    prior_confirmed=self.generation.verify_exact(expected)
+                if not prior_confirmed:
                     raise ValueError("shared web successor predecessor proof unavailable")
                 # Refuse a stage before resource creation when the retained
                 # chain cannot safely admit one more verified cohort.
@@ -2908,7 +3109,16 @@ class SharedRelayFrontendOwner:
                     or not self.generation.verify_exact(self._expected())):
                 raise ValueError("shared web prior generation unavailable")
             current=self._current_web_control_reviews()
-            if tls._relay_frontend_review_digest(current)!=tls._relay_frontend_review_digest(self.reviews):
+            if cancelled_preparation is not None:
+                lid=cancelled_preparation["lease_id"]
+                if (not successor or promotion_pair is not None or preparation_lease_id is not None
+                        or self._cancelled_web_preparation(lid)!=cancelled_preparation
+                        or self._published_preparation_id()!=lid
+                        or current!=[r for r in self.reviews if r["lease_id"]!=lid]
+                        or len(current)!=len(self.reviews)-1
+                        or not frontend.web_relay_control_successor_reviews(self.reviews,current)):
+                    raise ValueError("published preparation cancellation review changed")
+            elif tls._relay_frontend_review_digest(current)!=tls._relay_frontend_review_digest(self.reviews):
                 raise ValueError("shared control reviews changed")
             reviews=current
             if preparation_lease_id is not None:
@@ -2991,6 +3201,8 @@ class SharedRelayFrontendOwner:
                     stage.update(control_reviews=reviews,preparation_lease_id=preparation_lease_id)
                 if promotion_pair is not None:
                     stage.update(promotion_lease_id=candidate_lease["lease_id"],control_reviews=reviews)
+                if cancelled_preparation is not None:
+                    stage.update(cancelled_preparation_id=cancelled_preparation["lease_id"],control_reviews=reviews)
                 if successor:
                     # Keep promotion detached while the existing readiness
                     # observer rechecks the still-serving generation.
@@ -3083,13 +3295,21 @@ class SharedRelayFrontendOwner:
 
     def discard_staged_web_successor(self):
         """Discard unpublished replacement only; never retire active ingress."""
+        return self._discard_staged_web_successor(cancelled=None)
+
+    def _discard_staged_web_successor(self,*,cancelled):
         import drlink_mcp_tls as tls
         with self.supervisor._lock:
             stage=getattr(self,"_web_successor",None)
             if stage is None:
                 return False
             if "promotion_lease_id" in stage:
-                raise ValueError("durable promotion intent requires paired cancellation")
+                if (cancelled is None or self._cancelled_web_preparation(cancelled["lease_id"])!=cancelled
+                        or stage["promotion_lease_id"]!=cancelled["lease_id"]
+                        or stage.get("promotion_intent")!=cancelled.get("promotion_intent")):
+                    raise ValueError("durable promotion intent requires paired cancellation")
+            elif cancelled is not None:
+                raise ValueError("cancelled promotion stage unavailable")
             active=self._web_stage
             scheduler=getattr(self.supervisor,"_ingress",None)
             if (active is None or scheduler is None or scheduler.peer is not active["peer"]
@@ -3222,7 +3442,14 @@ class SharedRelayFrontendOwner:
                     new_lane["preparation_only"]=False
                     return True
                 promotion_options=dict(promotion_pair=(old_lease,new_lease),commit_promotion=commit)
+            retiring_options={}
+            if "cancelled_preparation_id" in stage:
+                retired=self._cancelled_web_preparation(stage["cancelled_preparation_id"])
+                retiring_options["retiring_control_review"]=retired["material_receipt"]["control_review"]
             def control_review():
+                if "cancelled_preparation_id" in stage:
+                    self._cancelled_web_preparation(stage["cancelled_preparation_id"])
+                    return supervisor.shared_control_reviews()
                 if preparation is None:
                     return supervisor.shared_control_reviews()
                 return supervisor.shared_control_reviews(preparation_lease_id=preparation)
@@ -3242,7 +3469,7 @@ class SharedRelayFrontendOwner:
                     reload_exact=self.generation.reload_exact,verify_exact=self.generation.verify_exact,
                     reviewed_web_ingress=review(),web_review_current=review,web_resources=resources,
                     predecessor_resources=old["resources"],successor_probe=stage["probe"],
-                    fence_predecessor=fence,**promotion_options)
+                    fence_predecessor=fence,**promotion_options,**retiring_options)
                 if (result["config_sha256"]!=stage["candidate_sha256"]
                         or supervisor._draining_ingress is not prior or not prior.draining()):
                     raise ValueError("shared Web successor receipt mismatch")
@@ -3262,12 +3489,8 @@ class SharedRelayFrontendOwner:
                 self.retire_ingress()
                 raise
 
-    def reap_web_predecessor(self):
-        """Join the previous Web scheduler independently of Nginx lifetime.
-
-        The retained resource chain is still owned until strict worker
-        absence. A detached scheduler cannot admit or retain any socket.
-        """
+    def _detach_drained_web_predecessor(self):
+        """Join only the old scheduler; keep its native worker resources."""
         import drlink_mcp_tls as tls
         with self.supervisor._lock:
             stage=getattr(self,"_web_predecessor",None)
@@ -3291,6 +3514,15 @@ class SharedRelayFrontendOwner:
                     current._predecessor=None
                 self.supervisor._draining_ingress=None
                 self._web_predecessor=None
+            return True
+
+    def reap_web_predecessor(self):
+        """Release retained Web resources only after strict worker absence."""
+        import drlink_mcp_tls as tls
+        with self.supervisor._lock:
+            if not self._detach_drained_web_predecessor():
+                return False
+            retained=getattr(self,"_retained_web_stages",[])
             if not retained:
                 return False
             if not all(old.reaped() for _,old in retained):

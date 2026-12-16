@@ -4976,6 +4976,25 @@ class NativeRelayRouteProof:
         self.management_contract=management_contract
 
     def __call__(self,expected,*,deadline=None):
+        return self._observe(expected,deadline=deadline)
+
+    def verify_removal_prior(self,expected,retiring,current,*,deadline=None):
+        """Prove surviving controls in the *unchanged* prior configuration.
+
+        A retired preparation may already be dead. Do not require its
+        positive TLS probe, nor claim its SNI absent before reload.
+        All retained and unrelated control/management checks still apply.
+        """
+        from frp_frontend import web_relay_control_successor_reviews
+        previous=expected['reviews']
+        if (retiring not in previous or 'replacement' not in retiring
+                or current!=[r for r in previous if r!=retiring]
+                or len(previous)!=len(current)+1
+                or not web_relay_control_successor_reviews(previous,current)):
+            return False
+        return self._observe(expected,deadline=deadline,retiring=retiring)
+
+    def _observe(self,expected,*,deadline=None,retiring=None):
         try:
             _native_probe_remaining(deadline)
             reviews=expected['reviews']
@@ -5000,7 +5019,7 @@ class NativeRelayRouteProof:
                     return False
                 name=r['control_tls_name']
                 peer=peers[name]
-                if (peer['review']!=r or not _probe_private_relay_tls(self.port,name,
+                if (peer['review']!=r or r!=retiring and not _probe_private_relay_tls(self.port,name,
                     peer['ca_pem'],peer['fingerprint'],deadline=deadline)):
                     return False
             _native_probe_remaining(deadline)
@@ -5593,6 +5612,53 @@ class NativeRelayFrontendGeneration:
             self.verified_web_peer=probe.peer
             return True
         return _retired_web_routes_absent(self,expected,proof.management,proof.port,deadline=deadline)
+
+    def verify_control_removal_prior(self,expected,retiring,current):
+        """Reobserve an already-proven prior cohort for exact control removal.
+
+        Unlike verify_exact, this cannot establish or refresh an unverified
+        generation, consume a candidate probe, or certify the removed SNI.
+        The successor still requires the complete ordinary native proof.
+        """
+        confirmed=False
+        deadline=time.monotonic()+self.timeout
+        try:
+            record=_read_private_relay_frontend_journal(self.base)
+            web=expected.get('web_review')
+            proof=self.verify_routes
+            peer=self.verified_web_peer
+            workers=self._admission_workers()
+            identity=(expected['config_sha256'],frozenset(workers))
+            if (record is None or record['schema_version']!=3 or record['resource_phase']!='ACTIVE'
+                    or expected!=_expected_relay_generation(record['candidate'],record['current_reviews'],
+                                                           record['current_web_review'])
+                    or self.path.read_bytes()!=record['candidate'] or web is None
+                    or not workers or self.reload_pending or self.web_probe is not None
+                    or self.verified_generation!=identity or self.verified_web_review!=web
+                    or not isinstance(proof,NativeRelayRouteProof) or peer is None
+                    or peer.digest!=identity[0] or not peer.current()
+                    or not self._source_boundary_current(workers,expected)
+                    or any(not peer._route_listener_current({**r,'server_epoch':web['server_epoch']})
+                           for r in web['routes'])
+                    or self.base==Path('/') and (
+                        not isinstance(self,NativeInstalledRelayFrontendGeneration)
+                        or not self._web_generation_owned(expected))):
+                return False
+            control={k:expected[k] for k in ('config_sha256','review_digest','reviews')}
+            if proof.verify_removal_prior(control,retiring,current,deadline=deadline) is not True:
+                return False
+            confirmed=(self._source_boundary_current(workers,expected)
+                and self._admission_workers()==workers and self.verified_generation==identity
+                and self.verified_web_review==web and self.verified_web_peer is peer
+                and peer.current() and self.path.read_bytes()==record['candidate']
+                and _read_private_relay_frontend_journal(self.base)==record
+                and time.monotonic()<=deadline)
+            return confirmed
+        finally:
+            if not confirmed:
+                self.verified_generation=None
+                self.verified_web_review=None
+                self.verified_web_peer=None
 
     def verify_exact(self,expected):
         from drlink_frpc_supervisor import process_start
@@ -6376,7 +6442,8 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                                       reviewed_web_ingress=None,web_review_current=None,
                                       web_resources=None,predecessor_resources=None,
                                       successor_probe=None,fence_predecessor=None,
-                                      promotion_pair=None,commit_promotion=None):
+                                      promotion_pair=None,commit_promotion=None,
+                                      retiring_control_review=None):
     """Apply a reviewed frontend generation and compensate on failure.
 
     The native lifecycle owns all three adapters, not an HTTP request.
@@ -6429,6 +6496,13 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
     generation=getattr(verify_exact,'__self__',None)
     native=isinstance(generation,NativeRelayFrontendGeneration)
     rolling=predecessor_resources is not None
+    if retiring_control_review is not None and (
+            not rolling or promoting or not native
+            or 'replacement' not in retiring_control_review
+            or current!=[r for r in previous if r!=retiring_control_review]
+            or len(current)!=len(previous)-1
+            or not web_relay_control_successor_reviews(previous,current)):
+        raise ValueError('Web control removal requires exact preparation successor')
     if (rolling and (web is None or not native or not callable(fence_predecessor)
                      or not isinstance(successor_probe,NativeWebRouteProof)
                      or generation.web_probe is not None)
@@ -6525,7 +6599,10 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                 or _web_frontend_marker(old)!=_web_frontend_review_digest(prior_web)
                 or rolling and old!=prior_journal['candidate']):
             raise McpTlsError('private relay prior frontend changed',failure_class='PROXY_CONFIG_INVALID')
-        if not confirm(old,previous,prior_web):
+        prior_confirmed=(generation.verify_control_removal_prior(
+            _expected_relay_generation(old,previous,prior_web),retiring_control_review,current)
+            if retiring_control_review is not None else confirm(old,previous,prior_web))
+        if not prior_confirmed:
             raise McpTlsError('private relay prior running frontend unconfirmed',
                               failure_class='PROXY_CONFIG_INVALID')
         if not current_matches():

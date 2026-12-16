@@ -1079,8 +1079,25 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
         self._exercise_shared_web_successor(rollover=False,control_addition=True,promotion=True,
                                             promotion_apply="proof_failure")
 
+    def test_published_web_preparation_cancel_keeps_serving_scheduler(self):
+        self._exercise_shared_web_successor(rollover=False,control_addition=True,promotion=True,
+                                            cancellation="published")
+
+    def test_published_web_preparation_cancel_discards_exact_promotion_intent(self):
+        self._exercise_shared_web_successor(rollover=False,control_addition=True,promotion=True,
+                                            cancellation="staged")
+
+    def test_published_web_preparation_cancel_reclaims_detached_failed_stage(self):
+        self._exercise_shared_web_successor(rollover=False,control_addition=True,promotion=True,
+                                            cancellation="preapply_failure")
+
+    def test_published_web_preparation_cancel_requires_negative_proof(self):
+        self._exercise_shared_web_successor(rollover=False,control_addition=True,promotion=True,
+                                            cancellation="proof_failure")
+
     def _exercise_shared_web_successor(self,*,rollover,expire=False,control_addition=False,multi=False,
-                                       promotion=False,uncertain_intent=False,promotion_apply=None):
+                                       promotion=False,uncertain_intent=False,promotion_apply=None,
+                                       cancellation=None):
         import base64
         import hashlib
         import pwd
@@ -1251,6 +1268,125 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
                 scheduler.start()
                 try:
                     inventory=tls._read_web_resource_inventory(root)
+                    if cancellation:
+                        if cancellation=="staged":
+                            with mock.patch.object(frontend,"record_web_relay_promotion_intent",
+                                                   side_effect=record_intent):
+                                owner.stage_web_serving_promotion(candidate_id)
+                            abandoned=owner._web_successor["resources"]
+                            self.assertIn(abandoned.transaction_id,tls._read_web_resource_inventory(root))
+                        else:
+                            abandoned=None
+                        lane=supervisor._lanes[candidate_id]
+                        lane["lease"]={**lane["lease"],"phase":"RETIRING"}
+                        records={lease_id:lease,candidate_id:lane["lease"]}
+                        supervisor._control_authority_current.side_effect=lambda x:x is not lane
+                        supervisor.shared_control_reviews.side_effect=lambda **kw:[review]
+                        supervisor.stop=mock.Mock()
+                        supervisor._local_retirement_complete=mock.Mock(return_value=True)
+                        def stop(lid):
+                            record=tls._read_private_relay_frontend_journal(root)
+                            self.assertEqual(lid,candidate_id)
+                            self.assertEqual(record["resource_phase"],"ACTIVE")
+                            self.assertEqual(record["current_reviews"],[review])
+                            self.assertEqual(record["current_web_review"]["routes"][0]["lease_id"],lease_id)
+                            self.assertFalse(supervisor._ingress.owns_lease(lid))
+                            return {"state":"RETIRING"}
+                        supervisor.stop.side_effect=stop
+                        def persist(retired):
+                            lane["lease"]={**retired,"retirement_receipt":{"fixture":True}}
+                            records[candidate_id]=lane["lease"]
+                            return lane["lease"]
+                        supervisor.persist_local_retirement=mock.Mock(side_effect=persist)
+                        generation.pidfd=42
+                        generation.reload_exact=tls.NativeRelayFrontendGeneration.reload_exact.__get__(generation)
+                        generation.verify_exact=tls.NativeRelayFrontendGeneration.verify_exact.__get__(generation)
+                        generation._source_boundary_current=mock.Mock(return_value=True)
+                        generation.verify_routes.verify_removal_prior.return_value=True
+                        starts={old_worker[0]:old_worker[1],next_worker[0]:next_worker[1]}
+                        def prove(expected,deadline=None):
+                            if generation.web_probe is None:
+                                return True
+                            self.assertEqual(expected["reviews"],[review])
+                            self.assertEqual(expected["web_review"]["routes"][0]["lease_id"],lease_id)
+                            self.assertTrue(scheduler.draining())
+                            supervisor.stop.assert_not_called()
+                            if cancellation=="proof_failure":
+                                return False
+                            generation.verified_web_peer=generation.web_probe.peer
+                            generation.web_probe=None
+                            return True
+                        generation._verify_route_behavior=prove
+                        def reload(*_):
+                            titles[old_worker]=b"nginx: worker process is shutting down"
+                            cohort.add(next_worker)
+                        def release(plane,allocator,retired,*,supervisor_absence):
+                            self.assertEqual(retired,lane["lease"])
+                            self.assertTrue(supervisor_absence(retired))
+                            self.assertTrue(all(p["reaped"] for p in tls._retained_web_snapshots(
+                                tls._read_private_relay_frontend_journal(root))))
+                            del records[candidate_id]
+                            return {"state":"RELEASED"}
+                        with mock.patch("drlink_frpc_supervisor.process_start",side_effect=lambda pid:starts.get(pid,"")), \
+                             mock.patch.object(signal,"pidfd_send_signal",side_effect=reload,create=True), \
+                             mock.patch.object(frontend,"_web_relay_leases_locked",side_effect=lambda *_:(records,set())), \
+                             mock.patch.object(frontend,"release_retired_web_relay_lease",side_effect=release) as reclaim:
+                            # A still-current preparation is not eligible for removal.
+                            live={**lane["lease"],"phase":"RESERVED","created_at":0,"expires_at":2**40,"renew_until":2**40}
+                            records[candidate_id]=live
+                            lane["lease"]=live
+                            with self.assertRaisesRegex(ValueError,"not durable"):
+                                owner._cancelled_web_preparation(candidate_id)
+                            lane["lease"]={**live,"phase":"RETIRING"}
+                            records[candidate_id]=lane["lease"]
+                            if cancellation=="proof_failure":
+                                with self.assertRaisesRegex(tls.McpTlsError,"paired quarantine"):
+                                    owner._reconcile_published_web_cancellation()
+                                self.assertTrue(owner.blocked)
+                                supervisor.stop.assert_not_called()
+                                reclaim.assert_not_called()
+                                owner._web_successor["resources"].close_untransferred()
+                                return
+                            if cancellation=="preapply_failure":
+                                with mock.patch.object(owner,"apply_staged_web_successor",
+                                                       side_effect=ValueError("fixture before apply")):
+                                    self.assertEqual(owner.reconcile_lifecycle()["state"],"CANCELLATION_PENDING")
+                                abandoned=owner._web_successor["resources"]
+                                self.assertEqual(path.read_bytes(),raw)
+                                self.assertTrue(scheduler.lease_admission_current(lease_id))
+                                supervisor.stop.assert_not_called()
+                            result=owner.reconcile_lifecycle()
+                            replacement=supervisor._ingress
+                            try:
+                                self.assertEqual(result["state"],"CANCELLATION_DRAINING")
+                                self.assertEqual(generation.verify_routes.verify_removal_prior.call_count,
+                                                 3 if cancellation=="preapply_failure" else 2)
+                                self.assertEqual(owner.reviews,[review])
+                                self.assertTrue(replacement.lease_admission_current(lease_id))
+                                self.assertFalse(replacement.owns_lease(candidate_id))
+                                self.assertFalse(scheduler.lease_admission_current(lease_id))
+                                supervisor.stop.assert_called()
+                                reclaim.assert_not_called()
+                                if abandoned is not None:
+                                    self.assertNotIn(abandoned.transaction_id,tls._read_web_resource_inventory(root))
+                                    self.assertFalse(any(Path(path).exists() for path in abandoned.socket_paths))
+                                self.assertIn(candidate_id,supervisor._lanes)
+                                scheduler._thread.join(5)
+                                self.assertTrue(scheduler.reaped())
+                                self.assertEqual(owner.reconcile_lifecycle()["state"],
+                                                 "CANCELLATION_DRAINING")
+                                reclaim.assert_not_called()
+                                cohort.remove(old_worker)
+                                starts[old_worker[0]]="reused"
+                                self.assertEqual(owner.reconcile_lifecycle()["state"],"CANCELLED")
+                                reclaim.assert_called_once()
+                                self.assertNotIn(candidate_id,supervisor._lanes)
+                                self.assertTrue(replacement.lease_admission_current(lease_id))
+                                self.assertEqual(owner.recheck_web_ingress()["state"],"VERIFIED")
+                            finally:
+                                replacement.retire()
+                                replacement._thread.join(5)
+                            return
                     if uncertain_intent:
                         with mock.patch.object(frontend,"record_web_relay_promotion_intent",
                                 side_effect=OSError("fixture commit result unavailable")), \
