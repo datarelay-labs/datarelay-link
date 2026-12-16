@@ -379,7 +379,7 @@ def _web_ingress_name(value):
     return name
 
 
-def web_ingress_reserved_hosts(plane, *, config=None):
+def web_ingress_reserved_hosts(plane, *, config=None, include_legacy_routes=True):
     """Shared reservation/reconciliation authority inventory.
 
     Use the caller's existing database snapshot, and include every configured,
@@ -439,10 +439,11 @@ def web_ingress_reserved_hosts(plane, *, config=None):
         frontend_port=int(config.get('frp_control_public_port') or 443),mcp_authority_reviewed=True,validate_material=False)
     reserved.update(external['hosts'])
     reserved.update(entry['hostname'] for entry in external['entries'])
-    for row in plane.conn.execute(
-        "SELECT public_hostname FROM published_services WHERE publication_mode='port' "
-        "AND released=0 AND public_hostname IS NOT NULL"):
-        add(row['public_hostname'])
+    if include_legacy_routes:
+        for row in plane.conn.execute(
+            "SELECT public_hostname FROM published_services WHERE publication_mode='port' "
+            "AND released=0 AND public_hostname IS NOT NULL"):
+            add(row['public_hostname'])
     return reserved
 
 
@@ -5615,7 +5616,8 @@ def _materialize_web_ingress_material(plane,plan,*,root,write,origin_trust_files
         if 'certificate' in route:
             expected = route['certificate']
             scope = expected['scope_id']
-            cert,key = tls._reviewed_remote_service_material(plane.root,route['hostname'],expected)
+            cert,key = tls._reviewed_remote_service_material(plane.root,route['hostname'],
+                {**expected,'revision':route['certificate_revision']})
             if scope not in cert_files:
                 cert_files[scope] = {'certificate':write(scope+'.crt',cert),
                                      'private_key':write(scope+'.key',key)}

@@ -210,6 +210,46 @@ class HsiServiceHostnames(unittest.TestCase):
         with self.assertRaisesRegex(ControlPlaneError,"registry endpoint differs"):
             frp_frontend.review_port_web_migration(self.plane,OWNER_A,"portal")
 
+    def test_legacy_port_hostname_shares_external_and_control_authorities(self):
+        root=Path(self.tmp)
+        (root/"etc/drlink/config.json").write_text(json.dumps({"role":"server",
+            "public_url_host":"entry.example.com"}))
+        external=root/"etc/drlink/frontend-external-vhosts.json"
+        external.write_text(json.dumps({"schema_version":1,"vhosts":[{
+            "hostname":"external.example.com","certificate":"/fixture/cert.pem",
+            "private_key":"/fixture/key.pem","backend_port":18555}]}))
+        external.chmod(0o600)
+        self._service(OWNER_A,"portal",public_hostname="original.example.com")
+        before=self.plane.current_revision()
+        for hostname in ("entry.example.com","external.example.com"):
+            with self.subTest(hostname=hostname),self.assertRaisesRegex(ControlPlaneError,"reserved"):
+                self._service(OWNER_A,"portal",public_hostname=hostname)
+        self.assertEqual(self.plane.current_revision(),before)
+        row=self.plane.conn.execute("SELECT public_hostname FROM published_services WHERE name='portal'").fetchone()
+        self.assertEqual(row[0],"original.example.com")
+
+    def test_autonomous_sni_refresh_failure_keeps_retry_for_set_and_unset(self):
+        config=Path(self.tmp,"etc/drlink/config.json")
+        config.write_text(json.dumps({"role":"server","deployment_mode":"single443",
+            "remote_service_sni_enabled":True}))
+        Path(self.tmp,"etc/drlink/frontend.conf").write_text("project-owned frontend")
+        with mock.patch.object(drlink_mcp_tls,"refresh_frontend_config",side_effect=ValueError("fixture")):
+            with self.assertRaisesRegex(ControlPlaneError,"state was saved"):
+                self._service(OWNER_A,"portal",public_hostname="portal.example.com")
+        self.assertTrue(self.plane._sni_refresh_retry.is_set())
+        with mock.patch.object(drlink_mcp_tls,"refresh_frontend_config") as refresh:
+            self.plane.commit_if_autonomous()
+            refresh.assert_called_once_with(self.tmp)
+        self.assertFalse(self.plane._sni_refresh_retry.is_set())
+        with mock.patch.object(drlink_mcp_tls,"refresh_frontend_config",side_effect=ValueError("fixture")):
+            with self.assertRaisesRegex(ControlPlaneError,"state was saved"):
+                self.plane.unset_published_service(OWNER_A,"portal")
+        self.assertTrue(self.plane._sni_refresh_retry.is_set())
+        with mock.patch.object(drlink_mcp_tls,"refresh_frontend_config") as refresh:
+            self.plane.commit_if_autonomous()
+            refresh.assert_called_once_with(self.tmp)
+        self.assertFalse(self.plane._sni_refresh_retry.is_set())
+
     def test_pending_reservation_uses_same_authorities_as_ingress_review(self):
         root=Path(self.tmp)
         cfg=root/"etc/drlink/config.json"

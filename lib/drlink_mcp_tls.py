@@ -833,8 +833,11 @@ def _read_remote_service_record(path):
         raise McpTlsError("invalid staged certificate record", failure_class="INVALID_CERT") from exc
 
 
-def _remote_service_record_material(path: Path):
+def _remote_service_record_material(path: Path, *, expected_revision):
     record = _read_remote_service_record(path)
+    if record["revision"] != expected_revision:
+        raise McpTlsError("reviewed certificate changed; regenerate candidate",
+                          failure_class="CERT_SCOPE_CONFLICT")
     if record["state"] == "REVOKED":
         raise McpTlsError("Remote Service certificate scope withdrawn",
                           failure_class="CERT_REVOKED")
@@ -946,14 +949,17 @@ def change_remote_service_certificate(root, *, scope, revision, operation):
 def _reviewed_remote_service_material(root, hostname, expected):
     """Internal candidate-only accessor. Public status never receives PEMs."""
     if (not isinstance(expected,dict) or not isinstance(expected.get("scope_id"),str)
-            or not re.fullmatch(r"[0-9a-f]{64}",expected["scope_id"])):
+            or not re.fullmatch(r"[0-9a-f]{64}",expected["scope_id"])
+            or not isinstance(expected.get("revision"),str)
+            or not re.fullmatch(r"[0-9a-f]{64}",expected["revision"])):
         raise McpTlsError("invalid reviewed certificate scope", failure_class="INVALID_CERT")
     selected = select_remote_service_certificate(root,hostname)
-    if not selected or any(selected.get(k)!=expected.get(k) for k in ("scope_id","fingerprint_sha256","chain_sha256","not_after")):
+    if not selected or any(selected.get(k)!=expected.get(k) for k in ("scope_id","fingerprint_sha256","chain_sha256","not_after","revision")):
         raise McpTlsError("reviewed certificate changed; regenerate candidate", failure_class="CERT_SCOPE_CONFLICT")
     store = _remote_service_store(root)
     _check_remote_service_store(store)
-    scope, names, _, cert, key = _remote_service_record_material(store/(expected["scope_id"]+".json"))
+    scope, names, _, cert, key = _remote_service_record_material(
+        store/(expected["scope_id"]+".json"), expected_revision=expected["revision"])
     meta = validate_remote_service_certificate(cert,key,hostname=hostname)
     if (scope != expected["scope_id"] or meta["fingerprint_sha256"] != expected["fingerprint_sha256"]
             or hashlib.sha256(meta["fullchain_pem"]).hexdigest() != expected["chain_sha256"]):
@@ -4744,7 +4750,8 @@ class NativeWebRouteProof:
         return bytes(data)
 
     def _termination_client(self,raw,route):
-        cert,_=_reviewed_remote_service_material(self.generation.base,route['hostname'],route['certificate'])
+        cert,_=_reviewed_remote_service_material(self.generation.base,route['hostname'],
+            {**route['certificate'],'revision':route['certificate_revision']})
         ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         ctx.minimum_version=ssl.TLSVersion.TLSv1_2
         ctx.load_verify_locations(cadata=cert.decode('ascii'))

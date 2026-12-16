@@ -3509,41 +3509,17 @@ class ControlPlane:
             # Unchanged legacy stored values are grandfathered so an unrelated
             # edit cannot make an otherwise recoverable row unusable.
             if hostname and (existing is None or existing["public_hostname"] != hostname):
-                control_names = set()
+                from frp_frontend import web_ingress_reserved_hosts
+                from frp_server_config import load_config
                 config_path = Path(self.root or "/") / "etc/drlink/config.json"
-                if config_path.is_file():
-                    from frp_server_config import load_config
-                    try:
-                        config = load_config(config_path)
-                        for value in (config.get("public_ip"), config.get("public_host"), config.get("public_hostname"),
-                                      config.get("bootstrap_hostname")):
-                            if value:
-                                try:
-                                    normalized = _normalize_public_hostname(value)
-                                except (ControlPlaneError, ValueError):
-                                    continue
-                                if normalized:
-                                    control_names.add(normalized)
-                    except Exception as exc:
-                        raise ControlPlaneError(
-                            "Cannot validate Remote Service hostname while server hostname configuration is unreadable"
-                        ) from exc
                 try:
-                    import drlink_mcp_tls
-                    mcp_hostname = drlink_mcp_tls.load_state(self).get("hostname")
-                    if mcp_hostname:
-                        normalized = _normalize_public_hostname(mcp_hostname)
-                        if normalized:
-                            control_names.add(normalized)
-                except (ControlPlaneError, ValueError):
-                    raise
-                except Exception as exc:
+                    config = load_config(config_path) if config_path.is_file() else {}
+                    reserved = web_ingress_reserved_hosts(self, config=config, include_legacy_routes=False)
+                except (OSError, ValueError, TypeError, KeyError) as exc:
+                    raise ControlPlaneError("Cannot validate Remote Service hostname authority inventory") from exc
+                if hostname in reserved:
                     raise ControlPlaneError(
-                        "Cannot validate Remote Service hostname while MCP hostname state is unreadable"
-                    ) from exc
-                if hostname in control_names:
-                    raise ControlPlaneError(
-                        "Public hostname %s is reserved for a server control endpoint" % hostname
+                        "Public hostname %s is reserved for a server control endpoint or external ingress endpoint" % hostname
                     )
             refresh_sni = bool(
                 (existing and existing["public_hostname"])
@@ -3616,10 +3592,8 @@ class ControlPlane:
 
         result = self._mutate("set published-service %s" % name, "set published service", write)
         if refresh_sni:
-            if self._batch_mode:
-                self._service_sni_refresh_pending = True
-            else:
-                self._refresh_service_sni_routes()
+            self._service_sni_refresh_pending = True
+            self._flush_service_sni_refresh()
         return result
 
     def _allocate_port(self, client_id: str, service_name: str) -> int:
@@ -3671,10 +3645,8 @@ class ControlPlane:
 
         result = self._mutate("unset published-service %s" % name, "unset published service", write)
         if refresh_sni:
-            if self._batch_mode:
-                self._service_sni_refresh_pending = True
-            else:
-                self._refresh_service_sni_routes()
+            self._service_sni_refresh_pending = True
+            self._flush_service_sni_refresh()
         return result
 
     def set_published_service_enabled(self, client_sel: str, name: str, enabled: bool) -> dict:

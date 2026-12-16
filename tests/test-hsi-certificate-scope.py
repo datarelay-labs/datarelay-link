@@ -387,6 +387,27 @@ class ScopeTests(unittest.TestCase):
             self.assertEqual(replacement["state"],"STAGED")
             self.assertIsNone(replacement["rollback_candidate"])
 
+    def test_reviewed_material_rejects_revision_aba_at_final_record_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            host="portal.example.com"
+            original=self.material((host,))
+            first=tls._stage_remote_service_material(root,*original)
+            expected={k:first[k] for k in ("scope_id","fingerprint_sha256","chain_sha256","not_after","revision")}
+            tls._reviewed_remote_service_material(root,host,expected)
+            second=tls._stage_remote_service_material(root,*self.material((host,)))
+            restored=tls.change_remote_service_certificate(root,scope=first["scope_id"],
+                revision=second["revision"],operation="rollback")
+            self.assertEqual(restored["fingerprint_sha256"],first["fingerprint_sha256"])
+            with self.assertRaisesRegex(tls.McpTlsError,"reviewed certificate changed"):
+                tls._reviewed_remote_service_material(root,host,expected)
+            # Selection observed the old inventory immediately before the atomic
+            # rollback replaced the record; the second read must fence that ABA.
+            with patch.object(tls,"select_remote_service_certificate",return_value=first):
+                with self.assertRaisesRegex(tls.McpTlsError,"reviewed certificate changed"):
+                    tls._reviewed_remote_service_material(root,host,expected)
+            tls._reviewed_remote_service_material(root,host,{**expected,"revision":restored["revision"]})
+
     def test_withdrawal_cli_requires_confirmation_and_server_role(self):
         from drlink_control_cli import dispatch
         from drlink_control_plane import ControlPlane
