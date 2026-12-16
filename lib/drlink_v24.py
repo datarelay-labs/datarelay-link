@@ -5097,7 +5097,7 @@ def normalize_approved_execution_profile(value: dict) -> dict:
 
 
 def normalize_uei_execution_binding(value: dict) -> dict:
-    """Target contract; public rule mutation stays on the legacy schema until cutover."""
+    """Canonical stored execution intent; local approval remains independent."""
     if isinstance(value, dict) and value == {'mode':'host-default'}:
         return {'mode':'host-default'}
     return normalize_ai_execution_binding(value)
@@ -5119,7 +5119,7 @@ def ai_rule_execution(row) -> Optional[dict]:
     if raw is None:
         return None
     try:
-        return normalize_ai_execution_binding(json.loads(raw))
+        return _parse_uei_execution_binding(raw)
     except (ValueError, TypeError):
         raise ControlPlaneError("Invalid stored AI execution binding") from None
 
@@ -5150,7 +5150,7 @@ def set_ai_access_rule(
             plane_db, "ai", expires, mode=mode, action=None, allow_past=expires_restore
         )
     if execution is not None:
-        execution = normalize_ai_execution_binding(execution)
+        execution = normalize_uei_execution_binding(execution)
     if job_timeout_seconds is not _UNSET_JOB_TIMEOUT and job_timeout_seconds is not None and (
         isinstance(job_timeout_seconds, bool) or not isinstance(job_timeout_seconds, int)
         or not 1 <= job_timeout_seconds <= 86400
@@ -5159,12 +5159,38 @@ def set_ai_access_rule(
     server_target = (destination == SERVER_SELF_TARGET if destination is not None else
                      existing is not None and existing["destination_ref_kind"] == "server"
                      and existing["destination_ref_id"] == SERVER_SELF_REF_ID)
-    if not server_target and (execution is not None or
-                              (existing is not None and ai_rule_execution(existing) is not None)):
-        raise ControlPlaneError(
-            "Execution accounts apply only to This Server (server:self). "
-            "Managed Hosts use existing Agent execution and central AI Access. "
-            "Create a separate Managed Host Rule; no changes were applied.")
+    prior_execution=ai_rule_execution(existing) if existing is not None else None
+    if prior_execution is not None and destination is not None:
+        # A binding belongs to one reviewed destination, never an implicit retarget.
+        if not server_target or existing["destination_ref_kind"]!="server":
+            old_kind=existing["destination_ref_kind"]
+            old_ref=existing["destination_ref_id"]
+            if destination==SERVER_SELF_TARGET:
+                target=("server",SERVER_SELF_REF_ID)
+            elif destination==TRUSTED_MANAGED_HOSTS_TARGET:
+                target=(TRUSTED_MANAGED_HOSTS_KIND,TRUSTED_MANAGED_HOSTS_REF_ID)
+            elif destination.startswith(MANAGED_HOST_GROUP_PREFIX):
+                target=(MANAGED_HOST_GROUP_KIND,resolve_managed_host_group_target(plane_db,destination))
+            else:
+                kind,ref=plane_db.resolve_ref(destination);target=(kind,ref["id"])
+            if target!=(old_kind,old_ref) and execution is None:
+                raise ControlPlaneError("Account-bound Rule retarget requires a fresh execution binding. No changes were applied.")
+    binding=execution if execution is not None else prior_execution
+    if (not server_target and binding is not None and binding!={"mode":"host-default"}
+            and (execution is not None or destination is not None or enabled is True)):
+        # Explicit names are meaningful only on one negotiated enrolled host.
+        client=None
+        if destination is not None and destination!=TRUSTED_MANAGED_HOSTS_TARGET and not destination.startswith(MANAGED_HOST_GROUP_PREFIX):
+            obj=plane_db.get_object(destination)
+            if obj is not None:client=plane_db.client_for_endpoint(obj["id"])
+        elif destination is None and existing is not None and existing["destination_ref_kind"]=="object":
+            client=plane_db.client_for_endpoint(existing["destination_ref_id"])
+        if (client is None or client["ai_execution_version"]!=1 or not client["ai_execution_profile_json"]
+                or not client["ai_execution_enrollment"] or client["ai_executor_platform"]=="windows"):
+            raise ControlPlaneError("Explicit execution accounts require one negotiated Managed Host or server:self. No changes were applied.")
+        profile=normalize_approved_execution_profile(json.loads(client["ai_execution_profile_json"]))
+        if not set(binding["accounts"])<=set(profile["accounts"]):
+            raise ControlPlaneError("Execution accounts are not in the target's reported approved profile. No changes were applied.")
     if oneshot and existing is None:
         missing = []
         if source is None:
@@ -5216,13 +5242,13 @@ def set_ai_access_rule(
     # A previously reviewed management account set cannot be reused as a
     # read-only executor binding. Validate the canonical Rule on every
     # account/permission edit, including ConfigurationBundle apply.
-    if server_target and enabled is not False and (permission is not None or execution is not None or enabled is True):
+    if enabled is not False and (permission is not None or execution is not None or enabled is True):
         wanted = (expand_permissions(plane_db, permission) if permission is not None else
                   _ai_rule_permissions(plane_db, existing) if existing is not None else set())
         read_only = wanted <= {"host-info","process-read","file-read"} and bool(wanted & {"process-read","file-read"})
         prior = ai_rule_execution(existing) if existing is not None else None
         binding = execution if execution is not None else prior
-        if read_only and binding is not None and (len(binding["accounts"]) != 1 or binding["default"] == "root"):
+        if read_only and binding is not None and binding!={"mode":"host-default"} and (len(binding["accounts"]) != 1 or binding["default"] == "root"):
             raise ControlPlaneError(
                 "Read-only This Server access requires a single nonprivileged reader binding. "
                 "Review the Rule in set ai-access or explicitly supply the configured reader; no changes were applied.")
@@ -5330,7 +5356,8 @@ def set_ai_access_rule(
                 "warning": "Review AI Access execution accounts and actual OS authority.",
                 "affected_rules": [name],
                 "before": "Previous execution binding",
-                "after": "Explicit accounts: " + ", ".join(execution["accounts"]),
+                "after": ("Approved nonadministrative host default" if execution=={"mode":"host-default"}
+                          else "Explicit accounts: " + ", ".join(execution["accounts"])),
             }
     return plane_db._mutate(
         "set ai-access %s" % name,
@@ -6135,6 +6162,8 @@ def _resolve_ai_execution_grant(
                 binding = _parse_uei_execution_binding(raw) if raw is not None else None
             else:
                 binding = ai_rule_execution(row)
+                if binding=={"mode":"host-default"}:
+                    continue
         except (ControlPlaneError, ValueError, TypeError):
             continue
         readonly = _ai_rule_permissions(plane_db, row) <= {"host-info", "process-read", "file-read"}

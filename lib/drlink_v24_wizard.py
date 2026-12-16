@@ -14,6 +14,7 @@ import re
 import sqlite3
 import sys
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 from drlink_control_db import ControlPlaneError, NoOpMutation
@@ -1321,9 +1322,12 @@ def run_ai_access_wizard(plane: ControlPlane, name: str, *, source_identity=None
             "Enabled": "YES" if before["enabled"] else "NO",
         }
         if previous_execution:
-            session.before["Default account"] = previous_execution["default"]
-            session.before["Accounts"] = ", ".join(previous_execution["accounts"])
-            _emit(io, "This Server account-bound Rule cannot be converted to a Managed Host Rule. Create a separate Rule.")
+            if previous_execution=={"mode":"host-default"}:
+                session.before["Execution"]="host-default"
+            else:
+                session.before["Default account"] = previous_execution["default"]
+                session.before["Accounts"] = ", ".join(previous_execution["accounts"])
+            _emit(io, "An account-bound Rule retains its reviewed destination. Create a separate Rule for another target.")
         else:
             _emit(io, "Current destination: %s. Selecting another destination REPLACES it; create a new Rule to add another." % before["destination"])
     try:
@@ -1377,9 +1381,6 @@ def run_ai_access_wizard(plane: ControlPlane, name: str, *, source_identity=None
                                       destinations + [trusted_label] + sorted(group_choices.values()), aliases=aliases)
             if destination == server_label:
                 destination = v24.SERVER_SELF_TARGET
-            if previous_execution and destination != v24.SERVER_SELF_TARGET:
-                _emit(io, "Create a separate Managed Host Rule; this account-bound Rule is unchanged.")
-                continue
             if destination in group_choices.values():
                 destination = next(key for key, label in group_choices.items() if label == destination)
                 if not _ask_yes_no(io, "Allow current and future trusted members of this Managed Host Group? Membership changes change access.", default=False):
@@ -1389,6 +1390,9 @@ def run_ai_access_wizard(plane: ControlPlane, name: str, *, source_identity=None
             if destination == v24.TRUSTED_MANAGED_HOSTS_TARGET:
                 if not _ask_yes_no(io, "Include ALL current AND future trusted Managed Hosts in this Rule?", default=False):
                     continue
+            if previous_execution and destination!=previous_destination:
+                _emit(io,"Create a separate Rule for another target; this account-bound Rule is unchanged.")
+                continue
             perms = [r["name"] for r in plane.conn.execute("SELECT name FROM permission_objects ORDER BY name")]
             perms += [r["name"] for r in plane.conn.execute("SELECT name FROM permission_groups ORDER BY name")]
             choice = _ask_choice(
@@ -1411,7 +1415,17 @@ def run_ai_access_wizard(plane: ControlPlane, name: str, *, source_identity=None
             paths: list[str] | None = None
             capabilities = _draft_permission_set(plane, session, permission)
             native = destination == v24.SERVER_SELF_TARGET
-            if capabilities & v24.FILE_PERMISSIONS or (native and "command-exec" in capabilities):
+            reported=None
+            dynamic=(destination==v24.TRUSTED_MANAGED_HOSTS_TARGET or destination.startswith(v24.MANAGED_HOST_GROUP_PREFIX))
+            if not native and not dynamic:
+                obj=plane.get_object(destination)
+                client=plane.client_for_endpoint(obj["id"]) if obj is not None else None
+                if (client is not None and client["ai_execution_version"]==1
+                        and client["ai_execution_profile_json"] and client["ai_execution_enrollment"]
+                        and client["ai_executor_platform"]!="windows"):
+                    import json
+                    reported=v24.normalize_approved_execution_profile(json.loads(client["ai_execution_profile_json"]))
+            if capabilities & v24.FILE_PERMISSIONS or ((native or reported or dynamic) and "command-exec" in capabilities):
                 existing_paths = v24.list_ai_policy_path_scopes(plane, name) if existing is not None else []
                 default_paths = ",".join(existing_paths) if existing_paths else (
                     "/**" if existing is None and capabilities == set(v24.PERMISSIONS) else None)
@@ -1442,6 +1456,23 @@ def run_ai_access_wizard(plane: ControlPlane, name: str, *, source_identity=None
                 paths = v24.parse_ai_paths_field(raw_paths)
             execution = None
             management = bool(capabilities & {"command-exec", "file-write", "file-upload", "file-download"})
+            if not native and (management or capabilities & {"process-read","file-read"}) and (reported or dynamic or previous_execution):
+                if dynamic or reported is None:
+                    execution={"mode":"host-default"}
+                    _emit(io,"Execution: each target's approved nonadministrative default; missing approval denies.")
+                else:
+                    choice=_ask_choice(io,"Execution binding",["Host default (nonadministrative)","Explicit approved account"])
+                    if choice=="Host default (nonadministrative)":
+                        execution={"mode":"host-default"}
+                    else:
+                        accounts=[name for name,spec in reported["accounts"].items()
+                            if management or not spec["administrative"]]
+                        if not accounts:raise ControlPlaneError("No reported nonadministrative account")
+                        selected=_ask_choice(io,"Default execution account",accounts)
+                        extra=[account for account in accounts if management and account!=selected and _ask_yes_no(
+                            io,"Also allow execution as %s?"%account,default=False)]
+                        execution=v24.normalize_ai_execution_binding({"default":selected,"accounts":[selected,*extra]})
+                    _emit(io,"Reported account eligibility is not live execution verification.")
             if destination == v24.SERVER_SELF_TARGET and management:
                 eligible = plane.native_mcp_local_accounts()
                 if not eligible:
@@ -1459,7 +1490,7 @@ def run_ai_access_wizard(plane: ControlPlane, name: str, *, source_identity=None
                     for account in eligible:
                         if account != default_account and _ask_yes_no(
                                 io, "Also allow execution as %s?" % account,
-                                default=bool(previous_execution and account in previous_execution["accounts"])):
+                                default=bool(previous_execution and account in previous_execution.get("accounts",[]))):
                             extra.append(account)
                     execution = v24.normalize_ai_execution_binding({
                         "default": default_account, "accounts": [default_account, *extra]})
@@ -1530,10 +1561,14 @@ def run_ai_access_wizard(plane: ControlPlane, name: str, *, source_identity=None
                 "Async Job cap: %s" % ("%s seconds" % job_timeout_seconds if job_timeout_seconds is not None else "inherit global cap"),
             ]
             if execution is not None:
-                session.draft["Default account"] = execution["default"]
-                session.draft["Accounts"] = ", ".join(execution["accounts"])
-                review_lines.extend(["Default account: " + execution["default"],
-                                     "Accounts: " + ", ".join(execution["accounts"])])
+                if execution=={"mode":"host-default"}:
+                    session.draft["Execution"]="host-default"
+                    review_lines.append("Execution: approved nonadministrative host default; no alternate account")
+                else:
+                    session.draft["Default account"] = execution["default"]
+                    session.draft["Accounts"] = ", ".join(execution["accounts"])
+                    review_lines.extend(["Default account: " + execution["default"],
+                                         "Accounts: " + ", ".join(execution["accounts"])])
             review_lines.insert(0, "Operation   : %s Rule" % ("UPDATE existing" if existing is not None else "CREATE new"))
             if previous_destination is not None and previous_destination != destination:
                 review_lines.insert(4, "Replace destination: %s -> %s (this Rule only)" % (previous_destination, destination))
@@ -1665,59 +1700,101 @@ def _external_ai_connection(plane, name, io, provider):
         _emit(io, "OAuth exchange not verified yet. Finish in the browser and check again.")
 
 
-def _configure_mcp_local_execution(plane, io):
-    # A real local administrator chooses OS authority. This is not
-    # an AI Access policy, and never derives privilege from a Rule.
-    if plane.root not in (None, "", "/") or os.geteuid() != 0 or not isinstance(io, TtyIO):
-        raise ControlPlaneError("Local execution setup requires an interactive administrator on the installed Server. No changes were applied.")
-    import subprocess
-    import pwd
-    _emit(io, "Select existing OS accounts for local execution. The AI Access Rule separately grants accounts and chooses its default.")
-    _emit(io, "Use the project owner for development; root may be added or selected alone if administrative access is required.")
-    def valid_users(raw):
-        names = raw.split(",")
-        if not names or any(not name or name != name.strip() for name in names) or len(set(names)) != len(names):
-            return "Enter unique existing OS account names separated by commas."
-        try:
-            for name in names:
-                pwd.getpwnam(name)
-        except KeyError:
-            return "Execution account does not exist."
-        return None
-    previous = plane.native_mcp_local_accounts()
-    configured = plane.native_mcp_configured_profile()
-    replace = False
-    if configured and not previous:
-        _emit(io, "Existing local execution profile is not ready. Review replacement; existing authority will not be inherited automatically.")
-        if not _ask_yes_no(io, "Review replacement of the invalid profile?", default=False):
-            raise WizardCancelled()
-        replace = True
-        previous = configured["accounts"]
-    elif previous:
-        replace = _ask_choice(io, "Existing Server execution profile",
-            ["Add accounts (preserve existing scopes)", "Replace accounts and paths (review effective Rule impact)"]) == "Replace accounts and paths (review effective Rule impact)"
-    users = _ask_text(io, "Eligible OS accounts (comma separated)",
-                      default=",".join(previous) or None, validate=valid_users).split(",")
-    old_roots = sorted({root for item in plane.native_mcp_account_details() for root in item["roots"]})
-    # No implicit filesystem-wide fallback when repairing a bad profile.
-    roots = _ask_text(io, "Direct file roots / initial directories (colon separated)",
-                      default=":".join(old_roots) or (None if configured else "/"))
-    argv = [sys.executable, "/usr/local/lib/drlink/operator-native-mcp-full-control.py", "--configure-installed"]
-    if replace:
-        argv.append("--replace-profile")
-    for user in users:
-        argv.extend(["--exec-account", user])
-    for path in roots.split(":"):
-        argv.extend(["--allowed-root", path])
-    normal = [name for name in users if pwd.getpwnam(name).pw_uid != 0]
-    if normal:
-        reader = normal[0] if len(normal) == 1 else _ask_choice(io, "Read-only executor", normal)
-        argv.extend(["--read-user", reader])
-    if any(pwd.getpwnam(user).pw_uid == 0 for user in users):
-        _emit(io, "Administrative UID 0 requires explicit approval at the reviewed activation step.")
-        argv.append("--allow-root")
-    return subprocess.run(argv, check=False).returncode
+def _local_execution_record(plane):
+    from frp_server_config import load_server_execution_record,ConfigError
+    from drlink_v24_runtime import load_agent_execution_record
+    role=v24.detect_cli_role(plane.root)
+    try:
+        if role=="server":return role,load_server_execution_record(plane.root)
+        if role=="agent":return role,load_agent_execution_record(plane.root)
+    except (ConfigError,OSError,ValueError) as exc:
+        raise ControlPlaneError("Protected local execution approval unavailable") from exc
+    raise ControlPlaneError("Local execution setup requires one installed Server or Agent role")
 
+
+def _local_execution_review(plane,io,action):
+    """Shared reviewed local workflow. The public caller owns the TTY/root gate."""
+    from drlink_mcp_full_control import approve_execution_profile,FullControlDenied
+    from frp_server_config import persist_server_execution_approval,ConfigError
+    from drlink_v24_runtime import persist_approved_agent_execution
+    role,current=_local_execution_record(plane)
+    generation=current["generation"] if current else None
+    old=current["profile"] if current else None
+    _emit(io,"Local execution identity — "+v24.role_label(role))
+    _emit(io,"Current approval: "+("approved" if old else "withdrawn" if current else "not configured"))
+    if old:
+        _emit(io,"Default: "+old["default"]+"; Accounts: "+", ".join(old["accounts"]))
+    if action=="status":
+        _emit(io,"Stored approval only; live OS execution: NOT TESTED")
+        return 0
+    if action=="withdraw":
+        if not _ask_yes_no(io,"Withdraw local execution approval? Running jobs will be revoked",default=False):
+            raise WizardCancelled()
+        selected=None;settings=None
+    else:
+        _emit(io,"Choose existing OS accounts explicitly. No AI Access Rule or OS permission is created.")
+        _emit(io,"Command execution is not a filesystem sandbox.")
+        import pwd
+        def valid_names(raw):
+            names=raw.split(",")
+            if not names or any(not name or name!=name.strip() for name in names) or len(set(names))!=len(names):
+                return "Enter unique existing OS account names separated by commas."
+            try:
+                for name in names:pwd.getpwnam(name)
+            except KeyError:return "Account does not exist."
+            return None
+        names=_ask_text(io,"Approved existing OS accounts (comma separated)",validate=valid_names).split(",")
+        selected=_ask_choice(io,"Default execution account",names)
+        settings={}
+        for name in names:
+            user=pwd.getpwnam(name)
+            admin=_ask_yes_no(io,"Explicitly approve administrative execution as "+name+"?",default=False)
+            if user.pw_uid==0 and not admin:
+                raise ControlPlaneError("UID 0 requires explicit administrative approval. No changes were applied.")
+            def valid_roots(raw):
+                return None if raw and all(Path(path).is_absolute() and Path(path).is_dir() for path in raw.split(":")) else "Enter existing absolute directories."
+            roots=_ask_text(io,"Approved roots for "+name+" (colon separated)",validate=valid_roots).split(":")
+            cwd=_ask_text(io,"Default initial directory for "+name,
+                validate=lambda raw:None if raw and Path(raw).is_absolute() and Path(raw).is_dir() else "Enter an existing absolute directory.")
+            settings[name]={"administrative":admin,"roots":roots,"cwd":cwd}
+        try:review=approve_execution_profile(selected,settings)
+        except FullControlDenied as exc:raise ControlPlaneError(str(exc)) from exc
+        _emit(io,"Review approved default: "+selected)
+        for name,spec in review["accounts"].items():
+            _emit(io,"%s (UID %s; administrative=%s) roots=%s cwd=%s"%(name,spec["identity"]["uid"],
+                spec["administrative"],", ".join(spec["roots"]),spec["cwd"]))
+        if not _ask_yes_no(io,"Apply this local execution approval?",default=False):
+            raise WizardCancelled()
+    try:
+        profile=None if settings is None else approve_execution_profile(selected,settings)
+        if settings is not None and (profile["accounts"]!=review["accounts"] or profile["default"]!=review["default"]):
+            raise ControlPlaneError("Local identity changed after review. No changes were applied.")
+        if role=="server":
+            persist_server_execution_approval(plane.root,expected_generation=generation,profile=profile)
+        else:
+            persist_approved_agent_execution(plane.root,profile,expected_generation=generation)
+    except (ConfigError,FullControlDenied,OSError,ValueError) as exc:
+        raise ControlPlaneError(str(exc)) from exc
+    _emit(io,"Local execution approval "+("withdrawn" if action=="withdraw" else "saved")+".")
+    _emit(io,"AI Access remains separate. Live OS execution: NOT TESTED.")
+    return 0
+
+
+def run_local_execution_setup(plane,action="configure",io=None):
+    if action not in ("status","configure","withdraw"):
+        raise ControlPlaneError("Usage: system execution [status|configure|withdraw]")
+    io=io or _io()
+    if action!="status" and (plane.root not in (None,"","/") or os.geteuid()!=0
+            or not isinstance(io,TtyIO) or not sys.stdin.isatty()):
+        raise ControlPlaneError("Local execution changes require an interactive administrator on the installed host. No changes were applied.")
+    try:
+        return _local_execution_review(plane,io,action)
+    except WizardCancelled:
+        _emit(io,_cancel_message());return 1
+
+
+def _configure_mcp_local_execution(plane, io):
+    return run_local_execution_setup(plane,"configure",io)
 
 def _guided_mcp_configuration(plane, io):
     from drlink_control_cli import _guide_mcp_server

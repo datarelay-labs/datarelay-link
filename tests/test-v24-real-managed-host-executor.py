@@ -375,7 +375,7 @@ class RealManagedHostExecutorTests(unittest.TestCase):
             claim_token=late['claim_token'],attempt_id=late['attempt_id'])
         profile=full.approve_execution_profile(account.pw_name,{account.pw_name:{
             'administrative':False,'roots':[str(self.agent_a_root)],'cwd':str(self.agent_a_root)}})
-        runtime.persist_approved_agent_execution(self.agent_a_tmp,profile,expected_generation=None)
+        runtime.persist_approved_agent_execution(self.agent_a_tmp,profile,expected_generation=runtime.load_agent_execution_record(self.agent_a_tmp)["generation"])
         report={'version':1,'profile':profile,'worker':'file-v1'}
         mgmt.claim_ai_jobs_on_server(root=self.agent_a_tmp,execution=report)
         changed_rule=queued(self.agent_a_root/'changed-rule')

@@ -2643,6 +2643,10 @@ def _match_system(tokens, role, names=None):
         return _control_plane_ok(tokens)
     if op == "diff" and len(tokens) >= 3 and tokens[2] == "configuration":
         return _control_plane_ok(tokens)
+    if op=="execution":
+        if len(tokens)>3 or (len(tokens)==3 and tokens[2] not in ("status","configure","withdraw")):
+            return incomplete("Unknown execution setup operation.",["system execution","system execution status","system execution withdraw"])
+        return _control_plane_ok(tokens)
     if op in CONTROL_PLANE_SYSTEM:
         return _control_plane_ok(tokens)
     if op == "revoke":

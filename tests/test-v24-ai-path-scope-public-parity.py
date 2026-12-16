@@ -362,6 +362,72 @@ class AiPathScopePublicParity(unittest.TestCase):
         self.plane.record_ai_executor_platform('a'*32,'windows')
         self.assertEqual(resolve()['reason_code'],'UNSUPPORTED_EXECUTION_PROFILE_PLATFORM')
 
+    def test_uei_public_host_default_and_explicit_binding_roundtrip(self):
+        import json,yaml
+        v24.set_permission_object(self.plane,"uei-ops",permissions=["host-info","command-exec"],oneshot=True)
+        def stored(name):
+            row=self.plane.conn.execute("SELECT * FROM ai_policy_rules WHERE name=?",(name,)).fetchone()
+            return v24.ai_rule_execution(row)
+        rc,out,err=self._run("set","ai-access","uei-public","source","bot","destination","ubuntu-prod",
+            "permission","uei-ops","paths",self.vendor_glob,"execution","host-default","enabled")
+        self.assertEqual(rc,0,err)
+        self.assertEqual(stored("uei-public"),{"mode":"host-default"})
+        self.assertEqual(self._auth("exec")["action"],"DENY")
+        rc,out,err=self._run("show","ai-access","uei-public")
+        self.assertEqual(rc,0,err);self.assertIn("host-default",out)
+        rc,out,err=self._run("set","ai-access","uei-public","execution","host-default",
+            "accounts","root","default-account","root")
+        self.assertNotEqual(rc,0)
+        self.assertEqual(stored("uei-public"),{"mode":"host-default"})
+        def entry(name,uid,admin=False):
+            return {"identity":{"name":name,"uid":uid,"gid":uid,"home":"/home/"+name,
+                "groups":[uid],"shell":"/bin/sh","source":"a"*64},"administrative":admin,
+                "roots":[str(self.vendor)],"cwd":str(self.vendor)}
+        profile={"version":1,"generation":"b"*64,"default":"developer",
+            "accounts":{"developer":entry("developer",1000),"other":entry("other",1001),"root":entry("root",0,True)}}
+        self.plane.record_uei_executor("a"*32,enrollment="c"*64,profile=profile,worker="native-job-v1")
+        def resolve(**extra):
+            return v24.resolve_ai_execution_grant(self.plane,identity="bot",destination="ubuntu-prod",
+                capability="exec",operand=str(self.vendor),local_accounts=list(profile["accounts"]),
+                approved_profile=profile,**extra)
+        self.assertEqual(resolve()["account"],"developer")
+        self.assertEqual(resolve(run_as="other")["action"],"DENY")
+        from frp_ctl_grammar import match
+        grammar=match(["set","ai-access","uei-public","execution","host-default"],"server")
+        self.assertEqual(grammar["status"],"ok",grammar)
+        script=ScriptedIO(["bot","ubuntu-prod","uei-ops",self.vendor_glob,
+            "Host default (nonadministrative)","","y","1"])
+        set_wizard_io(script)
+        rc,out,err=self._run("set","ai-access","uei-public")
+        set_wizard_io(None)
+        self.assertEqual(rc,0,err)
+        self.assertEqual(stored("uei-public"),{"mode":"host-default"})
+        self.assertIn("Execution binding","".join(script.out))
+        rc,out,err=self._run("set","ai-access","uei-public","accounts","developer,other","default-account","developer")
+        self.assertEqual(rc,0,err)
+        self.assertEqual(resolve(run_as="other")["account"],"other")
+        self.assertEqual(resolve(run_as="root")["action"],"DENY")
+        document={"configurationBundle":{"context":"server","aiAccess":{"rules":[{
+            "name":"uei-public","execution":{"mode":"host-default"}}]}}}
+        plan=prepare_v24_plan(self.plane,yaml.safe_dump(document),role="server")
+        apply_v24_plan(self.plane,plan,confirm=True)
+        self.assertEqual(stored("uei-public"),{"mode":"host-default"})
+        exported=yaml.safe_load(export_configuration_v24(self.plane))
+        rule=next(r for r in exported["configurationBundle"]["aiAccess"]["rules"] if r["name"]=="uei-public")
+        self.assertEqual(rule["execution"],{"mode":"host-default"})
+        self.assertEqual(resolve(run_as="other")["action"],"DENY")
+        with self.assertRaises(v24.ControlPlaneError):
+            v24.set_ai_access_rule(self.plane,"uei-public",destination="server:self",confirm=True)
+        self.assertEqual(stored("uei-public"),{"mode":"host-default"})
+        for value in (None,{"mode":"host-default","accounts":["root"]},{"mode":"root"}):
+            document["configurationBundle"]["aiAccess"]["rules"][0]["execution"]=value
+            with self.assertRaises(v24.ControlPlaneError):
+                prepare_v24_plan(self.plane,yaml.safe_dump(document),role="server")
+        self.plane.record_uei_executor("a"*32,enrollment="c"*64,profile=None)
+        self.assertEqual(self._auth("exec")["action"],"DENY")
+        rc,out,err=self._run("set","ai-access","uei-public","disabled")
+        self.assertEqual(rc,0,err)
+
     def test_execution_binding_cli_bundle_roundtrip_and_omitted_edit(self):
         import yaml
         v24.set_permission_object(self.plane, "ops", permissions=["host-info", "command-exec"], oneshot=True)

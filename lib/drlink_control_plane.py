@@ -8355,9 +8355,48 @@ class ControlPlane:
             pass
         return None
 
+    def _native_mcp_approved_snapshot(self):
+        """Return the local approval record and currently resolvable accounts,
+        not a claim that the live MCP owner or an AI grant is ready."""
+        from frp_server_config import load_server_execution_record,server_execution_migration_required,ConfigError
+        import drlink_mcp_full_control as full
+        from pathlib import Path
+        path=Path(self.root or "/")/"etc/drlink/config.json"
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return None,{}
+        try:
+            if not server_execution_migration_required(self.root):return None,{}
+            record=load_server_execution_record(self.root)
+            accounts={}
+            if record and record["profile"]:
+                for name in record["profile"]["accounts"]:
+                    try:accounts[name]=full.approved_execution_account(record["profile"],name)
+                    except (full.FullControlDenied,OSError):continue
+            return record,accounts
+        except (ConfigError,OSError,ValueError,ControlPlaneError):
+            # An invalid record must not be mistaken for legacy eligibility.
+            return {"profile":None,"invalid":True},{}
+
     def native_mcp_runtime_status(self) -> dict:
-        from drlink_mcp_full_control import execution_profile_status
-        return execution_profile_status(self._native_mcp_runtime_settings())
+        settings=self._native_mcp_runtime_settings()
+        record,accounts=self._native_mcp_approved_snapshot()
+        if record is None:
+            from drlink_mcp_full_control import execution_profile_status
+            return execution_profile_status(settings)
+        status={"self":None,"local":None,"full":None,"admin":None,
+            "profile_consistency":"INVALID" if record.get("invalid") else "STORED",
+            "profile_reason":"Protected local execution approval",
+            "readiness":"Unknown" if accounts else "Not ready",
+            "reason":"Stored approval; live owner/AI operation NOT TESTED" if accounts else
+                     "No current approved local execution account"}
+        if settings is not None:
+            for key,suffix in (("self","SELF_ENABLED"),("local","LOCAL_EXEC_ENABLED"),
+                               ("full","FULL_CONTROL_ENABLED"),("admin","ADMIN_ENABLED")):
+                raw=settings.get("DRLINK_MCP_SERVER_"+suffix)
+                status[key]=None if raw is None else raw=="1"
+        return status
 
     def _native_mcp_verified_accounts(self, settings):
         """Use the executor's own account and cwd validation for operator choices."""
@@ -8372,6 +8411,11 @@ class ControlPlane:
     def native_mcp_configured_profile(self) -> dict:
         """Operator repair hint only, never an authorization or readiness claim."""
         import drlink_mcp_full_control as full
+        record,accounts=self._native_mcp_approved_snapshot()
+        if record is not None:
+            profile=record.get("profile")
+            return {"accounts":sorted(accounts),"roots":sorted({root for account in accounts.values() for root in account.roots}),
+                    "reader":next((name for name,account in accounts.items() if not account.approved_administrative),None)} if profile else {}
         settings = self._native_mcp_runtime_settings()
         if not settings:
             return {}
@@ -8384,10 +8428,18 @@ class ControlPlane:
                 "reader":settings.get("DRLINK_MCP_SERVER_READ_USER") or None}
 
     def native_mcp_local_accounts(self) -> list[str]:
+        record,accounts=self._native_mcp_approved_snapshot()
+        if record is not None:return sorted(accounts)
         return sorted(self._native_mcp_verified_accounts(self._native_mcp_runtime_settings()))
 
     def native_mcp_reader_account(self) -> str | None:
         import drlink_mcp_full_control as full
+        record,accounts=self._native_mcp_approved_snapshot()
+        if record is not None:
+            if not record.get("profile"):return None
+            default=record["profile"]["default"]
+            return next((name for name in [default,*sorted(accounts)]
+                if name in accounts and accounts[name].uid!=0 and not accounts[name].approved_administrative),None)
         settings = self._native_mcp_runtime_settings()
         accounts = self._native_mcp_verified_accounts(settings)
         return full.reader_execution_account(accounts, settings) if accounts else None
@@ -8397,7 +8449,8 @@ class ControlPlane:
 
     def native_mcp_account_details(self) -> list[dict]:
         import drlink_mcp_full_control as full
-        accounts = self._native_mcp_verified_accounts(self._native_mcp_runtime_settings())
+        record,accounts=self._native_mcp_approved_snapshot()
+        if record is None:accounts=self._native_mcp_verified_accounts(self._native_mcp_runtime_settings())
         return [{"account":name,"uid":account.uid,
                  "cwd":full.default_cwd(account),"roots":list(account.roots)}
                 for name,account in sorted(accounts.items())]
@@ -8407,6 +8460,8 @@ class ControlPlane:
         import drlink_v24 as v24
         import drlink_mcp_full_control as full
         settings = self._native_mcp_runtime_settings()
+        record,_approved = self._native_mcp_approved_snapshot()
+        status = self.native_mcp_runtime_status() if record is not None else None
         atoms = v24.expand_permissions(self, permission) if (
             v24.get_permission_object(self, permission) or v24.get_permission_group(self, permission)) else {permission}
         result = []
@@ -8416,6 +8471,9 @@ class ControlPlane:
                 state = ("DENY" if not allowed else "NOT TESTED" if settings is None else
                     "CONFIGURED" if settings.get("DRLINK_MCP_SERVER_SELF_ENABLED")=="1" else "DENY")
                 result.append({"permission":atom,"result":state,"reason":"Server-self endpoint; live call not tested"})
+                continue
+            if record is not None:
+                result.append({"permission":atom,"result":"NOT TESTED","reason":status["reason"]})
                 continue
             if settings is None:
                 result.append({"permission":atom,"result":"NOT TESTED","reason":"Running Bridge configuration not verified"})

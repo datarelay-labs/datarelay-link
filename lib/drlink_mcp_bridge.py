@@ -1143,7 +1143,11 @@ class MCPBridge:
         payload = None
 
         # A caller cannot impersonate a Server by providing a managed endpoint name.
-        if os.environ.get("DRLINK_MCP_SERVER_SELF_ENABLED") == "1" and canonical:
+        self_enabled=os.environ.get("DRLINK_MCP_SERVER_SELF_ENABLED")
+        # Host-info remains independently authorized even after local execution
+        # withdrawal; its execution_context reports the denied approval.
+        native_info=self._native_server_selected and self_enabled is None
+        if (self_enabled=="1" or native_info) and canonical:
             decision = self._authorize(principal, target, canonical, operand or None)
             if decision["action"] == "ALLOW":
                 if name in ("get_server", "get_system_info"):
