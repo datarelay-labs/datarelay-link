@@ -118,3 +118,7 @@ real-environment acceptance requirements.
 ## Disposition / known remaining work
 
 PR #305 is historical tracking for the original remediation; use the current exact Main or designated qualification candidate, not the historical PR, for new acceptance evidence. Source tests and live Server/Agent upgrades and public :6001 end-to-end acceptance remain separate. The connected DRLink MCP exposes Managed Hosts and, only when AI Access separately authorizes it, the Server itself (Server-self target, PR #237). Whether it can mutate Server-only Network Objects or perform Server deployment depends on that authorization and the execution profile in effect; record the actual capability from receipts, not from this document. A service intentionally not listening on LAN :443 must not be marked an HTTPS relay regression. Mark these outcomes `NOT_RUN`, `BLOCKED_TOOLING`, or `FAIL` from actual receipts; never PASS from a code review.
+
+## UEI enrollment compatibility (target)
+
+Zero-Touch remains connectivity enrollment, not an automatic AI execution account grant. Configure the existing default account through reviewed host setup; a missing/default/unsupported execution model fails closed for AI only. Never infer root/SYSTEM from an installer or Agent service account. Preserve the existing enrollment trust, single-command and lifecycle gates.

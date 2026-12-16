@@ -98,3 +98,7 @@ After each real Direct/AI scenario action, **update the existing scenario-result
 **Release state remains HOLD** until actual independent E2E, CLI-FCS, machine qualification, CI/hash/provenance/smoke and owner acceptance gates pass.
 
 For the planned Universal MCP candidate, execute the actual four-client UMCP-6/7 acceptance in the [canonical DL-9 roadmap](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30) in addition to the retained owner/UI gate; do not infer interoperability from SDK or synthetic evidence.
+
+## UEI integrated qualification (target)
+
+After the UEI-1 document gate and UEI-2/3 implementation, run the integrated native campaign within the existing authorized estate and scenario ledger. Verify real setup/default account UX and independent actual AI operations, revocation/disconnect/restart, no implicit administrative rollback, and unaffected network connectivity. Preserve previous active lanes, fixture credentials, existing release gates and exact Source HEAD. No duplicate test actor or installed permissions change from this note.

@@ -210,3 +210,7 @@ system diagnostics
 ```
 
 Policy-test output and Remote Service runtime status should be read separately: authorization can be ALLOW while connectivity is DEGRADED.
+
+## UEI separation from Remote Access (target)
+
+Unified Execution Identity changes AI execution authorization only. An unconfigured or incompatible AI executor must not disable existing Remote Services, Remote Access or enrollment. Remote Access is not proof of execution account eligibility and does not grant a shell through MCP.

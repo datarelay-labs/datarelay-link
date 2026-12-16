@@ -150,3 +150,7 @@ This table is a policy planning record, not a forged owner-signature or confirma
 For the **documentation-only draft**, acceptance means: 116 unique unchanged IDs, traceable contract headings, no removals/downgraded tests, no source changes, no silent release-gate relaxation, no active-run mutation, no unauthorized production action, and a separate draft PR for review.
 
 Track: mandatory requirement coverage; platform-specific mandatory coverage; unverified high-risk cells; genuine external traffic/negative evidence rate; unresolved major regressions; environment/tool blockers; harness false-PASS/false-FAIL; flaky attempts; per-lane elapsed time and duplicated runs. Do not fabricate targets or outcomes.
+
+## UEI evidence boundary (target)
+
+Require actual native OS or VM for each claimed execution platform: account token/UID, groups, environment, ownership, credential isolation fixture, descendant containment, local expiry without Server, restart and mixed-version/restore/rollback floor. Document which test is source/fixture/native/actual-client and never infer one from another. Existing test methods, exact-HEAD, two complete Full User runs and performance/soak gates remain binding.

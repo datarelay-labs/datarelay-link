@@ -65,3 +65,7 @@ Release manifests and source provenance continue to identify the source revision
 ## Rollback
 
 Before an approved promotion, retain the prior immutable versioned objects and manifest. Rollback selects a previously verified manifest and exact object paths; it does not overwrite package bytes. This repository's TEST workflow does not promote, roll back, or delete any object.
+
+## UEI packaging and recovery (target)
+
+Package only the integrated existing execution core and native workers; verify exact artifact lineage and manifest/installer/repair consistency across platforms. No separate worker engine or new advertised tool in old artifacts. UEI candidate must prove rollback and backup restore cannot re-enable implicit root/SYSTEM, including a mixed-version Server/Agent pair; preserve connectivity. Regenerate derived outputs only from frozen implemented source and verify hashes and schema parity before qualification.

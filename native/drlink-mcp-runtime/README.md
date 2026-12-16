@@ -120,3 +120,7 @@ python3 scripts/check-native-linux-abi.py --target x86_64-unknown-linux-gnu
 On native macOS, use the existing `scripts/build-native-runtime-assets.sh`.
 Host-default Linux Cargo builds are useful for unit tests but are not the
 qualified distribution assets.
+
+## UEI shared execution boundary (target)
+
+Reuse bounded native process/file/pipe primitives and existing job ownership. Python retains canonical AI Access, account/Grant resolution, durable lifecycle and audit; native code enforces the selected OS execution boundary and bounded I/O. No duplicate account policy or worker; unsupported native fallback must preserve the same account and fail-closed grant semantics. Native platform and containment qualification remain pending.

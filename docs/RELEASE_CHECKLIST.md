@@ -546,3 +546,7 @@ BLOCKERS=
 ## Pending IE/AP release acceptance
 
 When the owner-approved IE/AP scope is admitted to a release candidate, require the exact-candidate restricted-network installation, proxy isolation, update/reboot, denial and real Remote Access evidence defined in Full User E2E. No new proxy engine or port, no direct fallback, no trust downgrade. Existing release gates remain mandatory; this planned scope has no PASS receipt.
+
+## UEI release gate additions (target)
+
+Before marking UEI complete, require documented final architecture and all-path document/public-surface reconciliation, exact source/derived artifact integrity, real native account/HOME/ownership/OS-permission checks, supported-platform containment and offline expiry/revocation/restart, mixed-version/upgrade/downgrade/rollback/restore deny-floor, default/optional-account UX and actual authorized/denied MCP operations. Preserve all existing full real/user E2E and release gates; no source/fixture-only PASS or implicit production approval.

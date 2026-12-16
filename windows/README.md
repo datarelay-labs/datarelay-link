@@ -67,3 +67,7 @@ or loss of this file cannot be assumed to preserve identity; administrator revie
 required if the machine identity conflicts with enrolled state.
 
 The Windows client reuses the same server enrollment and management model. It does not fork a Windows-only API.
+
+## UEI Windows target
+
+The existing Windows execution and management paths remain distinct from the planned UEI support. SYSTEM is not an implicit execution account; an actual approved OS account/token and existing Job Object must be qualified on native Windows before enabling UEI. Do not change service account or add a credential vault.

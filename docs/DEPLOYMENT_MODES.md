@@ -305,3 +305,7 @@ Environment: `FRP_DEPLOYMENT_MODE=direct|single443`,
 Internal backend ports can be overridden with the existing
 `FRP_CONTROL_LISTEN_PORT` and `FRP_ALLOCATOR_LISTEN_PORT` variables.
 The WebSocket path is not an installer setting.
+
+## UEI independence of deployment topology (target)
+
+Direct and single-443 transport choices remain unchanged. For either mode, UEI account eligibility is local to the actual execution target and never inferred from a Relay route, service account or connectivity. Missing/unsupported execution configuration denies AI execution without disabling Remote/Internet Access. No additional public listener or authorization system is introduced.

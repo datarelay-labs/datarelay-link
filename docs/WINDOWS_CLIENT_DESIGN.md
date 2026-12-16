@@ -93,3 +93,7 @@ Windows uses the same Agent Host public command model as Linux/macOS. The native
 - Mock allocator HTTPS where feasible
 - Linux `./tests/run-all.sh` must remain PASS
 - Native Windows generated entry must match the canonical command fields, with public/private HTTPS and FQDN/IP parity, retry, and automatic first-claim enrollment verified.
+
+## UEI native Windows boundary (target)
+
+Bind approved account identity to an actual Windows token and stable SID/account generation, profile, groups and existing rights. Use the existing Windows executor/Job Object as the native boundary; qualify token/profile loading and descendant containment without password storage or SYSTEM fallback. Account name alone is not an identity proof. Revocation, offline expiry, restart and old backup must preserve the execution floor; unsupported account/token paths fail closed. Windows implementation and actual native evidence are pending, not a Linux parity claim.

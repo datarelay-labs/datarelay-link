@@ -162,3 +162,7 @@ CLI-only exhaustive requests execute `CLI_EXHAUSTIVE_AUDIT.md`. Retained AI/MCP 
 ## Pending owner-approved IE/AP design (2026-12-11)
 
 [Product Master](PRODUCT_MASTER.md) and [Roadmap](DATA_RELAY_ROADMAP.md) own the approved scope; [Controlled Egress](CONTROLLED_EGRESS.md), [Deployment Modes](DEPLOYMENT_MODES.md), [Security](SECURITY.md) and [Zero-Touch](ZERO_TOUCH_REGRESSION_CONTROL.md) define boundaries; CLI/installation/OS/upgrade docs describe planned UX. These sections are future behavior, not current installed capability. Existing CLI catalog and E2E IDs remain authoritative for the current candidate until implementing source and derived artifacts are reconciled. No separate design document or new proxy subsystem.
+
+## UEI document authority (P0)
+
+The [Product Master](PRODUCT_MASTER.md) and [AI Access contract](AI_ACCESS_MCP.md) define the owner-approved target; [Control Plane Architecture](CONTROL_PLANE_ARCHITECTURE.md#unified-execution-identity-uei-target) carries the design candidate; [Roadmap](DATA_RELAY_ROADMAP.md) and [file inventory](UEI_DOCUMENT_RECONCILIATION.md) track the mandatory all-document reconciliation before design freeze and at final qualification. Historical 2026-11-28 Server-self-only statements are not current UEI policy; installed capability claims still require exact evidence.

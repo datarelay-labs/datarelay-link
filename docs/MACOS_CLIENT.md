@@ -82,3 +82,7 @@ retained and must be released explicitly on the server with:
 ```bash
 unset managed-host <HOST>
 ```
+
+## UEI execution support boundary (target)
+
+Use an approved existing macOS account, preserving real HOME, groups, filesystem rights and user development configuration. Reuse existing launchd and POSIX execution runtime; verify account replacement, supplementary groups, process containment, disconnect and restart on actual Apple Silicon macOS. Do not assume Linux cgroups or qualify from Linux fixtures. Until supported and configured, deny UEI AI execution while preserving existing connectivity.

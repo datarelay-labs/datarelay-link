@@ -144,3 +144,7 @@ evidence remain open. The Linux Bridge-to-Agent fixture covers command durations
 The native Windows executor explicitly returns `UNSUPPORTED` for asynchronous Managed Host job
 operations before invoking its synchronous shell executor; this prevents accidental command
 execution but does not implement Windows long-job supervision or ConPTY.
+
+## UEI durable execution identity (target)
+
+Keep the existing JobSupervisor, job IDs, timeout caps, cursors, claim/complete protocol and terminal metadata. Bind job_start to the approved local default or explicit allowed run_as and exact account identity; poll/input/stop inherit it without switch. Recheck current grants and independently bound local expiry during disconnection; the Server sweep is additional protection, not the offline authority. Account/group/default changes, revocation and expiry fence access and terminate tracked descendants through native containment. Restart verifies process start/boot, account identity, grant expiry and containment; unknown execution is quarantined and never replayed. Existing process-group cleanup and 30-second Server sweep alone do not establish detached descendant termination or offline expiry. Apply the same contract to transient Server jobs; public compatibility is retained until versioned UEI qualification.

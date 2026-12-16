@@ -186,3 +186,7 @@ under `ProgramData` persists across reboot.
 - No secrets in `client-state.json` or status/info output
 - CA pin required for first enrollment
 - Identity private key: DPAPI on Windows; plain restricted file only under Linux test root (`FRP_WINDOWS_ROOT`) with a warning
+
+## UEI execution support boundary (target)
+
+Existing SYSTEM lifecycle identity is not an AI execution grant. Use an explicitly approved existing Windows account and actual token/SID/profile/OS rights, not password vault, inherited SYSTEM or user-name substitution. Reuse native Windows executor and Job Object, qualify token identity, profile, file ownership, descendant termination and restart on native Windows. No auto-grant on install/upgrade/rollback; until compatible and configured, deny AI execution while retaining connectivity.

@@ -219,3 +219,7 @@ Relay Engine is the pinned upstream `fatedier/frp` dependency.
 Stable publication requires the exact qualified HEAD, immutable tag, immutable artifacts, checksums, release manifest, release notes, and required E2E evidence.
 
 If product/dependency/generated release bytes change after final qualification, qualification must be repeated according to `RELEASE_CHECKLIST.md`.
+
+## UEI migration, downgrade and restore floor (target)
+
+Version negotiation and persisted state must deny incompatible or unconfigured AI execution on both Server and Agent, including an old installed executor, restored backup and supported rollback. Legacy root/SYSTEM or old admin permission alone never creates a new account grant. Preserve identities, policy and Remote/Internet Access; compare exact previous/proposed approved account state and invalidate stale grants. Drain/revoke tracked jobs before unsafe migration, verify recovery identity and never replay an uncertain command. Reject rollback/restore that cannot maintain the floor rather than silently allowing inherited privilege. Native installed upgrade/downgrade/backup/restore qualification is required before UEI activation.

@@ -119,3 +119,7 @@ The selected runtime performs implementation, deterministic testing, and termina
 Retained AI/MCP behavior is audited only where applicable by `docs/FULL_USER_E2E_SCENARIOS.md` and `docs/CLI_FEATURE_SCENARIO_RECONCILIATION.md`; there is no separate external AI configuration-adviser command audit.
 `Full User E2E` → `docs/FULL_USER_E2E_SCENARIOS.md`.
 Execute the selected contract rather than creating a new checklist.
+
+## UEI P0 — owner direction 2026-12-16
+
+At the safe integrated checkpoint, UEI-1 precedes UEI implementation. Preserve existing Web/NRA/MCP worktrees and signed scope authority. Follow the canonical roadmap and [document inventory](docs/UEI_DOCUMENT_RECONCILIATION.md); update all affected current docs and public source, explicitly distinguish historical contracts, verify parity before design freeze and after implementation. No competing engine, root fallback, service-account workaround, speculative generated capability, production/account change or release. Reuse the existing execution authority and native workers. Do not claim UEI complete on source-only evidence.

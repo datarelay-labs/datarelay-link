@@ -2470,3 +2470,7 @@ Full User E2E PASS, AI/MCP acceptance or v2.4.0 release authority.
 
 Refer to docs/CLI_ONLY_E2E_BLOCKER_AUDIT.md for a per-contract assessment of
 real prerequisites versus artificial test-start restrictions.
+
+## UEI CLI surface scope (target)
+
+Preserve the original 102 non-AI/MCP scenario IDs and exclusions. When UEI is implemented, reconcile role-aware existing host setup, configuration export/test/diff/apply, diagnostics and upgrade/backup/restore CLI for default-account readiness and security-floor state. Actual AI execution, identity and revocation evidence belongs to Full User/native tests; this CLI-only run does not substitute for it.

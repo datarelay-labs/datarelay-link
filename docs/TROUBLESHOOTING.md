@@ -142,7 +142,7 @@ AI authentication
 AI Access policy
 destination selector
 Permission Object / Permission Group
-identity/target effective native Server execution accounts and default cwd (Managed Hosts retain Agent execution)
+identity/target effective execution account and default cwd (Managed Host UEI target; unavailable until qualified)
 local account eligibility and direct-file roots
 target OS permissions
 ```
@@ -153,7 +153,7 @@ Test:
 test ai-access source <AI_IDENTITY> destination <DESTINATION> permission <PERMISSION>
 ```
 
-Authentication failure is not corrected by disabling policy enforcement. For native Server execution, use effective target discovery to identify authorized accounts/default cwd. For Managed Hosts check the central Rule and existing Agent readiness; no additional local AI setup. Do not guess paths, retry denied commands as root or widen access to fix diagnostics. Distinguish local readiness from live authenticated MCP success; use the explicit reviewed AI Access workflow for any needed changes.
+Authentication failure is not corrected by disabling policy enforcement. For native Server execution, use effective target discovery to identify authorized accounts/default cwd. For qualified Managed Hosts check the central Rule, Agent readiness and approved host default; missing or incompatible UEI setup denies AI execution without disabling connectivity. Do not change the Agent service identity to repair execution. Do not guess paths, retry denied commands as root or widen access to fix diagnostics. Distinguish local readiness from live authenticated MCP success; use the explicit reviewed AI Access workflow for any needed changes.
 
 ## 8. ConfigurationBundle rejected
 

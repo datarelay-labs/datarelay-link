@@ -4,6 +4,19 @@
 > **Product Master:** `PRODUCT_MASTER.md`
 > **Public model:** `DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`
 
+## P0 Unified Execution Identity (UEI) — owner decision 2026-12-16
+
+**Status: UEI-1 in progress; implementation NOT STARTED.** [Issue #45](https://github.com/datarelay-labs/datarelay-link/issues/45#issuecomment-7764789291) and [NRA coordination #302](https://github.com/datarelay-labs/datarelay-link/issues/302#issuecomment-7764790369) supersede the 2026-11-28 Server-self-only direction. Preserve existing integrated Web work at clean checkpoint `3c720e80`, all active PRs and pending Next Action; no parallel product implementation branch. [UEI design](CONTROL_PLANE_ARCHITECTURE.md#unified-execution-identity-uei-target) and [document reconciliation](UEI_DOCUMENT_RECONCILIATION.md) govern the pre-implementation gate.
+
+| Work package | Outcome / gate | Status |
+|---|---|---|
+| UEI-1 | Exact source/PR/OS boundary evidence, complete document and public surface inventory, all affected current documents updated, final design freeze | IN_PROGRESS |
+| UEI-2 | Common account/grant contract, native worker reuse, command/file/process/job dispatch, default and optional run_as, CLI/Wizard/Bundle/discovery | PENDING |
+| UEI-3 | Native descendant containment, local expiry/revocation, account lifecycle, durable job recovery, upgrade/rollback/restore security floor | PENDING |
+| UEI-4 | One integrated audit/freeze, exact-HEAD CI, native OS/VM qualification, existing full real/user E2E, performance and final doc/surface parity | PENDING |
+
+Link is not IAM/PAM/PEDM. Configure one existing default OS account per host, optional alternatives only when needed. Preserve existing AI Identity, AI Access, OAuth, CLI, Wizard, OS environment and permissions. Do not change Agent service account, prepend sudo, modify HOME alone, repair ownership after execution, create duplicate runtime/policy, or grant implicit root/SYSTEM. No production, account-permission change or release authorization. No feature implementation before UEI-1 document gate; no source-only claim of installed support.
+
 ## Current owner decision — integrated Native Runtime Architecture (NRA-0–6; expanded 2026-12-14 KST)
 
 **Status: ACTIVE — owner-approved Rust implementation scope CLOSED at final source audit (2026-12-14); integrated development package, performance, platform and installed acceptance remain open. NOT installed-qualified or released.** Canonical tracker [#302 / original NRA-0–6](https://github.com/datarelay-labs/datarelay-link/issues/302#issuecomment-7672280146), [ACTIVE Work Packet](https://github.com/datarelay-labs/datarelay-link/issues/302#issuecomment-7672563312), existing draft PR #349. Preserve independent #347/#339/#342/#331/#332/#328/#329 work and frozen candidates. No competing implementation lane.
@@ -461,13 +474,13 @@ Real interoperability is required for each client explicitly claimed supported. 
 
 Maintain and qualify the canonical [AI Access workflow](AI_ACCESS_MCP.md) and [CLI information architecture](Data%20Relay%20Link%20CLI%20Information%20Architecture.md). Remove competing public command/menu paths, not security controls or persisted state. WBS: (1) reconcile catalog/parser/help/completion, (2) shared MCP setup/readiness wizard, (3) AI Identity onboarding and credential lifecycle, (4) separate AI Access Rule wizard and permission profiles, (5) CLI/Web parity, (6) persisted-state upgrade and failure/rollback, (7) focused regressions, surface reconciliation and real user E2E on exact candidate. Each item requires actual evidence, not document-only PASS.
 
-### Native Server execution-account convergence — owner direction 2026-11-28 (P0)
+### Historical Native Server execution-account convergence — owner direction 2026-11-28 (superseded by UEI 2026-12-16)
 
-**Status:** accepted design; implementation, migration and real E2E pending. Supersedes singleton execution-account design. Canonical contract: [AI_ACCESS_MCP.md §4.1](AI_ACCESS_MCP.md#41-canonical-execution-account-contract). Do not implement separate competing modes or expand into new gateway/sandbox infrastructure.
+**Historical status:** accepted Server-self-only design at the time; the restriction to Server-self is superseded by P0 UEI. Retain historical milestones and evidence, not the retired scope as current policy. Canonical contract: [AI_ACCESS_MCP.md §4.1](AI_ACCESS_MCP.md#41-canonical-execution-account-contract). Do not implement separate competing modes or expand into new gateway/sandbox infrastructure.
 
 1. Rule schema, deterministic complete-grant authorization, local execution ceiling and lossless non-widening migration.
 2. Guided single review: default user, multiple additional existing users, explicit root/default, direct-file scopes, account/target validation; equivalent CLI/Bundle and existing Web surface.
-3. Effective account discovery, optional run_as and cwd, native Server only. Retain existing Agent execution and central AI Access without any per-Agent configuration.
+3. Historical 2026-11-28 scope: effective account discovery, optional run_as and cwd on native Server only; retained Agent execution. This scope restriction is superseded by UEI.
 4. UID/GID/HOME/file ownership, Git and jobs; root only when expressly granted; current grant/owner checks, audit, denial diagnostics and tracked-job revocation.
 5. Installer/upgrade/rollback and exact-candidate tests: ordinary natural-language development + administration, root-only, read-only, denied root/account/cwd, multi-identity, overlapping rules, new trusted host with no additional Agent setup, migration and genuine ChatGPT connection. Reuse existing U-007, U-011, A-006 and C-006 IDs; do not mark PASS from documentation or synthetic tests.
 

@@ -291,3 +291,7 @@ uninstall/reinstall where required by the release gate
 ```
 
 Use `RELEASE_VALIDATION.md` and the exact release checklist for candidate qualification.
+
+## UEI host setup (target; not yet supported)
+
+Enrollment and connectivity remain unchanged. Before enabling UEI execution, select one existing host OS account through the existing guided administration flow; optional alternative/admin accounts require explicit review. Do not change the Agent service account, copy Git credentials, use sudo-prefix or chown repair. Missing eligibility or mixed-version peers deny AI execution only; Doctor distinguishes installed connectivity from execution readiness. Install/repair must package the existing execution owner, launcher and native workers consistently without creating a parallel service engine. No new install command is advertised before qualification.
