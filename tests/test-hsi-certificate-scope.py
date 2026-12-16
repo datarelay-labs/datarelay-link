@@ -404,6 +404,141 @@ class ScopeTests(unittest.TestCase):
                 stage()
             self.assertEqual(tls.remote_service_certificate_status(root),status)
 
+    def test_active_relay_manual_import_preserves_selected_revision_and_retains_candidate(self):
+        from drlink_control_plane import ControlPlane
+        import frp_frontend as frontend
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/"etc/drlink").mkdir(parents=True)
+            cfg={"role":"server","public_ip":"control.example.com","publication_domain":"example.com",
+                 "deployment_mode":"single443","frp_control_public_port":443,
+                 "web_relay_port_start":18000,"web_relay_port_end":18009,"web_relay_public_ingress":True}
+            (root/"etc/drlink/config.json").write_text(json.dumps(cfg))
+            with patch.dict(os.environ,{"FRP_DEPLOY_TEST_ROOT":tmp,"DRLINK_SKIP_ACTIVATION":"1"}):
+                plane=ControlPlane(tmp)
+                try:
+                    owner="a"*32
+                    plane.upsert_client(owner,label="portal",hostname="portal")
+                    plane.reserve_pending_web_publication(owner,"portal",destination="this-host",
+                        service="https",enabled=True,tls_mode="server")
+                    host="portal.example.com"
+                    first=tls._stage_remote_service_material(root,*self.material((host,)))
+                    before=frontend.plan_pending_web_ingress(plane)
+                    journal=root/"etc/drlink/private-relay-frontend-transition.json"
+                    journal.write_text("retained generation evidence")
+                    material=self.material((host,))
+                    candidate=tls._stage_remote_service_material(root,*material)
+                    self.assertEqual(candidate["state"],"PENDING_REPLACEMENT")
+                    self.assertEqual(candidate["activation"],"NOT_ACTIVE")
+                    self.assertNotEqual(candidate["revision"],first["revision"])
+                    self.assertEqual(frontend.plan_pending_web_ingress(plane),before)
+                    status=tls.remote_service_certificate_status(root)[0]
+                    self.assertEqual(status["revision"],first["revision"])
+                    self.assertEqual(status["pending_replacement"]["revision"],candidate["revision"])
+                    self.assertNotIn("PRIVATE KEY",json.dumps(status))
+                    self.assertEqual(tls._stage_remote_service_material(root,*material),candidate)
+                    self.assertEqual(tls.select_remote_service_certificate(root,host)["revision"],first["revision"])
+                    expected={k:first[k] for k in ("scope_id","fingerprint_sha256","chain_sha256","not_after","revision")}
+                    tls._reviewed_remote_service_material(root,host,expected)
+                    with self.assertRaisesRegex(tls.McpTlsError,"manual certificate successor"):
+                        tls.review_remote_service_acme(plane,host,expected_revision=first["revision"])
+                    plane.close()
+                    plane=ControlPlane(tmp)
+                    self.assertEqual(frontend.plan_pending_web_ingress(plane),before)
+                    self.assertEqual(tls.remote_service_certificate_status(root)[0]["pending_replacement"],candidate)
+                    with self.assertRaises(tls.McpTlsError):
+                        tls._stage_remote_service_material(root,*self.material(("other.example.com",)))
+                    with self.assertRaisesRegex(tls.McpTlsError,"verified Relay retirement"):
+                        tls.resolve_remote_service_certificate_candidate(root,scope=first["scope_id"],
+                            revision=first["revision"],candidate_revision=candidate["revision"],operation="promote")
+                    journal.unlink()
+                    self.assertEqual(tls._stage_remote_service_material(root,*material),candidate)
+                    self.assertEqual(frontend.plan_pending_web_ingress(plane),before)
+                    with self.assertRaisesRegex(tls.McpTlsError,"candidate revision changed"):
+                        tls.resolve_remote_service_certificate_candidate(root,scope=first["scope_id"],
+                            revision=first["revision"],candidate_revision="f"*64,operation="promote")
+                    receipt=tls._issuance_receipt_path(root)
+                    receipt.parent.mkdir(parents=True,exist_ok=True)
+                    receipt.write_text("retained issuance")
+                    with self.assertRaisesRegex(tls.McpTlsError,"issuance recovery required"):
+                        tls.resolve_remote_service_certificate_candidate(root,scope=first["scope_id"],
+                            revision=first["revision"],candidate_revision=candidate["revision"],operation="promote")
+                    receipt.unlink()
+                    promoted=tls.resolve_remote_service_certificate_candidate(root,scope=first["scope_id"],
+                        revision=first["revision"],candidate_revision=candidate["revision"],operation="promote")
+                    self.assertEqual(promoted["revision"],candidate["revision"])
+                    self.assertEqual(promoted["rollback_candidate"]["fingerprint_sha256"],first["fingerprint_sha256"])
+                    self.assertNotIn("pending_replacement",promoted)
+                    self.assertNotEqual(frontend.plan_pending_web_ingress(plane)["digest"],before["digest"])
+                finally:
+                    plane.close()
+
+    def test_candidate_discard_and_promotion_cli_confirmation_and_revision_fence(self):
+        from drlink_control_cli import dispatch
+        from drlink_control_plane import ControlPlane
+        import frp_ctl_grammar as grammar
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/"etc/drlink").mkdir(parents=True)
+            (root/"etc/drlink/config.json").write_text('{"role":"server"}')
+            host="portal.example.com"
+            first=tls._stage_remote_service_material(root,*self.material((host,)))
+            journal=root/"etc/drlink/private-relay-frontend-transition.json"
+            journal.write_text("retained generation evidence")
+            candidate=tls._stage_remote_service_material(root,*self.material((host,)))
+            replacement=tls._stage_remote_service_material(root,*self.material((host,)))
+            with self.assertRaisesRegex(tls.McpTlsError,"candidate revision changed"):
+                tls.resolve_remote_service_certificate_candidate(root,scope=first["scope_id"],revision=first["revision"],
+                    candidate_revision=candidate["revision"],operation="discard")
+            with patch.dict(os.environ,{"FRP_DEPLOY_TEST_ROOT":tmp,"DRLINK_SKIP_ACTIVATION":"1"}):
+                plane=ControlPlane(tmp)
+                try:
+                    def command(op,view):
+                        cmd=["system","certificate","remote-service",op,first["scope_id"],first["revision"],view["revision"]]
+                        self.assertEqual(grammar.match(cmd,"server")["action"],"control_plane")
+                        self.assertNotEqual(grammar.match(cmd,"agent")["status"],"ok")
+                        return cmd
+                    discard=command("discard",replacement)
+                    with patch("sys.stdin",io.StringIO("n\n")),redirect_stdout(io.StringIO()):
+                        self.assertEqual(dispatch(discard,plane=plane),1)
+                    self.assertEqual(tls.remote_service_certificate_status(root)[0]["pending_replacement"],replacement)
+                    with patch("sys.stdin",io.StringIO("y\n")),redirect_stdout(io.StringIO()) as output:
+                        self.assertEqual(dispatch(discard,plane=plane),0)
+                    self.assertNotIn("PRIVATE KEY",output.getvalue())
+                    self.assertEqual(tls.remote_service_certificate_status(root),[first])
+                    candidate=tls._stage_remote_service_material(root,*self.material((host,)))
+                    promote=command("promote",candidate)
+                    journal.unlink()
+                    with patch("sys.stdin",io.StringIO("y\n")),redirect_stdout(io.StringIO()) as output:
+                        self.assertEqual(dispatch(promote,plane=plane),0)
+                    self.assertNotIn("PRIVATE KEY",output.getvalue())
+                    self.assertEqual(tls.remote_service_certificate_status(root)[0]["revision"],candidate["revision"])
+                finally:
+                    plane.close()
+
+    def test_retained_candidate_does_not_grant_rollback_or_revocation_authority(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            host="portal.example.com"
+            first=tls._stage_remote_service_material(root,*self.material((host,)))
+            serving=tls._stage_remote_service_material(root,*self.material((host,)))
+            journal=root/"etc/drlink/private-relay-frontend-transition.json"
+            journal.parent.mkdir(parents=True)
+            journal.write_text("retained generation evidence")
+            candidate=tls._stage_remote_service_material(root,*self.material((host,)))
+            path=tls._remote_service_store(root)/(serving["scope_id"]+".json")
+            retained=path.read_bytes()
+            with self.assertRaisesRegex(tls.McpTlsError,"verified Relay retirement"):
+                tls.change_remote_service_certificate(root,scope=serving["scope_id"],revision=serving["revision"],operation="rollback")
+            with self.assertRaisesRegex(tls.McpTlsError,"revision changed"):
+                tls.change_remote_service_certificate(root,scope=serving["scope_id"],revision=candidate["revision"],operation="revoke")
+            self.assertEqual(path.read_bytes(),retained)
+            self.assertEqual(tls.remote_service_certificate_status(root)[0]["rollback_candidate"]["fingerprint_sha256"],first["fingerprint_sha256"])
+            withdrawn=tls.change_remote_service_certificate(root,scope=serving["scope_id"],revision=serving["revision"],operation="revoke")
+            self.assertEqual(withdrawn["state"],"REVOKED")
+            self.assertNotIn("pending_replacement",withdrawn)
+            self.assertNotIn(b"PRIVATE KEY",path.read_bytes())
+
     def test_rotation_rollback_and_revoke_compare_and_swap(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)

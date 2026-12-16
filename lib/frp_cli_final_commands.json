@@ -2228,6 +2228,8 @@
       "system certificate remote-service renew <FQDN> <REVISION> [auto-renew]",
       "system certificate remote-service import <CERT> <KEY> [CHAIN]",
       "system certificate remote-service import-origin-trust <NAME> <CA>",
+      "system certificate remote-service promote <SCOPE> <REVISION> <CANDIDATE-REVISION>",
+      "system certificate remote-service discard <SCOPE> <REVISION> <CANDIDATE-REVISION>",
       "system certificate remote-service rollback <SCOPE> <REVISION>",
       "system certificate remote-service revoke <SCOPE> <REVISION>"
     ],
@@ -2442,7 +2444,7 @@
     "roles": "server",
     "category": "System",
     "summary": "Stage a Remote Service certificate",
-    "detail": "Validate and atomically stage a matching SAN/wildcard certificate and private key. Reimport with the same SAN set replaces staged material only; no listener reload or MCP change.",
+    "detail": "Validate and atomically stage a matching SAN/wildcard certificate and private key. Retained Relay ownership causes same-scope imports to retain a nonselectable candidate. Resolve that candidate explicitly; no listener reload or MCP change.",
     "examples": [
       "system certificate remote-service import <CERT> <KEY> [CHAIN]"
     ],
@@ -2564,7 +2566,7 @@
     "roles": "server",
     "category": "System",
     "summary": "Rollback a staged Remote Service certificate",
-    "detail": "Restore one prior validated staged certificate using exact scope/revision CAS; no live activation claim.",
+    "detail": "Restore one prior validated staged certificate using exact scope/revision CAS after verified Relay retirement; no live activation claim.",
     "examples": [
       "system certificate remote-service rollback <SCOPE> <REVISION>"
     ],
@@ -2622,6 +2624,88 @@
     "destructive": true,
     "hidden": false,
     "risk": "irreversible",
+    "confirmation": "y_n",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "system",
+      "certificate",
+      "remote-service",
+      "promote"
+    ],
+    "roles": "server",
+    "category": "System",
+    "summary": "Promote a retained Remote Service certificate candidate",
+    "detail": "Select the exact retained successor only after verified Relay retirement; no live activation.",
+    "examples": [
+      "system certificate remote-service promote <SCOPE> <REVISION> <CANDIDATE-REVISION>"
+    ],
+    "args": [
+      {
+        "name": "<SCOPE>",
+        "complete": null,
+        "required": true
+      },
+      {
+        "name": "<REVISION>",
+        "complete": null,
+        "required": true
+      },
+      {
+        "name": "<CANDIDATE-REVISION>",
+        "complete": null,
+        "required": true
+      }
+    ],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "outage",
+    "confirmation": "y_n",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "system",
+      "certificate",
+      "remote-service",
+      "discard"
+    ],
+    "roles": "server",
+    "category": "System",
+    "summary": "Discard a retained Remote Service certificate candidate",
+    "detail": "Remove the exact retained successor without changing current revision or renewal authority.",
+    "examples": [
+      "system certificate remote-service discard <SCOPE> <REVISION> <CANDIDATE-REVISION>"
+    ],
+    "args": [
+      {
+        "name": "<SCOPE>",
+        "complete": null,
+        "required": true
+      },
+      {
+        "name": "<REVISION>",
+        "complete": null,
+        "required": true
+      },
+      {
+        "name": "<CANDIDATE-REVISION>",
+        "complete": null,
+        "required": true
+      }
+    ],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
     "confirmation": "y_n",
     "surface": "",
     "flags": []

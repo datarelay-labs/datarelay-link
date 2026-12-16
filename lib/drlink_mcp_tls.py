@@ -812,7 +812,8 @@ def _read_remote_service_record(path):
             revision = hashlib.sha256(current["fullchain_pem"].encode("ascii")).hexdigest()
             return {"version": 2, "revision": revision, "state": "STAGED",
                     "current": current, "previous": None}
-        if (record["version"] != 2 or set(record)-{"acme_renewal"} != {
+        pending_fields = {"pending_replacement"} if record["version"] == 3 else set()
+        if (record["version"] not in (2,3) or set(record)-{"acme_renewal"} != pending_fields | {
                 "version", "revision", "state", "current", "previous"}
                 or not isinstance(record["revision"], str)
                 or not re.fullmatch(r"[0-9a-f]{64}", record["revision"])
@@ -828,6 +829,14 @@ def _read_remote_service_record(path):
             if revoked:
                 raise ValueError("revoked scope retains private history")
             _remote_service_cert_identity(record["previous"], scope)
+        if record["version"] == 3:
+            pending=record["pending_replacement"]
+            if (revoked or not isinstance(pending,dict) or set(pending)!={"base_revision","revision","current"}
+                    or pending["base_revision"]!=record["revision"]
+                    or not isinstance(pending["revision"],str) or not re.fullmatch(r"[0-9a-f]{64}",pending["revision"])
+                    or pending["revision"]==record["revision"]):
+                raise ValueError("invalid retained certificate successor")
+            _remote_service_cert_identity(pending["current"],scope)
         return record
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         raise McpTlsError("invalid staged certificate record", failure_class="INVALID_CERT") from exc
@@ -876,7 +885,20 @@ def _remote_service_record_view(scope, record):
         policy=record["acme_renewal"]
         view.update(renewal_mode="AUTO_ACME",renewal_retry_after=policy["retry_after"],
                     renewal_failures=policy["failures"])
+    if "pending_replacement" in record:
+        view["pending_replacement"]=_pending_remote_service_view(scope,record["pending_replacement"])
     return view
+
+
+def _pending_remote_service_view(scope,pending):
+    """A successor is never selectable by the canonical ingress planner."""
+    try:
+        view=_remote_service_record_view(scope,{"version":2,"revision":pending["revision"],
+            "state":"STAGED","current":pending["current"],"previous":None})
+    except (McpTlsError,ValueError,TypeError):
+        view={"scope_id":scope,"revision":pending["revision"],"state":"INVALID","activation":"NOT_ACTIVE"}
+    return {**view,"material_state":view["state"],"state":"PENDING_REPLACEMENT",
+            "base_revision":pending["base_revision"]}
 
 
 def _remote_service_record(path: Path) -> dict:
@@ -900,6 +922,63 @@ def _write_remote_service_record(path, record):
             os.unlink(tmp)
 
 
+def _remote_certificate_registry_lock(root):
+    """Same registry admission fence as the Relay allocator; lifecycle first."""
+    from frp_control_locks import registry_lock_path
+    from frp_server_config import load_config
+    base=_root(root).resolve()
+    path=base/"etc/drlink/config.json"
+    cfg=load_config(path) if path.exists() or path.is_symlink() or base==Path("/") else {}
+    registry=Path(cfg.get("registry_file") or base/"var/lib/drlink/runtime/client-inventory.json")
+    if not registry.is_absolute() or base!=Path("/") and base not in registry.resolve().parents:
+        raise ValueError("invalid certificate registry authority")
+    return ExclusiveFileLock(registry_lock_path(base,registry),timeout=30)
+
+
+def resolve_remote_service_certificate_candidate(root, *, scope, revision, candidate_revision, operation):
+    """Explicit dual-CAS resolution of the retained successor, never live activation."""
+    from frp_frontend import assert_web_relay_quiescent
+    if (any(not isinstance(value,str) or not re.fullmatch(r"[0-9a-f]{64}",value)
+            for value in (scope,revision,candidate_revision)) or operation not in ("promote","discard")):
+        raise McpTlsError("invalid certificate candidate operation",failure_class="INVALID_CERT")
+    base=_root(root)
+    store=_remote_service_store(base)
+    try:
+        with acquire_lifecycle_lock(base,timeout=30), _remote_certificate_registry_lock(base):
+            _check_remote_service_store(store)
+            path=store/(scope+".json")
+            record=_read_remote_service_record(path)
+            pending=record.get("pending_replacement")
+            if (record["state"]!="STAGED" or record["revision"]!=revision or pending is None
+                    or pending["base_revision"]!=revision or pending["revision"]!=candidate_revision):
+                raise McpTlsError("certificate candidate revision changed; review status again",
+                                  failure_class="CERT_SCOPE_CONFLICT")
+            if operation=="promote":
+                try:
+                    assert_web_relay_quiescent(base)
+                except ValueError as exc:
+                    raise McpTlsError("certificate promotion requires verified Relay retirement",
+                                      failure_class="CERT_SCOPE_CONFLICT") from exc
+                if os.path.lexists(_issuance_receipt_path(base)):
+                    raise McpTlsError("TLS issuance recovery required before certificate promotion",
+                                      failure_class="TLS_ISSUANCE_RECOVERY_REQUIRED")
+                names,host,cert=_remote_service_cert_identity(pending["current"],scope)
+                validate_remote_service_certificate(cert,pending["current"]["key_pem"],hostname=host)
+                for item in remote_service_certificate_status(base):
+                    if item["scope_id"]!=scope and (item["state"]=="INVALID" or set(item.get("sans",()))&set(names)):
+                        raise McpTlsError("conflicting or invalid staged certificate scope",failure_class="CERT_SCOPE_CONFLICT")
+                updated={"version":2,"revision":candidate_revision,"state":"STAGED",
+                         "current":pending["current"],"previous":record["current"]}
+            else:
+                updated={k:v for k,v in record.items() if k!="pending_replacement"}
+                updated["version"]=2
+            view=_remote_service_record_view(scope,updated)
+            _write_remote_service_record(path,updated)
+            return view
+    except (OSError,ValueError,LockTimeout) as exc:
+        raise McpTlsError("unable to resolve staged certificate candidate",failure_class="STAGING_FAILED") from exc
+
+
 def change_remote_service_certificate(root, *, scope, revision, operation):
     """CAS one staged SAN scope. Withdrawal is local, not CA revocation.
 
@@ -913,8 +992,7 @@ def change_remote_service_certificate(root, *, scope, revision, operation):
                           failure_class="INVALID_CERT")
     store = _remote_service_store(root)
     try:
-        from frp_control_locks import lifecycle_lock_path
-        with ExclusiveFileLock(lifecycle_lock_path(_root(root)), timeout=30):
+        with acquire_lifecycle_lock(_root(root),timeout=30), _remote_certificate_registry_lock(root):
             _check_remote_service_store(store)
             path = store / (scope + ".json")
             record = _read_remote_service_record(path)
@@ -929,6 +1007,17 @@ def change_remote_service_certificate(root, *, scope, revision, operation):
                 updated = {"state": "REVOKED", "current": {
                     "fullchain_pem": record["current"]["fullchain_pem"]}, "previous": None}
             else:
+                from frp_frontend import assert_web_relay_quiescent
+                try:
+                    assert_web_relay_quiescent(_root(root))
+                except ValueError as exc:
+                    raise McpTlsError("certificate rollback requires verified Relay retirement",
+                                      failure_class="CERT_SCOPE_CONFLICT") from exc
+                if record.get("pending_replacement") is not None:
+                    raise McpTlsError("resolve retained certificate candidate before rollback",failure_class="CERT_SCOPE_CONFLICT")
+                if os.path.lexists(_issuance_receipt_path(_root(root))):
+                    raise McpTlsError("TLS issuance recovery required before certificate rollback",
+                                      failure_class="TLS_ISSUANCE_RECOVERY_REQUIRED")
                 previous = record["previous"]
                 if record["state"] != "STAGED" or previous is None:
                     raise McpTlsError("no retained certificate rollback candidate",
@@ -940,7 +1029,7 @@ def change_remote_service_certificate(root, *, scope, revision, operation):
             view = _remote_service_record_view(scope, updated)
             _write_remote_service_record(path, updated)
             return view
-    except (OSError, LockTimeout) as exc:
+    except (OSError, ValueError, LockTimeout) as exc:
         raise McpTlsError("unable to change staged Remote Service certificate",
                           failure_class="STAGING_FAILED") from exc
 
@@ -1313,8 +1402,19 @@ _UNREVIEWED_REMOTE_CERT_REVISION=object()
 
 
 def _stage_remote_service_material(root,cert,key,chain=None,*,expected_revision=_UNREVIEWED_REMOTE_CERT_REVISION,
-                                   renewal_policy=None,review_candidate=None):
-    """One canonical scope writer for operator import and reviewed issuance."""
+                                   renewal_policy=None):
+    """Operator import: retain serving authority until safe promotion."""
+    try:
+        with acquire_lifecycle_lock(_root(root),timeout=30), _remote_certificate_registry_lock(root):
+            return _stage_remote_service_material_owned(root,cert,key,chain,
+                expected_revision=expected_revision,renewal_policy=renewal_policy,retain_successor=True)
+    except (OSError,ValueError,LockTimeout) as exc:
+        raise McpTlsError("unable to store staged Remote Service certificate",failure_class="STAGING_FAILED") from exc
+
+
+def _stage_remote_service_material_owned(root,cert,key,chain=None,*,expected_revision=_UNREVIEWED_REMOTE_CERT_REVISION,
+                                         renewal_policy=None,review_candidate=None,retain_successor=False):
+    """Canonical writer; caller owns lifecycle and registry admission locks."""
     try:
         scope, names, host = _remote_service_scope(_pem_first_cert(cert))
     except ValueError as exc:
@@ -1353,6 +1453,19 @@ def _stage_remote_service_material(root,cert,key,chain=None,*,expected_revision=
                     and (old['revision'] if old else None)!=expected_revision):
                 raise McpTlsError("Remote Service certificate changed during issuance",
                                   failure_class="CERT_SCOPE_CONFLICT")
+            pending=old.get("pending_replacement") if old else None
+            if pending is not None:
+                if not retain_successor or renewal_policy is not None:
+                    raise McpTlsError("manual certificate successor awaits operator promotion",failure_class="CERT_SCOPE_CONFLICT")
+                if pending["current"]==current_material:
+                    return _pending_remote_service_view(scope,pending)
+                if old["current"]==current_material:
+                    return _remote_service_record_view(scope,old)
+                pending={"base_revision":old["revision"],"revision":secrets.token_hex(32),"current":current_material}
+                updated={**old,"version":3,"pending_replacement":pending}
+                view=_pending_remote_service_view(scope,pending)
+                _write_remote_service_record(path,updated)
+                return view
             if old is not None:
                 if old["state"] == "REVOKED":
                     old_meta = parse_cert_meta(_pem_first_cert(old["current"]["fullchain_pem"]))
@@ -1369,6 +1482,18 @@ def _stage_remote_service_material(root,cert,key,chain=None,*,expected_revision=
                         previous=old["previous"]
                     else:
                         previous = old["current"]
+            from frp_frontend import assert_web_relay_quiescent
+            try:
+                assert_web_relay_quiescent(_root(root))
+            except ValueError as exc:
+                if not retain_successor or renewal_policy is not None or old is None or old["state"]!="STAGED":
+                    raise McpTlsError("certificate change requires verified Relay retirement or an existing exact scope",
+                                      failure_class="CERT_SCOPE_CONFLICT") from exc
+                pending={"base_revision":old["revision"],"revision":secrets.token_hex(32),"current":current_material}
+                updated={**old,"version":3,"pending_replacement":pending}
+                view=_pending_remote_service_view(scope,pending)
+                _write_remote_service_record(path,updated)
+                return view
             updated = {"version": 2, "revision": secrets.token_hex(32), "state": "STAGED",
                        "current": current_material, "previous": previous}
             if renewal_policy is not None:
@@ -1423,6 +1548,8 @@ def review_remote_service_acme(plane,hostname,*,expected_revision=None,auto_rene
             raise ValueError("existing scope requires exact-name renewal with observed revision; wildcard/multi-SAN/revoked scope requires manual management")
         if current is None and expected_revision is not None:
             raise ValueError("reviewed certificate scope no longer exists")
+        if current is not None and current.get("pending_replacement") is not None:
+            raise ValueError("manual certificate successor awaits operator promotion")
         state=load_state(plane)
         # Use the established ACME configuration/account and issuance lock,
         # but never replace the MCP certificate intent or active material.
@@ -1569,7 +1696,7 @@ def issue_reviewed_remote_service_acme(plane,review,*,reload=True):
                         assert_current()
                         plane.conn.execute("BEGIN IMMEDIATE")
                         try:
-                            view=_stage_remote_service_material(root,material["fullchain_pem"],material["key_pem"],
+                            view=_stage_remote_service_material_owned(root,material["fullchain_pem"],material["key_pem"],
                                 expected_revision=review["expected_revision"],renewal_policy=policy,
                                 review_candidate=lambda inventory,candidate: _review_remote_acme_candidate(
                                     plane,review,inventory,candidate))
