@@ -336,13 +336,15 @@ sup.recover()
 sup.attach_owner_watchdog(SystemdOwnerWatchdog(unit))
 profile=approve_execution_profile(user,{user:{'administrative':False,'roots':[str(workspace)],'cwd':str(workspace)}})
 account=approved_execution_account(profile)
-code='import os,time; p=os.fork(); os.setsid() if p==0 else None; open("pid-"+str(os.getpid()),"w").write(str(os.getpid())); time.sleep(18); open("unexpected-"+str(os.getpid()),"w").write("bad")'
+duration=45 if mode=='renewable' else 26
+code='import os,time; p=os.fork(); os.setsid() if p==0 else None; open("pid-"+str(os.getpid()),"w").write(str(os.getpid())); time.sleep('+str(40 if mode=='renewable' else 18)+'); open("unexpected-"+str(os.getpid()),"w").write("bad")'
 cmd='python3 -c '+shlex.quote(code)
 lease=time.monotonic()+8
-sup.start('fixture-job',cmd,owner='fixture',host_id='fixture',execution_timeout=26,
+sup.start('fixture-job',cmd,owner='fixture',host_id='fixture',execution_timeout=duration,
   account=account,cwd=str(workspace),patterns=[str(workspace)+'/**'],
-  authority={'attempt':mode},authority_deadline=time.monotonic()+26,
-  authority_check=lambda:time.monotonic()<lease,launch_deadline=lease)
+  authority={'attempt':mode},authority_deadline=time.monotonic()+duration,
+  authority_check=lambda:time.monotonic()<lease,launch_deadline=lease,
+  renewable=mode=='renewable')
 until=time.monotonic()+4
 while len(list(workspace.glob('pid-*')))<2 and time.monotonic()<until:time.sleep(.05)
 assert len(list(workspace.glob('pid-*')))==2
@@ -350,6 +352,16 @@ assert len(list(workspace.glob('pid-*')))==2
 if mode=='hang':
   with sup._lock: time.sleep(20)
 else:
+  if mode=='renewable':
+    started=time.monotonic()
+    while time.monotonic()-started<31:
+      assert time.monotonic()<lease
+      lease=time.monotonic()+8
+      receipt=sup.poll('fixture-job','fixture',wait_ms=100)
+      assert receipt['state']=='RUNNING'
+      time.sleep(.3)
+    (base/'renewed').write_text(str(time.monotonic()))
+    lease=time.monotonic()-1
   while True:
     receipt=sup.poll('fixture-job','fixture',wait_ms=100)
     if receipt['state'] not in ('STARTING','RUNNING'):break
@@ -358,7 +370,7 @@ else:
 """
         def observe(unit):
             res=subprocess.run(['/usr/bin/systemctl','show',unit,'--no-pager',
-                '-p','LoadState,ActiveState,Result,MainPID,ControlGroup,BindsTo,After'],
+                '-p','LoadState,ActiveState,Result,MainPID,ControlGroup,BindsTo,After,RuntimeMaxUSec'],
                 capture_output=True,text=True,timeout=3,check=True)
             return dict(line.split('=',1) for line in res.stdout.splitlines() if '=' in line)
         def wait_until(predicate,seconds,detail):
@@ -367,7 +379,7 @@ else:
                 if predicate():return
                 time.sleep(.05)
             self.fail(detail)
-        for mode in ('offline','hang'):
+        for mode in ('offline','hang','renewable'):
             with self.subTest(mode=mode):
                 fixture=base/mode;fixture.mkdir(mode=0o711)
                 workspace=fixture/'workspace';workspace.mkdir()
@@ -391,11 +403,20 @@ else:
                     self.assertEqual(len(pids),2)
                     self.assertNotEqual(os.getsid(pids[0]),os.getsid(pids[1]))
                     started=float((fixture/'started').read_text())
+                    if mode=='renewable':
+                        runtime=observe(child)['RuntimeMaxUSec']
+                        self.assertTrue(runtime and runtime!='infinity')
+                        wait_until(lambda:(fixture/'renewed').is_file(),36,'renewable job did not survive 30s')
+                        self.assertGreaterEqual(float((fixture/'renewed').read_text())-started,30)
+                        self.assertTrue(meta['native']['renewable'])
+                        # The immutable hard cap is recorded, never extended
+                        # by the local renewable authority predicate.
+                        self.assertLessEqual(meta['deadline_at']-meta['started_at'],45)
                     wait_until(lambda:all(not alive(pid) for pid in pids),12,'descendants did not stop: '+mode)
                     elapsed=time.monotonic()-started
                     self.assertFalse(list(workspace.glob('unexpected-*')))
-                    self.assertLess(elapsed,12)
-                    if mode=='offline':
+                    self.assertLess(elapsed,39 if mode=='renewable' else 12)
+                    if mode in ('offline','renewable'):
                         wait_until(lambda:(fixture/'receipt').is_file(),4,'missing local revoke receipt')
                         receipt=json.loads((fixture/'receipt').read_text())
                         self.assertEqual((receipt['state'],receipt['reason']),('STOPPED','authority_revoked'))

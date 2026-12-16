@@ -604,3 +604,28 @@ PASS (53.404s), signed/native/actual TCP-loss fixtures 3/3 PASS (21.323s).
 Offline descendant stop 7.844s, watchdog hang stop 5.733s, actual TCP
 disconnect stop 1.963s and no replay. Expected injected-fault cleanup
 warnings present; no installed or whole-product qualification.
+
+## UEI-3 source checkpoint — renewable native owner primitive
+
+The internal supervisor start path now distinguishes bounded short Command
+from renewable native Job. Short Command retains the 30s ceiling. Renewable
+admission requires the verified owner watchdog/dependency, an initial
+lease no longer than 8s, an existing account-bound authority predicate,
+and a fixed hard maximum within the requested/local/24h limits. The
+immutable execution duration and renewable mode are bound to the original
+request fingerprint. No public tool or signed negotiation advertises
+renewable Job yet. The existing runtime maximum is set once, never mutated.
+
+Actual native owner fixture sj_7cbca5698e9159674a2d71d02d09eefb exit 0,
+1/1 PASS with three scenarios (47.916s): offline descendants stopped
+7.830s, owner hang 5.900s, renewable local authority predicate sustained
+execution past 30s and stopped both descendants at 31.283s after withdrawal.
+Observed same invocation and RuntimeMaxUSec=42.963s at two live checks.
+This is a local predicate fixture, not signed long-job transport,
+hard-max expiry, or installed qualification. Prior full regression at
+f5588610: 43/43 PASS; this increment has targeted native evidence.
+
+Next: integrate signed long-job claim/renewal and Async Job start/poll/input/
+stop with this same owner, ensure hard-bound output during supervisor stalls,
+durable cross-restart/retention and upgrade/rollback/restore security floor,
+Server-self adapter and public schema. Do not advertise incomplete support.

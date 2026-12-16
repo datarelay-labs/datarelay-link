@@ -364,7 +364,8 @@ class JobSupervisor:
     # ---- start -------------------------------------------------------
     def start(self, job_key, command, *, owner, host_id, execution_timeout,
               retention_ttl: int = DEFAULT_RETENTION_TTL, account=None, cwd=None, patterns=None,
-              authority=None, authority_deadline=None, authority_check=None, launch_deadline=None) -> dict:
+              authority=None, authority_deadline=None, authority_check=None, launch_deadline=None,
+              renewable=False) -> dict:
         key = self._check_key(job_key)
         if not isinstance(owner, str) or not owner or not isinstance(host_id, str) or not host_id:
             raise JobError("invalid", "owner and host are required")
@@ -379,23 +380,37 @@ class JobSupervisor:
             raise JobError("invalid", "retention_ttl out of range")
         fingerprint = hashlib.sha256(("%s\0%s" % (owner, command)).encode("utf-8")).hexdigest()
         native = account is not None
+        if type(renewable) is not bool or (renewable and not native):
+            raise JobError('forbidden','Renewable jobs require native account-bound authority')
         if native:
             from drlink_mcp_full_control import allowed_cwd, identity_digest
+            hard_cap=min(execution_timeout,self.max_execution_seconds,86400) if renewable else 30
             if (os.geteuid()!=0 or not sys.platform.startswith('linux') or not account.approved_identity
                     or not isinstance(authority,dict) or not callable(authority_check)
                     or not isinstance(authority_deadline,(int,float)) or isinstance(authority_deadline,bool)
-                    or not 0 < authority_deadline-time.monotonic() <= 30):
-                raise JobError('forbidden','Qualified short native execution authority required')
+                    or not 0 < authority_deadline-time.monotonic() <= hard_cap):
+                raise JobError('forbidden','Qualified bounded native execution authority required')
+            # A long job is not a larger initial authorization grant. The
+            # caller must supply the already authenticated short lease and
+            # the current, fail-closed lease/account predicate. No public
+            # negotiation exposes this internal primitive yet.
+            if renewable and (not self.owner_watchdog_ready()
+                              or launch_deadline is None):
+                raise JobError('forbidden','Renewable native execution requires current owner and initial lease')
             if launch_deadline is None:launch_deadline=authority_deadline
             if (not isinstance(launch_deadline,(int,float)) or isinstance(launch_deadline,bool)
-                    or not time.monotonic()<launch_deadline<=authority_deadline):
+                    or not time.monotonic()<launch_deadline<=authority_deadline
+                    or (renewable and launch_deadline-time.monotonic()>8)):
                 raise JobError('forbidden','Native pre-exec authority expired or invalid')
             self._assert_native_root()
             if self._native_storage_fault:raise JobError('recovery_required','Native job storage requires recovery')
             cwd=allowed_cwd(cwd,patterns,account)
             account.launch_options()
-            fingerprint=identity_digest({'request':fingerprint,'authority':authority,'cwd':cwd,
-                                        'account':account.name,'identity':account.approved_identity})
+            binding={'request':fingerprint,'authority':authority,'cwd':cwd,
+                     'account':account.name,'identity':account.approved_identity}
+            if renewable:
+                binding.update(renewable=True,execution_timeout=execution_timeout)
+            fingerprint=identity_digest(binding)
         with self._lock:
             jdir = self._dir(key)
             if jdir.exists():
@@ -412,13 +427,15 @@ class JobSupervisor:
                 raise JobError("quota", "principal job concurrency limit reached")
             owner_binding=(self._owner_watchdog.binding()
                            if native and self._owner_watchdog is not None else None)
+            if renewable and owner_binding is None:
+                raise JobError('forbidden','Renewable native owner not verified')
             os.mkdir(str(jdir), 0o700)
             if native:
                 # Preserve launch intent even on ambiguous submission; never
                 # delete its durable record and invite replay.
                 return self._spawn_native(key,command,owner,host_id,execution_timeout,
                     retention_ttl,fingerprint,account,cwd,authority,authority_deadline,authority_check,
-                    launch_deadline,owner_binding)
+                    launch_deadline,owner_binding,renewable)
             try:
                 return self._spawn(key, command, owner, host_id, execution_timeout,
                                    retention_ttl, fingerprint)
@@ -544,7 +561,7 @@ class JobSupervisor:
             raise JobError('recovery_required','Native cgroup termination unconfirmed')
 
     def _spawn_native(self,key,command,owner,host_id,execution_timeout,retention_ttl,fingerprint,
-                      account,cwd,authority,authority_deadline,authority_check,launch_deadline,owner_binding):
+                      account,cwd,authority,authority_deadline,authority_check,launch_deadline,owner_binding,renewable):
         from frp_control_locks import fsync_dir
         if not fsync_dir(self.root):
             self._native_storage_failure(key)
@@ -557,7 +574,7 @@ class JobSupervisor:
               'stop_requested':False,'input_total':0,'stdin_open':False,
               'native':{'nonce':nonce,'invocation':None,'boot':Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
                         'account':account.name,'identity':account.approved_identity,'authority':authority,
-                        'owner_binding':owner_binding,'submission_phase':'prepared'}}
+                        'owner_binding':owner_binding,'submission_phase':'prepared','renewable':renewable}}
         self._save(meta)
         self._native_authorities[key]=(authority_deadline,authority_check)
         jdir=self._dir(key)
@@ -570,7 +587,8 @@ class JobSupervisor:
                     raise JobError('forbidden','Native execution authority expired or revoked')
                 # A fixed OS ceiling is independent of Agent connectivity. The
                 # owner also checks the absolute monotonic authority deadline.
-                # No renewable long-job claim is advertised by this primitive.
+                # Renewable authority is checked separately; it never
+                # extends this OS ceiling or the absolute monotonic bound.
                 unit=self._native_unit(meta)
                 runtime_limit=max(.001,remaining-2)
                 # The selected-account child verifies its actual OS identity
