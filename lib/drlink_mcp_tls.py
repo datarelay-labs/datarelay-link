@@ -2359,7 +2359,8 @@ def reload_frontend(root: Optional[str | Path] = None) -> None:
 
 def _render_current_frontend_config(base, *, enabled=None, acme_challenge_hostname=None,
                                     relay_control_reviews=None, reviewed_web_ingress=None,
-                                    installed_source_topology=None,installed_web_resources=None):
+                                    installed_source_topology=None,installed_web_resources=None,
+                                    relay_serving_anchors=None):
     """Canonical frontend rendering; no file replacement or reload.
 
     The installed Web review is internal resource-owner input only.
@@ -2443,6 +2444,7 @@ def _render_current_frontend_config(base, *, enabled=None, acme_challenge_hostna
             external_root=base, external_reserved_hosts=roles[0], external_reserved_ports=roles[1],
             service_sni_routes=service_sni_routes,
             relay_control_reviews=relay_control_reviews,
+            relay_serving_anchors=relay_serving_anchors,
             reviewed_web_ingress=reviewed_web_ingress,
             installed_web_resources=installed_web_resources,
             **source_options,
@@ -2535,7 +2537,7 @@ _PRIVATE_RELAY_FRONTEND_MARKER = b'# DRLINK_PRIVATE_RELAY_CONTROL_SHA256='
 _PRIVATE_WEB_FRONTEND_MARKER = b'# DRLINK_PRIVATE_WEB_INGRESS_SHA256='
 
 
-def _web_frontend_review(web,control_reviews,*,promotion_pair=None):
+def _web_frontend_review(web,control_reviews,*,promotion_pair=None,serving_anchors=None):
     """Durable non-secret identity; no PEMs or caller material paths."""
     import frp_frontend as frontend
     fields={'plan','relay_bindings','certificate_files','origin_trust_files','http_port','ipv6'}
@@ -2543,7 +2545,7 @@ def _web_frontend_review(web,control_reviews,*,promotion_pair=None):
         raise ValueError('invalid shared web generation input')
     plan=web['plan']
     selected=frontend.validate_web_ingress_relay_bindings(plan,web['relay_bindings'])
-    owners=frontend.web_relay_serving_control_reviews(control_reviews)
+    owners=frontend.web_relay_serving_control_reviews(control_reviews,serving_anchors=serving_anchors)
     if promotion_pair is not None:
         # Explicit detached selection only. The signed control reviews are
         # immutable; a normal render still selects the serving predecessor.
@@ -6406,8 +6408,12 @@ def _clear_retired_web_pair(base,generation,target):
 
 
 def render_reviewed_relay_generation(base,control_reviews,web_input=None,*,installed_source_topology=None,
-                                     installed_web_resources=None,promotion_pair=None):
-    """Canonical marked candidate bytes shared by staging and transaction."""
+                                     installed_web_resources=None,promotion_pair=None,serving_anchors=None):
+    """Canonical marked candidate bytes shared by staging and transaction.
+
+    Settled anchors are explicit projection inputs. Installed lifecycle
+    callers must bind them to the durable journal before applying bytes.
+    """
     if (base==Path('/') and web_input is not None and
             (installed_source_topology is None or installed_web_resources is None)
             or installed_web_resources is not None and
@@ -6415,18 +6421,24 @@ def render_reviewed_relay_generation(base,control_reviews,web_input=None,*,insta
         raise ValueError('installed Web generation requires exact resource owner')
     if promotion_pair is not None and web_input is None:
         raise ValueError('detached Web promotion requires Web review')
-    web=(_web_frontend_review(web_input,control_reviews,promotion_pair=promotion_pair)
+    if serving_anchors is not None:
+        from frp_frontend import web_relay_serving_control_reviews
+        web_relay_serving_control_reviews(control_reviews,serving_anchors=serving_anchors)
+    web=(_web_frontend_review(web_input,control_reviews,promotion_pair=promotion_pair,
+                              serving_anchors=serving_anchors)
          if web_input is not None else None)
     if web is None:
         options=({'installed_source_topology':installed_source_topology}
                  if installed_source_topology is not None else {})
-        rendered,port=_render_current_frontend_config(base,relay_control_reviews=control_reviews,**options)
+        rendered,port=_render_current_frontend_config(base,relay_control_reviews=control_reviews,
+            **({'relay_serving_anchors':serving_anchors} if serving_anchors is not None else {}),**options)
     else:
         options=({'installed_source_topology':installed_source_topology,
                   'installed_web_resources':installed_web_resources}
                  if installed_web_resources is not None else {})
         rendered,port=_render_current_frontend_config(base,relay_control_reviews=control_reviews,
-                                                       reviewed_web_ingress=web_input,**options)
+                                                       reviewed_web_ingress=web_input,
+            **({'relay_serving_anchors':serving_anchors} if serving_anchors is not None else {}),**options)
     candidate=rendered.encode('utf-8')
     if control_reviews:
         candidate=(_PRIVATE_RELAY_FRONTEND_MARKER+

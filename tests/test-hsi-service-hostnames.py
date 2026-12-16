@@ -1256,7 +1256,55 @@ class HsiServiceHostnames(unittest.TestCase):
                                 ledger()
                             self.plane.operate("fixture","Restore anchor",
                                 lambda:f._web_relay_store_lease(self.plane,retained))
+                        # The immutable signed control review still carries
+                        # its historical replacement link. Only the exact
+                        # settled proof may make that singleton selectable.
+                        projection=f.web_relay_serving_anchor_projection(retained)
+                        anchors=[projection]
+                        with self.assertRaises(ValueError):
+                            f.web_relay_serving_control_reviews([control])
+                        self.assertEqual(f.web_relay_serving_control_reviews([control],
+                            serving_anchors=anchors),{OWNER_A:control})
+                        self.assertEqual(f.validate_web_relay_control_routes([control],
+                            public_host=control["control_host"],frontend_port=control["control_port"],
+                            serving_anchors=anchors),{control["control_tls_name"]:control["private_port"]})
+                        with self.assertRaises(ValueError):
+                            f.web_relay_serving_control_reviews([review,control],serving_anchors=anchors)
+                        for key in ("promotion_intent","promotion_commit","promotion_anchor","material_receipt"):
+                            damaged=deepcopy(projection)
+                            damaged.pop(key)
+                            with self.assertRaises(ValueError):
+                                f.web_relay_serving_control_reviews([control],serving_anchors=[damaged])
+                        damaged=deepcopy(projection)
+                        damaged["promotion_anchor"]["predecessor_material"]["csr_sha256"]="0"*64
+                        damaged["promotion_anchor"]["digest"]=f._web_ingress_digest({
+                            k:v for k,v in damaged["promotion_anchor"].items() if k!="digest"})
+                        with self.assertRaises(ValueError):
+                            f.web_relay_serving_control_reviews([control],serving_anchors=[damaged])
+                        reviewed=tls._web_frontend_review(candidate_web,[control],serving_anchors=anchors)
+                        self.assertEqual(reviewed,after)
+                        with mock.patch.object(tls,"_render_current_frontend_config",
+                                return_value=("settled fixture",443)) as render:
+                            raw,_=tls.render_reviewed_relay_generation(root,[control],candidate_web,
+                                serving_anchors=anchors)
+                            self.assertEqual(tls._web_frontend_marker(raw),
+                                tls._web_frontend_review_digest(after))
+                            self.assertEqual(render.call_args.kwargs["relay_serving_anchors"],anchors)
                         third,third_control=reserve(3,retained)
+                        self.assertEqual(f.web_relay_serving_control_reviews([control,third_control],
+                            serving_anchors=anchors),{OWNER_A:control})
+                        self.assertTrue(f.web_relay_control_successor_reviews([control],[control,third_control],
+                            serving_anchors=anchors))
+                        self.assertTrue(f.web_relay_control_successor_reviews([control,third_control],[control],
+                            serving_anchors=anchors))
+                        self.assertFalse(f.web_relay_control_successor_reviews([control,third_control],[third_control],
+                            serving_anchors=anchors))
+                        with self.assertRaises(ValueError):
+                            f.web_relay_serving_control_reviews([control,third_control])
+                        changed=deepcopy(third_control)
+                        changed["replacement"]["predecessor_attempt"]=projection["replacement"]["predecessor_attempt"]
+                        with self.assertRaises(ValueError):
+                            f.web_relay_serving_control_reviews([control,changed],serving_anchors=anchors)
                         self.assertEqual(third["replacement"]["predecessor_attempt"],
                                          retained["replacement"]["attempt"])
                         self.assertEqual(ledger()[retained["lease_id"]],retained)

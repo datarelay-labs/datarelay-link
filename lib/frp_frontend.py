@@ -2878,20 +2878,69 @@ def review_web_relay_control_endpoint(plane,lease,*,config=None):
     return review
 
 
-def web_relay_serving_control_reviews(reviews,*,retained_replacement=None):
+def web_relay_serving_anchor_projection(lease):
+    """Project only the immutable, non-secret settled ledger evidence.
+
+    A projection is render/recovery input, not authorization to start a
+    child, publish a route, or admit a connection. The lifecycle owner
+    must still establish current durable lease and native generation proof.
+    """
+    from copy import deepcopy
+    _validate_web_relay_promotion_anchor(lease)
+    return deepcopy({k:lease[k] for k in (
+        'created_at','replacement','runtime_claim','material_receipt',
+        'promotion_intent','promotion_commit','promotion_anchor')})
+
+
+def _web_relay_reviewed_anchors(reviews,anchors):
+    """Bounded exact selection context; no recursive historical lease chain."""
+    if anchors is None:
+        return {}
+    if not isinstance(anchors,(tuple,list)) or len(anchors)>len(reviews):
+        raise ValueError('invalid settled relay anchor collection')
+    result={}
+    fields={'created_at','replacement','runtime_claim','material_receipt',
+            'promotion_intent','promotion_commit','promotion_anchor'}
+    for anchor in anchors:
+        if not isinstance(anchor,dict) or set(anchor)!=fields:
+            raise ValueError('invalid settled relay anchor projection')
+        _validate_web_relay_promotion_anchor(anchor)
+        current=anchor['material_receipt']['control_review']
+        link=anchor['replacement']
+        claim=anchor['runtime_claim']
+        if (type(anchor['created_at']) is not int
+                or not isinstance(claim,dict) or set(claim)!={'claim_id','claimed_at'}
+                or type(claim['claimed_at']) is not int
+                or not anchor['created_at']<=anchor['material_receipt']['issued_at']<=claim['claimed_at']
+                or current not in reviews or current.get('replacement')!=link
+                or current['owner_id'] in result
+                or any(r['lease_id']==link['predecessor_lease_id'] for r in reviews)):
+            raise ValueError('settled relay anchor is not an exact retained control review')
+        result[current['owner_id']]=current
+    return result
+
+
+def web_relay_serving_control_reviews(reviews,*,retained_replacement=None,serving_anchors=None):
     """Select serving predecessor only in an exact linked control pair.
 
     A candidate review authorizes a control mapping, never a Web binding.
     The isolated singleton exception is for the lease ledger's own receipt
     validation only. Rendering must supply the actual predecessor review.
     """
+    if retained_replacement is not None and serving_anchors is not None:
+        raise ValueError('receipt validation cannot select settled relay anchors')
+    anchors=_web_relay_reviewed_anchors(reviews,serving_anchors)
     groups={}
     for review in reviews:
         groups.setdefault(review['owner_id'],[]).append(review)
     serving={}
     pairs=0
     for owner,group in groups.items():
-        linked=[r for r in group if 'replacement' in r]
+        anchor=anchors.get(owner)
+        linked=[r for r in group if 'replacement' in r and r!=anchor]
+        if anchor is not None and len(group)==1:
+            serving[owner]=anchor
+            continue
         if not linked:
             if len(group)!=1:
                 raise ValueError('private relay control owner collision')
@@ -2911,6 +2960,8 @@ def web_relay_serving_control_reviews(reviews,*,retained_replacement=None):
             raise ValueError('private relay control predecessor unavailable')
         prior=next(r for r in group if r is not candidate)
         if (prior['lease_id']!=link['predecessor_lease_id']
+                or 'replacement' in prior and (prior!=anchor
+                    or prior['replacement']['attempt']!=link['predecessor_attempt'])
                 or prior['scope_digest']!=link['predecessor_scope_digest']
                 or prior['server_epoch']!=candidate['server_epoch']
                 or prior['control_host']!=candidate['control_host']
@@ -2924,13 +2975,13 @@ def web_relay_serving_control_reviews(reviews,*,retained_replacement=None):
     return serving
 
 
-def web_relay_control_successor_reviews(previous,current):
+def web_relay_control_successor_reviews(previous,current,*,serving_anchors=None):
     """Same serving reviews, with at most one exact linked control addition/removal."""
     try:
+        before=web_relay_serving_control_reviews(previous,serving_anchors=serving_anchors)
+        after=web_relay_serving_control_reviews(current,serving_anchors=serving_anchors)
         if previous==current:
-            return True
-        before=web_relay_serving_control_reviews(previous)
-        after=web_relay_serving_control_reviews(current)
+            return before==after
         if before!=after:
             return False
         a={r['lease_id']:r for r in previous}
@@ -2945,7 +2996,7 @@ def web_relay_control_successor_reviews(previous,current):
         return False
 
 
-def validate_web_relay_control_routes(reviews,*,public_host,frontend_port,reserved_ports=(),reserved_hosts=(),retained_replacement=None):
+def validate_web_relay_control_routes(reviews,*,public_host,frontend_port,reserved_ports=(),reserved_hosts=(),retained_replacement=None,serving_anchors=None):
     """Pure frontend input validator; never discover or activate routes.
 
     A trusted lifecycle must re-review exact live claims and child ownership
@@ -2981,7 +3032,7 @@ def validate_web_relay_control_routes(reviews,*,public_host,frontend_port,reserv
         used_names.add(r['control_tls_name'])
         used_ports.add(r['private_port'])
         routes[r['control_tls_name']]=r['private_port']
-    web_relay_serving_control_reviews(reviews,retained_replacement=retained_replacement)
+    web_relay_serving_control_reviews(reviews,retained_replacement=retained_replacement,serving_anchors=serving_anchors)
     return routes
 
 
@@ -5885,6 +5936,7 @@ def render_nginx_conf(
     external_reserved_ports=(),
     service_sni_routes=None,
     relay_control_reviews=None,
+    relay_serving_anchors=None,
     isolated_source_socket_dir=None,
     isolated_source_worker=None,
     installed_source_topology=None,
@@ -5971,7 +6023,7 @@ def render_nginx_conf(
         if external and not coexistence:
             raise ValueError('private relay shared frontend with external vhosts not qualified')
         relay_routes=validate_web_relay_control_routes(relay_control_reviews,
-            public_host=host,frontend_port=frontend_port,
+            serving_anchors=relay_serving_anchors,public_host=host,frontend_port=frontend_port,
             reserved_hosts=(mcp_host,challenge_host,*external_reserved_hosts,*external_names,*routes),
             reserved_ports=(allocator_listen_port,control_listen_port,mcp_bridge_port,http_port,
                             sni_http_port,*routes.values(),*(e["backend_port"] for e in entries)))
@@ -6091,7 +6143,7 @@ def render_nginx_conf(
             raise ValueError('high-port Web qualification does not coexist with legacy routes')
         if web['plan']['topology']['deployment_mode']!='single443':
             raise ValueError('shared web ingress requires single443 plan')
-        reviewed_owners=web_relay_serving_control_reviews(relay_control_reviews)
+        reviewed_owners=web_relay_serving_control_reviews(relay_control_reviews,serving_anchors=relay_serving_anchors)
         if (set(reviewed_owners)!={r['owner_id'] for r in selected}
                 or any(r['server_epoch']!=web['plan']['server_epoch'] for r in relay_control_reviews)):
             raise ValueError('shared web ingress owner or Server epoch mismatch')
