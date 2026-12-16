@@ -1942,7 +1942,7 @@ def claim_ai_jobs_on_server(
         # A compatible receipt is necessary even if an old Server returns
         # an authenticated response. Never execute its unbound jobs.
         receipt = result.get('execution') if isinstance(result,dict) else None
-        expected = 'file_ready' if execution.get('worker')=='file-v1' and execution.get('profile') is not None else 'not_ready'
+        expected = {'file-v1':'file_ready','native-short-v1':'native_short_ready'}.get(execution.get('worker'),'not_ready') if execution.get('profile') is not None else 'not_ready'
         if (not isinstance(receipt,dict) or set(receipt)!={'version','state'}
                 or type(receipt['version']) is not int or receipt['version']!=1
                 or receipt['state']!=expected or not isinstance(result.get('jobs'),list)
@@ -3616,7 +3616,7 @@ DEFERRED_CLAIM = object()
 def _normalize_uei_claim_report(report):
     if (not isinstance(report,dict) or set(report) not in ({'version','profile'},{'version','profile','worker'})
             or type(report['version']) is not int or report['version']!=1
-            or ('worker' in report and report['worker']!='file-v1')):
+            or ('worker' in report and report['worker'] not in ('file-v1','native-short-v1'))):
         raise MgmtSyncError('Unsupported account-bound execution protocol')
     profile = report['profile']
     return {'version':1,'profile':None if profile is None else v24.normalize_approved_execution_profile(profile),
@@ -3640,9 +3640,9 @@ def server_claim_ai_jobs(plane, auth: MgmtAuthContext, body: dict, defer_claim=N
         worker=report.get('worker') if report['profile'] is not None else None
         with plane.batch():
             plane.record_uei_executor(machine_id,enrollment=enrollment,profile=report['profile'],worker=worker)
-            if worker=='file-v1':
+            if worker in ('file-v1','native-short-v1'):
                 jobs=plane.claim_uei_jobs(machine_id,enrollment=enrollment)
-                return {'execution':{'version':1,'state':'file_ready'},'jobs':jobs}
+                return {'execution':{'version':1,'state':'native_short_ready' if worker=='native-short-v1' else 'file_ready'},'jobs':jobs}
         return {'execution':{'version':1,'state':'not_ready'},'jobs':[]}
     plane.assert_legacy_ai_claim_allowed(machine_id)
     platform = (body or {}).get("platform", "posix")

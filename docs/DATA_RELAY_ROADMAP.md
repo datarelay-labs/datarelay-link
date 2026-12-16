@@ -11,8 +11,8 @@
 | Work package | Outcome / gate | Status |
 |---|---|---|
 | UEI-1 | Selected existing privileged owner + account-scoped native launcher, Linux containment/watchdog evidence; pre-implementation target docs synchronized, actual generated/runtime interfaces follow implementation | DESIGN_BASELINE_READY |
-| UEI-2 | Common account/grant, protected Agent approval persistence, authenticated profile negotiation and account-bound File/Process queue/Claim/dispatch implemented and tested on isolated Linux fixture; shared native Command/Job lifecycle, global cutover and CLI/Wizard/Bundle/discovery/generated surfaces pending | IN_PROGRESS |
-| UEI-3 | Native descendant containment, local expiry/revocation, account lifecycle, durable job recovery, upgrade/rollback/restore security floor | PENDING |
+| UEI-2 | Common account/grant, protected Agent approval, signed File/Process and bounded Native Command dispatch via existing JobSupervisor verified on isolated Linux fixtures; renewable Async Job and Server-self lifecycle integration, global cutover and public surfaces pending | IN_PROGRESS |
+| UEI-3 | Native fixed-window Command containment and local revoke/recovery primitives implemented; renewable lease, owner watchdog, durable admission/receipt hardening, account lifecycle and upgrade/rollback/restore floor pending | IN_PROGRESS |
 | UEI-4 | One integrated audit/freeze, exact-HEAD CI, native OS/VM qualification, existing full real/user E2E, performance and final doc/surface parity | PENDING |
 
 Link is not IAM/PAM/PEDM. Configure one existing default OS account per host, optional alternatives only when needed. Preserve existing AI Identity, AI Access, OAuth, CLI, Wizard, OS environment and permissions. Do not change Agent service account, prepend sudo, modify HOME alone, repair ownership after execution, create duplicate runtime/policy, or grant implicit root/SYSTEM. No production, account-permission change or release authorization. No feature implementation before UEI-1 document gate; no source-only claim of installed support.

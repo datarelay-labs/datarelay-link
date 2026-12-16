@@ -173,9 +173,9 @@ class RealManagedHostExecutorTests(unittest.TestCase):
         shutil.rmtree(self.agent_b_tmp, ignore_errors=True)
         self.assertFalse(live_workers, "signed AgentLoop workers did not stop")
 
-    def _start_mgmt_worker(self, agent_root: str):
+    def _start_mgmt_worker(self, agent_root: str, *, job_supervisor=None):
         stop = threading.Event()
-        loop = AgentLoop(agent_root=agent_root, stop_event=stop, wait_ms=0)
+        loop = AgentLoop(agent_root=agent_root, stop_event=stop, wait_ms=0,job_supervisor=job_supervisor)
         thread = threading.Thread(target=loop.run, daemon=True)
         thread.start()
         self._stops.append(stop)
@@ -357,9 +357,9 @@ class RealManagedHostExecutorTests(unittest.TestCase):
         loop=AgentLoop(agent_root=self.agent_a_tmp)
         forged=copy.deepcopy(claim);forged['arguments']['path']=str(self.agent_a_root/'forged')
         with self.assertRaisesRegex(Exception,'argument binding'):
-            loop._execute_account_bound_file(forged)
+            loop._execute_account_bound_operation(forged)
         self.assertFalse((self.agent_a_root/'forged').exists())
-        result=loop._execute_account_bound_file(claim)
+        result=loop._execute_account_bound_operation(claim)
         self.assertEqual(result['bytes'],7)
         self.assertEqual(path.stat().st_uid,account.pw_uid)
         mgmt.complete_ai_job_on_server(root=self.agent_a_tmp,job_id=job_id,result=result,
@@ -372,7 +372,7 @@ class RealManagedHostExecutorTests(unittest.TestCase):
         self.assertEqual(late['id'],revoked)
         runtime.persist_approved_agent_execution(self.agent_a_tmp,None,expected_generation=profile['generation'])
         with self.assertRaisesRegex(Exception,'target or approval changed'):
-            loop._execute_account_bound_file(late)
+            loop._execute_account_bound_operation(late)
         self.assertFalse(revoked_path.exists())
         mgmt.complete_ai_job_on_server(root=self.agent_a_tmp,job_id=revoked,result={'result':'DENY'},
             claim_token=late['claim_token'],attempt_id=late['attempt_id'])
@@ -394,7 +394,7 @@ class RealManagedHostExecutorTests(unittest.TestCase):
         self.assertFalse((self.agent_a_root/'expired-launch').exists())
         # Exercise the real MCP Bridge -> signed AgentLoop -> same queue ->
         # selected-account worker -> result spool route. No local exec seam.
-        self._start_mgmt_worker(self.agent_a_tmp)
+        stop=self._start_mgmt_worker(self.agent_a_tmp)
         with patch('drlink_ai_agent.execute_local',side_effect=AssertionError('legacy path')) as legacy:
             # The Python File worker invokes its own selected-account process.
             # A patch of the parent cannot replace it or confer UID authority.
@@ -412,6 +412,52 @@ class RealManagedHostExecutorTests(unittest.TestCase):
             self.assertTrue(self._call('write_file',path=str(self.agent_b_root/'denied'),content='no').get('isError'))
             legacy.assert_not_called()
         self.assertFalse((self.agent_b_root/'denied').exists())
+        if not Path('/run/systemd/system').is_dir():
+            self.skipTest('native systemd command qualification unavailable')
+        stop.set();self._threads[-1].join(timeout=10)
+        self.assertFalse(self._threads[-1].is_alive())
+        from drlink_agent_jobs import JobSupervisor
+        supervisor=JobSupervisor(str(Path(self.agent_a_tmp)/'uei-jobs'))
+        worker_stop=None
+        try:
+            self.assertTrue(supervisor.native_short_ready())
+            ready=mgmt.claim_ai_jobs_on_server(root=self.agent_a_tmp,execution={
+                'version':1,'profile':profile,'worker':'native-short-v1'})
+            self.assertEqual(ready,{'execution':{'version':1,'state':'native_short_ready'},'jobs':[]})
+            worker_stop=self._start_mgmt_worker(self.agent_a_tmp,job_supervisor=supervisor)
+            with patch('drlink_ai_agent.execute_local',side_effect=AssertionError('legacy path')) as legacy:
+                command='printf "%s:%s" "$HOME" "$(id -u)"; git init -q fixture-repo && printf fixture > command-owned; exit 7'
+                result=self._call('exec',command=command)
+                self.assertFalse(result.get('isError'),result)
+                payload=json.loads(self._text(result))
+                self.assertEqual(payload['exit_status'],7)
+                self.assertEqual(payload['stdout'],account.pw_dir+':'+str(account.pw_uid))
+                self.assertEqual((self.agent_a_root/'command-owned').stat().st_uid,account.pw_uid)
+                self.assertEqual((self.agent_a_root/'fixture-repo'/'.git').stat().st_uid,account.pw_uid)
+                self.assertTrue(self._call('exec',command='true',cwd=str(self.agent_b_root)).get('isError'))
+                self.assertTrue(self._call('exec',command='true',run_as='root').get('isError'))
+                self.assertTrue(self._call('job_start',command='true').get('isError'))
+                errors=[]
+                def withdraw():
+                    try:
+                        until=time.monotonic()+4
+                        while not (self.agent_a_root/'command-started').exists() and time.monotonic()<until:time.sleep(.05)
+                        if not (self.agent_a_root/'command-started').exists():raise AssertionError('command never started')
+                        runtime.persist_approved_agent_execution(self.agent_a_tmp,None,expected_generation=profile['generation'])
+                    except Exception as exc:errors.append(exc)
+                revoker=threading.Thread(target=withdraw);revoker.start()
+                try:
+                    result=self._call('exec',command='printf started > command-started; sleep 20; printf unexpected > after-revoke')
+                finally:revoker.join(timeout=6)
+                self.assertFalse(revoker.is_alive());self.assertEqual(errors,[])
+                self.assertTrue(result.get('isError'),result)
+                self.assertEqual(json.loads(self._text(result))['result'],'DENY')
+                self.assertFalse((self.agent_a_root/'after-revoke').exists())
+                legacy.assert_not_called()
+        finally:
+            if worker_stop is not None:
+                worker_stop.set();self._threads[-1].join(timeout=10)
+            supervisor.shutdown_children()
 
     def test_host_isolation_claim(self):
         job_id = self.plane.enqueue_ai_job(

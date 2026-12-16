@@ -182,6 +182,8 @@ AI_CAPABILITIES = (
 )
 FILE_CAPABILITIES = frozenset({"read_file", "write_file", "delete_file", "upload_file", "download_file"})
 UEI_FILE_CAPABILITIES = FILE_CAPABILITIES | {"list_processes"}
+UEI_SHORT_CAPABILITIES = UEI_FILE_CAPABILITIES | {"exec"}
+UEI_WORKERS = frozenset({"file-v1", "native-short-v1"})
 AI_MUTATING_CAPABILITIES = frozenset({"exec", "write_file", "delete_file", "upload_file"})
 AI_TERMINAL_JOB_STATUSES = frozenset(
     {"done", "timeout", "cancelled", "expired", "recovery_required"}
@@ -6859,7 +6861,7 @@ class ControlPlane:
         import drlink_v24 as v24
         if not isinstance(enrollment,str) or not re.fullmatch(r'[0-9a-f]{64}',enrollment):
             raise ControlPlaneError('Invalid execution enrollment binding')
-        if worker not in (None,'file-v1'):
+        if worker is not None and worker not in UEI_WORKERS:
             raise ControlPlaneError('Unsupported account-bound worker')
         worker = worker if profile is not None else None
         encoded = None if profile is None else json.dumps(
@@ -6885,11 +6887,18 @@ class ControlPlane:
         """One complete current rule and exact target profile, in the owner's SQL snapshot."""
         import drlink_v24 as v24
         import drlink_rule_expiry as expiry
-        if capability not in UEI_FILE_CAPABILITIES or not isinstance(arguments,dict):
+        if capability not in UEI_SHORT_CAPABILITIES or not isinstance(arguments,dict):
             raise ControlPlaneError('Account-bound operation is not supported')
         allowed = {'endpoint','host','run_as'} | ({'path'} if capability in FILE_CAPABILITIES else set())
         if capability in ('write_file','upload_file'):
             allowed |= {'content','encoding'}
+        if capability=='exec':
+            allowed |= {'command','cwd'}
+            command=arguments.get('command')
+            if (not isinstance(command,str) or not command.strip() or '\x00' in command
+                    or len(command.encode('utf-8'))>64*1024
+                    or ('cwd' in arguments and not isinstance(arguments['cwd'],str))):
+                raise ControlPlaneError('Invalid account-bound command')
         if set(arguments)-allowed or ('run_as' in arguments and not isinstance(arguments['run_as'],str)):
             raise ControlPlaneError('Invalid account-bound operation arguments')
         self.assert_ai_job_claimant(client_id)
@@ -6900,12 +6909,13 @@ class ControlPlane:
         if (not principal or not endpoint or endpoint['type']!='managed_endpoint' or endpoint['origin']!='managed'
                 or endpoint['status']=='orphaned' or not bound or bound['id']!=client_id
                 or not managed_host_liveness_fresh(client['last_seen'])
-                or client['ai_execution_version']!=1 or client['ai_execution_worker']!='file-v1'
+                or client['ai_execution_version']!=1 or client['ai_execution_worker'] not in UEI_WORKERS
+                or (capability=='exec' and client['ai_execution_worker']!='native-short-v1')
                 or not client['ai_execution_profile_json'] or not client['ai_execution_enrollment']
                 or not self._managed_host_admitted(client)):
             raise ControlPlaneError('Account-bound execution not ready')
         profile = v24.normalize_approved_execution_profile(json.loads(client['ai_execution_profile_json']))
-        operand = arguments.get('path') if capability in FILE_CAPABILITIES else None
+        operand = arguments.get('path') if capability in FILE_CAPABILITIES else arguments.get('cwd') if capability=='exec' else None
         grant = v24.resolve_ai_execution_grant(self,identity=principal['name'],principal_id=principal_id,
             destination=endpoint['name'],capability=capability,operand=operand,run_as=arguments.get('run_as'),
             local_accounts=list(profile['accounts']),approved_profile=profile)
@@ -6963,7 +6973,7 @@ class ControlPlane:
             self.assert_legacy_ai_claim_allowed(client_id)
         else:
             client = self.conn.execute("SELECT * FROM clients WHERE id=?",(client_id,)).fetchone()
-            if client["ai_execution_version"]!=1 or client["ai_execution_enrollment"]!=uei_enrollment or client["ai_execution_worker"]!="file-v1":
+            if client["ai_execution_version"]!=1 or client["ai_execution_enrollment"]!=uei_enrollment or client["ai_execution_worker"] not in UEI_WORKERS:
                 raise ControlPlaneError("Account-bound claim is not ready")
         self.refresh_managed_host_liveness(client_id)
         now = utc_now_iso()
