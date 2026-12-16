@@ -473,6 +473,70 @@ class ScopeTests(unittest.TestCase):
                 finally:
                     plane.close()
 
+    def test_detached_wildcard_successor_material_and_unchanged_exact_scope(self):
+        from drlink_control_plane import ControlPlane
+        import frp_frontend as frontend
+        from copy import deepcopy
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/"etc/drlink").mkdir(parents=True)
+            (root/"etc/drlink/config.json").write_text(json.dumps({"role":"server","public_ip":"control.example.com",
+                "publication_domain":"example.com","deployment_mode":"single443"}))
+            with patch.dict(os.environ,{"FRP_DEPLOY_TEST_ROOT":tmp,"DRLINK_SKIP_ACTIVATION":"1"}):
+                plane=ControlPlane(tmp)
+                try:
+                    for owner,name in (("a"*32,"one"),("b"*32,"two"),("c"*32,"exact")):
+                        plane.upsert_client(owner,label=name,hostname=name)
+                        plane.reserve_pending_web_publication(owner,name,destination="this-host",service="https",enabled=True,tls_mode="server")
+                    first=tls._stage_remote_service_material(root,*self.material(("*.example.com",)))
+                    exact=tls._stage_remote_service_material(root,*self.material(("exact.example.com",)))
+                    prior=frontend.plan_pending_web_ingress(plane)
+                    (root/"etc/drlink/private-relay-frontend-transition.json").write_text("retained")
+                    candidate=tls._stage_remote_service_material(root,*self.material(("*.example.com",)))
+                    kwargs=dict(scope=first["scope_id"],revision=first["revision"],candidate_revision=candidate["revision"])
+                    with self.assertRaises(tls.McpTlsError):
+                        tls.review_retained_web_certificate_successor(plane,**kwargs)
+                    plane.conn.execute("BEGIN")
+                    try:
+                        review=tls.review_retained_web_certificate_successor(plane,**kwargs)
+                        self.assertEqual(review["prior"],prior)
+                        self.assertEqual(len(review["affected_publications"]),2)
+                        self.assertNotEqual(review["successor"]["digest"],prior["digest"])
+                        self.assertNotIn("PRIVATE KEY",json.dumps(review))
+                        plan=review["successor"]
+                        self.assertEqual(next(r for r in plan["routes"] if r["hostname"]=="exact.example.com")["certificate_revision"],exact["revision"])
+                        self.assertEqual(frontend.plan_pending_web_ingress(plane),prior)
+                        bindings={r["id"]:dict(owner_id=r["owner_id"],generation=r["generation"],proxy_name=r["proxy_name"],
+                            selector_digest=r["selector_digest"],address="127.0.0.1",port=16001+i) for i,r in enumerate(plan["routes"])}
+                        ca=root/"ca.pem";ca.write_bytes(pem(self.ca))
+                        module=root/"ngx_stream_module.so";module.write_bytes(b"fixture sentinel")
+                        directory,config,manifest=frontend.prepare_web_ingress_candidate(plane,plan,workspace=root,relay_bindings=bindings,
+                            origin_trust_files={r["id"]:str(ca) for r in plan["routes"]},http_port=18080,https_port=18443,
+                            tls_internal_port=16443,stream_module_path=str(module),certificate_successor=review)
+                        try:
+                            cert=Path(directory.name)/(first["scope_id"]+".crt")
+                            self.assertEqual(tls.parse_cert_meta(tls._pem_first_cert(cert.read_bytes()))["fingerprint_sha256"],candidate["fingerprint_sha256"])
+                            self.assertEqual(manifest["state"],"NOT_ACTIVE")
+                        finally:
+                            directory.cleanup()
+                        changed=deepcopy(review);changed["successor"]["topology"]["idle_timeout_seconds"]+=1
+                        with self.assertRaises(tls.McpTlsError):
+                            tls._reviewed_retained_certificate_material(plane,changed,"one.example.com")
+                        with self.assertRaises(tls.McpTlsError):
+                            tls._reviewed_retained_certificate_material(plane,review,"exact.example.com")
+                    finally:
+                        plane.conn.execute("ROLLBACK")
+                    tls._stage_remote_service_material(root,*self.material(("*.example.com",)))
+                    plane.conn.execute("BEGIN")
+                    try:
+                        with self.assertRaisesRegex(tls.McpTlsError,"candidate revision changed"):
+                            tls._reviewed_retained_certificate_material(plane,review,"one.example.com")
+                    finally:
+                        plane.conn.execute("ROLLBACK")
+                    self.assertEqual(frontend.plan_pending_web_ingress(plane),prior)
+                finally:
+                    plane.close()
+
     def test_candidate_discard_and_promotion_cli_confirmation_and_revision_fence(self):
         from drlink_control_cli import dispatch
         from drlink_control_plane import ControlPlane

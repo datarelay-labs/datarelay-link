@@ -766,6 +766,60 @@ def plan_pending_web_ingress(plane, *, records=_UNREAD_WEB_INGRESS_CERTS):
             plane.conn.execute('ROLLBACK')
 
 
+def review_web_certificate_successor(plane, *, inventory, candidate, base_revision):
+    """Project a certificate-only successor from one owned SQL snapshot.
+
+    A detached review is not an admission or activation grant. No other
+    plan fields may change, including disabled routes, origin trust and
+    routes covered by a more-specific certificate. Wildcards can affect
+    multiple owners; the exact complete affected set is returned.
+    """
+    if not plane.conn.in_transaction:
+        raise ValueError('certificate successor requires coherent policy snapshot')
+    scope=candidate['scope_id']
+    matches=[r for r in inventory if r['scope_id']==scope]
+    if (len(matches)!=1 or matches[0]['state']!='STAGED'
+            or matches[0]['revision']!=base_revision
+            or candidate['state']!='STAGED' or candidate['revision']==base_revision
+            or candidate['sans']!=matches[0]['sans']):
+        raise ValueError('certificate successor scope or revision changed')
+    prior=plan_pending_web_ingress(plane,records=inventory)
+    projected=[r for r in inventory if r['scope_id']!=scope]+[candidate]
+    successor=plan_pending_web_ingress(plane,records=projected)
+    if {k:v for k,v in prior.items() if k not in ('routes','digest')}!={
+            k:v for k,v in successor.items() if k not in ('routes','digest')}:
+        raise ValueError('certificate successor changed plan topology')
+    before={r['id']:r for r in prior['routes']}
+    after={r['id']:r for r in successor['routes']}
+    if set(before)!=set(after):
+        raise ValueError('certificate successor changed publication set')
+    affected=[]
+    expected={k:candidate[k] for k in ('scope_id','fingerprint_sha256','chain_sha256','not_after')}
+    for rid,old in before.items():
+        new=after[rid]
+        if old['state']=='DESIRED_DISABLED':
+            if old!=new:
+                raise ValueError('certificate successor changed disabled route')
+            continue
+        if old['state']!='REVIEWED_INTENT' or old['blockers'] or new['state']!='REVIEWED_INTENT' or new['blockers']:
+            raise ValueError('certificate successor requires complete reviewed plan')
+        if old.get('certificate',{}).get('scope_id')!=scope:
+            if old!=new:
+                raise ValueError('certificate successor changed unrelated route')
+            continue
+        if (old['certificate_revision']!=base_revision or new.get('certificate_revision')!=candidate['revision']
+                or new.get('certificate')!=expected or
+                {k:v for k,v in old.items() if k not in ('certificate','certificate_revision')}!=
+                {k:v for k,v in new.items() if k not in ('certificate','certificate_revision')}):
+            raise ValueError('certificate successor changed reviewed route authority')
+        affected.append(rid)
+    if not affected or prior['digest']==successor['digest']:
+        raise ValueError('certificate successor has no reviewed serving scope')
+    return {'schema_version':1,'state':'NOT_ACTIVE','scope_id':scope,
+            'base_revision':base_revision,'candidate_revision':candidate['revision'],
+            'prior':prior,'successor':successor,'affected_publications':sorted(affected)}
+
+
 def assert_pending_web_ingress_plan_current(plane, plan):
     """Re-review the exact route, selector and cert fingerprint before use."""
     if plan_pending_web_ingress(plane) != plan:
@@ -5601,7 +5655,7 @@ def prepare_web_relay_fixture(plane, plan, *, workspace, relay_bindings, control
         raise
 
 
-def _materialize_web_ingress_material(plane,plan,*,root,write,origin_trust_files=None):
+def _materialize_web_ingress_material(plane,plan,*,root,write,origin_trust_files=None,certificate_successor=None):
     """Copy only reviewed staged material into caller-owned private files."""
     import drlink_mcp_tls as tls
     cert_files, trust_files, trust_digests = {}, {}, {}
@@ -5616,8 +5670,11 @@ def _materialize_web_ingress_material(plane,plan,*,root,write,origin_trust_files
         if 'certificate' in route:
             expected = route['certificate']
             scope = expected['scope_id']
-            cert,key = tls._reviewed_remote_service_material(plane.root,route['hostname'],
-                {**expected,'revision':route['certificate_revision']})
+            if certificate_successor is not None and route['id'] in certificate_successor['affected_publications']:
+                cert,key=tls._reviewed_retained_certificate_material(plane,certificate_successor,route['hostname'])
+            else:
+                cert,key = tls._reviewed_remote_service_material(plane.root,route['hostname'],
+                    {**expected,'revision':route['certificate_revision']})
             if scope not in cert_files:
                 cert_files[scope] = {'certificate':write(scope+'.crt',cert),
                                      'private_key':write(scope+'.key',key)}
@@ -5640,7 +5697,8 @@ def _materialize_web_ingress_material(plane,plan,*,root,write,origin_trust_files
 
 def prepare_web_ingress_candidate(plane, plan, *, workspace, relay_bindings,
                                   origin_trust_files=None, http_port, https_port,
-                                  tls_internal_port, stream_module_path, native_socket_dir=None, native_ipv6=False):
+                                  tls_internal_port, stream_module_path, native_socket_dir=None, native_ipv6=False,
+                                  certificate_successor=None):
     """Materialize an isolated candidate under an explicit native fixture root.
 
     The returned TemporaryDirectory owns every derived file and must stay
@@ -5668,7 +5726,15 @@ def prepare_web_ingress_candidate(plane, plan, *, workspace, relay_bindings,
         info=native_socket_dir.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid==0 or stat.S_IMODE(info.st_mode)!=0o700:
             raise ValueError('native ingress requires pre-provisioned worker-only directory')
-    assert_pending_web_ingress_plan_current(plane,plan)
+    def recheck():
+        if certificate_successor is None:
+            assert_pending_web_ingress_plan_current(plane,plan)
+        else:
+            fresh=tls.review_retained_web_certificate_successor(plane,scope=certificate_successor['scope_id'],
+                revision=certificate_successor['base_revision'],candidate_revision=certificate_successor['candidate_revision'])
+            if fresh!=certificate_successor or plan!=fresh['successor']:
+                raise ValueError('detached certificate successor changed')
+    recheck()
     directory = tempfile.TemporaryDirectory(prefix='web-ingress-',dir=str(workspace))
     base = Path(directory.name)
 
@@ -5683,7 +5749,7 @@ def prepare_web_ingress_candidate(plane, plan, *, workspace, relay_bindings,
 
     try:
         cert_files,trust_files,trust_digests=_materialize_web_ingress_material(
-            plane,plan,root=root,write=write,origin_trust_files=origin_trust_files)
+            plane,plan,root=root,write=write,origin_trust_files=origin_trust_files,certificate_successor=certificate_successor)
         (base/'nginx').mkdir(mode=0o700)
         rendered = render_web_ingress_candidate(plan,relay_bindings=relay_bindings,
             certificate_files=cert_files,origin_trust_files=trust_files,
@@ -5692,7 +5758,7 @@ def prepare_web_ingress_candidate(plane, plan, *, workspace, relay_bindings,
             native_socket_dir=native_socket_dir,native_ipv6=native_ipv6)
         # Recheck all selectors, topology, and staged cert selection after the
         # candidate copies. A concurrent rotation cannot silently replace them.
-        assert_pending_web_ingress_plan_current(plane,plan)
+        recheck()
         config_path = write('nginx.conf',rendered.encode('utf-8'))
         manifest = {'state':'NOT_ACTIVE','transport':plan['transport'],'plan_digest':plan['digest'],
                     'config_sha256':hashlib.sha256(rendered.encode('utf-8')).hexdigest(),

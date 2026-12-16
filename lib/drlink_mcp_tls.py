@@ -935,6 +935,65 @@ def _remote_certificate_registry_lock(root):
     return ExclusiveFileLock(registry_lock_path(base,registry),timeout=30)
 
 
+def _read_retained_certificate_successor(root,scope,revision,candidate_revision):
+    """Read and validate one exact retained record; no implicit selection."""
+    if any(not isinstance(v,str) or not re.fullmatch(r"[0-9a-f]{64}",v)
+            for v in (scope,revision,candidate_revision)):
+        raise McpTlsError("invalid certificate candidate identity",failure_class="INVALID_CERT")
+    store=_remote_service_store(root)
+    _check_remote_service_store(store)
+    record=_read_remote_service_record(store/(scope+".json"))
+    pending=record.get("pending_replacement")
+    if (record["state"]!="STAGED" or record["revision"]!=revision or pending is None
+            or pending["base_revision"]!=revision or pending["revision"]!=candidate_revision):
+        raise McpTlsError("certificate candidate revision changed; review status again",failure_class="CERT_SCOPE_CONFLICT")
+    return record,pending
+
+
+def review_retained_web_certificate_successor(plane, *, scope, revision, candidate_revision):
+    """Detached non-secret review for the future native generation owner."""
+    from frp_frontend import review_web_certificate_successor, _web_ingress_digest
+    from frp_server_config import load_config
+    if not plane.conn.in_transaction:
+        raise McpTlsError("certificate successor requires owned policy snapshot",failure_class="CERT_SCOPE_CONFLICT")
+    base=_root(plane.root)
+    config=base/"etc/drlink/config.json"
+    before=_web_ingress_digest(load_config(config))
+    inventory=remote_service_certificate_status(base)
+    record,pending=_read_retained_certificate_successor(base,scope,revision,candidate_revision)
+    current=_remote_service_record_view(scope,record)
+    if current not in inventory:
+        raise McpTlsError("certificate inventory changed during review",failure_class="CERT_SCOPE_CONFLICT")
+    candidate=_remote_service_record_view(scope,{"version":2,"state":"STAGED","revision":candidate_revision,
+                                               "current":pending["current"],"previous":None})
+    review=review_web_certificate_successor(plane,inventory=inventory,candidate=candidate,base_revision=revision)
+    if before!=_web_ingress_digest(load_config(config)) or inventory!=remote_service_certificate_status(base):
+        raise McpTlsError("certificate authority changed during review",failure_class="CERT_SCOPE_CONFLICT")
+    review["config_digest"]=before
+    review["digest"]=_web_ingress_digest(review)
+    return review
+
+
+def _reviewed_retained_certificate_material(plane,review,hostname):
+    """Materialize only an exact re-reviewed affected route, never ordinary selection."""
+    fresh=review_retained_web_certificate_successor(plane,scope=review["scope_id"],
+        revision=review["base_revision"],candidate_revision=review["candidate_revision"])
+    if fresh!=review:
+        raise McpTlsError("certificate successor review changed",failure_class="CERT_SCOPE_CONFLICT")
+    matches=[r for r in fresh["successor"]["routes"] if r["hostname"]==hostname
+             and r["id"] in fresh["affected_publications"]]
+    if len(matches)!=1:
+        raise McpTlsError("hostname outside reviewed certificate successor",failure_class="CERT_SCOPE_CONFLICT")
+    _,pending=_read_retained_certificate_successor(plane.root,review["scope_id"],review["base_revision"],review["candidate_revision"])
+    material=pending["current"]
+    meta=validate_remote_service_certificate(material["fullchain_pem"],material["key_pem"],hostname=hostname)
+    expected=matches[0]["certificate"]
+    if (meta["fingerprint_sha256"]!=expected["fingerprint_sha256"]
+            or hashlib.sha256(meta["fullchain_pem"]).hexdigest()!=expected["chain_sha256"]):
+        raise McpTlsError("certificate successor material changed",failure_class="CERT_SCOPE_CONFLICT")
+    return meta["fullchain_pem"],material["key_pem"].encode("ascii")
+
+
 def resolve_remote_service_certificate_candidate(root, *, scope, revision, candidate_revision, operation):
     """Explicit dual-CAS resolution of the retained successor, never live activation."""
     from frp_frontend import assert_web_relay_quiescent
@@ -947,12 +1006,7 @@ def resolve_remote_service_certificate_candidate(root, *, scope, revision, candi
         with acquire_lifecycle_lock(base,timeout=30), _remote_certificate_registry_lock(base):
             _check_remote_service_store(store)
             path=store/(scope+".json")
-            record=_read_remote_service_record(path)
-            pending=record.get("pending_replacement")
-            if (record["state"]!="STAGED" or record["revision"]!=revision or pending is None
-                    or pending["base_revision"]!=revision or pending["revision"]!=candidate_revision):
-                raise McpTlsError("certificate candidate revision changed; review status again",
-                                  failure_class="CERT_SCOPE_CONFLICT")
+            record,pending=_read_retained_certificate_successor(base,scope,revision,candidate_revision)
             if operation=="promote":
                 try:
                     assert_web_relay_quiescent(base)
