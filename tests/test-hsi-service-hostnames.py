@@ -2613,6 +2613,19 @@ class HsiServiceHostnames(unittest.TestCase):
                         first.listeners["pub"].close()
                         self.assertFalse(tls.reap_web_generation_predecessor(generation,first))
                         self.assertEqual(tls._read_web_resource_inventory(root),pair)
+                        # The old scheduler has fenced accepts and its bounded
+                        # Web drain is independent of a long-lived FRP stream.
+                        # Current admission must not inherit the retired worker,
+                        # or stop solely because that worker outlives Web drain.
+                        with mock.patch.object(tls.time,"monotonic_ns",return_value=record["worker_predecessor"]["deadline_ns"]):
+                            self.assertEqual(generation._admission_workers(),{new})
+                            self.assertTrue(generation.verify_exact(tls._expected_relay_generation(
+                                candidate,reviews,record["current_web_review"])))
+                            self.assertFalse(tls.reap_web_generation_predecessor(generation,first))
+                            self.assertEqual(tls._read_web_resource_inventory(root),pair)
+                            titles[old]=b"nginx: worker process"
+                            self.assertEqual(generation._admission_workers(),set())
+                            titles[old]=b"nginx: worker process is shutting down"
                         cohort.remove(old)
                         starts[111]="11"
                         # Crash after durable reaped receipt, before ledger

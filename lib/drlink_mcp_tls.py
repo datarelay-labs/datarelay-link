@@ -4999,9 +4999,12 @@ class NativeRelayFrontendGeneration:
         self._worker_overlap=deepcopy(receipt)
 
     def _admission_workers(self):
-        """Current cohort only; unknown, unretired or expired old workers fail closed.
+        """Current cohort only; exclude every exact draining predecessor.
 
-        A fresh/cold owner has no armed overlap and cannot inherit an old
+        A paired ACTIVE Web transition has a separate bounded scheduler drain:
+        expiry fences old application sockets, not the proven current cohort.
+        Residual control streams retain their worker/resource ownership until
+        strict retirement proves absence. A cold owner cannot inherit this
         runtime admission receipt from disk. Strict retirement uses _workers.
         """
         from drlink_frpc_supervisor import process_start
@@ -5027,7 +5030,13 @@ class NativeRelayFrontendGeneration:
                     raise ValueError('Web predecessor worker membership changed')
                 workers=latest
                 continue
-            if live and (time.monotonic_ns()>=receipt['deadline_ns']
+            # A paired ACTIVE journal is committed only after the old Web
+            # scheduler was fenced and the new cohort independently proven.
+            # Its scheduler still checks deadline_ns on every admitted old
+            # connection. A lingering FRP control TCP stream is not evidence
+            # against the new cohort, and never authorizes resource reaping.
+            paired_active=(journal['resource_phase']=='ACTIVE' and 'web_predecessor' in journal)
+            if live and ((not paired_active and time.monotonic_ns()>=receipt['deadline_ns'])
                     or any(self._worker_title(w)!=b'nginx: worker process is shutting down' for w in live)):
                 latest=self._workers()
                 if latest==workers:

@@ -1325,11 +1325,21 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
                                     with mock.patch.object(tls.time,"monotonic_ns",return_value=deadline_ns):
                                         self.assertFalse(authorized_callbacks[0]())
                                         self.assertEqual(first.recv(1),b"")
-                                    # A live predecessor past its deadline
-                                    # may also invalidate current admission.
-                                    # No release or uninterrupted-service
-                                    # assertion is valid in that condition.
-                                    self.assertEqual(len(tls._read_web_resource_inventory(root)),2)
+                                        self.assertTrue(replacement.current())
+                                        new_client.sendall(b"x")
+                                        self.assertEqual(new_client.recv(1),b"y")
+                                        drain_end=time.monotonic()+5
+                                        while not scheduler.reaped() and time.monotonic()<drain_end:
+                                            time.sleep(.01)
+                                        self.assertTrue(scheduler.reaped())
+                                        self.assertFalse(owner.reap_web_predecessor())
+                                        self.assertEqual(len(tls._read_web_resource_inventory(root)),2)
+                                        # A new socket uses only the proven current cohort.
+                                        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as fresh:
+                                            fresh.settimeout(5)
+                                            fresh.connect(new_peer.listeners["pub"][1])
+                                            fresh.sendall(b"x")
+                                            self.assertEqual(fresh.recv(1),b"y")
                                     return
                                 else:
                                     # Exact lease fence interrupts the old socket.
