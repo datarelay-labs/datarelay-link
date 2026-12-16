@@ -442,6 +442,9 @@ CREATE TABLE clients (
   agent_heartbeat_at TEXT,
   agent_lifecycle_state TEXT NOT NULL DEFAULT 'legacy',
   ai_executor_platform TEXT NOT NULL DEFAULT 'posix',
+  ai_execution_version INTEGER NOT NULL DEFAULT 0,
+  ai_execution_profile_json TEXT,
+  ai_execution_enrollment TEXT,
   row_version INTEGER NOT NULL DEFAULT 1,
   created_revision INTEGER,
   updated_revision INTEGER,
@@ -1231,6 +1234,11 @@ def ensure_agent_lifecycle_schema(conn: sqlite3.Connection) -> None:
             )
         if "ai_executor_platform" not in cols:
             conn.execute("ALTER TABLE clients ADD COLUMN ai_executor_platform TEXT NOT NULL DEFAULT 'posix'")
+        for column, definition in (("ai_execution_version","INTEGER NOT NULL DEFAULT 0"),
+                                   ("ai_execution_profile_json","TEXT"),
+                                   ("ai_execution_enrollment","TEXT")):
+            if column not in cols:
+                conn.execute("ALTER TABLE clients ADD COLUMN " + column + " " + definition)
 
 
 def initialize(conn: sqlite3.Connection) -> None:

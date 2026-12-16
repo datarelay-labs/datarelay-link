@@ -6277,6 +6277,10 @@ class ControlPlane:
         """
         if not self._managed_host_admitted(client):
             return False
+        # A UEI profile report alone is not qualified execution readiness.
+        # The account-bound claim and native lifecycle will supply this gate.
+        if "ai_execution_version" in client.keys() and client["ai_execution_version"] != 0:
+            return False
         last_seen = client["last_seen"] if "last_seen" in client.keys() else None
         return managed_host_liveness_fresh(last_seen)
 
@@ -6412,6 +6416,40 @@ class ControlPlane:
         )
         self.commit_if_autonomous()
 
+    def record_uei_executor(self, client_id: str, *, enrollment: str, profile) -> None:
+        """Called only after existing signed Management API authentication.
+
+        Persist the non-widening protocol floor and reported profile together.
+        A report is not an execution grant. A newer unsupported version must
+        never be interpreted as the historical inherited-account executor.
+        """
+        import drlink_v24 as v24
+        if not isinstance(enrollment,str) or not re.fullmatch(r'[0-9a-f]{64}',enrollment):
+            raise ControlPlaneError('Invalid execution enrollment binding')
+        encoded = None if profile is None else json.dumps(
+            v24.normalize_approved_execution_profile(profile),sort_keys=True,separators=(',',':'))
+        if encoded is not None and len(encoded.encode('utf-8'))>256*1024:
+            raise ControlPlaneError('Execution approval exceeds supported size')
+        with self.batch():
+            self.assert_ai_job_claimant(client_id)
+            row = self.conn.execute('SELECT ai_execution_version,ai_execution_profile_json,ai_execution_enrollment FROM clients WHERE id=?',(client_id,)).fetchone()
+            if row['ai_execution_version'] not in (0,1):
+                raise ControlPlaneError('Unsupported persisted execution protocol')
+            prior = row['ai_execution_profile_json']
+            if prior is not None and encoded is not None and row['ai_execution_enrollment']==enrollment:
+                old = v24.normalize_approved_execution_profile(json.loads(prior))
+                new = v24.normalize_approved_execution_profile(json.loads(encoded))
+                if old['generation']==new['generation'] and old!=new:
+                    raise ControlPlaneError('Execution approval changed without a new generation')
+            if (row['ai_execution_version'],row['ai_execution_profile_json'],row['ai_execution_enrollment'])!=(1,encoded,enrollment):
+                self.conn.execute('UPDATE clients SET ai_execution_version=1,ai_execution_profile_json=?,ai_execution_enrollment=? WHERE id=?',
+                                  (encoded,enrollment,client_id))
+
+    def assert_legacy_ai_claim_allowed(self, client_id: str) -> None:
+        row = self.conn.execute('SELECT ai_execution_version FROM clients WHERE id=?',(client_id,)).fetchone()
+        if row is None or row['ai_execution_version']!=0:
+            raise ControlPlaneError('Compatible account-bound execution is required')
+
     def claim_ai_jobs(self, client_id: str, limit: int = 4) -> list[dict]:
         ensure_ai_jobs_safety_schema_once(self.conn)
         self._maybe_sweep_ai_job_result_spools()
@@ -6420,6 +6458,7 @@ class ControlPlane:
 
     def _claim_ai_jobs_in_batch(self, client_id: str, limit: int = 4) -> list[dict]:
         self.assert_ai_job_claimant(client_id)
+        self.assert_legacy_ai_claim_allowed(client_id)
         self.refresh_managed_host_liveness(client_id)
         now = utc_now_iso()
         self._terminalize_expired_queued_ai_jobs(client_id=client_id, now=now)

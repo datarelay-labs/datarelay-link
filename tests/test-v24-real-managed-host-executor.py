@@ -240,6 +240,71 @@ class RealManagedHostExecutorTests(unittest.TestCase):
         self.assertEqual(dest.read_text(encoding="utf-8"), "from-mcp")
         self.assertFalse(server_shadow.exists())
 
+    def test_uei_signed_report_fences_legacy_claims_without_affecting_other_hosts(self):
+        import hashlib
+        from unittest.mock import patch
+        import drlink_v24_runtime as runtime
+        job = self.plane.enqueue_ai_job(principal_id=None,endpoint_object_id='ep-a',client_id=MACHINE_A,
+            capability='exec',arguments={'command':'fixture-only'},patterns=[],timeout=30)
+        other = self.plane.enqueue_ai_job(principal_id=None,endpoint_object_id='ep-b',client_id=MACHINE_B,
+            capability='read_file',arguments={'path':str(self.agent_b_root/'AGENT_MARKER')},patterns=[],timeout=30)
+        self.plane.commit_if_autonomous()
+        # Real enrolled P-256 request, nonce-bound response HMAC and SQLite.
+        report={'version':1,'profile':None}
+        response=mgmt.claim_ai_jobs_on_server(root=self.agent_a_tmp,execution=report)
+        self.assertEqual(response,{'execution':{'version':1,'state':'not_ready'},'jobs':[]})
+        row=self.plane.conn.execute('SELECT * FROM clients WHERE id=?',(MACHINE_A,)).fetchone()
+        self.assertEqual(row['ai_execution_version'],1)
+        self.assertIsNone(row['ai_execution_profile_json'])
+        public=Path(self.agent_a_tmp,'etc/frp/client-identity.pub').read_text()
+        self.assertEqual(row['ai_execution_enrollment'],hashlib.sha256(public.encode()).hexdigest())
+        self.assertFalse(self.plane.ai_executor_ready(row))
+        self.assertEqual(self.plane.managed_host_connectivity(row),'connected')
+        import copy,pwd
+        import drlink_mcp_full_control as full
+        name=pwd.getpwuid(os.geteuid()).pw_name
+        profile=full.approve_execution_profile(name,{name:{'administrative':os.geteuid()==0,
+            'roots':[str(self.agent_a_root)],'cwd':str(self.agent_a_root)}})
+        self.assertEqual(mgmt.claim_ai_jobs_on_server(root=self.agent_a_tmp,
+            execution={'version':1,'profile':profile}),response)
+        stored=self.plane.conn.execute('SELECT ai_execution_profile_json FROM clients WHERE id=?',(MACHINE_A,)).fetchone()[0]
+        self.assertEqual(json.loads(stored),profile)
+        changed=copy.deepcopy(profile);changed['accounts'][name]['roots']=['/']
+        with self.assertRaisesRegex(Exception,'new generation'):
+            mgmt.claim_ai_jobs_on_server(root=self.agent_a_tmp,execution={'version':1,'profile':changed})
+        self.assertEqual(self.plane.conn.execute('SELECT ai_execution_profile_json FROM clients WHERE id=?',(MACHINE_A,)).fetchone()[0],stored)
+        from contextlib import closing
+        with closing(ControlPlane(self.server_tmp,read_only=True)) as reopened:
+            persisted=reopened.conn.execute('SELECT ai_execution_version,ai_execution_profile_json FROM clients WHERE id=?',(MACHINE_A,)).fetchone()
+            self.assertEqual((persisted[0],persisted[1]),(1,stored))
+        self.assertEqual(mgmt.claim_ai_jobs_on_server(root=self.agent_a_tmp,execution=report),response)
+        self.assertIsNone(self.plane.conn.execute('SELECT ai_execution_profile_json FROM clients WHERE id=?',(MACHINE_A,)).fetchone()[0])
+        with self.assertRaises(Exception):
+            mgmt.claim_ai_jobs_on_server(root=self.agent_a_tmp)
+        with self.assertRaisesRegex(Exception,'account-bound execution'):
+            self.plane.claim_ai_jobs(MACHINE_A)
+        with self.assertRaisesRegex(Exception,'account-bound execution'):
+            self.plane.claim_ai_jobs_held(MACHINE_A,wait_ms=10)
+        self.assertEqual(self.plane.get_ai_job(job)['status'],'queued')
+        self.assertEqual([j['id'] for j in mgmt.claim_ai_jobs_on_server(root=self.agent_b_tmp)['jobs']],[other])
+        # Missing/restored local approval must not undo a negotiated floor.
+        self.plane.upsert_client(MACHINE_A,label=HOST_A,hostname=HOST_A,connected=True)
+        self.assertEqual(self.plane.conn.execute('SELECT ai_execution_version FROM clients WHERE id=?',(MACHINE_A,)).fetchone()[0],1)
+        with self.assertRaises(Exception):
+            mgmt.claim_ai_jobs_on_server(root=self.agent_a_tmp)
+        loop=AgentLoop(agent_root=self.agent_a_tmp)
+        with patch.object(runtime,'load_client_state',return_value={'execution_identity':None}), \
+             patch.object(runtime,'load_approved_agent_execution',return_value=None), \
+             patch.object(mgmt,'server_claim_ai_jobs',return_value={'jobs':[{'id':job,'capability':'exec'}]}), \
+             patch('drlink_ai_agent.execute_local') as execute:
+            with self.assertRaisesRegex(Exception,'compatible account-bound claim receipt'):
+                loop.run_once()
+            execute.assert_not_called()
+        with patch.object(runtime,'load_client_state',return_value={}), \
+             patch.object(runtime,'load_approved_agent_execution',return_value=None):
+            self.assertEqual(loop.run_once(),0)
+        self.assertTrue(loop._account_bound_execution)
+
     def test_host_isolation_claim(self):
         job_id = self.plane.enqueue_ai_job(
             principal_id=None,

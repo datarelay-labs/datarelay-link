@@ -98,7 +98,109 @@ def load_client_state(root: Optional[str] = None, *, strict: bool = False) -> di
         return {}
 
 
-def _atomic_write_json(path: Path, data: dict) -> None:
+def _read_protected_execution_state(root=None):
+    """Read existing Linux Agent state through the owner-private boundary."""
+    if not sys.platform.startswith('linux'):
+        raise ControlPlaneError('Local execution identity provider is not qualified')
+    base = _base(root).absolute()
+    path = base / 'etc/frp/client-state.json'
+    if _client_state_path(root).absolute() != path:
+        raise ControlPlaneError('Execution state must belong to the local Agent')
+    for directory in (base, base/'etc', path.parent):
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise ControlPlaneError('Unsafe execution state directory')
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077
+                or info.st_nlink != 1):
+            raise ControlPlaneError('Unsafe execution state ownership or mode')
+        raw = stream.read(2*1024*1024+1)
+        after = os.fstat(stream.fileno())
+        observed = path.lstat()
+        def token(st):
+            return (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+        if len(raw)>2*1024*1024 or token(info)!=token(after) or token(after)!=token(observed):
+            raise ControlPlaneError('Execution state changed during read')
+    def unique(items):
+        result = {}
+        for key,value in items:
+            if key in result:
+                raise ValueError('duplicate state key')
+            result[key] = value
+        return result
+    try:
+        state = json.loads(raw,object_pairs_hook=unique)
+        if (not isinstance(state,dict) or type(state.get('schema_version',1)) is not int
+                or state.get('schema_version',1)!=1 or not isinstance(state.get('services',{}),dict)):
+            raise ValueError('unsupported state')
+        machine = state.get('machine_id') or state.get('id')
+        if not isinstance(machine,str) or not machine or len(machine)>128:
+            raise ValueError('missing enrolled identity')
+    except (ValueError,TypeError,UnicodeError) as exc:
+        raise ControlPlaneError('Invalid local execution state') from exc
+    return path,state,machine
+
+
+def load_approved_agent_execution(root=None):
+    """Return only the approved identity for this existing enrolled Agent."""
+    _,state,machine = _read_protected_execution_state(root)
+    return _approved_profile_from_state(state,machine)
+
+
+def _approved_profile_from_state(state,machine):
+    import drlink_v24 as v24
+    record = state.get('execution_identity')
+    if record is None:
+        return None
+    if (not isinstance(record,dict) or set(record)!={'machine_id','profile'}
+            or record['machine_id']!=machine):
+        raise ControlPlaneError('Execution approval belongs to a different Agent')
+    profile = v24.normalize_approved_execution_profile(record['profile'])
+    return profile
+
+
+def persist_approved_agent_execution(root, profile, *, expected_generation):
+    """Existing local configuration transaction; caller owns reviewed setup.
+
+    Do not call from a remote execution request. Missing approval and any
+    uncertain replacement remain denied; retain unrelated service state.
+    """
+    import drlink_v24 as v24
+    import drlink_mcp_full_control as full
+    from frp_control_locks import ExclusiveFileLock
+    if os.geteuid()!=0:
+        raise ControlPlaneError('Execution setup requires the local operator')
+    path,_,_ = _read_protected_execution_state(root)
+    with ExclusiveFileLock(path.with_name('client-software-upgrade.lock')), \
+         ExclusiveFileLock(path.with_name('client-synchronize.lock')):
+        path,state,machine = _read_protected_execution_state(root)
+        current = _approved_profile_from_state(state,machine)
+        original = json.dumps(state,sort_keys=True,separators=(',',':'))
+        if (current['generation'] if current else None)!=expected_generation:
+            raise ControlPlaneError('Execution approval changed; review current setup')
+        if profile is None:
+            # Persist explicit withdrawn state, not a legacy service-account grant.
+            state['execution_identity'] = None
+        else:
+            profile = v24.normalize_approved_execution_profile(profile)
+            if current is not None and profile['generation']==current['generation'] and profile!=current:
+                raise ControlPlaneError('Changed execution approval needs a new generation')
+            for name in profile['accounts']:
+                full.approved_execution_account(profile,name)
+            state['execution_identity'] = {'machine_id':machine,'profile':profile}
+        observed_path,observed,observed_machine = _read_protected_execution_state(root)
+        if (observed_path!=path or observed_machine!=machine or
+                json.dumps(observed,sort_keys=True,separators=(',',':'))!=original):
+            raise ControlPlaneError('Agent state changed before execution setup commit')
+        _atomic_write_json(path,state,durable=True)
+        if load_approved_agent_execution(root)!=profile:
+            raise ControlPlaneError('Execution approval persistence could not be verified')
+    return profile
+
+
+def _atomic_write_json(path: Path, data: dict, *, durable: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
     try:
@@ -108,7 +210,11 @@ def _atomic_write_json(path: Path, data: dict) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
+        if durable:
+            from frp_control_locks import durable_replace
+            durable_replace(tmp,path)
+        else:
+            os.replace(tmp, path)
     finally:
         if os.path.exists(tmp):
             try:

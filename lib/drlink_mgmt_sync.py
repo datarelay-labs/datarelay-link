@@ -616,7 +616,8 @@ def _load_response_mac(root: Optional[str] = None) -> str:
 
 
 def _verify_response_mac(
-    data: dict, root: Optional[str] = None, *, request_nonce: Optional[str] = None
+    data: dict, root: Optional[str] = None, *, request_nonce: Optional[str] = None,
+    require_key: bool = False
 ) -> dict:
     """Authenticate a management response and bind it to the request that produced it.
 
@@ -627,7 +628,7 @@ def _verify_response_mac(
     """
     mac = _load_response_mac(root)
     if not mac:
-        if os.environ.get("DRLINK_TEST_ROOT"):
+        if not require_key and os.environ.get("DRLINK_TEST_ROOT"):
             data.pop("response_hmac", None)
             data.pop("request_nonce", None)
             return data
@@ -709,6 +710,12 @@ def _request_json(
     root: Optional[str] = None,
     timeout: float = 8.0,
 ) -> dict:
+    parsed_url = urlparse(url)
+    path = parsed_url.path
+    uei_claim = (method.upper() == 'POST' and path == '/v1/ai-jobs/claim'
+                 and isinstance(body,dict) and 'execution' in body)
+    if uei_claim and not _load_response_mac(root):
+        raise MgmtSyncError('Account-bound execution requires an enrolled response key')
     payload = b""
     if body is not None:
         payload = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -819,7 +826,8 @@ def _request_json(
             % str(data.get("error")).strip()
         )
     try:
-        return _verify_response_mac(data, root=root, request_nonce=headers.get("X-Mgmt-Nonce"))
+        return _verify_response_mac(data, root=root, request_nonce=headers.get("X-Mgmt-Nonce"),
+                                    **({"require_key":True} if uei_claim else {}))
     except MgmtSyncError as exc:
         if mutating:
             raise MgmtAmbiguousWriteError(
@@ -1116,7 +1124,7 @@ CLAIM_HOLD_TIMEOUT_MARGIN_SECONDS = 10.0
 
 
 def claim_ai_jobs_on_server(
-    *, root: Optional[str] = None, limit: int = 4, wait_ms: int = 0
+    *, root: Optional[str] = None, limit: int = 4, wait_ms: int = 0, execution=None
 ) -> dict:
     """Claim queued AI jobs for this enrolled Managed Host via management auth.
 
@@ -1132,18 +1140,29 @@ def claim_ai_jobs_on_server(
             "No changes were applied."
         )
     body = {"limit": int(limit)}
+    if execution is not None:
+        body['execution'] = _normalize_uei_claim_report(execution)
     timeout = 8.0
     hold = max(0, min(int(wait_ms or 0), CLAIM_HOLD_MAX_MS))
     if hold:
         body["wait_ms"] = hold
         timeout = hold / 1000.0 + CLAIM_HOLD_TIMEOUT_MARGIN_SECONDS
-    return _request_json(
+    result = _request_json(
         "POST",
         base + "/v1/ai-jobs/claim",
         body,
         root=root,
         timeout=timeout,
     )
+    if execution is not None:
+        # The current UEI phase admits readiness reports, not live jobs. An
+        # older Server may return authenticated legacy claims: never execute.
+        receipt = result.get('execution') if isinstance(result,dict) else None
+        if (not isinstance(receipt,dict) or set(receipt)!={'version','state'}
+                or type(receipt['version']) is not int or receipt['version']!=1
+                or receipt['state']!='not_ready' or result.get('jobs')!=[]):
+            raise MgmtSyncError('Server has no compatible account-bound claim receipt')
+    return result
 
 
 def complete_ai_job_on_server(
@@ -2340,10 +2359,34 @@ def server_report_agent_lifecycle(plane, auth: MgmtAuthContext, body: dict) -> d
     }
 
 
-def server_claim_ai_jobs(plane, auth: MgmtAuthContext, body: dict) -> dict:
+DEFERRED_CLAIM = object()
+
+
+def _normalize_uei_claim_report(report):
+    if (not isinstance(report,dict) or set(report)!={'version','profile'}
+            or type(report['version']) is not int or report['version']!=1):
+        raise MgmtSyncError('Unsupported account-bound execution protocol')
+    profile = report['profile']
+    return {'version':1,'profile':None if profile is None else v24.normalize_approved_execution_profile(profile)}
+
+
+def server_claim_ai_jobs(plane, auth: MgmtAuthContext, body: dict, defer_claim=None):
     """Claim queued AI jobs for the authenticated Managed Host identity only."""
     machine_id = auth.machine_id
     _require_managed_host(plane, machine_id)
+    if 'execution' in (body or {}):
+        # The existing signature/nonce authenticates this request, and the
+        # existing response MAC binds the receipt. Record the protocol floor
+        # before any legacy queue access (including deferred/bearer claims).
+        _require_response_key(auth)
+        public = auth.client.get('mgmt_pubkey')
+        if not isinstance(public,str) or not public:
+            raise MgmtAuthError('Account-bound execution requires enrolled management identity')
+        report = _normalize_uei_claim_report(body['execution'])
+        plane.record_uei_executor(machine_id,enrollment=hashlib.sha256(public.encode('utf-8')).hexdigest(),
+                                  profile=report['profile'])
+        return {'execution':{'version':1,'state':'not_ready'},'jobs':[]}
+    plane.assert_legacy_ai_claim_allowed(machine_id)
     platform = (body or {}).get("platform", "posix")
     if platform not in ("posix", "windows"):
         raise MgmtSyncError("unsupported AI executor platform")
