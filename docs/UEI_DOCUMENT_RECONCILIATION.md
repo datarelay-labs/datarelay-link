@@ -645,3 +645,32 @@ command PASS. Previous regression checkpoint f5588610 remains distinct.
 Next: public Async Job start and signed follow-up operations against
 the immutable original attempt, output stall bound and persistent floor,
 Server-self adapter and integrated qualification.
+
+## UEI-3 source checkpoint — public Managed Host Async Job lifecycle
+
+The existing public job_start/poll/input/stop interface now selects the
+account-bound path only for a compatible native-job-v1 enrolled host.
+Start reserves existing host/principal capacity and queues the original
+signed exec attempt in one transaction. STARTING is queue admission,
+not a native start receipt. The public mhj handle resolves that original
+row; follow-ups use a separate bounded signed operation that binds the
+parent job ID, attempt ID, grant digest, owner, host, account and approved
+identity. The current original policy and local account are rechecked;
+no follow-up launches a command or renews the original lease. Queued
+cancellation and terminal reservation reconciliation use existing state.
+Existing short Command continues to refuse internal job arguments.
+Matched Rule duration cap is enforced on original long-job authorization.
+The Server cap is checked before public queue admission; Agent cap
+remains independently enforced before native launch. Public schema has
+not been expanded to optional account/cwd parameters in this increment.
+
+Native signed fixture sj_c209facdd2bc1612cf1ac3e0cb370810 exit 0,
+1/1 PASS (41.024s), public start/poll/input/eof/stop/terminal poll,
+invalid base64 and account override denial, original attempt/cursor
+retained, no post-stop marker. Signed long attempt 32.735s with sequence
+16, unchanged RuntimeMaxUSec=47.621s and concurrent short Command PASS.
+This is targeted real Linux integration evidence, not installed or
+whole-product qualification. Additional fault cases remain: prelaunch
+terminal outcome, bounded stdin across authority expiry, hard output
+cap under supervisor stalls, durable cross-restart/retention floor,
+shared Server-self adapter, generated public surfaces and UEI-4.

@@ -948,6 +948,43 @@ class JobSupervisor:
                     for key in self._poll_waiters:
                         self._notify_pollers(key)
 
+    def continue_native(self,binding,owner,host_id,account,identity,args,*,deadline):
+        key=self._check_key(binding['job_id'])
+        with self._lock:
+            meta=self._owned(key,owner)
+            native=meta.get('native') or {}
+            if (meta.get('host_id')!=host_id or not native.get('renewable')
+                    or native.get('account')!=account or native.get('identity')!=identity
+                    or native.get('authority')!=binding):
+                raise JobError('forbidden','Original native job identity changed')
+            if not time.monotonic()<deadline:
+                raise JobError('forbidden','Native job continuation expired')
+            self._refresh(key)
+            meta=self._owned(key,owner)
+            self._public(meta)  # Never expose an unconfirmed receipt.
+            if not time.monotonic()<deadline:
+                raise JobError('forbidden','Native job continuation expired')
+            action=args['job_action']
+            if action=='job_poll':
+                wait=max(0,min(args['wait_ms'],int((deadline-time.monotonic())*1000)))
+                result=self.poll(key,owner,stdout_cursor=args['stdout_cursor'],
+                    stderr_cursor=args['stderr_cursor'],wait_ms=wait)
+                if time.monotonic()>=deadline:
+                    raise JobError('forbidden','Native job continuation expired')
+                return result
+            if action=='job_input':
+                # Do not write to an unconfirmed pending submission. The
+                # native refresh has already rechecked the original lease.
+                if meta['state']!='RUNNING' or not native.get('invocation'):
+                    raise JobError('closed','Native job stdin not ready')
+                data=base64.b64decode(args['data_b64'],validate=True)
+                return self.input(key,owner,data=data,eof=args['eof'])
+            if action=='job_stop':
+                if meta['state']=='STARTING' and not native.get('invocation'):
+                    raise JobError('recovery_required','Native submission not yet confirmed')
+                return self.stop(key,owner)
+            raise JobError('invalid','Unknown native job continuation')
+
     # ---- poll / input / stop -----------------------------------------
     def _page(self, key: str, name: str, cursor) -> dict:
         if isinstance(cursor, bool) or not isinstance(cursor, int) or cursor < 0:

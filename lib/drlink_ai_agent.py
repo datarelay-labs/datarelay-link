@@ -716,7 +716,9 @@ class AgentLoop:
               'rule','references','capability','operand','patterns','arguments_digest','rule_expiry',
               'job_id','attempt_id','claim_token','deadline_at','issued_at'}
         renewable=isinstance(grant,dict) and 'execution_timeout' in grant
+        continuation=isinstance(grant,dict) and 'continuation' in grant
         if renewable:keys.add('execution_timeout')
+        if continuation:keys.add('continuation')
         if (not isinstance(grant,dict) or set(grant)!=keys or type(grant['version']) is not int
                 or grant['version']!=1 or type(grant['epoch']) is not int or grant['epoch']<1
                 or any(not isinstance(grant[k],str) or not grant[k] for k in ('principal','endpoint','client','enrollment'))
@@ -730,6 +732,12 @@ class AgentLoop:
                 or grant.get('arguments_digest')!=hashlib.sha256(json.dumps(args,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode('ascii')).hexdigest()):
             raise ControlPlaneError('Execution argument binding changed')
         command=job['capability']=='exec'
+        if continuation:
+            if renewable or not command:
+                raise ControlPlaneError('Invalid native job continuation')
+            return self._execute_native_continuation(job,grant,args)
+        if 'job_action' in args:
+            raise ControlPlaneError('Missing native job continuation')
         duration=grant.get('execution_timeout',30)
         if (renewable and (not command or type(duration) is not int or not 1<=duration<=86400
                            or args.get('execution_timeout')!=duration or job.get('timeout')!=duration
@@ -835,6 +843,46 @@ class AgentLoop:
             'exit_status':code,'stdout':out.decode('utf-8','replace'),'stderr':err.decode('utf-8','replace'),
             'stdout_truncated':out_truncated or state=='OUTPUT_LIMIT','stderr_truncated':err_truncated or state=='OUTPUT_LIMIT',
             'duration_ms':int((receipt['finished_at']-receipt['started_at'])*1000),'fingerprint':_fingerprint(args['command'])}
+
+    def _execute_native_continuation(self,job,grant,args):
+        import drlink_v24_runtime as runtime
+        import drlink_mcp_full_control as full
+        import drlink_mgmt_sync as mgmt
+        import hashlib
+        from frp_control_locks import ExclusiveFileLock
+        binding=grant['continuation']
+        if (not isinstance(binding,dict) or set(binding)!={'job_id','attempt_id','grant_digest'}
+                or binding['job_id']!=args.get('parent_job_id') or not self._job_supervisor
+                or not self._job_supervisor.owner_watchdog_ready()):
+            raise ControlPlaneError('Native continuation unavailable')
+        path,_,_=runtime._read_protected_execution_state(self.agent_root)
+        with ExclusiveFileLock(path.with_name('client-synchronize.lock'),timeout=2):
+            _,state,machine=runtime._read_protected_execution_state(self.agent_root)
+            profile=runtime._approved_profile_from_state(state,machine)
+            public=mgmt.MGMT.canonicalize_pubkey_from_private(mgmt._identity_key_path(self.agent_root))
+            name=grant['account']
+            if (not profile or machine!=grant['client']
+                    or hashlib.sha256(public.encode('utf-8')).hexdigest()!=grant['enrollment']
+                    or name not in profile['accounts']
+                    or grant['identity']!={'generation':profile['generation'],'account_digest':full.identity_digest(profile['accounts'][name])}):
+                raise ControlPlaneError('Native continuation approval changed')
+            account=full.approved_execution_account(profile,name)
+        # The original live authority predicate is checked by the supervisor
+        # on every refresh. No new lease or command is launched here.
+        now=datetime.now(timezone.utc)
+        def moment(value):
+            if not isinstance(value,str):raise ControlPlaneError('Invalid continuation deadline')
+            parsed=datetime.fromisoformat(value.replace('Z','+00:00'))
+            if parsed.tzinfo is None:raise ControlPlaneError('Invalid continuation deadline')
+            return parsed
+        issued=moment(grant['issued_at'])
+        end=min(moment(job['deadline_at']),issued+timedelta(seconds=30))
+        if grant['rule_expiry'] is not None:end=min(end,moment(grant['rule_expiry']))
+        if not issued<=now<end:
+            raise ControlPlaneError('Native continuation authority expired')
+        result=self._job_supervisor.continue_native(binding,grant['principal'],machine,name,
+            account.approved_identity,args,deadline=time.monotonic()+(end-now).total_seconds())
+        return dict(result,result='ALLOW')
 
     def _run_renewable_attempt(self,job):
         # A distinct bounded transport task keeps signed renewals flowing

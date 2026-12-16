@@ -375,7 +375,7 @@ MANAGED_JOB_TOOLS = frozenset({"job_start", "job_poll", "job_input", "job_stop"}
 # job key and the Agent capability, and enforce the Server/Agent/Rule timeout caps.
 INTERNAL_EXEC_ARGUMENTS = frozenset({
     "op", "job_key", "owner", "host_id", "job_command", "execution_timeout",
-    "agent_max_execution_seconds",
+    "agent_max_execution_seconds", "job_action", "parent_job_id",
 })
 DEFAULT_JOB_EXECUTION_SECONDS = 3600
 MAX_JOB_EXECUTION_SECONDS = 24 * 3600
@@ -1249,7 +1249,7 @@ class MCPBridge:
             return _text_result("DENY: execution_timeout must be an integer of 1..%d seconds"
                                 % MAX_JOB_EXECUTION_SECONDS, is_error=True)
         try:
-            self._server_job_timeout_cap()
+            server_cap=self._server_job_timeout_cap()
         except ControlPlaneError as exc:
             # Decide before any quota is reserved or job queued: an invalid operator setting
             # must fail closed without leaking a reservation.
@@ -1257,6 +1257,25 @@ class MCPBridge:
                 principal=principal["name"], endpoint=endpoint, capability="exec",
                 result="DENY", operand="job-timeout server configuration invalid")
             return _text_result("DENY: %s" % exc, is_error=True)
+        # Resolve exactly one target before choosing the negotiated path.
+        matches=self.plane.conn.execute(
+            "SELECT o.id,o.name,e.client_id FROM managed_endpoints e JOIN objects o ON o.id=e.object_id "
+            "WHERE (e.client_id=? OR o.name=?) AND o.type='managed_endpoint' AND o.origin='managed'",
+            (endpoint,endpoint)).fetchall()
+        if len(matches)>1:
+            return _text_result("DENY: ambiguous Managed Host selector",is_error=True)
+        if matches:
+            target=matches[0]
+            named=self.plane.get_object(endpoint)
+            if named is not None and named['id']!=target['id']:
+                return _text_result("DENY: ambiguous Managed Host selector",is_error=True)
+            client=self.plane.client_for_endpoint(target['id'])
+            if client is not None and client['ai_execution_version']!=0:
+                if set(arguments)-{'endpoint','command','execution_timeout'}:
+                    return _text_result("DENY: invalid job_start arguments",is_error=True)
+                if timeout>server_cap:
+                    return _text_result("DENY: execution_timeout exceeds Server cap",is_error=True)
+                return self._uei_managed_job_start(principal,target,client,command,timeout)
         caps_result = self.call_tool(
             principal, "exec",
             {"endpoint": endpoint, "op": "job_capabilities"},
@@ -1287,7 +1306,29 @@ class MCPBridge:
             self._observe_managed_job_state(job_id, payload.get("state"))
         return finished
 
-    def _reserve_managed_job(self, job_id: str, principal_id: str, client_id: str, timeout: int) -> bool:
+    def _uei_managed_job_start(self,principal,target,client,command,timeout):
+        # The durable ai_jobs row is the original attempt; the existing public
+        # mhj key is just its opaque handle and existing quota reservation.
+        job_id='mhj_'+uuid.uuid4().hex
+        args={'endpoint':target['name'],'command':command,'execution_timeout':timeout,'job_key':job_id}
+        correlation_id=_new_correlation_id()
+        try:
+            with self._dispatch_slot('exec'):
+                with self._lock, self.plane.batch():
+                    self.plane._uei_job_authority(principal['id'],target['id'],client['id'],'exec',args)
+                    if not self._reserve_managed_job(job_id,principal['id'],client['id'],timeout,locked=True):
+                        raise ControlPlaneError('Managed Host long-job concurrency quota reached')
+                    self.plane.enqueue_uei_job(principal_id=principal['id'],endpoint_object_id=target['id'],
+                        client_id=client['id'],capability='exec',arguments=args,correlation_id=correlation_id)
+                    self.plane.record_ai_activity(principal=principal['name'],endpoint=target['name'],
+                        capability='exec',result='DISPATCHING',operand='job_start',correlation_id=correlation_id)
+        except ControlPlaneError as exc:
+            return _text_result('DENY: '+str(exc),is_error=True)
+        # Queue admission is not proof of a running process; do not wait for
+        # the command's terminal completion and never replay the original job.
+        return _text_result(json.dumps({'job_id':job_id,'state':'STARTING','delivery':'queued'},indent=2))
+
+    def _reserve_managed_job(self, job_id: str, principal_id: str, client_id: str, timeout: int, *, locked=False) -> bool:
         """Atomically reserve server-wide host/principal capacity before dispatch."""
         now = datetime.now(timezone.utc)
         started = now.isoformat()
@@ -1296,7 +1337,7 @@ class MCPBridge:
         # The bridge shares one sqlite connection across request threads. SQLite
         # serializes separate connections, but overlapping BEGINs on one
         # connection raise "cannot start a transaction within a transaction".
-        with self._lock:
+        with contextlib.nullcontext() if locked else self._lock:
             with ConnectionWriter(conn).batch():
                 conn.execute(
                     "DELETE FROM managed_job_reservations WHERE expires_at <= ? OR terminal_state IS NOT NULL",
@@ -1315,8 +1356,8 @@ class MCPBridge:
                     "VALUES(?,?,?,?,?)", (job_id, principal_id, client_id, started, expires))
         return True
 
-    def _finish_managed_reservation(self, job_id: str, terminal_state: str) -> None:
-        with self._lock:
+    def _finish_managed_reservation(self, job_id: str, terminal_state: str, *, locked=False) -> None:
+        with contextlib.nullcontext() if locked else self._lock:
             with ConnectionWriter(self.plane.conn).batch():
                 self.plane.conn.execute(
                     "UPDATE managed_job_reservations SET terminal_state=? WHERE job_id=? AND terminal_state IS NULL",
@@ -1350,10 +1391,11 @@ class MCPBridge:
         if not isinstance(job_id, str) or not job_id.startswith("mhj_"):
             return None
         return self.plane.conn.execute(
-            "SELECT id, principal_id, endpoint_object_id, client_id, payload_json FROM ai_jobs "
+            "SELECT * FROM ai_jobs "
             "WHERE capability = 'exec' AND principal_id = ? "
             "AND json_extract(payload_json, '$.arguments.job_key') = ? "
-            "AND json_extract(payload_json, '$.arguments.op') = 'job_start' "
+            "AND (json_extract(payload_json, '$.arguments.op') = 'job_start' "
+            "OR json_type(payload_json, '$.authz.execution.execution_timeout')='integer') "
             "ORDER BY created_at LIMIT 1", (principal["id"], job_id)).fetchone()
 
     def _managed_job_followup(self, principal, name: str, arguments: dict) -> dict:
@@ -1370,7 +1412,14 @@ class MCPBridge:
             self.plane.record_ai_activity(principal=principal["name"], endpoint="-", capability="exec",
                                           result="DENY", operand="managed job host changed")
             return _text_result("DENY: the job's Managed Host changed or is gone", is_error=True)
-        command = (json.loads(row["payload_json"]).get("arguments") or {}).get("job_command") or ""
+        original=json.loads(row["payload_json"])
+        if isinstance((original.get('authz') or {}).get('execution'),dict):
+            return self._uei_managed_job_followup(principal,row,endpoint_row,client,name,arguments)
+        # A legacy receipt is never an authorization to use a negotiated
+        # account-bound host; it cannot fall back to the inherited executor.
+        if client['ai_execution_version']!=0:
+            return _text_result('DENY: legacy job continuation unavailable',is_error=True)
+        command = (original.get("arguments") or {}).get("job_command") or ""
         agent_args = {"endpoint": endpoint_row["name"], "op": name, "job_key": job_id,
                       "owner": principal["id"], "host_id": row["client_id"]}
         invalid = self._job_op_arguments(name, arguments, agent_args)
@@ -1381,6 +1430,58 @@ class MCPBridge:
             self._queue_job_revoke(principal, row, endpoint_row["name"], job_id)
             return result
         return self._finish_managed_job(result, job_id, name)
+
+    def _uei_managed_job_followup(self,principal,row,endpoint,client,name,arguments):
+        job_id=arguments['job_id']
+        allowed={'job_id'}|({'stdout_cursor','stderr_cursor','wait_ms'} if name=='job_poll'
+                            else {'data_b64','eof'} if name=='job_input' else set())
+        if set(arguments)-allowed or ('eof' in arguments and type(arguments['eof']) is not bool):
+            return _text_result('DENY: invalid continuation arguments',is_error=True)
+        args={'job_action':name,'parent_job_id':row['id']}
+        invalid=self._job_op_arguments(name,arguments,args)
+        if invalid:return _text_result('DENY: '+invalid,is_error=True)
+        try:
+            with self._lock, self.plane.batch():
+                current=self.plane.conn.execute('SELECT * FROM ai_jobs WHERE id=?',(row['id'],)).fetchone()
+                if not current:raise ControlPlaneError('Original job unavailable')
+                payload=json.loads(current['payload_json'])
+                original=payload['authz']['execution']
+                fresh=self.plane._uei_job_authority(principal['id'],row['endpoint_object_id'],client['id'],
+                    'exec',payload['arguments'])
+                if fresh!=original or current['uei_lease_revoked']:
+                    raise ControlPlaneError('Original job authority changed or revoked')
+                if current['status']=='queued':
+                    if name=='job_input':raise ControlPlaneError('Job has not started')
+                    if name=='job_stop':
+                        self.plane.terminalize_ai_job(current['id'],'cancelled')
+                        self._finish_managed_reservation(job_id,'STOPPED',locked=True)
+                        return _text_result(json.dumps({'job_id':job_id,'state':'STOPPED','reason':'cancelled_before_claim'}))
+                    return _text_result(json.dumps({'job_id':job_id,'state':'STARTING','delivery':'queued',
+                        'stdout':{'data_b64':'','next_cursor':args['stdout_cursor'],'size':0,'truncated_before':0},
+                        'stderr':{'data_b64':'','next_cursor':args['stderr_cursor'],'size':0,'truncated_before':0}}))
+                if current['status'] not in ('running','done'):
+                    # A server timeout after claim is not a native exit receipt.
+                    state='UNKNOWN' if current['attempt_id'] else ('STOPPED' if current['status']=='cancelled' else 'TIMEOUT')
+                    self._finish_managed_reservation(job_id,state,locked=True)
+                    if name=='job_input':raise ControlPlaneError('Job stdin unavailable')
+                    return _text_result(json.dumps({'job_id':job_id,'state':state,'reason':current['status']}))
+            # Separate bounded signed queue operation; never dispatch a shell
+            # command or reassign the parent account from this request.
+            with self._dispatch_slot('exec'):
+                correlation_id=_new_correlation_id()
+                self.plane.record_ai_activity(principal=principal['name'],endpoint=endpoint['name'],
+                    capability='exec',result='DISPATCHING',operand=name,correlation_id=correlation_id)
+                op_id,result=self._dispatch_endpoint(principal=principal,client_id=client['id'],
+                    endpoint_object_id=row['endpoint_object_id'],capability='exec',arguments=args,
+                    patterns=[],timeout=30,correlation_id=correlation_id,account_bound=True)
+                outcome=result.get('result') or 'ERROR'
+                self.plane.record_ai_activity(principal=principal['name'],endpoint=endpoint['name'],
+                    capability='exec',result=outcome,operand=name,correlation_id=correlation_id)
+                result=dict(result)
+                result.pop('job_key',None)
+                return self._finish_managed_job(_text_result(json.dumps(result),is_error=outcome!='ALLOW'),job_id,name)
+        except ControlPlaneError as exc:
+            return _text_result('DENY: '+str(exc),is_error=True)
 
     @staticmethod
     def _job_op_arguments(name: str, arguments: dict, agent_args: dict) -> Optional[str]:
@@ -1473,6 +1574,14 @@ class MCPBridge:
         if callable(spool_sweep):
             spool_sweep()
         now = now or datetime.now(timezone.utc)
+        # Signed renewable attempts self-revoke on lease loss. Existing
+        # reservation cleanup observes the same durable original row.
+        with self._lock, self.plane.batch():
+            self.plane.conn.execute(
+                "UPDATE managed_job_reservations SET terminal_state='RECONCILED' "
+                "WHERE terminal_state IS NULL AND job_id IN (SELECT json_extract(payload_json,'$.arguments.job_key') "
+                "FROM ai_jobs WHERE json_type(payload_json,'$.authz.execution.execution_timeout')='integer' "
+                "AND status IN ('done','expired','cancelled','recovery_required','timeout'))")
         floor = (now - timedelta(seconds=MAX_JOB_EXECUTION_SECONDS + JOB_SWEEP_GRACE_SECONDS)).strftime("%Y-%m-%d")
         rows = self.plane.conn.execute(
             "SELECT id, principal_id, endpoint_object_id, client_id, created_at, payload_json FROM ai_jobs "

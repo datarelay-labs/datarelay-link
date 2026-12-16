@@ -6890,6 +6890,8 @@ class ControlPlane:
         import drlink_rule_expiry as expiry
         if capability not in UEI_SHORT_CAPABILITIES or not isinstance(arguments,dict):
             raise ControlPlaneError('Account-bound operation is not supported')
+        if capability=='exec' and 'job_action' in arguments:
+            return self._uei_followup_authority(principal_id,endpoint_object_id,client_id,arguments)
         allowed = {'endpoint','host','run_as'} | ({'path'} if capability in FILE_CAPABILITIES else set())
         if capability in ('write_file','upload_file'):
             allowed |= {'content','encoding'}
@@ -6900,6 +6902,10 @@ class ControlPlane:
                 duration=arguments['execution_timeout']
                 if type(duration) is not int or not 1<=duration<=86400:
                     raise ControlPlaneError('Invalid account-bound job duration')
+                if 'job_key' in arguments:
+                    allowed.add('job_key')
+                    if not isinstance(arguments['job_key'],str) or not re.fullmatch(r'mhj_[0-9a-f]{32}',arguments['job_key']):
+                        raise ControlPlaneError('Invalid managed job key')
             if (not isinstance(command,str) or not command.strip() or '\x00' in command
                     or len(command.encode('utf-8'))>64*1024
                     or ('cwd' in arguments and not isinstance(arguments['cwd'],str))):
@@ -6932,6 +6938,10 @@ class ControlPlane:
         policy = self.conn.execute("SELECT row_version FROM access_policies WHERE plane='ai'").fetchone()
         if not rule or not policy:
             raise ControlPlaneError('Account-bound rule disappeared')
+        if capability=='exec' and 'execution_timeout' in arguments:
+            cap=rule['job_timeout_seconds']
+            if cap is not None and (type(cap) is not int or arguments['execution_timeout']>cap):
+                raise ControlPlaneError('Account-bound job duration exceeds Rule cap')
         refs = v24.ai_authorization_references(self,{'principal_row':principal,'endpoint_row':endpoint,
             'authorization_policy_row_version':policy['row_version'],'matched_rules':[rule['name']],
             'matched_rule_versions':[{'id':rule['id'],'row_version':rule['row_version']}]})
@@ -6943,6 +6953,54 @@ class ControlPlane:
             'rule_expiry':expiry.row_expires_at(rule)}
         if capability=='exec' and 'execution_timeout' in arguments:
             grant['execution_timeout']=arguments['execution_timeout']
+        return grant
+
+    def _uei_followup_authority(self, principal_id, endpoint_object_id, client_id, arguments):
+        # A continuation is an operation on one original native attempt,
+        # not an independent command grant or a model-selected account.
+        action=arguments.get('job_action')
+        fields={'job_action','parent_job_id'}
+        if action=='job_poll':
+            fields|={'stdout_cursor','stderr_cursor','wait_ms'}
+            if any(type(arguments.get(k)) is not int or not 0<=arguments[k]<=2**63-1
+                   for k in ('stdout_cursor','stderr_cursor','wait_ms')) or arguments['wait_ms']>5000:
+                raise ControlPlaneError('Invalid job cursor or wait')
+        elif action=='job_input':
+            fields|={'data_b64','eof'}
+            if type(arguments.get('eof')) is not bool or not isinstance(arguments.get('data_b64'),str) or len(arguments['data_b64'])>87384:
+                raise ControlPlaneError('Invalid job input')
+            import base64
+            try:
+                if len(base64.b64decode(arguments['data_b64'],validate=True))>65536:
+                    raise ValueError('input limit')
+            except ValueError as exc:
+                raise ControlPlaneError('Invalid job input') from exc
+        elif action!='job_stop':
+            raise ControlPlaneError('Invalid job continuation')
+        if set(arguments)!=fields or not isinstance(arguments.get('parent_job_id'),str):
+            raise ControlPlaneError('Invalid job continuation arguments')
+        row=self.conn.execute('SELECT * FROM ai_jobs WHERE id=? AND principal_id=? AND endpoint_object_id=? AND client_id=?',
+            (arguments['parent_job_id'],principal_id,endpoint_object_id,client_id)).fetchone()
+        if not row or row['capability']!='exec' or row['status'] not in ('running','done') or not row['attempt_id'] or not row['claim_token']:
+            raise ControlPlaneError('Original job attempt unavailable')
+        payload=json.loads(row['payload_json']);original_args=payload['arguments']
+        original=(payload.get('authz') or {}).get('execution')
+        if (not isinstance(original,dict) or 'execution_timeout' not in original
+                or 'job_action' in original_args or row['uei_lease_revoked']):
+            raise ControlPlaneError('Original renewable job unavailable or revoked')
+        if action=='job_input':
+            if row['status']!='running' or not row['uei_lease_until'] or _ai_job_deadline_passed(row['uei_lease_until']):
+                raise ControlPlaneError('Original job input authority expired')
+        current=self._uei_job_authority(principal_id,endpoint_object_id,client_id,'exec',original_args)
+        if current!=original:
+            raise ControlPlaneError('Original job authority changed')
+        envelope=dict(original,job_id=row['id'],attempt_id=row['attempt_id'],claim_token=row['claim_token'],
+                      deadline_at=row['deadline_at'],issued_at=row['claimed_at'])
+        digest=lambda value:hashlib.sha256(json.dumps(value,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode('ascii')).hexdigest()
+        grant=dict(original)
+        grant.pop('execution_timeout')
+        grant['arguments_digest']=digest(arguments)
+        grant['continuation']={'job_id':row['id'],'attempt_id':row['attempt_id'],'grant_digest':digest(envelope)}
         return grant
 
     def enqueue_uei_job(self, *, principal_id, endpoint_object_id, client_id, capability, arguments, correlation_id=None):
@@ -6983,7 +7041,7 @@ class ControlPlane:
                     or row['attempt_id']!=request['attempt_id'] or row['claim_token']!=request['claim_token']):
                 raise ControlPlaneError('Execution renewal attempt unavailable')
             payload=json.loads(row['payload_json']);authz=payload.get('authz') or {};grant=authz.get('execution')
-            if not isinstance(grant,dict) or grant.get('enrollment')!=enrollment:
+            if not isinstance(grant,dict) or grant.get('enrollment')!=enrollment or 'continuation' in grant:
                 raise ControlPlaneError('Execution renewal enrollment changed')
             envelope=dict(grant,job_id=row['id'],attempt_id=row['attempt_id'],claim_token=row['claim_token'],
                           deadline_at=row['deadline_at'],issued_at=row['claimed_at'])

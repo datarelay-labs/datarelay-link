@@ -668,8 +668,49 @@ AgentLoop(agent_root=base,job_supervisor=sup,wait_ms=0).run()
                 owner,self.mgmt_url,str(root)],check=True,capture_output=True,timeout=5)
             wait_for(lambda:self.plane.conn.execute('SELECT ai_execution_worker FROM clients WHERE id=?',
                 (MACHINE_A,)).fetchone()[0]=='native-job-v1',12,'verified owner did not negotiate renewable worker')
-            # No public schema or ordinary exec can select the internal duration.
+            # Ordinary exec cannot select an internal long-job duration or
+            # forge the signed continuation arguments.
             self.assertTrue(self._call('exec',command='true',execution_timeout=50).get('isError'))
+            self.assertTrue(self._call('exec',job_action='job_stop',parent_job_id='forged').get('isError'))
+            def call(name,**args):
+                result=self.bridge.call_tool(self.principal,name,args)
+                self.assertFalse(result.get('isError'),result)
+                return json.loads(self._text(result))
+            public_job=call('job_start',endpoint=HOST_A,
+                command='printf ready; IFS= read -r line; printf "%s" "$line" > received; printf "|%s" "$line"; sleep 25; printf unexpected > after-stop',
+                execution_timeout=45)
+            self.assertEqual(public_job['state'],'STARTING')
+            public_id=public_job['job_id']
+            original=self.bridge._owned_managed_job(self.principal,public_id)
+            self.assertIsNotNone(original)
+            def live_ready():
+                path=root/original['id']/'meta.json'
+                if not path.exists():return False
+                meta=json.loads(path.read_text())
+                return meta['state']=='RUNNING' and self.plane.get_ai_job(original['id'])['uei_lease_sequence']>0
+            wait_for(live_ready,12,'public job did not start')
+            first=call('job_poll',job_id=public_id,wait_ms=1000)
+            self.assertEqual(first['state'],'RUNNING')
+            self.assertEqual(base64.b64decode(first['stdout']['data_b64']),b'ready')
+            self.assertTrue(self.bridge.call_tool(self.principal,'job_input',{
+                'job_id':public_id,'data_b64':'!','eof':False}).get('isError'))
+            self.assertTrue(self.bridge.call_tool(self.principal,'job_poll',{
+                'job_id':public_id,'run_as':'root'}).get('isError'))
+            sent=call('job_input',job_id=public_id,data_b64=base64.b64encode(b'hello\n').decode(),eof=True)
+            self.assertFalse(sent['stdin_open'])
+            wait_for(lambda:(self.agent_a_root/'received').exists(),6,'stdin was not delivered')
+            self.assertEqual((self.agent_a_root/'received').read_text(),'hello')
+            second=call('job_poll',job_id=public_id,stdout_cursor=first['stdout']['next_cursor'],wait_ms=1000)
+            self.assertEqual(base64.b64decode(second['stdout']['data_b64']),b'|hello')
+            stopped=call('job_stop',job_id=public_id)
+            self.assertEqual(stopped['state'],'STOPPED')
+            wait_for(lambda:self.plane.get_ai_job(original['id'])['status']=='done',8,'parent completion unavailable')
+            final_receipt=call('job_poll',job_id=public_id)
+            self.assertEqual(final_receipt['state'],'STOPPED')
+            self.assertFalse((self.agent_a_root/'after-stop').exists())
+            self.assertTrue(self.bridge.call_tool(self.principal,'job_input',{
+                'job_id':public_id,'data_b64':'','eof':True}).get('isError'))
+            print('UEI public async start/poll/input/stop: original attempt and cursor PASS',flush=True)
             job_id=enqueue({'command':'printf run >> signed-long-start; sleep 38; printf unexpected > signed-long-after',
                             'execution_timeout':50})
             marker=self.agent_a_root/'signed-long-start'
