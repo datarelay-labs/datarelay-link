@@ -177,7 +177,8 @@ def _reconcile_once(root: Optional[str] = None) -> dict:
         released=0
         for receipt in (heartbeat or {}).get("port_web_release_receipts",[]):
             try:
-                released+=int(adopt_agent_port_release(plane,receipt,root=root))
+                released+=int(adopt_agent_port_release(plane,receipt,root=root,
+                    observed_epoch=(heartbeat or {}).get("server_epoch")))
             except (ValueError,OSError,ControlPlaneError,MgmtSyncError,LockTimeout):
                 logging.getLogger(__name__).warning("Port release adoption pending; local restrictions unchanged")
         retirement=(heartbeat or {}).get("port_web_retirement_intent")

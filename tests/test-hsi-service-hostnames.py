@@ -3087,8 +3087,51 @@ class HsiServiceHostnames(unittest.TestCase):
                                     with self.assertRaisesRegex(ValueError,"invalid Agent Port release"):
                                         f.adopt_agent_port_release(ap,bad,root=str(agent_root))
                                     self.assertIn("portal",f.agent_port_web_executions(ap.conn))
-                                    self.assertTrue(f.adopt_agent_port_release(ap,handoff,root=str(agent_root)))
-                                    self.assertFalse(f.adopt_agent_port_release(ap,handoff,root=str(agent_root)))
+                                    observed_epoch=None
+                                    if registry_release=="cold":
+                                        # Same immutable RELEASED history survives a Server epoch
+                                        # rotation. Old protocol clients cannot adopt across it.
+                                        original_receipt=handoff
+                                        self.assertEqual(v24.current_server_epoch(self.plane),intent["server_epoch"])
+                                        observed_epoch=v24.rotate_server_epoch(self.plane)
+                                        self.assertEqual(f._port_finalization_records(self.plane)[sid],released)
+                                        self.assertEqual(sync.server_report_agent_lifecycle(self.plane,auth,
+                                            release_request)["port_web_release_receipts"],[])
+                                        modern={**release_request,"port_web_release_epoch_v2":True,
+                                            "remote_service_capabilities":list(v24.MANAGED_REQUEST_CAPABILITIES)}
+                                        self.assertEqual(f.port_release_delivery(self.plane,auth,[intent["digest"]],
+                                            rebind_epoch=intent["server_epoch"]),[])
+                                        updated=sync.server_report_agent_lifecycle(self.plane,auth,modern)
+                                        self.assertEqual(updated["server_epoch"],observed_epoch)
+                                        handoff,=updated["port_web_release_receipts"]
+                                        self.assertEqual(handoff["version"],2)
+                                        self.assertEqual(handoff["retirement_epoch"],intent["server_epoch"])
+                                        self.assertEqual(handoff["server_epoch"],observed_epoch)
+                                        self.assertEqual(handoff["release_digest"],original_receipt["release_digest"])
+                                        self.assertEqual(handoff["publication"],{**original_receipt["publication"],
+                                            "server_epoch":observed_epoch})
+                                        signed=sync._with_response_mac(updated,auth)
+                                        with mock.patch.object(sync,"_load_response_mac",return_value=auth.client["mgmt_mac_key"]):
+                                            self.assertEqual(sync._verify_response_mac(dict(signed),request_nonce=auth.nonce,
+                                                require_key=True)["port_web_release_receipts"],[handoff])
+                                        with self.assertRaisesRegex(ValueError,"authenticated current epoch"):
+                                            f.adopt_agent_port_release(ap,handoff,root=str(agent_root),observed_epoch=intent["server_epoch"])
+                                        bad_epoch={**handoff,"retirement_epoch":"foreign"}
+                                        bad_epoch["digest"]=f._web_ingress_digest({k:v for k,v in bad_epoch.items() if k!="digest"})
+                                        with self.assertRaisesRegex(ValueError,"invalid Agent Port release"):
+                                            f.adopt_agent_port_release(ap,bad_epoch,root=str(agent_root),observed_epoch=observed_epoch)
+                                        # A conflicting newer local projection is never overwritten.
+                                        def cache(pub):
+                                            with ap.conn:
+                                                ap.conn.execute("DELETE FROM agent_object_catalog WHERE kind='pending-web-publication' AND name='portal'")
+                                                ap.conn.execute("INSERT INTO agent_object_catalog(kind,name,payload,synced_at) VALUES(?,?,?,?)",
+                                                    ("pending-web-publication","portal",json.dumps(pub),"fixture"))
+                                        cache({**handoff["publication"],"generation":handoff["publication"]["generation"]+1})
+                                        with self.assertRaisesRegex(ValueError,"cached FQDN changed"):
+                                            f.adopt_agent_port_release(ap,handoff,root=str(agent_root),observed_epoch=observed_epoch)
+                                        cache(original_receipt["publication"])
+                                    self.assertTrue(f.adopt_agent_port_release(ap,handoff,root=str(agent_root),observed_epoch=observed_epoch))
+                                    self.assertFalse(f.adopt_agent_port_release(ap,handoff,root=str(agent_root),observed_epoch=observed_epoch))
                                     self.assertIsNone(ap.conn.execute("SELECT 1 FROM agent_remote_services WHERE name='portal'").fetchone())
                                     self.assertEqual(v24.pending_web_agent_record(ap,"portal"),handoff["publication"])
                                     guard=f.agent_port_web_executions(ap.conn)

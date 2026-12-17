@@ -204,7 +204,7 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
         import drlink_mgmt_sync as mgmt
         import frp_frontend as frontend
         digest="a"*64
-        receipt={"intent_digest":digest}
+        receipt={"intent_digest":digest,"version":1}
         heartbeat={"state":"connected","port_web_release_receipts":[receipt],
             "web_relay_review_v3":True,"web_relay_renew_v1":True,
             "web_relay_certificate_v5":True,"web_relay_port_finalization_v6":True}
@@ -215,6 +215,15 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
              mock.patch.object(mgmt,"_request_json",return_value=heartbeat) as request:
             self.assertEqual(mgmt.report_agent_lifecycle_on_server(root=self.root),heartbeat)
             self.assertEqual(request.call_args.args[2]["port_web_release_intents"],[digest])
+            self.assertIs(request.call_args.args[2]["port_web_release_epoch_v2"],True)
+            v2={**receipt,"version":2,"server_epoch":"new"}
+            response={**heartbeat,"port_web_release_receipts":[v2],"server_epoch":"new",
+                "remote_service_negotiated":["epoch_v1"],"remote_service_requests":[]}
+            request.return_value=response
+            self.assertEqual(mgmt.report_agent_lifecycle_on_server(root=self.root),response)
+            request.return_value={**response,"server_epoch":"other"}
+            with self.assertRaisesRegex(mgmt.MgmtSyncError,"Unexpected Port release"):
+                mgmt.report_agent_lifecycle_on_server(root=self.root)
             request.return_value={**heartbeat,"port_web_release_receipts":[{"intent_digest":"c"*64}]}
             with self.assertRaisesRegex(mgmt.MgmtSyncError,"Unexpected Port release"):
                 mgmt.report_agent_lifecycle_on_server(root=self.root)

@@ -1595,7 +1595,7 @@ def _port_finalization_records(plane):
 
 
 # Installed payload capability for the existing verified-update/restore gates.
-PORT_TRANSITION_RESTORE_FLOOR = 2
+PORT_TRANSITION_RESTORE_FLOOR = 3
 
 
 def has_port_transition_state(conn):
@@ -3113,10 +3113,17 @@ def _validate_agent_port_release(receipt,intent):
     from drlink_mgmt_sync import pending_web_catalog_records,MgmtSyncError
     fields={"version","state","owner_id","publication_id","server_epoch","intent_digest",
         "retired_port","release_digest","publication","digest"}
+    version=receipt.get("version") if isinstance(receipt,dict) else None
+    if version==2:
+        fields.add("retirement_epoch")
     if (not isinstance(receipt,dict) or set(receipt)!=fields
-            or type(receipt["version"]) is not int or receipt["version"]!=1
+            or type(version) is not int or version not in (1,2)
             or receipt["state"]!="PORT_RELEASED"
-            or any(receipt[k]!=intent[k] for k in ("owner_id","publication_id","server_epoch"))
+            or any(receipt[k]!=intent[k] for k in ("owner_id","publication_id"))
+            or (version==1 and receipt["server_epoch"]!=intent["server_epoch"])
+            or (version==2 and (receipt["retirement_epoch"]!=intent["server_epoch"]
+                or not isinstance(receipt["server_epoch"],str) or not receipt["server_epoch"]
+                or receipt["server_epoch"]==intent["server_epoch"]))
             or receipt["intent_digest"]!=intent["digest"]
             or type(receipt["retired_port"]) is not int or receipt["retired_port"]!=intent["port"]
             or not isinstance(receipt["release_digest"],str) or not re.fullmatch(r"[0-9a-f]{64}",receipt["release_digest"])
@@ -3125,7 +3132,7 @@ def _validate_agent_port_release(receipt,intent):
     pub=receipt["publication"]
     try:
         _,records=pending_web_catalog_records({"pendingWebPublicationCAS":1,
-            "pendingWebPublicationEpoch":intent["server_epoch"],"ownedPendingWebPublications":[pub]})
+            "pendingWebPublicationEpoch":receipt["server_epoch"],"ownedPendingWebPublications":[pub]})
     except MgmtSyncError as exc:
         raise ValueError("invalid Agent Port release FQDN projection") from exc
     if (records!=[pub] or pub["id"]!=intent["publication_id"] or pub["name"]!=intent["name"]
@@ -3150,7 +3157,7 @@ def requested_agent_port_releases(root):
         conn.close()
 
 
-def port_release_delivery(plane,auth,requested):
+def port_release_delivery(plane,auth,requested,*,rebind_epoch=None):
     """Only exact enrolled owner and current FQDN identity; no native effects."""
     import drlink_mgmt_sync as mgmt
     if (not isinstance(requested,list) or len(requested)>64
@@ -3167,18 +3174,28 @@ def port_release_delivery(plane,auth,requested):
         plane.conn.execute("BEGIN")
         try:
             epoch=plane.conn.execute("SELECT epoch FROM server_epoch WHERE id=1").fetchone()[0]
+            # The historical retirement epoch is immutable. Only an Agent
+            # explicitly negotiating epoch-bound v2 may observe its release
+            # in a new lifetime, and only in the same heartbeat snapshot epoch.
+            if rebind_epoch is not None and rebind_epoch!=epoch:
+                return []
             result=[]
             for sid,hold in _port_finalization_records(plane).items():
                 intent=hold["execution"]["intent"]
+                rebound=hold["server_epoch"]!=epoch
                 if (hold["state"]!="RELEASED" or hold["owner_id"]!=auth.machine_id
-                        or hold["server_epoch"]!=epoch or intent["digest"] not in requested):
+                        or (rebound and rebind_epoch!=epoch) or intent["digest"] not in requested):
                     continue
                 row=plane.conn.execute("SELECT p.*,m.destination_name,o.name AS service_name "
                     "FROM published_services p LEFT JOIN remote_service_meta m ON m.service_id=p.id "
                     "LEFT JOIN service_objects o ON o.id=m.service_object_id "
                     "WHERE p.id=? AND p.client_id=? AND p.released=0 AND p.publication_mode='fqdn'",
                     (sid,auth.machine_id)).fetchone()
-                if row is None or row["name"]!=hold["name"] or row["public_port"] is not None:
+                if (row is None or row["name"]!=hold["name"] or row["public_port"] is not None
+                        or int(row["row_version"])<hold["generation"] or row["enabled"]!=0
+                        or plane.conn.execute("SELECT 1 FROM port_reservations WHERE released=0 "
+                            "AND (service_id=? OR (client_id=? AND service_name=? COLLATE NOCASE)) LIMIT 1",
+                            (sid,hold["owner_id"],hold["name"])).fetchone()):
                     continue
                 pub={"id":sid,"name":row["name"],"generation":int(row["row_version"]),
                     "public_hostname":row["public_hostname"],"public_port":None,"publication_mode":"fqdn",
@@ -3187,6 +3204,8 @@ def port_release_delivery(plane,auth,requested):
                 receipt={"version":1,"state":"PORT_RELEASED","owner_id":auth.machine_id,"publication_id":sid,
                     "server_epoch":epoch,"intent_digest":intent["digest"],"retired_port":hold["port"],
                     "release_digest":hold["digest"],"publication":pub}
+                if rebound:
+                    receipt.update(version=2,retirement_epoch=intent["server_epoch"])
                 receipt["digest"]=_web_ingress_digest(receipt)
                 result.append(_validate_agent_port_release(receipt,intent))
             return result
@@ -3194,7 +3213,7 @@ def port_release_delivery(plane,auth,requested):
             plane._rollback_open_transaction()
 
 
-def adopt_agent_port_release(plane,receipt,*,root=None):
+def adopt_agent_port_release(plane,receipt,*,root=None,observed_epoch=None):
     """Atomically replace the retired local Port row with the FQDN projection.
 
     Only the authenticated lifecycle caller may supply a receipt. Keep the
@@ -3222,6 +3241,8 @@ def adopt_agent_port_release(plane,receipt,*,root=None):
             record=matches[0]
             intent=record["intent"]
             _validate_agent_port_release(receipt,intent)
+            if receipt["version"]==2 and observed_epoch!=receipt["server_epoch"]:
+                raise ValueError("Agent Port release requires authenticated current epoch")
             if v24.load_agent_identity(root).get("machine_id")!=intent["owner_id"]:
                 raise ValueError("Agent Port release owner changed")
             existing=record.get("release")
@@ -3241,9 +3262,13 @@ def adopt_agent_port_release(plane,receipt,*,root=None):
                 raise ValueError("Agent Port release ambiguous cached FQDN")
             if cached:
                 prior=json.loads(cached[0]["payload"],object_pairs_hook=_unique_json)
-                if (prior["id"]!=sid or prior["server_epoch"]!=intent["server_epoch"]
+                epochs={intent["server_epoch"],receipt["server_epoch"]}
+                # A same-generation old-epoch cache may only differ in epoch.
+                # Never overwrite a newer generation or an unrelated lifetime.
+                comparable={**prior,"server_epoch":pub["server_epoch"]}
+                if (prior["id"]!=sid or prior["server_epoch"] not in epochs
                         or prior["generation"]>pub["generation"]
-                        or prior["generation"]==pub["generation"] and prior!=pub):
+                        or prior["generation"]==pub["generation"] and comparable!=pub):
                     raise ValueError("Agent Port release cached FQDN changed")
             plane.conn.execute("DELETE FROM agent_object_catalog WHERE kind='pending-web-publication' AND name=? COLLATE NOCASE",
                 (intent["name"],))

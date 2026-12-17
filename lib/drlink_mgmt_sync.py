@@ -1841,6 +1841,7 @@ def report_agent_lifecycle_on_server(
         release_intents=requested_agent_port_releases(root)
         if release_intents:
             body["port_web_release_intents"]=release_intents
+            body["port_web_release_epoch_v2"]=True
     if port_retirement_ack is not None:
         if not retirement_capable:
             raise MgmtSyncError("Port retirement requires authenticated HTTPS lifecycle")
@@ -1862,7 +1863,14 @@ def report_agent_lifecycle_on_server(
         if (not retirement_capable or not release_intents or not isinstance(receipts,list)
                 or len(receipts)>len(release_intents)
                 or any(not isinstance(r,dict) or r.get("intent_digest") not in release_intents for r in receipts)
-                or len({r["intent_digest"] for r in receipts})!=len(receipts)):
+                or len({r["intent_digest"] for r in receipts})!=len(receipts)
+                or any(type(r.get("version")) is not int or r["version"] not in (1,2)
+                    or (r["version"]==2 and (
+                        body.get("port_web_release_epoch_v2") is not True
+                        or "epoch_v1" not in response.get("remote_service_negotiated",[])
+                        or not isinstance(response.get("server_epoch"),str)
+                        or not response["server_epoch"]
+                        or r.get("server_epoch")!=response["server_epoch"])) for r in receipts)):
             raise MgmtSyncError("Unexpected Port release receipt")
     if "epoch_v1" in response.get("remote_service_negotiated", []):
         epoch = response.get("server_epoch")
@@ -3825,7 +3833,10 @@ def server_report_agent_lifecycle(plane, auth: MgmtAuthContext, body: dict) -> d
             raise MgmtAuthError("Port release requires enrolled lifecycle")
         from frp_frontend import port_release_delivery
         try:
-            result["port_web_release_receipts"]=port_release_delivery(plane,auth,body["port_web_release_intents"])
+            rebind_epoch=(result["server_epoch"] if body.get("port_web_release_epoch_v2") is True
+                and "epoch_v1" in negotiated else None)
+            result["port_web_release_receipts"]=port_release_delivery(plane,auth,
+                body["port_web_release_intents"],rebind_epoch=rebind_epoch)
         except (ValueError,OSError,KeyError,TypeError) as exc:
             raise MgmtSyncError("Port release observation unavailable") from exc
     if state=="connected" and auth.client.get("mgmt_mac_key"):
