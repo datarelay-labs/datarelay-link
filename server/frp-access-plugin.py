@@ -1644,7 +1644,11 @@ class PrivateWebRelaySupervisor:
             issued=None
             try:
                 import drlink_mcp_tls as tls
-                unavailable=(path in ('/v1/web-relay/review','/v1/web-relay/session','/v1/web-relay/material')
+                port_hold=(installed and path in ('/v1/web-relay/review','/v1/web-relay/session','/v1/web-relay/material')
+                    and shared_frontend._port_finalization_blocks_successor())
+                if port_hold and path!='/v1/web-relay/review':
+                    raise ValueError("Port finalization quarantine must resolve before new Relay authority")
+                unavailable=port_hold or (path in ('/v1/web-relay/review','/v1/web-relay/session','/v1/web-relay/material')
                         and shared_frontend is not None and (shared_frontend.blocked
                         or getattr(shared_frontend,"_web_stage",None) is not None
                         or bool(tls._read_web_resource_inventory(shared_frontend.generation.base))))
@@ -3129,12 +3133,23 @@ class SharedRelayFrontendOwner:
                         if cutover is not None:
                             result["port_cutover"]=cutover
                         self._release_unpublished_web_replacements()
-                        certificate=self.reconcile_live_certificate_selection()
-                        if certificate is not None:
-                            result['certificate_successor']=certificate
                         if (getattr(self,"_web_predecessor",None) is not None
                                 or getattr(self,"_retained_web_stages",[])):
                             result["predecessor"]="REAPED" if self.reap_web_predecessor() else "DRAINING"
+                        finalization=self.reconcile_live_port_finalization()
+                        if finalization is not None:
+                            result["port_finalization"]=finalization
+                            if finalization=="DRAINING":
+                                # Apply has independently confirmed the new
+                                # scheduler; do not report the old config hash.
+                                result["config_sha256"]=self.sha256
+                        # Preserve the journal needed by a numeric hold.
+                        # Certificate selection keeps its independent request
+                        # and consent; never compete with Port retirement.
+                        if finalization is None:
+                            certificate=self.reconcile_live_certificate_selection()
+                            if certificate is not None:
+                                result['certificate_successor']=certificate
                         return result
                     stage["resources"].review(self.supervisor._plane)
                     if self.generation.web_probe is None:
@@ -3165,6 +3180,11 @@ class SharedRelayFrontendOwner:
                     self.supervisor.reconcile()
             released_issued=self._release_retired_lanes()
             released=self._retire_unissued_reservations()
+            finalization=self.reconcile_live_port_finalization()
+            if finalization is not None:
+                return {"state":"RECONCILED","activation":"NOT_ACTIVE","retired":len(stale),
+                    "released_unissued":released,"released_issued":released_issued,
+                    "port_finalization":finalization}
             if self.generation.base==Path('/') and getattr(self.supervisor,'_qualification_http_port',None) is not None:
                 result=self._reconcile_installed_qualification_stage()
                 if result is not None:
@@ -3345,10 +3365,14 @@ class SharedRelayFrontendOwner:
         import drlink_mcp_tls as tls
         import frp_frontend as frontend
         from frp_server_config import load_config
-        from frp_control_locks import ExclusiveFileLock,lifecycle_lock_path
-        with self.supervisor._lock, ExclusiveFileLock(lifecycle_lock_path(self.generation.base),timeout=30):
+        from frp_control_locks import acquire_lifecycle_lock
+        with self.supervisor._lock, acquire_lifecycle_lock(self.generation.base,timeout=30):
             active=self._web_stage
             scheduler=getattr(self.supervisor,"_ingress",None)
+            if self.generation.base==Path("/"):
+                if (frontend._port_finalization_holds(self.supervisor._plane)
+                        or port_finalization is None and self._port_finalization_blocks_successor()):
+                    raise ValueError("Port finalization quarantine must resolve before another Web stage")
             if (self.blocked or active is not None and (
                         active.get("cancelled_preparation_id") is not None
                         or active.get("retiring_predecessor_id") is not None
@@ -3828,6 +3852,8 @@ class SharedRelayFrontendOwner:
         import drlink_mcp_tls as tls
         from frp_control_locks import acquire_lifecycle_lock
         with self.supervisor._lock:
+            if self.generation.base==Path("/") and self._port_finalization_blocks_successor():
+                return None
             stage=getattr(self,'_web_successor',None)
             if stage is not None:
                 state=self.reconcile_staged_web_certificate_successor()
@@ -3943,6 +3969,7 @@ class SharedRelayFrontendOwner:
 
     def _apply_staged_web_successor(self,*,promotion,certificate=False,port_finalization=False):
         import drlink_mcp_tls as tls
+        from drlink_control_db import ControlPlaneError
         supervisor=self.supervisor
         with supervisor._lock:
             old=self._web_stage
@@ -4066,12 +4093,18 @@ class SharedRelayFrontendOwner:
                 self._web_predecessor=old
                 supervisor._draining_ingress=prior
                 return prior.begin_drain(receipt,old["resources"])
+            preflight=review() if port_finalization else None
+            if port_finalization:
+                before=tls._read_private_relay_frontend_journal(self.generation.base)
+                before_inventory=tls._read_web_resource_inventory(self.generation.base)
+                before_workers=self.generation.verified_generation
+                before_lanes={lid:lane["lease"] for lid,lane in supervisor._lanes.items()}
             try:
                 result=tls.transition_private_relay_frontend(self.generation.base,
                     expected_sha256=self.sha256,previous_reviews=previous,
                     current_reviews=candidate,review_current=control_review,
                     reload_exact=self.generation.reload_exact,verify_exact=self.generation.verify_exact,
-                    reviewed_web_ingress=review(),web_review_current=review,web_resources=resources,
+                    reviewed_web_ingress=preflight if port_finalization else review(),web_review_current=review,web_resources=resources,
                     predecessor_resources=old["resources"],successor_probe=stage["probe"],
                     fence_predecessor=fence,**promotion_options,**retiring_options)
                 if (result["config_sha256"]!=stage["candidate_sha256"]
@@ -4103,7 +4136,39 @@ class SharedRelayFrontendOwner:
                 scheduled=self.start_ingress(stage["peer"],capacity=prior._capacity)
                 return {**scheduled,"config_sha256":self.sha256,
                         "web_review_digest":result["web_review_digest"],"predecessor":"DRAINING"}
-            except BaseException:
+            except BaseException as exc:
+                if port_finalization and isinstance(exc,(ValueError,OSError,ControlPlaneError,tls.McpTlsError)):
+                    # A stale detached review or temporarily unavailable
+                    # FRPS observation can fail before any journal write.
+                    # Prove that exact boundary; never reset a blocked owner,
+                    # discard a durable transition, or infer from error text.
+                    try:
+                        unchanged=(not self.blocked
+                            and self._web_stage is old and self._web_successor is stage
+                            and supervisor._ingress is prior
+                            and getattr(supervisor,"_draining_ingress",None) is None
+                            and getattr(self,"_web_predecessor",None) is None
+                            and port_owner.commit_receipt is None
+                            and not frontend._port_finalization_holds(supervisor._plane)
+                            and frontend._web_relay_leases_locked(supervisor._plane)[0]==before_lanes
+                            and before is not None and before["resource_phase"]=="ACTIVE"
+                            and tls._read_private_relay_frontend_journal(self.generation.base)==before
+                            and tls._read_web_resource_inventory(self.generation.base)==before_inventory
+                            and self.generation.path.read_bytes()==before["candidate"]
+                            and self.generation.verified_generation==before_workers
+                            and not self.generation.reload_pending
+                            and self.generation.web_probe is None
+                            and self.generation.verified_web_peer is old["peer"]
+                            and prior.current() and not resources.transferred)
+                        if unchanged:
+                            self.recheck_web_ingress()
+                            unchanged=(not self.blocked and prior.current()
+                                and tls._read_private_relay_frontend_journal(self.generation.base)==before
+                                and self.generation.verified_generation==before_workers)
+                    except Exception:
+                        unchanged=False
+                    if unchanged:
+                        raise
                 self.blocked=True
                 self.retire_ingress()
                 raise
@@ -4154,8 +4219,125 @@ class SharedRelayFrontendOwner:
             self._retained_web_stages=[]
             return True
 
+    def _port_finalization_blocks_successor(self):
+        """Preserve a fenced live predecessor or any unreleased numeric hold.
+
+        Cold recovery before conversion may still build the ordinary reviewed
+        FQDN serving generation. That does not replay the old cutover receipt.
+        """
+        import frp_frontend as frontend
+        plane=self.supervisor._plane
+        if frontend._port_finalization_holds(plane):
+            return True
+        if getattr(self,"_web_stage",None) is None:
+            return False
+        return any((frontend._port_web_cutover(plane,sid) or {}).get("state")=="LEGACY_FENCED"
+                   for sid in frontend._port_web_migrations(plane))
+
+    def reconcile_live_port_finalization(self):
+        """Dispatch only the selected installed owner and exact reviewed consent.
+
+        An incomplete cohort, stale detached candidate or unavailable absence
+        is not a reason to revoke a healthy serving generation. Once a native
+        transition has become uncertain, however, paired retirement is mandatory.
+        A durable numeric hold has priority over all new frontend replacements.
+        """
+        import frp_frontend as frontend
+        import drlink_mcp_tls as tls
+        from frp_server_config import load_config
+        from drlink_control_db import ControlPlaneError
+        supervisor=self.supervisor
+        with supervisor._lock:
+            if self.generation.base!=Path("/") or getattr(supervisor,"_qualification_http_port",None)!=80:
+                return None
+            plane=supervisor._plane
+            holds=frontend._port_finalization_holds(plane)
+            if not holds and not frontend._port_web_migrations(plane):
+                return None
+            try:
+                supervisor._installed_qualification_owner(self)
+                if not frontend._managed_relay_selected(plane,load_config(
+                        self.generation.base/"etc/drlink/config.json")):
+                    return "SELECTION_UNAVAILABLE" if holds else None
+            except (ValueError,OSError,ControlPlaneError,tls.McpTlsError):
+                return "SELECTION_UNAVAILABLE" if holds else None
+            if holds:
+                if len(holds)!=1:
+                    # Multiple uncertain histories cannot be guessed.
+                    return "QUARANTINE_PENDING"
+                sid,hold=next(iter(holds.items()))
+                if (self.blocked or hold["state"]=="PREPARED"
+                        or getattr(self,"_web_successor",None) is not None
+                        or getattr(self,"_web_predecessor",None) is not None
+                        or getattr(self,"_retained_web_stages",[])
+                        or getattr(supervisor,"_draining_ingress",None) is not None):
+                    return "QUARANTINE_PENDING"
+                cold="cold_retirement" in hold
+                if cold:
+                    if self._web_stage is not None or supervisor._ingress is not None or supervisor._lanes or self.reviews:
+                        return "QUARANTINE_PENDING"
+                elif self._web_stage is None or supervisor._ingress is None:
+                    return "QUARANTINE_PENDING"
+                try:
+                    released=self.retire_finalized_port_registry(sid)
+                    if (released["state"]!="RELEASED" or released["publication_id"]!=sid
+                            or frontend._port_finalization_holds(plane)):
+                        raise ValueError("Port retirement release readback unconfirmed")
+                except (ValueError,OSError,ControlPlaneError,tls.McpTlsError):
+                    if self.blocked:
+                        raise
+                    return "QUARANTINE_PENDING"
+                self._port_finalization_consents=None
+                return "RELEASED"
+            if (self.blocked or self._web_stage is None or supervisor._ingress is None
+                    or getattr(self,"_web_predecessor",None) is not None
+                    or getattr(self,"_retained_web_stages",[])
+                    or getattr(supervisor,"_draining_ingress",None) is not None):
+                return None
+            if not self._port_finalization_blocks_successor():
+                return None
+            stage=getattr(self,"_web_successor",None)
+            if stage is not None and stage.get("port_finalization_review") is None:
+                # An independent detached candidate must not be applied after
+                # a legacy fence; retain it for exact retirement.
+                return "FINALIZATION_DEFERRED"
+            if stage is None:
+                retained=getattr(self,"_port_finalization_consents",None)
+                if retained is None:
+                    return "CONSENT_PENDING"
+                try:
+                    review=self._current_port_finalization_review()
+                    if review is None or retained["review_digest"]!=review["digest"]:
+                        self._port_finalization_consents=None
+                        return "FINALIZATION_DEFERRED"
+                    if set(retained["consents"])!=set(review["cohort"]):
+                        return "CONSENT_PENDING"
+                    frontend.assert_port_finalization_consents(review,retained["consents"])
+                    self.stage_port_finalization_successor()
+                except (ValueError,OSError,ControlPlaneError,tls.McpTlsError):
+                    if self.blocked:
+                        raise
+                    return "FINALIZATION_DEFERRED"
+            # Detached data may change (renewal, revoke, config revision).
+            # Apply owns the exact native transaction and re-observes FRPS
+            # absence. Pre-effect failure may discard only the detached stage.
+            try:
+                result=self.apply_staged_port_finalization_successor()
+                if result["state"]!="SCHEDULED" or result["activation"]!="NOT_ACTIVE":
+                    self.blocked=True
+                    raise ValueError("Port finalization scheduler handoff unconfirmed")
+            except (ValueError,OSError,ControlPlaneError,tls.McpTlsError):
+                if self.blocked:
+                    raise
+                if not self.discard_staged_web_successor():
+                    self.blocked=True
+                    raise ValueError("Port finalization detached discard unconfirmed")
+                return "FINALIZATION_DEFERRED"
+            self._port_finalization_consents=None
+            return "DRAINING"
+
     def retire_finalized_port_registry(self,publication_id):
-        """Explicit internal live owner; no automatic release until adoption gates."""
+        """Exact installed native owner; independent release proof remains mandatory."""
         import frp_frontend as frontend
         supervisor=self.supervisor
         with supervisor._lock:

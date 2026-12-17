@@ -1006,6 +1006,7 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
         import drlink_mgmt_sync as mgmt
         supervisor=object.__new__(self.plugin.PrivateWebRelaySupervisor)
         supervisor._plane=mock.Mock(root='/')
+        supervisor._plane.conn.execute.return_value=[]
         supervisor._allocator=mock.Mock()
         supervisor._lock=RLock()
         supervisor._lanes={}
@@ -2370,6 +2371,164 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
             self.assertEqual(owner.reconcile_live_certificate_selection(),'SCHEDULED')
             owner.apply_staged_web_certificate_successor.assert_called_once()
 
+    def test_installed_port_finalization_dispatch_requires_exact_consent_and_drain(self):
+        from unittest import mock
+        from threading import RLock
+        import frp_frontend as frontend
+        import drlink_mcp_tls as tls
+        owner=object.__new__(self.plugin.SharedRelayFrontendOwner)
+        plane=mock.Mock(root="/")
+        supervisor=mock.Mock(_lock=RLock(),_plane=plane,_qualification_http_port=80,
+            _draining_ingress=None,_ingress=mock.Mock(),_lanes={"a":{},"b":{}})
+        owner.supervisor=supervisor
+        owner.generation=mock.Mock(base=Path("/"))
+        owner.blocked=False
+        owner.reviews=[]
+        owner._web_stage={"active":True}
+        owner._web_successor=None
+        owner._web_predecessor=None
+        owner._retained_web_stages=[]
+        owner._port_finalization_consents=None
+        review={"digest":"r","cohort":{"a":{},"b":{}}}
+        owner._current_port_finalization_review=mock.Mock(return_value=review)
+        def stage():
+            owner._web_successor={"port_finalization_review":review}
+        owner.stage_port_finalization_successor=mock.Mock(side_effect=stage)
+        def apply():
+            owner._web_successor=None
+            owner._web_predecessor={"old":True}
+            return {"state":"SCHEDULED","activation":"NOT_ACTIVE"}
+        owner.apply_staged_port_finalization_successor=mock.Mock(side_effect=apply)
+        owner.discard_staged_web_successor=mock.Mock(return_value=True)
+        owner.retire_finalized_port_registry=mock.Mock(return_value={"state":"RELEASED","publication_id":"p"})
+        with mock.patch.object(frontend,"_port_finalization_holds",return_value={}) as holds, \
+             mock.patch.object(frontend,"_port_web_migrations",return_value={"p":{}}), \
+             mock.patch.object(frontend,"_port_web_cutover",return_value={"state":"LEGACY_FENCED"}), \
+             mock.patch.object(frontend,"_managed_relay_selected",return_value=True) as selected, \
+             mock.patch("frp_server_config.load_config",return_value={}), \
+             mock.patch.object(frontend,"assert_port_finalization_consents") as check:
+            self.assertEqual(owner.reconcile_live_port_finalization(),"CONSENT_PENDING")
+            owner.stage_port_finalization_successor.assert_not_called()
+            owner._port_finalization_consents={"review_digest":"r","consents":{"a":{}}}
+            self.assertEqual(owner.reconcile_live_port_finalization(),"CONSENT_PENDING")
+            check.assert_not_called()
+            owner._port_finalization_consents["consents"]["b"]={}
+            selected.return_value=False
+            self.assertIsNone(owner.reconcile_live_port_finalization())
+            owner.stage_port_finalization_successor.assert_not_called()
+            selected.return_value=True
+            owner.generation.base=self.root
+            self.assertIsNone(owner.reconcile_live_port_finalization())
+            owner.generation.base=Path("/")
+            self.assertEqual(owner.reconcile_live_port_finalization(),"DRAINING")
+            owner.stage_port_finalization_successor.assert_called_once()
+            owner.apply_staged_port_finalization_successor.assert_called_once()
+            self.assertIsNone(owner._port_finalization_consents)
+            holds.return_value={"p":{"state":"JOURNAL_CONFIRMED"}}
+            self.assertEqual(owner.reconcile_live_port_finalization(),"QUARANTINE_PENDING")
+            owner.retire_finalized_port_registry.assert_not_called()
+            owner._web_predecessor=None
+            owner.retire_finalized_port_registry.side_effect=ValueError("FRPS sockets remain")
+            self.assertEqual(owner.reconcile_live_port_finalization(),"QUARANTINE_PENDING")
+            self.assertFalse(owner.blocked)
+            def release(sid):
+                holds.return_value={}
+                return {"state":"RELEASED","publication_id":sid}
+            owner.retire_finalized_port_registry.side_effect=release
+            self.assertEqual(owner.reconcile_live_port_finalization(),"RELEASED")
+            self.assertEqual(owner.retire_finalized_port_registry.call_count,2)
+            holds.return_value={"p":{"state":"PREPARED"}}
+            self.assertEqual(owner.reconcile_live_port_finalization(),"QUARANTINE_PENDING")
+            holds.return_value={"p":{"state":"COLD_CONFIRMED","cold_retirement":{}}}
+            self.assertEqual(owner.reconcile_live_port_finalization(),"QUARANTINE_PENDING")
+            owner._web_stage=None
+            supervisor._ingress=None
+            supervisor._lanes={}
+            self.assertEqual(owner.reconcile_live_port_finalization(),"RELEASED")
+            self.assertEqual(owner.retire_finalized_port_registry.call_count,3)
+
+    def test_port_finalization_operational_pass_reaps_before_release_and_defers_competing_stage(self):
+        from unittest import mock
+        from threading import RLock
+        import drlink_mcp_tls as tls
+        owner=object.__new__(self.plugin.SharedRelayFrontendOwner)
+        supervisor=mock.Mock(_lock=RLock(),_lanes={},_ingress=mock.Mock(),
+            _draining_ingress=None,_qualification_http_port=80)
+        owner.supervisor=supervisor
+        owner.generation=mock.Mock(base=Path("/"))
+        owner.blocked=False;owner.reviews=[]
+        owner._web_stage={}
+        owner._web_predecessor={"old":True};owner._retained_web_stages=[]
+        owner._reconcile_promoted_web_predecessor=mock.Mock(return_value=None)
+        owner._reconcile_published_web_cancellation=mock.Mock(return_value=None)
+        owner.recheck_web_ingress=mock.Mock(return_value={"state":"VERIFIED","config_sha256":"old"})
+        owner.reconcile_port_web_cutover=mock.Mock(return_value="LEGACY_FENCED")
+        owner._release_unpublished_web_replacements=mock.Mock()
+        owner.reconcile_live_certificate_selection=mock.Mock()
+        owner.reap_web_predecessor=mock.Mock()
+        owner.reconcile_live_port_finalization=mock.Mock()
+        events=[]
+        def reap():
+            events.append("reap")
+            owner._web_predecessor=None
+            return True
+        def finalize():
+            events.append("finalize")
+            self.assertIsNone(owner._web_predecessor)
+            owner.sha256="new"
+            return "DRAINING"
+        owner.reap_web_predecessor.side_effect=reap
+        owner.reconcile_live_port_finalization.side_effect=finalize
+        result=owner.reconcile_lifecycle()
+        self.assertEqual(events,["reap","finalize"])
+        self.assertEqual(result["config_sha256"],"new")
+        self.assertEqual(result["predecessor"],"REAPED")
+        self.assertEqual(result["port_finalization"],"DRAINING")
+        owner.reconcile_live_certificate_selection.assert_not_called()
+        # A cold unresolved hold runs before any new qualification stage.
+        owner._web_stage=None
+        supervisor._ingress=None
+        owner._release_retired_lanes=mock.Mock(return_value=0)
+        owner._retire_unissued_reservations=mock.Mock(return_value=0)
+        owner._reconcile_installed_qualification_stage=mock.Mock()
+        owner.reconcile_live_port_finalization.side_effect=None
+        owner.reconcile_live_port_finalization.return_value="QUARANTINE_PENDING"
+        with mock.patch.object(tls,"_read_web_resource_record",return_value=None):
+            result=owner.reconcile_lifecycle()
+        self.assertEqual(result["port_finalization"],"QUARANTINE_PENDING")
+        owner._reconcile_installed_qualification_stage.assert_not_called()
+
+    def test_port_finalization_pre_effect_discard_and_uncertain_commit_are_distinct(self):
+        from unittest import mock
+        from threading import RLock
+        import frp_frontend as frontend
+        owner=object.__new__(self.plugin.SharedRelayFrontendOwner)
+        owner.supervisor=mock.Mock(_lock=RLock(),_plane=mock.Mock(root="/"),
+            _qualification_http_port=80,_ingress=mock.Mock(),_draining_ingress=None)
+        owner.generation=mock.Mock(base=Path("/"))
+        owner.blocked=False
+        owner._web_stage={"active":True}
+        owner._web_predecessor=None
+        owner._retained_web_stages=[]
+        owner._web_successor={"port_finalization_review":{}}
+        owner.discard_staged_web_successor=mock.Mock(return_value=True)
+        owner.apply_staged_port_finalization_successor=mock.Mock(side_effect=ValueError("stale preflight"))
+        with mock.patch.object(frontend,"_port_finalization_holds",return_value={}), \
+             mock.patch.object(frontend,"_port_web_migrations",return_value={"p":{}}), \
+             mock.patch.object(frontend,"_port_web_cutover",return_value={"state":"LEGACY_FENCED"}), \
+             mock.patch.object(frontend,"_managed_relay_selected",return_value=True), \
+             mock.patch("frp_server_config.load_config",return_value={}):
+            self.assertEqual(owner.reconcile_live_port_finalization(),"FINALIZATION_DEFERRED")
+            owner.discard_staged_web_successor.assert_called_once()
+            self.assertFalse(owner.blocked)
+            def uncertain():
+                owner.blocked=True
+                raise ValueError("uncertain native commit")
+            owner.apply_staged_port_finalization_successor.side_effect=uncertain
+            with self.assertRaisesRegex(ValueError,"uncertain native commit"):
+                owner.reconcile_live_port_finalization()
+            owner.discard_staged_web_successor.assert_called_once()
+
     def test_certificate_v5_dispatch_requires_installed_owner_and_never_applies_implicitly(self):
         from unittest import mock
         from threading import RLock
@@ -2409,6 +2568,7 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
         import frp_control_locks as locks
         supervisor=object.__new__(self.plugin.PrivateWebRelaySupervisor)
         supervisor._plane=mock.Mock(root="/")
+        supervisor._plane.conn.execute.return_value=[]
         supervisor._allocator=mock.Mock()
         supervisor._lock=RLock()
         supervisor._installed_qualification_owner=mock.Mock()
@@ -2445,6 +2605,13 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
             supervisor._verified_public_web_lease.assert_called_once_with(
                 supervisor._lanes[prior["lease_id"]],prior["scope"]["routes"]["proxy"])
             self.assertEqual(supervisor.handle_private_management("POST",path,{},b'{"protocol_version":3}',**kwargs)[0],409)
+            with mock.patch.object(frontend,"_port_web_migrations",return_value={"p":{}}), \
+                 mock.patch.object(frontend,"_port_web_cutover",return_value={"state":"LEGACY_FENCED"}):
+                self.assertEqual(supervisor.handle_private_management("POST",path,{},body,**kwargs)[0],409)
+            with mock.patch.object(frontend,"_port_finalization_holds",return_value={"p":{"state":"JOURNAL_CONFIRMED"}}):
+                self.assertEqual(supervisor.handle_private_management("POST",path,{},body,**kwargs)[0],409)
+                self.assertEqual(supervisor.handle_private_management("POST","/v1/web-relay/material",{},
+                    b'{"protocol_version":2}',**kwargs)[0],409)
             owner.blocked=True
             self.assertEqual(supervisor.handle_private_management("POST",path,{},body,**kwargs)[0],409)
             call.assert_called_once()
