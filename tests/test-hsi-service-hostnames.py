@@ -2468,6 +2468,15 @@ class HsiServiceHostnames(unittest.TestCase):
                                 self.assertEqual(policy.authorize_remote(self.plane,proxy_name=alias,source_ip="198.51.100.9")["reason"],
                                     "PORT_MIGRATION_LEGACY_FENCED")
                         self.assertEqual(legacy()["reason"],"PORT_MIGRATION_LEGACY_FENCED")
+                        for alias in aliases:
+                            self.assertFalse(f.main_frps_registration_allowed(self.plane,
+                                {"proxy_name":alias,"proxy_type":"tcp","remote_port":publication["public_port"]+1}))
+                        self.assertFalse(f.main_frps_registration_allowed(self.plane,
+                            {"proxy_name":"foreign","proxy_type":"tcp","remote_port":publication["public_port"]}))
+                        self.assertFalse(f.main_frps_registration_allowed(self.plane,
+                            {"proxy_name":"dynamic","proxy_type":"tcp"}))
+                        self.assertTrue(f.main_frps_registration_allowed(self.plane,
+                            {"proxy_name":"unrelated","proxy_type":"tcp","remote_port":publication["public_port"]+1}))
                         self.assertEqual(decide(proof=claimed)["decision"],"ALLOW")
                         self.assertEqual(decide(source="203.0.113.9",proof=claimed)["decision"],"DENY")
                         self.assertEqual(f.plan_pending_web_ingress(self.plane),plan)
@@ -2604,6 +2613,45 @@ class HsiServiceHostnames(unittest.TestCase):
                                 {**execution_body,"port_web_retirement_result":result})["port_web_retirement_result"],result)
                             self.assertEqual(f._port_web_execution(self.plane,sid)["result"],result)
                             self.assertEqual(f.plan_pending_web_ingress(self.plane),plan)
+                            self.assertEqual(decide(proof=claimed)["decision"],"ALLOW")
+                            # Detached finalization review cannot rely on the
+                            # Agent receipt alone. The native FRPS observation
+                            # is exercised separately by the real binary test.
+                            with self.assertRaises(ValueError):
+                                f.review_port_web_finalization(self.plane,sid)
+                            target=f._legacy_port_registration_targets(self.plane)[0]
+                            absence={"version":1,"state":"SERVER_ABSENCE_OBSERVED","publication_id":sid,
+                                "intent_digest":intent["digest"],"agent_result_digest":f._web_ingress_digest(result),
+                                "target_digest":f._web_ingress_digest(target),"boot_id":cut["boot_id"],
+                                "invocation":"f"*32,"pid":123,"process_start":"42","config_sha256":"a"*64,
+                                "binary_sha256":sorted(f._MAIN_FRPS_QUALIFIED_SHA256)[0],
+                                "journal_identity":[1,2,3,4,5],"observed_at":result["observed_at"]}
+                            absence["digest"]=f._web_ingress_digest(absence)
+                            with mock.patch.object(f,"observe_main_frps_legacy_absence",return_value=absence) as observe:
+                                self.assertEqual(f.record_main_frps_legacy_absence(self.plane,sid),absence)
+                                self.assertEqual(f.record_main_frps_legacy_absence(self.plane,sid),absence)
+                                self.assertEqual(observe.call_count,1)
+                            preview=f.review_port_web_finalization(self.plane,sid)
+                            self.assertEqual(preview["state"],"REVIEW_ONLY")
+                            self.assertEqual(preview["activation"],"NOT_ACTIVE")
+                            self.assertEqual(preview["prior_plan"],plan)
+                            successor=preview["successor_plan"]
+                            self.assertEqual(successor["revision"],rev+1)
+                            self.assertEqual(preview["successor_publication"]["id"],sid)
+                            self.assertEqual(preview["successor_publication"]["publication_mode"],"fqdn")
+                            self.assertIsNone(preview["successor_publication"]["public_port"])
+                            self.assertEqual(preview["successor_publication"]["row_version"],intent["generation"]+1)
+                            self.assertEqual(preview["successor_bindings"][sid]["port"],binding["relay_port"])
+                            self.assertEqual(preview["successor_bindings"][sid]["generation"],intent["generation"]+1)
+                            self.assertNotIn("migration_digest",next(r for r in successor["routes"] if r["id"]==sid))
+                            self.assertEqual(preview["release_candidate"]["port"],intent["port"])
+                            self.assertEqual(f.review_port_web_finalization(self.plane,sid),preview)
+                            self.assertEqual(self.plane.current_revision(),rev)
+                            self.assertEqual(f.plan_pending_web_ingress(self.plane),plan)
+                            self.assertEqual(f._port_web_execution(self.plane,sid)["result"],result)
+                            self.assertEqual(registry.read_bytes(),snapshot)
+                            self.assertEqual(dict(self.plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone()),row_before)
+                            self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM port_reservations WHERE released=0 AND service_id=?",(sid,)).fetchone()[0],1)
                             self.assertEqual(decide(proof=claimed)["decision"],"ALLOW")
                         finally:
                             ap.close()
@@ -2794,6 +2842,184 @@ class HsiServiceHostnames(unittest.TestCase):
                 self.assertIn("live ingress unverified",out.getvalue())
 
     @unittest.skipUnless(sys.platform=="linux","native Linux listener proof")
+    def test_main_frps_journal_counts_uncompleted_permits_and_replayed_closes(self):
+        f=frp_frontend
+        target={"names":["legacy","historical"],"port":6001}
+        def event(op,rid,name="legacy",port=6001,run="run1"):
+            return f._main_frps_registration_event(op,{"user":{"run_id":run},
+                "proxy_name":name,"proxy_type":"tcp","remote_port":port},rid)
+        a=event("NewProxy","permit1")
+        b=event("NewProxy","permit2",name="foreign",port=6001)
+        c=event("CloseProxy","close1")
+        d=event("CloseProxy","close2",name="foreign")
+        dynamic=event("NewProxy","dynamic",name="unknown",port=0)
+        sibling=event("NewProxy","sibling",name="other",port=6002)
+        def pending(events):
+            with tempfile.TemporaryFile() as stream:
+                for item in events:
+                    stream.write((json.dumps(item)+"\n").encode())
+                stream.seek(0)
+                return f._main_frps_registration_pending(stream,target)
+        self.assertEqual(pending([a,b,sibling,c]),1)
+        self.assertEqual(pending([a,b,sibling,c,c,d]),0)
+        self.assertEqual(pending([a,a,c]),1)
+        self.assertEqual(pending([dynamic]),1)
+        self.assertEqual(pending([sibling]),0)
+        with self.assertRaisesRegex(ValueError,"unmatched"):
+            pending([c])
+        with self.assertRaisesRegex(ValueError,"ambiguous"):
+            pending([a,{**a,"port":6002}])
+        with self.assertRaisesRegex(ValueError,"invalid"):
+            pending([{"op":"forged"}])
+
+    def test_main_frps_kernel_observation_includes_active_accepted_stream(self):
+        import socket
+        f=frp_frontend
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1",0));listener.listen(1)
+            port=listener.getsockname()[1]
+            self.assertFalse(f._legacy_port_kernel_empty(port))
+            with socket.create_connection(("127.0.0.1",port),timeout=2) as client:
+                accepted,_=listener.accept()
+                try:
+                    listener.close()
+                    self.assertFalse(f._legacy_port_kernel_empty(port))
+                finally:
+                    accepted.close()
+
+    def test_main_frps_qualified_native_registration_and_close_callbacks(self):
+        """Real stock Go FRPS/frpc and kernel peer; isolated systemd adapter."""
+        import platform
+        import socket
+        import tarfile
+        import threading
+        import time
+        import runpy
+        import http.client
+        from http.server import ThreadingHTTPServer
+        from drlink_frpc_supervisor import process_start
+        f=frp_frontend
+        arch={"x86_64":"amd64","aarch64":"arm64"}.get(platform.machine())
+        if os.geteuid()!=0 or not arch or not hasattr(os,"pidfd_open"):
+            self.skipTest("qualified native Linux root fixture unavailable")
+        base=Path(self.tmp,"main-frps");base.mkdir(mode=0o700)
+        archive=ROOT/"third_party/frp/v0.71.0/binaries"/("frp_0.71.0_linux_"+arch+".tar.gz")
+        if not archive.is_file():
+            self.skipTest("qualified FRP binary fixture unavailable")
+        with tarfile.open(archive) as package:
+            for name in ("frps","frpc"):
+                member=next(m for m in package.getmembers() if m.name.endswith("/"+name))
+                (base/name).write_bytes(package.extractfile(member).read())
+                (base/name).chmod(0o700)
+        plugin=runpy.run_path(str(ROOT/"server/frp-access-plugin.py"))
+        fixture_root=self.tmp
+        class Cache:
+            def open_isolated(self):
+                plane=ControlPlane(fixture_root,read_only=True)
+                # Installed branch of callback with only a disposable DB and
+                # paths. No installed service, listener or host DB is touched.
+                plane.root="/"
+                return plane,None,{}
+            def release_isolated(self,plane,reusable):
+                plane.close()
+        server=ThreadingHTTPServer(("127.0.0.1",0),plugin["make_handler"](Cache(),"/access-auth"))
+        self.addCleanup(server.server_close)
+        thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        self.addCleanup(lambda:(server.shutdown(),thread.join(2)))
+        callback_port=server.server_address[1]
+        sockets=[socket.socket() for _ in range(3)]
+        try:
+            for sock in sockets:sock.bind(("127.0.0.1",0))
+            control,port,other=[sock.getsockname()[1] for sock in sockets]
+        finally:
+            for sock in sockets:sock.close()
+        config=base/"frps.toml"
+        config.write_text(f'bindAddr = "127.0.0.1"\nbindPort = {control}\nproxyBindAddr = "127.0.0.1"\n'
+            f'auth.method = "token"\nauth.token = "fixture-token"\ntransport.tls.force = false\n'
+            f'allowPorts = [{{ start = {port}, end = {port} }}, {{ start = {other}, end = {other} }}]\n'
+            f'[[httpPlugins]]\nname = "frp-access"\naddr = "127.0.0.1:{callback_port}"\n'
+            'path = "/access-auth"\nops = ["NewProxy", "CloseProxy", "NewUserConn"]\n')
+        config.chmod(0o600)
+        journal=base/"registration.jsonl"
+        fenced=threading.Event()
+        target={"publication_id":"fixture","names":["legacy","historical"],"port":port}
+        processes=[]
+        logs=[]
+        def stop(process):
+            if process.poll() is None:
+                process.terminate()
+                try:process.wait(timeout=3)
+                except subprocess.TimeoutExpired:process.kill();process.wait(timeout=3)
+        def start(binary,path):
+            log=(base/(path.stem+".log")).open("wb")
+            logs.append(log)
+            process=subprocess.Popen([str(base/binary),"-c",str(path)],stdout=log,stderr=subprocess.STDOUT)
+            processes.append(process)
+            return process
+        def wait_for(condition):
+            deadline=time.monotonic()+10
+            while time.monotonic()<deadline:
+                if condition():return
+                time.sleep(.05)
+            self.fail("native FRP fixture did not converge: "+str(
+                [(p.pid,p.poll()) for p in processes]))
+        def client(name,p):
+            path=base/(name+".toml")
+            path.write_text(f'serverAddr = "127.0.0.1"\nserverPort = {control}\n'
+                'auth.method = "token"\nauth.token = "fixture-token"\ntransport.tls.enable = true\n'
+                f'[[proxies]]\nname = "{name}"\ntype = "tcp"\nlocalIP = "127.0.0.1"\nlocalPort = 22\nremotePort = {p}\n')
+            return start("frpc",path)
+        try:
+            with mock.patch.object(f,"_MAIN_FRPS_JOURNAL",journal), \
+                 mock.patch.object(f,"_MAIN_FRPS_CONFIG",config), \
+                 mock.patch.object(f,"_MAIN_FRPS_BINARY",base/"frps"), \
+                 mock.patch.object(f,"_MAIN_FRPS_CALLBACK_PORT",callback_port), \
+                 mock.patch.object(f,"_main_frps_unit_prestart",return_value="a"*32), \
+                 mock.patch.object(f,"_legacy_port_registration_targets",side_effect=lambda _:[target] if fenced.is_set() else []):
+                self.assertTrue(f.record_main_frps_prestart())
+                frps=start("frps",config)
+                wait_for(lambda:not f._legacy_port_kernel_empty(control))
+                class Identity:
+                    pid=frps.pid
+                    start=process_start(frps.pid)
+                    def current(self):
+                        return frps.poll() is None and process_start(frps.pid)==self.start
+                    def close(self):pass
+                with mock.patch.object(f,"_main_frps_native_identity",side_effect=lambda _:Identity()):
+                    def pending():
+                        with f._open_main_frps_journal() as stream:
+                            f._read_main_frps_header(stream)
+                            return f._main_frps_registration_pending(stream,target)
+                    original=client("legacy",port)
+                    wait_for(lambda:pending()==1 and not f._legacy_port_kernel_empty(port))
+                    fenced.set()
+                    sibling=client("sibling",other)
+                    wait_for(lambda:not f._legacy_port_kernel_empty(other))
+                    # Local HTTP callers cannot forge native removal receipts.
+                    conn=http.client.HTTPConnection("127.0.0.1",callback_port,timeout=5)
+                    try:
+                        conn.request("POST","/access-auth?op=CloseProxy",json.dumps({
+                            "op":"CloseProxy","content":{"proxy_name":"legacy","user":{"run_id":"forged"}}}),
+                            {"X-Frp-Reqid":"forged"})
+                        self.assertTrue(json.loads(conn.getresponse().read())["reject"])
+                    finally:conn.close()
+                    self.assertEqual(pending(),1)
+                    stop(original)
+                    wait_for(lambda:pending()==0 and f._legacy_port_kernel_empty(port))
+                    self.assertIsNone(sibling.poll())
+                    self.assertFalse(f._legacy_port_kernel_empty(other))
+                    # A different name cannot reacquire the quarantined Port.
+                    denied=client("foreign",port)
+                    wait_for(lambda:"PORT_MIGRATION_LEGACY_FENCED" in (base/"foreign.log").read_text(errors="replace")
+                        or "start error" in (base/"foreign.log").read_text(errors="replace"))
+                    self.assertTrue(f._legacy_port_kernel_empty(port))
+                    self.assertEqual(pending(),0)
+                    stop(denied)
+                    self.assertIsNone(sibling.poll())
+        finally:
+            for process in reversed(processes):stop(process)
+            for log in logs:log.close()
+
     def test_native_relay_listener_observation_requires_exact_process(self):
         import socket,os
         peer=object.__new__(frp_frontend.LinuxRelayProcessPeer)

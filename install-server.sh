@@ -1626,7 +1626,7 @@ allowPorts = [
 name = "frp-access"
 addr = "127.0.0.1:6101"
 path = "/access-auth"
-ops = ["NewUserConn"]
+ops = ["NewProxy", "CloseProxy", "NewUserConn"]
 EOF2
   else
     frp_atomic_write "$dest" 0600 <<EOF2

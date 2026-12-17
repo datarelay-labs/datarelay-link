@@ -604,8 +604,30 @@ def make_handler(cache: PolicyCache, plugin_path: str, *, relay_fixture_binding=
                             self._send_json(200, {"reject":False,"unchange":True})
                         return
                 op = op or str(req.get("op") or "")
+                if not session_lane and scope is None and op in ("NewProxy","CloseProxy"):
+                    plane=None
+                    try:
+                        if req.get("op")!=op or not isinstance(req.get("content"),dict):
+                            raise ValueError("main FRPS operation mismatch")
+                        plane,load_error,_cfg=cache.open_isolated()
+                        if plane is None or load_error is not None:
+                            raise ValueError("main FRPS policy unavailable")
+                        import frp_frontend as frontend
+                        ids=self.headers.get_all("X-Frp-Reqid") or []
+                        if len(ids)>1:
+                            raise ValueError("ambiguous main FRPS request identity")
+                        allowed=frontend.main_frps_registration_callback(plane,op,req["content"],
+                            ids[0] if ids else None,self.request)
+                        self._send_json(200,{"reject":not allowed,"unchange":True,
+                            **({} if allowed else {"reject_reason":"PORT_MIGRATION_LEGACY_FENCED"})})
+                    except Exception:
+                        self._send_json(200,{"reject":True,"unchange":True,
+                            "reject_reason":"main FRPS registration authority unavailable"})
+                    finally:
+                        self._close_plane(plane)
+                    return
                 if op != "NewUserConn":
-                    # Only NewUserConn is registered; ignore others safely.
+                    # Other operations are not registered on the main lane.
                     self._send_json(200, {"reject": False, "unchange": True})
                     return
                 content = req.get("content")
@@ -4074,7 +4096,11 @@ class SharedRelayFrontendOwner:
                     execution=frontend._port_web_execution(plane,sid)
                     if execution is not None:
                         if execution["result"] is not None:
-                            return "AGENT_ABSENCE_REPORTED"
+                            try:
+                                frontend.record_main_frps_legacy_absence(plane,sid)
+                                return "SERVER_ABSENCE_RECORDED"
+                            except (ValueError,OSError,KeyError,TypeError):
+                                return "AGENT_ABSENCE_REPORTED"
                         if execution["grant"]["expires_at"]>int(time.time())+45:
                             return "EXECUTION_AUTHORIZED"
                 stage=self._web_stage

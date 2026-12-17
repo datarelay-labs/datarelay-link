@@ -826,6 +826,635 @@ def port_web_legacy_fenced(plane,publication_id):
     return record is not None and record["state"]=="LEGACY_FENCED"
 
 
+def _legacy_port_registration_targets(plane):
+    """Exact sticky name/port floor, independent of mutable Agent health."""
+    from drlink_v24_runtime import remote_service_proxy_id
+    from drlink_runtime_policy import build_proxy_map
+    result=[]
+    for sid,preparation in _port_web_migrations(plane).items():
+        if not port_web_legacy_fenced(plane,sid):
+            continue
+        source=preparation["review"]["source"]
+        suffix="-"+remote_service_proxy_id(source["name"])
+        if not source["proxy_name"].endswith(suffix):
+            raise ValueError("invalid retained legacy registration identity")
+        aliases={source["proxy_name"],source["proxy_name"][:-len(suffix)]+"-"+source["name"].lower()}
+        # Include renamed current owner aliases as well as the original names.
+        aliases.update(name for name,mapped in build_proxy_map(plane).items()
+                       if mapped["published_id"]==sid)
+        result.append({"publication_id":sid,"names":sorted(aliases),"port":source["port"]})
+    return result
+
+
+def main_frps_registration_allowed(plane,content):
+    """Main FRPS NewProxy guard; no new general registration authority."""
+    if not isinstance(content,dict):
+        raise ValueError("invalid main FRPS registration")
+    name=content.get("proxy_name")
+    kind=content.get("proxy_type")
+    port=content.get("remote_port",0)
+    if (not isinstance(name,str) or not 1<=len(name)<=256
+            or not isinstance(kind,str) or not kind
+            or type(port) is not int or not 0<=port<=65535):
+        raise ValueError("invalid main FRPS registration")
+    owns=not plane.conn.in_transaction
+    if owns:
+        plane.conn.execute("BEGIN")
+    try:
+        for target in _legacy_port_registration_targets(plane):
+            if (name in target["names"] or port==target["port"]
+                    or kind in ("tcp","udp") and port==0):
+                return False
+        from drlink_runtime_policy import build_proxy_map
+        fqdn={row[0] for row in plane.conn.execute(
+            "SELECT id FROM published_services WHERE released=0 AND publication_mode='fqdn'")}
+        if fqdn:
+            mapped=build_proxy_map(plane).get(name)
+            if mapped is not None and mapped["published_id"] in fqdn:
+                return False
+        return True
+    finally:
+        if owns:
+            plane._rollback_open_transaction()
+
+
+_MAIN_FRPS_JOURNAL=Path("/run/drlink/main-frps-registration.jsonl")
+_MAIN_FRPS_CONFIG=Path("/etc/frp/frps.toml")
+_MAIN_FRPS_BINARY=Path("/usr/local/bin/frps")
+_MAIN_FRPS_CALLBACK_PORT=6101
+_MAIN_FRPS_MAX_JOURNAL=64*1024*1024
+# Official executable members of the repository-qualified FRP v0.71.0
+# Linux archives. The callback ordering proof depends on that exact source.
+_MAIN_FRPS_QUALIFIED_SHA256=frozenset((
+    "b95dee2bf29a021c562565cdf2116376b9fa7590361bd36ef57041a04d0e6654",
+    "68263b9cab7d9a570593fd8e0593c5a4bafdd35f0dc386e9814ade063ffa6120",
+))
+
+
+def _main_frps_binary_identity(*,hash_bytes=False):
+    path=_MAIN_FRPS_BINARY
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW)
+    try:
+        before=os.fstat(fd)
+        def identity(info):
+            return [info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns]
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid!=0 or before.st_mode&0o022
+                or before.st_size>128*1024*1024):
+            raise ValueError("untrusted main FRPS executable")
+        digest=None
+        if hash_bytes:
+            h=hashlib.sha256()
+            with os.fdopen(fd,"rb",closefd=False) as stream:
+                for chunk in iter(lambda:stream.read(1024*1024),b""):
+                    h.update(chunk)
+            digest=h.hexdigest()
+        if identity(os.fstat(fd))!=identity(before) or identity(path.lstat())!=identity(before):
+            raise ValueError("main FRPS executable changed")
+        return {"file":identity(before),"sha256":digest}
+    finally:
+        os.close(fd)
+
+
+def _main_frps_config_identity():
+    """Exact canonical single plugin; reject a later mutating plugin."""
+    config=_MAIN_FRPS_CONFIG
+    fd=os.open(config,os.O_RDONLY|os.O_NOFOLLOW)
+    try:
+        before=os.fstat(fd)
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid!=0
+                or before.st_mode&0o022 or before.st_nlink!=1 or before.st_size>1024*1024):
+            raise ValueError("untrusted main FRPS configuration")
+        with os.fdopen(fd,"rb",closefd=False) as stream:
+            raw=stream.read(1024*1024+1)
+        after=os.fstat(fd)
+        def identity(info):
+            return [info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns]
+        if (len(raw)!=before.st_size or identity(before)!=identity(after)
+                or identity(config.lstat())!=identity(before)):
+            raise ValueError("main FRPS configuration changed")
+        text=raw.decode("utf-8")
+        sections=text.split("[[httpPlugins]]")
+        plugin=[line.strip() for line in sections[-1].splitlines()
+                if line.strip() and not line.lstrip().startswith("#")]
+        expected=['name = "frp-access"','addr = "127.0.0.1:%d"'%_MAIN_FRPS_CALLBACK_PORT,
+                  'path = "/access-auth"','ops = ["NewProxy", "CloseProxy", "NewUserConn"]']
+        if (len(sections)!=2 or plugin!=expected
+                or len(re.findall(r"^\s*\[\[\s*httpPlugins\s*\]\]",text,re.M))!=1
+                or re.search(r"^\s*httpPlugins\s*=",sections[0],re.M)):
+            return None
+        return {"file":identity(before),"sha256":hashlib.sha256(raw).hexdigest()}
+    finally:
+        os.close(fd)
+
+
+def _main_frps_unit_prestart():
+    """Only the canonical systemd ExecStartPre process may initialize history."""
+    import subprocess
+    keys=("Id","ActiveState","SubState","MainPID","ControlPID","InvocationID")
+    output=subprocess.run(["/usr/bin/systemctl","--system","show","drlink-server.service",
+        "--no-pager",*["--property="+key for key in keys]],check=True,
+        capture_output=True,text=True,timeout=5).stdout
+    fields={}
+    for line in output.splitlines():
+        key,sep,value=line.partition("=")
+        if not sep or key not in keys or key in fields:
+            raise ValueError("invalid main FRPS prestart identity")
+        fields[key]=value
+    if (fields.get("Id")!="drlink-server.service" or fields.get("ActiveState")!="activating"
+            or fields.get("SubState")!="start-pre" or fields.get("MainPID")!="0"
+            or fields.get("ControlPID")!=str(os.getpid())):
+        raise ValueError("main FRPS journal requires owned prestart")
+    invocation=fields.get("InvocationID") or ""
+    if invocation and (not re.fullmatch(r"[0-9a-f]{32}",invocation)
+            or invocation!=os.environ.get("INVOCATION_ID")):
+        raise ValueError("main FRPS invocation changed")
+    return invocation
+
+
+def _main_frps_journal_parent():
+    parent=_MAIN_FRPS_JOURNAL.parent
+    info=parent.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022:
+        raise ValueError("unsafe main FRPS journal directory")
+    return parent
+
+
+def record_main_frps_prestart():
+    """Initialize an empty generation journal before the official FRPS exec.
+
+    This is not a new service or management listener. The /run journal is not
+    restored from backups. Older unsupported native identities cannot qualify
+    absence, but may still use the read-only registration fence.
+    """
+    import time
+    from drlink_mcp_tls import _native_boot_id
+    from frp_control_locks import ExclusiveFileLock,durable_replace
+    if os.geteuid()!=0 or sys.platform!="linux":
+        raise ValueError("main FRPS prestart requires installed root service")
+    config=_main_frps_config_identity()
+    if config is None:
+        return False  # legacy config never qualifies independent absence
+    invocation=_main_frps_unit_prestart()
+    _MAIN_FRPS_JOURNAL.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+    parent=_main_frps_journal_parent()
+    binary=_main_frps_binary_identity(hash_bytes=True)
+    tracking=bool(invocation and hasattr(os,"pidfd_open") and hasattr(time,"CLOCK_BOOTTIME")
+        and binary["sha256"] in _MAIN_FRPS_QUALIFIED_SHA256)
+    header={"version":1,"kind":"MAIN_FRPS_START","boot_id":_native_boot_id(),
+            "invocation":invocation,"config":config,"binary":binary,"tracking":tracking,
+            "prepared_ticks":int(time.clock_gettime(time.CLOCK_BOOTTIME)*os.sysconf("SC_CLK_TCK"))
+                if tracking else 0}
+    with ExclusiveFileLock(_MAIN_FRPS_JOURNAL.with_suffix(".lock"),timeout=5):
+        fd,tmp=tempfile.mkstemp(prefix=".main-frps-start-",dir=str(parent))
+        try:
+            with os.fdopen(fd,"w",encoding="utf-8") as stream:
+                stream.write(json.dumps(header,sort_keys=True,separators=(",",":"))+"\n")
+                stream.flush();os.fsync(stream.fileno())
+            if not durable_replace(tmp,_MAIN_FRPS_JOURNAL):
+                raise ValueError("main FRPS journal durability unavailable")
+        finally:
+            try:
+                Path(tmp).unlink()
+            except FileNotFoundError:
+                pass
+    return tracking
+
+
+def _open_main_frps_journal(*,append=False):
+    _main_frps_journal_parent()
+    fd=os.open(_MAIN_FRPS_JOURNAL,(os.O_RDWR|os.O_APPEND if append else os.O_RDONLY)|os.O_NOFOLLOW)
+    try:
+        info=os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid!=0 or info.st_mode&0o077
+                or info.st_nlink!=1):
+            raise ValueError("unsafe main FRPS journal")
+        return os.fdopen(fd,"a+b" if append else "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _read_main_frps_header(stream):
+    from drlink_mcp_tls import _native_boot_id
+    stream.seek(0)
+    raw=stream.readline(8193)
+    if not raw.endswith(b"\n") or len(raw)>8192:
+        raise ValueError("invalid main FRPS journal header")
+    record=json.loads(raw,object_pairs_hook=_unique_json)
+    if (not isinstance(record,dict) or set(record)!={"version","kind","boot_id","invocation",
+            "config","binary","tracking","prepared_ticks"} or type(record["version"]) is not int
+            or record["version"]!=1 or record["kind"]!="MAIN_FRPS_START"
+            or type(record["tracking"]) is not bool or type(record["prepared_ticks"]) is not int
+            or record["prepared_ticks"]<0 or record["boot_id"]!=_native_boot_id()
+            or record["config"]!=_main_frps_config_identity() or record["config"] is None
+            or not isinstance(record["binary"],dict) or set(record["binary"])!={"file","sha256"}
+            or record["binary"]["file"]!=_main_frps_binary_identity()["file"]
+            or not isinstance(record["binary"]["sha256"],str)
+            or not re.fullmatch(r"[0-9a-f]{64}",record["binary"]["sha256"])
+            or not isinstance(record["invocation"],str)
+            or record["tracking"] and (not re.fullmatch(r"[0-9a-f]{32}",record["invocation"])
+                or record["binary"]["sha256"] not in _MAIN_FRPS_QUALIFIED_SHA256)):
+        raise ValueError("main FRPS start authority changed")
+    return record
+
+
+def _main_frps_native_identity(header):
+    from drlink_mcp_tls import NativeSystemdFrontendIdentity
+    class MainFrpsIdentity(NativeSystemdFrontendIdentity):
+        UNIT="drlink-server.service"
+        CONFIG=_MAIN_FRPS_CONFIG
+        BINARY=_MAIN_FRPS_BINARY
+    if not header["tracking"]:
+        raise ValueError("main FRPS generation does not support native proof")
+    import subprocess
+    try:
+        identity=MainFrpsIdentity()
+    except (OSError,ValueError,subprocess.SubprocessError) as exc:
+        raise ValueError("main FRPS native generation unavailable") from exc
+    try:
+        if (identity.unit[1]!=header["invocation"] or int(identity.start)<header["prepared_ticks"]
+                or not identity.current()):
+            raise ValueError("main FRPS native generation changed")
+        return identity
+    except BaseException:
+        identity.close()
+        raise
+
+
+def _main_frps_registration_event(op,content,request_id):
+    """Only non-secret native correlation fields enter the generation journal."""
+    if not isinstance(content,dict) or op not in ("NewProxy","CloseProxy"):
+        raise ValueError("invalid main FRPS callback")
+    user=content.get("user")
+    run=user.get("run_id") if isinstance(user,dict) else None
+    name=content.get("proxy_name")
+    if (not isinstance(run,str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}",run)
+            or not isinstance(request_id,str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}",request_id)
+            or not isinstance(name,str) or not 1<=len(name)<=256):
+        raise ValueError("invalid main FRPS callback identity")
+    result={"op":op,"request_id":request_id,"run_id":run,"name":name}
+    if op=="NewProxy":
+        kind=content.get("proxy_type")
+        port=content.get("remote_port",0)
+        if not isinstance(kind,str) or not kind or type(port) is not int or not 0<=port<=65535:
+            raise ValueError("invalid main FRPS callback endpoint")
+        result.update(proxy_type=kind,port=port)
+    return result
+
+
+def main_frps_registration_callback(plane,op,content,request_id,connection):
+    """Journal every native permit before returning it; never trust a remote claim.
+
+    The journal lock also serializes absence observation with a callback that
+    read the pre-fence policy snapshot but has not returned its permit yet.
+    """
+    from frp_control_locks import ExclusiveFileLock
+    if Path(plane.root or "/").resolve()!=Path("/"):
+        # Isolated test roots exercise only the real SQLite registration gate.
+        return op=="CloseProxy" or main_frps_registration_allowed(plane,content)
+    _main_frps_journal_parent()
+    with ExclusiveFileLock(_MAIN_FRPS_JOURNAL.with_suffix(".lock"),timeout=2):
+        with _open_main_frps_journal(append=True) as stream:
+            header=_read_main_frps_header(stream)
+            if not header["tracking"]:
+                return op=="CloseProxy" or main_frps_registration_allowed(plane,content)
+            identity=_main_frps_native_identity(header)
+            try:
+                peer=LinuxRelayProcessPeer(identity.pid,expected_executable=_MAIN_FRPS_BINARY,
+                                           expected_uid=0)
+                if not peer.callback(connection,callback_port=_MAIN_FRPS_CALLBACK_PORT):
+                    raise ValueError("main FRPS callback transport identity unavailable")
+                event=_main_frps_registration_event(op,content,request_id)
+                if op=="NewProxy" and not main_frps_registration_allowed(plane,content):
+                    return False
+                if not identity.current():
+                    raise ValueError("main FRPS generation changed before permit")
+                # If a very long generation exhausts the bounded journal, its
+                # proof is permanently unavailable until a natural restart.
+                # Preserve normal registration without claiming missing events.
+                if os.fstat(stream.fileno()).st_size<=_MAIN_FRPS_MAX_JOURNAL:
+                    stream.write((json.dumps(event,sort_keys=True,separators=(",",":"))+"\n").encode("utf-8"))
+                    stream.flush();os.fsync(stream.fileno())
+                return True
+            finally:
+                identity.close()
+
+
+def _main_frps_registration_pending(stream,target):
+    """Conservative multiset of native permits versus post-removal notifications.
+
+    FRP 0.71.0 calls NewProxy before RegisterProxy, and CloseProxy after both
+    native proxy close and manager deletion. A failed registration may never
+    emit CloseProxy: retain its permit rather than infer successful removal.
+    """
+    seen={}
+    groups={}
+    if os.fstat(stream.fileno()).st_size>_MAIN_FRPS_MAX_JOURNAL:
+        raise ValueError("main FRPS registration history exceeds bound")
+    for index,raw in enumerate(stream):
+        if index>=262144 or len(raw)>8192 or not raw.endswith(b"\n"):
+            raise ValueError("invalid main FRPS registration history")
+        event=json.loads(raw,object_pairs_hook=_unique_json)
+        if not isinstance(event,dict):
+            raise ValueError("invalid main FRPS registration event")
+        content={"user":{"run_id":event.get("run_id")},"proxy_name":event.get("name"),
+                 "proxy_type":event.get("proxy_type"),"remote_port":event.get("port",0)}
+        expected=_main_frps_registration_event(event.get("op"),content,event.get("request_id"))
+        if expected!=event:
+            raise ValueError("invalid main FRPS registration event")
+        rid=event["request_id"]
+        if rid in seen:
+            if seen[rid]!=event:
+                raise ValueError("ambiguous main FRPS callback replay")
+            # Multiple permits might be consumed; count each. Multiple close
+            # deliveries cannot independently prove removal of multiple proxies.
+            if event["op"]=="CloseProxy":
+                continue
+        seen[rid]=event
+        key=(event["run_id"],event["name"])
+        group=groups.setdefault(key,{"count":0,"relevant":False})
+        if event["op"]=="NewProxy":
+            group["count"]+=1
+            group["relevant"]|=(event["name"] in target["names"] or event["port"]==target["port"]
+                or event["proxy_type"] in ("tcp","udp") and event["port"]==0)
+        else:
+            group["count"]-=1
+            if group["count"]<0:
+                raise ValueError("unmatched native FRPS close notification")
+            if group["count"]==0:
+                group["relevant"]=False
+    return sum(group["count"] for group in groups.values() if group["relevant"])
+
+
+def _legacy_port_kernel_empty(port):
+    """Independent dual-stack socket observation, including accepted streams."""
+    if type(port) is not int or not 1<=port<=65535:
+        raise ValueError("invalid legacy Port")
+    for table in ("/proc/net/tcp","/proc/net/tcp6","/proc/net/udp","/proc/net/udp6"):
+        with open(table,encoding="ascii") as stream:
+            next(stream)
+            for index,line in enumerate(stream):
+                if index>=262144:
+                    raise ValueError("native socket inventory exceeds bound")
+                parts=line.split()
+                if len(parts)<10:
+                    raise ValueError("invalid native socket inventory")
+                if int(parts[1].rsplit(":",1)[1],16)==port:
+                    return False
+    return True
+
+
+def _main_frps_journal_identity(stream):
+    info=os.fstat(stream.fileno())
+    return [info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns]
+
+
+_PORT_WEB_SERVER_ABSENCE_PREFIX="port_web_server_absence:"
+
+
+def _validate_main_frps_absence(observation,sid):
+    fields={"version","state","publication_id","intent_digest","agent_result_digest","target_digest",
+            "boot_id","invocation","pid","process_start","config_sha256","binary_sha256",
+            "journal_identity","observed_at","digest"}
+    if (not isinstance(observation,dict) or set(observation)!=fields
+            or type(observation["version"]) is not int or observation["version"]!=1
+            or observation["state"]!="SERVER_ABSENCE_OBSERVED" or observation["publication_id"]!=sid
+            or any(not isinstance(observation[k],str) or not re.fullmatch(r"[0-9a-f]{64}",observation[k])
+                for k in ("intent_digest","agent_result_digest","target_digest","config_sha256","digest"))
+            or observation["binary_sha256"] not in _MAIN_FRPS_QUALIFIED_SHA256
+            or not isinstance(observation["boot_id"],str)
+            or not re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}",observation["boot_id"])
+            or not isinstance(observation["invocation"],str) or not re.fullmatch(r"[0-9a-f]{32}",observation["invocation"])
+            or type(observation["pid"]) is not int or observation["pid"]<=1
+            or not isinstance(observation["process_start"],str) or not re.fullmatch(r"[0-9]+",observation["process_start"])
+            or not isinstance(observation["journal_identity"],list) or len(observation["journal_identity"])!=5
+            or any(type(v) is not int or v<0 for v in observation["journal_identity"])
+            or type(observation["observed_at"]) is not int or observation["observed_at"]<=0
+            or observation["digest"]!=_web_ingress_digest({k:v for k,v in observation.items() if k!="digest"})):
+        raise ValueError("invalid retained Server absence observation")
+    return observation
+
+
+def record_main_frps_legacy_absence(plane,sid):
+    """Persist a historical observation; final release must obtain a new proof."""
+    from drlink_control_db import NoOpMutation
+    prior=_read_port_web_operation(plane,_PORT_WEB_SERVER_ABSENCE_PREFIX,sid)
+    if prior is not None:
+        _validate_main_frps_absence(prior,sid)
+        # Do not turn repeated idle reconciliation into full history scans.
+        # This is historical evidence, not a current socket or release claim.
+        return prior
+    observation=_validate_main_frps_absence(observe_main_frps_legacy_absence(plane,sid),sid)
+    def write():
+        execution=_port_web_execution(plane,sid)
+        targets=[r for r in _legacy_port_registration_targets(plane) if r["publication_id"]==sid]
+        if (execution is None or execution["result"] is None or len(targets)!=1
+                or observation["intent_digest"]!=execution["intent"]["digest"]
+                or observation["agent_result_digest"]!=_web_ingress_digest(execution["result"])
+                or observation["target_digest"]!=_web_ingress_digest(targets[0])):
+            raise ValueError("Server absence observation identity changed")
+        if _read_port_web_operation(plane,_PORT_WEB_SERVER_ABSENCE_PREFIX,sid) is not None:
+            raise NoOpMutation("Server absence observation already retained")
+        plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?)",
+            (_PORT_WEB_SERVER_ABSENCE_PREFIX+sid,json.dumps(observation,sort_keys=True,separators=(",",":"))))
+        return {"entity":{"type":"published-service","id":sid},"operation":"observe-main-frps-absence",
+                "observation":observation}
+    try:
+        return plane.operate("observe main FRPS absence","Historical native drain proof; Port remains reserved",write)["observation"]
+    except NoOpMutation:
+        return _validate_main_frps_absence(_read_port_web_operation(plane,_PORT_WEB_SERVER_ABSENCE_PREFIX,sid),sid)
+
+
+def observe_main_frps_legacy_absence(plane,sid):
+    """Native independent absence observation, not release or conversion authority.
+
+    Must be called outside an SQLite transaction; the journal lock fences an
+    already admitted callback. A later release transaction must revalidate
+    this exact generation, the durable execution and all reservation state.
+    """
+    import time
+    from frp_control_locks import ExclusiveFileLock
+    if Path(plane.root or "/").resolve()!=Path("/") or plane.conn.in_transaction:
+        raise ValueError("main FRPS absence requires installed independent observation")
+    _main_frps_journal_parent()
+    with ExclusiveFileLock(_MAIN_FRPS_JOURNAL.with_suffix(".lock"),timeout=2):
+        with _open_main_frps_journal() as stream:
+            header=_read_main_frps_header(stream)
+            identity=_main_frps_native_identity(header)
+            try:
+                plane.conn.execute("BEGIN")
+                try:
+                    record=_port_web_execution(plane,sid)
+                    targets=[r for r in _legacy_port_registration_targets(plane) if r["publication_id"]==sid]
+                    if record is None or record["result"] is None or len(targets)!=1:
+                        raise ValueError("exact Agent retirement receipt unavailable")
+                    target=targets[0]
+                    intent=record["intent"]
+                    row=plane.conn.execute("SELECT client_id,public_port,row_version,released,publication_mode "
+                        "FROM published_services WHERE id=?",(sid,)).fetchone()
+                    reservations=plane.conn.execute("SELECT client_id,service_id,service_name FROM port_reservations "
+                        "WHERE public_port=? AND released=0",(target["port"],)).fetchall()
+                    if (row is None or tuple(row)!=(intent["owner_id"],intent["port"],intent["generation"],0,"port")
+                            or len(reservations)!=1 or tuple(reservations[0])!=(intent["owner_id"],sid,intent["name"])):
+                        raise ValueError("exact original Port reservation unavailable")
+                    pending=_main_frps_registration_pending(stream,target)
+                    if (pending or not _legacy_port_kernel_empty(target["port"])
+                            or not _web_relay_port_unoccupied(target["port"])
+                            or not identity.current()
+                            or not _legacy_port_kernel_empty(target["port"])
+                            or header["config"]!=_main_frps_config_identity()
+                            or header["binary"]["file"]!=_main_frps_binary_identity()["file"]
+                            or not identity.current()
+                            or os.stat(_MAIN_FRPS_JOURNAL,follow_symlinks=False).st_ino!=os.fstat(stream.fileno()).st_ino):
+                        raise ValueError("main FRPS registration or socket drain not established")
+                    result={"version":1,"state":"SERVER_ABSENCE_OBSERVED","publication_id":sid,
+                            "intent_digest":record["intent"]["digest"],
+                            "agent_result_digest":_web_ingress_digest(record["result"]),
+                            "target_digest":_web_ingress_digest(target),
+                            "boot_id":header["boot_id"],"invocation":header["invocation"],
+                            "pid":identity.pid,"process_start":identity.start,
+                            "config_sha256":header["config"]["sha256"],
+                            "binary_sha256":header["binary"]["sha256"],
+                            "journal_identity":_main_frps_journal_identity(stream),
+                            "observed_at":int(time.time())}
+                    result["digest"]=_web_ingress_digest(result)
+                    return result
+                finally:
+                    plane._rollback_open_transaction()
+            finally:
+                identity.close()
+
+
+def review_port_web_finalization(plane,sid):
+    """Detached successor plan, exact cohort and same-ID conversion review.
+
+    A savepoint projects the canonical pending-FQDN row and released SQL
+    reservation, then unconditionally rolls it back. No registry, frontend,
+    signed scope, live scheduler, policy revision or allocation changes.
+    Finalization must later re-observe native absence and commit both native
+    adoption and registry/DB recovery under the existing lifecycle authority.
+    """
+    from copy import deepcopy
+    from frp_hostname import normalize_stored_public_hostname
+    from drlink_control_db import utc_now_iso
+    if plane.conn.in_transaction:
+        raise ValueError("Port finalization review requires independent transaction")
+    plane.conn.execute("BEGIN IMMEDIATE")
+    try:
+        cutover=_port_web_cutover(plane,sid)
+        preparation=_port_web_migrations(plane).get(sid)
+        execution=_port_web_execution(plane,sid)
+        observation=_validate_main_frps_absence(
+            _read_port_web_operation(plane,_PORT_WEB_SERVER_ABSENCE_PREFIX,sid),sid)
+        targets=[r for r in _legacy_port_registration_targets(plane) if r["publication_id"]==sid]
+        if (cutover is None or cutover["state"]!="LEGACY_FENCED" or preparation is None
+                or execution is None or execution["result"] is None or len(targets)!=1
+                or observation["intent_digest"]!=execution["intent"]["digest"]
+                or observation["agent_result_digest"]!=_web_ingress_digest(execution["result"])
+                or observation["target_digest"]!=_web_ingress_digest(targets[0])
+                or _review_port_web_cutover_locked(plane,sid)!=cutover["review"]):
+            raise ValueError("Port finalization authority unavailable")
+        prior=plan_pending_web_ingress(plane)
+        records,_=_web_relay_leases_locked(plane)
+        bindings={}
+        cohort={}
+        for lid,lease in sorted(records.items()):
+            if (lease["phase"]!="RESERVED" or _web_relay_role(records,lease)!="SERVING"
+                    or "runtime_claim" not in lease or "direct_ingress" in lease
+                    or web_relay_effective_plan_digest(lease)!=prior["digest"]):
+                raise ValueError("Port finalization requires settled serving cohort")
+            owned=_web_relay_publication_bindings(lease)
+            if set(owned)&set(bindings):
+                raise ValueError("duplicate Port finalization binding")
+            bindings.update(owned)
+            cohort[lid]={"owner_id":lease["scope"]["owner_id"],"scope_digest":lease["scope"]["digest"],
+                "claim_id":lease["runtime_claim"]["claim_id"],"lease_digest":_web_ingress_digest(lease)}
+        validate_web_ingress_relay_bindings(prior,bindings)
+        source=preparation["review"]["source"]
+        candidate=preparation["review"]["candidate"]
+        owner=preparation["review"]["owner_id"]
+        source_row=plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone()
+        intent={k:candidate[k] for k in ("application","public_scheme","tls_mode","hostname_intent","desired_enabled")}
+        intent.update(preparation["origin"])
+        plane.conn.execute("SAVEPOINT port_finalization_preview")
+        try:
+            changed=plane.conn.execute(
+                "UPDATE port_reservations SET released=1 WHERE public_port=? AND client_id=? "
+                "AND service_id=? AND service_name=? AND released=0",
+                (source["port"],owner,sid,source["name"]))
+            if changed.rowcount!=1:
+                raise ValueError("original Port reservation changed")
+            changed=plane.conn.execute(
+                "UPDATE published_services SET service_type='tcp',publication_mode='fqdn',public_port=NULL,"
+                "public_hostname=?,publication_intent_json=?,enabled=0,row_version=row_version+1,updated_at=? "
+                "WHERE id=? AND client_id=? AND row_version=? AND released=0 AND publication_mode='port' "
+                "AND public_port=? AND enabled=1",
+                (candidate["hostname"],json.dumps(intent,sort_keys=True,separators=(",",":")),
+                    utc_now_iso(),sid,owner,source["generation"],source["port"]))
+            if changed.rowcount!=1:
+                raise ValueError("original publication changed")
+            changed=plane.conn.execute(
+                "UPDATE remote_service_meta SET status='DEGRADED',pending_allocation=1,runtime_verified=0,"
+                "reason='Shared web ingress not qualified.' WHERE service_id=? AND delete_pending=0",
+                (sid,))
+            if changed.rowcount!=1:
+                raise ValueError("original Remote Service metadata changed")
+            for prefix in (_PORT_WEB_MIGRATION_PREFIX,_PORT_WEB_CUTOVER_PREFIX,
+                           _PORT_WEB_RETIRE_PREFIX,_PORT_WEB_EXECUTION_PREFIX):
+                if plane.conn.execute("DELETE FROM system_meta WHERE key=?",(prefix+sid,)).rowcount!=1:
+                    raise ValueError("original migration transaction changed")
+            successor=plan_pending_web_ingress(plane)
+            projected_row=plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone()
+        finally:
+            plane.conn.execute("ROLLBACK TO SAVEPOINT port_finalization_preview")
+            plane.conn.execute("RELEASE SAVEPOINT port_finalization_preview")
+        # A real configuration mutation advances the canonical revision once.
+        successor["revision"]=prior["revision"]+1
+        successor["digest"]=_web_ingress_digest({k:v for k,v in successor.items() if k!="digest"})
+        before={r["id"]:r for r in prior["routes"]}
+        after={r["id"]:r for r in successor["routes"]}
+        if set(before)!=set(after) or sid not in before or any(before[k]!=after[k] for k in before if k!=sid):
+            raise ValueError("Port finalization changed unrelated route authority")
+        old,new=before[sid],after[sid]
+        expected={k:v for k,v in old.items() if k!="migration_digest"}
+        expected["generation"]=source["generation"]+1
+        if new!=expected or new["state"]!="REVIEWED_INTENT":
+            raise ValueError("Port finalization changed the reviewed FQDN route")
+        # Only the original legacy SNI and its hostname reservation may disappear.
+        expected_topology=deepcopy(prior["topology"])
+        old_host=normalize_stored_public_hostname(source["hostname"]) if source["hostname"] else None
+        old_frontend=expected_topology.get("existing_frontend",{})
+        legacy=old_frontend.get("legacy_sni",{})
+        if old_host in legacy:
+            if legacy[old_host]!=source["port"]:
+                raise ValueError("old SNI is not the reviewed source")
+            del legacy[old_host]
+        actual_hosts=set(successor["topology"]["reserved_authorities"])
+        prior_hosts=set(expected_topology["reserved_authorities"])
+        if actual_hosts-prior_hosts or prior_hosts-actual_hosts not in (set(),{old_host}):
+            raise ValueError("Port finalization changed unrelated reserved authorities")
+        expected_topology["reserved_authorities"]=sorted(actual_hosts)
+        if successor["topology"]!=expected_topology:
+            raise ValueError("Port finalization changed unrelated frontend topology")
+        projected_bindings=deepcopy(bindings)
+        projected_bindings[sid]["generation"]=new["generation"]
+        validate_web_ingress_relay_bindings(successor,projected_bindings)
+        result={"version":1,"state":"REVIEW_ONLY","activation":"NOT_ACTIVE","publication_id":sid,
+                "cutover_digest":cutover["digest"],"absence_digest":observation["digest"],
+                "prior_plan":prior,"successor_plan":successor,"cohort":cohort,
+                "prior_bindings":bindings,"successor_bindings":projected_bindings,
+                "prior_publication_digest":_web_ingress_digest(dict(source_row)),
+                "successor_publication":{k:projected_row[k] for k in ("id","client_id","name",
+                    "row_version","publication_mode","public_port","public_hostname","publication_intent_json",
+                    "service_type","target_host","target_port","target_mode","enabled","released")},
+                "release_candidate":{"owner_id":owner,"name":source["name"],"port":source["port"],
+                                     "publication_id":sid,"registry_digest":source["registry_digest"]}}
+        result["digest"]=_web_ingress_digest(result)
+        return result
+    finally:
+        plane._rollback_open_transaction()
+
+
 def _review_port_web_cutover_locked(plane,publication_id):
     """Exact durable candidate identity, NOT a live Scheduler receipt."""
     import drlink_mcp_tls as tls
@@ -9184,7 +9813,11 @@ def main(argv=None):
     parser.add_argument('--installed-relay-selection', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--create-source-account', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--service-routes-root', default='')
+    parser.add_argument('--record-main-frps-prestart', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.record_main_frps_prestart:
+        record_main_frps_prestart()
+        return
     if args.installed_relay_selection or args.prepare_selected_installed_source_topology:
         if (args.create_source_account or args.provision_installed_source_topology
                 or args.recover_installed_web_before_start):
