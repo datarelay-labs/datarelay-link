@@ -705,6 +705,11 @@ def assert_port_web_migration_release_unfenced(plane, *, owner_id, publication_i
         raise ControlPlaneError("Port migration release requires an owned transaction")
     try:
         records=_port_web_migrations(plane)
+        for sid,hold in _port_rollback_holds(plane).items():
+            intent=hold["request"]["intent"]
+            if (intent["owner_id"]==owner_id and (publication_id is None or sid==publication_id)
+                    and (name is None or intent["name"].casefold()==name.casefold())):
+                raise ControlPlaneError("Port rollback quarantine retained; ordinary endpoint release denied")
         for sid,hold in _port_finalization_holds(plane).items():
             if (hold["owner_id"]==owner_id and (publication_id is None or sid==publication_id)
                     and (name is None or hold["name"].casefold()==name.casefold())):
@@ -871,6 +876,8 @@ def main_frps_registration_allowed(plane,content):
         if any(name in h["target"]["names"] for h in retired.values()):
             return False
         targets.extend(h["target"] for h in retired.values() if h["state"]!="RELEASED")
+        targets.extend({"names":[h["request"]["intent"]["candidate_proxy_name"]],
+            "port":h["request"]["intent"]["candidate_port"]} for h in _port_rollback_holds(plane).values())
         for target in targets:
             if (name in target["names"] or port==target["port"]
                     or kind in ("tcp","udp") and port==0):
@@ -1371,6 +1378,8 @@ def _review_port_web_finalization_locked(plane,sid,*,require_live_cutover):
     from frp_server_config import load_config
     if not plane.conn.in_transaction:
         raise ValueError("Port finalization requires an owned policy transaction")
+    if _port_rollback_holds(plane):
+        raise ValueError("Port rollback quarantine prevents competing finalization")
     cutover=_port_web_cutover(plane,sid)
     preparation=_port_web_migrations(plane).get(sid)
     execution=_port_web_execution(plane,sid)
@@ -1595,7 +1604,7 @@ def _port_finalization_records(plane):
 
 
 # Installed payload capability for the existing verified-update/restore gates.
-PORT_TRANSITION_RESTORE_FLOOR = 4
+PORT_TRANSITION_RESTORE_FLOOR = 5
 
 
 def has_port_transition_state(conn):
@@ -3204,9 +3213,7 @@ def port_release_delivery(plane,auth,requested,*,rebind_epoch=None):
                     (sid,auth.machine_id)).fetchone()
                 if (row is None or row["name"]!=hold["name"] or row["public_port"] is not None
                         or int(row["row_version"])<hold["generation"] or row["enabled"]!=0
-                        or plane.conn.execute("SELECT 1 FROM port_reservations WHERE released=0 "
-                            "AND (service_id=? OR (client_id=? AND service_name=? COLLATE NOCASE)) LIMIT 1",
-                            (sid,hold["owner_id"],hold["name"])).fetchone()):
+                        or _pending_fqdn_port_claim_conflicts(plane,sid,hold["owner_id"],hold["name"])):
                     continue
                 pub={"id":sid,"name":row["name"],"generation":int(row["row_version"]),
                     "public_hostname":row["public_hostname"],"public_port":None,"publication_mode":"fqdn",
@@ -3430,6 +3437,16 @@ def review_port_web_rollback(plane,owner_id,name,*,candidate_port=None):
             plane._rollback_open_transaction()
 
 
+def _port_rollback_source_row(plane,owner_id,name):
+    row=plane.conn.execute("SELECT p.*,m.destination_name,m.destination_client_id,"
+        "m.service_object_id,m.pool_class,m.pending_allocation,m.delete_pending,"
+        "o.name AS object_name FROM published_services p "
+        "JOIN remote_service_meta m ON m.service_id=p.id JOIN service_objects o ON o.id=m.service_object_id "
+        "WHERE p.client_id=? AND p.name=? COLLATE NOCASE AND p.released=0",
+        (owner_id,name)).fetchone()
+    return row
+
+
 def _review_port_web_rollback_locked(plane,owner_id,name,*,candidate_port,cfg,state):
     """Existing lifecycle + registry lock and caller-owned SQLite snapshot."""
     from frp_infrastructure_ports import (service_port_range,protected_listen_ports,
@@ -3439,12 +3456,9 @@ def _review_port_web_rollback_locked(plane,owner_id,name,*,candidate_port,cfg,st
     from drlink_upgrade_reconcile import resolve_authoritative_remote_target
     if not plane.conn.in_transaction:
         raise ValueError("Port rollback requires owned transaction")
-    row=plane.conn.execute("SELECT p.*,m.destination_name,m.destination_client_id,"
-        "m.service_object_id,m.pool_class,m.pending_allocation,m.delete_pending,"
-        "o.name AS object_name FROM published_services p "
-        "JOIN remote_service_meta m ON m.service_id=p.id JOIN service_objects o ON o.id=m.service_object_id "
-        "WHERE p.client_id=? AND p.name=? COLLATE NOCASE AND p.released=0",
-        (owner_id,name)).fetchone()
+    if _port_rollback_holds(plane):
+        raise ValueError("Port rollback quarantine requires exact recovery")
+    row=_port_rollback_source_row(plane,owner_id,name)
     if row is None or row["delete_pending"] or row["pool_class"]!="normal":
         raise ValueError("exact current Port rollback publication unavailable")
     sid=row["id"]
@@ -3739,6 +3753,8 @@ def request_port_web_rollback(plane,owner_id,name,digest,*,candidate_port=None):
     """Retain a bounded, explicitly reviewed intent; never an execution grant."""
     import time,secrets
     def writer(cfg,state):
+        if _port_rollback_holds(plane):
+            raise ValueError("Port rollback quarantine requires exact recovery")
         review=_review_port_web_rollback_locked(plane,owner_id,name,candidate_port=candidate_port,
             cfg=cfg,state=state)
         if review["digest"]!=digest:
@@ -3767,6 +3783,8 @@ def request_port_web_rollback(plane,owner_id,name,digest,*,candidate_port=None):
 def cancel_port_web_rollback(plane,sid,digest):
     """Cancel only non-executable preparation; never touch old history/guards."""
     def writer(cfg,state):
+        if sid in _port_rollback_holds(plane):
+            raise ValueError("Port rollback reservation retained; ordinary cancellation denied")
         record=_port_rollback_record(plane,sid)
         if record is None or record["intent"]["digest"]!=digest:
             raise ValueError("Port rollback request changed")
@@ -3791,7 +3809,8 @@ def port_rollback_delivery(plane,auth,epoch,ack=None):
             record=_validate_port_rollback_record(json.loads(value,object_pairs_hook=_unique_json),
                 key[len(_PORT_WEB_ROLLBACK_PREFIX):])
             intent=record["intent"]
-            if (intent["owner_id"]!=auth.machine_id or intent["server_epoch"]!=epoch
+            if (intent["publication_id"] in _port_rollback_holds(plane)
+                    or intent["owner_id"]!=auth.machine_id or intent["server_epoch"]!=epoch
                     or record["review"]["enrollment_binding"]!=binding
                     or not intent["issued_at"]<=int(time.time())<intent["expires_at"]):
                 continue
@@ -3870,6 +3889,31 @@ def observe_port_rollback_candidate_absence(plane,record):
                 identity.close()
 
 
+def _validate_port_rollback_native_proof(record,proof,*,fresh=True):
+    import time
+    intent=record['intent']
+    sid=intent['publication_id']
+    target={"names":sorted(set(record["review"]["retired_names"])|{intent["candidate_proxy_name"]}),
+        "port":intent["candidate_port"]}
+    # Reuse the strict native receipt validator rather than accept arbitrary
+    # callback data. This is a read-only probe, not a persisted grant.
+    fields={"version","state","intent_digest","target_digest","boot_id","invocation","pid",
+        "process_start","config_sha256","binary_sha256","journal_identity","observed_at","digest"}
+    if (not isinstance(proof,dict) or set(proof)!=fields
+            or proof["state"]!="CANDIDATE_ABSENT_NOT_RESERVED"
+            or proof["intent_digest"]!=intent["digest"] or proof["target_digest"]!=_web_ingress_digest(target)
+            or proof["digest"]!=_web_ingress_digest({k:v for k,v in proof.items() if k!="digest"})):
+        raise ValueError("Port rollback native candidate proof changed")
+    compatible={**{k:proof[k] for k in fields-{"digest","state"}},
+        "state":"SERVER_ABSENCE_OBSERVED","publication_id":sid,
+        "agent_result_digest":intent["retirement_result_digest"]}
+    compatible["digest"]=_web_ingress_digest(compatible)
+    _validate_main_frps_absence(compatible,sid)
+    if fresh and not 0<=int(time.time())-proof["observed_at"]<=10:
+        raise ValueError("Port rollback native candidate proof expired")
+    return proof
+
+
 def review_port_rollback_readiness(plane,sid,*,native_current,native_observe=None):
     """Two exact CAS snapshots bracketing fresh native checks; never grants apply.
 
@@ -3900,24 +3944,7 @@ def review_port_rollback_readiness(plane,sid,*,native_current,native_observe=Non
     if native_current(record) is not True:
         raise ValueError("Port rollback native frontend authority unavailable")
     proof=observe(plane,record)
-    target={"names":sorted(set(record["review"]["retired_names"])|{intent["candidate_proxy_name"]}),
-        "port":intent["candidate_port"]}
-    # Reuse the strict native receipt validator rather than accept arbitrary
-    # callback data. This is a read-only probe, not a persisted grant.
-    fields={"version","state","intent_digest","target_digest","boot_id","invocation","pid",
-        "process_start","config_sha256","binary_sha256","journal_identity","observed_at","digest"}
-    if (not isinstance(proof,dict) or set(proof)!=fields
-            or proof["state"]!="CANDIDATE_ABSENT_NOT_RESERVED"
-            or proof["intent_digest"]!=intent["digest"] or proof["target_digest"]!=_web_ingress_digest(target)
-            or proof["digest"]!=_web_ingress_digest({k:v for k,v in proof.items() if k!="digest"})):
-        raise ValueError("Port rollback native candidate proof changed")
-    compatible={**{k:proof[k] for k in fields-{"digest","state"}},
-        "state":"SERVER_ABSENCE_OBSERVED","publication_id":sid,
-        "agent_result_digest":intent["retirement_result_digest"]}
-    compatible["digest"]=_web_ingress_digest(compatible)
-    _validate_main_frps_absence(compatible,sid)
-    if not 0<=int(time.time())-proof["observed_at"]<=10:
-        raise ValueError("Port rollback native candidate proof expired")
+    _validate_port_rollback_native_proof(record,proof)
     def final(cfg,state):
         if (read(cfg,state)!=record or native_current(record) is not True
                 or not 0<=int(time.time())-proof["observed_at"]<=10):
@@ -3925,6 +3952,479 @@ def review_port_rollback_readiness(plane,sid,*,native_current,native_observe=Non
         return {"state":"CANDIDATE_OBSERVED_NOT_ACTIVE","activation":"NOT_ACTIVE",
             "intent_digest":intent["digest"],"observation_digest":proof["digest"]}
     return _port_rollback_snapshot(plane,final)
+
+
+_PORT_WEB_ROLLBACK_HOLD_PREFIX="port_web_rollback_hold:"
+
+
+def _validate_port_rollback_hold(hold,sid):
+    fields={"version","state","request","claim","registry_before","proof","digest"}
+    if isinstance(hold,dict) and hold.get("state")=="ABORTING":
+        fields.add("abort_proof")
+    if (not isinstance(hold,dict) or set(hold)!=fields
+            or type(hold["version"]) is not int or hold["version"]!=1
+            or hold["state"] not in ("PREPARED","RESERVED","ABORTING")
+            or hold["digest"]!=_web_ingress_digest({k:v for k,v in hold.items() if k!="digest"})):
+        raise ValueError("invalid Port rollback reservation")
+    record=_validate_port_rollback_record(hold["request"],sid)
+    intent=record["intent"]
+    if (record["ack"] is None or record["ack"]["local_state"] not in ("PORT_ARMED","FQDN_ADOPTED")
+            or intent["retirement_result_digest"] is None):
+        raise ValueError("Port rollback reservation lacks Agent retirement proof")
+    _validate_port_rollback_native_proof(record,hold["proof"],fresh=False)
+    if (not intent["issued_at"]<=hold["proof"]["observed_at"]<intent["expires_at"]
+            or hold["proof"]["observed_at"]<record["ack"]["observed_at"]
+            or (intent["phase"]=="LEGACY_FENCED" and
+                hold["proof"]["observed_at"]<record["review"]["retirement"]["grant_expires_at"])):
+        raise ValueError("Port rollback reservation historical observation changed")
+    if hold["state"]=="ABORTING":
+        _validate_port_rollback_native_proof(record,hold["abort_proof"],fresh=False)
+        if hold["abort_proof"]["observed_at"]<hold["proof"]["observed_at"]:
+            raise ValueError("Port rollback abort observation predates reservation")
+    claim=hold["claim"]
+    if (not isinstance(claim,dict) or set(claim)!={"public_port","client_id","service_id",
+            "service_name","released","created_at"}
+            or type(claim["public_port"]) is not int or type(claim["released"]) is not int
+            or (claim["public_port"],claim["client_id"],claim["service_id"],claim["service_name"],claim["released"])!=(
+                intent["candidate_port"],intent["owner_id"],sid,intent["name"],0)
+            or not isinstance(claim["created_at"],str) or not claim["created_at"]):
+        raise ValueError("invalid Port rollback SQLite reservation")
+    before=hold["registry_before"]
+    if not isinstance(before,dict) or set(before)!={"state","service_digest","reserved_count"}:
+        raise ValueError("invalid Port rollback registry predecessor")
+    if intent["phase"]=="RELEASED":
+        if before!={"state":"ABSENT","service_digest":None,"reserved_count":0}:
+            raise ValueError("released Port rollback requires fresh reservation")
+    elif (before["state"]!="RETAINED" or not isinstance(before["service_digest"],str)
+            or not re.fullmatch(r"[0-9a-f]{64}",before["service_digest"])
+            or type(before["reserved_count"]) is not int or before["reserved_count"] not in (0,1)):
+        raise ValueError("fenced Port rollback requires original registry reservation")
+    return hold
+
+
+def _port_rollback_holds(plane):
+    result={}
+    ports=set()
+    names=set()
+    for key,value in plane.conn.execute("SELECT key,value FROM system_meta WHERE key GLOB ?",
+            (_PORT_WEB_ROLLBACK_HOLD_PREFIX+"*",)):
+        sid=key[len(_PORT_WEB_ROLLBACK_HOLD_PREFIX):]
+        hold=_validate_port_rollback_hold(json.loads(value,object_pairs_hook=_unique_json),sid)
+        intent=hold["request"]["intent"]
+        if (sid in result or intent["candidate_port"] in ports or intent["candidate_proxy_name"] in names
+                or _port_rollback_record(plane,sid)!=hold["request"]):
+            raise ValueError("ambiguous Port rollback reservation")
+        result[sid]=hold
+        ports.add(intent["candidate_port"])
+        names.add(intent["candidate_proxy_name"])
+    return result
+
+
+def _pending_fqdn_port_claim_conflicts(plane,sid,owner,name):
+    """Serving/read-only exception for the exact reserve-only rollback claim.
+
+    A held number is not a legacy publication. Preserve the existing FQDN
+    plan while the reservation transaction is pending, including ABORTING.
+    Any extra, foreign or unreceipted SQL claim still invalidates the route.
+    Mutation, restore and ordinary cancellation keep their strict guards.
+    """
+    rows=plane.conn.execute("SELECT * FROM port_reservations WHERE released=0 AND "
+        "(service_id=? OR (client_id=? AND service_name=? COLLATE NOCASE))",
+        (sid,owner,name)).fetchall()
+    if not rows:
+        return False
+    if len(rows)!=1:
+        return True
+    hold=_port_rollback_holds(plane).get(sid)
+    if hold is None:
+        return True
+    intent=hold["request"]["intent"]
+    old=_port_finalization_records(plane).get(sid)
+    return not (intent["phase"]=="RELEASED" and intent["owner_id"]==owner
+        and intent["name"]==name and dict(rows[0])==hold["claim"]
+        and old is not None and old["state"]=="RELEASED" and old["digest"]==intent["release_digest"])
+
+
+def port_rollback_quarantined_ports(plane):
+    return {h["claim"]["public_port"] for h in _port_rollback_holds(plane).values()}
+
+
+def read_port_rollback_holds(root):
+    import sqlite3
+    from contextlib import closing
+    from types import SimpleNamespace
+    from drlink_control_db import db_path
+    path=db_path(root)
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return {}
+    with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True,timeout=2)) as conn:
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='system_meta'").fetchone() is None:
+            raise ValueError("Port rollback reservation inventory unavailable")
+        return _port_rollback_holds(SimpleNamespace(conn=conn))
+
+
+def _port_rollback_registry_projection(record,state):
+    """Exact numeric and name projection. No candidate service is admitted."""
+    from frp_infrastructure_ports import coerce_port
+    from drlink_runtime_policy import expected_proxy_name
+    from drlink_v24_runtime import remote_service_proxy_id
+    intent=record["intent"]
+    owner,sid,port=intent["owner_id"],intent["publication_id"],intent["candidate_port"]
+    if not isinstance(state,dict) or not isinstance(state.get("clients"),dict):
+        raise ValueError("Port rollback registry inventory unavailable")
+    if _relay_management_identity(state["clients"].get(owner))!=record["review"]["enrollment_binding"]:
+        raise ValueError("Port rollback registry enrollment changed")
+    matches=[]
+    count=0
+    reserved=state.get("reserved",[])
+    if not isinstance(reserved,list):
+        raise ValueError("invalid Port rollback registry reserved list")
+    for value in reserved:
+        parsed=coerce_port(value)
+        if parsed is None:
+            raise ValueError("invalid Port rollback registry reservation")
+        count+=int(parsed==port)
+    if count>1:
+        raise ValueError("ambiguous Port rollback registry reservation")
+    for mid,client in state["clients"].items():
+        if not isinstance(client,dict) or not isinstance(client.get("services"),dict):
+            raise ValueError("invalid Port rollback registry service inventory")
+        for key,service in client["services"].items():
+            if not isinstance(key,str) or not isinstance(service,dict):
+                raise ValueError("invalid Port rollback registry service record")
+            name=expected_proxy_name(client.get("hostname") or "",mid,key)
+            if (name==intent["candidate_proxy_name"] or
+                    (mid==owner and key.casefold()==intent["candidate_proxy_id"])):
+                raise ValueError("Port rollback candidate proxy cannot be registered before apply")
+            if coerce_port(service.get("remote_port"))==port:
+                matches.append((mid,key,service))
+    if intent["phase"]=="RELEASED":
+        if matches:
+            raise ValueError("Port rollback candidate already owned by a registry service")
+        return {"state":"HELD" if count else "ABSENT","service_digest":None,"reserved_count":count}
+    if len(matches)!=1 or matches[0][:2]!=(owner,remote_service_proxy_id(intent["name"])):
+        raise ValueError("Port rollback original registry ownership changed")
+    return {"state":"RETAINED","service_digest":_web_ingress_digest(matches[0][2]),"reserved_count":count}
+
+
+def _port_rollback_registry_successor(hold,state):
+    from copy import deepcopy
+    current=_port_rollback_registry_projection(hold["request"],state)
+    if hold["request"]["intent"]["phase"]=="LEGACY_FENCED":
+        if current!=hold["registry_before"]:
+            raise ValueError("Port rollback retained registry endpoint changed")
+        return deepcopy(state)
+    result=deepcopy(state)
+    reserved={"state":"HELD","service_digest":None,"reserved_count":1}
+    if current not in (hold["registry_before"],reserved):
+        raise ValueError("Port rollback registry reservation changed")
+    if hold["state"]=="ABORTING":
+        if current==reserved:
+            from frp_infrastructure_ports import coerce_port
+            result["reserved"]=[p for p in result["reserved"] if coerce_port(p)!=hold["claim"]["public_port"]]
+    elif current==hold["registry_before"]:
+        result.setdefault("reserved",[]).append(hold["claim"]["public_port"])
+    return result
+
+
+def assert_port_rollback_registry_preserved(root,state,*,previous=None):
+    """Ordinary allocator writes preserve the exact half already committed."""
+    for hold in read_port_rollback_holds(root).values():
+        projection=_port_rollback_registry_projection(hold["request"],state)
+        if hold["state"] in ("PREPARED","ABORTING"):
+            allowed=[hold["registry_before"]]
+            if hold["request"]["intent"]["phase"]=="RELEASED":
+                allowed.append({"state":"HELD","service_digest":None,"reserved_count":1})
+            if (projection not in allowed or previous is None
+                    or projection!=_port_rollback_registry_projection(hold["request"],previous)):
+                raise ValueError("Port rollback registry reservation must be preserved")
+        else:
+            expected=hold["registry_before"] if hold["request"]["intent"]["phase"]=="LEGACY_FENCED" else {
+                "state":"HELD","service_digest":None,"reserved_count":1}
+            if projection!=expected:
+                raise ValueError("Port rollback registry reservation must be preserved")
+
+
+def _assert_port_rollback_hold_sqlite(plane,hold,*,release_only=False):
+    record=hold["request"]
+    intent=record["intent"]
+    sid=intent["publication_id"]
+    row=_port_rollback_source_row(plane,intent["owner_id"],intent["name"])
+    if (row is None or row["id"]!=sid
+            or plane.conn.execute("SELECT epoch FROM server_epoch WHERE id=1").fetchone()[0]!=intent["server_epoch"]
+            or (not release_only and (_web_ingress_digest(dict(row))!=record["review"]["source_digest"]
+                or plane.current_revision()!=record["review"]["revision"]))):
+        raise ValueError("Port rollback held source or generation changed")
+    claim=plane.conn.execute("SELECT * FROM port_reservations WHERE public_port=?",
+        (intent["candidate_port"],)).fetchone()
+    if claim is None or dict(claim)!=hold["claim"]:
+        raise ValueError("Port rollback SQLite reservation changed")
+    from drlink_upgrade_reconcile import resolve_authoritative_remote_target
+    from drlink_mgmt_sync import pending_web_service_review,pending_web_destination_review
+    if not release_only:
+        target=resolve_authoritative_remote_target(plane,destination=row["destination_name"],
+            owner_client_id=intent["owner_id"],service_name=row["object_name"])
+        selector={"service":pending_web_service_review(target["service_object"]),
+            "destination":pending_web_destination_review(plane,intent["owner_id"],row["destination_name"],resolved=target)}
+        if selector!=record["review"]["selector"]:
+            raise ValueError("Port rollback held selector changed")
+    if intent["phase"]=="LEGACY_FENCED":
+        prep=_port_web_migrations(plane).get(sid)
+        cut=_port_web_cutover(plane,sid)
+        execution=_port_web_execution(plane,sid)
+        if (row["publication_mode"]!="port" or row["public_port"]!=intent["original_port"]
+                or prep is None or cut is None or execution is None or
+                {"preparation_digest":prep["digest"],"cutover_digest":cut["digest"],
+                 "execution_digest":_web_ingress_digest(execution)}!=record["review"]["history"]):
+            raise ValueError("Port rollback fenced history changed")
+    else:
+        old=_port_finalization_records(plane).get(sid)
+        if (row["publication_mode"]!="fqdn" or row["public_port"] is not None or row["enabled"]!=0
+                or old is None or old["state"]!="RELEASED" or old["digest"]!=intent["release_digest"]):
+            raise ValueError("Port rollback RELEASED history changed")
+        if plane.conn.execute("SELECT 1 FROM published_services WHERE public_port=? AND released=0",
+                (intent["candidate_port"],)).fetchone():
+            raise ValueError("Port rollback candidate publication conflict")
+
+
+def _store_port_rollback_hold(plane,hold):
+    sid=hold["request"]["intent"]["publication_id"]
+    _validate_port_rollback_hold(hold,sid)
+    plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (_PORT_WEB_ROLLBACK_HOLD_PREFIX+sid,json.dumps(hold,sort_keys=True,separators=(",",":"))))
+
+
+def _prepare_port_rollback_reservation(plane,record,cfg,state,proof):
+    """Atomic numeric claim + durable quarantine before any registry effect."""
+    import time
+    from drlink_control_db import utc_now_iso
+    intent=record["intent"]
+    sid=intent["publication_id"]
+    if not plane.conn.in_transaction or _port_rollback_holds(plane) or _port_finalization_holds(plane):
+        raise ValueError("Port rollback requires independent settled reservation transaction")
+    if _port_rollback_record(plane,sid)!=record:
+        raise ValueError("Port rollback retained request changed")
+    _assert_port_rollback_current(plane,record,cfg,state,int(time.time()))
+    _validate_port_rollback_native_proof(record,proof)
+    before=_port_rollback_registry_projection(record,state)
+    if intent["phase"]=="RELEASED":
+        if before["state"]!="ABSENT":
+            raise ValueError("Port rollback candidate registry reservation unavailable")
+        port=intent["candidate_port"]
+        changed=plane.conn.execute("INSERT INTO port_reservations(public_port,client_id,service_id,service_name,released,created_at) "
+            "VALUES(?,?,?,?,0,?) ON CONFLICT(public_port) DO UPDATE SET client_id=excluded.client_id,"
+            "service_id=excluded.service_id,service_name=excluded.service_name,released=0,created_at=excluded.created_at "
+            "WHERE port_reservations.released=1",(port,intent["owner_id"],sid,intent["name"],utc_now_iso()))
+        if changed.rowcount!=1:
+            raise ValueError("Port rollback candidate SQLite reservation unavailable")
+    claim=plane.conn.execute("SELECT * FROM port_reservations WHERE public_port=?",
+        (intent["candidate_port"],)).fetchone()
+    if claim is None:
+        raise ValueError("Port rollback original SQLite reservation unavailable")
+    hold={"version":1,"state":"PREPARED","request":record,"claim":dict(claim),
+        "registry_before":before,"proof":proof}
+    hold["digest"]=_web_ingress_digest(hold)
+    _store_port_rollback_hold(plane,hold)
+    _assert_port_rollback_hold_sqlite(plane,hold)
+    return hold
+
+
+def _commit_port_rollback_reservation(plane,hold,state):
+    if not plane.conn.in_transaction:
+        raise ValueError("Port rollback reservation commit requires owned transaction")
+    sid=hold["request"]["intent"]["publication_id"]
+    if _port_rollback_holds(plane).get(sid)!=hold:
+        raise ValueError("Port rollback reservation changed before commit")
+    _assert_port_rollback_hold_sqlite(plane,hold)
+    if hold["state"]=="ABORTING" or _port_rollback_registry_successor(hold,state)!=state:
+        raise ValueError("Port rollback registry reservation not durable")
+    if hold["state"]=="RESERVED":
+        return hold
+    result={**hold,"state":"RESERVED"}
+    result["digest"]=_web_ingress_digest({k:v for k,v in result.items() if k!="digest"})
+    _store_port_rollback_hold(plane,result)
+    return result
+
+
+def _prepare_port_rollback_abort(plane,hold,proof):
+    """Mark an exact non-executable hold for withdrawal before registry writes."""
+    sid=hold["request"]["intent"]["publication_id"]
+    if not plane.conn.in_transaction or _port_rollback_holds(plane).get(sid)!=hold:
+        raise ValueError("Port rollback abort reservation changed")
+    _assert_port_rollback_hold_sqlite(plane,hold,release_only=True)
+    _validate_port_rollback_native_proof(hold["request"],proof)
+    if hold["state"]=="ABORTING":
+        return hold
+    result={**hold,"state":"ABORTING","abort_proof":proof}
+    result["digest"]=_web_ingress_digest({k:v for k,v in result.items() if k!="digest"})
+    _store_port_rollback_hold(plane,result)
+    return result
+
+
+def _commit_port_rollback_abort(plane,hold,state):
+    """Clear only the reserve-only transaction; never clear retirement history."""
+    intent=hold["request"]["intent"]
+    sid=intent["publication_id"]
+    if (not plane.conn.in_transaction or hold["state"]!="ABORTING"
+            or _port_rollback_holds(plane).get(sid)!=hold
+            or _port_rollback_registry_successor(hold,state)!=state):
+        raise ValueError("Port rollback abort registry or reservation changed")
+    _assert_port_rollback_hold_sqlite(plane,hold,release_only=True)
+    if intent["phase"]=="RELEASED":
+        if plane.conn.execute("UPDATE port_reservations SET released=1 WHERE public_port=? "
+                "AND client_id=? AND service_id=? AND service_name=? AND released=0",
+                (intent["candidate_port"],intent["owner_id"],sid,intent["name"])).rowcount!=1:
+            raise ValueError("Port rollback abort SQLite reservation changed")
+    for prefix in (_PORT_WEB_ROLLBACK_HOLD_PREFIX,_PORT_WEB_ROLLBACK_PREFIX):
+        if plane.conn.execute("DELETE FROM system_meta WHERE key=?",(prefix+sid,)).rowcount!=1:
+            raise ValueError("Port rollback abort request changed")
+    return {"state":"ABORTED","activation":"NOT_ACTIVE","publication_id":sid,
+        "intent_digest":intent["digest"]}
+
+
+class NativePortRollbackReservation:
+    """Installed owner of non-executable compensation reservation/recovery.
+
+    No candidate service projection or grant is created. A PREPARED hold
+    survives every registry/mirror failure, expiry and restart. Recovery
+    re-observes native absence, never treats a historical receipt as proof.
+    """
+    def __init__(self,plane,allocator,generation,*,current):
+        import drlink_mcp_tls as tls
+        if (type(generation) is not tls.NativeInstalledRelayFrontendGeneration
+                or generation.base!=Path("/") or Path(plane.root or "/").resolve()!=Path("/")
+                or not callable(current)):
+            raise ValueError("Port rollback requires installed native reservation owner")
+        tls._installed_control_transaction_owner(generation.base,generation.reload_exact,generation.verify_exact)
+        self.plane,self.allocator,self.generation,self.current=plane,allocator,generation,current
+
+    def assert_current(self,hold):
+        from frp_server_config import load_config
+        plane=self.plane
+        sid=hold["request"]["intent"]["publication_id"]
+        if (_port_rollback_holds(plane).get(sid)!=hold
+                or (hold["state"]!="ABORTING" and
+                    _web_ingress_digest(load_config(self.generation.base/"etc/drlink/config.json"))!=
+                    hold["request"]["review"]["config_digest"])
+                or self.current(hold["request"]) is not True):
+            raise ValueError("Port rollback native reservation authority changed")
+        cfg=load_config(self.generation.base/"etc/drlink/config.json")
+        if Path(self.allocator.registry_file).resolve()!=_port_web_migration_registry(plane,cfg).resolve():
+            raise ValueError("Port rollback allocator registry identity changed")
+        _assert_port_rollback_hold_sqlite(plane,hold,release_only=hold["state"]=="ABORTING")
+
+    def run(self,sid,digest):
+        import time
+        from frp_control_locks import acquire_lifecycle_lock
+        from frp_server_config import load_config
+        plane=self.plane
+        if plane.conn.in_transaction:
+            raise ValueError("Port rollback reservation requires independent transaction")
+        path=self.generation.base/"etc/drlink/config.json"
+        with acquire_lifecycle_lock(self.generation.base,timeout=30),self.allocator.remote_service_transaction():
+            cfg=load_config(path)
+            registry=_port_web_migration_registry(plane,cfg)
+            if (Path(self.allocator.registry_file).resolve()!=registry.resolve()
+                    or registry.is_symlink() or not registry.is_file()):
+                raise ValueError("Port rollback allocator registry identity changed")
+            state=self.allocator.load_registry()
+            if _read_port_web_migration_registry(registry)!=state:
+                raise ValueError("Port rollback canonical registry changed")
+            hold=_port_rollback_holds(plane).get(sid)
+            record=_port_rollback_record(plane,sid)
+            if record is None or record["intent"]["digest"]!=digest:
+                raise ValueError("Port rollback reservation request changed")
+            if hold is not None and hold["state"]=="ABORTING":
+                raise ValueError("Port rollback abort is retained; reservation cannot resume")
+            if self.current(record) is not True:
+                raise ValueError("Port rollback native reservation owner unavailable")
+            if hold is None:
+                if (record["ack"] is None or record["ack"]["local_state"]=="PORT_NOT_ARMED"
+                        or record["intent"]["retirement_result_digest"] is None
+                        or (record["intent"]["phase"]=="LEGACY_FENCED"
+                            and int(time.time())<record["review"]["retirement"]["grant_expires_at"])):
+                    raise ValueError("Port rollback Agent retirement or prior grant drain pending")
+                # Before creating a durable claim, the existing registry and
+                # legacy mirror must both show the original exact projection.
+                before=_port_rollback_registry_projection(record,state)
+                mirror=registry.resolve().parent.parent/"registry.json"
+                if mirror!=registry.resolve() and os.path.lexists(mirror):
+                    if mirror.is_symlink() or not mirror.is_file() or _port_rollback_registry_projection(
+                            record,_read_port_web_migration_registry(mirror))!=before:
+                        raise ValueError("Port rollback legacy registry predecessor changed")
+                if registry.is_symlink() or not registry.is_file():
+                    raise ValueError("Port rollback live registry unavailable")
+                proof=observe_port_rollback_candidate_absence(plane,record)
+                def prepare():
+                    if (load_config(path)!=cfg or self.allocator.load_registry()!=state
+                            or self.current(record) is not True):
+                        raise ValueError("Port rollback authority changed before claim")
+                    return _prepare_port_rollback_reservation(plane,record,cfg,state,proof)
+                hold=plane.operate("prepare Port rollback reservation","Retain numeric candidate quarantine",prepare)
+            return self._reconcile_registry(hold)
+
+    def abort(self,sid,digest):
+        """Explicit withdrawal only; expiry alone never releases a claim."""
+        from frp_control_locks import acquire_lifecycle_lock
+        from frp_server_config import load_config
+        plane=self.plane
+        if plane.conn.in_transaction:
+            raise ValueError("Port rollback abort requires independent transaction")
+        with acquire_lifecycle_lock(self.generation.base,timeout=30),self.allocator.remote_service_transaction():
+            cfg=load_config(self.generation.base/"etc/drlink/config.json")
+            registry=_port_web_migration_registry(plane,cfg)
+            if (Path(self.allocator.registry_file).resolve()!=registry.resolve()
+                    or registry.is_symlink() or not registry.is_file()):
+                raise ValueError("Port rollback abort registry identity changed")
+            hold=_port_rollback_holds(plane).get(sid)
+            if hold is None or hold["request"]["intent"]["digest"]!=digest:
+                raise ValueError("Port rollback abort request changed")
+            record=hold["request"]
+            if self.current(record) is not True:
+                raise ValueError("Port rollback native abort owner unavailable")
+            # Unrelated revision/selector drift may invalidate compensation but
+            # does not authorize retaining an unused numeric claim forever.
+            # Historical identity, actual claim and native absence stay exact.
+            _assert_port_rollback_hold_sqlite(plane,hold,release_only=True)
+            state=self.allocator.load_registry()
+            _port_rollback_registry_successor(hold,state)
+            proof=observe_port_rollback_candidate_absence(plane,record)
+            def prepare():
+                if self.current(record) is not True or self.allocator.load_registry()!=state:
+                    raise ValueError("Port rollback abort authority changed")
+                return _prepare_port_rollback_abort(plane,hold,proof)
+            hold=plane.operate("prepare Port rollback abort","Retain quarantine through explicit withdrawal",prepare)
+            return self._reconcile_registry(hold)
+
+    def _reconcile_registry(self,hold):
+        """Called under the same lifecycle and allocator transaction."""
+        plane=self.plane
+        record=hold["request"]
+        self.assert_current(hold)
+        proof=observe_port_rollback_candidate_absence(plane,record)
+        _validate_port_rollback_native_proof(record,proof)
+        self.assert_current(hold)
+        state=self.allocator.load_registry()
+        successor=_port_rollback_registry_successor(hold,state)
+        self.allocator.commit_port_rollback_registry(self,hold,state,successor)
+        self.assert_current(hold)
+        proof=observe_port_rollback_candidate_absence(plane,record)
+        _validate_port_rollback_native_proof(record,proof)
+        self.assert_current(hold)
+        def commit():
+            # The final durable transition revalidates current authority in
+            # its own SQLite transaction, not only at pre-write observation.
+            self.assert_current(hold)
+            _validate_port_rollback_native_proof(record,proof)
+            if self.allocator.load_registry()!=successor:
+                raise ValueError("Port rollback registry reservation readback changed")
+            return (_commit_port_rollback_abort(plane,hold,successor) if hold["state"]=="ABORTING"
+                    else _commit_port_rollback_reservation(plane,hold,successor))
+        if hold["state"]=="ABORTING":
+            return plane.operate("commit Port rollback abort","Withdraw only reserve-only transaction",commit)
+        return plane.operate("commit Port rollback reservation","Retain non-executable exact reservation",commit)
 
 
 def store_agent_port_rollback_observation(plane,intent,*,root=None,observed_epoch):
@@ -4116,10 +4616,7 @@ def plan_pending_web_ingress(plane, *, records=_UNREAD_WEB_INGRESS_CERTS):
                 else:
                     if row['public_port'] is not None or row['enabled'] or row['runtime_verified']:
                         raise ValueError('pending publication has unexpected runtime exposure')
-                    if plane.conn.execute(
-                            "SELECT 1 FROM port_reservations WHERE released=0 AND "
-                            "(service_id=? OR (client_id=? AND service_name=? COLLATE NOCASE))",
-                            (row['id'],row['client_id'],row['name'])).fetchone():
+                    if _pending_fqdn_port_claim_conflicts(plane,row['id'],row['client_id'],row['name']):
                         raise ValueError('pending publication has existing public port reservation')
                     if row['delete_pending'] or not row['pending_allocation'] or not row['service_name']:
                         raise ValueError('pending publication metadata is incomplete')
@@ -5572,7 +6069,7 @@ def web_relay_protected_ports(plane):
         configured=web_relay_port_pool(load_config(path))
     except FileNotFoundError:
         configured=set()
-    return configured|web_relay_leased_ports(plane)|port_finalization_quarantined_ports(plane)
+    return configured|web_relay_leased_ports(plane)|port_finalization_quarantined_ports(plane)|port_rollback_quarantined_ports(plane)
 
 
 def read_web_relay_port_inventory(root):
@@ -5669,6 +6166,8 @@ def assert_web_relay_quiescent(root,*,allow_legacy_unreadable=False):
             from types import SimpleNamespace
             if _port_finalization_holds(SimpleNamespace(conn=conn)):
                 raise ValueError("Port finalization quarantine requires explicit recovery before maintenance")
+            if _port_rollback_holds(SimpleNamespace(conn=conn)):
+                raise ValueError("Port rollback quarantine requires explicit recovery before maintenance")
             retained=conn.execute("SELECT 1 FROM system_meta WHERE key GLOB ? LIMIT 1",
                                   (_WEB_RELAY_LEASE_PREFIX+'*',)).fetchone()
     except sqlite3.Error as exc:

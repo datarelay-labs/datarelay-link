@@ -2197,7 +2197,164 @@ class HsiServiceHostnames(unittest.TestCase):
             for lid in list(supervisor._lanes):
                 supervisor.stop(lid)
 
-    def test_verified_public_web_lease_uses_existing_remote_policy(self,migration=False,cutover=False,finalization_commit=False,registry_release=False):
+    def _exercise_port_rollback_reservation(self,rb,proof,real,mod,registry):
+        """Actual SQLite and allocator mirror/live CAS, synthetic native proof."""
+        import time
+        import frp_frontend as f
+        from types import SimpleNamespace
+        from drlink_upgrade_reconcile import apply_upgrade_reconciliation
+        ri=rb["intent"];sid=ri["publication_id"];port=ri["candidate_port"]
+        before=real.load_registry()
+        before_plan=f.plan_pending_web_ingress(self.plane)
+        before_row=dict(self.plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone())
+        owner=object.__new__(f.NativePortRollbackReservation)
+        owner.plane=self.plane;owner.allocator=real
+        owner.generation=SimpleNamespace(base=Path(self.tmp))
+        owner.current=mock.Mock(return_value=True)
+        def fresh(*_):
+            receipt={**proof,"observed_at":int(time.time())}
+            receipt["digest"]=f._web_ingress_digest({k:v for k,v in receipt.items() if k!="digest"})
+            return receipt
+        with mock.patch.object(f,"observe_port_rollback_candidate_absence",side_effect=fresh):
+            with self.assertRaisesRegex(ValueError,"request changed"):
+                owner.run(sid,"0"*64)
+            self.assertEqual(f._port_rollback_holds(self.plane),{})
+            if ri["phase"]=="RELEASED":
+                # Failure after mirror write, before live write: durable
+                # SQLite hold must prevent any competing allocation.
+                mirror=registry.parent.parent/"registry.json"
+                actual=mod.atomic_write_json
+                def fail_live(path,value):
+                    if Path(path)==registry:
+                        raise OSError("injected live registry fault")
+                    return actual(path,value)
+                with mock.patch.object(mod,"atomic_write_json",side_effect=fail_live):
+                    with self.assertRaisesRegex(OSError,"injected live registry fault"):
+                        owner.run(sid,ri["digest"])
+                self.assertEqual(real.load_registry(),before)
+                self.assertIn(port,json.loads(mirror.read_text())["reserved"])
+            else:
+                with mock.patch.object(f,"_commit_port_rollback_reservation",side_effect=ValueError("injected commit fault")):
+                    with self.assertRaisesRegex(ValueError,"injected commit fault"):
+                        owner.run(sid,ri["digest"])
+            held=f._port_rollback_holds(self.plane)[sid]
+            self.assertEqual(held["state"],"PREPARED")
+            self.assertEqual(f.plan_pending_web_ingress(self.plane),before_plan)
+            self.assertEqual(f.read_port_rollback_holds(self.tmp),{sid:held})
+            self.assertIn(port,real.protected_ports())
+            self.assertIn(port,f.web_relay_protected_ports(self.plane))
+            with self.assertRaisesRegex(mod.RegistrySchemaError,"Exact endpoint restoration unavailable"):
+                real.reserve_remote_service_endpoint(OWNER_B,"rollback-conflict","normal",
+                    preserve_port=port,require_exact_port=True)
+            with self.assertRaisesRegex(ControlPlaneError,"private web relay lease"):
+                self.plane.set_published_service(OWNER_B,"rollback-conflict",public_port=port)
+            self.assertEqual(dict(self.plane.conn.execute("SELECT * FROM port_reservations WHERE public_port=?",(port,)).fetchone()),held["claim"])
+            self.assertFalse(f.main_frps_registration_allowed(self.plane,
+                {"proxy_name":"foreign","proxy_type":"tcp","remote_port":port}))
+            self.assertFalse(f.main_frps_registration_allowed(self.plane,
+                {"proxy_name":ri["candidate_proxy_name"],"proxy_type":"tcp","remote_port":port+2}))
+            with self.assertRaisesRegex(ValueError,"reservation retained"):
+                f.cancel_port_web_rollback(self.plane,sid,ri["digest"])
+            with self.assertRaisesRegex(ControlPlaneError,"rollback quarantine"):
+                apply_upgrade_reconciliation(self.plane,before)
+            with self.assertRaisesRegex(ValueError,"rollback quarantine"):
+                f.assert_web_relay_quiescent(self.tmp)
+            # Generic registry writes may preserve an observed half, not
+            # manufacture the successor or remove its retained claim.
+            with real.remote_service_transaction():
+                if ri["phase"]=="RELEASED":
+                    with self.assertRaisesRegex(mod.RegistrySchemaError,"must be preserved"):
+                        real.save_registry(f._port_rollback_registry_successor(held,before))
+                else:
+                    changed=real.load_registry()
+                    changed["clients"][OWNER_A]["services"]["rs-portal"]["local_port"]+=1
+                    with self.assertRaisesRegex(mod.RegistrySchemaError,"must be preserved"):
+                        real.save_registry(changed)
+            # Losing final SQLite commit after both projections are durable.
+            with mock.patch.object(f,"_commit_port_rollback_reservation",side_effect=ValueError("injected final commit fault")):
+                with self.assertRaisesRegex(ValueError,"injected final commit fault"):
+                    owner.run(sid,ri["digest"])
+            self.assertEqual(f._port_rollback_holds(self.plane),{sid:held})
+            durable=real.load_registry()
+            if ri["phase"]=="RELEASED":
+                self.assertIn(port,durable["reserved"])
+                self.assertNotIn(ri["candidate_proxy_id"],durable["clients"][OWNER_A]["services"])
+                self.assertEqual(durable["clients"][OWNER_B],before["clients"][OWNER_B])
+                with real.remote_service_transaction():
+                    with self.assertRaisesRegex(mod.RegistrySchemaError,"must be preserved"):
+                        real.save_registry(before)
+            else:
+                self.assertEqual(durable,before)
+            # Recovery is permitted after the request expires, but can never
+            # reuse a historical socket observation or admit a candidate.
+            with mock.patch("time.time",return_value=ri["expires_at"]+1):
+                reserved=owner.run(sid,ri["digest"])
+                self.assertEqual(reserved["state"],"RESERVED")
+                self.assertEqual(owner.run(sid,ri["digest"]),reserved)
+            self.assertEqual(f.read_port_rollback_holds(self.tmp),{sid:reserved})
+            self.assertEqual(f.plan_pending_web_ingress(self.plane),before_plan)
+            self.assertEqual(real.load_registry(),durable)
+            if ri["phase"]=="RELEASED":
+                self.plane.conn.execute("BEGIN IMMEDIATE")
+                try:
+                    self.plane.conn.execute("INSERT INTO port_reservations(public_port,client_id,service_id,service_name,released,created_at) "
+                        "VALUES(?,?,?,?,0,'fixture')",(port+10,OWNER_A,sid,ri["name"]))
+                    self.assertNotEqual(f.plan_pending_web_ingress(self.plane),before_plan)
+                finally:
+                    self.plane._rollback_open_transaction()
+            self.assertEqual(dict(self.plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone()),before_row)
+            self.assertFalse(f.main_frps_registration_allowed(self.plane,
+                {"proxy_name":ri["candidate_proxy_name"],"proxy_type":"tcp","remote_port":port}))
+            self.assertEqual(f.port_rollback_delivery(self.plane,
+                __import__("drlink_mgmt_sync").MgmtAuthContext(OWNER_A,durable["clients"][OWNER_A],"fixture",1,allocator=real),
+                ri["server_epoch"]),{})
+            # An unrelated configuration revision invalidates compensation,
+            # but must not prevent a freshly proven reserve-only withdrawal.
+            if ri["phase"]=="RELEASED":
+                v24.set_service_object(self.plane,"rollback-unrelated",type="tcp",port=19999,oneshot=True)
+                self.assertGreater(self.plane.current_revision(),rb["review"]["revision"])
+                with self.assertRaisesRegex(ValueError,"held source or generation changed"):
+                    owner.run(sid,ri["digest"])
+                before_plan=f.plan_pending_web_ingress(self.plane)
+            # Explicit withdrawal is separately durable. Fault after removing
+            # the registry hold must not free the SQLite claim or native fence.
+            with mock.patch("time.time",return_value=ri["expires_at"]+2):
+                with self.assertRaisesRegex(ValueError,"abort request changed"):
+                    owner.abort(sid,"0"*64)
+                with mock.patch.object(f,"_commit_port_rollback_abort",side_effect=ValueError("injected abort commit fault")):
+                    with self.assertRaisesRegex(ValueError,"injected abort commit fault"):
+                        owner.abort(sid,ri["digest"])
+                aborting=f._port_rollback_holds(self.plane)[sid]
+                self.assertEqual(aborting["state"],"ABORTING")
+                self.assertEqual(f.plan_pending_web_ingress(self.plane),before_plan)
+                self.assertIn(port,real.protected_ports())
+                self.assertEqual(dict(self.plane.conn.execute("SELECT * FROM port_reservations WHERE public_port=?",(port,)).fetchone()),aborting["claim"])
+                self.assertFalse(f.main_frps_registration_allowed(self.plane,
+                    {"proxy_name":"foreign","proxy_type":"tcp","remote_port":port}))
+                with self.assertRaisesRegex(ValueError,"abort is retained"):
+                    owner.run(sid,ri["digest"])
+                if ri["phase"]=="RELEASED":
+                    self.assertNotIn(port,real.load_registry()["reserved"])
+                    with real.remote_service_transaction():
+                        with self.assertRaisesRegex(mod.RegistrySchemaError,"must be preserved"):
+                            real.save_registry(durable)
+                else:
+                    self.assertEqual(real.load_registry(),before)
+                self.assertEqual(owner.abort(sid,ri["digest"])["state"],"ABORTED")
+            self.assertEqual(f.read_port_rollback_holds(self.tmp),{})
+            self.assertEqual(f.plan_pending_web_ingress(self.plane),before_plan)
+            self.assertIsNone(f._port_rollback_record(self.plane,sid))
+            self.assertEqual(self.plane.conn.execute("SELECT released FROM port_reservations WHERE public_port=?",(port,)).fetchone()[0],
+                1 if ri["phase"]=="RELEASED" else 0)
+            self.assertEqual(dict(self.plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone()),before_row)
+            if ri["phase"]=="RELEASED":
+                self.assertNotIn(port,real.protected_ports())
+                self.assertEqual(real.load_registry()["clients"],before["clients"])
+            else:
+                self.assertEqual(real.load_registry(),before)
+            return reserved
+
+    def test_verified_public_web_lease_uses_existing_remote_policy(self,migration=False,cutover=False,finalization_commit=False,registry_release=False,rollback_reserve=False):
         import frp_mgmt_auth as mgmt
         import drlink_mgmt_sync as sync
         import drlink_runtime_policy as policy
@@ -2680,6 +2837,28 @@ class HsiServiceHostnames(unittest.TestCase):
                                 self.assertEqual(f.port_rollback_delivery(self.plane,auth,ri["server_epoch"],ra)["port_web_rollback_ack"],ra)
                                 self.assertEqual(f.review_port_rollback_readiness(self.plane,sid,native_current=lambda _:True)["state"],
                                     "PRIOR_GRANT_DRAIN_PENDING")
+                                if rollback_reserve:
+                                    import importlib.util
+                                    spec=importlib.util.spec_from_file_location("fixture_rollback_allocator",ROOT/"server/frp-port-allocator.py")
+                                    mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
+                                    real=object.__new__(mod.Allocator)
+                                    real.cfg={**cfg,"port_start":6000,"port_end":6098,"control_plane_root":self.tmp}
+                                    real.registry_file=str(registry)
+                                    proof={"version":1,"state":"CANDIDATE_ABSENT_NOT_RESERVED",
+                                        "intent_digest":ri["digest"],"target_digest":f._web_ingress_digest({
+                                            "names":sorted(set(armed_rollback["retired_names"])|{ri["candidate_proxy_name"]}),
+                                            "port":ri["candidate_port"]}),"boot_id":cut["boot_id"],
+                                        "invocation":"f"*32,"pid":123,"process_start":"42","config_sha256":"a"*64,
+                                        "binary_sha256":sorted(f._MAIN_FRPS_QUALIFIED_SHA256)[0],
+                                        "journal_identity":[1,2,3,4,5],"observed_at":grant["expires_at"]+1}
+                                    proof["digest"]=f._web_ingress_digest(proof)
+                                    with mock.patch("time.time",return_value=grant["expires_at"]+1):
+                                        held=self._exercise_port_rollback_reservation(f._port_rollback_record(self.plane,sid),
+                                            proof,real,mod,registry)
+                                    self.assertEqual(held["registry_before"]["state"],"RETAINED")
+                                    self.assertEqual(f.agent_port_web_executions(ap.conn)["portal"]["intent"],intent)
+                                    self.assertEqual(legacy()["reason"],"PORT_MIGRATION_LEGACY_FENCED")
+                                    return
                                 self.assertEqual(f.cancel_port_web_rollback(self.plane,sid,ri["digest"])["state"],"CANCELLED")
                                 self.assertEqual(f.agent_port_web_executions(ap.conn)["portal"]["intent"],intent)
                             self.assertEqual(f.plan_pending_web_ingress(self.plane),plan)
@@ -3285,6 +3464,15 @@ class HsiServiceHostnames(unittest.TestCase):
                                     current=mock.Mock(side_effect=[True,False])
                                     with self.assertRaisesRegex(ValueError,"authority changed"):
                                         f.review_port_rollback_readiness(self.plane,sid,native_current=current,native_observe=lambda *_:proof)
+                                    if rollback_reserve:
+                                        held=self._exercise_port_rollback_reservation(f._port_rollback_record(self.plane,sid),
+                                            proof,real,mod,registry)
+                                        self.assertEqual(held["registry_before"]["state"],"ABSENT")
+                                        self.assertEqual(f._port_finalization_records(self.plane)[sid],released)
+                                        self.assertEqual(f.agent_port_web_executions(ap.conn),guard)
+                                        self.assertTrue(f.main_frps_registration_allowed(self.plane,
+                                            {"proxy_name":"unrelated","proxy_type":"tcp","remote_port":intent["port"]}))
+                                        return
                                     self.assertEqual(f.cancel_port_web_rollback(self.plane,sid,ri["digest"])["state"],"CANCELLED")
                                     self.assertEqual(f._port_finalization_records(self.plane)[sid],released)
                                     self.assertEqual(f.port_transition_restore_inventory(self.plane.conn)[sid]["hold"],released)
@@ -3415,6 +3603,18 @@ class HsiServiceHostnames(unittest.TestCase):
     def test_port_finalization_cold_recovery_preserves_quarantine_until_release(self):
         self.test_verified_public_web_lease_uses_existing_remote_policy(migration=True,cutover=True,
             finalization_commit=True,registry_release="cold")
+
+    def test_port_rollback_fenced_reservation_retains_exact_original(self):
+        self.test_verified_public_web_lease_uses_existing_remote_policy(migration=True,cutover=True,
+            finalization_commit=True,rollback_reserve=True)
+
+    def test_port_rollback_released_reservation_recovers_partial_registry_write(self):
+        self.test_verified_public_web_lease_uses_existing_remote_policy(migration=True,cutover=True,
+            finalization_commit=True,registry_release=True,rollback_reserve=True)
+
+    def test_port_rollback_cold_reservation_recovers_after_epoch_rotation(self):
+        self.test_verified_public_web_lease_uses_existing_remote_policy(migration=True,cutover=True,
+            finalization_commit=True,registry_release="cold",rollback_reserve=True)
 
     def test_managed_relay_discovery_hint_is_owner_and_selection_scoped(self):
         import drlink_mgmt_sync as mgmt

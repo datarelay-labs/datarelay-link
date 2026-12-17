@@ -2367,10 +2367,14 @@ class Allocator:
             if RP is None:
                 raise ValueError("SQLite authority unavailable")
             root=RP.root_from_cfg(self.cfg)
-            from frp_frontend import read_port_finalization_holds
+            from frp_frontend import (read_port_finalization_holds,read_port_rollback_holds,
+                                      assert_port_rollback_registry_preserved)
             holds=read_port_finalization_holds(root)
-            previous=self.load_registry() if any(h["state"]=="REGISTRY_RETIRING" for h in holds.values()) else None
+            rollback=read_port_rollback_holds(root)
+            previous=self.load_registry() if (any(h["state"]=="REGISTRY_RETIRING" for h in holds.values())
+                or any(h["state"] in ("PREPARED","ABORTING") for h in rollback.values())) else None
             assert_port_finalization_registry_preserved(root,state,previous=previous)
+            assert_port_rollback_registry_preserved(root,state,previous=previous)
         except Exception as exc:
             raise RegistrySchemaError("Port finalization quarantine registry authority unavailable: %s" % exc) from exc
         Path(self.registry_file).parent.mkdir(parents=True, exist_ok=True)
@@ -2379,11 +2383,12 @@ class Allocator:
     def commit_port_finalization_registry(self,owner,hold,original,successor):
         """Dedicated, exact CAS; no optional bypass on ordinary save_registry."""
         from frp_frontend import (NativePortRegistryRetirement,_port_finalization_holds,
-            _port_release_registry_successor,_port_release_registry_projection)
+            _port_release_registry_successor,_port_release_registry_projection,_port_rollback_holds)
         from frp_control_locks import fsync_dir
         if (type(owner) is not NativePortRegistryRetirement or owner.allocator is not self
                 or getattr(self,"_remote_service_owner",None)!=threading.get_ident()
                 or owner.plane.conn.in_transaction
+                or _port_rollback_holds(owner.plane)
                 or _port_finalization_holds(owner.plane).get(hold["publication_id"])!=hold
                 or owner.proof(hold)!=hold["registry_retirement"]["predecessor_digest"]
                 or self.load_registry()!=original
@@ -2418,6 +2423,49 @@ class Allocator:
                 or owner.proof(hold)!=hold["registry_retirement"]["predecessor_digest"]):
             raise RegistrySchemaError("Port registry retirement readback changed")
 
+    def commit_port_rollback_registry(self,owner,hold,original,successor):
+        """Exact reserve-only CAS; never create the candidate proxy/service."""
+        from frp_frontend import (NativePortRollbackReservation,_port_rollback_holds,
+            _port_rollback_registry_successor,assert_port_finalization_registry_preserved)
+        from frp_control_locks import fsync_dir
+        sid=hold["request"]["intent"]["publication_id"]
+        if (type(owner) is not NativePortRollbackReservation or owner.allocator is not self
+                or getattr(self,"_remote_service_owner",None)!=threading.get_ident()
+                or owner.plane.conn.in_transaction
+                or _port_rollback_holds(owner.plane).get(sid)!=hold
+                or self.load_registry()!=original
+                or _port_rollback_registry_successor(hold,original)!=successor):
+            raise RegistrySchemaError("Port rollback reservation exact owner or CAS unavailable")
+        owner.assert_current(hold)
+        live=Path(self.registry_file)
+        if live.is_symlink() or not live.is_file():
+            raise RegistrySchemaError("Port rollback live registry unavailable")
+        require_registry_v2(successor)
+        validate_registry_invariants(successor,self.cfg)
+        assert_port_finalization_registry_preserved(owner.plane.root,successor,previous=original)
+        legacy=live.resolve().parent.parent/"registry.json"
+        projections=[]
+        if legacy!=live.resolve() and os.path.lexists(legacy):
+            if legacy.is_symlink() or not legacy.is_file():
+                raise RegistrySchemaError("Port rollback legacy registry unavailable")
+            prior=load_json(legacy)
+            require_registry_v2(prior)
+            projected=_port_rollback_registry_successor(hold,prior)
+            validate_registry_invariants(projected,self.cfg)
+            assert_port_finalization_registry_preserved(owner.plane.root,projected,previous=prior)
+            projections.append((legacy,prior,projected))
+        for path,before,after in [*projections,(live,original,successor)]:
+            owner.assert_current(hold)
+            if load_json(path)!=before:
+                raise RegistrySchemaError("Port rollback registry projection changed")
+            if before!=after:
+                atomic_write_json(path,after)
+            if load_json(path)!=after or not fsync_dir(path.parent):
+                raise RegistrySchemaError("Port rollback registry durability unconfirmed")
+        owner.assert_current(hold)
+        if self.load_registry()!=successor:
+            raise RegistrySchemaError("Port rollback registry readback changed")
+
     def used_ports(self, state):
         return used_ports_from_state(state)
 
@@ -2428,7 +2476,7 @@ class Allocator:
         # while choosing/reserving a port. Do not infer free from corrupt state.
         try:
             from frp_frontend import (read_web_relay_leased_ports,relay_installed_http_port,
-                                      read_port_finalization_quarantined_ports)
+                                      read_port_finalization_quarantined_ports,read_port_rollback_holds)
             if RP is None:
                 raise ValueError("SQLite authority unavailable")
             root=RP.root_from_cfg(self.cfg)
@@ -2447,6 +2495,7 @@ class Allocator:
                 current=None
             protected.update(read_web_relay_leased_ports(root))
             protected.update(read_port_finalization_quarantined_ports(root))
+            protected.update(h["claim"]["public_port"] for h in read_port_rollback_holds(root).values())
         except Exception as exc:
             raise RegistrySchemaError("Private web relay port inventory unavailable") from exc
         return protected

@@ -2401,7 +2401,8 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
         owner.apply_staged_port_finalization_successor=mock.Mock(side_effect=apply)
         owner.discard_staged_web_successor=mock.Mock(return_value=True)
         owner.retire_finalized_port_registry=mock.Mock(return_value={"state":"RELEASED","publication_id":"p"})
-        with mock.patch.object(frontend,"_port_finalization_holds",return_value={}) as holds, \
+        with mock.patch.object(frontend,"_port_rollback_holds",return_value={}), \
+             mock.patch.object(frontend,"_port_finalization_holds",return_value={}) as holds, \
              mock.patch.object(frontend,"_port_web_migrations",return_value={"p":{}}), \
              mock.patch.object(frontend,"_port_web_cutover",return_value={"state":"LEGACY_FENCED"}), \
              mock.patch.object(frontend,"_managed_relay_selected",return_value=True) as selected, \
@@ -2463,6 +2464,7 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
         owner._reconcile_published_web_cancellation=mock.Mock(return_value=None)
         owner.recheck_web_ingress=mock.Mock(return_value={"state":"VERIFIED","config_sha256":"old"})
         owner.reconcile_port_web_cutover=mock.Mock(return_value="LEGACY_FENCED")
+        owner.reconcile_port_rollback_readiness=mock.Mock(return_value=None)
         owner._release_unpublished_web_replacements=mock.Mock()
         owner.reconcile_live_certificate_selection=mock.Mock()
         owner.reap_web_predecessor=mock.Mock()
@@ -2513,7 +2515,8 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
         owner._web_successor={"port_finalization_review":{}}
         owner.discard_staged_web_successor=mock.Mock(return_value=True)
         owner.apply_staged_port_finalization_successor=mock.Mock(side_effect=ValueError("stale preflight"))
-        with mock.patch.object(frontend,"_port_finalization_holds",return_value={}), \
+        with mock.patch.object(frontend,"_port_rollback_holds",return_value={}), \
+             mock.patch.object(frontend,"_port_finalization_holds",return_value={}), \
              mock.patch.object(frontend,"_port_web_migrations",return_value={"p":{}}), \
              mock.patch.object(frontend,"_port_web_cutover",return_value={"state":"LEGACY_FENCED"}), \
              mock.patch.object(frontend,"_managed_relay_selected",return_value=True), \
@@ -2630,7 +2633,7 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
               "attempt":{"attempt_id":"f"*32,"sequence":2}}
         route={"publication_id":"pub","relay_port":18001}
         prior={"lease_id":prior_id,"scope":{"owner_id":owner_id,"server_epoch":"epoch",
-            "digest":digest,"control_port":18002,"callback_port":18003,
+            "plan_digest":"4"*64,"digest":digest,"control_port":18002,"callback_port":18003,
             "inventory_port":18004,"routes":{"proxy":route}},"renew_until":100,
             "runtime_claim":{"claim":"old"},"expires_at":200,
             "material_receipt":{"control_review":{"lease_id":prior_id}}}

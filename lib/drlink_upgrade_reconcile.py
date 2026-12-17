@@ -1960,7 +1960,9 @@ def apply_upgrade_reconciliation(
     """
     if not isinstance(registry, dict) or not isinstance(registry.get("clients"), dict):
         raise ControlPlaneError("upgrade reconcile: registry is missing a clients object")
-    from frp_frontend import _port_finalization_holds
+    from frp_frontend import _port_finalization_holds,_port_rollback_holds
+    if _port_rollback_holds(plane):
+        raise ControlPlaneError("Port rollback quarantine retained; explicit recovery required before reconciliation")
     if _port_finalization_holds(plane):
         raise ControlPlaneError("Port finalization quarantine retained; explicit recovery required before reconciliation")
     plan = preview_upgrade_reconciliation(plane, registry)
@@ -1973,6 +1975,8 @@ def apply_upgrade_reconciliation(
 
     def write():
         with plane.batch():
+            if _port_rollback_holds(plane):
+                raise ControlPlaneError("Port rollback quarantine retained; explicit recovery required before reconciliation")
             if _port_finalization_holds(plane):
                 raise ControlPlaneError("Port finalization quarantine retained; explicit recovery required before reconciliation")
             if _pending_web_registry_conflicts(plane, registry):

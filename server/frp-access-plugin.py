@@ -4236,7 +4236,7 @@ class SharedRelayFrontendOwner:
         """
         import frp_frontend as frontend
         plane=self.supervisor._plane
-        if frontend._port_finalization_holds(plane):
+        if frontend._port_finalization_holds(plane) or frontend._port_rollback_holds(plane):
             return True
         if getattr(self,"_web_stage",None) is None:
             return False
@@ -4260,6 +4260,8 @@ class SharedRelayFrontendOwner:
             if self.generation.base!=Path("/") or getattr(supervisor,"_qualification_http_port",None)!=80:
                 return None
             plane=supervisor._plane
+            if frontend._port_rollback_holds(plane):
+                return "ROLLBACK_QUARANTINE_PENDING"
             holds=frontend._port_finalization_holds(plane)
             if not holds and not frontend._port_web_migrations(plane):
                 return None
@@ -4475,8 +4477,15 @@ class SharedRelayFrontendOwner:
                 raise ValueError("Port finalization consent cohort unavailable")
             return frontend.assert_port_finalization_consents(review,retained["consents"])
 
-    def reconcile_port_rollback_readiness(self):
-        """Read-only readiness on the selected native owner; no admission grant."""
+    def reconcile_port_rollback_readiness(self,*,reserve_digest=None,abort_digest=None):
+        """Selected native owner; reserve/abort only on exact internal dispatch.
+
+        Ordinary reconciliation never reserves from a review or observation.
+        The compensating transaction coordinator supplies the exact digest.
+        """
+        if reserve_digest is not None and abort_digest is not None:
+            raise ValueError("Port rollback reservation and abort are exclusive")
+        dispatch_digest=abort_digest if abort_digest is not None else reserve_digest
         import frp_frontend as frontend
         import drlink_mcp_tls as tls
         from drlink_control_db import ControlPlaneError
@@ -4487,19 +4496,27 @@ class SharedRelayFrontendOwner:
                 return None
             plane=supervisor._plane
             try:
+                holds=frontend._port_rollback_holds(plane)
+                if holds and dispatch_digest is None:
+                    return {"state":"ROLLBACK_RESERVATION_"+next(iter(holds.values()))["state"],
+                        "activation":"NOT_ACTIVE"}
                 active=[]
                 for key,value in plane.conn.execute("SELECT key,value FROM system_meta WHERE key GLOB ?",
                         (frontend._PORT_WEB_ROLLBACK_PREFIX+"*",)):
                     sid=key[len(frontend._PORT_WEB_ROLLBACK_PREFIX):]
                     record=frontend._validate_port_rollback_record(json.loads(value,
                         object_pairs_hook=frontend._unique_json),sid)
-                    if record["intent"]["issued_at"]<=int(time.time())<record["intent"]["expires_at"]:
-                        active.append(record)
+                    if (record["intent"]["issued_at"]<=int(time.time())<record["intent"]["expires_at"]
+                            or (sid in holds and record["intent"]["digest"]==dispatch_digest)):
+                        if dispatch_digest is None or record["intent"]["digest"]==dispatch_digest:
+                            active.append(record)
                 if not active:
                     return None
                 if len(active)!=1:
                     return {"state":"ROLLBACK_DEFERRED","activation":"NOT_ACTIVE"}
                 record=active[0]
+                if abort_digest is not None and record["intent"]["publication_id"] not in holds:
+                    raise ValueError("Port rollback abort requires retained reservation")
                 supervisor._installed_qualification_owner(self)
                 if (self.blocked or not frontend._managed_relay_selected(plane,load_config(
                         self.generation.base/"etc/drlink/config.json"))
@@ -4511,8 +4528,8 @@ class SharedRelayFrontendOwner:
                 stage=self._web_stage
                 scheduler=supervisor._ingress
                 if stage is None:
-                    if (record["intent"]["phase"]!="RELEASED" or scheduler is not None
-                            or supervisor._lanes or self.reviews
+                    if ((record["intent"]["phase"]!="RELEASED" and abort_digest is None)
+                            or scheduler is not None or supervisor._lanes or self.reviews
                             or tls._read_private_relay_frontend_journal(self.generation.base) is not None
                             or tls._read_web_resource_inventory(self.generation.base)
                             or frontend._web_relay_leases_locked(plane)[0]):
@@ -4531,8 +4548,10 @@ class SharedRelayFrontendOwner:
                         raise ValueError("Port rollback serving owner unavailable")
                     journal=tls._read_private_relay_frontend_journal(self.generation.base)
                     receipt=self.generation.verified_generation
+                    plan_digest=(frontend.plan_pending_web_ingress(plane)["digest"] if abort_digest is not None
+                                 else record["review"]["plan_digest"])
                     if (journal is None or receipt is None or journal.get("resource_phase")!="ACTIVE"
-                            or journal["current_web_review"]["plan_digest"]!=record["review"]["plan_digest"]
+                            or journal["current_web_review"]["plan_digest"]!=plan_digest
                             or journal["resource_record"]["digest"]!=stage["resources"].record_digest
                             or journal["candidate_sha256"]!=receipt[0]
                             or set(supervisor._lanes)!={r["lease_id"] for r in journal["current_web_review"]["routes"]}):
@@ -4547,7 +4566,7 @@ class SharedRelayFrontendOwner:
                             and scheduler._thread.is_alive() and supervisor._lanes==lanes
                             and set(records)==set(lanes)
                             and all(records[lid]==lane["lease"]
-                                and frontend.web_relay_effective_plan_digest(records[lid])==record["review"]["plan_digest"]
+                                and frontend.web_relay_effective_plan_digest(records[lid])==plan_digest
                                 and scheduler.lease_admission_current(lid)
                                 and not lane["stopping"].is_set() and not lane["fence"].retired
                                 and lane["process"].poll() is None for lid,lane in lanes.items())
@@ -4561,6 +4580,14 @@ class SharedRelayFrontendOwner:
                             and self.generation._source_boundary_current(receipt[1],expected)
                             and self.generation.path.read_bytes()==journal["candidate"]
                             and tls._read_private_relay_frontend_journal(self.generation.base)==journal)
+                if dispatch_digest is not None:
+                    owner=frontend.NativePortRollbackReservation(plane,supervisor._allocator,
+                        self.generation,current=current)
+                    if abort_digest is not None:
+                        return owner.abort(record["intent"]["publication_id"],abort_digest)
+                    hold=owner.run(record["intent"]["publication_id"],reserve_digest)
+                    return {"state":"ROLLBACK_RESERVATION_"+hold["state"],"activation":"NOT_ACTIVE",
+                        "reservation_digest":hold["digest"]}
                 return frontend.review_port_rollback_readiness(plane,record["intent"]["publication_id"],
                     native_current=current)
             except (ValueError,OSError,ControlPlaneError,KeyError,TypeError,tls.McpTlsError):
