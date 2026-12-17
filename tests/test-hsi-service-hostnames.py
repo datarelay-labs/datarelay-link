@@ -2453,6 +2453,21 @@ class HsiServiceHostnames(unittest.TestCase):
                         self.assertEqual(owner.reconcile_port_web_cutover(),"LEGACY_FENCED")
                         fenced=f._port_web_cutover(self.plane,sid)
                         self.assertEqual(fenced["state"],"LEGACY_FENCED")
+                        before_rollback_revision=self.plane.current_revision()
+                        before_rollback_registry=registry.read_bytes()
+                        rollback=f.review_port_web_rollback(self.plane,OWNER_A,"portal")
+                        self.assertEqual(rollback["phase"],"LEGACY_FENCED")
+                        self.assertEqual(rollback["allocation"],"RETAINED")
+                        self.assertEqual(rollback["candidate_port"],publication["public_port"])
+                        self.assertEqual(rollback["activation"],"NOT_ACTIVE")
+                        self.assertFalse(rollback["agent_execution_retained"])
+                        self.assertEqual(f.review_port_web_rollback(self.plane,OWNER_A,"portal"),rollback)
+                        with self.assertRaisesRegex(ValueError,"retains its original"):
+                            f.review_port_web_rollback(self.plane,OWNER_A,"portal",
+                                candidate_port=publication["public_port"]+1)
+                        self.assertEqual(self.plane.current_revision(),before_rollback_revision)
+                        self.assertEqual(registry.read_bytes(),before_rollback_registry)
+                        self.assertEqual(f._port_web_cutover(self.plane,sid),fenced)
                         with contextlib.redirect_stdout(io.StringIO()) as output:
                             self.assertEqual(dispatch(["show","managed-host",OWNER_A,"remote-services","migration","portal","cutover-status"],plane=self.plane),0)
                         self.assertEqual(json.loads(output.getvalue()),fenced)
@@ -2613,6 +2628,9 @@ class HsiServiceHostnames(unittest.TestCase):
                             self.assertEqual(sync.server_report_agent_lifecycle(self.plane,auth,
                                 {**execution_body,"port_web_retirement_result":result})["port_web_retirement_result"],result)
                             self.assertEqual(f._port_web_execution(self.plane,sid)["result"],result)
+                            armed_rollback=f.review_port_web_rollback(self.plane,OWNER_A,"portal")
+                            self.assertTrue(armed_rollback["agent_execution_retained"])
+                            self.assertNotEqual(armed_rollback["digest"],rollback["digest"])
                             self.assertEqual(f.plan_pending_web_ingress(self.plane),plan)
                             self.assertEqual(decide(proof=claimed)["decision"],"ALLOW")
                             # Detached finalization review cannot rely on the
@@ -3015,6 +3033,24 @@ class HsiServiceHostnames(unittest.TestCase):
                                         real.save_registry(reuse)
                                     self.assertEqual(real.load_registry(),reuse)
                                     self.assertNotIn(intent["port"],real.protected_ports())
+                                    self.assertEqual(f._port_finalization_records(self.plane)[sid],released)
+                                    before_review_revision=self.plane.current_revision()
+                                    before_review_registry=registry.read_bytes()
+                                    with self.assertRaisesRegex(ValueError,"explicit candidate Port"):
+                                        f.review_port_web_rollback(self.plane,OWNER_A,"portal")
+                                    with self.assertRaisesRegex(ValueError,"already reserved or protected"):
+                                        f.review_port_web_rollback(self.plane,OWNER_A,"portal",candidate_port=intent["port"])
+                                    review_rollback=f.review_port_web_rollback(self.plane,OWNER_A,"portal",
+                                        candidate_port=intent["port"]+1)
+                                    self.assertEqual(review_rollback["phase"],"RELEASED")
+                                    self.assertEqual(review_rollback["allocation"],"NEW_RESERVATION_REQUIRED")
+                                    self.assertEqual(review_rollback["activation"],"NOT_ACTIVE")
+                                    self.assertEqual(review_rollback["history"]["release_digest"],released["digest"])
+                                    self.assertTrue(review_rollback["agent_execution_retained"])
+                                    self.assertEqual(f.review_port_web_rollback(self.plane,OWNER_A,"portal",
+                                        candidate_port=intent["port"]+1),review_rollback)
+                                    self.assertEqual(self.plane.current_revision(),before_review_revision)
+                                    self.assertEqual(registry.read_bytes(),before_review_registry)
                                     self.assertEqual(f._port_finalization_records(self.plane)[sid],released)
                                     # Actual released tombstone and reused numeric endpoint:
                                     # a stale archive must never erase name suppression.

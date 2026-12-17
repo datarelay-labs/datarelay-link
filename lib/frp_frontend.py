@@ -3394,6 +3394,157 @@ def acknowledge_port_web_agent_absence(plane,auth,result):
         return result
 
 
+def review_port_web_rollback(plane,owner_id,name,*,candidate_port=None):
+    """Read-only compensating-transition input, not authorization or activation.
+
+    LEGACY_FENCED retains the exact reservation. RELEASED must review a fresh
+    numeric reservation even when the requested number equals the old Port.
+    Neither path clears the sticky fence or derives a grant from old receipts.
+    """
+    from frp_control_locks import acquire_lifecycle_lock,ExclusiveFileLock,registry_lock_path
+    from frp_server_config import load_config
+    from frp_infrastructure_ports import (service_port_range,protected_listen_ports,
+        is_tcp_relay_port,coerce_port)
+    from drlink_mgmt_sync import (pending_web_service_review,pending_web_destination_review,
+        conflicting_remote_service_binding)
+    from drlink_upgrade_reconcile import resolve_authoritative_remote_target
+    root=Path(plane.root or "/").resolve()
+    path=root/"etc/drlink/config.json"
+    if plane.conn.in_transaction:
+        raise ValueError("Port rollback review requires independent snapshot")
+    cfg=load_config(path)
+    registry=_port_web_migration_registry(plane,cfg)
+    with acquire_lifecycle_lock(root),ExclusiveFileLock(registry_lock_path(root,registry)):
+        if load_config(path)!=cfg:
+            raise ValueError("Port rollback configuration changed")
+        state=_read_port_web_migration_registry(registry)
+        plane.conn.execute("BEGIN")
+        try:
+            row=plane.conn.execute("SELECT p.*,m.destination_name,m.destination_client_id,"
+                "m.service_object_id,m.pool_class,m.pending_allocation,m.delete_pending,"
+                "o.name AS object_name FROM published_services p "
+                "JOIN remote_service_meta m ON m.service_id=p.id JOIN service_objects o ON o.id=m.service_object_id "
+                "WHERE p.client_id=? AND p.name=? COLLATE NOCASE AND p.released=0",
+                (owner_id,name)).fetchone()
+            if row is None or row["delete_pending"] or row["pool_class"]!="normal":
+                raise ValueError("exact current Port rollback publication unavailable")
+            sid=row["id"]
+            preparation=_port_web_migrations(plane).get(sid)
+            hold=_port_finalization_records(plane).get(sid)
+            if (preparation is None)==(hold is None):
+                raise ValueError("exact one retained Port transition required")
+            if plane.conn.execute("SELECT 1 FROM managed_remote_service_requests "
+                    "WHERE client_id=? AND name=? COLLATE NOCASE AND status='PENDING'",
+                    (owner_id,row["name"])).fetchone():
+                raise ValueError("pending managed request conflicts with rollback")
+            if preparation is not None:
+                cutover=_port_web_cutover(plane,sid)
+                if cutover is None or cutover["state"]!="LEGACY_FENCED":
+                    raise ValueError("rollback requires a fenced Port preparation")
+                _current_prepared_port_web_migration(plane,preparation,cfg=cfg,state=state)
+                source=preparation["review"]["source"]
+                original_port=source["port"]
+                if candidate_port is not None and (type(candidate_port) is not int or candidate_port!=original_port):
+                    raise ValueError("fenced rollback retains its original reservation")
+                selected_port=original_port
+                targets=[r for r in _legacy_port_registration_targets(plane) if r["publication_id"]==sid]
+                if len(targets)!=1:
+                    raise ValueError("exact fenced rollback registration identity unavailable")
+                execution=_port_web_execution(plane,sid)
+                history={"preparation_digest":preparation["digest"],"cutover_digest":cutover["digest"],
+                    "execution_digest":None if execution is None else _web_ingress_digest(execution)}
+                retired_names=targets[0]["names"]
+                phase="LEGACY_FENCED"
+                allocation="RETAINED"
+            else:
+                if (hold["state"]!="RELEASED" or hold["owner_id"]!=owner_id
+                        or hold["name"]!=row["name"] or row["publication_mode"]!="fqdn"
+                        or row["public_port"] is not None or row["enabled"]!=0
+                        or int(row["row_version"])<hold["generation"]):
+                    raise ValueError("settled RELEASED FQDN rollback required")
+                port_transition_restore_inventory(plane.conn)
+                original_port=hold["port"]
+                selected_port=candidate_port
+                history={"release_digest":hold["digest"],"retirement_epoch":hold["server_epoch"],
+                    "execution_digest":_web_ingress_digest(hold["execution"])}
+                retired_names=hold["target"]["names"]
+                phase="RELEASED"
+                allocation="NEW_RESERVATION_REQUIRED"
+                if selected_port is None:
+                    raise ValueError("RELEASED rollback requires explicit candidate Port review")
+                if type(selected_port) is not int:
+                    raise ValueError("invalid rollback candidate Port")
+                lo,hi=service_port_range(cfg)
+                if not lo<=selected_port<=hi:
+                    raise ValueError("rollback candidate outside normal service range")
+                used=set()
+                for value in state.get("reserved",[]):
+                    port=coerce_port(value)
+                    if port is None:
+                        raise ValueError("invalid registry reservation inventory")
+                    used.add(port)
+                for client in state["clients"].values():
+                    if not isinstance(client,dict) or not isinstance(client.get("services"),dict):
+                        raise ValueError("invalid registry service inventory")
+                    for service in client["services"].values():
+                        if not isinstance(service,dict):
+                            raise ValueError("invalid registry service record")
+                        port=coerce_port(service.get("remote_port"))
+                        if port is not None:
+                            used.add(port)
+                if (selected_port in used or selected_port in protected_listen_ports(cfg)
+                        or selected_port in web_relay_protected_ports(plane)
+                        or is_tcp_relay_port(selected_port,cfg)
+                        or selected_port in {coerce_port(cfg.get(k)) for k in
+                            ("allocator_public_port","frp_control_public_port")}
+                        or plane.conn.execute("SELECT 1 FROM port_reservations WHERE public_port=? AND released=0",
+                            (selected_port,)).fetchone()
+                        or plane.conn.execute("SELECT 1 FROM published_services WHERE public_port=? AND released=0",
+                            (selected_port,)).fetchone()):
+                    raise ValueError("rollback candidate Port already reserved or protected")
+                execution=hold["execution"]
+            target=resolve_authoritative_remote_target(plane,destination=row["destination_name"],
+                owner_client_id=owner_id,service_name=row["object_name"])
+            obj=target["service_object"]
+            if (obj["type"]!="tcp" or (obj["id"],target["target_host"],target["target_port"],
+                    target["target_mode"],target.get("destination_client_id"))!=(
+                    row["service_object_id"],row["target_host"],row["target_port"],
+                    row["target_mode"],row["destination_client_id"])):
+                raise ValueError("rollback current effective selector changed")
+            if conflicting_remote_service_binding(plane,owner_id=owner_id,name=row["name"],
+                    destination=row["destination_name"],service=row["object_name"],
+                    service_object_id=obj["id"],target=target):
+                raise ValueError("duplicate effective rollback binding")
+            owner_binding=_relay_management_identity(state["clients"].get(owner_id))
+            epoch=plane.conn.execute("SELECT epoch FROM server_epoch WHERE id=1").fetchone()
+            if not epoch or not epoch[0]:
+                raise ValueError("Server epoch unavailable")
+            frontend=existing_web_frontend_review(plane,cfg,reserved_ports=(selected_port,))
+            plan=plan_pending_web_ingress(plane)
+            review={"version":1,"state":"REVIEW_ONLY","activation":"NOT_ACTIVE","phase":phase,
+                "owner_id":owner_id,"publication_id":sid,"name":row["name"],
+                "generation":int(row["row_version"]),"server_epoch":epoch[0],
+                "revision":plane.current_revision(),"history":history,
+                "source_digest":_web_ingress_digest(dict(row)),
+                "config_digest":_web_ingress_digest(cfg),"registry_digest":_web_ingress_digest(state),
+                "enrollment_binding":owner_binding,"frontend_digest":_web_ingress_digest(frontend),
+                "plan_digest":plan["digest"],
+                "selector":{"service":pending_web_service_review(obj),
+                    "destination":pending_web_destination_review(plane,owner_id,row["destination_name"],resolved=target)},
+                "original_port":original_port,"candidate_port":selected_port,
+                "allocation":allocation,"retired_names":retired_names,
+                "agent_execution_retained":execution is not None,
+                "blockers":["REVIEWED_ROLLBACK_INTENT_REQUIRED","CURRENT_NATIVE_PROOF_REQUIRED",
+                    "ENROLLED_AGENT_COMPENSATION_REQUIRED"]+
+                    (["NEW_ALLOCATOR_RESERVATION_REQUIRED"] if phase=="RELEASED" else [])}
+            if load_config(path)!=cfg or _read_port_web_migration_registry(registry)!=state:
+                raise ValueError("Port rollback review authority changed")
+            review["digest"]=_web_ingress_digest(review)
+            return review
+        finally:
+            plane._rollback_open_transaction()
+
+
 def cancel_prepared_port_web_migration(plane,*,publication_id,digest):
     """Withdraw a preparation only after every private runtime is absent."""
     from frp_control_locks import ExclusiveFileLock,registry_lock_path,acquire_lifecycle_lock
