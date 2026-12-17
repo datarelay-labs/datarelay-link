@@ -2197,7 +2197,7 @@ class HsiServiceHostnames(unittest.TestCase):
             for lid in list(supervisor._lanes):
                 supervisor.stop(lid)
 
-    def test_verified_public_web_lease_uses_existing_remote_policy(self,migration=False,cutover=False,finalization_commit=False):
+    def test_verified_public_web_lease_uses_existing_remote_policy(self,migration=False,cutover=False,finalization_commit=False,registry_release=False):
         import frp_mgmt_auth as mgmt
         import drlink_mgmt_sync as sync
         import drlink_runtime_policy as policy
@@ -2828,7 +2828,7 @@ class HsiServiceHostnames(unittest.TestCase):
                                 # confirmation. Native evidence is synthetic.
                                 def prepare():
                                     return f._write_port_finalization_sqlite_preparation(self.plane,preview,consents,
-                                        native_intent=native_intent,native_commit=commit)
+                                        native_intent=native_intent,native_commit=commit,native_journal=native_journal)
                                 def interrupted():
                                     prepare()
                                     raise ValueError("injected precommit fault")
@@ -2871,15 +2871,131 @@ class HsiServiceHostnames(unittest.TestCase):
                                     self.plane.operate("fixture-confirm","fixture",lambda:confirm_write(
                                         {**native_journal,"port_finalization_commit":None}))
                                 self.assertEqual(f._port_finalization_holds(self.plane),{sid:hold})
-                                confirmed=self.plane.operate("fixture-confirm","fixture",lambda:confirm_write(native_journal))
-                                self.assertEqual(confirmed["hold"]["state"],"JOURNAL_CONFIRMED")
-                                self.assertEqual(confirmed["committed_leases"],{claimed["lease_id"]:committed})
-                                self.assertEqual(decide(proof=committed)["decision"],"ALLOW")
-                                self.assertTrue(f.web_relay_lease_current(self.plane,allocator,committed))
+                                if registry_release=="cold":
+                                    cold_receipt={"version":1,"state":"COLD_RETIRED",
+                                        "predecessor_digest":f._port_release_predecessor_identity(hold),
+                                        "frontend_sha256":"6"*64,"boot_id":commit["boot_id"],
+                                        "invocation":"5"*32,"master_pid":301,"master_start":"3",
+                                        "workers":[[302,"4"]],
+                                        "resource_digests":hold["frontend_predecessors"]["resource_digests"],
+                                        "observed_at":int(time.time())}
+                                    cold_receipt["digest"]=f._web_ingress_digest(cold_receipt)
+                                    def cold_write(receipt):
+                                        return f._write_port_cold_retirement(self.plane,hold,receipt)
+                                    with self.assertRaisesRegex(ValueError,"quarantined private leases"):
+                                        self.plane.operate("fixture-cold","fixture",lambda:cold_write(cold_receipt))
+                                    f.recover_web_relay_leases(self.plane,allocator)
+                                    invalid={**cold_receipt,"workers":commit["workers"]}
+                                    invalid["digest"]=f._web_ingress_digest({k:v for k,v in invalid.items() if k!="digest"})
+                                    with self.assertRaisesRegex(ValueError,"reused a predecessor"):
+                                        self.plane.operate("fixture-cold","fixture",lambda:cold_write(invalid))
+                                    cold_hold=self.plane.operate("fixture-cold","fixture",lambda:cold_write(cold_receipt))
+                                    self.assertEqual(cold_hold["state"],"COLD_CONFIRMED")
+                                    self.assertEqual(f._port_finalization_holds(self.plane),{sid:cold_hold})
+                                    self.assertEqual(decide(proof=committed)["decision"],"DENY")
+                                    self.assertEqual(f.read_port_finalization_quarantined_ports(self.tmp),{intent["port"]})
+                                    self.assertEqual(registry.read_bytes(),snapshot)
+                                    confirmed={"hold":cold_hold,"committed_leases":{}}
+                                else:
+                                    confirmed=self.plane.operate("fixture-confirm","fixture",lambda:confirm_write(native_journal))
+                                if registry_release!="cold":
+                                    self.assertEqual(confirmed["hold"]["state"],"JOURNAL_CONFIRMED")
+                                    self.assertEqual(confirmed["committed_leases"],{claimed["lease_id"]:committed})
+                                    self.assertEqual(decide(proof=committed)["decision"],"ALLOW")
+                                    self.assertTrue(f.web_relay_lease_current(self.plane,allocator,committed))
                                 self.assertEqual(decide(proof=claimed)["decision"],"DENY")
                                 self.assertEqual(f.read_port_finalization_quarantined_ports(self.tmp),{intent["port"]})
                                 self.assertEqual(registry.read_bytes(),snapshot)
                                 self.assertEqual(self.plane.current_revision(),rev+1)
+                                if registry_release:
+                                    # Real registry writer + SQLite transactions
+                                    # with synthetic native observations, never
+                                    # an installed listener/worker proof.
+                                    import importlib.util
+                                    from types import SimpleNamespace
+                                    spec=importlib.util.spec_from_file_location("fixture_port_allocator",
+                                        ROOT/"server/frp-port-allocator.py")
+                                    mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
+                                    real=object.__new__(mod.Allocator)
+                                    real.cfg={**cfg,"port_start":6000,"port_end":6098,
+                                        "control_plane_root":self.tmp}
+                                    real.registry_file=str(registry)
+                                    old_state=real.load_registry()
+                                    # Registry legacy mirror: must retire both,
+                                    # without replacing unrelated fields.
+                                    mirror=registry.parent.parent/"registry.json"
+                                    mirror.write_text(json.dumps({**old_state,"fixture_unrelated":True}))
+                                    release_owner=object.__new__(f.NativePortRegistryRetirement)
+                                    release_owner.plane=self.plane
+                                    release_owner.allocator=real
+                                    release_owner.generation=SimpleNamespace(base=Path(self.tmp))
+                                    release_owner.proof=mock.Mock(return_value="8"*64)
+                                    if registry_release=="cold":
+                                        # No real installed generation is present
+                                        # in the fixture. Exercise the cold ledger
+                                        # and actual filesystem CAS, not native reload.
+                                        release_owner._qualify_cold=mock.Mock()
+                                    with mock.patch.object(f,"observe_main_frps_legacy_absence",return_value=fresh):
+                                        # Inject loss after registry write but
+                                        # before final SQLite ledger commit.
+                                        actual_commit=f._commit_port_registry_retirement
+                                        with mock.patch.object(f,"_commit_port_registry_retirement",
+                                                side_effect=ValueError("injected release commit fault")):
+                                            with self.assertRaisesRegex(ValueError,"injected release commit fault"):
+                                                release_owner.run(sid)
+                                        retiring=f._port_finalization_holds(self.plane)[sid]
+                                        self.assertEqual(retiring["state"],"REGISTRY_RETIRING")
+                                        self.assertEqual(f.read_port_finalization_quarantined_ports(self.tmp),{intent["port"]})
+                                        self.assertEqual(f._port_release_registry_projection(retiring,real.load_registry())["state"],"ABSENT")
+                                        self.assertEqual(f._port_release_registry_projection(retiring,json.loads(mirror.read_text()))["state"],"ABSENT")
+                                        self.assertTrue(json.loads(mirror.read_text())["fixture_unrelated"])
+                                        # Ordinary registry mutation preserves
+                                        # the already-absent half; old replay
+                                        # and stale identity are forbidden.
+                                        unrelated=real.load_registry()
+                                        unrelated["clients"][OWNER_B]["note"]="retained unrelated edit"
+                                        with real.remote_service_transaction():
+                                            real.save_registry(unrelated)
+                                            with self.assertRaisesRegex(mod.RegistrySchemaError,"must be preserved"):
+                                                real.save_registry(old_state)
+                                        release_owner.proof.return_value="9"*64
+                                        with self.assertRaisesRegex(ValueError,"predecessor identity changed"):
+                                            release_owner.run(sid)
+                                        release_owner.proof.return_value="8"*64
+                                        with mock.patch.object(f,"_commit_port_registry_retirement",wraps=actual_commit) as writer:
+                                            released=release_owner.run(sid)
+                                            writer.assert_called_once()
+                                    self.assertEqual(released["state"],"RELEASED")
+                                    if registry_release=="cold":
+                                        self.assertEqual(released["cold_retirement"],cold_receipt)
+                                        self.assertTrue(release_owner._qualify_cold.called)
+                                        self.assertEqual(decide(proof=committed)["decision"],"DENY")
+                                    self.assertEqual(f._port_finalization_holds(self.plane),{})
+                                    self.assertEqual(f._port_finalization_records(self.plane)[sid],released)
+                                    self.assertEqual(f.read_port_finalization_quarantined_ports(self.tmp),set())
+                                    self.assertEqual(real.load_registry()["clients"][OWNER_B]["note"],"retained unrelated edit")
+                                    self.assertTrue(f.main_frps_registration_allowed(self.plane,
+                                        {"proxy_name":"unrelated","proxy_type":"tcp","remote_port":intent["port"]}))
+                                    self.assertFalse(f.main_frps_registration_allowed(self.plane,
+                                        {"proxy_name":proxy,"proxy_type":"tcp","remote_port":intent["port"]+1}))
+                                    with self.assertRaisesRegex(ControlPlaneError,"Retired legacy Port name"):
+                                        self.plane.set_published_service(OWNER_A,"portal",public_port=intent["port"])
+                                    with real.remote_service_transaction():
+                                        with self.assertRaisesRegex(mod.RegistrySchemaError,"Retired legacy Port name"):
+                                            real.save_registry(old_state)
+                                    # A different owner can acquire the numeric
+                                    # endpoint; released history stays sticky.
+                                    self.plane.set_published_service(OWNER_B,"new-port",public_port=intent["port"])
+                                    reuse=real.load_registry()
+                                    reuse["clients"][OWNER_B]["services"]["new-port"]={
+                                        "name":"new-port","protocol":"tcp","remote_port":intent["port"],
+                                        "local_ip":"127.0.0.1","local_port":22,"enabled":True}
+                                    with real.remote_service_transaction():
+                                        real.save_registry(reuse)
+                                    self.assertEqual(real.load_registry(),reuse)
+                                    self.assertNotIn(intent["port"],real.protected_ports())
+                                    self.assertEqual(f._port_finalization_records(self.plane)[sid],released)
+                                    return
                                 # A cold process losing all private leases still
                                 # has the independent numeric hold in SQLite.
                                 self.plane.operate("fixture-retirement","Synthetic lease removal",
@@ -2971,6 +3087,14 @@ class HsiServiceHostnames(unittest.TestCase):
     def test_port_finalization_sqlite_commit_retains_numeric_quarantine(self):
         self.test_verified_public_web_lease_uses_existing_remote_policy(migration=True,cutover=True,
             finalization_commit=True)
+
+    def test_port_finalization_registry_release_recovers_after_commit_loss(self):
+        self.test_verified_public_web_lease_uses_existing_remote_policy(migration=True,cutover=True,
+            finalization_commit=True,registry_release=True)
+
+    def test_port_finalization_cold_recovery_preserves_quarantine_until_release(self):
+        self.test_verified_public_web_lease_uses_existing_remote_policy(migration=True,cutover=True,
+            finalization_commit=True,registry_release="cold")
 
     def test_managed_relay_discovery_hint_is_owner_and_selection_scoped(self):
         import drlink_mgmt_sync as mgmt

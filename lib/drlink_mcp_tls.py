@@ -7481,7 +7481,7 @@ def prepare_installed_reboot_web_frontend():
 
 
 def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
-                                   retained_reviews=None):
+                                   retained_reviews=None,port_recovery=None):
     """Remove interrupted private control mappings without resuming leases.
 
     A cold supervisor must retire all leases first. If prior routes exist,
@@ -7647,6 +7647,12 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
                 resources=_read_web_resource_record(base)
                 if resources is not None:
                     _clear_web_resource_record(base,journal['resource_record']['digest'])
+        if installed is not None and bound and "port_finalization_transition" in record:
+            if port_recovery is None:
+                raise ValueError("Port finalization cold recovery requires exact data owner")
+            import frp_frontend as frontend
+            plane,allocator=port_recovery
+            frontend.record_port_finalization_cold_retirement(plane,allocator,installed)
         _clear_private_relay_frontend_journal(base)
         return {'state':state,'config_sha256':digest,'activation':'NOT_ACTIVE'}
 

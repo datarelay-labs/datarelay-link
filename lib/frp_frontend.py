@@ -828,7 +828,7 @@ def port_web_legacy_fenced(plane,publication_id):
     """Sticky even after native lease loss; no implicit raw Port fallback."""
     record=_port_web_cutover(plane,publication_id)
     return ((record is not None and record["state"]=="LEGACY_FENCED")
-            or publication_id in _port_finalization_holds(plane))
+            or publication_id in _port_finalization_records(plane))
 
 
 def _legacy_port_registration_targets(plane):
@@ -867,7 +867,10 @@ def main_frps_registration_allowed(plane,content):
         plane.conn.execute("BEGIN")
     try:
         targets=_legacy_port_registration_targets(plane)
-        targets.extend(h["target"] for h in _port_finalization_holds(plane).values())
+        retired=_port_finalization_records(plane)
+        if any(name in h["target"]["names"] for h in retired.values()):
+            return False
+        targets.extend(h["target"] for h in retired.values() if h["state"]!="RELEASED")
         for target in targets:
             if (name in target["names"] or port==target["port"]
                     or kind in ("tcp","udp") and port==0):
@@ -1291,8 +1294,10 @@ def observe_main_frps_legacy_absence(plane,sid):
             try:
                 plane.conn.execute("BEGIN")
                 try:
-                    record=_port_web_execution(plane,sid)
-                    targets=[r for r in _legacy_port_registration_targets(plane) if r["publication_id"]==sid]
+                    hold=_port_finalization_holds(plane).get(sid)
+                    record=hold["execution"] if hold is not None else _port_web_execution(plane,sid)
+                    targets=[hold["target"]] if hold is not None else [
+                        r for r in _legacy_port_registration_targets(plane) if r["publication_id"]==sid]
                     if record is None or record["result"] is None or len(targets)!=1:
                         raise ValueError("exact Agent retirement receipt unavailable")
                     target=targets[0]
@@ -1301,7 +1306,9 @@ def observe_main_frps_legacy_absence(plane,sid):
                         "FROM published_services WHERE id=?",(sid,)).fetchone()
                     reservations=plane.conn.execute("SELECT client_id,service_id,service_name FROM port_reservations "
                         "WHERE public_port=? AND released=0",(target["port"],)).fetchall()
-                    if (row is None or tuple(row)!=(intent["owner_id"],intent["port"],intent["generation"],0,"port")
+                    if hold is not None:
+                        _assert_port_release_sqlite_current(plane,hold)
+                    elif (row is None or tuple(row)!=(intent["owner_id"],intent["port"],intent["generation"],0,"port")
                             or len(reservations)!=1 or tuple(reservations[0])!=(intent["owner_id"],sid,intent["name"])):
                         raise ValueError("exact original Port reservation unavailable")
                     pending=_main_frps_registration_pending(stream,target)
@@ -1493,7 +1500,7 @@ def _review_port_web_finalization_locked(plane,sid,*,require_live_cutover):
 _PORT_FINALIZATION_HOLD_PREFIX="port_web_finalization_hold:"
 
 
-def _port_finalization_holds(plane):
+def _port_finalization_records(plane):
     """Durable cross-authority quarantine, independent of a live lease.
 
     A released SQL row alone cannot free a legacy numeric endpoint. Records
@@ -1508,9 +1515,17 @@ def _port_finalization_holds(plane):
         fields={"version","state","publication_id","owner_id","name","port","generation",
                 "server_epoch","target","registry_digest","review_digest","plan_digest",
                 "execution","absence","native_commit","digest"}
+        if isinstance(record,dict) and record.get("state") in ("REGISTRY_RETIRING","RELEASED"):
+            fields.add("registry_retirement")
+        if isinstance(record,dict) and record.get("state")=="RELEASED":
+            fields.add("release_absence")
+        if isinstance(record,dict) and "cold_retirement" in record:
+            fields.add("cold_retirement")
+        if isinstance(record,dict) and "frontend_predecessors" in record:
+            fields.add("frontend_predecessors")
         if (not isinstance(record,dict) or set(record)!=fields
                 or type(record["version"]) is not int or record["version"]!=1
-                or record["state"] not in ("PREPARED","JOURNAL_CONFIRMED")
+                or record["state"] not in ("PREPARED","JOURNAL_CONFIRMED","COLD_CONFIRMED","REGISTRY_RETIRING","RELEASED")
                 or record["digest"]!=_web_ingress_digest({k:v for k,v in record.items() if k!="digest"})
                 or any(not isinstance(record[k],str) or not record[k] for k in
                     ("publication_id","owner_id","name","server_epoch"))
@@ -1545,20 +1560,67 @@ def _port_finalization_holds(plane):
                 or not re.fullmatch(r"[0-9a-f]{64}",commit["intent_digest"])):
             raise ValueError("Port finalization quarantine identity changed")
         _validate_web_relay_commit_receipt(commit,commit.get("intent_digest"))
+        if "frontend_predecessors" in record:
+            _validate_port_frontend_predecessors(record,record["frontend_predecessors"])
+        if "cold_retirement" in record:
+            _validate_port_cold_retirement(record,record["cold_retirement"])
+            if record["state"]=="PREPARED":
+                raise ValueError("Port cold retirement cannot remain prepared")
+        elif record["state"]=="COLD_CONFIRMED":
+            raise ValueError("Port cold retirement receipt missing")
+        if "registry_retirement" in record:
+            retirement=record["registry_retirement"]
+            if (not isinstance(retirement,dict) or set(retirement)!={"version","source_digest","reserved",
+                    "predecessor_digest","absence","digest"}
+                    or type(retirement["version"]) is not int or retirement["version"]!=1
+                    or type(retirement["reserved"]) is not bool
+                    or any(not isinstance(retirement[k],str) or not re.fullmatch(r"[0-9a-f]{64}",retirement[k])
+                        for k in ("source_digest","predecessor_digest","digest"))
+                    or retirement["digest"]!=_web_ingress_digest({k:v for k,v in retirement.items() if k!="digest"})):
+                raise ValueError("invalid Port registry retirement intent")
+            _assert_port_release_absence(record,retirement["absence"],fresh=False)
+        if "release_absence" in record:
+            _assert_port_release_absence(record,record["release_absence"],fresh=False)
+            if record["release_absence"]["observed_at"]<record["registry_retirement"]["absence"]["observed_at"]:
+                raise ValueError("Port release observation predates registry retirement")
         if (commit["boot_id"]!=absence["boot_id"] or row[0]!=_PORT_FINALIZATION_HOLD_PREFIX+sid
-                or sid in holds or record["port"] in ports or names.intersection(target["names"])):
+                or sid in holds or record["state"]!="RELEASED" and record["port"] in ports
+                or names.intersection(target["names"])):
             raise ValueError("ambiguous Port finalization quarantine")
         holds[sid]=record
-        ports.add(record["port"])
+        if record["state"]!="RELEASED":
+            ports.add(record["port"])
         names.update(target["names"])
     return holds
+
+
+def _port_finalization_holds(plane):
+    return {sid:r for sid,r in _port_finalization_records(plane).items() if r["state"]!="RELEASED"}
+
+
+def _assert_port_release_absence(hold,observation,*,fresh=True):
+    import time
+    actual=_validate_main_frps_absence(observation,hold["publication_id"])
+    old=hold["absence"]
+    if (any(actual[k]!=old[k] for k in ("intent_digest","agent_result_digest","target_digest"))
+            or actual["observed_at"]<old["observed_at"]
+            or fresh and not 0<=int(time.time())-actual["observed_at"]<=90):
+        raise ValueError("fresh exact Port release absence unavailable")
+    return actual
+
+
+def assert_port_legacy_name_not_retired(plane,owner_id,name):
+    from drlink_control_db import ControlPlaneError
+    if any(r["owner_id"]==owner_id and r["name"].casefold()==name.casefold()
+           for r in _port_finalization_records(plane).values()):
+        raise ControlPlaneError("Retired legacy Port name requires reviewed rollback")
 
 
 def port_finalization_quarantined_ports(plane):
     return {r["port"] for r in _port_finalization_holds(plane).values()}
 
 
-def read_port_finalization_holds(root):
+def _read_port_finalization_records(root):
     import sqlite3
     from contextlib import closing
     from types import SimpleNamespace
@@ -1571,45 +1633,100 @@ def read_port_finalization_holds(root):
     with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True,timeout=2)) as conn:
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='system_meta'").fetchone() is None:
             raise ValueError("Port finalization quarantine inventory unavailable")
-        return _port_finalization_holds(SimpleNamespace(conn=conn))
+        return _port_finalization_records(SimpleNamespace(conn=conn))
+
+
+def read_port_finalization_holds(root):
+    return {sid:r for sid,r in _read_port_finalization_records(root).items() if r["state"]!="RELEASED"}
 
 
 def read_port_finalization_quarantined_ports(root):
     return {hold["port"] for hold in read_port_finalization_holds(root).values()}
 
 
-def assert_port_finalization_registry_preserved(root,state):
-    """Ordinary registry writes must retain the exact quarantined projection.
-
-    An independent dedicated release/recovery owner is required to remove it.
-    Do not infer that a missing registry record means a free port.
-    """
-    from drlink_v24_runtime import remote_service_proxy_id
+def _port_release_registry_projection(hold,state):
     from frp_infrastructure_ports import coerce_port
-    holds=read_port_finalization_holds(root)
-    if not holds:
-        return
+    from drlink_v24_runtime import remote_service_proxy_id
+    from drlink_runtime_policy import expected_proxy_name
     if not isinstance(state,dict) or not isinstance(state.get("clients"),dict):
         raise ValueError("Port finalization registry inventory unavailable")
-    for hold in holds.values():
-        intent=hold["execution"]["intent"]
-        expected={"name":hold["name"],"protocol":"tcp","local_ip":intent["target_host"],
-            "local_port":intent["target_port"],"remote_port":hold["port"],
-            "enabled":True,"v24_remote_service":True,"pool_class":"normal"}
-        proxy_id=remote_service_proxy_id(hold["name"])
-        matches=[]
-        for owner,client in state["clients"].items():
-            if not isinstance(client,dict) or not isinstance(client.get("services"),dict):
-                raise ValueError("Port finalization registry service inventory unavailable")
-            for name,service in client["services"].items():
-                if not isinstance(service,dict):
-                    raise ValueError("Port finalization registry service record unavailable")
-                if coerce_port(service.get("remote_port"))==hold["port"]:
-                    matches.append((owner,name,service))
-        if (len(matches)!=1 or matches[0][:2]!=(hold["owner_id"],proxy_id)
-                or _web_ingress_digest(expected)!=hold["registry_digest"]
-                or any(matches[0][2].get(k)!=v for k,v in expected.items())
-                or type(matches[0][2].get("enabled")) is not bool):
+    intent=hold["execution"]["intent"]
+    expected={"name":hold["name"],"protocol":"tcp","local_ip":intent["target_host"],
+        "local_port":intent["target_port"],"remote_port":hold["port"],
+        "enabled":True,"v24_remote_service":True,"pool_class":"normal"}
+    proxy_id=remote_service_proxy_id(hold["name"])
+    matches=[]
+    named=[]
+    for owner,client in state["clients"].items():
+        if not isinstance(client,dict) or not isinstance(client.get("services"),dict):
+            raise ValueError("Port finalization registry service inventory unavailable")
+        for name,service in client["services"].items():
+            if not isinstance(service,dict):
+                raise ValueError("Port finalization registry service record unavailable")
+            if (owner==hold["owner_id"] and (name.casefold() in (proxy_id.casefold(),hold["name"].casefold())
+                    or str(service.get("name","")).casefold()==hold["name"].casefold())
+                    or expected_proxy_name(client.get("hostname") or "",owner,name) in hold["target"]["names"]):
+                named.append((owner,name,service))
+            if coerce_port(service.get("remote_port"))==hold["port"]:
+                matches.append((owner,name,service))
+    reserved=hold["port"] in {coerce_port(p) for p in state.get("reserved",[])}
+    if not matches and not named and not reserved:
+        return {"state":"ABSENT","source_digest":None,"reserved":False}
+    if (len(matches)!=1 or matches!=named or matches[0][:2]!=(hold["owner_id"],proxy_id)
+            or _web_ingress_digest(expected)!=hold["registry_digest"]
+            or any(matches[0][2].get(k)!=v for k,v in expected.items())
+            or type(matches[0][2].get("enabled")) is not bool):
+        raise ValueError("Port finalization quarantine registry projection must be preserved")
+    return {"state":"ORIGINAL","source_digest":_web_ingress_digest(matches[0][2]),"reserved":reserved}
+
+
+def _port_release_registry_successor(hold,state):
+    from copy import deepcopy
+    from frp_infrastructure_ports import coerce_port
+    from drlink_v24_runtime import remote_service_proxy_id
+    if hold["state"]!="REGISTRY_RETIRING":
+        raise ValueError("Port registry retirement not authorized")
+    projection=_port_release_registry_projection(hold,state)
+    if projection["state"]=="ABSENT":
+        return deepcopy(state)
+    retirement=hold["registry_retirement"]
+    if projection!={"state":"ORIGINAL","source_digest":retirement["source_digest"],"reserved":retirement["reserved"]}:
+        raise ValueError("Port registry retirement source changed")
+    result=deepcopy(state)
+    del result["clients"][hold["owner_id"]]["services"][remote_service_proxy_id(hold["name"])]
+    if "reserved" in result:
+        result["reserved"]=[p for p in result["reserved"] if coerce_port(p)!=hold["port"]]
+    if _port_release_registry_projection(hold,result)["state"]!="ABSENT":
+        raise ValueError("Port registry retirement projection incomplete")
+    return result
+
+
+def assert_port_finalization_registry_preserved(root,state,*,previous=None):
+    """Ordinary writes cannot remove a held projection or revive a retired name."""
+    records=_read_port_finalization_records(root)
+    for hold in records.values():
+        if hold["state"]=="RELEASED":
+            # Numeric reuse is legitimate; only the retired identity is sticky.
+            from drlink_v24_runtime import remote_service_proxy_id
+            from drlink_runtime_policy import expected_proxy_name
+            for owner,client in state.get("clients",{}).items():
+                for key,value in client.get("services",{}).items():
+                    if (owner==hold["owner_id"] and (
+                            key.casefold() in (hold["name"].casefold(),remote_service_proxy_id(hold["name"]).casefold())
+                            or str(value.get("name","")).casefold()==hold["name"].casefold())
+                            or expected_proxy_name(client.get("hostname") or "",owner,key) in hold["target"]["names"]):
+                        raise ValueError("Retired legacy Port name cannot be restored")
+            continue
+        projection=_port_release_registry_projection(hold,state)
+        if hold["state"]=="REGISTRY_RETIRING":
+            # Ordinary writers may preserve either already-observed exact
+            # half of the transaction, never move between them.
+            if (previous is None or projection!=_port_release_registry_projection(hold,previous)
+                    or projection["state"]=="ORIGINAL" and projection!={
+                        "state":"ORIGINAL","source_digest":hold["registry_retirement"]["source_digest"],
+                        "reserved":hold["registry_retirement"]["reserved"]}):
+                raise ValueError("Port finalization quarantine registry projection must be preserved")
+        elif projection["state"]!="ORIGINAL":
             raise ValueError("Port finalization quarantine registry projection must be preserved")
 
 
@@ -1620,7 +1737,7 @@ def _port_finalization_store_hold(plane,record):
          json.dumps(record,sort_keys=True,separators=(",",":"))))
 
 
-def _write_port_finalization_sqlite_preparation(plane,review,consents,*,native_intent,native_commit):
+def _write_port_finalization_sqlite_preparation(plane,review,consents,*,native_intent,native_commit,native_journal=None):
     """Owned write transaction only; no registry write or serving grant.
 
     Native owner is responsible for live proof before and after this writer.
@@ -1652,6 +1769,23 @@ def _write_port_finalization_sqlite_preparation(plane,review,consents,*,native_i
         "registry_digest":release["registry_digest"],"review_digest":review["digest"],
         "plan_digest":review["successor_plan"]["digest"],"execution":execution,
         "absence":native_intent["absence"],"native_commit":native_commit}
+    if native_journal is not None:
+        import drlink_mcp_tls as tls
+        if (native_journal.get("resource_phase")!="ACTIVE"
+                or native_journal.get("port_finalization_transition")!=native_intent
+                or native_journal["resource_record"]["digest"]!=native_intent["resource_digest"]
+                or native_journal["web_predecessor"]["resource_record"]["digest"]!=native_intent["predecessor_resource_digest"]):
+            raise ValueError("Port finalization predecessor journal changed")
+        receipts=tls._web_worker_receipts(native_journal)
+        if not receipts or any(r["boot_id"]!=native_commit["boot_id"] for r in receipts):
+            raise ValueError("Port finalization predecessor worker identity unavailable")
+        predecessor={"version":1,"boot_id":native_commit["boot_id"],
+            "workers":[list(w) for w in sorted({tuple(w) for r in receipts for w in r["workers"]})],
+            "resource_digests":sorted([native_journal["resource_record"]["digest"],
+                *(p["resource_record"]["digest"] for p in tls._retained_web_snapshots(native_journal))])}
+        predecessor["digest"]=_web_ingress_digest(predecessor)
+        _validate_port_frontend_predecessors(hold,predecessor)
+        hold["frontend_predecessors"]=predecessor
     hold["digest"]=_web_ingress_digest(hold)
     _port_finalization_store_hold(plane,hold)
     if _port_finalization_holds(plane)!={sid:hold}:
@@ -1685,6 +1819,365 @@ def _write_port_finalization_sqlite_preparation(plane,review,consents,*,native_i
         raise ValueError("Port finalization SQLite successor differs from review")
     return {"entity":{"type":"published-service","id":sid},"operation":"prepare-port-finalization",
         "hold":hold,"prepared_leases":prepared}
+
+
+def _assert_port_release_sqlite_current(plane,hold):
+    if not plane.conn.in_transaction or _port_finalization_holds(plane).get(hold["publication_id"])!=hold:
+        raise ValueError("Port release quarantine changed")
+    sid=hold["publication_id"]
+    epoch=plane.conn.execute("SELECT epoch FROM server_epoch WHERE id=1").fetchone()
+    row=plane.conn.execute("SELECT client_id,name,public_port,row_version,released,publication_mode,enabled "
+        "FROM published_services WHERE id=?",(sid,)).fetchone()
+    if (epoch is None or epoch[0]!=hold["server_epoch"] or row is None
+            or tuple(row)!=(hold["owner_id"],hold["name"],None,hold["generation"],0,"fqdn",0)
+            or plane.conn.execute("SELECT 1 FROM port_reservations WHERE public_port=? AND released=0",
+                                  (hold["port"],)).fetchone()
+            or plane.conn.execute("SELECT 1 FROM published_services WHERE public_port=? AND released=0",
+                                  (hold["port"],)).fetchone()):
+        raise ValueError("Port release canonical publication or reservation changed")
+    return hold
+
+
+def _prepare_port_registry_retirement(plane,hold,state,*,absence,predecessor_digest):
+    _assert_port_release_sqlite_current(plane,hold)
+    _assert_port_release_absence(hold,absence)
+    if hold["state"] not in ("JOURNAL_CONFIRMED","COLD_CONFIRMED"):
+        raise ValueError("Port registry retirement requires native-confirmed hold")
+    projection=_port_release_registry_projection(hold,state)
+    if projection["state"]!="ORIGINAL":
+        raise ValueError("Port registry original source unavailable")
+    retirement={"version":1,"source_digest":projection["source_digest"],"reserved":projection["reserved"],
+        "predecessor_digest":predecessor_digest,"absence":absence}
+    retirement["digest"]=_web_ingress_digest(retirement)
+    value={**hold,"state":"REGISTRY_RETIRING","registry_retirement":retirement}
+    value["digest"]=_web_ingress_digest({k:v for k,v in value.items() if k!="digest"})
+    _port_finalization_store_hold(plane,value)
+    _assert_port_release_sqlite_current(plane,value)
+    return value
+
+
+def _commit_port_registry_retirement(plane,hold,state,*,absence,predecessor_digest):
+    _assert_port_release_sqlite_current(plane,hold)
+    _assert_port_release_absence(hold,absence)
+    if (hold["state"]!="REGISTRY_RETIRING"
+            or hold["registry_retirement"]["predecessor_digest"]!=predecessor_digest
+            or absence["observed_at"]<hold["registry_retirement"]["absence"]["observed_at"]
+            or _port_release_registry_projection(hold,state)["state"]!="ABSENT"):
+        raise ValueError("Port registry retirement evidence incomplete")
+    value={**hold,"state":"RELEASED","release_absence":absence}
+    value["digest"]=_web_ingress_digest({k:v for k,v in value.items() if k!="digest"})
+    _port_finalization_store_hold(plane,value)
+    if (_port_finalization_records(plane).get(hold["publication_id"])!=value
+            or hold["port"] in port_finalization_quarantined_ports(plane)):
+        raise ValueError("Port numeric release ledger unconfirmed")
+    return value
+
+
+def _port_release_predecessor_identity(hold):
+    # Stable identity across the live and cold proofs; the proofs themselves
+    # separately establish all actual worker and resource absence.
+    return _web_ingress_digest({"publication_id":hold["publication_id"],
+        "review_digest":hold["review_digest"],"native_commit":hold["native_commit"]})
+
+
+def _validate_port_frontend_predecessors(hold,evidence):
+    if (not isinstance(evidence,dict) or set(evidence)!={"version","boot_id","workers","resource_digests","digest"}
+            or type(evidence["version"]) is not int or evidence["version"]!=1
+            or evidence["boot_id"]!=hold["native_commit"]["boot_id"]
+            or not isinstance(evidence["resource_digests"],list) or len(evidence["resource_digests"])<2
+            or evidence["resource_digests"]!=sorted(set(evidence["resource_digests"]))
+            or any(not isinstance(d,str) or not re.fullmatch(r"[0-9a-f]{64}",d) for d in evidence["resource_digests"])
+            or evidence["digest"]!=_web_ingress_digest({k:v for k,v in evidence.items() if k!="digest"})):
+        raise ValueError("invalid Port finalization predecessor evidence")
+    _validate_web_relay_commit_receipt({"schema_version":1,"intent_digest":hold["native_commit"]["intent_digest"],
+        "boot_id":evidence["boot_id"],"workers":evidence["workers"]},hold["native_commit"]["intent_digest"])
+    if {tuple(w) for w in evidence["workers"]}&{tuple(w) for w in hold["native_commit"]["workers"]}:
+        raise ValueError("Port finalization predecessor worker overlap")
+    return evidence
+
+
+def _validate_port_cold_retirement(hold,receipt):
+    fields={"version","state","predecessor_digest","frontend_sha256","boot_id",
+        "invocation","master_pid","master_start","workers","resource_digests","observed_at","digest"}
+    if (not isinstance(receipt,dict) or set(receipt)!=fields or type(receipt["version"]) is not int
+            or receipt["version"]!=1 or receipt["state"]!="COLD_RETIRED"
+            or receipt["predecessor_digest"]!=_port_release_predecessor_identity(hold)
+            or "frontend_predecessors" not in hold
+            or receipt["resource_digests"]!=hold["frontend_predecessors"]["resource_digests"]
+            or not isinstance(receipt["frontend_sha256"],str) or not re.fullmatch(r"[0-9a-f]{64}",receipt["frontend_sha256"])
+            or not isinstance(receipt["invocation"],str) or not re.fullmatch(r"[0-9a-f]{32}",receipt["invocation"])
+            or type(receipt["master_pid"]) is not int or receipt["master_pid"]<=1
+            or not isinstance(receipt["master_start"],str) or not re.fullmatch(r"[0-9]+",receipt["master_start"])
+            or not isinstance(receipt["resource_digests"],list) or len(receipt["resource_digests"])<2
+            or len(set(receipt["resource_digests"]))!=len(receipt["resource_digests"])
+            or any(not isinstance(d,str) or not re.fullmatch(r"[0-9a-f]{64}",d) for d in receipt["resource_digests"])
+            or type(receipt["observed_at"]) is not int or receipt["observed_at"]<hold["absence"]["observed_at"]
+            or receipt["digest"]!=_web_ingress_digest({k:v for k,v in receipt.items() if k!="digest"})):
+        raise ValueError("invalid Port cold retirement receipt")
+    _validate_web_relay_commit_receipt({"schema_version":1,"intent_digest":hold["native_commit"]["intent_digest"],
+        "boot_id":receipt["boot_id"],"workers":receipt["workers"]},hold["native_commit"]["intent_digest"])
+    if (receipt["boot_id"]==hold["native_commit"]["boot_id"]
+            and {tuple(w) for w in receipt["workers"]}&{
+                tuple(w) for w in [*hold["frontend_predecessors"]["workers"],*hold["native_commit"]["workers"]]}):
+        raise ValueError("Port cold retirement reused a predecessor worker")
+    return receipt
+
+
+def _port_cold_frontend_identity(generation,raw):
+    import drlink_mcp_tls as tls
+    workers=frozenset(generation._workers())
+    expected=tls._expected_relay_generation(raw,[])
+    digest=hashlib.sha256(raw).hexdigest()
+    if (not workers or generation.reload_pending or generation.previous_workers
+            or generation._worker_overlap is not None or getattr(generation,"_retained_worker_overlaps",[])
+            or generation.verified_generation!=(digest,workers)
+            or generation.verified_web_review is not None or generation.verified_web_peer is not None
+            or generation.path.read_bytes()!=raw or not generation._master_current()
+            or not generation._source_boundary_current(workers,expected)
+            or generation._workers()!=workers):
+        raise ValueError("Port cold clean frontend proof unavailable")
+    return {"frontend_sha256":digest,"boot_id":tls._native_boot_id(),
+        "invocation":generation.owner.unit[1],"master_pid":generation.owner.pid,
+        "master_start":generation.owner.start,"workers":[list(w) for w in sorted(workers)]}
+
+
+def record_port_finalization_cold_retirement(plane,allocator,generation):
+    """Capture the existing exact cold recovery result before journal removal.
+
+    Called only after actual strict native reload, negative route verification,
+    and removal of all receipted Web paths. No registry write or release here.
+    """
+    import time
+    import drlink_mcp_tls as tls
+    from drlink_frpc_supervisor import process_start
+    tls._installed_control_transaction_owner(generation.base,generation.reload_exact,generation.verify_exact)
+    if (generation.base!=Path("/") or Path(plane.root or "/").resolve()!=Path("/")
+            or plane.conn.in_transaction):
+        raise ValueError("Port cold retirement requires installed recovery owner")
+    record=tls._read_private_relay_frontend_journal(generation.base)
+    transition=(record or {}).get("port_finalization_transition")
+    if transition is None:
+        return None
+    sid=transition["publication_id"]
+    with allocator.registry_lock():
+        hold=_port_finalization_holds(plane).get(sid)
+        if hold is None:
+            return None
+        if (record["resource_phase"]!="RETIRING" or record["current_reviews"]
+                or record["current_web_review"] is not None
+                or transition["digest"]!=hold["native_commit"]["intent_digest"]
+                or transition["review_digest"]!=hold["review_digest"]
+                or record.get("port_finalization_commit",hold["native_commit"])!=hold["native_commit"]
+                or hold["state"] not in ("PREPARED","COLD_CONFIRMED")
+                    and "cold_retirement" not in hold
+                    and record.get("port_finalization_commit")!=hold["native_commit"]):
+            raise ValueError("Port cold retirement native transition changed")
+        snapshots=[record["resource_record"],*(p["resource_record"] for p in tls._retained_web_snapshots(record))]
+        evidence=_validate_port_frontend_predecessors(hold,hold.get("frontend_predecessors"))
+        def previous_absent():
+            return (evidence["boot_id"]!=tls._native_boot_id()
+                or not any(process_start(pid)==start for pid,start in
+                    [*evidence["workers"],*hold["native_commit"]["workers"]]))
+        if (sorted(p["digest"] for p in snapshots)!=evidence["resource_digests"]
+                or not previous_absent()):
+            raise ValueError("Port cold retirement exact predecessor worker absence unavailable")
+        raw=record["candidate"]
+        if (not all(tls._web_resource_paths_absent(p) for p in snapshots)
+                or tls._read_web_resource_inventory(generation.base)
+                or generation.render_candidate([])[0]!=raw):
+            raise ValueError("Port cold retirement resource absence unavailable")
+        identity=_port_cold_frontend_identity(generation,raw)
+        receipt={"version":1,"state":"COLD_RETIRED","predecessor_digest":_port_release_predecessor_identity(hold),
+            **identity,"resource_digests":sorted(p["digest"] for p in snapshots),"observed_at":int(time.time())}
+        receipt["digest"]=_web_ingress_digest(receipt)
+        _validate_port_cold_retirement(hold,receipt)
+        def writer():
+            _assert_port_release_sqlite_current(plane,hold)
+            if (any(lease["phase"]!="RETIRING" for lease in _web_relay_leases_locked(plane)[0].values())
+                    or tls._read_private_relay_frontend_journal(generation.base)!=record
+                    or _port_cold_frontend_identity(generation,raw)!=identity
+                    or not previous_absent()
+                    or not all(tls._web_resource_paths_absent(p) for p in snapshots)):
+                raise ValueError("Port cold retirement authority changed")
+            return _write_port_cold_retirement(plane,hold,receipt)
+        return plane.operate("record Port cold retirement",
+            "Retain exact retired frontend evidence without restoring or granting old leases",writer)
+
+
+def _write_port_cold_retirement(plane,hold,receipt):
+    _assert_port_release_sqlite_current(plane,hold)
+    _validate_port_cold_retirement(hold,receipt)
+    if any(l["phase"]!="RETIRING" for l in _web_relay_leases_locked(plane)[0].values()):
+        raise ValueError("Port cold retirement requires quarantined private leases")
+    value={**hold,"cold_retirement":receipt}
+    if hold["state"]=="PREPARED":
+        value["state"]="COLD_CONFIRMED"
+    value["digest"]=_web_ingress_digest({k:v for k,v in value.items() if k!="digest"})
+    _port_finalization_store_hold(plane,value)
+    _assert_port_release_sqlite_current(plane,value)
+    return value
+
+
+def _live_port_release_predecessor_digest(generation,hold):
+    """Independent absence of all old frontend workers and owned paths.
+
+    A reaped bit, scheduler receipt or historical absence alone is not a
+    release grant. Require exact live installed configuration and proof.
+    """
+    import drlink_mcp_tls as tls
+    from drlink_frpc_supervisor import process_start
+    if type(generation) is not tls.NativeInstalledRelayFrontendGeneration or generation.base!=Path("/"):
+        raise ValueError("Port release requires installed native frontend owner")
+    record=tls._read_private_relay_frontend_journal(generation.base)
+    if (record is None or record.get("resource_phase")!="ACTIVE"
+            or record.get("port_finalization_commit")!=hold["native_commit"]
+            or record.get("port_finalization_transition",{}).get("review_digest")!=hold["review_digest"]
+            or record["current_web_review"]["plan_digest"]!=hold["plan_digest"]
+            or record["port_finalization_transition"]["publication_id"]!=hold["publication_id"]):
+        raise ValueError("Port release native journal authority unavailable")
+    priors=tls._retained_web_snapshots(record)
+    receipts=tls._web_worker_receipts(record)
+    if (not priors or not receipts or any(not p["reaped"] or p.get("scheduler_drained") is not True
+            or not tls._web_resource_paths_absent(p["resource_record"]) for p in priors)
+            or any(r["boot_id"]!=tls._native_boot_id() for r in receipts)):
+        raise ValueError("Port release predecessor resources not reaped")
+    retired={tuple(w) for r in receipts for w in r["workers"]}
+    workers=frozenset(generation._workers())
+    current=record["resource_record"]
+    expected=tls._expected_relay_generation(record["candidate"],record["current_reviews"],record["current_web_review"])
+    if (not workers or retired&workers or any(process_start(pid)==start for pid,start in retired)
+            or generation.reload_pending or generation.previous_workers
+            or generation._worker_overlap is not None or getattr(generation,"_retained_worker_overlaps",[])
+            or generation.path.read_bytes()!=record["candidate"]
+            or generation.verified_generation!=(record["candidate_sha256"],workers)
+            or generation.verified_web_review!=record["current_web_review"]
+            or generation.verified_web_peer is None or not generation.verified_web_peer.current()
+            or not generation._master_current() or not generation._source_boundary_current(workers,expected)
+            or tls._read_web_resource_inventory(generation.base)!={current["transaction_id"]:current}):
+        raise ValueError("Port release exact predecessor worker absence unavailable")
+    tls._require_installed_web_transaction(generation,record,current)
+    if (generation._workers()!=workers or tls._read_private_relay_frontend_journal(generation.base)!=record
+            or any(process_start(pid)==start for pid,start in retired)):
+        raise ValueError("Port release native predecessor proof changed")
+    return _port_release_predecessor_identity(hold)
+
+
+class NativePortRegistryRetirement:
+    """Exact live release/retry owner; no installed dispatch or public API.
+
+    The supervisor and lifecycle locks enclose the registry transaction.
+    Native absence is observed before preparation and again after durable
+    registry readback. The sticky name fence and numeric hold survive every
+    intermediate write. A retry accepts only the retained original or absent
+    projection; it never rewinds an unrelated registry change.
+    """
+    def __init__(self,plane,allocator,generation,*,current):
+        import drlink_mcp_tls as tls
+        if (type(generation) is not tls.NativeInstalledRelayFrontendGeneration
+                or generation.base!=Path("/") or Path(plane.root or "/").resolve()!=Path("/")
+                or not callable(current)):
+            raise ValueError("Port release requires installed native transaction owner")
+        tls._installed_control_transaction_owner(generation.base,generation.reload_exact,generation.verify_exact)
+        self.plane,self.allocator,self.generation,self.current=plane,allocator,generation,current
+
+    def _cold_candidate(self,hold):
+        import drlink_mcp_tls as tls
+        from drlink_frpc_supervisor import process_start
+        _validate_port_cold_retirement(hold,hold["cold_retirement"])
+        evidence=_validate_port_frontend_predecessors(hold,hold["frontend_predecessors"])
+        if (evidence["boot_id"]==tls._native_boot_id()
+                and any(process_start(pid)==start for pid,start in
+                    [*evidence["workers"],*hold["native_commit"]["workers"]])):
+            raise ValueError("Port cold recovery predecessor worker reappeared")
+        if (tls._read_private_relay_frontend_journal(self.generation.base) is not None
+                or tls._read_web_resource_inventory(self.generation.base)
+                or any(lease["phase"]!="RETIRING" for lease in _web_relay_leases_locked(self.plane)[0].values())
+                or self.current(hold) is not True):
+            raise ValueError("Port cold recovery requires retired private authority")
+        raw=self.generation.render_candidate([])[0]
+        if self.generation.path.read_bytes()!=raw:
+            raise ValueError("Port cold recovery requires exact canonical empty frontend")
+        return raw
+
+    def _qualify_cold(self,hold):
+        import drlink_mcp_tls as tls
+        raw=self._cold_candidate(hold)
+        # If the exact retired generation is still live, re-observe it.
+        # Otherwise require a fresh native reload and all prior workers gone;
+        # a new process cannot inherit a historical configuration receipt.
+        receipt=hold["cold_retirement"]
+        try:
+            identity=_port_cold_frontend_identity(self.generation,raw)
+        except ValueError:
+            identity=None
+        if identity!={k:receipt[k] for k in ("frontend_sha256","boot_id","invocation",
+                "master_pid","master_start","workers")}:
+            self.generation.reload_exact()
+        if not self.generation.verify_exact(tls._expected_relay_generation(raw,[])):
+            raise ValueError("Port cold recovery fresh native proof unavailable")
+        self._cold_verified=_port_cold_frontend_identity(self.generation,raw)
+
+    def proof(self,hold):
+        if self.current(hold) is not True:
+            raise ValueError("Port release serving authority changed")
+        if "cold_retirement" in hold:
+            raw=self._cold_candidate(hold)
+            if _port_cold_frontend_identity(self.generation,raw)!=getattr(self,"_cold_verified",None):
+                raise ValueError("Port cold recovery native generation changed")
+            return _port_release_predecessor_identity(hold)
+        return _live_port_release_predecessor_digest(self.generation,hold)
+
+    def run(self,sid):
+        from frp_control_locks import acquire_lifecycle_lock
+        plane=self.plane
+        if plane.conn.in_transaction:
+            raise ValueError("Port release requires independent transaction")
+        with acquire_lifecycle_lock(self.generation.base,timeout=30),self.allocator.remote_service_transaction():
+            hold=_port_finalization_holds(plane).get(sid)
+            if hold is None or hold["state"] not in ("JOURNAL_CONFIRMED","COLD_CONFIRMED","REGISTRY_RETIRING"):
+                raise ValueError("Port release native-confirmed quarantine unavailable")
+            plane.conn.execute("BEGIN")
+            try:
+                _assert_port_release_sqlite_current(plane,hold)
+            finally:
+                plane._rollback_open_transaction()
+            if "cold_retirement" in hold:
+                self._qualify_cold(hold)
+            predecessor=self.proof(hold)
+            state=self.allocator.load_registry()
+            if hold["state"] in ("JOURNAL_CONFIRMED","COLD_CONFIRMED"):
+                absence=observe_main_frps_legacy_absence(plane,sid)
+                if self.proof(hold)!=predecessor:
+                    raise ValueError("Port release predecessor changed before preparation")
+                def prepare():
+                    return _prepare_port_registry_retirement(plane,hold,state,
+                        absence=absence,predecessor_digest=predecessor)
+                hold=plane.operate("prepare Port registry retirement","Retain numeric quarantine and exact registry CAS",prepare)
+            if hold["registry_retirement"]["predecessor_digest"]!=predecessor:
+                raise ValueError("Port release retained predecessor identity changed")
+            # Re-observe even on a retry after a prior ambiguous registry
+            # write; absence is never inherited from the prepared record.
+            observe_main_frps_legacy_absence(plane,sid)
+            if self.proof(hold)!=predecessor or self.allocator.load_registry()!=state:
+                raise ValueError("Port release authority changed before registry retirement")
+            successor=_port_release_registry_successor(hold,state)
+            self.allocator.commit_port_finalization_registry(self,hold,state,successor)
+            if self.allocator.load_registry()!=successor or self.proof(hold)!=predecessor:
+                raise ValueError("Port registry retirement readback unconfirmed")
+            absence=observe_main_frps_legacy_absence(plane,sid)
+            if self.proof(hold)!=predecessor:
+                raise ValueError("Port release predecessor changed after registry retirement")
+            def commit():
+                if self.allocator.load_registry()!=successor:
+                    raise ValueError("Port registry changed before numeric release")
+                return _commit_port_registry_retirement(plane,hold,successor,
+                    absence=absence,predecessor_digest=predecessor)
+            released=plane.operate("confirm Port registry retirement",
+                "Release exact numeric endpoint; retain retired name tombstone",commit)
+            if (_port_finalization_records(plane).get(sid)!=released
+                    or self.allocator.load_registry()!=successor):
+                raise ValueError("Port numeric release readback unconfirmed")
+            return released
 
 
 def _assert_port_finalization_hold_current(plane,review,prepared,hold):
@@ -4254,8 +4747,8 @@ def assert_web_relay_quiescent(root,*,allow_legacy_unreadable=False):
                 if legacy:
                     return
                 raise ValueError('private Relay lease inventory unavailable before maintenance')
-            if conn.execute("SELECT 1 FROM system_meta WHERE key GLOB ? LIMIT 1",
-                            (_PORT_FINALIZATION_HOLD_PREFIX+'*',)).fetchone() is not None:
+            from types import SimpleNamespace
+            if _port_finalization_holds(SimpleNamespace(conn=conn)):
                 raise ValueError("Port finalization quarantine requires explicit recovery before maintenance")
             retained=conn.execute("SELECT 1 FROM system_meta WHERE key GLOB ? LIMIT 1",
                                   (_WEB_RELAY_LEASE_PREFIX+'*',)).fetchone()
@@ -5258,7 +5751,7 @@ class NativePortFinalizationTransition:
                 if self._native_proof(confirmed=False)!=(observed,commit):
                     raise ValueError("Port finalization native proof changed before SQLite preparation")
                 result=_write_port_finalization_sqlite_preparation(plane,self.review,self.consents,
-                    native_intent=self.intent,native_commit=commit)
+                    native_intent=self.intent,native_commit=commit,native_journal=observed)
                 if self._native_proof(confirmed=False)!=(observed,commit):
                     raise ValueError("Port finalization native proof changed during SQLite preparation")
                 return result

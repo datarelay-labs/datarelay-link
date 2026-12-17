@@ -1596,7 +1596,8 @@ class PrivateWebRelaySupervisor:
                     if 'control_review' in lease.get('material_receipt',{})]
             return tls.recover_private_relay_frontend(self._plane.root,
                 quarantine=quarantine,reload_exact=generation.reload_exact,
-                verify_exact=generation.verify_exact,retained_reviews=reviews)
+                verify_exact=generation.verify_exact,retained_reviews=reviews,
+                port_recovery=(self._plane,self._allocator) if generation.base==Path("/") else None)
 
     def open_recovered_frontend_owner(self,*,generation):
         """Explicit startup seam; quarantine before attaching dispatch.
@@ -4153,6 +4154,41 @@ class SharedRelayFrontendOwner:
             self._retained_web_stages=[]
             return True
 
+    def retire_finalized_port_registry(self,publication_id):
+        """Explicit internal live owner; no automatic release until adoption gates."""
+        import frp_frontend as frontend
+        supervisor=self.supervisor
+        with supervisor._lock:
+            def current(hold):
+                stage=self._web_stage
+                scheduler=supervisor._ingress
+                if "cold_retirement" in hold:
+                    records,_=frontend._web_relay_leases_locked(supervisor._plane)
+                    return (not self.blocked and stage is None and scheduler is None
+                        and not self.reviews and not supervisor._lanes
+                        and getattr(self,"_web_successor",None) is None
+                        and getattr(self,"_web_predecessor",None) is None
+                        and not getattr(self,"_retained_web_stages",[])
+                        and getattr(supervisor,"_draining_ingress",None) is None
+                        and all(l["phase"]=="RETIRING" for l in records.values()))
+                if (self.blocked or stage is None or scheduler is None or scheduler.direct
+                        or scheduler.peer is not stage["peer"] or not scheduler.current()
+                        or getattr(self,"_web_successor",None) is not None
+                        or getattr(self,"_web_predecessor",None) is not None
+                        or getattr(self,"_retained_web_stages",[])
+                        or getattr(supervisor,"_draining_ingress",None) is not None
+                        or stage["resources"].plan["digest"]!=hold["plan_digest"]):
+                    return False
+                records,_=frontend._web_relay_leases_locked(supervisor._plane)
+                return (bool(records) and set(records)==set(supervisor._lanes)
+                    and all(records[lid]==lane["lease"] and supervisor._authority_current(lane)
+                        and scheduler.lease_admission_current(lid)
+                        and lane["lease"].get("port_finalization_authority",{}).get("state")=="COMMITTED"
+                        for lid,lane in supervisor._lanes.items()))
+            owner=frontend.NativePortRegistryRetirement(supervisor._plane,supervisor._allocator,
+                self.generation,current=current)
+            return owner.run(publication_id)
+
     def _current_port_finalization_review(self):
         """Live owner review, with no staged native or durable effect."""
         import frp_frontend as frontend
@@ -4419,7 +4455,9 @@ class SharedRelayFrontendOwner:
                         if "control_review" in lease.get("material_receipt",{})]
             result=tls.recover_private_relay_frontend(self.generation.base,
                 quarantine=quarantine,reload_exact=self.generation.reload_exact,
-                verify_exact=self.generation.verify_exact,retained_reviews=reviews)
+                verify_exact=self.generation.verify_exact,retained_reviews=reviews,
+                port_recovery=(self.supervisor._plane,self.supervisor._allocator)
+                    if self.generation.base==Path("/") else None)
             if (tls._read_web_resource_record(self.generation.base) is not None
                     or tls._read_private_relay_frontend_journal(self.generation.base) is not None
                     or any(item is not None and not item.paths_absent() for item in (scheduler,predecessor))):

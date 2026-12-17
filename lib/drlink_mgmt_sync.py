@@ -3258,6 +3258,8 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
 
     def write():
         nonlocal endpoint_port, proxy_id, publication, status, reason, desired_hostname
+        from frp_frontend import assert_port_legacy_name_not_retired
+        assert_port_legacy_name_not_retired(plane,client["id"],name)
         if expected_epoch is not None:
             _check_pending_web_epoch(plane, expected_epoch)
         if expected_version is not None:

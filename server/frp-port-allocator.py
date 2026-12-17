@@ -2366,11 +2366,57 @@ class Allocator:
             from frp_frontend import assert_port_finalization_registry_preserved
             if RP is None:
                 raise ValueError("SQLite authority unavailable")
-            assert_port_finalization_registry_preserved(RP.root_from_cfg(self.cfg),state)
+            root=RP.root_from_cfg(self.cfg)
+            from frp_frontend import read_port_finalization_holds
+            holds=read_port_finalization_holds(root)
+            previous=self.load_registry() if any(h["state"]=="REGISTRY_RETIRING" for h in holds.values()) else None
+            assert_port_finalization_registry_preserved(root,state,previous=previous)
         except Exception as exc:
             raise RegistrySchemaError("Port finalization quarantine registry authority unavailable: %s" % exc) from exc
         Path(self.registry_file).parent.mkdir(parents=True, exist_ok=True)
         atomic_write_json(self.registry_file, state)
+
+    def commit_port_finalization_registry(self,owner,hold,original,successor):
+        """Dedicated, exact CAS; no optional bypass on ordinary save_registry."""
+        from frp_frontend import (NativePortRegistryRetirement,_port_finalization_holds,
+            _port_release_registry_successor,_port_release_registry_projection)
+        from frp_control_locks import fsync_dir
+        if (type(owner) is not NativePortRegistryRetirement or owner.allocator is not self
+                or getattr(self,"_remote_service_owner",None)!=threading.get_ident()
+                or owner.plane.conn.in_transaction
+                or _port_finalization_holds(owner.plane).get(hold["publication_id"])!=hold
+                or owner.proof(hold)!=hold["registry_retirement"]["predecessor_digest"]
+                or self.load_registry()!=original
+                or _port_release_registry_successor(hold,original)!=successor):
+            raise RegistrySchemaError("Port registry retirement exact owner or CAS unavailable")
+        live=Path(self.registry_file)
+        if live.is_symlink() or not live.is_file():
+            raise RegistrySchemaError("Port registry retirement live projection unavailable")
+        require_registry_v2(successor)
+        validate_registry_invariants(successor,self.cfg)
+        # The legacy mirror can be used by load_registry after loss of the
+        # live file. Retire its exact matching endpoint first; leave all
+        # unrelated records as-is. Ambiguous mirror ownership fails closed.
+        legacy=live.resolve().parent.parent/"registry.json"
+        mirrors=[]
+        if legacy!=live.resolve() and os.path.lexists(legacy):
+            if legacy.is_symlink() or not legacy.is_file():
+                raise RegistrySchemaError("Port registry retirement legacy projection unavailable")
+            prior=load_json(legacy)
+            require_registry_v2(prior)
+            projected=_port_release_registry_successor(hold,prior)
+            validate_registry_invariants(projected,self.cfg)
+            mirrors.append((legacy,prior,projected))
+        for path,before,after in [*mirrors,(live,original,successor)]:
+            if load_json(path)!=before:
+                raise RegistrySchemaError("Port registry retirement projection changed")
+            if before!=after:
+                atomic_write_json(path,after)
+            if load_json(path)!=after or not fsync_dir(path.parent):
+                raise RegistrySchemaError("Port registry retirement durability unconfirmed")
+        if (self.load_registry()!=successor or _port_release_registry_projection(hold,successor)["state"]!="ABSENT"
+                or owner.proof(hold)!=hold["registry_retirement"]["predecessor_digest"]):
+            raise RegistrySchemaError("Port registry retirement readback changed")
 
     def used_ports(self, state):
         return used_ports_from_state(state)

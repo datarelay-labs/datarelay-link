@@ -3479,6 +3479,8 @@ class ControlPlane:
 
         def write():
             nonlocal refresh_sni
+            from frp_frontend import assert_port_legacy_name_not_retired
+            assert_port_legacy_name_not_retired(self,client["id"],name)
             existing = self.conn.execute(
                 "SELECT * FROM published_services WHERE client_id = ? AND name = ?",
                 (client["id"], name),
