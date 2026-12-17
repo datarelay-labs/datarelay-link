@@ -394,6 +394,9 @@ def authorize_remote(
             binding=expected_relay_binding
             if expected_fixture_binding is not None or not isinstance(binding,dict):
                 raise ValueError("ambiguous relay scope")
+            if verified_public_relay_lease is not None:
+                from frp_frontend import web_relay_policy_route
+                binding=web_relay_policy_route(verified_public_relay_lease,binding)
             publication=plane.conn.execute(
                 "SELECT * FROM published_services WHERE id=? AND released=0",
                 (mapped["published_id"],)).fetchone()

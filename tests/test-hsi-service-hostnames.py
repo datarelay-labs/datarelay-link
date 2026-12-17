@@ -2726,6 +2726,124 @@ class HsiServiceHostnames(unittest.TestCase):
                             two["digest"]=f._web_ingress_digest({k:v for k,v in two.items() if k!="digest"})
                             with self.assertRaisesRegex(ValueError,"every serving owner"):
                                 f.assert_port_finalization_consents(two,{claimed["lease_id"]:receipt})
+                            # Native journal/lease authority transformation.
+                            # The fixture supplies the independently qualified
+                            # resource/worker receipts; it does not claim a
+                            # native reload or a real finalization transaction.
+                            from copy import deepcopy
+                            consents={claimed["lease_id"]:receipt}
+                            records={claimed["lease_id"]:claimed}
+                            self.assertEqual(f.assert_port_finalization_data_current(self.plane,preview,consents),preview)
+                            legacy_sni_map=plan["topology"]["existing_frontend"]["legacy_sni"]
+                            self.assertEqual(f.project_port_finalization_legacy_sni(preview,legacy_sni_map),
+                                successor["topology"]["existing_frontend"]["legacy_sni"])
+                            with self.assertRaisesRegex(ValueError,"legacy SNI changed"):
+                                f.project_port_finalization_legacy_sni(preview,{**legacy_sni_map,"unrelated.example.com":12345})
+                            detached=object.__new__(f.NativeWebIngressResources)
+                            detached.port_finalization_review=preview
+                            with self.assertRaisesRegex(ValueError,"cannot transfer before authority commit"):
+                                detached.transfer(None)
+                            before={**web,"socket_generation":"1"*32}
+                            after={**deepcopy(before),"plan_digest":successor["digest"],"socket_generation":"2"*32}
+                            after["routes"][0]["generation"]+=1
+                            predecessor={"transaction_id":"1"*32,"socket_generation":"1"*32,
+                                "plan_digest":plan["digest"],"candidate_sha256":sha,"phase":"STAGED","pending":None}
+                            predecessor["digest"]=f._web_ingress_digest(predecessor)
+                            staged={"transaction_id":"2"*32,"socket_generation":"2"*32,
+                                "plan_digest":successor["digest"],"prior_sha256":sha,
+                                "candidate_sha256":"3"*64,"phase":"STAGED","pending":None,
+                                "port_finalization_successor":candidate}
+                            staged["directory"]=str(Path(self.tmp,"sockets"))
+                            staged["sockets"]={f.native_ingress_socket_path(staged["directory"],r,
+                                socket_generation=staged["socket_generation"]):[1,2] for r in after["routes"]}
+                            staged["digest"]=f._web_ingress_digest(staged)
+                            fresh={**absence,"observed_at":int(time.time())}
+                            fresh["digest"]=f._web_ingress_digest({k:v for k,v in fresh.items() if k!="digest"})
+                            def native(**overrides):
+                                return f.build_port_finalization_native_intent(preview,consents,**{
+                                    "before":before,"after":after,"predecessor":predecessor,"snapshot":staged,
+                                    "historical_absence":absence,"fresh_absence":fresh,
+                                    "control_reviews":[control],**overrides})
+                            native_intent=native()
+                            self.assertTrue(tls._web_resource_review_matches(staged,after,
+                                port_finalization_transition=native_intent))
+                            self.assertFalse(tls._web_resource_review_matches(staged,after))
+                            with mock.patch("time.time",return_value=fresh["observed_at"]+91):
+                                with self.assertRaisesRegex(ValueError,"fresh main FRPS"):
+                                    native()
+                            changed=deepcopy(after);changed["routes"][0]["relay_port"]+=1
+                            with self.assertRaisesRegex(ValueError,"successor route changed"):
+                                native(after=changed)
+                            commit={"schema_version":1,"intent_digest":native_intent["digest"],
+                                "boot_id":absence["boot_id"],"workers":[[234,"2"]]}
+                            prepared_set=f.prepare_port_finalization_lease_authorities(preview,consents,records,
+                                native_intent=native_intent,native_commit=commit)
+                            prepared_lease=prepared_set[claimed["lease_id"]]
+                            self.assertEqual(prepared_lease["scope"],original_scope)
+                            with self.assertRaisesRegex(ValueError,"awaits durable journal"):
+                                f.web_relay_effective_plan_digest(prepared_lease)
+                            with self.assertRaisesRegex(ValueError,"awaits durable journal"):
+                                f.web_relay_policy_route(prepared_lease,binding)
+                            native_journal={"resource_phase":"ACTIVE","resource_record":staged,
+                                "web_predecessor":{"resource_record":predecessor},
+                                "previous_web_review":before,"current_web_review":after,
+                                "previous_sha256":sha,"candidate_sha256":staged["candidate_sha256"],
+                                "previous_reviews":[control],"current_reviews":[control],
+                                "worker_predecessor":{"boot_id":commit["boot_id"],"workers":[[123,"1"]]},
+                                "port_finalization_transition":native_intent,"port_finalization_commit":commit}
+                            def confirm(**overrides):
+                                return f.confirm_port_finalization_lease_authorities(preview,consents,prepared_set,
+                                    native_intent=native_intent,native_commit=commit,journal={**native_journal,**overrides})
+                            with self.assertRaisesRegex(ValueError,"durable native journal"):
+                                confirm(resource_phase="APPLYING")
+                            with self.assertRaisesRegex(ValueError,"durable native journal"):
+                                confirm(port_finalization_commit=None)
+                            with self.assertRaisesRegex(ValueError,"durable native journal"):
+                                confirm(current_reviews=[])
+                            self.assertEqual(tls._validate_port_finalization_snapshot_commit(native_journal,staged),commit)
+                            with self.assertRaises(ValueError):
+                                tls._validate_port_finalization_snapshot_commit({**native_journal,"port_finalization_commit":None},staged)
+                            with self.assertRaisesRegex(ValueError,"requires committed serving"):
+                                tls._web_active_resource_inventory({"schema_version":3,"resource_phase":"ACTIVE",
+                                    "resource_record":staged,"port_finalization_transition":native_intent})
+                            with self.assertRaisesRegex(ValueError,"durable native journal"):
+                                confirm(worker_predecessor={"boot_id":commit["boot_id"],"workers":commit["workers"]})
+                            committed=confirm()[claimed["lease_id"]]
+                            self.assertEqual(committed["scope"],original_scope)
+                            self.assertEqual(committed["material_receipt"],claimed["material_receipt"])
+                            self.assertEqual(committed["runtime_claim"],claimed["runtime_claim"])
+                            self.assertEqual(f._web_relay_effective_scope(committed),projected)
+                            self.assertEqual(f._web_relay_publication_bindings(committed),preview["successor_bindings"])
+                            self.assertEqual(f.web_relay_policy_route(committed,binding),projected["routes"][proxy])
+                            with self.assertRaisesRegex(ValueError,"signed wire"):
+                                f.web_relay_policy_route(committed,projected["routes"][proxy])
+                            bad=deepcopy(committed);bad["port_finalization_authority"]["projected_scope_digest"]="9"*64
+                            bad["port_finalization_authority"]["digest"]=f._web_ingress_digest(
+                                {k:v for k,v in bad["port_finalization_authority"].items() if k!="digest"})
+                            with self.assertRaisesRegex(ValueError,"effective scope changed"):
+                                f.web_relay_effective_plan_digest(bad)
+                            # Exercise real SQLite ledger parsing and the
+                            # canonical policy in a rolled-back fixture.
+                            self.plane.conn.execute("BEGIN IMMEDIATE")
+                            try:
+                                f._web_relay_store_lease(self.plane,prepared_lease)
+                                self.assertEqual(f._web_relay_leases_locked(self.plane)[0][claimed["lease_id"]],prepared_lease)
+                                self.assertEqual(decide(proof=prepared_lease)["decision"],"DENY")
+                                f._web_relay_store_lease(self.plane,committed)
+                                self.assertEqual(decide(proof=committed)["decision"],"DENY") # prior plan cannot serve new authority
+                                pub=preview["successor_publication"]
+                                self.plane.conn.execute("UPDATE published_services SET publication_mode=?,public_port=?,public_hostname=?,"
+                                    "publication_intent_json=?,enabled=?,row_version=? WHERE id=?",
+                                    (pub["publication_mode"],pub["public_port"],pub["public_hostname"],pub["publication_intent_json"],
+                                     pub["enabled"],pub["row_version"],sid))
+                                with mock.patch.object(f,"plan_pending_web_ingress",return_value=successor):
+                                    self.assertTrue(f.assert_current_public_web_admission(self.plane,projected["routes"][proxy],committed))
+                                    self.assertEqual(decide(proof=committed)["decision"],"ALLOW")
+                                    self.assertEqual(decide(proof=claimed)["decision"],"DENY")
+                                    self.assertEqual(decide(proof=committed,route=projected["routes"][proxy])["decision"],"DENY")
+                                    self.assertEqual(decide(source="203.0.113.9",proof=committed)["decision"],"DENY")
+                            finally:
+                                self.plane._rollback_open_transaction()
                             self.assertEqual(self.plane.current_revision(),rev)
                             self.assertEqual(f.plan_pending_web_ingress(self.plane),plan)
                             self.assertEqual(f._port_web_execution(self.plane,sid)["result"],result)

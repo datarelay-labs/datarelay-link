@@ -1334,128 +1334,182 @@ def review_port_web_finalization(plane,sid):
     Finalization must later re-observe native absence and commit both native
     adoption and registry/DB recovery under the existing lifecycle authority.
     """
-    from copy import deepcopy
-    from frp_hostname import normalize_stored_public_hostname
-    from drlink_control_db import utc_now_iso
     if plane.conn.in_transaction:
         raise ValueError("Port finalization review requires independent transaction")
     plane.conn.execute("BEGIN IMMEDIATE")
     try:
-        cutover=_port_web_cutover(plane,sid)
-        preparation=_port_web_migrations(plane).get(sid)
-        execution=_port_web_execution(plane,sid)
-        observation=_validate_main_frps_absence(
-            _read_port_web_operation(plane,_PORT_WEB_SERVER_ABSENCE_PREFIX,sid),sid)
-        targets=[r for r in _legacy_port_registration_targets(plane) if r["publication_id"]==sid]
-        if (cutover is None or cutover["state"]!="LEGACY_FENCED" or preparation is None
-                or execution is None or execution["result"] is None or len(targets)!=1
-                or observation["intent_digest"]!=execution["intent"]["digest"]
-                or observation["agent_result_digest"]!=_web_ingress_digest(execution["result"])
-                or observation["target_digest"]!=_web_ingress_digest(targets[0])
-                or _review_port_web_cutover_locked(plane,sid)!=cutover["review"]):
-            raise ValueError("Port finalization authority unavailable")
-        prior=plan_pending_web_ingress(plane)
-        records,_=_web_relay_leases_locked(plane)
-        bindings={}
-        cohort={}
-        for lid,lease in sorted(records.items()):
-            if (lease["phase"]!="RESERVED" or _web_relay_role(records,lease)!="SERVING"
-                    or "runtime_claim" not in lease or "direct_ingress" in lease
-                    or web_relay_effective_plan_digest(lease)!=prior["digest"]):
-                raise ValueError("Port finalization requires settled serving cohort")
-            owned=_web_relay_publication_bindings(lease)
-            if set(owned)&set(bindings):
-                raise ValueError("duplicate Port finalization binding")
-            bindings.update(owned)
-            cohort[lid]={"owner_id":lease["scope"]["owner_id"],"scope_digest":lease["scope"]["digest"],
-                "claim_id":lease["runtime_claim"]["claim_id"],"lease_digest":_web_ingress_digest(lease)}
-        validate_web_ingress_relay_bindings(prior,bindings)
-        source=preparation["review"]["source"]
-        candidate=preparation["review"]["candidate"]
-        owner=preparation["review"]["owner_id"]
-        source_row=plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone()
-        intent={k:candidate[k] for k in ("application","public_scheme","tls_mode","hostname_intent","desired_enabled")}
-        intent.update(preparation["origin"])
-        plane.conn.execute("SAVEPOINT port_finalization_preview")
-        try:
-            changed=plane.conn.execute(
-                "UPDATE port_reservations SET released=1 WHERE public_port=? AND client_id=? "
-                "AND service_id=? AND service_name=? AND released=0",
-                (source["port"],owner,sid,source["name"]))
-            if changed.rowcount!=1:
-                raise ValueError("original Port reservation changed")
-            changed=plane.conn.execute(
-                "UPDATE published_services SET service_type='tcp',publication_mode='fqdn',public_port=NULL,"
-                "public_hostname=?,publication_intent_json=?,enabled=0,row_version=row_version+1,updated_at=? "
-                "WHERE id=? AND client_id=? AND row_version=? AND released=0 AND publication_mode='port' "
-                "AND public_port=? AND enabled=1",
-                (candidate["hostname"],json.dumps(intent,sort_keys=True,separators=(",",":")),
-                    utc_now_iso(),sid,owner,source["generation"],source["port"]))
-            if changed.rowcount!=1:
-                raise ValueError("original publication changed")
-            changed=plane.conn.execute(
-                "UPDATE remote_service_meta SET status='DEGRADED',pending_allocation=1,runtime_verified=0,"
-                "reason='Shared web ingress not qualified.' WHERE service_id=? AND delete_pending=0",
-                (sid,))
-            if changed.rowcount!=1:
-                raise ValueError("original Remote Service metadata changed")
-            for prefix in (_PORT_WEB_MIGRATION_PREFIX,_PORT_WEB_CUTOVER_PREFIX,
-                           _PORT_WEB_RETIRE_PREFIX,_PORT_WEB_EXECUTION_PREFIX):
-                if plane.conn.execute("DELETE FROM system_meta WHERE key=?",(prefix+sid,)).rowcount!=1:
-                    raise ValueError("original migration transaction changed")
-            successor=plan_pending_web_ingress(plane)
-            projected_row=plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone()
-        finally:
-            plane.conn.execute("ROLLBACK TO SAVEPOINT port_finalization_preview")
-            plane.conn.execute("RELEASE SAVEPOINT port_finalization_preview")
-        # A real configuration mutation advances the canonical revision once.
-        successor["revision"]=prior["revision"]+1
-        successor["digest"]=_web_ingress_digest({k:v for k,v in successor.items() if k!="digest"})
-        before={r["id"]:r for r in prior["routes"]}
-        after={r["id"]:r for r in successor["routes"]}
-        if set(before)!=set(after) or sid not in before or any(before[k]!=after[k] for k in before if k!=sid):
-            raise ValueError("Port finalization changed unrelated route authority")
-        old,new=before[sid],after[sid]
-        expected={k:v for k,v in old.items() if k!="migration_digest"}
-        expected["generation"]=source["generation"]+1
-        if new!=expected or new["state"]!="REVIEWED_INTENT":
-            raise ValueError("Port finalization changed the reviewed FQDN route")
-        # Only the original legacy SNI and its hostname reservation may disappear.
-        expected_topology=deepcopy(prior["topology"])
-        old_host=normalize_stored_public_hostname(source["hostname"]) if source["hostname"] else None
-        old_frontend=expected_topology.get("existing_frontend",{})
-        legacy=old_frontend.get("legacy_sni",{})
-        if old_host in legacy:
-            if legacy[old_host]!=source["port"]:
-                raise ValueError("old SNI is not the reviewed source")
-            del legacy[old_host]
-        actual_hosts=set(successor["topology"]["reserved_authorities"])
-        prior_hosts=set(expected_topology["reserved_authorities"])
-        if actual_hosts-prior_hosts or prior_hosts-actual_hosts not in (set(),{old_host}):
-            raise ValueError("Port finalization changed unrelated reserved authorities")
-        expected_topology["reserved_authorities"]=sorted(actual_hosts)
-        if successor["topology"]!=expected_topology:
-            raise ValueError("Port finalization changed unrelated frontend topology")
-        projected_bindings=deepcopy(bindings)
-        projected_bindings[sid]["generation"]=new["generation"]
-        validate_web_ingress_relay_bindings(successor,projected_bindings)
-        successor_scopes=_project_port_finalization_scopes(sid,prior,successor,records,
-            bindings,projected_bindings)
-        result={"version":1,"state":"REVIEW_ONLY","activation":"NOT_ACTIVE","publication_id":sid,
-                "cutover_digest":cutover["digest"],"absence_digest":observation["digest"],
-                "prior_plan":prior,"successor_plan":successor,"cohort":cohort,
-                "prior_bindings":bindings,"successor_bindings":projected_bindings,
-                "successor_scope_digests":{lid:scope["digest"] for lid,scope in successor_scopes.items()},
-                "prior_publication_digest":_web_ingress_digest(dict(source_row)),
-                "successor_publication":{k:projected_row[k] for k in ("id","client_id","name",
-                    "row_version","publication_mode","public_port","public_hostname","publication_intent_json",
-                    "service_type","target_host","target_port","target_mode","enabled","released")},
-                "release_candidate":{"owner_id":owner,"name":source["name"],"port":source["port"],
-                                     "publication_id":sid,"registry_digest":source["registry_digest"]}}
-        result["digest"]=_web_ingress_digest(result)
-        return result
+        return _review_port_web_finalization_locked(plane,sid,require_live_cutover=True)
     finally:
         plane._rollback_open_transaction()
+
+
+def _review_port_web_finalization_locked(plane,sid,*,require_live_cutover):
+    """Rebuild exact detached data authority in the caller's transaction.
+
+    Only the initial review consumes the still-ACTIVE predecessor journal.
+    A resource stage may recheck the same immutable source and plan without
+    requiring the already captured predecessor to be the sole journal entry.
+    This is data-only: native ownership must be independently established.
+    """
+    from copy import deepcopy
+    from frp_hostname import normalize_stored_public_hostname
+    from drlink_control_db import utc_now_iso
+    from frp_server_config import load_config
+    if not plane.conn.in_transaction:
+        raise ValueError("Port finalization requires an owned policy transaction")
+    cutover=_port_web_cutover(plane,sid)
+    preparation=_port_web_migrations(plane).get(sid)
+    execution=_port_web_execution(plane,sid)
+    observation=_validate_main_frps_absence(
+        _read_port_web_operation(plane,_PORT_WEB_SERVER_ABSENCE_PREFIX,sid),sid)
+    targets=[r for r in _legacy_port_registration_targets(plane) if r["publication_id"]==sid]
+    if (cutover is None or cutover["state"]!="LEGACY_FENCED" or preparation is None
+            or execution is None or execution["result"] is None or len(targets)!=1
+            or observation["intent_digest"]!=execution["intent"]["digest"]
+            or observation["agent_result_digest"]!=_web_ingress_digest(execution["result"])
+            or observation["target_digest"]!=_web_ingress_digest(targets[0])):
+        raise ValueError("Port finalization authority unavailable")
+    if require_live_cutover:
+        if _review_port_web_cutover_locked(plane,sid)!=cutover["review"]:
+            raise ValueError("Port finalization native predecessor changed")
+    else:
+        cfg=load_config(Path(plane.root or "/")/"etc/drlink/config.json")
+        if not _managed_relay_selected(plane,cfg):
+            raise ValueError("Port finalization installed selection changed")
+        state=_read_port_web_migration_registry(_port_web_migration_registry(plane,cfg))
+        _current_prepared_port_web_migration(plane,preparation,cfg=cfg,state=state)
+    prior=plan_pending_web_ingress(plane)
+    if prior["digest"]!=cutover["review"]["plan_digest"]:
+        raise ValueError("Port finalization prior plan changed")
+    records,_=_web_relay_leases_locked(plane)
+    bindings={}
+    cohort={}
+    for lid,lease in sorted(records.items()):
+        if (lease["phase"]!="RESERVED" or _web_relay_role(records,lease)!="SERVING"
+                or "runtime_claim" not in lease or "direct_ingress" in lease
+                or "port_finalization_authority" in lease
+                or web_relay_effective_plan_digest(lease)!=prior["digest"]):
+            raise ValueError("Port finalization requires settled serving cohort")
+        owned=_web_relay_publication_bindings(lease)
+        if set(owned)&set(bindings):
+            raise ValueError("duplicate Port finalization binding")
+        bindings.update(owned)
+        cohort[lid]={"owner_id":lease["scope"]["owner_id"],"scope_digest":lease["scope"]["digest"],
+            "claim_id":lease["runtime_claim"]["claim_id"],"lease_digest":_web_ingress_digest(lease)}
+    validate_web_ingress_relay_bindings(prior,bindings)
+    source=preparation["review"]["source"]
+    candidate=preparation["review"]["candidate"]
+    owner=preparation["review"]["owner_id"]
+    source_row=plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone()
+    intent={k:candidate[k] for k in ("application","public_scheme","tls_mode","hostname_intent","desired_enabled")}
+    intent.update(preparation["origin"])
+    plane.conn.execute("SAVEPOINT port_finalization_preview")
+    try:
+        changed=plane.conn.execute(
+            "UPDATE port_reservations SET released=1 WHERE public_port=? AND client_id=? "
+            "AND service_id=? AND service_name=? AND released=0",
+            (source["port"],owner,sid,source["name"]))
+        if changed.rowcount!=1:
+            raise ValueError("original Port reservation changed")
+        changed=plane.conn.execute(
+            "UPDATE published_services SET service_type='tcp',publication_mode='fqdn',public_port=NULL,"
+            "public_hostname=?,publication_intent_json=?,enabled=0,row_version=row_version+1,updated_at=? "
+            "WHERE id=? AND client_id=? AND row_version=? AND released=0 AND publication_mode='port' "
+            "AND public_port=? AND enabled=1",
+            (candidate["hostname"],json.dumps(intent,sort_keys=True,separators=(",",":")),
+                utc_now_iso(),sid,owner,source["generation"],source["port"]))
+        if changed.rowcount!=1:
+            raise ValueError("original publication changed")
+        changed=plane.conn.execute(
+            "UPDATE remote_service_meta SET status='DEGRADED',pending_allocation=1,runtime_verified=0,"
+            "reason='Shared web ingress not qualified.' WHERE service_id=? AND delete_pending=0",
+            (sid,))
+        if changed.rowcount!=1:
+            raise ValueError("original Remote Service metadata changed")
+        for prefix in (_PORT_WEB_MIGRATION_PREFIX,_PORT_WEB_CUTOVER_PREFIX,
+                       _PORT_WEB_RETIRE_PREFIX,_PORT_WEB_EXECUTION_PREFIX):
+            if plane.conn.execute("DELETE FROM system_meta WHERE key=?",(prefix+sid,)).rowcount!=1:
+                raise ValueError("original migration transaction changed")
+        successor=plan_pending_web_ingress(plane)
+        projected_row=plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone()
+    finally:
+        plane.conn.execute("ROLLBACK TO SAVEPOINT port_finalization_preview")
+        plane.conn.execute("RELEASE SAVEPOINT port_finalization_preview")
+    # A real configuration mutation advances the canonical revision once.
+    successor["revision"]=prior["revision"]+1
+    successor["digest"]=_web_ingress_digest({k:v for k,v in successor.items() if k!="digest"})
+    before={r["id"]:r for r in prior["routes"]}
+    after={r["id"]:r for r in successor["routes"]}
+    if set(before)!=set(after) or sid not in before or any(before[k]!=after[k] for k in before if k!=sid):
+        raise ValueError("Port finalization changed unrelated route authority")
+    old,new=before[sid],after[sid]
+    expected={k:v for k,v in old.items() if k!="migration_digest"}
+    expected["generation"]=source["generation"]+1
+    if new!=expected or new["state"]!="REVIEWED_INTENT":
+        raise ValueError("Port finalization changed the reviewed FQDN route")
+    # Only the original legacy SNI and its hostname reservation may disappear.
+    expected_topology=deepcopy(prior["topology"])
+    old_host=normalize_stored_public_hostname(source["hostname"]) if source["hostname"] else None
+    old_frontend=expected_topology.get("existing_frontend",{})
+    legacy=old_frontend.get("legacy_sni",{})
+    if old_host in legacy:
+        if legacy[old_host]!=source["port"]:
+            raise ValueError("old SNI is not the reviewed source")
+        del legacy[old_host]
+    actual_hosts=set(successor["topology"]["reserved_authorities"])
+    prior_hosts=set(expected_topology["reserved_authorities"])
+    if actual_hosts-prior_hosts or prior_hosts-actual_hosts not in (set(),{old_host}):
+        raise ValueError("Port finalization changed unrelated reserved authorities")
+    expected_topology["reserved_authorities"]=sorted(actual_hosts)
+    if successor["topology"]!=expected_topology:
+        raise ValueError("Port finalization changed unrelated frontend topology")
+    projected_bindings=deepcopy(bindings)
+    projected_bindings[sid]["generation"]=new["generation"]
+    validate_web_ingress_relay_bindings(successor,projected_bindings)
+    successor_scopes=_project_port_finalization_scopes(sid,prior,successor,records,
+        bindings,projected_bindings)
+    result={"version":1,"state":"REVIEW_ONLY","activation":"NOT_ACTIVE","publication_id":sid,
+            "cutover_digest":cutover["digest"],"absence_digest":observation["digest"],
+            "prior_plan":prior,"successor_plan":successor,"cohort":cohort,
+            "prior_bindings":bindings,"successor_bindings":projected_bindings,
+            "successor_scope_digests":{lid:scope["digest"] for lid,scope in successor_scopes.items()},
+            "prior_publication_digest":_web_ingress_digest(dict(source_row)),
+            "successor_publication":{k:projected_row[k] for k in ("id","client_id","name",
+                "row_version","publication_mode","public_port","public_hostname","publication_intent_json",
+                "service_type","target_host","target_port","target_mode","enabled","released")},
+            "release_candidate":{"owner_id":owner,"name":source["name"],"port":source["port"],
+                                 "publication_id":sid,"registry_digest":source["registry_digest"]}}
+    result["digest"]=_web_ingress_digest(result)
+    return result
+
+
+def assert_port_finalization_data_current(plane,review,consents):
+    """Data-only detached recheck for the exact native resource owner."""
+    assert_port_finalization_consents(review,consents)
+    if plane.conn.in_transaction:
+        fresh=_review_port_web_finalization_locked(plane,review["publication_id"],require_live_cutover=False)
+    else:
+        plane.conn.execute("BEGIN IMMEDIATE")
+        try:
+            fresh=_review_port_web_finalization_locked(plane,review["publication_id"],require_live_cutover=False)
+        finally:
+            plane._rollback_open_transaction()
+    if fresh!=review:
+        raise ValueError("Port finalization detached data authority changed")
+    return fresh
+
+
+def project_port_finalization_legacy_sni(review,observed):
+    """Remove only the already reviewed legacy SNI from detached render input."""
+    port_finalization_candidate(review)
+    before=review["prior_plan"]["topology"]["existing_frontend"]["legacy_sni"]
+    after=review["successor_plan"]["topology"]["existing_frontend"]["legacy_sni"]
+    removed=set(before)-set(after)
+    if (observed!=before or set(after)-set(before) or len(removed)>1
+            or any(after[k]!=before[k] for k in after)
+            or any(before[k]!=review["release_candidate"]["port"] for k in removed)):
+        raise ValueError("Port finalization detached legacy SNI changed")
+    return dict(after)
 
 
 def _project_port_finalization_scopes(sid,prior,successor,records,prior_bindings,successor_bindings):
@@ -1564,6 +1618,154 @@ def assert_port_finalization_consents(review,consents):
     result={"state":"AUTHORIZED_NOT_ACTIVE","activation":"NOT_ACTIVE",
         "candidate":candidate,"consent_digests":{lid:consents[lid]["digest"] for lid in sorted(consents)}}
     result["digest"]=_web_ingress_digest(result)
+    return result
+
+
+def build_port_finalization_native_intent(review,consents,*,before,after,
+        predecessor,snapshot,historical_absence,fresh_absence,control_reviews,serving_anchors=None):
+    """Construct the exact journal intent for a separately staged native generation.
+
+    This is not a live effect or evidence that the successor was installed.
+    The native transaction owner must obtain these inputs from the owned
+    resources and independently observed FRPS generation under its locks.
+    """
+    import time
+    from copy import deepcopy
+    if not 0<=int(time.time())-fresh_absence.get("observed_at",0)<=90:
+        raise ValueError("fresh main FRPS absence required")
+    result={"version":1,"state":"PREPARED_NOT_ACTIVE","review_digest":review["digest"],
+        "publication_id":review["publication_id"],
+        "review":deepcopy(review),"consents":deepcopy(consents),
+        "control_reviews":deepcopy(control_reviews),"serving_anchors":deepcopy(serving_anchors),
+        "authorization":assert_port_finalization_consents(review,consents),
+        "before":deepcopy(before),"after":deepcopy(after),
+        "predecessor_resource_digest":predecessor["digest"],"resource_digest":snapshot["digest"],
+        "transaction_id":snapshot["transaction_id"],"prior_sha256":snapshot["prior_sha256"],
+        "candidate_sha256":snapshot["candidate_sha256"],"historical_absence":deepcopy(historical_absence),
+        "absence":deepcopy(fresh_absence)}
+    result["digest"]=_web_ingress_digest(result)
+    _validate_port_finalization_native_intent(result,review,consents,
+        predecessor=predecessor,snapshot=snapshot)
+    return result
+
+
+def _validate_port_finalization_native_intent(intent,review,consents,*,predecessor=None,snapshot=None):
+    import drlink_mcp_tls as tls
+    fields={"version","state","review_digest","publication_id","authorization","before","after",
+        "review","consents","control_reviews","serving_anchors","predecessor_resource_digest","resource_digest","transaction_id","prior_sha256","candidate_sha256",
+        "historical_absence","absence","digest"}
+    def digest(v):return isinstance(v,str) and re.fullmatch(r"[0-9a-f]{64}",v) is not None
+    if (not isinstance(intent,dict) or set(intent)!=fields or type(intent["version"]) is not int
+            or intent["version"]!=1 or intent["state"]!="PREPARED_NOT_ACTIVE"
+            or intent["review_digest"]!=review["digest"] or intent["publication_id"]!=review["publication_id"]
+            or intent["review"]!=review or intent["consents"]!=consents
+            or intent["authorization"]!=assert_port_finalization_consents(review,consents)
+            or not all(digest(intent[k]) for k in ("predecessor_resource_digest","resource_digest",
+                "prior_sha256","candidate_sha256","digest"))
+            or intent["predecessor_resource_digest"]==intent["resource_digest"]
+            or intent["prior_sha256"]==intent["candidate_sha256"]
+            or not isinstance(intent["transaction_id"],str) or not re.fullmatch(r"[0-9a-f]{32}",intent["transaction_id"])
+            or intent["digest"]!=_web_ingress_digest({k:v for k,v in intent.items() if k!="digest"})):
+        raise ValueError("invalid Port finalization native intent")
+    controls=intent["control_reviews"]
+    tls._relay_frontend_review_digest(controls)
+    if (not isinstance(controls,list) or len(controls)!=len(review["cohort"])
+            or {r["lease_id"] for r in controls}!=set(review["cohort"])
+            or any(r["owner_id"]!=review["cohort"][r["lease_id"]]["owner_id"]
+                or r["scope_digest"]!=review["cohort"][r["lease_id"]]["scope_digest"]
+                or r["server_epoch"]!=review["prior_plan"]["server_epoch"] for r in controls)):
+        raise ValueError("Port finalization native control cohort changed")
+    if intent["serving_anchors"] is not None:
+        tls._relay_anchor_digest(controls,intent["serving_anchors"])
+    sid=intent["publication_id"]
+    old=_validate_main_frps_absence(intent["historical_absence"],sid)
+    fresh=_validate_main_frps_absence(intent["absence"],sid)
+    if (old["digest"]!=review["absence_digest"] or fresh["observed_at"]<old["observed_at"]
+            or any(old[k]!=fresh[k] for k in ("intent_digest","agent_result_digest","target_digest"))):
+        raise ValueError("Port finalization FRPS absence identity changed")
+    before,after=intent["before"],intent["after"]
+    tls._web_frontend_review_digest(before);tls._web_frontend_review_digest(after)
+    if (before["plan_digest"]!=review["prior_plan"]["digest"]
+            or after["plan_digest"]!=review["successor_plan"]["digest"]
+            or before["server_epoch"]!=review["prior_plan"]["server_epoch"]
+            or after["server_epoch"]!=before["server_epoch"]
+            or before.get("socket_generation")==after.get("socket_generation")
+            or after.get("socket_generation")!=intent["transaction_id"]
+            or {k:v for k,v in before.items() if k not in ("plan_digest","socket_generation","routes")}!=
+                {k:v for k,v in after.items() if k not in ("plan_digest","socket_generation","routes")}):
+        raise ValueError("Port finalization native frontend scope changed")
+    prior_routes={r["publication_id"]:r for r in before["routes"]}
+    next_routes={r["publication_id"]:r for r in after["routes"]}
+    owners={v["owner_id"]:lid for lid,v in review["cohort"].items()}
+    if (set(prior_routes)!=set(review["prior_bindings"]) or set(next_routes)!=set(prior_routes)
+            or sid not in prior_routes):
+        raise ValueError("Port finalization native route set changed")
+    for rid,route in prior_routes.items():
+        binding=review["prior_bindings"][rid]
+        expected={k:binding[k] for k in ("owner_id","proxy_name","generation","selector_digest")}
+        expected.update(relay_port=binding["port"],lease_id=owners[binding["owner_id"]])
+        if any(route[k]!=v for k,v in expected.items()):
+            raise ValueError("Port finalization native predecessor binding changed")
+        projected={**route,"generation":review["successor_bindings"][rid]["generation"]}
+        if next_routes[rid]!=projected:
+            raise ValueError("Port finalization native successor route changed")
+    if predecessor is not None:
+        if (predecessor["digest"]!=intent["predecessor_resource_digest"]
+                or predecessor["digest"]!=_web_ingress_digest({k:v for k,v in predecessor.items() if k!="digest"})
+                or predecessor["plan_digest"]!=before["plan_digest"]
+                or predecessor["candidate_sha256"]!=intent["prior_sha256"]
+                or predecessor["phase"]!="STAGED" or predecessor["pending"] is not None
+                or predecessor.get("socket_generation")!=before.get("socket_generation")
+                or predecessor.get("boot_id",fresh["boot_id"])!=fresh["boot_id"]):
+            raise ValueError("Port finalization predecessor resource changed")
+    if snapshot is not None:
+        if (snapshot["digest"]!=intent["resource_digest"]
+                or snapshot["digest"]!=_web_ingress_digest({k:v for k,v in snapshot.items() if k!="digest"})
+                or any(snapshot[k]!=intent[k] for k in ("transaction_id","prior_sha256","candidate_sha256"))
+                or snapshot["plan_digest"]!=after["plan_digest"] or snapshot["phase"]!="STAGED"
+                or snapshot.get("port_finalization_successor")!=port_finalization_candidate(review)
+                or snapshot["pending"] is not None or snapshot.get("socket_generation")!=after["socket_generation"]
+                or snapshot.get("boot_id",fresh["boot_id"])!=fresh["boot_id"]):
+            raise ValueError("Port finalization successor resource changed")
+    return intent
+
+
+def confirm_port_finalization_lease_authorities(review,consents,prepared,*,native_intent,native_commit,journal):
+    """Derive COMMITTED cohort only from exact durable ACTIVE journal receipt.
+
+    Pure transformation for the later native transaction owner. It neither
+    writes SQLite nor makes resources current; installed callers must read
+    and verify the actual journal and native workers before using this set.
+    """
+    from copy import deepcopy
+    _validate_port_finalization_native_intent(native_intent,review,consents,
+        predecessor=journal["web_predecessor"]["resource_record"],snapshot=journal["resource_record"])
+    _validate_web_relay_commit_receipt(native_commit,native_intent["digest"])
+    if (journal.get("resource_phase")!="ACTIVE" or journal.get("port_finalization_transition")!=native_intent
+            or journal.get("port_finalization_commit")!=native_commit
+            or journal.get("current_web_review")!=native_intent["after"]
+            or journal.get("previous_web_review")!=native_intent["before"]
+            or journal.get("candidate_sha256")!=native_intent["candidate_sha256"]
+            or journal.get("previous_sha256")!=native_intent["prior_sha256"]
+            or journal.get("previous_reviews")!=native_intent["control_reviews"]
+            or journal.get("current_reviews")!=native_intent["control_reviews"]
+            or journal.get("previous_serving_anchors")!=native_intent["serving_anchors"]
+            or journal.get("current_serving_anchors")!=native_intent["serving_anchors"]
+            or native_commit["boot_id"]!=native_intent["absence"]["boot_id"]
+            or journal.get("worker_predecessor",{}).get("boot_id")!=native_commit["boot_id"]
+            or {tuple(w) for w in journal["worker_predecessor"]["workers"]}&{tuple(w) for w in native_commit["workers"]}):
+        raise ValueError("Port finalization durable native journal commit unavailable")
+    prior={lid:{k:v for k,v in lease.items() if k!="port_finalization_authority"} for lid,lease in prepared.items()}
+    expected=prepare_port_finalization_lease_authorities(review,consents,prior,
+        native_intent=native_intent,native_commit=native_commit)
+    if expected!=prepared:
+        raise ValueError("Port finalization prepared cohort changed")
+    result=deepcopy(prepared)
+    for lease in result.values():
+        authority=lease["port_finalization_authority"]
+        authority["state"]="COMMITTED"
+        authority["digest"]=_web_ingress_digest({k:v for k,v in authority.items() if k!="digest"})
+        _validate_port_finalization_lease_authority(lease)
     return result
 
 
@@ -2438,6 +2640,7 @@ def _review_web_certificate_lease_set_locked(plane,allocator,state,certificate_r
         if (lease['phase']!='RESERVED' or _web_relay_role(records,lease)!='SERVING'
                 or 'replacement' in lease and 'promotion_anchor' not in lease
                 or 'direct_ingress' in lease or 'runtime_claim' not in lease
+                or "port_finalization_authority" in lease
                 or control is None or web_relay_effective_plan_digest(lease)!=review['prior']['digest']):
             raise ValueError('certificate successor requires settled claimed serving leases')
         owner=scope['owner_id']
@@ -3030,12 +3233,122 @@ def _web_relay_certificate_runtime_digest(lease):
     return _web_ingress_digest({k:lease[k] for k in keys if k in lease})
 
 
+def _port_finalization_project_scope(lease,publication_id,source_generation,successor_digest):
+    """Compute effective policy identity without changing the signed wire scope."""
+    from copy import deepcopy
+    if (not isinstance(publication_id,str) or not publication_id
+            or type(source_generation) is not int or source_generation<0
+            or not isinstance(successor_digest,str) or not re.fullmatch(r"[0-9a-f]{64}",successor_digest)):
+        raise ValueError("invalid Port finalization projection identity")
+    scope=deepcopy(lease["scope"])
+    _validate_web_relay_scope(scope)
+    scope["plan_digest"]=successor_digest
+    matches=[r for r in scope["routes"].values() if r["publication_id"]==publication_id]
+    if len(matches)>1 or matches and matches[0]["generation"]!=source_generation:
+        raise ValueError("Port finalization route generation changed")
+    if matches:
+        matches[0]["generation"]=source_generation+1
+    scope["digest"]=_web_ingress_digest({k:v for k,v in scope.items() if k!="digest"})
+    return scope
+
+
+def _validate_port_finalization_lease_authority(lease):
+    """Validate a retained native transition receipt; PREPARED is never serving.
+
+    The existing certificate authority, if present, is the previous effective
+    plan, not a second concurrent writer. The original FRPS wire scope and
+    material are immutable. This record is not a native activation proof.
+    """
+    prior=_validated_certificate_plan_digest(lease)
+    authority=lease.get("port_finalization_authority")
+    if authority is None:
+        return None
+    fields={"version","state","publication_id","source_generation","candidate","consent",
+        "projected_scope_digest","runtime_digest","prior_certificate_digest","native_intent_digest",
+        "native_commit","digest"}
+    def digest(v):return isinstance(v,str) and re.fullmatch(r"[0-9a-f]{64}",v) is not None
+    if (not isinstance(authority,dict) or set(authority)!=fields
+            or type(authority["version"]) is not int or authority["version"]!=1
+            or authority["state"] not in ("PREPARED","COMMITTED")
+            or not all(digest(authority[k]) for k in ("projected_scope_digest","runtime_digest",
+                "native_intent_digest","digest"))
+            or authority["digest"]!=_web_ingress_digest({k:v for k,v in authority.items() if k!="digest"})
+            or not valid_port_finalization_candidate(authority["candidate"])
+            or authority["candidate"]["prior_plan_digest"]!=prior
+            or authority["runtime_digest"]!=_web_relay_certificate_runtime_digest(lease)
+            or authority["prior_certificate_digest"]!=_web_ingress_digest(lease.get("certificate_authority"))
+            or "runtime_claim" not in lease or "direct_ingress" in lease
+            or "control_review" not in lease.get("material_receipt",{})
+            or "replacement" in lease and "promotion_anchor" not in lease
+            or "certificate_authority" in lease and lease["certificate_authority"]["state"]!="COMMITTED"):
+        raise ValueError("invalid Port finalization lease authority")
+    consent=authority["consent"]
+    scope=lease["scope"]
+    expected={"protocol_version":6,"lease_id":lease["lease_id"],"server_epoch":scope["server_epoch"],
+        "owner_id":scope["owner_id"],"scope_digest":scope["digest"],
+        "claim_id":lease["runtime_claim"]["claim_id"],"lease_digest":consent.get("lease_digest") if isinstance(consent,dict) else None,
+        **authority["candidate"],"state":"AUTHORIZED_NOT_ACTIVE","activation":"NOT_ACTIVE"}
+    expected["digest"]=_web_ingress_digest(expected)
+    if consent!=expected or not digest(expected["lease_digest"]):
+        raise ValueError("Port finalization lease consent changed")
+    _validate_web_relay_commit_receipt(authority["native_commit"],authority["native_intent_digest"])
+    projected=_port_finalization_project_scope(lease,authority["publication_id"],
+        authority["source_generation"],authority["candidate"]["successor_plan_digest"])
+    if projected["digest"]!=authority["projected_scope_digest"]:
+        raise ValueError("Port finalization effective scope changed")
+    return projected
+
+
+def prepare_port_finalization_lease_authorities(review,consents,records,*,native_intent,native_commit):
+    """Build the exact all-owner PREPARED ledger set, no DB or native write.
+
+    The native journal owner must retain this complete set in a single
+    transaction after exact ACTIVE proof, then separately confirm its journal
+    commit. A prepared ledger never changes the effective plan or admission.
+    """
+    from copy import deepcopy
+    candidate=port_finalization_candidate(review)
+    assert_port_finalization_consents(review,consents)
+    _validate_port_finalization_native_intent(native_intent,review,consents)
+    if sorted(native_intent["control_reviews"],key=lambda r:r["lease_id"])!=sorted(
+            [lease["material_receipt"]["control_review"] for lease in records.values()],key=lambda r:r["lease_id"]):
+        raise ValueError("Port finalization retained control review changed")
+    _validate_web_relay_commit_receipt(native_commit,native_intent["digest"])
+    if (native_commit["boot_id"]!=native_intent["absence"]["boot_id"]
+            or set(records)!=set(review["cohort"])
+            or any(_port_finalization_lease_identity(lease)!=review["cohort"][lid]
+                or "port_finalization_authority" in lease for lid,lease in records.items())):
+        raise ValueError("Port finalization exact native cohort changed")
+    source_generation=review["successor_publication"]["row_version"]-1
+    projected=_project_port_finalization_scopes(review["publication_id"],review["prior_plan"],
+        review["successor_plan"],records,review["prior_bindings"],review["successor_bindings"])
+    if {lid:scope["digest"] for lid,scope in projected.items()}!=review["successor_scope_digests"]:
+        raise ValueError("Port finalization successor projection changed")
+    updated={}
+    for lid,lease in records.items():
+        authority={"version":1,"state":"PREPARED","publication_id":review["publication_id"],
+            "source_generation":source_generation,"candidate":deepcopy(candidate),"consent":deepcopy(consents[lid]),
+            "projected_scope_digest":projected[lid]["digest"],"runtime_digest":_web_relay_certificate_runtime_digest(lease),
+            "prior_certificate_digest":_web_ingress_digest(lease.get("certificate_authority")),
+            "native_intent_digest":native_intent["digest"],"native_commit":deepcopy(native_commit)}
+        authority["digest"]=_web_ingress_digest(authority)
+        value={**deepcopy(lease),"port_finalization_authority":authority}
+        _validate_port_finalization_lease_authority(value)
+        updated[lid]=value
+    return updated
+
+
 def web_relay_effective_plan_digest(lease):
     """Return only a serving-effective plan, never a prepared DB receipt."""
     effective=_validated_certificate_plan_digest(lease)
     if ('certificate_authority' in lease
             and lease['certificate_authority']['state']!='COMMITTED'):
         raise ValueError('certificate lease authority awaits durable journal commit')
+    if "port_finalization_authority" in lease:
+        projected=_validate_port_finalization_lease_authority(lease)
+        if lease["port_finalization_authority"]["state"]!="COMMITTED":
+            raise ValueError("Port finalization authority awaits durable journal commit")
+        return projected["plan_digest"]
     return effective
 
 
@@ -3087,11 +3400,22 @@ def _validated_certificate_plan_digest(lease):
 def _web_relay_effective_scope(lease):
     scope=lease['scope']
     effective=web_relay_effective_plan_digest(lease)
+    if "port_finalization_authority" in lease:
+        return _validate_port_finalization_lease_authority(lease)
     if effective==scope['plan_digest']:
         return scope
     projection={**scope,'plan_digest':effective}
     projection['digest']=_web_ingress_digest({k:v for k,v in projection.items() if k!='digest'})
     return projection
+
+
+def web_relay_policy_route(lease,wire):
+    if not isinstance(wire,dict) or lease["scope"]["routes"].get(wire.get("proxy_name"))!=wire:
+        raise ValueError("relay signed wire route changed")
+    if "port_finalization_authority" not in lease:
+        web_relay_effective_plan_digest(lease)
+        return wire
+    return _web_relay_effective_scope(lease)["routes"][wire["proxy_name"]]
 
 
 def _web_relay_runtime_same(current,observed):
@@ -3172,7 +3496,7 @@ def _web_relay_publication_bindings(lease):
     return {r['publication_id']:{'owner_id':r['owner_id'],'generation':r['generation'],
             'proxy_name':r['proxy_name'],'selector_digest':r['selector_digest'],
             'address':'127.0.0.1','port':r['relay_port']}
-            for r in lease['scope']['routes'].values()}
+            for r in _web_relay_effective_scope(lease)['routes'].values()}
 
 
 def project_web_relay_promotion_bindings(bindings,predecessor,candidate):
@@ -3453,7 +3777,7 @@ def _web_relay_leases_locked(plane):
                                   (_WEB_RELAY_LEASE_PREFIX+'*',)):
         lease=json.loads(row['value'],object_pairs_hook=_unique_json)
         fields={'schema_version','lease_id','phase','scope','created_at','expires_at'}
-        if (not isinstance(lease,dict) or set(lease)-{'material_receipt','runtime_claim','direct_ingress','retirement_receipt','renew_until','replacement','promotion_intent','promotion_commit','promotion_anchor','certificate_authority'}!=fields
+        if (not isinstance(lease,dict) or set(lease)-{'material_receipt','runtime_claim','direct_ingress','retirement_receipt','renew_until','replacement','promotion_intent','promotion_commit','promotion_anchor','certificate_authority','port_finalization_authority'}!=fields
                 or type(lease['schema_version']) is not int or lease['schema_version']!=1
                 or not isinstance(lease['lease_id'],str)
                 or not re.fullmatch(r'[0-9a-f]{32}',lease['lease_id'])
@@ -3520,6 +3844,8 @@ def _web_relay_leases_locked(plane):
             # Prepared receipts retain ports for quarantine/recovery, but
             # cannot enter any effective-plan or admission check.
             _validated_certificate_plan_digest(lease)
+        if "port_finalization_authority" in lease:
+            _validate_port_finalization_lease_authority(lease)
         scope=lease['scope']
         ports=_web_relay_lease_ports(lease)
         owner=scope.get('owner_id')
@@ -4072,7 +4398,7 @@ def assert_current_public_web_admission(plane,binding,lease):
             or 'control_review' not in current.get('material_receipt',{})
             or not current['created_at']<=int(time.time())<web_relay_operational_deadline(current)):
         raise ValueError('verified Web lease is not current')
-    scope=current['scope']
+    scope=_web_relay_effective_scope(current)
     if scope['routes'].get(binding.get('proxy_name'))!=binding:
         raise ValueError('verified Web lease route mismatch')
     plan=plan_pending_web_ingress(plane)
@@ -5669,10 +5995,7 @@ def _review_current_web_relay_scope_locked(plane,auth,lease,state,*,preparation=
         if not set(_web_relay_scope_ports(scope))<=configured:
             raise ValueError('relay lease ports no longer belong to configured pool')
     plan=plan_pending_web_ingress(plane)
-    bindings={r['publication_id']:{'owner_id':r['owner_id'],
-        'generation':r['generation'],'proxy_name':r['proxy_name'],
-        'selector_digest':r['selector_digest'],'address':'127.0.0.1','port':r['relay_port']}
-        for r in scope['routes'].values()}
+    bindings=_web_relay_publication_bindings(lease)
     reviewed=_review_web_relay_scope_locked(plane,auth,plan,state=state,relay_bindings=bindings,
         control_port=scope['control_port'],callback_port=scope['callback_port'],
         inventory_port=scope['inventory_port'])
@@ -6330,7 +6653,8 @@ class NativeWebIngressResources:
     Only a caller holding the generation lifecycle can clean these resources.
     The pre-existing dedicated worker account/directory is never modified.
     """
-    def __init__(self,plane,plan,*,workspace,relay_bindings,directory,worker_uid,http_port,prior_sha256,ipv6=False,destinations=None,installed_generation=None,predecessor=None,certificate_successor=None,certificate_lease_set_digest=None):
+    def __init__(self,plane,plan,*,workspace,relay_bindings,directory,worker_uid,http_port,prior_sha256,ipv6=False,destinations=None,installed_generation=None,predecessor=None,certificate_successor=None,certificate_lease_set_digest=None,
+                 port_finalization_review=None,port_finalization_consents=None):
         import secrets
         import drlink_mcp_tls as tls
         from copy import deepcopy
@@ -6383,7 +6707,18 @@ class NativeWebIngressResources:
         if len(selected)>256 or any(r.get('origin_tls_name') and r.get('origin_trust')!='SERVER_MANAGED'
                                     for r in selected):
             raise ValueError('native web resource scope unavailable')
-        if certificate_successor is None:
+        if port_finalization_review is not None:
+            if (certificate_successor is not None or certificate_lease_set_digest is not None
+                    or predecessor is None or not public_http
+                    or predecessor.plan!=port_finalization_review["prior_plan"]
+                    or predecessor.bindings!=port_finalization_review["prior_bindings"]
+                    or plan!=port_finalization_review["successor_plan"]
+                    or relay_bindings!=port_finalization_review["successor_bindings"]):
+                raise ValueError("Port finalization requires exact public serving predecessor")
+            assert_port_finalization_data_current(plane,port_finalization_review,port_finalization_consents)
+        elif port_finalization_consents is not None:
+            raise ValueError("Port finalization consent without review")
+        elif certificate_successor is None:
             assert_pending_web_ingress_plan_current(plane,plan)
         else:
             fresh=tls.assert_retained_web_certificate_successor_current(plane,certificate_successor)
@@ -6397,6 +6732,8 @@ class NativeWebIngressResources:
             raise ValueError('certificate generation requires complete serving lease review')
         self.certificate_successor=deepcopy(certificate_successor)
         self.certificate_lease_set_digest=certificate_lease_set_digest
+        self.port_finalization_review=deepcopy(port_finalization_review)
+        self.port_finalization_consents=deepcopy(port_finalization_consents)
         self.root=root
         self.installed_generation=installed_generation
         self.boot_id=tls._native_boot_id() if root==Path('/') else None
@@ -6468,6 +6805,8 @@ class NativeWebIngressResources:
             result['certificate_successor']={'review_digest':self.certificate_successor['digest'],
                 'prior_plan_digest':self.certificate_successor['prior']['digest'],
                 'lease_set_digest':self.certificate_lease_set_digest}
+        if getattr(self,"port_finalization_review",None) is not None:
+            result["port_finalization_successor"]=port_finalization_candidate(self.port_finalization_review)
         return result
 
     def _persist(self):
@@ -6531,7 +6870,7 @@ class NativeWebIngressResources:
                 os.fsync(stream.fileno())
             self._complete_creation(self.material_dir)
             return str(path)
-        if self.certificate_successor is not None:
+        if self.certificate_successor is not None or getattr(self,"port_finalization_review",None) is not None:
             self._assert_plan_current(plane)
         self.cert_files,self.trust_files,_=_materialize_web_ingress_material(
             plane,self.plan,root=self.root,write=write,certificate_successor=self.certificate_successor)
@@ -6563,6 +6902,19 @@ class NativeWebIngressResources:
         self._assert_plan_current(plane)
 
     def _assert_plan_current(self,plane):
+        if getattr(self,"port_finalization_review",None) is not None:
+            if getattr(self,"port_finalization_commit",None) is not None:
+                import drlink_mcp_tls as tls
+                record=tls._read_private_relay_frontend_journal(self.root)
+                if (record is None or record.get("resource_phase")!="ACTIVE"
+                        or record.get("port_finalization_commit")!=self.port_finalization_commit
+                        or record["resource_record"]["digest"]!=self.record_digest):
+                    raise ValueError("Port finalization committed resource changed")
+                assert_pending_web_ingress_plan_current(plane,self.plan)
+            else:
+                assert_port_finalization_data_current(plane,self.port_finalization_review,
+                    self.port_finalization_consents)
+            return
         if getattr(self,'certificate_successor',None) is None:
             assert_pending_web_ingress_plan_current(plane,self.plan)
         elif getattr(self,'certificate_commit',None) is not None:
@@ -6654,6 +7006,9 @@ class NativeWebIngressResources:
         if (getattr(self,'certificate_successor',None) is not None
                 and getattr(self,'certificate_commit',None) is None):
             raise ValueError('detached certificate generation cannot transfer before authority commit')
+        if (getattr(self,'port_finalization_review',None) is not None
+                and getattr(self,'port_finalization_commit',None) is None):
+            raise ValueError('detached Port finalization cannot transfer before authority commit')
         self.assert_record_current()
         if self.transferred or self.candidate_sha256!=peer.digest or peer is not self.peer or not peer.current():
             raise ValueError('web resource handoff lacks verified generation')
@@ -6667,6 +7022,7 @@ class NativeWebIngressResources:
                 or record['resource_record']['digest']!=self.record_digest
                 or record['current_web_review']!=peer.generation.verified_web_review
                 or record.get('certificate_commit')!=getattr(self,'certificate_commit',None)
+                or record.get('port_finalization_commit')!=getattr(self,'port_finalization_commit',None)
                 or record['candidate']!=peer.generation.path.read_bytes()):
             raise ValueError('web resource handoff lacks committed active generation')
         self.transferred=True
@@ -7363,7 +7719,7 @@ class NativeWebIngressSourceBindings:
             conn.close()
             raise
 
-    def accept_frontend(self,listener,proxy_name,*,frontend_peer,mode,accepted):
+    def accept_frontend(self,listener,proxy_name,*,frontend_peer,mode,accepted,policy_route=None):
         if (not isinstance(frontend_peer,NativeWebIngressFrontendPeer)
                 or self.closed or proxy_name not in self.scope['routes']
                 or self.authority_current() is not True):
@@ -7371,13 +7727,20 @@ class NativeWebIngressSourceBindings:
         route=self.scope['routes'][proxy_name]
         ingress,receipt=accepted
         try:
-            if not frontend_peer._route_listener_current(route,listener) or not frontend_peer.verify(ingress,route,receipt):
+            if policy_route is None:
+                policy_route=route
+            if (not isinstance(policy_route,dict) or
+                    {k:v for k,v in policy_route.items() if k!="generation"}!={k:v for k,v in route.items() if k!="generation"}
+                    or type(policy_route.get("generation")) is not int
+                    or policy_route["generation"] not in (route["generation"],route["generation"]+1)):
+                raise ValueError("native frontend policy route changed transport")
+            if not frontend_peer._route_listener_current(policy_route,listener) or not frontend_peer.verify(ingress,policy_route,receipt):
                 raise ValueError('native frontend ingress ownership changed')
             source=_read_native_ingress_source(ingress,mode)
-            if not frontend_peer.verify(ingress,route,receipt):
+            if not frontend_peer.verify(ingress,policy_route,receipt):
                 raise ValueError('native frontend ingress peer changed')
             return self._connect(ingress,proxy_name,source,
-                source_proof=lambda:frontend_peer.verify(ingress,route,receipt))
+                source_proof=lambda:frontend_peer.verify(ingress,policy_route,receipt))
         except BaseException:
             ingress.close()
             raise

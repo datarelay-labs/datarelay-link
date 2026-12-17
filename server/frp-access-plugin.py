@@ -1340,6 +1340,7 @@ class PrivateWebRelaySupervisor:
             scheduler=self._ingress
             peer=scheduler.peer if scheduler is not None else None
             lease=lane["lease"]
+            route=frontend.web_relay_policy_route(lease,route)
             item=scheduler.routes.get(route["publication_id"]) if scheduler is not None else None
             if (self._qualification_http_port!=80
                     or type(scheduler) is not SharedRelayIngressScheduler
@@ -1381,7 +1382,9 @@ class PrivateWebRelaySupervisor:
                     return None
                 self._verified_public_web_lease(lane,routes[0])
                 scheduler=self._ingress
-                for route in routes:
+                import frp_frontend as frontend
+                for wire in routes:
+                    route=frontend.web_relay_policy_route(lease,wire)
                     item=scheduler.routes.get(route['publication_id'])
                     if (item is None or item['lease_id']!=lease['lease_id']
                             or item['route']!=route or not scheduler.peer._route_listener_current(route)):
@@ -1427,7 +1430,9 @@ class PrivateWebRelaySupervisor:
             if mode!=expected or expected is None:
                 raise ValueError("frontend ingress protocol mismatch")
             tls_origin=(route if expected=="HTTP" and route["application"]=="https" else None)
-        accepted=bindings.accept_frontend(listener,proxy_name,frontend_peer=frontend_peer,mode=mode,accepted=accepted)
+            policy_route=frontend.web_relay_policy_route(lane["lease"],lane["lease"]["scope"]["routes"][proxy_name])
+        accepted=bindings.accept_frontend(listener,proxy_name,frontend_peer=frontend_peer,mode=mode,accepted=accepted,
+            policy_route=policy_route)
         return self._relay_admitted_ingress(lane,bindings,accepted,scheduler=scheduler,
             listener=listener,proxy_name=proxy_name,frontend_peer=frontend_peer,tls_origin=tls_origin,
             idle_timeout=plan["topology"]["idle_timeout_seconds"])
@@ -3312,9 +3317,28 @@ class SharedRelayFrontendOwner:
                 destinations=resources.destinations,successor=True,
                 certificate_identity=(scope,revision,candidate_revision))
 
+    def stage_port_finalization_successor(self):
+        """Internal detached stage; never reload, transfer or release a port."""
+        from copy import deepcopy
+        import frp_frontend as frontend
+        with self.supervisor._lock:
+            if self.generation.base!=Path("/"):
+                raise ValueError("Port finalization requires installed native owner")
+            review=self._current_port_finalization_review()
+            retained=getattr(self,"_port_finalization_consents",None)
+            if review is None or retained is None or retained["review_digest"]!=review["digest"]:
+                raise ValueError("Port finalization consent cohort unavailable")
+            consents=deepcopy(retained["consents"])
+            frontend.assert_port_finalization_consents(review,consents)
+            resources=self._web_stage["resources"]
+            if resources.ipv6:
+                raise ValueError("Port finalization requires active IPv4 generation")
+            return self._stage_web_ingress(http_port=resources.http_port,ipv6_source=None,
+                destinations=resources.destinations,successor=True,port_finalization=(review,consents))
+
     def _stage_web_ingress(self,*,http_port,ipv6_source,destinations,successor,preparation_lease_id=None,
                            promotion_pair=None,cancelled_preparation=None,committed_removal=None,
-                           certificate_identity=None):
+                           certificate_identity=None,port_finalization=None):
         import hashlib
         import pwd
         import drlink_mcp_tls as tls
@@ -3444,7 +3468,7 @@ class SharedRelayFrontendOwner:
                 if (frontend.web_relay_effective_plan_digest(lease)!=plan["digest"]
                         or not isinstance(lane.get("source_bindings"),frontend.NativeWebIngressSourceBindings)):
                     raise ValueError("shared web lease source authority changed")
-                for r in lease["scope"]["routes"].values():
+                for r in frontend._web_relay_effective_scope(lease)["routes"].values():
                     rid=r["publication_id"]
                     if rid in bindings:
                         raise ValueError("duplicate shared web binding")
@@ -3503,6 +3527,21 @@ class SharedRelayFrontendOwner:
                 plan=certificate_review['successor']
                 resource_options['certificate_successor']=certificate_review
                 resource_options['certificate_lease_set_digest']=certificate_leases['digest']
+            if port_finalization is not None:
+                review,consents=port_finalization
+                retained=getattr(self,"_port_finalization_consents",None)
+                if (not installed or predecessor is None or not successor
+                        or any(v is not None for v in (promotion_pair,preparation_lease_id,
+                            cancelled_preparation,committed_removal,certificate_identity))
+                        or self._published_preparation_id() is not None or reviews!=self.reviews
+                        or retained!={"review_digest":review["digest"],"consents":consents}
+                        or self._current_port_finalization_review()!=review
+                        or plan!=review["prior_plan"] or bindings!=review["prior_bindings"]):
+                    raise ValueError("Port finalization stage authority changed")
+                frontend.assert_port_finalization_data_current(plane,review,consents)
+                plan=review["successor_plan"]
+                bindings=review["successor_bindings"]
+                resource_options.update(port_finalization_review=review,port_finalization_consents=consents)
             if promotion_pair is not None:
                 bindings=frontend.project_web_relay_promotion_bindings(bindings,*promotion_pair)
             stage=None
@@ -3515,6 +3554,8 @@ class SharedRelayFrontendOwner:
                     **resource_options)
                 stage={"resources":resources,"prior_sha256":self.sha256,
                        "candidate_sha256":None,"peer":None}
+                if port_finalization is not None:
+                    stage.update(port_finalization_review=review,port_finalization_consents=consents)
                 if certificate_review is not None:
                     stage["certificate_successor"]=certificate_review
                     stage["certificate_lease_set"]=certificate_leases
@@ -3572,6 +3613,17 @@ class SharedRelayFrontendOwner:
                     self.generation.prepare_web_probe(peer,**probe_options)
                 reviewed=tls._web_frontend_review(web,reviews,**render_options)
                 review_digest=tls._web_frontend_review_digest(reviewed)
+                if port_finalization is not None:
+                    frontend.assert_port_finalization_data_current(plane,review,consents)
+                    sid=review["publication_id"]
+                    stage["port_finalization_native_intent"]=frontend.build_port_finalization_native_intent(
+                        review,consents,before=journal["current_web_review"],after=reviewed,
+                        predecessor=journal["resource_record"],
+                        snapshot=tls._read_web_resource_record(self.generation.base,resources.transaction_id),
+                        historical_absence=frontend._read_port_web_operation(
+                            plane,frontend._PORT_WEB_SERVER_ABSENCE_PREFIX,sid),
+                        fresh_absence=frontend.observe_main_frps_legacy_absence(plane,sid),
+                        control_reviews=reviews,serving_anchors=anchors)
                 if promotion_pair is not None:
                     # Record the exact staged resource generation and hashes
                     # only after the predecessor and candidate are reobserved.
@@ -3891,6 +3943,8 @@ class SharedRelayFrontendOwner:
             old=self._web_stage
             stage=getattr(self,"_web_successor",None)
             prior=getattr(supervisor,"_ingress",None)
+            if stage is not None and stage.get("port_finalization_review") is not None:
+                raise ValueError("Port finalization requires separate native transaction owner")
             detached=stage is not None and stage.get("certificate_successor") is not None
             if detached!=certificate or certificate and promotion:
                 raise ValueError("certificate successor requires separate authority commit")
@@ -4440,7 +4494,7 @@ class SharedRelayFrontendOwner:
                     continue
                 if not isinstance(lane.get("source_bindings"),frontend.NativeWebIngressSourceBindings):
                     raise ValueError("shared ingress source binding unavailable")
-                for route in lane["lease"]["scope"]["routes"].values():
+                for route in frontend._web_relay_effective_scope(lane["lease"])["routes"].values():
                     publication_id=route["publication_id"]
                     item=reviewed.get(publication_id)
                     if item is None or publication_id in routes or not peer._route_listener_current(route):
