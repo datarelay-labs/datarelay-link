@@ -1568,12 +1568,15 @@ def _remote_service_certificate(plane: ControlPlane, rest):
             revision=rest[2] if rest[0]=="renew" else None
             review=mcp_tls.review_remote_service_acme(plane,rest[1],expected_revision=revision,auto_renew=auto_renew)
             if not _confirm_from_stdin(
-                    "Request ACME certificate for %s using temporary HTTP-01 routing (%s)? Existing Relay must be retired; certificate remains staged. [y/N]" %
-                    (review["hostname"],"automatic renewal enabled" if auto_renew else "manual renewal only")):
+                    "Request ACME certificate for %s (%s)? %s [y/N]" %
+                    (review["hostname"],"automatic renewal enabled" if auto_renew else "manual renewal only",
+                     "Use verified native HTTP-01 route without reload; request supervised certificate selection."
+                     if "live_frontend" in review else "Use temporary HTTP-01 routing after verified Relay retirement; certificate remains staged.")):
                 sys.stdout.write("Cancelled. No changes applied.\n")
                 return 1
             view=mcp_tls.issue_reviewed_remote_service_acme(plane,review)
-            sys.stdout.write("Certificate staged; NOT ACTIVE.\n")
+            sys.stdout.write("Live ACME selection requested; NOT ACTIVE.\n" if view.get("live_selection")
+                             else "Certificate staged; NOT ACTIVE.\n")
             sys.stdout.write(json.dumps(view,indent=2)+"\n")
             return 0
         if len(rest)==4 and rest[0] in ("promote","discard"):
@@ -1598,7 +1601,7 @@ def _remote_service_certificate(plane: ControlPlane, rest):
             if not _confirm_from_stdin(
                     "Confirm staged certificate %s for scope %s revision %s? %s No MCP change. [y/N]"
                     % (operation, scope, revision, "Restore when retired, or request live rollback with exact active generation and all serving consents." if operation=="rollback"
-                       else "Revocation withdraws current scope and all retained private material; this may retire web Relay routes.")):
+                       else "Local withdrawal removes the staged scope keys; active worker material requires supervised retirement. This is not CA revocation.")):
                 sys.stdout.write("Cancelled. No changes applied.\n")
                 return 1
             view = mcp_tls.change_remote_service_certificate(

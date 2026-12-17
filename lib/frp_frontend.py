@@ -972,6 +972,29 @@ def validate_isolated_web_destinations(value,ipv6):
     return result
 
 
+def native_web_acme_http_block(root,hostname):
+    """Exact-name, challenge-only HTTP vhost; never an application proxy."""
+    import drlink_mcp_tls as tls
+    hostname=_web_ingress_name(hostname)
+    webroot=_candidate_path(str(tls.native_web_acme_root(root,hostname)),'native_acme_webroot')
+    return """
+    server {
+        listen 0.0.0.0:80;
+        server_name %s;
+        if ($host != %s) { return 421; }
+        location ^~ /.well-known/acme-challenge/ {
+            default_type text/plain;
+            root %s;
+            try_files $uri =404;
+            allow all;
+        }
+        location / {
+            return 404;
+        }
+    }
+""" % (hostname,hostname,webroot)
+
+
 def _render_web_ingress_fragments(selected, *, relay_bindings, certificate_files,
                                   origin_trust_files, http_port, internal_listen,
                                   tls_socket, tls_internal_port, native_socket_dir,
@@ -7884,7 +7907,11 @@ def render_nginx_conf(
             idle=remote_service_idle_timeout_seconds({
                 'remote_service_idle_timeout_seconds':web['plan']['topology']['idle_timeout_seconds']}))
         web_http=''.join(blocks)
-        if any(r['public_scheme']=='http' for r in selected):
+        native_acme_hosts=[r['hostname'] for r in selected
+            if public_http and r['public_scheme']=='https' and r['tls_mode']=='server']
+        if native_acme_hosts:
+            web_http+=''.join(native_web_acme_http_block(Path(external_root).resolve(),h) for h in sorted(native_acme_hosts))
+        if native_acme_hosts or any(r['public_scheme']=='http' for r in selected):
             web_http=('\n    server {\n        listen %s default_server;\n%s'
                       '        server_name _;\n        return 421;\n    }\n'
                       %('0.0.0.0:80' if public_http else '127.0.0.1:%d'%web_port,

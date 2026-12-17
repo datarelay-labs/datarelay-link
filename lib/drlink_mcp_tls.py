@@ -189,6 +189,39 @@ def challenges_dir(root: Optional[str | Path] = None) -> Path:
     return acme_webroot(root) / ".well-known" / "acme-challenge"
 
 
+def native_web_acme_root(root,hostname):
+    from frp_hostname import normalize_public_hostname
+    if not isinstance(hostname,str) or not hostname or normalize_public_hostname(hostname)!=hostname:
+        raise ValueError("canonical native HTTP-01 hostname required")
+    return acme_webroot(root)/"native-web"/hashlib.sha256(hostname.encode("ascii")).hexdigest()
+
+
+def _native_web_challenges(root,hostname,*,create=False):
+    """Dedicated exact-host directory, refusing symlinks and writable parents."""
+    base=_root(root).resolve()
+    webroot=acme_webroot(base)
+    path=native_web_acme_root(base,hostname)/".well-known"/"acme-challenge"
+    if create:
+        ensure_http01_publish_permissions(base)
+    # Existing standard ancestors are owned by the TLS tree. Check the
+    # dedicated webroot and every descendant without following links.
+    for directory in reversed([p for p in (path,*path.parents) if p==webroot or webroot in p.parents]):
+        if create and directory!=webroot:
+            directory.mkdir(mode=0o755,exist_ok=True)
+        try:
+            info=directory.lstat()
+        except FileNotFoundError:
+            if not create:
+                return None
+            raise
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.geteuid()
+                or info.st_mode&0o022):
+            raise ValueError("unsafe native HTTP-01 directory")
+        if create and directory!=webroot:
+            os.chmod(directory,0o755)
+    return path
+
+
 def ensure_tree(root: Optional[str | Path] = None) -> Path:
     tree = tls_tree(root)
     secret_dirs = {active_dir(root), previous_dir(root), staging_dir(root), account_dir(root)}
@@ -831,12 +864,14 @@ def _read_remote_service_record(path):
             _remote_service_cert_identity(record["previous"], scope)
         if record["version"] == 3:
             pending=record["pending_replacement"]
-            if (revoked or not isinstance(pending,dict) or set(pending)-{"live_selection"}!={"base_revision","revision","current"}
+            if (revoked or not isinstance(pending,dict) or set(pending)-{"live_selection","acme_renewal"}!={"base_revision","revision","current"}
                     or pending["base_revision"]!=record["revision"]
                     or not isinstance(pending["revision"],str) or not re.fullmatch(r"[0-9a-f]{64}",pending["revision"])
                     or pending["revision"]==record["revision"]):
                 raise ValueError("invalid retained certificate successor")
-            _remote_service_cert_identity(pending["current"],scope)
+            pending_names,_,_=_remote_service_cert_identity(pending["current"],scope)
+            if "acme_renewal" in pending:
+                _validate_remote_acme_renewal(pending["acme_renewal"],pending_names)
             if "live_selection" in pending:
                 selection=_validate_live_certificate_selection(pending["live_selection"])
                 if (selection["scope_id"]!=scope or selection["base_revision"]!=record["revision"]
@@ -909,6 +944,8 @@ def _pending_remote_service_view(scope,pending):
             "base_revision":pending["base_revision"]}
     if "live_selection" in pending:
         result["live_selection"]=dict(pending["live_selection"])
+    if "acme_renewal" in pending:
+        result["renewal_mode"]="AUTO_ACME"
     return result
 
 
@@ -1094,6 +1131,8 @@ def review_retained_web_certificate_successor(plane, *, scope, revision, candida
         review["live_selection"]=_live_certificate_selection_current(base,scope,pending,allow_transition=True)
     elif base.resolve()==Path("/"):
         raise McpTlsError("live certificate selection requires confirmed operator request",failure_class="CERT_SCOPE_CONFLICT")
+    if "acme_renewal" in pending:
+        review["renewal_policy_digest"]=_web_ingress_digest(pending["acme_renewal"])
     review["config_digest"]=before
     review["digest"]=_web_ingress_digest(review)
     return review
@@ -1143,8 +1182,11 @@ def _selected_retained_certificate_record(root,scope,record,pending):
         if item["scope_id"]!=scope and (item["state"]=="INVALID" or set(item.get("sans",()))&set(names)):
             raise McpTlsError("conflicting or invalid staged certificate scope",failure_class="CERT_SCOPE_CONFLICT")
     rollback=pending.get("live_selection",{}).get("operation")=="rollback"
-    return {"version":2,"revision":pending["revision"],"state":"STAGED",
+    result={"version":2,"revision":pending["revision"],"state":"STAGED",
             "current":pending["current"],"previous":None if rollback else record["current"]}
+    if not rollback and "acme_renewal" in pending:
+        result["acme_renewal"]=pending["acme_renewal"]
+    return result
 
 
 def resolve_remote_service_certificate_candidate(root, *, scope, revision, candidate_revision, operation):
@@ -1624,7 +1666,8 @@ def _stage_remote_service_material(root,cert,key,chain=None,*,expected_revision=
 
 
 def _stage_remote_service_material_owned(root,cert,key,chain=None,*,expected_revision=_UNREVIEWED_REMOTE_CERT_REVISION,
-                                         renewal_policy=None,review_candidate=None,retain_successor=False):
+                                         renewal_policy=None,review_candidate=None,retain_successor=False,
+                                         live_issuance=None):
     """Canonical writer; caller owns lifecycle and registry admission locks."""
     try:
         scope, names, host = _remote_service_scope(_pem_first_cert(cert))
@@ -1667,6 +1710,20 @@ def _stage_remote_service_material_owned(root,cert,key,chain=None,*,expected_rev
                 raise McpTlsError("Remote Service certificate changed during issuance",
                                   failure_class="CERT_SCOPE_CONFLICT")
             pending=old.get("pending_replacement") if old else None
+            if live_issuance is not None:
+                if (not isinstance(live_issuance,dict) or live_issuance.get("hostname")!=host
+                        or old is None or old["state"]!="STAGED" or names!=[host]
+                        or old["revision"]!=expected_revision or pending is not None
+                        or review_candidate is None or old["current"]==current_material):
+                    raise McpTlsError("live ACME successor authority changed",failure_class="CERT_SCOPE_CONFLICT")
+                pending={"base_revision":old["revision"],"revision":secrets.token_hex(32),"current":current_material}
+                if renewal_policy is not None:
+                    pending["acme_renewal"]=renewal_policy
+                candidate=_remote_service_record_view(scope,{"version":2,"revision":pending["revision"],
+                    "state":"STAGED","current":current_material,"previous":None})
+                review_candidate(inventory,candidate)
+                _write_remote_service_record(path,{**old,"version":3,"pending_replacement":pending})
+                return _pending_remote_service_view(scope,pending)
             if pending is not None:
                 if not retain_successor or renewal_policy is not None:
                     raise McpTlsError("manual certificate successor awaits operator promotion",failure_class="CERT_SCOPE_CONFLICT")
@@ -1724,6 +1781,119 @@ def _stage_remote_service_material_owned(root,cert,key,chain=None,*,expected_rev
                           failure_class="STAGING_FAILED") from exc
 
 
+def _review_native_http01_frontend(root,hostname,plan,route):
+    """Bind live HTTP-01 to the canonical current resource, not a reload."""
+    import frp_frontend as frontend
+    base=_root(root)
+    journal=_read_private_relay_frontend_journal(base)
+    if (journal is None or journal.get("schema_version")!=3
+            or journal["resource_phase"]!="ACTIVE"
+            or not plan["topology"].get("public_http")
+            or route["state"]!="REVIEWED_INTENT"):
+        raise ValueError("active native HTTP-01 generation unavailable")
+    web=journal["current_web_review"]
+    resource=journal["resource_record"]
+    if (not web.get("public_http") or web["plan_digest"]!=plan["digest"]
+            or web["server_epoch"]!=plan["server_epoch"]
+            or resource.get("boot_id")!=_native_boot_id()
+            or _read_web_resource_inventory(base)!=_web_active_resource_inventory(journal)):
+        raise ValueError("active native HTTP-01 ownership changed")
+    matches=[r for r in web["routes"] if r["hostname"]==hostname]
+    if (len(matches)!=1 or matches[0]["publication_id"]!=route["id"]
+            or matches[0]["tls_mode"]!="server"
+            or matches[0]["certificate"]!=route["certificate"]
+            or matches[0]["selector_digest"]!=route["selector_digest"]):
+        raise ValueError("native HTTP-01 exact publication unavailable")
+    raw=journal["candidate"]
+    if _issuance_digest(base/"etc/drlink/frontend.conf")!=journal["candidate_sha256"]:
+        raise ValueError("native HTTP-01 frontend bytes changed")
+    block=frontend.native_web_acme_http_block(base,hostname)
+    expected=frontend._nginx_shape(frontend._nginx_nodes(block))[0]
+    nodes=frontend._nginx_nodes(raw.decode("utf-8"))
+    found=[]
+    for kind,_,body,_,_ in nodes:
+        if kind!="http" or body is None:
+            continue
+        for kind,args,server,_,_ in body:
+            if kind!="server" or server is None:
+                continue
+            names=[frontend._nginx_literal(v) for k,a,c,_,_ in server if k=="server_name" and c is None for v in a]
+            listens=[a for k,a,c,_,_ in server if k=="listen" and c is None]
+            if hostname in names and any(a and a[0] in ("80","0.0.0.0:80","*:80") for a in listens):
+                found.append((kind,args,frontend._nginx_shape(server)))
+    if found!=[expected]:
+        raise ValueError("native HTTP-01 challenge-only route unavailable")
+    return {"hostname":hostname,"boot_id":_native_boot_id(),"resource_digest":resource["digest"],
+            "frontend_sha256":journal["candidate_sha256"],"plan_digest":plan["digest"]}
+
+
+def _assert_native_http01_lease_cohort(plane,live):
+    """A durable frontend receipt alone is not proof of finalized leases."""
+    import frp_frontend as frontend
+    if plane.conn.in_transaction:
+        raise ValueError("native HTTP-01 requires independent lease snapshot")
+    plane.conn.execute("BEGIN")
+    try:
+        journal=_read_private_relay_frontend_journal(_root(plane.root))
+        if (journal is None or journal.get("resource_phase")!="ACTIVE"
+                or journal["resource_record"]["digest"]!=live["resource_digest"]
+                or journal["candidate_sha256"]!=live["frontend_sha256"]
+                or journal["current_web_review"]["plan_digest"]!=live["plan_digest"]):
+            raise ValueError("native HTTP-01 serving generation changed")
+        web=journal["current_web_review"]
+        records,_=frontend._web_relay_leases_locked(plane)
+        by_id={}
+        for route in web["routes"]:
+            by_id.setdefault(route["lease_id"],[]).append(route)
+        if set(records)!=set(by_id):
+            raise ValueError("native HTTP-01 requires exact settled serving cohort")
+        now=int(time.time())
+        for lid,lease in records.items():
+            scope=lease["scope"]
+            if (lease["phase"]!="RESERVED" or frontend._web_relay_role(records,lease)!="SERVING"
+                    or "runtime_claim" not in lease or "control_review" not in lease.get("material_receipt",{})
+                    or "direct_ingress" in lease
+                    or "replacement" in lease and "promotion_anchor" not in lease
+                    or not lease["created_at"]<=now<frontend.web_relay_operational_deadline(lease)
+                    or frontend.web_relay_effective_plan_digest(lease)!=live["plan_digest"]
+                    or scope["server_epoch"]!=web["server_epoch"]):
+                raise ValueError("native HTTP-01 requires finalized serving leases")
+            bindings=frontend._web_relay_publication_bindings(lease)
+            if (set(bindings)!={r["publication_id"] for r in by_id[lid]}
+                    or any(bindings[r["publication_id"]]!={
+                        "owner_id":r["owner_id"],"generation":r["generation"],
+                        "proxy_name":r["proxy_name"],"selector_digest":r["selector_digest"],
+                        "address":"127.0.0.1","port":r["relay_port"]} for r in by_id[lid])):
+                raise ValueError("native HTTP-01 serving bindings changed")
+    finally:
+        plane._rollback_open_transaction()
+
+
+def _probe_native_http01(root,hostname):
+    """Verify actual local HTTP response and missing-token/default denial."""
+    import http.client
+    token=secrets.token_hex(24)
+    response=secrets.token_hex(32)
+    path=_write_http01_challenge(root,token,response,native_hostname=hostname)
+    def read(host,target):
+        conn=http.client.HTTPConnection("127.0.0.1",80,timeout=3)
+        try:
+            conn.request("GET",target,headers={"Host":host,"Connection":"close"})
+            reply=conn.getresponse()
+            return reply.status,reply.read(256)
+        finally:
+            conn.close()
+    target="/.well-known/acme-challenge/"+token
+    try:
+        if (read(hostname,target)!=(200,(response+"\n").encode("ascii"))
+                or read(hostname,target+"-absent")[0]!=404
+                or read(hostname,"/")[0]!=404
+                or read("unassigned-"+token+".invalid",target)[0] not in (404,421)):
+            raise ValueError("native HTTP-01 route proof failed")
+    finally:
+        path.unlink(missing_ok=True)
+
+
 def review_remote_service_acme(plane,hostname,*,expected_revision=None,auto_renew=False):
     """Review one enabled exact HTTPS publication; never claim active TLS."""
     from frp_hostname import normalize_public_hostname
@@ -1771,13 +1941,31 @@ def review_remote_service_acme(plane,hostname,*,expected_revision=None,auto_rene
         # but never replace the MCP certificate intent or active material.
         if state.get("pending_intent"):
             raise ValueError("MCP issuance recovery required")
-        return {"hostname":host,"publication_id":route["id"],"plan_digest":plan["digest"],
+        result={"hostname":host,"publication_id":route["id"],"plan_digest":plan["digest"],
                 "server_epoch":plan["server_epoch"],"expected_revision":expected_revision,
                 "config_digest":_web_ingress_digest(cfg),
                 "auto_renew":auto_renew,
                 "acme_environment":state.get("acme_environment") or ACME_ENV_PRODUCTION,
                 "acme_directory_url":state.get("acme_directory_url") or "",
                 "contact_email":state.get("contact_email") or ""}
+        from frp_frontend import assert_web_relay_quiescent
+        try:
+            assert_web_relay_quiescent(_root(plane.root))
+        except ValueError:
+            if current is None or current["state"]!="STAGED":
+                raise ValueError("live HTTP-01 requires existing exact serving certificate")
+            result["live_frontend"]=_review_native_http01_frontend(plane.root,host,plan,route)
+            _assert_native_http01_lease_cohort(plane,result["live_frontend"])
+            for item in records:
+                pending=item.get("pending_replacement",{})
+                if "live_selection" not in pending:
+                    continue
+                try:
+                    _live_certificate_selection_current(plane.root,item["scope_id"],pending)
+                except ValueError:
+                    continue
+                raise ValueError("another live certificate selection is pending")
+        return result
     except (OSError,ValueError,TypeError,KeyError) as exc:
         raise McpTlsError(str(exc),failure_class="REMOTE_SERVICE_ACME_NOT_READY") from exc
 
@@ -1845,8 +2033,109 @@ def _review_remote_acme_candidate(plane,review,inventory,candidate):
     return successor
 
 
+def _validate_live_http01_receipt(receipt):
+    from frp_hostname import normalize_public_hostname
+    def digest(v):
+        return isinstance(v,str) and re.fullmatch(r"[0-9a-f]{64}",v) is not None
+    if (not isinstance(receipt,dict) or set(receipt)!={"schema","attempt_id","active","frontend","live_frontend"}
+            or type(receipt["schema"]) is not int or receipt["schema"]!=2
+            or not isinstance(receipt["attempt_id"],str) or not re.fullmatch(r"[0-9a-f]{32}",receipt["attempt_id"])
+            or not isinstance(receipt["active"],dict) or set(receipt["active"])!={"meta.json","fullchain.pem","privkey.pem"}
+            or any(v is not None and not digest(v) for v in receipt["active"].values())):
+        raise ValueError("invalid live HTTP-01 issuance receipt")
+    live=receipt["live_frontend"]
+    if (not isinstance(live,dict) or set(live)!={"hostname","boot_id","resource_digest","frontend_sha256","plan_digest"}
+            or not isinstance(live["hostname"],str) or not live["hostname"]
+            or normalize_public_hostname(live["hostname"])!=live["hostname"]
+            or not isinstance(live["boot_id"],str) or not re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}",live["boot_id"])
+            or not all(digest(live[k]) for k in ("resource_digest","frontend_sha256","plan_digest"))
+            or receipt["frontend"]!=[live["frontend_sha256"]]):
+        raise ValueError("invalid live HTTP-01 route receipt")
+    return live
+
+
+def _finish_live_http01(root,receipt):
+    from frp_frontend import _unique_json
+    live=_validate_live_http01_receipt(receipt)
+    if (json.loads(_read_issuance_receipt_bytes(_issuance_receipt_path(root)),object_pairs_hook=_unique_json)!=receipt
+            or _issuance_active_digests(root)!=receipt["active"]):
+        raise McpTlsError("live HTTP-01 issuance ownership changed",failure_class="TLS_ISSUANCE_RECOVERY_REQUIRED")
+    _clear_http01_challenges(root,native_hostname=live["hostname"])
+    _clear_issuance_receipt(root)
+
+
+def _issue_reviewed_live_remote_service_acme(plane,review):
+    """Issue via already-owned exact HTTP-01 vhost; never reload the frontend."""
+    root=_root(plane.root)
+    host=review["hostname"]
+    policy=_remote_acme_policy(review) if review["auto_renew"] else None
+    def assert_current():
+        if review_remote_service_acme(plane,host,expected_revision=review["expected_revision"],
+                auto_renew=review["auto_renew"])!=review:
+            raise McpTlsError("live ACME review changed",failure_class="CERT_SCOPE_CONFLICT")
+    try:
+        with acquire_tls_issuance_lock(root):
+            with acquire_lifecycle_lock(root),_remote_certificate_registry_lock(root):
+                assert_current()
+                if os.path.lexists(_issuance_receipt_path(root)):
+                    from frp_frontend import _unique_json
+                    abandoned=json.loads(_read_issuance_receipt_bytes(_issuance_receipt_path(root)),object_pairs_hook=_unique_json)
+                    _validate_live_http01_receipt(abandoned)
+                    _recover_abandoned_issuance(plane,root,reload=False)
+                assert_current()
+            if not preflight_hostname(host,require_public_dns=True)["ok"]:
+                raise McpTlsError("Remote Service ACME DNS preflight failed",failure_class="ACME_PREFLIGHT_FAILED")
+            with acquire_lifecycle_lock(root),_remote_certificate_registry_lock(root):
+                assert_current()
+                receipt={"schema":2,"attempt_id":secrets.token_hex(16),"active":_issuance_active_digests(root),
+                         "frontend":[review["live_frontend"]["frontend_sha256"]],"live_frontend":review["live_frontend"]}
+                _validate_live_http01_receipt(receipt)
+                _store_issuance_receipt(root,receipt)
+            try:
+                _probe_native_http01(root,host)
+                with acquire_lifecycle_lock(root):
+                    assert_current()
+                material=issue_acme_certificate(root,hostname=host,
+                    directory_url=acme_directory_for_env(review["acme_environment"],review["acme_directory_url"]),
+                    contact_email=review["contact_email"],native_http01=True)
+                with acquire_lifecycle_lock(root),_remote_certificate_registry_lock(root):
+                    assert_current()
+                    if _issuance_active_digests(root)!=receipt["active"]:
+                        raise McpTlsError("MCP material changed during issuance",failure_class="TLS_ISSUANCE_RECOVERY_REQUIRED")
+                    _,names,_=_remote_service_scope(_pem_first_cert(material["fullchain_pem"]))
+                    if names!=[host]:
+                        raise McpTlsError("issued certificate SAN differs from review",failure_class="HOSTNAME_MISMATCH")
+                    plane.conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        view=_stage_remote_service_material_owned(root,material["fullchain_pem"],material["key_pem"],
+                            expected_revision=review["expected_revision"],renewal_policy=policy,
+                            review_candidate=lambda inventory,candidate:_review_remote_acme_candidate(plane,review,inventory,candidate),
+                            live_issuance=review["live_frontend"])
+                    finally:
+                        plane._rollback_open_transaction()
+                    # Keep admission fenced until all challenge files are gone.
+                    # If interrupted after staging, material remains unapproved;
+                    # recovery never reconstructs a selection request.
+                    _finish_live_http01(root,receipt)
+                    record,pending=_read_retained_certificate_successor(root,view["scope_id"],
+                        view["base_revision"],view["revision"])
+                    view=_request_live_certificate_selection(root,view["scope_id"],record,pending,"promote")
+                _audit(plane,"remote_service_live_acme_requested",hostname=host,mode=MODE_AUTO_ACME,
+                       extra={"revision":view["revision"],"fingerprint":view["fingerprint_sha256"]},purpose="remote-service")
+                return view
+            finally:
+                with acquire_lifecycle_lock(root):
+                    if os.path.lexists(_issuance_receipt_path(root)):
+                        _finish_live_http01(root,receipt)
+    except (OSError,ValueError,LockTimeout) as exc:
+        raise McpTlsError("live Remote Service ACME requires exact reviewed native HTTP-01 route",
+                          failure_class="REMOTE_SERVICE_ACME_NOT_READY") from exc
+
+
 def issue_reviewed_remote_service_acme(plane,review,*,reload=True):
     """Stage exact-name issuance. Existing receipt fences new Relay admission."""
+    if "live_frontend" in review:
+        return _issue_reviewed_live_remote_service_acme(plane,review)
     from frp_frontend import assert_web_relay_quiescent
     from frp_control_locks import registry_lock_path
     from frp_server_config import load_config
@@ -1939,13 +2228,20 @@ def renew_remote_service_acme_if_due(plane,*,reload=True,now=None,max_orders=4):
     Never retire active Relay routes to renew, and never silently change CA,
     owner publication, epoch or opt-in. A failure retains the certificate.
     """
-    from frp_frontend import assert_web_relay_quiescent
     root=_root(plane.root)
     timestamp=int(time.time() if now is None else now)
     if type(max_orders) is not int or not 1<=max_orders<=16:
         raise ValueError("invalid renewal batch bound")
-    result={"renewed":0,"failed":0,"deferred":0,"attempted":0}
+    result={"renewed":0,"pending":0,"failed":0,"deferred":0,"attempted":0}
     try:
+        # Recover live challenge-only work even when a staged candidate
+        # prevents new orders. Never replay its operator selection.
+        if os.path.lexists(_issuance_receipt_path(root)):
+            from frp_frontend import _unique_json
+            with acquire_tls_issuance_lock(root),acquire_lifecycle_lock(root):
+                abandoned=json.loads(_read_issuance_receipt_bytes(_issuance_receipt_path(root)),object_pairs_hook=_unique_json)
+                if isinstance(abandoned,dict) and abandoned.get("schema")==2:
+                    _recover_abandoned_issuance(plane,root,reload=False)
         store=_remote_service_store(root)
         records=remote_service_certificate_status(root)
         if any(r["state"]=="INVALID" for r in records):
@@ -1955,8 +2251,7 @@ def renew_remote_service_acme_if_due(plane,*,reload=True,now=None,max_orders=4):
              and r["renewal_retry_after"]<=timestamp]
         if not due:
             return result
-        assert_web_relay_quiescent(root)
-    except (OSError,ValueError,McpTlsError):
+    except (OSError,ValueError,McpTlsError,LockTimeout):
         result["deferred"]+=1
         return result
     for view in sorted(due,key=lambda r:(r["not_after"],r["scope_id"])):
@@ -1984,8 +2279,11 @@ def renew_remote_service_acme_if_due(plane,*,reload=True,now=None,max_orders=4):
             continue
         result["attempted"]+=1
         try:
-            issue_reviewed_remote_service_acme(plane,review,reload=reload)
-            result["renewed"]+=1
+            issued=issue_reviewed_remote_service_acme(plane,review,reload=reload)
+            if issued.get("state")=="PENDING_REPLACEMENT":
+                result["pending"]+=1
+            else:
+                result["renewed"]+=1
         except (OSError,ValueError,McpTlsError):
             result["failed"]+=1
             # Only the exact still-current scope and policy may receive
@@ -2531,13 +2829,31 @@ def _classify_acme_messages_error(exc, *, default: str) -> str:
     return default
 
 
-def _write_http01_challenge(root, token: str, validation: str) -> Path:
+def _write_http01_challenge(root, token: str, validation: str, *, native_hostname=None) -> Path:
     ensure_tree(root)
     ensure_http01_publish_permissions(root)
     # ACME HTTP-01 token path is /.well-known/acme-challenge/<token>
-    dest = challenges_dir(root) / token
+    if not isinstance(token,str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}",token):
+        raise ValueError("invalid HTTP-01 token")
+    directory=challenges_dir(root) if native_hostname is None else _native_web_challenges(root,native_hostname,create=True)
+    dest = directory / token
     # Challenge responses are not private keys but must be world-readable for nginx.
-    _write_public_file(dest, validation + "\n", 0o644)
+    if native_hostname is None:
+        _write_public_file(dest, validation + "\n", 0o644)
+    else:
+        raw=(validation+"\n").encode("ascii")
+        fd,tmp=tempfile.mkstemp(prefix=token+".tmp.",dir=directory)
+        try:
+            with os.fdopen(fd,"wb") as handle:
+                os.fchmod(handle.fileno(),0o644)
+                handle.write(raw)
+                handle.flush()
+                os.fsync(handle.fileno())
+            if not durable_replace(tmp,dest):
+                raise McpTlsError("native HTTP-01 publication durability unconfirmed",failure_class="ACME_WEBROOT_PERMISSIONS")
+        finally:
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
     return dest
 
 
@@ -2551,16 +2867,23 @@ def _unlink_http01_challenge(path: Path) -> Optional[OSError]:
     return None
 
 
-def _clear_http01_challenges(root, *, primary_error: Optional[BaseException] = None) -> None:
-    path = challenges_dir(root)
-    if not path.is_dir():
+def _clear_http01_challenges(root, *, primary_error: Optional[BaseException] = None, native_hostname=None) -> None:
+    path = challenges_dir(root) if native_hostname is None else _native_web_challenges(root,native_hostname)
+    if path is None or not path.is_dir():
         return
     failures = []
     for child in path.iterdir():
+        if native_hostname is not None:
+            info=child.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid()
+                    or info.st_nlink!=1 or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}(?:\.tmp\.[A-Za-z0-9_-]+)?",child.name)):
+                raise ValueError("unexpected native HTTP-01 challenge entry")
         if child.is_file():
             failure = _unlink_http01_challenge(child)
             if failure is not None:
                 failures.append(failure)
+    if native_hostname is not None and (not fsync_dir(path) or any(path.iterdir())):
+        raise McpTlsError("native HTTP-01 cleanup unconfirmed",failure_class="ACME_WEBROOT_CLEANUP")
     if failures:
         if primary_error is not None:
             _LOG.warning(
@@ -2581,6 +2904,7 @@ def issue_acme_certificate(
     directory_url: str,
     contact_email: str = "",
     timeout_sec: int = 120,
+    native_http01: bool = False,
 ) -> dict:
     """Perform ACME issuance using python3-acme (HTTP-01). No long DB txn here."""
     _require_acme()
@@ -2656,7 +2980,7 @@ def issue_acme_certificate(
             if not chall_path:
                 raise McpTlsError("ACME HTTP-01 challenge path missing", failure_class="ACME_CHALLENGE_UNSUPPORTED")
             token_s = chall_path.rstrip("/").split("/")[-1]
-            _write_http01_challenge(root, token_s, validation)
+            _write_http01_challenge(root, token_s, validation,**({"native_hostname":host} if native_http01 else {}))
             acme_client.answer_challenge(http_chall, response)
 
         deadline = datetime.now() + timedelta(seconds=timeout_sec)
@@ -2679,7 +3003,8 @@ def issue_acme_certificate(
                 failure = "ACME_RATE_LIMIT"
             raise McpTlsError("ACME challenge or finalize failed", failure_class=failure) from exc
     finally:
-        _clear_http01_challenges(root, primary_error=sys.exc_info()[1])
+        _clear_http01_challenges(root, primary_error=sys.exc_info()[1],
+            **({"native_hostname":host} if native_http01 else {}))
 
     fullchain = order.fullchain_pem
     if not fullchain:
@@ -8431,6 +8756,13 @@ def _recover_abandoned_issuance(plane, root, *, reload):
     try:
         from frp_frontend import _unique_json
         receipt = json.loads(_read_issuance_receipt_bytes(path),object_pairs_hook=_unique_json)
+        if isinstance(receipt,dict) and receipt.get("schema")==2:
+            if state.get("pending_intent"):
+                raise ValueError("live HTTP-01 receipt conflicts with MCP issuance")
+            _finish_live_http01(root,receipt)
+            _audit(plane,"remote_service_live_acme_recovered",hostname=receipt["live_frontend"]["hostname"],
+                   purpose="remote-service")
+            return
         def digest(value):
             return value is None or (isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value))
         if (not isinstance(receipt, dict) or set(receipt) != {"schema", "attempt_id", "active", "frontend"}

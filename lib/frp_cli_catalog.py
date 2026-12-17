@@ -2565,7 +2565,7 @@ NAVIGATION_TREE = {
         ("remote_certificate_status", "Remote Service Certificate Status", "Show staged web certificates, not active listeners.", "command", "system certificate remote-service status"),
         ("remote_certificate_preflight", "Remote Service Certificate Preflight", "Check staged certificate coverage and unresolved ingress prerequisites.", "command", "system certificate remote-service preflight"),
         ("remote_certificate_issue", "Issue Remote Service Certificate", "Request exact-name ACME material on a quiescent frontend; staged only.", "workflow", "issue_remote_service_certificate"),
-        ("remote_certificate_renew", "Renew Remote Service Certificate", "Renew an exact staged scope using its observed revision.", "workflow", "renew_remote_service_certificate"),
+        ("remote_certificate_renew", "Renew Remote Service Certificate", "Renew an exact scope by observed revision, using verified native HTTP-01 when active.", "workflow", "renew_remote_service_certificate"),
         ("remote_certificate_import", "Stage Remote Service Certificate", "Validate and store a matching web certificate/key without activating ingress.", "workflow", "import_remote_service_certificate"),
         ("remote_certificate_promote", "Promote Retained Remote Service Certificate", "Select the exact candidate after retirement or request supervised live selection.", "workflow", "promote_remote_service_certificate"),
         ("remote_certificate_discard", "Discard Retained Remote Service Certificate", "Remove only the reviewed candidate; preserve current certificate.", "workflow", "discard_remote_service_certificate"),

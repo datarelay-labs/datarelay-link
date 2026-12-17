@@ -750,7 +750,7 @@ class HsiServiceHostnames(unittest.TestCase):
             cancel(third)
             release(lease)
 
-    def test_certificate_successor_binds_all_durable_serving_leases(self,commit_fault=False,journal_fault=False,supervisor_apply=False,finalize_fault=False,operator_approval=False):
+    def test_certificate_successor_binds_all_durable_serving_leases(self,commit_fault=False,journal_fault=False,supervisor_apply=False,finalize_fault=False,operator_approval=False,revoke_after=False):
         import runpy
         import frp_mgmt_auth as mgmt
         import drlink_mgmt_sync as sync
@@ -776,7 +776,12 @@ class HsiServiceHostnames(unittest.TestCase):
         prior_certificate=None
         if operator_approval=='rollback':
             prior_certificate=tls._stage_remote_service_material(root,*material.material(('portal.web.example.com',)))
-        first=tls._stage_remote_service_material(root,*material.material(('portal.web.example.com',)))
+        policy=None
+        if operator_approval=='acme':
+            with mock.patch.object(f,'relay_installed_http_port',return_value=80):
+                initial_acme=tls.review_remote_service_acme(self.plane,'portal.web.example.com',auto_renew=True)
+            policy=tls._remote_acme_policy(initial_acme)
+        first=tls._stage_remote_service_material(root,*material.material(('portal.web.example.com',)),renewal_policy=policy)
         plan=f.plan_pending_web_ingress(self.plane)
         clients={}
         keys={}
@@ -907,20 +912,58 @@ class HsiServiceHostnames(unittest.TestCase):
         active.transfer(peer)
         if operator_approval:
             from drlink_control_cli import dispatch
-            if operator_approval=='rollback':
+            if operator_approval=='acme':
                 tls.resolve_remote_service_certificate_candidate(root,scope=first['scope_id'],revision=first['revision'],
                     candidate_revision=candidate['revision'],operation='discard')
-                cmd=['system','certificate','remote-service','rollback',first['scope_id'],first['revision']]
+                host='portal.web.example.com'
+                live={'hostname':host,'boot_id':tls._native_boot_id(),'resource_digest':snapshot['digest'],
+                    'frontend_sha256':digest,'plan_digest':plan['digest']}
+                cert,key,chain=material.material((host,))
+                mcp_before=tls._issuance_active_digests(root)
+                def ca_fixture(*args,**kw):
+                    self.assertTrue(kw['native_http01'])
+                    self.assertEqual(kw['hostname'],host)
+                    self.assertTrue(tls._issuance_receipt_path(root).is_file())
+                    self.assertEqual(path.read_bytes(),raw)
+                    self.assertEqual(tls.select_remote_service_certificate(root,host)['revision'],first['revision'])
+                    tls._write_http01_challenge(root,'fixture-token','fixture-response',native_hostname=host)
+                    return {'fullchain_pem':cert+chain,'key_pem':key}
+                with mock.patch.object(f,'relay_installed_http_port',return_value=80), \
+                        mock.patch.object(tls,'_review_native_http01_frontend',return_value=live), \
+                        mock.patch.object(tls,'RENEWAL_DAYS_BEFORE_EXPIRY',100), \
+                        mock.patch.object(tls,'preflight_hostname',return_value={'ok':True}), \
+                        mock.patch.object(tls,'_probe_native_http01') as probe_http, \
+                        mock.patch.object(tls,'issue_acme_certificate',side_effect=ca_fixture) as issue, \
+                        mock.patch.object(tls,'prepare_acme_http01_frontend') as prepare, \
+                        mock.patch.object(tls,'restore_acme_http01_frontend') as restore:
+                    result=tls.renew_remote_service_acme_if_due(self.plane,reload=False)
+                    self.assertEqual(result,{'renewed':0,'pending':1,'failed':0,'deferred':0,'attempted':1})
+                    probe_http.assert_called_once_with(root,host)
+                    issue.assert_called_once()
+                    self.assertEqual(tls.renew_remote_service_acme_if_due(self.plane,reload=False)['attempted'],0)
+                    issue.assert_called_once()
+                    prepare.assert_not_called();restore.assert_not_called()
+                self.assertEqual(path.read_bytes(),raw)
+                self.assertEqual(tls._read_private_relay_frontend_journal(root)['candidate'],raw)
+                self.assertEqual(tls._issuance_active_digests(root),mcp_before)
+                self.assertFalse(tls._issuance_receipt_path(root).exists())
+                self.assertEqual(list(tls._native_web_challenges(root,host).iterdir()),[])
+                self.assertEqual(tls.remote_service_certificate_status(root)[0]['revision'],first['revision'])
             else:
-                cmd=['system','certificate','remote-service','promote',first['scope_id'],first['revision'],candidate['revision']]
-            with mock.patch('sys.stdin',io.StringIO('n\n')),contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(dispatch(cmd,plane=self.plane),1)
-            self.assertNotIn('live_selection',tls.remote_service_certificate_status(root)[0].get('pending_replacement',{}))
-            with mock.patch('sys.stdin',io.StringIO('y\n')),contextlib.redirect_stdout(io.StringIO()) as output:
-                self.assertEqual(dispatch(cmd,plane=self.plane),0)
-            self.assertIn('Live rollback requested; NOT ACTIVE' if operator_approval=='rollback'
-                          else 'Live selection requested; NOT ACTIVE',output.getvalue())
-            self.assertNotIn('PRIVATE KEY',output.getvalue())
+                if operator_approval=='rollback':
+                    tls.resolve_remote_service_certificate_candidate(root,scope=first['scope_id'],revision=first['revision'],
+                        candidate_revision=candidate['revision'],operation='discard')
+                    cmd=['system','certificate','remote-service','rollback',first['scope_id'],first['revision']]
+                else:
+                    cmd=['system','certificate','remote-service','promote',first['scope_id'],first['revision'],candidate['revision']]
+                with mock.patch('sys.stdin',io.StringIO('n\n')),contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(dispatch(cmd,plane=self.plane),1)
+                self.assertNotIn('live_selection',tls.remote_service_certificate_status(root)[0].get('pending_replacement',{}))
+                with mock.patch('sys.stdin',io.StringIO('y\n')),contextlib.redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(dispatch(cmd,plane=self.plane),0)
+                self.assertIn('Live rollback requested; NOT ACTIVE' if operator_approval=='rollback'
+                              else 'Live selection requested; NOT ACTIVE',output.getvalue())
+                self.assertNotIn('PRIVATE KEY',output.getvalue())
             candidate=tls.remote_service_certificate_status(root)[0]['pending_replacement']
             if operator_approval=='rollback':
                 self.assertEqual(candidate['fingerprint_sha256'],prior_certificate['fingerprint_sha256'])
@@ -1209,6 +1252,10 @@ class HsiServiceHostnames(unittest.TestCase):
             self.assertEqual(tls.select_remote_service_certificate(root,'portal.web.example.com')['revision'],candidate['revision'])
             if operator_approval=='rollback':
                 self.assertIsNone(tls.remote_service_certificate_status(root)[0]['rollback_candidate'])
+            if operator_approval=='acme':
+                self.assertEqual(tls.remote_service_certificate_status(root)[0]['renewal_mode'],'AUTO_ACME')
+                record=tls._read_remote_service_record(tls._remote_service_store(root)/(first['scope_id']+'.json'))
+                self.assertEqual(record['acme_renewal'],policy)
             if operator_approval:
                 self.assertNotIn('pending_replacement',tls.remote_service_certificate_status(root)[0])
                 self.assertIsNone(owner.reconcile_live_certificate_selection())
@@ -1236,6 +1283,51 @@ class HsiServiceHostnames(unittest.TestCase):
             self.assertEqual(selected['committed'],initial['candidate'])
             self.assertIsNone(selected['candidate'])
             self.assertEqual(self.plane.current_revision(),revision)
+            if revoke_after:
+                # A journaled native generation with only a PREPARED DB
+                # authority cannot authorize even a challenge-only renewal.
+                live={'hostname':'portal.web.example.com','boot_id':tls._native_boot_id(),
+                      'resource_digest':committed['resource_record']['digest'],
+                      'frontend_sha256':candidate_sha,'plan_digest':review['successor']['digest']}
+                tls._assert_native_http01_lease_cohort(self.plane,live)
+                one=next(iter(updated.values()))
+                prepared=deepcopy(one)
+                auth_record=prepared['certificate_authority']
+                auth_record['state']='PREPARED'
+                auth_record['digest']=f._web_ingress_digest({k:v for k,v in auth_record.items() if k!='digest'})
+                self.plane.operate('fixture-prepared','Fixture incomplete finalized cohort',lambda:f._web_relay_store_lease(self.plane,prepared))
+                with self.assertRaisesRegex(ValueError,'awaits durable journal commit'):
+                    tls._assert_native_http01_lease_cohort(self.plane,live)
+                self.plane.operate('fixture-restore','Fixture exact committed row',lambda:f._web_relay_store_lease(self.plane,one))
+                journal_before=tls._read_private_relay_frontend_journal(root)
+                ports_before=f.web_relay_leased_ports(self.plane)
+                revoked=tls.change_remote_service_certificate(root,scope=first['scope_id'],
+                    revision=candidate['revision'],operation='revoke')
+                self.assertEqual(revoked['state'],'REVOKED')
+                stored=(tls._remote_service_store(root)/(first['scope_id']+'.json')).read_bytes()
+                self.assertNotIn(b'PRIVATE KEY',stored)
+                self.assertNotIn(b'pending_replacement',stored)
+                self.assertFalse(any(f.web_relay_lease_current(self.plane,allocator,l) for l in updated.values()))
+                active_scheduler=supervisor._ingress
+                # Only the FRPS child stop boundary is simulated: it has
+                # not yet established absence. Real owner must fence both
+                # schedulers and preserve every native receipt and port.
+                with mock.patch.object(supervisor,'stop',return_value={'state':'DRAINING'}):
+                    self.assertEqual(owner.reconcile_lifecycle()['state'],'DRAINING')
+                self.assertTrue(owner.blocked)
+                self.assertFalse(active_scheduler.current())
+                self.assertFalse(scheduler.current())
+                self.assertEqual(tls._read_private_relay_frontend_journal(root),journal_before)
+                self.assertEqual(f.web_relay_leased_ports(self.plane),ports_before)
+                recovery=tls._plan_installed_reboot_web_retirement(journal_before['candidate'],b'clean',
+                    journal_before,journal_before['resource_record'])
+                tls._store_private_relay_frontend_journal(root,recovery)
+                self.assertEqual(tls._read_private_relay_frontend_journal(root)['resource_phase'],'RETIRING')
+                retained=f.recover_web_relay_leases(self.plane,allocator)
+                self.assertEqual({l['lease_id'] for l in retained},set(updated))
+                self.assertTrue(all(l['phase']=='RETIRING' for l in retained))
+                self.assertEqual(f.web_relay_leased_ports(self.plane),ports_before)
+                return
             # Renew the original signed scope after certificate selection.
             # The separate authority is not a new credential or lease cap.
             old=updated[leases[0]['lease_id']]
@@ -1268,6 +1360,12 @@ class HsiServiceHostnames(unittest.TestCase):
 
     def test_operator_confirmed_live_certificate_rollback_supervisor(self):
         self.test_certificate_successor_binds_all_durable_serving_leases(supervisor_apply=True,operator_approval='rollback')
+
+    def test_live_auto_acme_retains_serving_scope_until_supervised_selection(self):
+        self.test_certificate_successor_binds_all_durable_serving_leases(supervisor_apply=True,operator_approval='acme')
+
+    def test_local_certificate_revoke_fences_pair_until_verified_retirement(self):
+        self.test_certificate_successor_binds_all_durable_serving_leases(supervisor_apply=True,operator_approval=True,revoke_after=True)
 
     def test_certificate_successor_supervisor_schedules_only_finalized_cohort(self):
         self.test_certificate_successor_binds_all_durable_serving_leases(supervisor_apply=True)

@@ -97,6 +97,164 @@ class ScopeTests(unittest.TestCase):
                 self.validate("portal.example.com",material)
 
 
+    def test_native_http01_exact_vhost_and_generation_proof(self):
+        import hashlib
+        import frp_frontend as frontend
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/'etc/drlink').mkdir(parents=True)
+            host='portal.example.com'
+            block=frontend.native_web_acme_http_block(root,host)
+            self.assertIn('listen 0.0.0.0:80;',block)
+            self.assertIn('root '+str(tls.native_web_acme_root(root,host))+';',block)
+            self.assertNotIn('proxy_pass',block)
+            self.assertNotIn('ssl_certificate',block)
+            self.assertNotEqual(tls.native_web_acme_root(root,host),tls.native_web_acme_root(root,'other.example.com'))
+            conf=root/'etc/drlink/frontend.conf'
+            boot=tls._native_boot_id()
+            plan={'digest':'a'*64,'server_epoch':'epoch','topology':{'public_http':True}}
+            route={'id':'p','state':'REVIEWED_INTENT','selector_digest':'b'*64,'certificate':{'scope_id':'c'*64}}
+            web={'public_http':True,'plan_digest':plan['digest'],'server_epoch':'epoch',
+                 'routes':[dict(hostname=host,publication_id=route['id'],tls_mode='server',
+                                certificate=route['certificate'],selector_digest=route['selector_digest'])]}
+            resource={'boot_id':boot,'digest':'d'*64,'transaction_id':'e'*32}
+            journal={'schema_version':3,'resource_phase':'ACTIVE','current_web_review':web,'resource_record':resource}
+            def candidate(text):
+                raw=('http {'+text+'}').encode()
+                conf.write_bytes(raw)
+                journal.update(candidate=raw,candidate_sha256=hashlib.sha256(raw).hexdigest())
+            candidate(block)
+            with patch.object(tls,'_read_private_relay_frontend_journal',return_value=journal), \
+                    patch.object(tls,'_read_web_resource_inventory',return_value={resource['transaction_id']:resource}):
+                proof=tls._review_native_http01_frontend(root,host,plan,route)
+                self.assertEqual(proof['frontend_sha256'],journal['candidate_sha256'])
+                self.assertEqual(proof['resource_digest'],resource['digest'])
+                for bad in ('',block+block,block.replace('return 404;','proxy_pass http://127.0.0.1:1234;'),
+                            block.replace(str(tls.native_web_acme_root(root,host)),str(tls.acme_webroot(root)))):
+                    candidate(bad)
+                    with self.assertRaisesRegex(ValueError,'challenge-only route unavailable'):
+                        tls._review_native_http01_frontend(root,host,plan,route)
+                candidate(block)
+                conf.write_text('# unowned frontend')
+                with self.assertRaisesRegex(ValueError,'bytes changed'):
+                    tls._review_native_http01_frontend(root,host,plan,route)
+                candidate(block)
+                resource['boot_id']='12345678-1234-1234-1234-123456789abc'
+                with self.assertRaisesRegex(ValueError,'ownership changed'):
+                    tls._review_native_http01_frontend(root,host,plan,route)
+
+    def test_native_http01_nginx_exact_host_isolation(self):
+        """Actual isolated native nginx, never the installed service or port 80."""
+        import frp_frontend as frontend
+        import http.client
+        import shutil
+        import socket
+        import subprocess
+        import time
+        nginx=shutil.which('nginx') or ('/usr/sbin/nginx' if Path('/usr/sbin/nginx').is_file() else None)
+        if not nginx:
+            self.skipTest('native nginx unavailable')
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            first='portal.example.com';second='other.example.com'
+            tls._write_http01_challenge(root,'shared-token','first-host',native_hostname=first)
+            tls._write_http01_challenge(root,'shared-token','second-host',native_hostname=second)
+            tls._write_http01_challenge(root,'mcp-only','mcp')
+            with socket.socket() as sock:
+                sock.bind(('127.0.0.1',0))
+                port=sock.getsockname()[1]
+            def block(host):
+                return frontend.native_web_acme_http_block(root,host).replace('listen 0.0.0.0:80;',
+                    'listen 127.0.0.1:%d;'%port)
+            conf=root/'nginx.conf'
+            temporary=''.join('    %s_temp_path %s/%s;\n'%(kind,root,kind)
+                              for kind in ('client_body','proxy','fastcgi','uwsgi','scgi'))
+            conf.write_text('daemon off;\nmaster_process off;\npid %s/nginx.pid;\nerror_log stderr;\n'
+                'events { worker_connections 32; }\nhttp {\naccess_log off;\n%s'
+                'server { listen 127.0.0.1:%d default_server; server_name _; return 421; }\n%s%s\n}'
+                %(root,temporary,port,block(first),block(second)))
+            subprocess.run([nginx,'-t','-p',str(root)+'/', '-c',str(conf)],check=True,
+                           capture_output=True,timeout=10)
+            process=subprocess.Popen([nginx,'-p',str(root)+'/', '-c',str(conf)],
+                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            def request(host,path):
+                conn=http.client.HTTPConnection('127.0.0.1',port,timeout=2)
+                try:
+                    conn.request('GET',path,headers={'Host':host})
+                    response=conn.getresponse()
+                    return response.status,response.read()
+                finally:
+                    conn.close()
+            try:
+                deadline=time.monotonic()+5
+                while True:
+                    try:
+                        request(first,'/')
+                        break
+                    except OSError:
+                        if process.poll() is not None or time.monotonic()>=deadline:
+                            raise
+                        time.sleep(.05)
+                token='/.well-known/acme-challenge/shared-token'
+                self.assertEqual(request(first,token),(200,b'first-host\n'))
+                self.assertEqual(request(second,token),(200,b'second-host\n'))
+                self.assertEqual(request('unknown.example.com',token)[0],421)
+                self.assertEqual(request(first,'/.well-known/acme-challenge/mcp-only')[0],404)
+                self.assertEqual(request(first,'/')[0],404)
+                self.assertEqual(request(second,token+'-absent')[0],404)
+            finally:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+
+    def test_native_http01_recovery_clears_only_exact_host_without_reload(self):
+        from drlink_control_plane import ControlPlane
+        from frp_control_locks import acquire_tls_issuance_lock,acquire_lifecycle_lock
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/'etc/drlink').mkdir(parents=True)
+            (root/'etc/drlink/config.json').write_text('{"role":"server"}')
+            conf=root/'etc/drlink/frontend.conf'
+            conf.write_text('# changed but independently owned frontend')
+            host='portal.example.com'
+            other='other.example.com'
+            native=tls._write_http01_challenge(root,'same-token','native',native_hostname=host)
+            foreign=tls._write_http01_challenge(root,'same-token','foreign',native_hostname=other)
+            mcp=tls._write_http01_challenge(root,'same-token','mcp')
+            self.assertEqual(native.read_text(),'native\n')
+            self.assertEqual(foreign.read_text(),'foreign\n')
+            self.assertEqual(mcp.read_text(),'mcp\n')
+            with self.assertRaisesRegex(ValueError,'invalid HTTP-01 token'):
+                tls._write_http01_challenge(root,'../foreign','invalid',native_hostname=host)
+            plane=ControlPlane(tmp)
+            try:
+                state=tls.load_state(plane)
+                live={'hostname':host,'boot_id':tls._native_boot_id(),'resource_digest':'a'*64,
+                      'frontend_sha256':'b'*64,'plan_digest':'c'*64}
+                receipt={'schema':2,'attempt_id':'d'*32,'active':tls._issuance_active_digests(root),
+                         'frontend':[live['frontend_sha256']],'live_frontend':live}
+                tls._store_issuance_receipt(root,receipt)
+                with acquire_tls_issuance_lock(root),acquire_lifecycle_lock(root), \
+                        patch.object(tls,'refresh_frontend_config') as refresh, \
+                        patch.object(tls,'reload_frontend') as reload:
+                    with patch.object(tls,'fsync_dir',return_value=False):
+                        with self.assertRaisesRegex(tls.McpTlsError,'verified recovery'):
+                            tls._recover_abandoned_issuance(plane,root,reload=True)
+                    self.assertTrue(tls._issuance_receipt_path(root).exists())
+                    tls._recover_abandoned_issuance(plane,root,reload=True)
+                    refresh.assert_not_called();reload.assert_not_called()
+                self.assertFalse(native.exists())
+                self.assertFalse(tls._issuance_receipt_path(root).exists())
+                self.assertEqual(foreign.read_text(),'foreign\n')
+                self.assertEqual(mcp.read_text(),'mcp\n')
+                self.assertEqual(conf.read_text(),'# changed but independently owned frontend')
+                self.assertEqual(tls.load_state(plane),state)
+            finally:
+                plane.close()
+
     def test_reviewed_acme_stages_exact_publication_without_changing_mcp(self):
         from drlink_control_plane import ControlPlane
         import frp_frontend as frontend
