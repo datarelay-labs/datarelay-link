@@ -1961,6 +1961,20 @@ def apply_upgrade_reconciliation(
         with plane.batch():
             if _pending_web_registry_conflicts(plane, registry):
                 raise ControlPlaneError("Pending FQDN conflicts with legacy registry service; no reconciliation applied")
+            # Ordinary upgrade repair must not interpret a missing legacy
+            # proxy during a retained migration as permission to free its port.
+            from frp_frontend import _port_web_migrations
+            retained_owners = registry_endpoint_owners(registry)
+            try:
+                for sid, migration in _port_web_migrations(plane).items():
+                    review = migration["review"]
+                    source = review["source"]
+                    owner = retained_owners.get(source["port"])
+                    if (owner is None or not _semantic_owner_match(plane,
+                            client_id=review["owner_id"],service_name=source["name"],registry_owner=owner)):
+                        raise ControlPlaneError("Port migration is retained; registry retirement requires explicit cutover")
+            except (ValueError, TypeError, KeyError) as exc:
+                raise ControlPlaneError("Port migration inventory is invalid; reconciliation denied") from exc
             clients = registry.get("clients") or {}
             sqlite_ids = {r["id"] for r in plane.conn.execute("SELECT id FROM clients")}
             for cid, rec in clients.items():

@@ -7919,6 +7919,8 @@ def queue_managed_remote_service(plane, host: str, name: str, *,
         if delete:
             if existing is None:
                 raise ControlPlaneError("Remote Service not found on this Managed Host.")
+            from frp_frontend import assert_port_web_migration_release_unfenced
+            assert_port_web_migration_release_unfenced(plane,owner_id=client_id,name=name)
             desired = {}
         else:
             if existing is None and (service is None or enabled is None):

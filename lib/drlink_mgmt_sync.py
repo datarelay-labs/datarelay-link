@@ -3279,6 +3279,16 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
             endpoint_port = int(preserve)
         if strict_port and endpoint_port != preserve:
             raise MgmtSyncError("PUBLICATION_CONFLICT: existing endpoint differs from exact restore port")
+        # An ordinary Agent synchronization may refresh or disable the old
+        # endpoint, but must never allocate a different Port mid-migration.
+        from frp_frontend import _port_web_migrations
+        try:
+            retained = _port_web_migrations(plane).get(existing["id"]) if existing is not None else None
+            retained_port = retained["review"]["source"]["port"] if retained else None
+            if retained and endpoint_port != retained_port:
+                raise MgmtSyncError("Port migration is retained; original reservation changed")
+        except (ValueError, TypeError, KeyError) as exc:
+            raise MgmtSyncError("Port migration inventory is invalid") from exc
 
         allocator = getattr(auth, "allocator", None)
         if allocator is not None:
@@ -3318,7 +3328,7 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
                     preserve_port=endpoint_port,
                     extra_used=extra_used,
                     enabled=enabled,
-                    **({"require_exact_port": True} if strict_port else {}),
+                    **({"require_exact_port": True} if strict_port or retained is not None else {}),
                 )
             except Exception as exc:
                 raise MgmtSyncError("Endpoint allocation failed: %s" % exc) from exc
@@ -3335,6 +3345,8 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
 
         if strict_port and endpoint_port != preserve:
             raise MgmtSyncError("PUBLICATION_CONFLICT: exact endpoint restoration not acknowledged")
+        if retained is not None and endpoint_port != retained_port:
+            raise MgmtSyncError("Port migration is retained; exact endpoint allocation not acknowledged")
         if enabled and runtime_verified and endpoint_port is not None:
             try:
                 from drlink_upgrade_reconcile import server_destination_reason
@@ -3554,6 +3566,8 @@ def server_delete_remote_service(plane, auth: MgmtAuthContext, name: str,
         if expected_publication is not None and _publication_receipt(pub) != expected_publication:
             outcome["status"] = "SUPERSEDED"
             raise PublicationChanged()
+        from frp_frontend import assert_port_web_migration_release_unfenced
+        assert_port_web_migration_release_unfenced(plane,owner_id=client["id"],publication_id=pub["id"])
         allocator = getattr(auth, "allocator", None)
         if allocator is not None:
             try:

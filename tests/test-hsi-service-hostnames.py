@@ -2272,6 +2272,32 @@ class HsiServiceHostnames(unittest.TestCase):
                     service="http",enabled=True,hostname=review["candidate"]["hostname"])
             allocator.load_registry.return_value=state
             auth=sync.MgmtAuthContext(OWNER_A,state["clients"][OWNER_A],"fixture",1,allocator=allocator)
+            # Generic release must not bypass the reviewed cutover protocol.
+            allocator.remote_service_transaction.side_effect=contextlib.nullcontext
+            for release in (
+                lambda:self.plane.unset_published_service(OWNER_A,"portal"),
+                lambda:sync.server_delete_remote_service(self.plane,auth,"portal"),
+                lambda:v24.queue_managed_remote_service(self.plane,OWNER_A,"portal",delete=True),
+                lambda:self.plane.remove_client(OWNER_A),
+            ):
+                with self.assertRaisesRegex(ControlPlaneError,"Port migration.*retained"):
+                    release()
+            allocator.release_remote_service_endpoint.assert_not_called()
+            allocator.reserve_remote_service_endpoint.return_value={"remote_port":publication["public_port"]+1}
+            with self.assertRaisesRegex(ControlPlaneError,"Port migration.*retained"):
+                sync.server_upsert_remote_service(self.plane,auth,{"name":"portal","destination":"this-host",
+                    "service":"web-origin","enabled":True,"runtime_verified":True})
+            self.assertTrue(allocator.reserve_remote_service_endpoint.call_args.kwargs["require_exact_port"])
+            from drlink_upgrade_reconcile import apply_upgrade_reconciliation
+            missing=json.loads(snapshot)
+            del missing["clients"][OWNER_A]["services"]["rs-portal"]
+            with self.assertRaisesRegex(ControlPlaneError,"Port migration.*retained"):
+                apply_upgrade_reconciliation(self.plane,missing)
+            self.assertEqual(registry.read_bytes(),snapshot)
+            self.assertEqual(dict(self.plane.conn.execute("SELECT * FROM published_services WHERE id=?",
+                (publication["id"],)).fetchone()),row_before)
+            self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM port_reservations WHERE released=0 AND service_id=?",
+                (publication["id"],)).fetchone()[0],1)
         else:
             allocator.load_registry.return_value={"clients":{OWNER_A:dict(identity)}}
             auth=sync.MgmtAuthContext(OWNER_A,dict(identity),"fixture",1,allocator=allocator)

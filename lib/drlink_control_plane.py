@@ -2869,6 +2869,8 @@ class ControlPlane:
 
     def _retire_client_owned_state(self, client_id: str) -> list[str]:
         """Release reservations and delete Agent-owned published services for a client."""
+        from frp_frontend import assert_port_web_migration_release_unfenced
+        assert_port_web_migration_release_unfenced(self,owner_id=client_id)
         cleaned: list[str] = []
         pubs = list(
             self.conn.execute(
@@ -3555,6 +3557,9 @@ class ControlPlane:
             except (ValueError,TypeError,KeyError) as exc:
                 raise ControlPlaneError("Private web relay port inventory is invalid") from exc
             if existing:
+                if existing["public_port"] != rport:
+                    from frp_frontend import assert_port_web_migration_release_unfenced
+                    assert_port_web_migration_release_unfenced(self,owner_id=client["id"],publication_id=existing["id"])
                 unchanged = (
                     existing["service_type"] == stype
                     and existing["target_mode"] == mode
@@ -3636,6 +3641,8 @@ class ControlPlane:
                 raise ControlPlaneError("Pending FQDN publication requires explicit web lifecycle handling")
             refresh_sni = bool(existing["public_hostname"])
             if release:
+                from frp_frontend import assert_port_web_migration_release_unfenced
+                assert_port_web_migration_release_unfenced(self,owner_id=client["id"],publication_id=existing["id"])
                 if existing["public_port"]:
                     self.conn.execute(
                         "UPDATE port_reservations SET released = 1 WHERE public_port = ?",

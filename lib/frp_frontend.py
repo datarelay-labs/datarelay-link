@@ -694,6 +694,27 @@ def _port_web_migrations(plane):
     return result
 
 
+def assert_port_web_migration_release_unfenced(plane, *, owner_id, publication_id=None, name=None):
+    """Ordinary release cannot retire the old endpoint of a retained migration.
+
+    Check inside the caller's write transaction, before allocator side effects.
+    Revocation/disable is distinct from release and must remain available.
+    """
+    from drlink_control_db import ControlPlaneError
+    if not plane.conn.in_transaction:
+        raise ControlPlaneError("Port migration release requires an owned transaction")
+    try:
+        records=_port_web_migrations(plane)
+        for sid, record in records.items():
+            review=record["review"]
+            if (review["owner_id"]==owner_id
+                    and (publication_id is None or sid==publication_id)
+                    and (name is None or review["source"]["name"].casefold()==name.casefold())):
+                raise ControlPlaneError("Port migration is retained; resolve it before ordinary endpoint release")
+    except (ValueError,TypeError,KeyError) as exc:
+        raise ControlPlaneError("Port migration inventory is invalid; endpoint release denied") from exc
+
+
 def _current_prepared_port_web_migration(plane,record,*,cfg,state):
     """Re-observe exact source and candidate without extending authority."""
     review=record["review"]
