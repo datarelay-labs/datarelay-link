@@ -8500,32 +8500,76 @@ def _web_relay_forbidden_ports(plane, *, registry=None):
     return forbidden
 
 
+def public_web_port_conflicts(plane,registry,cfg):
+    """One canonical configured ownership check for preflight and admission.
+
+    Only report conflict classes and ports; not registry client identities or
+    raw configuration. The caller owns the relevant snapshot. This does not
+    inspect live sockets, prove frontend ownership or authorize activation.
+    """
+    from frp_infrastructure_ports import coerce_port
+    if not isinstance(registry,dict) or not isinstance(registry.get('clients'),dict):
+        raise ValueError('invalid registry public port inventory')
+    conflicts={}
+    def add(value,source):
+        port=coerce_port(value)
+        if port is None:
+            raise ValueError('invalid registry public port inventory')
+        if port in (80,443):
+            conflicts.setdefault(port,set()).add(source)
+    reserved=registry.get('reserved',[])
+    if not isinstance(reserved,list):
+        raise ValueError('invalid registry public port inventory')
+    for port in reserved:
+        add(port,'REGISTRY_RESERVATION')
+    for client in registry['clients'].values():
+        if not isinstance(client,dict) or not isinstance(client.get('services',{}),dict):
+            raise ValueError('invalid registry service inventory')
+        for service in client.get('services',{}).values():
+            if not isinstance(service,dict):
+                raise ValueError('invalid registry service inventory')
+            if service.get('remote_port') is not None:
+                add(service['remote_port'],'REGISTRY_SERVICE')
+    for table,source in (('port_reservations','SQL_PORT_RESERVATION'),
+                         ('published_services','SQL_PUBLICATION')):
+        for row in plane.conn.execute(
+                'SELECT public_port FROM '+table+' WHERE released=0 AND public_port IS NOT NULL'):
+            add(row[0],source)
+    for port in external_ingress_plan(Path(plane.root or '/'),
+            frontend_port=int(cfg.get('frp_control_public_port') or 443),
+            mcp_authority_reviewed=True,validate_material=False)['backend_ports']:
+        add(port,'EXTERNAL_BACKEND')
+    return [{'port':port,'sources':sorted(sources)} for port,sources in sorted(conflicts.items())]
+
+
+def review_public_web_port_ownership(plane,cfg):
+    """Read-only, bounded snapshot review; uncertainty is never availability."""
+    from frp_server_config import load_config
+    root=Path(plane.root or '/').resolve()
+    registry=_port_web_migration_registry(plane,cfg)
+    if plane.conn.in_transaction:
+        raise ValueError('independent port ownership review required')
+    state=_read_port_web_migration_registry(registry)
+    plane.conn.execute('BEGIN')
+    try:
+        conflicts=public_web_port_conflicts(plane,state,cfg)
+        if (_read_port_web_migration_registry(registry)!=state
+                or load_config(root/'etc/drlink/config.json')!=cfg):
+            raise ValueError('public port ownership review changed')
+        return {'state':'CONFLICT' if conflicts else 'NO_CONFIGURED_CONFLICT',
+                'conflicts':conflicts,'live_listener_proof':'NOT_TESTED'}
+    finally:
+        plane._rollback_open_transaction()
+
+
 def assert_public_web_ports_available(plane,registry):
     from frp_server_config import load_config
-    from frp_infrastructure_ports import coerce_port
     if Path(plane.root or '/').resolve()!=Path('/') or installed_relay_selection()!=80:
         raise ValueError('public Web requires exact installed selection')
     cfg=load_config(Path('/etc/drlink/config.json'))
     if relay_installed_http_port(cfg)!=80:
         raise ValueError('public Web selection changed')
-    occupied=set()
-    def add(value):
-        port=coerce_port(value)
-        if port is None:
-            raise ValueError('invalid registry public port inventory')
-        occupied.add(port)
-    for p in registry.get('reserved') or []:
-        add(p)
-    for client in registry['clients'].values():
-        for service in client.get('services',{}).values():
-            if service.get('remote_port') is not None:
-                add(service['remote_port'])
-    for table in ('port_reservations','published_services'):
-        occupied.update(row[0] for row in plane.conn.execute(
-            'SELECT public_port FROM '+table+' WHERE released=0 AND public_port IS NOT NULL'))
-    occupied.update(external_ingress_plan('/',frontend_port=int(cfg.get('frp_control_public_port') or 443),
-        mcp_authority_reviewed=True,validate_material=False)['backend_ports'])
-    if occupied & {80,443}:
+    if public_web_port_conflicts(plane,registry,cfg):
         raise ValueError('public Web listener overlaps existing publication authority')
 
 

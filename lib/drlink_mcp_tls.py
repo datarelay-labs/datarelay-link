@@ -1430,6 +1430,8 @@ def remote_service_certificate_scope_coverage(plane, *, records=_UNREAD_CERTIFIC
 def remote_service_certificate_preflight(root=None, *, plane=None) -> dict:
     """Read-only staged coverage diagnostics; never report ingress ready."""
     from frp_server_config import load_config, publication_domain, ConfigError
+    if root is None and plane is not None:
+        root=plane.root
     result = {"state": "NOT_READY", "publication_domain": "NOT_CONFIGURED",
               "deployment_mode": explicit_deployment_mode(root) or "NOT_CONFIGURED",
               "wildcard_coverage": "MISSING", "ingress": "NOT_QUALIFIED",
@@ -1437,8 +1439,6 @@ def remote_service_certificate_preflight(root=None, *, plane=None) -> dict:
               "next_action": "Set Server publication-domain; qualify shared ingress before activation."}
     records = _UNREAD_CERTIFICATE_INVENTORY
     if plane is not None:
-        if root is None:
-            root = plane.root
         try:
             records = remote_service_certificate_status(root)
         except (McpTlsError, OSError):
@@ -1470,13 +1470,17 @@ def remote_service_certificate_preflight(root=None, *, plane=None) -> dict:
     # Report this explicitly instead of suggesting certificate import
     # alone can activate HTTPS or changing the existing control endpoint.
     from frp_frontend import normalize_deployment_mode, relay_installed_http_port
-    from frp_infrastructure_ports import cfg_frp_control_listen_port
+    from frp_infrastructure_ports import (cfg_frp_control_listen_port,
+        cfg_allocator_listen_port,coerce_port,service_port_range,tcp_relay_port_range)
     mode=normalize_deployment_mode(cfg.get('deployment_mode'))
     if mode=='direct':
         control_port=cfg_frp_control_listen_port(cfg)
         result["topology_readiness"]={
             "state":"DIRECT_SHARED_FRONTEND_UNAVAILABLE",
             "control_listen_port":control_port,
+            "control_public_port":coerce_port(cfg.get('frp_control_public_port')) or control_port,
+            "management_listen_port":cfg_allocator_listen_port(cfg),
+            "management_public_port":coerce_port(cfg.get('allocator_public_port')) or cfg_allocator_listen_port(cfg),
             "https_port":443,
             "conflict":"FRPS_OWNS_443" if control_port==443 else "NO_SHARED_FRONTEND",
             "next_action":"Preserve existing Direct control; reviewed compatible topology required."}
@@ -1488,6 +1492,22 @@ def remote_service_certificate_preflight(root=None, *, plane=None) -> dict:
                         "HIGH_PORT_QUALIFICATION_ONLY" if selection is not None else "NOT_SELECTED"}
         except ValueError:
             result["topology_readiness"]={"state":"INVALID_SELECTION"}
+    topology=result["topology_readiness"]
+    topology["range_conflicts"]=[
+        {"port":port,"source":source} for port in (80,443)
+        for source,(lo,hi) in (("SERVICE_PORT_RANGE",service_port_range(cfg)),
+                              ("FIXED_TCP_RANGE",tcp_relay_port_range(cfg))) if lo<=port<=hi]
+    if plane is not None:
+        from frp_frontend import review_public_web_port_ownership
+        from sqlite3 import Error as SqliteError
+        try:
+            topology["port_ownership"]=review_public_web_port_ownership(plane,cfg)
+        except (OSError,ValueError,TypeError,KeyError,SqliteError):
+            topology["port_ownership"]={"state":"REVIEW_UNAVAILABLE",
+                "conflicts":[],"live_listener_proof":"NOT_TESTED"}
+    else:
+        topology["port_ownership"]={"state":"NOT_REVIEWED",
+            "conflicts":[],"live_listener_proof":"NOT_TESTED"}
     if not domain:
         return result
     result["publication_domain"] = domain

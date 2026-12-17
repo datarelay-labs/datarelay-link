@@ -54,6 +54,67 @@ class HsiServiceHostnames(unittest.TestCase):
         options.update(kwargs)
         return self.plane.set_published_service(owner, name, **options)
 
+    def test_public_web_ownership_preflight_matches_admission_conflict_inventory(self):
+        from frp_server_config import load_config
+        f=frp_frontend
+        root=Path(self.tmp)
+        cfg_path=root/"etc/drlink/config.json"
+        registry=root/"var/lib/drlink/runtime/client-inventory.json"
+        registry.parent.mkdir(parents=True,exist_ok=True)
+        cfg_path.write_text(json.dumps({"role":"server","deployment_mode":"direct",
+            "publication_domain":"web.example.com","frp_control_listen_port":443,
+            "frp_control_public_port":443,"allocator_listen_port":6099,
+            "registry_file":str(registry)}))
+        state={"schema_version":2,"reserved":[80],"clients":{OWNER_A:{"services":{
+            "private-name":{"remote_port":443}}}}}
+        registry.write_text(json.dumps(state))
+        cfg=load_config(cfg_path)
+        revision=self.plane.current_revision()
+        # An independent SQL reservation can exist even when Registry is stale.
+        self.plane.conn.execute("INSERT INTO port_reservations(public_port,client_id,service_id,service_name,released,created_at)"
+            " VALUES(443,?,?,?,0,'now')",(OWNER_A,"fixture","fixture"))
+        self.plane.commit_if_autonomous()
+        with mock.patch.object(f,"external_ingress_plan",return_value={"backend_ports":{80,18080}}):
+            expected=[{"port":80,"sources":["EXTERNAL_BACKEND","REGISTRY_RESERVATION"]},
+                      {"port":443,"sources":["REGISTRY_SERVICE","SQL_PORT_RESERVATION"]}]
+            self.assertEqual(f.public_web_port_conflicts(self.plane,state,cfg),expected)
+            report=f.review_public_web_port_ownership(self.plane,cfg)
+            self.assertEqual(report,{"state":"CONFLICT","conflicts":expected,"live_listener_proof":"NOT_TESTED"})
+            # Both configured topology and canonical port owners are reported.
+            view=drlink_mcp_tls.remote_service_certificate_preflight(plane=self.plane)
+            self.assertEqual(view["deployment_mode"],"direct")
+            topology=view["topology_readiness"]
+            self.assertEqual(topology["state"],"DIRECT_SHARED_FRONTEND_UNAVAILABLE")
+            self.assertEqual(topology["management_public_port"],6099)
+            self.assertEqual(topology["port_ownership"],report)
+            self.assertNotIn("private-name",json.dumps(topology))
+            self.assertNotIn(OWNER_A,json.dumps(topology))
+            self.assertEqual(view["ingress"],"NOT_QUALIFIED")
+            # The unchanged installed guard consumes the same conflict check.
+            with mock.patch.object(f,"installed_relay_selection",return_value=80), \
+                 mock.patch.object(f,"relay_installed_http_port",return_value=80), \
+                 mock.patch("frp_server_config.load_config",return_value=cfg), \
+                 mock.patch.object(f,"public_web_port_conflicts",return_value=expected) as conflicts:
+                original=self.plane.root
+                try:
+                    self.plane.root="/"
+                    with self.assertRaisesRegex(ValueError,"overlaps existing publication authority"):
+                        f.assert_public_web_ports_available(self.plane,state)
+                    conflicts.assert_called_once_with(self.plane,state,cfg)
+                finally:
+                    self.plane.root=original
+            bad={**state,"reserved":["invalid"]}
+            with self.assertRaisesRegex(ValueError,"invalid registry public port inventory"):
+                f.public_web_port_conflicts(self.plane,bad,cfg)
+            with mock.patch.object(f,"_read_port_web_migration_registry",side_effect=[state,{**state,"reserved":[]}]):
+                with self.assertRaisesRegex(ValueError,"review changed"):
+                    f.review_public_web_port_ownership(self.plane,cfg)
+            registry.write_text('{"invalid":true}')
+            failed=drlink_mcp_tls.remote_service_certificate_preflight(plane=self.plane)
+            self.assertEqual(failed["topology_readiness"]["port_ownership"]["state"],"REVIEW_UNAVAILABLE")
+        self.assertEqual(self.plane.current_revision(),revision)
+        self.assertFalse(self.plane.conn.in_transaction)
+
     def test_pending_fqdn_reserves_no_raw_port_and_reuses_identity(self):
         cfg=Path(self.tmp,"etc/drlink/config.json")
         cfg.write_text(json.dumps({"role":"server","publication_domain":"web.example.com"}))
