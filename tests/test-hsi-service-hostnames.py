@@ -2197,6 +2197,24 @@ class HsiServiceHostnames(unittest.TestCase):
             for lid in list(supervisor._lanes):
                 supervisor.stop(lid)
 
+    def test_rollback_native_listener_ownership(self):
+        import socket
+        from types import SimpleNamespace
+        import frp_frontend as f
+        with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as listener:
+            listener.bind(("127.0.0.1",0))
+            listener.listen(1)
+            port=listener.getsockname()[1]
+            identity=SimpleNamespace(pid=os.getpid(),current=lambda:True)
+            proof=f._main_frps_candidate_listener(identity,port,expected_uid=os.getuid())
+            self.assertEqual(proof["family"],"tcp")
+            self.assertGreater(proof["inode"],0)
+            foreign=SimpleNamespace(pid=os.getppid(),current=lambda:True)
+            with self.assertRaises((ValueError,OSError)):
+                f._main_frps_candidate_listener(foreign,port,expected_uid=os.getuid())
+        with self.assertRaisesRegex(ValueError,"not uniquely observed"):
+            f._main_frps_candidate_listener(identity,port,expected_uid=os.getuid())
+
     def _exercise_port_rollback_reservation(self,rb,proof,real,mod,registry,ap,agent_root,owner_key):
         """Actual SQLite and allocator mirror/live CAS, synthetic native proof."""
         import time
@@ -2479,6 +2497,48 @@ class HsiServiceHostnames(unittest.TestCase):
                     wire=runtime.render_port_rollback_registration_candidate(config.read_text(),
                         json.loads(state_path.read_text()),armed,signed_proof,public_key=auth.client["mgmt_pubkey"])
                     self.assertEqual(set(supervisor.split_config(wire)),{ri["candidate_proxy_name"]})
+                    launch=f.retain_agent_rollback_launch(ap,active_stage,grant,
+                        invocation="a"*32,boot_id="12345678-1234-1234-1234-123456789abc")
+                    self.assertEqual(launch["state"],"PENDING")
+                    self.assertEqual(f.retain_agent_rollback_launch(ap,active_stage,grant,
+                        invocation="a"*32,boot_id=launch["boot_id"]),launch)
+                    with self.assertRaisesRegex(ValueError,"unavailable or consumed"):
+                        f.consume_agent_rollback_launch(ap,launch,invocation="b"*32,
+                            boot_id=launch["boot_id"],root=str(agent_root))
+                    context=f.consume_agent_rollback_launch(ap,launch,invocation=launch["invocation"],
+                        boot_id=launch["boot_id"],root=str(agent_root))
+                    self.assertEqual(context["wire"],wire)
+                    reopened_agent=ControlPlane(str(agent_root),read_only=True)
+                    try:
+                        self.assertEqual(f.agent_rollback_launches(reopened_agent.conn)[grant["digest"]]["state"],"CONSUMED")
+                    finally:
+                        reopened_agent.close()
+                    with self.assertRaisesRegex(ValueError,"unavailable or consumed"):
+                        f.consume_agent_rollback_launch(ap,launch,invocation=launch["invocation"],
+                            boot_id=launch["boot_id"],root=str(agent_root))
+                    f.withdraw_agent_rollback_launches(ap,keep=grant["digest"])
+                    self.assertEqual(f.agent_rollback_launches(ap.conn)[grant["digest"]]["state"],"CONSUMED")
+                    observation={"version":1,"state":"CANDIDATE_CHILD_OBSERVED","activation":"NOT_ACTIVE",
+                        "grant_digest":grant["digest"],"stage_digest":active_stage["digest"],
+                        "boot_id":launch["boot_id"],"invocation":launch["invocation"],"parent_pid":100,
+                        "parent_start":"10","pid":101,"process_start":"11","proxy_name":ri["candidate_proxy_name"],
+                        "configuration_digest":supervisor.digest(wire),"local_ready":True,"run_id":"run-one",
+                        "expires_at":grant["expires_at"],"observed_at":int(time.time())}
+                    child_receipt=f.sign_agent_rollback_child_observation(ap,active_stage,grant,observation,root=str(agent_root))
+                    with self.assertRaisesRegex(ValueError,"signature rejected"):
+                        f.port_rollback_generation_delivery(self.plane,auth,ri["server_epoch"],
+                            registration_capable=True,child_receipt={**child_receipt,"observation":{**observation,"run_id":"foreign"}})
+                    child_delivery=sync.server_report_agent_lifecycle(self.plane,auth,{**caps,
+                        "port_web_rollback_registration_v1":True,"port_web_rollback_child_receipt":child_receipt})
+                    self.assertEqual(child_delivery["port_web_rollback_child_receipt"],child_receipt)
+                    self.assertEqual(f._port_rollback_generation(self.plane,sid)["child"],child_receipt)
+                    with self.assertRaisesRegex(ValueError,"identity changed"):
+                        f.port_rollback_generation_delivery(self.plane,auth,ri["server_epoch"],registration_capable=True,
+                            child_receipt=f.sign_agent_rollback_child_observation(ap,active_stage,grant,
+                                {**observation,"run_id":"foreign"},root=str(agent_root)))
+                    f.withdraw_agent_rollback_launches(ap)
+                    self.assertEqual(f.retain_agent_rollback_launch(ap,active_stage,grant,
+                        invocation=launch["invocation"],boot_id=launch["boot_id"])["state"],"WITHDRAWN")
                     with self.assertRaisesRegex(ValueError,"dedicated execution owner"):
                         supervisor.reject_detached_rollback_candidate(wire)
                     if binary is not None:
@@ -2512,11 +2572,16 @@ class HsiServiceHostnames(unittest.TestCase):
                     # Simulate the existing native callback's durable append.
                     event=f._main_frps_registration_event("NewProxy",content,"request-one")
                     journal.seek(0,2);journal.write((json.dumps(event)+"\n").encode());journal.flush()
+                    journal.seek(offset)
+                    self.assertEqual(f._rollback_candidate_registration_event(journal,armed),event)
                     replay={**content,"user":{**content["user"],"run_id":"run-two"}}
                     self.assertFalse(gate(replay,"request-two"))
                     close=f._main_frps_registration_event("CloseProxy",content,"close-one")
                     journal.seek(0,2);journal.write((json.dumps(close)+"\n").encode());journal.flush()
                     self.assertFalse(gate(replay,"request-three"))
+                    journal.seek(offset)
+                    with self.assertRaisesRegex(ValueError,"not uniquely pending"):
+                        f._rollback_candidate_registration_event(journal,armed)
                     # SKIP_ACTIVATION intentionally leaves the fixture runtime
                     # generation stale. Keep the real mismatch denial, then
                     # qualify only the generation to exercise the candidate fence.

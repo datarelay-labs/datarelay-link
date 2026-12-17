@@ -1622,7 +1622,7 @@ def _port_finalization_records(plane):
 
 
 # Installed payload capability for the existing verified-update/restore gates.
-PORT_TRANSITION_RESTORE_FLOOR = 7
+PORT_TRANSITION_RESTORE_FLOOR = 8
 
 
 def has_port_transition_state(conn):
@@ -4379,7 +4379,7 @@ def _port_rollback_generation(plane,sid,hold=None):
     record=_read_port_web_operation(plane,_PORT_WEB_ROLLBACK_GENERATION_PREFIX,sid)
     if record is None:
         return None
-    if not isinstance(record,dict) or set(record) not in ({"stage","ack"},{"stage","ack","grant"}):
+    if not isinstance(record,dict) or set(record) not in ({"stage","ack"},{"stage","ack","grant"},{"stage","ack","grant","child"}):
         raise ValueError("invalid retained rollback generation")
     stage=_validate_port_rollback_generation(record["stage"])
     if hold is None:
@@ -4398,6 +4398,8 @@ def _port_rollback_generation(plane,sid,hold=None):
         _validate_port_rollback_generation_ack(record["ack"],stage)
     if "grant" in record:
         _validate_port_rollback_registration_grant(record["grant"],record,hold)
+    if "child" in record:
+        _validate_port_rollback_child_receipt(record["child"],record)
     return record
 
 
@@ -4672,7 +4674,213 @@ def _main_frps_rollback_registration_allowed(plane,content,header,identity,strea
         plane._rollback_open_transaction()
 
 
-def port_rollback_generation_delivery(plane,auth,epoch,ack=None,*,registration_capable=False):
+def _rollback_child_signature_message(receipt):
+    import frp_mgmt_auth as mgmt
+    return mgmt.canonical_json({"domain":"drlink.port-rollback.candidate-child.v1",
+        "receipt":{k:v for k,v in receipt.items() if k!="signature"}})
+
+
+def _validate_port_rollback_child_receipt(receipt,record,*,public_key=None,fresh=False):
+    import base64,time
+    import frp_mgmt_auth as mgmt
+    grant=_validate_port_rollback_registration_grant(record["grant"],record)
+    stage=record["stage"];intent=stage["intent"]
+    if (not isinstance(receipt,dict) or set(receipt)!={"observation","owner_id","publication_id",
+            "server_epoch","generation","signature"}
+            or any(receipt[k]!=intent[k] for k in ("owner_id","publication_id","server_epoch"))
+            or type(receipt["generation"]) is not int or receipt["generation"]!=intent["next_generation"]):
+        raise ValueError("invalid rollback child receipt")
+    obs=receipt["observation"]
+    fields={"version","state","activation","grant_digest","stage_digest","boot_id","invocation",
+        "parent_pid","parent_start","pid","process_start","proxy_name","configuration_digest",
+        "local_ready","run_id","expires_at","observed_at"}
+    if (not isinstance(obs,dict) or set(obs)!=fields or type(obs["version"]) is not int or obs["version"]!=1
+            or obs["state"]!="CANDIDATE_CHILD_OBSERVED" or obs["activation"]!="NOT_ACTIVE"
+            or obs["local_ready"] is not True or obs["grant_digest"]!=grant["digest"]
+            or obs["stage_digest"]!=stage["digest"] or obs["proxy_name"]!=intent["candidate_proxy_name"]
+            or obs["expires_at"]!=grant["expires_at"] or type(obs["observed_at"]) is not int
+            or not grant["issued_at"]<=obs["observed_at"]<grant["expires_at"]
+            or not isinstance(obs["boot_id"],str) or not re.fullmatch(r"[0-9a-f-]{36}",obs["boot_id"])
+            or not isinstance(obs["invocation"],str) or not re.fullmatch(r"[0-9a-f]{32}",obs["invocation"])
+            or any(type(obs[k]) is not int or obs[k]<=1 for k in ("pid","parent_pid"))
+            or obs["pid"]==obs["parent_pid"]
+            or any(not isinstance(obs[k],str) or not re.fullmatch(r"[0-9]+",obs[k]) for k in ("process_start","parent_start"))
+            or not isinstance(obs["configuration_digest"],str) or not re.fullmatch(r"[0-9a-f]{64}",obs["configuration_digest"])
+            or not isinstance(obs["run_id"],str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}",obs["run_id"])):
+        raise ValueError("invalid rollback child observation")
+    if fresh and (not 0<=int(time.time())-obs["observed_at"]<5 or time.time()>=grant["expires_at"]):
+        raise ValueError("rollback child observation expired")
+    sig=receipt["signature"]
+    if not isinstance(sig,str) or not 1<=len(sig)<=160:
+        raise ValueError("invalid rollback child signature")
+    try:
+        raw=base64.b64decode(sig,validate=True)
+        if not 8<=len(raw)<=80 or base64.b64encode(raw).decode("ascii")!=sig:
+            raise ValueError("invalid signature encoding")
+    except (ValueError,TypeError) as exc:
+        raise ValueError("invalid rollback child signature") from exc
+    if public_key is not None and not mgmt.verify_signature(public_key,_rollback_child_signature_message(receipt),sig):
+        raise ValueError("rollback child signature rejected")
+    return receipt
+
+
+def sign_agent_rollback_child_observation(plane,stage,grant,observation,*,root=None):
+    """Bind a locally verified child observation to the enrolled registration."""
+    import frp_mgmt_auth as mgmt
+    from drlink_mgmt_sync import _identity_key_path
+    launch=agent_rollback_launches(plane.conn).get(grant["digest"])
+    if (launch is None or launch["state"]!="CONSUMED"
+            or any(launch[k]!=observation[k] for k in ("boot_id","invocation","grant_digest","stage_digest","expires_at"))):
+        raise ValueError("rollback child does not own consumed launch")
+    context=agent_rollback_launch_context(plane,launch,root=root)
+    if hashlib.sha256(context["wire"].encode("utf-8")).hexdigest()!=observation["configuration_digest"]:
+        raise ValueError("rollback child configuration changed")
+    intent=stage["intent"]
+    local=_read_port_web_operation(plane,_PORT_WEB_AGENT_ROLLBACK_GENERATION_PREFIX,intent["publication_id"])
+    record={"stage":stage,"ack":local["ack"],"grant":grant}
+    receipt={"observation":observation,**{k:intent[k] for k in ("owner_id","publication_id","server_epoch")},
+        "generation":intent["next_generation"]}
+    key=_identity_key_path(root)
+    receipt["signature"]=mgmt.management_request_signer(key)(_rollback_child_signature_message(receipt))
+    return _validate_port_rollback_child_receipt(receipt,record,
+        public_key=mgmt.canonicalize_pubkey_from_private(key),fresh=True)
+
+
+def _rollback_candidate_registration_event(stream,record):
+    """Exactly one unclosed native permit; historical aliases remain absent."""
+    intent=record["stage"]["intent"]
+    name=intent["candidate_proxy_name"];port=intent["candidate_port"]
+    offset=stream.tell()
+    if _main_frps_registration_pending(stream,{"names":[name],"port":port})!=1:
+        raise ValueError("rollback candidate registration not uniquely pending")
+    stream.seek(offset)
+    matches=[]
+    for raw in stream:
+        event=json.loads(raw,object_pairs_hook=_unique_json)
+        if event["name"]==name:
+            matches.append(event)
+    if (len(matches)!=1 or matches[0]["op"]!="NewProxy"
+            or matches[0]["proxy_type"]!="tcp" or matches[0]["port"]!=port):
+        raise ValueError("rollback candidate registration history changed")
+    return matches[0]
+
+
+def _main_frps_candidate_listener(identity,port,*,expected_uid=0):
+    """Read exact native listener inode ownership without connecting to it."""
+    if type(port) is not int or not 1<=port<=65535 or not identity.current():
+        raise ValueError("rollback native listener identity unavailable")
+    def snapshot():
+        found=[]
+        for table in ("/proc/net/tcp","/proc/net/tcp6","/proc/net/udp","/proc/net/udp6"):
+            with open(table,encoding="ascii") as stream:
+                next(stream)
+                for index,line in enumerate(stream):
+                    if index>=262144:
+                        raise ValueError("native listener inventory exceeds bound")
+                    parts=line.split()
+                    if len(parts)<10:
+                        raise ValueError("invalid native listener inventory")
+                    address,number=parts[1].rsplit(":",1)
+                    if int(number,16)!=port:
+                        continue
+                    if table.endswith(("udp","udp6")) or parts[3]!="0A" or int(parts[7])!=expected_uid or int(parts[9])<=0:
+                        raise ValueError("rollback candidate has ambiguous socket ownership")
+                    found.append({"family":table.rsplit("/",1)[-1],"address":address,"inode":int(parts[9])})
+        if len(found)!=1:
+            raise ValueError("rollback candidate listener not uniquely observed")
+        return found[0]
+    before=snapshot()
+    target="socket:[%d]"%before["inode"]
+    with os.scandir("/proc/%d/fd"%identity.pid) as entries:
+        if not any(readlink_if_present(entry.path)==target for entry in entries):
+            raise ValueError("rollback candidate listener is not owned by current FRPS")
+    if snapshot()!=before or not identity.current():
+        raise ValueError("rollback candidate listener changed")
+    return before
+
+
+def observe_port_rollback_candidate_registration(plane,sid,grant_digest):
+    """Independent installed permit + listener observation, NOT data admission.
+
+    The journal identifies the RunID that received the one-shot permit and
+    procfs identifies the exact current FRPS listener. A fresh signed Agent
+    observation can corroborate that RunID; neither observation alone is
+    serving authority or an independent native inventory RunID binding.
+    """
+    import time
+    from frp_control_locks import ExclusiveFileLock
+    from frp_server_config import load_config
+    if Path(plane.root or "/").resolve()!=Path("/") or plane.conn.in_transaction:
+        raise ValueError("rollback registration observation requires installed independent owner")
+    cfg_path=Path("/etc/drlink/config.json")
+    with ExclusiveFileLock(_MAIN_FRPS_JOURNAL.with_suffix(".lock"),timeout=2):
+        with _open_main_frps_journal() as stream:
+            header=_read_main_frps_header(stream)
+            identity=_main_frps_native_identity(header)
+            try:
+                plane.conn.execute("BEGIN")
+                try:
+                    hold=_port_rollback_holds(plane).get(sid)
+                    if hold is None or hold["state"]!="RESERVED":
+                        raise ValueError("rollback candidate reservation unavailable")
+                    record=_port_rollback_generation(plane,sid,hold)
+                    if record is None or record.get("grant",{}).get("digest")!=grant_digest:
+                        raise ValueError("rollback candidate grant changed")
+                    grant=record["grant"];native=grant["native"]
+                    if not grant["issued_at"]<=int(time.time())<grant["expires_at"]:
+                        raise ValueError("rollback candidate grant expired")
+                    cfg=load_config(cfg_path)
+                    registry=_port_web_migration_registry(plane,cfg)
+                    state=_read_port_web_migration_registry(registry)
+                    _assert_port_rollback_generation_current(plane,hold,cfg,state)
+                    intent=record["stage"]["intent"]
+                    client=state["clients"][intent["owner_id"]]
+                    _validate_port_rollback_generation_ack(record["ack"],record["stage"],public_key=client["mgmt_pubkey"])
+                    journal=_main_frps_journal_identity(stream)
+                    if (native["boot_id"]!=header["boot_id"] or native["invocation"]!=header["invocation"]
+                            or native["pid"]!=identity.pid or native["process_start"]!=identity.start
+                            or native["config_sha256"]!=header["config"]["sha256"]
+                            or native["binary_sha256"]!=header["binary"]["sha256"]
+                            or native["journal_identity"][:2]!=journal[:2] or journal[2]<native["journal_identity"][2]):
+                        raise ValueError("rollback candidate native generation changed")
+                    offset=stream.tell()
+                    target={"names":sorted(set(hold["request"]["review"]["retired_names"])|{intent["candidate_proxy_name"]}),
+                        "port":intent["candidate_port"]}
+                    if _main_frps_registration_pending(stream,target)!=1:
+                        raise ValueError("rollback candidate native permit cohort changed")
+                    stream.seek(offset)
+                    event=_rollback_candidate_registration_event(stream,record)
+                    listener=_main_frps_candidate_listener(identity,intent["candidate_port"])
+                    if (not identity.current() or _main_frps_journal_identity(stream)!=journal
+                            or header["config"]!=_main_frps_config_identity()
+                            or header["binary"]["file"]!=_main_frps_binary_identity()["file"]
+                            or load_config(cfg_path)!=cfg or _read_port_web_migration_registry(registry)!=state
+                            or not port_rollback_candidate_fenced(plane,intent["candidate_proxy_name"])
+                            or time.time()>=grant["expires_at"]):
+                        raise ValueError("rollback candidate observation authority changed")
+                    child=record.get("child")
+                    if child is not None:
+                        _validate_port_rollback_child_receipt(child,record,public_key=client["mgmt_pubkey"],fresh=True)
+                        if child["observation"]["run_id"]!=event["run_id"]:
+                            raise ValueError("rollback Agent and native FRPS RunID mismatch")
+                    receipt={"version":1,"state":"CANDIDATE_CORRELATED" if child is not None else "CANDIDATE_LISTENER_OBSERVED","activation":"NOT_ACTIVE",
+                        "publication_id":sid,"grant_digest":grant_digest,"stage_digest":record["stage"]["digest"],
+                        "run_id":event["run_id"],"request_id":event["request_id"],
+                        "proxy_name":event["name"],"port":event["port"],"listener":listener,
+                        "boot_id":native["boot_id"],"invocation":native["invocation"],
+                        "pid":identity.pid,"process_start":identity.start,
+                        "journal_identity":journal,"observed_at":int(time.time())}
+                    if child is not None:
+                        receipt["agent_child_digest"]=_web_ingress_digest(child)
+                    receipt["digest"]=_web_ingress_digest(receipt)
+                    return receipt
+                finally:
+                    plane._rollback_open_transaction()
+            finally:
+                identity.close()
+
+
+def port_rollback_generation_delivery(plane,auth,epoch,ack=None,*,registration_capable=False,child_receipt=None):
     """Existing signed HTTPS lifecycle only, with separate portable proof."""
     import time
     if auth.allocator is None or not epoch:
@@ -4702,7 +4910,7 @@ def port_rollback_generation_delivery(plane,auth,epoch,ack=None,*,registration_c
                 continue
             current.append(record)
         if len(current)!=1:
-            if ack is not None:
+            if ack is not None or child_receipt is not None:
                 raise ValueError("Port rollback generation observation not owned or stale")
             return {}
         record=current[0]
@@ -4720,11 +4928,24 @@ def port_rollback_generation_delivery(plane,auth,epoch,ack=None,*,registration_c
             # every readback; an ordinary digest is not authentication.
             _validate_port_rollback_generation_ack(record["ack"],stage,public_key=client["mgmt_pubkey"])
             result["port_web_rollback_generation_ack"]=record["ack"]
+        if child_receipt is not None:
+            if registration_capable is not True or "grant" not in record:
+                raise ValueError("rollback child receipt requires registered candidate grant")
+            _validate_port_rollback_child_receipt(child_receipt,record,public_key=client["mgmt_pubkey"],fresh=True)
+            prior=record.get("child")
+            if prior is not None:
+                old=prior["observation"];new=child_receipt["observation"]
+                if ({k:v for k,v in old.items() if k!="observed_at"}!={k:v for k,v in new.items() if k!="observed_at"}
+                        or new["observed_at"]<old["observed_at"]):
+                    raise ValueError("rollback child observation identity changed")
+            record={**record,"child":child_receipt}
+            _store_port_rollback_generation(plane,stage["intent"]["publication_id"],record)
+            result["port_web_rollback_child_receipt"]=child_receipt
         if (registration_capable is True and "grant" in record
                 and record["grant"]["issued_at"]<=int(time.time())<record["grant"]["expires_at"]):
             result["port_web_rollback_registration_grant"]=record["grant"]
         return result
-    return _port_rollback_snapshot(plane,writer,write=ack is not None)
+    return _port_rollback_snapshot(plane,writer,write=ack is not None or child_receipt is not None)
 
 
 def store_agent_port_rollback_generation(plane,stage,*,root=None,observed_epoch):
@@ -4874,6 +5095,148 @@ def store_agent_port_rollback_registration(plane,stage,grant,*,root=None,observe
                 (json.dumps(local,sort_keys=True,separators=(",",":")),_PORT_WEB_AGENT_ROLLBACK_GENERATION_PREFIX+sid))
             return proof
         return plane.operate("prepare Port rollback registration","Retain one signed candidate proof; no runtime start",writer)
+
+
+_PORT_WEB_AGENT_ROLLBACK_LAUNCH_PREFIX="port_web_agent_rollback_launch:"
+
+
+def _validate_agent_rollback_launch(value,key):
+    fields={"version","state","publication_id","grant_digest","stage_digest","boot_id",
+        "invocation","observed_at","expires_at"}
+    if (not isinstance(value,dict) or set(value)!=fields or type(value["version"]) is not int
+            or value["version"]!=1 or value["state"] not in ("PENDING","CONSUMED","WITHDRAWN")
+            or not isinstance(value["publication_id"],str) or not value["publication_id"]
+            or any(not isinstance(value[k],str) or not re.fullmatch(r"[0-9a-f]{64}",value[k])
+                for k in ("grant_digest","stage_digest"))
+            or key!=_PORT_WEB_AGENT_ROLLBACK_LAUNCH_PREFIX+value["grant_digest"]
+            or not isinstance(value["boot_id"],str) or not re.fullmatch(r"[0-9a-f-]{36}",value["boot_id"])
+            or not isinstance(value["invocation"],str) or not re.fullmatch(r"[0-9a-f]{32}",value["invocation"])
+            or type(value["observed_at"]) is not int or type(value["expires_at"]) is not int
+            or not 0<value["expires_at"]-value["observed_at"]<=60):
+        raise ValueError("invalid local Port rollback launch")
+    return value
+
+
+def agent_rollback_launches(conn):
+    result={}
+    for key,raw in conn.execute("SELECT key,value FROM system_meta WHERE key GLOB ?",
+            (_PORT_WEB_AGENT_ROLLBACK_LAUNCH_PREFIX+"*",)):
+        value=_validate_agent_rollback_launch(json.loads(raw,object_pairs_hook=_unique_json),key)
+        result[value["grant_digest"]]=value
+    return result
+
+
+def _write_agent_rollback_launch(plane,value):
+    key=_PORT_WEB_AGENT_ROLLBACK_LAUNCH_PREFIX+value["grant_digest"]
+    _validate_agent_rollback_launch(value,key)
+    plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (key,json.dumps(value,sort_keys=True,separators=(",",":"))))
+
+
+def retain_agent_rollback_launch(plane,stage,grant,*,invocation,boot_id):
+    """Retain a fresh authenticated delivery; never refresh or reset a consumed attempt."""
+    import time
+    sid=stage["intent"]["publication_id"]
+    def writer():
+        now=int(time.time())
+        local=_read_port_web_operation(plane,_PORT_WEB_AGENT_ROLLBACK_GENERATION_PREFIX,sid)
+        if (not isinstance(local,dict) or local.get("stage")!=stage
+                or local.get("registration",{}).get("grant")!=grant):
+            raise ValueError("Port rollback launch lacks retained signed registration")
+        _validate_port_rollback_registration_grant(grant,{"stage":stage,"ack":local["ack"]})
+        prior=agent_rollback_launches(plane.conn).get(grant["digest"])
+        if prior is not None:
+            return prior
+        if not grant["issued_at"]<=now<grant["expires_at"]:
+            raise ValueError("Port rollback launch grant expired")
+        for value in agent_rollback_launches(plane.conn).values():
+            if value["state"] in ("PENDING","CONSUMED") and now<value["expires_at"]:
+                raise ValueError("another Port rollback launch retained")
+        value={"version":1,"state":"PENDING","publication_id":sid,"grant_digest":grant["digest"],
+            "stage_digest":stage["digest"],"boot_id":boot_id,"invocation":invocation,
+            "observed_at":now,"expires_at":grant["expires_at"]}
+        _write_agent_rollback_launch(plane,value)
+        return value
+    return plane.operate("retain rollback launch","Retain fresh native candidate delivery",writer)
+
+
+def withdraw_agent_rollback_launches(plane,*,keep=None):
+    """Authenticated omission or local shutdown fences only candidate attempts."""
+    pending=[r for r in agent_rollback_launches(plane.conn).values()
+        if r["state"]!="WITHDRAWN" and r["grant_digest"]!=keep]
+    if not pending:
+        return
+    def writer():
+        for r in agent_rollback_launches(plane.conn).values():
+            if r["state"]!="WITHDRAWN" and r["grant_digest"]!=keep:
+                _write_agent_rollback_launch(plane,{**r,"state":"WITHDRAWN"})
+    plane.operate("withdraw rollback launch","Fence detached candidate; preserve consumed history",writer)
+
+
+def agent_rollback_launch_context(plane,launch,*,root=None):
+    """Reconstruct the exact wire config under the caller's local runtime locks."""
+    import time
+    import drlink_v24 as v24
+    import drlink_v24_runtime as runtime
+    import frp_mgmt_auth as mgmt
+    from drlink_mgmt_sync import _identity_key_path
+    sid=launch["publication_id"]
+    local=_read_port_web_operation(plane,_PORT_WEB_AGENT_ROLLBACK_GENERATION_PREFIX,sid)
+    if not isinstance(local,dict) or set(local)!={"stage","ack","registration"}:
+        raise ValueError("local rollback registration unavailable")
+    stage=local["stage"];intent=stage["intent"];registration=local["registration"]
+    grant=registration["grant"]
+    if (stage["digest"]!=launch["stage_digest"] or grant["digest"]!=launch["grant_digest"]
+            or grant["expires_at"]!=launch["expires_at"]
+            or not grant["issued_at"]<=int(time.time())<grant["expires_at"]
+            or v24.load_agent_identity(root).get("machine_id")!=intent["owner_id"]):
+        raise ValueError("local rollback launch authority changed")
+    observation=_read_port_web_operation(plane,_PORT_WEB_AGENT_ROLLBACK_PREFIX,sid)
+    if not isinstance(observation,dict) or observation.get("intent")!=intent:
+        raise ValueError("local rollback observation changed")
+    _validate_port_rollback_ack(observation["ack"],intent)
+    guard=agent_port_web_executions(plane.conn).get(intent["name"].casefold())
+    if (guard is None or guard["intent"]["digest"]!=intent["retirement_intent_digest"]
+            or guard["intent"]["publication_id"]!=sid
+            or ("release" in guard)!=(intent["phase"]=="RELEASED")):
+        raise ValueError("local rollback retirement guard changed")
+    row=plane.conn.execute("SELECT name,endpoint_port,pending_allocation,delete_pending,pool_class "
+        "FROM agent_remote_services WHERE name=? COLLATE NOCASE",(intent["name"],)).fetchone()
+    if intent["phase"]=="LEGACY_FENCED":
+        if row is None or tuple(row)!=(intent["name"],intent["original_port"],0,0,"normal"):
+            raise ValueError("local rollback endpoint changed")
+    else:
+        pub=v24.pending_web_agent_record(plane,intent["name"])
+        if (row is not None or pub is None or pub["id"]!=sid or pub["generation"]!=intent["generation"]
+                or pub["server_epoch"]!=intent["server_epoch"]
+                or guard["release"]["release_digest"]!=intent["release_digest"]):
+            raise ValueError("local rollback FQDN changed")
+    candidate=stage["candidate"]["registry_service"]
+    if (candidate["local_ip"],candidate["local_port"])!=(guard["intent"]["target_host"],guard["intent"]["target_port"]):
+        raise ValueError("local rollback target changed")
+    key=_identity_key_path(root)
+    public_key=mgmt.canonicalize_pubkey_from_private(key)
+    _validate_port_rollback_generation_ack(local["ack"],stage,public_key=public_key)
+    record={"stage":stage,"ack":local["ack"],"grant":grant}
+    wire=runtime.render_port_rollback_registration_candidate(
+        runtime._frpc_toml_path(root).read_text(encoding="utf-8"),
+        runtime.load_client_state(root,strict=True),record,registration["proof"],public_key=public_key)
+    return {"wire":wire,"proxy_name":intent["candidate_proxy_name"],"expires_at":grant["expires_at"]}
+
+
+def consume_agent_rollback_launch(plane,launch,*,invocation,boot_id,root=None):
+    """Durable consume before process creation; a crash cannot replay the launch."""
+    import time
+    def writer():
+        current=agent_rollback_launches(plane.conn).get(launch["grant_digest"])
+        if (current!=launch or launch["state"]!="PENDING" or launch["invocation"]!=invocation
+                or launch["boot_id"]!=boot_id or not 0<=time.time()-launch["observed_at"]<5
+                or time.time()>=launch["expires_at"]):
+            raise ValueError("Port rollback launch unavailable or consumed")
+        context=agent_rollback_launch_context(plane,launch,root=root)
+        _write_agent_rollback_launch(plane,{**launch,"state":"CONSUMED"})
+        return context
+    return plane.operate("consume rollback launch","Consume before one-shot child creation",writer)
 
 
 def _prepare_port_rollback_abort(plane,hold,proof):
@@ -5040,6 +5403,21 @@ class NativePortRollbackReservation:
                 return _stage_port_rollback_generation(plane,hold,cfg,state,proof)
             return plane.operate("stage Port rollback generation" if registration_stage is None else
                 "authorize Port rollback candidate registration","Retain exact candidate authority; no data admission",writer)
+
+    def observe_registration(self,sid,digest,grant_digest):
+        """Read-only exact selected-owner observation; never switch frontend."""
+        from frp_control_locks import acquire_lifecycle_lock
+        plane=self.plane
+        if plane.conn.in_transaction:
+            raise ValueError("rollback candidate observation requires independent transaction")
+        with acquire_lifecycle_lock(self.generation.base,timeout=30),self.allocator.remote_service_transaction():
+            hold=_port_rollback_holds(plane).get(sid)
+            if hold is None or hold["state"]!="RESERVED" or hold["request"]["intent"]["digest"]!=digest:
+                raise ValueError("rollback candidate observation reservation changed")
+            self.assert_current(hold)
+            receipt=observe_port_rollback_candidate_registration(plane,sid,grant_digest)
+            self.assert_current(hold)
+            return receipt
 
     def abort(self,sid,digest):
         """Explicit withdrawal only; expiry alone never releases a claim."""

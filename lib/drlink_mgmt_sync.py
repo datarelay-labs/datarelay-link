@@ -1116,7 +1116,8 @@ def _request_json(
                                                 "port_web_retirement_execute","port_web_retirement_result",
                                                 "port_web_release_receipts","port_web_rollback_intent",
                                                 "port_web_rollback_ack","port_web_rollback_generation",
-                                                "port_web_rollback_generation_ack","port_web_rollback_registration_grant"))))
+                                                "port_web_rollback_generation_ack","port_web_rollback_registration_grant",
+                                                "port_web_rollback_child_receipt"))))
                                         else {}))
     except MgmtSyncError as exc:
         if relay_write:
@@ -1819,7 +1820,7 @@ def report_agent_lifecycle_on_server(
     *, root: Optional[str] = None, state: str = "connected",
     remote_service_results: Optional[list] = None, port_retirement_ack: Optional[dict] = None,
     port_retirement_result: Optional[dict] = None, port_rollback_ack: Optional[dict] = None,
-    port_rollback_generation_ack: Optional[dict] = None
+    port_rollback_generation_ack: Optional[dict] = None, port_rollback_child_receipt: Optional[dict] = None
 ) -> dict:
     """Report signed Agent presence independently from AI job polling."""
     base = resolve_mgmt_base_url(root)
@@ -1868,6 +1869,10 @@ def report_agent_lifecycle_on_server(
         if not retirement_capable:
             raise MgmtSyncError("Port rollback generation requires authenticated HTTPS lifecycle")
         body["port_web_rollback_generation_ack"]=port_rollback_generation_ack
+    if port_rollback_child_receipt is not None:
+        if not retirement_capable:
+            raise MgmtSyncError("Port rollback child receipt requires authenticated HTTPS lifecycle")
+        body["port_web_rollback_child_receipt"]=port_rollback_child_receipt
     response = _request_json("POST", base + "/v1/agent-lifecycle", body, root=root)
     if any(k in response for k in ("port_web_retirement_intent","port_web_retirement_ack",
             "port_web_retirement_execute","port_web_retirement_result")) and not retirement_capable:
@@ -1888,9 +1893,9 @@ def report_agent_lifecycle_on_server(
         except (ValueError,TypeError,KeyError) as exc:
             raise MgmtSyncError("Unexpected Port rollback observation") from exc
     if any(k in response for k in ("port_web_rollback_generation","port_web_rollback_generation_ack",
-            "port_web_rollback_registration_grant")):
+            "port_web_rollback_registration_grant","port_web_rollback_child_receipt")):
         from frp_frontend import (_validate_port_rollback_generation,_validate_port_rollback_generation_ack,
-            _validate_port_rollback_registration_grant)
+            _validate_port_rollback_registration_grant,_validate_port_rollback_child_receipt)
         try:
             if (not retirement_capable or "epoch_v1" not in response.get("remote_service_negotiated",[])):
                 raise ValueError("rollback generation requires authenticated epoch")
@@ -1907,6 +1912,11 @@ def report_agent_lifecycle_on_server(
                     raise ValueError("rollback registration capability not negotiated")
                 _validate_port_rollback_registration_grant(response["port_web_rollback_registration_grant"],
                     {"stage":stage,"ack":response.get("port_web_rollback_generation_ack")})
+            if "port_web_rollback_child_receipt" in response:
+                if port_rollback_child_receipt is None or response["port_web_rollback_child_receipt"]!=port_rollback_child_receipt:
+                    raise ValueError("rollback child receipt changed")
+                _validate_port_rollback_child_receipt(port_rollback_child_receipt,{"stage":stage,
+                    "ack":response.get("port_web_rollback_generation_ack"),"grant":response["port_web_rollback_registration_grant"]})
         except (ValueError,TypeError,KeyError) as exc:
             raise MgmtSyncError("Unexpected Port rollback generation") from exc
     if "port_web_release_receipts" in response:
@@ -3908,16 +3918,22 @@ def server_report_agent_lifecycle(plane, auth: MgmtAuthContext, body: dict) -> d
     if "port_web_rollback_generation_ack" in body and (not generation_capable or
             not isinstance(body["port_web_rollback_generation_ack"],dict)):
         raise MgmtAuthError("Port rollback generation observation requires enrolled capability")
+    if "port_web_rollback_child_receipt" in body and (not generation_capable
+            or body.get("port_web_rollback_registration_v1") is not True
+            or not isinstance(body["port_web_rollback_child_receipt"],dict)):
+        raise MgmtAuthError("Port rollback child receipt requires enrolled capability")
     if generation_capable:
         from frp_frontend import port_rollback_generation_delivery,_PORT_WEB_ROLLBACK_GENERATION_PREFIX
         try:
-            if ("port_web_rollback_generation_ack" in body or plane.conn.execute("SELECT 1 FROM system_meta "
+            if ("port_web_rollback_generation_ack" in body or "port_web_rollback_child_receipt" in body
+                    or plane.conn.execute("SELECT 1 FROM system_meta "
                     "WHERE key GLOB ? LIMIT 1",(_PORT_WEB_ROLLBACK_GENERATION_PREFIX+"*",)).fetchone()):
                 result.update(port_rollback_generation_delivery(plane,auth,result["server_epoch"],
                     body.get("port_web_rollback_generation_ack"),
-                    registration_capable=body.get("port_web_rollback_registration_v1") is True))
+                    registration_capable=body.get("port_web_rollback_registration_v1") is True,
+                    child_receipt=body.get("port_web_rollback_child_receipt")))
         except (ValueError,OSError,KeyError,TypeError,RuntimeError,ControlPlaneError) as exc:
-            if "port_web_rollback_generation_ack" in body:
+            if "port_web_rollback_generation_ack" in body or "port_web_rollback_child_receipt" in body:
                 raise MgmtSyncError("Port rollback generation observation not accepted") from exc
             _LOG.debug("Port rollback generation withheld: %s",type(exc).__name__)
     if state=="connected" and auth.client.get("mgmt_mac_key"):

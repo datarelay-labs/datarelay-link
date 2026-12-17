@@ -4478,14 +4478,15 @@ class SharedRelayFrontendOwner:
             return frontend.assert_port_finalization_consents(review,retained["consents"])
 
     def reconcile_port_rollback_readiness(self,*,reserve_digest=None,abort_digest=None,stage_digest=None,
-            registration_stage=None):
+            registration_stage=None,observe_grant=None):
         """Selected native owner; reserve/abort only on exact internal dispatch.
 
         Ordinary reconciliation never reserves from a review or observation.
         The compensating transaction coordinator supplies the exact digest.
         """
         choices=[d for d in (reserve_digest,abort_digest,stage_digest) if d is not None]
-        if len(choices)>1 or (registration_stage is not None and stage_digest is None):
+        if (len(choices)>1 or ((registration_stage is not None or observe_grant is not None) and stage_digest is None)
+                or (registration_stage is not None and observe_grant is not None)):
             raise ValueError("Port rollback reservation, abort and staging are exclusive")
         dispatch_digest=choices[0] if choices else None
         import frp_frontend as frontend
@@ -4596,6 +4597,8 @@ class SharedRelayFrontendOwner:
                         self.generation,current=current)
                     if abort_digest is not None:
                         return owner.abort(record["intent"]["publication_id"],abort_digest)
+                    if observe_grant is not None:
+                        return owner.observe_registration(record["intent"]["publication_id"],stage_digest,observe_grant)
                     if stage_digest is not None:
                         staged=owner.stage_generation(record["intent"]["publication_id"],stage_digest,
                             registration_stage=registration_stage)

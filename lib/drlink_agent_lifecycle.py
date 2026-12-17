@@ -154,6 +154,20 @@ def _reconcile_once(root: Optional[str] = None) -> dict:
         heartbeat = heartbeat_once(root)
     except Exception:
         _reconnect_sync_pending = True
+        if (not root or str(root)=="/") and platform.system()=="Linux":
+            # Lost management authority must not keep a detached candidate
+            # alive. If the local write also fails, the supervisor's absolute
+            # and monotonic deadlines remain independently enforced.
+            try:
+                from drlink_control_plane import ControlPlane
+                from frp_frontend import withdraw_agent_rollback_launches
+                failed_plane=ControlPlane(root)
+                try:
+                    withdraw_agent_rollback_launches(failed_plane)
+                finally:
+                    failed_plane.close()
+            except Exception:
+                logging.getLogger(__name__).warning("Port rollback withdrawal deferred to native deadline")
         raise
     reconnect_sync = _reconnect_sync_pending
     server_requests_reconciliation = bool((heartbeat or {}).get("reconcile_required", False))
@@ -199,6 +213,7 @@ def _reconcile_once(root: Optional[str] = None) -> dict:
                 logging.getLogger(__name__).warning("Port rollback observation pending; local restrictions unchanged")
         generation=(heartbeat or {}).get("port_web_rollback_generation")
         generation_status=None
+        launch_keep=None
         if generation is not None:
             from frp_frontend import store_agent_port_rollback_generation
             from drlink_mgmt_sync import report_agent_lifecycle_on_server
@@ -218,9 +233,38 @@ def _reconcile_once(root: Optional[str] = None) -> dict:
                     store_agent_port_rollback_registration(plane,generation,grant,root=root,
                         observed_epoch=heartbeat.get("server_epoch"))
                     generation_status="REGISTRATION_PROOF_RETAINED"
+                    # Only a fresh authenticated delivery may arm the native
+                    # supervisor. Isolated roots and non-Linux clients never launch.
+                    if (not root or str(root)=="/") and platform.system()=="Linux":
+                        from drlink_v24_runtime import _supervised_invocation
+                        from drlink_mcp_tls import _native_boot_id
+                        from frp_frontend import retain_agent_rollback_launch
+                        invocation=_supervised_invocation(root)
+                        if invocation:
+                            launch=retain_agent_rollback_launch(plane,generation,grant,
+                                invocation=invocation,boot_id=_native_boot_id())
+                            if launch["state"]!="WITHDRAWN":
+                                launch_keep=grant["digest"]
+                                generation_status="NATIVE_LAUNCH_RETAINED"
+                                if launch["state"]=="CONSUMED":
+                                    from drlink_frpc_supervisor import read_installed_rollback_child_observation
+                                    from frp_frontend import sign_agent_rollback_child_observation
+                                    observation=read_installed_rollback_child_observation(invocation)
+                                    if observation is not None and observation["grant_digest"]==grant["digest"]:
+                                        child_receipt=sign_agent_rollback_child_observation(plane,generation,grant,
+                                            observation,root=root)
+                                        confirmed=report_agent_lifecycle_on_server(root=root,state="connected",
+                                            port_rollback_child_receipt=child_receipt)
+                                        if confirmed.get("port_web_rollback_child_receipt")!=child_receipt:
+                                            raise ValueError("rollback child receipt not confirmed")
+                                        generation_status="NATIVE_CHILD_OBSERVED"
             except (ValueError,OSError,RuntimeError,ControlPlaneError,MgmtSyncError,LockTimeout):
+                launch_keep=None
                 generation_status="GENERATION_PENDING"
                 logging.getLogger(__name__).warning("Port rollback generation staging pending; runtime unchanged")
+        if (not root or str(root)=="/") and platform.system()=="Linux":
+            from frp_frontend import withdraw_agent_rollback_launches
+            withdraw_agent_rollback_launches(plane,keep=launch_keep)
         retirement=(heartbeat or {}).get("port_web_retirement_intent")
         retirement_status=None
         if retirement is not None:

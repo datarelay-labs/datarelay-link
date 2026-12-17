@@ -137,9 +137,17 @@ class Child:
         self.text=text;self.name=name;self.connected=False;self.ready=False;self.buffer=b''
         self.path=directory/(digest(name)+'.toml')
         private_write(self.path,text)
-        self.process=subprocess.Popen([binary,'-c',str(self.path)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
-        self.start=process_start(self.process.pid)
-        os.set_blocking(self.process.stdout.fileno(),False)
+        self.process=None
+        try:
+            self.process=subprocess.Popen([binary,'-c',str(self.path)],stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+            self.start=process_start(self.process.pid)
+            os.set_blocking(self.process.stdout.fileno(),False)
+        except BaseException:
+            if self.process is not None:
+                self.stop()
+            else:
+                self.path.unlink(missing_ok=True)
+            raise
     def stop(self):
         if self.process.poll() is None:
             self.process.terminate()
@@ -514,6 +522,144 @@ class ConfigWatch:
             self.fd = None
 
 
+def _rollback_native_file(path,*,secret=False):
+    """Exact root-owned native input; never repair or follow a changed path."""
+    import stat
+    path=Path(path)
+    if not path.is_absolute() or path.resolve(strict=True)!=path:
+        raise ValueError("rollback native input path changed")
+    for parent in path.parents:
+        info=parent.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022:
+            raise ValueError("rollback native input ancestry changed")
+    info=path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022
+            or (secret and info.st_mode&0o077)):
+        raise ValueError("rollback native input ownership changed")
+    return (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+
+
+def _rollback_transport_identity(wire):
+    import ssl
+    common=wire.split("[[proxies]]",1)[0]
+    matches=re.findall(r'^transport\.tls\.trustedCaFile\s*=\s*("[^"\n]+")\s*$',common,re.M)
+    if len(matches)!=1:
+        raise ValueError("rollback native trust unavailable")
+    ca=Path(json.loads(matches[0]))
+    before=_rollback_native_file(ca)
+    context=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.load_verify_locations(cafile=str(ca))
+    if not context.get_ca_certs() or _rollback_native_file(ca)!=before:
+        raise ValueError("rollback native trust changed")
+    return before
+
+
+class OneShotRollbackChild:
+    """Separate from canonical proxy children: no retry and no serving claim."""
+    def __init__(self,launch,context,directory,binary):
+        self.launch=dict(launch)
+        self.child=None
+        self.ready_seen=False
+        self.failed=False
+        self._log_tail=b""
+        self._login_buffer=b""
+        self.run_id=None
+        self.deadline=time.monotonic()+max(0,launch["expires_at"]-time.time())
+        if self.deadline<=time.monotonic():
+            raise ValueError("rollback candidate expired before spawn")
+        # The consumed SQLite record precedes this unique private directory.
+        # Never reuse unknown cold material or restart a failed child.
+        self.directory=directory/("rollback-"+launch["grant_digest"])
+        self.directory.mkdir(mode=0o700)
+        from frp_control_locks import fsync_dir
+        if not fsync_dir(directory):
+            raise ValueError("rollback attempt directory durability unavailable")
+        try:
+            self.child=Child(context["proxy_name"],context["wire"],self.directory,binary)
+        except BaseException:
+            # Only remove the empty directory we just created. Never reuse
+            # an ambiguous attempt or delete another child's material.
+            if not any(self.directory.iterdir()):
+                self.directory.rmdir()
+            raise
+        self.wire_digest=digest(context["wire"])
+        if not self.child.start or self.child.process.poll() is not None:
+            self.stop()
+            raise ValueError("rollback candidate child unavailable")
+
+    def current(self):
+        child=self.child
+        if (child is None or self.failed or time.monotonic()>=self.deadline
+                or time.time()>=self.launch["expires_at"] or child.process.poll() is not None
+                or process_start(child.process.pid)!=child.start):
+            return False
+        if self.ready_seen and not child.ready:
+            return False
+        self.ready_seen|=child.ready
+        return True
+
+    def observation(self):
+        if not self.current():
+            raise ValueError("rollback candidate child not current")
+        child=self.child
+        return {"version":1,"state":"CANDIDATE_CHILD_OBSERVED","activation":"NOT_ACTIVE",
+            "grant_digest":self.launch["grant_digest"],"stage_digest":self.launch["stage_digest"],
+            "boot_id":self.launch["boot_id"],"invocation":self.launch["invocation"],
+            "parent_pid":os.getpid(),"parent_start":process_start(os.getpid()),
+            "pid":child.process.pid,"process_start":child.start,"proxy_name":child.name,
+            "configuration_digest":self.wire_digest,"local_ready":bool(child.ready and self.run_id),
+            "run_id":self.run_id,"expires_at":self.launch["expires_at"],"observed_at":int(time.time())}
+
+    def consume(self,data):
+        # Do not persist native logs, which could contain login metadata.
+        child=self.child
+        child.consume(data)
+        self._login_buffer+=data
+        while b"\n" in self._login_buffer:
+            raw,self._login_buffer=self._login_buffer.split(b"\n",1)
+            if b"login to server success" in raw:
+                match=re.search(rb"login to server success, get run id \[([A-Za-z0-9._-]{1,128})\]",raw)
+                if match is None or self.run_id is not None:
+                    self.failed=True
+                else:
+                    self.run_id=match.group(1).decode("ascii")
+        if len(self._login_buffer)>65536:
+            self.failed=True
+            self._login_buffer=b""
+        scan=(self._log_tail+data).lower()
+        for marker in (b"login server failed",b"login to server failed",b"session closed",
+                b"control worker is closed",b"try to reconnect",b"start proxy error",
+                b"start proxy failed",b"read from control stream closed"):
+            if marker in scan:
+                self.failed=True
+        self._log_tail=scan[-128:]
+        self.ready_seen|=child.ready
+
+    def stop(self):
+        if self.child is not None:
+            self.child.stop()
+            self.child=None
+        # Only this attempt's directory, and only after direct child exit.
+        self.directory.rmdir()
+
+    def installed_process_current(self,binary_identity):
+        """Actual child/parent/executable and private configuration, no log inference."""
+        if not self.current():
+            return False
+        try:
+            proc=Path("/proc")/str(self.child.process.pid)
+            exe=(proc/"exe").stat()
+            fields=(proc/"stat").read_text().rsplit(")",1)[1].split()
+            config=self.child.path
+            before=_rollback_native_file(config,secret=True)
+            return ((exe.st_dev,exe.st_ino)==binary_identity[:2]
+                and int(fields[1])==os.getpid() and fields[0]!="Z"
+                and digest(config.read_text(encoding="utf-8"))==self.wire_digest
+                and _rollback_native_file(config,secret=True)==before and self.current())
+        except (OSError,ValueError,IndexError):
+            return False
+
+
 class Supervisor:
     HEARTBEAT = 1.0  # live_status requires a fresh (<3 second) receipt.
     RESTART_DELAY = 5.0
@@ -534,6 +680,9 @@ class Supervisor:
         self._last_status = None
         self._next_status = 0.0
         self._next_check = 0.0
+        self._rollback_child=None
+        self._rollback_next_check=0.0
+        self._rollback_seen=set()
 
     def _stat_config(self):
         try:
@@ -581,6 +730,139 @@ class Supervisor:
         self._retirement_records = records
         self._reconcile_needed = False
 
+    def _stop_rollback_child(self):
+        candidate=self._rollback_child
+        if candidate is None:
+            return
+        if candidate.child is not None:
+            self._unregister(candidate.child.process.stdout)
+        candidate.stop()
+        self._rollback_child=None
+        (self.directory/"rollback-child.json").unlink(missing_ok=True)
+
+    def _rollback_authority(self):
+        """Existing installed supervisor only; locks span consume and spawn."""
+        import sys
+        from drlink_control_plane import ControlPlane
+        from drlink_control_db import open_control_db_readonly
+        from drlink_agent_lifecycle import load_lifecycle_intent
+        from drlink_mcp_tls import _native_boot_id
+        from frp_frontend import agent_rollback_launches,agent_rollback_launch_context,consume_agent_rollback_launch
+        from frp_control_locks import ExclusiveFileLock
+        from contextlib import ExitStack
+        from drlink_v24_runtime import _client_state_path
+        if (self.config!=Path("/etc/frp/frpc.toml") or self.directory!=Path("/etc/frp/runtime-proxies")
+                or Path(self.binary)!=Path("/usr/local/bin/frpc")
+                or os.geteuid()!=0 or sys.platform!="linux"):
+            return
+        invocation=os.environ.get("INVOCATION_ID","")
+        if not re.fullmatch(r"[0-9a-f]{32}",invocation) or load_lifecycle_intent("/")!="running":
+            self._stop_rollback_child()
+            return
+        # Cheap idle read; no writable DB or crypto unless an actual attempt exists.
+        conn=open_control_db_readonly("/")
+        try:
+            launches=agent_rollback_launches(conn)
+        finally:
+            conn.close()
+        boot=_native_boot_id()
+        now=time.time()
+        candidate=self._rollback_child
+        if candidate is not None:
+            launch=launches.get(candidate.launch["grant_digest"])
+            if (not candidate.current() or launch!={**candidate.launch,"state":"CONSUMED"}
+                    or launch["boot_id"]!=boot or launch["invocation"]!=invocation):
+                self._stop_rollback_child()
+                return
+        else:
+            matches=[r for r in launches.values() if r["state"]=="PENDING"
+                and r["grant_digest"] not in self._rollback_seen
+                and r["invocation"]==invocation and r["boot_id"]==boot
+                and 0<=now-r["observed_at"]<5 and now<r["expires_at"]]
+            if len(matches)!=1:
+                return
+            launch=matches[0]
+        state_path=_client_state_path("/")
+        with ExitStack() as locks:
+            # Spawn requires exclusive existing lifecycle locks. A running
+            # candidate only observes a coherent read snapshot and unchanged
+            # files: the signed heartbeat itself owns the upgrade lock.
+            if candidate is None:
+                for name in ("client-software-upgrade.lock","client-synchronize.lock","client-runtime-apply.lock"):
+                    locks.enter_context(ExclusiveFileLock(state_path.with_name(name),timeout=0))
+            if any(os.path.lexists(state_path.with_name(name)) for name in ("apply-pending.json","enroll-pending.json")):
+                raise ValueError("rollback Agent transaction pending")
+            inputs=tuple(_rollback_native_file(path,secret=secret) for path,secret in (
+                (self.config,True),(state_path,True),(Path("/etc/frp/client-identity.key"),True),
+                (Path(self.binary),False)))
+            plane=ControlPlane("/",read_only=candidate is not None)
+            try:
+                if candidate is not None:
+                    plane.conn.execute("BEGIN")
+                    if agent_rollback_launches(plane.conn).get(launch["grant_digest"])!=launch:
+                        raise ValueError("rollback candidate authority changed")
+                    context=agent_rollback_launch_context(plane,launch,root="/")
+                    if (digest(context["wire"])!=candidate.wire_digest
+                            or _rollback_transport_identity(context["wire"])!=candidate.trust_identity
+                            or inputs!=candidate.input_identity
+                            or tuple(_rollback_native_file(path,secret=secret) for path,secret in (
+                                (self.config,True),(state_path,True),(Path("/etc/frp/client-identity.key"),True),
+                                (Path(self.binary),False)))!=inputs
+                            or not candidate.installed_process_current(inputs[-1])):
+                        raise ValueError("rollback candidate inputs changed")
+                    return
+                # Validate the trusted CA before consuming the grant. Re-read
+                # all inputs before spawning under the same owner locks.
+                context=agent_rollback_launch_context(plane,launch,root="/")
+                trust=_rollback_transport_identity(context["wire"])
+                if (context["proxy_name"] in self.children or self.config_hash!=digest(self.config.read_text())
+                        or not self.children or not all(c.ready and c.process.poll() is None for c in self.children.values())):
+                    raise ValueError("canonical Agent generation unavailable")
+                raw=subprocess.check_output(["/usr/bin/systemctl","show","drlink-client.service",
+                    "-p","MainPID","-p","InvocationID","-p","KillMode"],text=True,timeout=3)
+                unit=dict(line.split("=",1) for line in raw.splitlines() if "=" in line)
+                if (unit.get("MainPID")!=str(os.getpid()) or unit.get("InvocationID")!=invocation
+                        or unit.get("KillMode")!="control-group"):
+                    raise ValueError("rollback candidate requires exact installed supervisor unit")
+                self._rollback_seen.add(launch["grant_digest"])
+                consumed=consume_agent_rollback_launch(plane,launch,invocation=invocation,boot_id=boot,root="/")
+                if consumed!=context or tuple(_rollback_native_file(path,secret=secret) for path,secret in (
+                        (self.config,True),(state_path,True),(Path("/etc/frp/client-identity.key"),True),
+                        (Path(self.binary),False)))!=inputs or _rollback_transport_identity(context["wire"])!=trust:
+                    raise ValueError("rollback inputs changed before spawn")
+                candidate=OneShotRollbackChild(launch,context,self.directory,self.binary)
+                candidate.input_identity=inputs
+                candidate.trust_identity=trust
+                self._rollback_child=candidate
+                try:
+                    if not candidate.installed_process_current(inputs[-1]):
+                        raise ValueError("rollback native child identity changed")
+                    self.selector.register(candidate.child.process.stdout,selectors.EVENT_READ,candidate)
+                except BaseException:
+                    self._stop_rollback_child()
+                    raise
+            finally:
+                if plane.conn.in_transaction:
+                    plane._rollback_open_transaction()
+                plane.close()
+
+    def _tick_rollback(self):
+        now=time.monotonic()
+        if self._rollback_child is not None and not self._rollback_child.current():
+            self._stop_rollback_child()
+        if now<self._rollback_next_check:
+            return
+        self._rollback_next_check=now+1
+        try:
+            self._rollback_authority()
+            if self._rollback_child is not None:
+                private_write(self.directory/"rollback-child.json",
+                    json.dumps(self._rollback_child.observation(),sort_keys=True,separators=(",",":")))
+        except Exception:
+            # Failure cannot affect siblings or authorize another launch.
+            self._stop_rollback_child()
+            LOG.debug("Port rollback candidate authority unavailable")
+
     def snapshot(self):
         return dict(pid=os.getpid(),start=process_start(os.getpid()),invocation=os.environ.get('INVOCATION_ID',''),config_hash=self.config_hash,updated=time.time(),children={name:dict(pid=c.process.pid,start=c.start,ready=bool(c.connected and c.ready and c.process.poll() is None)) for name,c in self.children.items()})
 
@@ -623,6 +905,7 @@ class Supervisor:
                 for name, t in list(self.retry_after.items()):
                     if t <= now:
                         self.retry_after[name] = now + self.HEARTBEAT
+        self._tick_rollback()
         snap = self._publish()
         return snap
 
@@ -644,6 +927,13 @@ class Supervisor:
             except BlockingIOError:
                 LOG.debug("FRP child readiness consumed without data")
                 continue
+            if isinstance(child,OneShotRollbackChild):
+                if data:
+                    child.consume(data)
+                else:
+                    child.failed=True
+                    self._unregister(key.fileobj)
+                continue
             if data:
                 child.consume(data)
             else:
@@ -654,6 +944,7 @@ class Supervisor:
                 self._reconcile_needed = True
 
     def close(self):
+        self._stop_rollback_child()
         for c in self.children.values():c.stop()
         self.children.clear();self.selector.close()
         self._watch.close()
@@ -680,6 +971,50 @@ class Supervisor:
                 self._wait()
         finally:
             self.close();(self.directory/'status.json').unlink(missing_ok=True)
+
+
+def read_installed_rollback_child_observation(invocation):
+    """No process start or permission change; reject stale/cold status."""
+    from drlink_mcp_tls import _native_boot_id
+    if os.geteuid()!=0 or not re.fullmatch(r"[0-9a-f]{32}",invocation):
+        return None
+    base=Path("/etc/frp/runtime-proxies")
+    path=base/"rollback-child.json"
+    try:
+        before=_rollback_native_file(path,secret=True)
+        if before[2]>8192:
+            return None
+        status=json.loads(path.read_text(encoding="utf-8"))
+        if (_rollback_native_file(path,secret=True)!=before or status["invocation"]!=invocation
+                or status["boot_id"]!=_native_boot_id() or status["local_ready"] is not True
+                or not 0<=time.time()-status["observed_at"]<3 or time.time()>=status["expires_at"]
+                or not re.fullmatch(r"[0-9a-f]{64}",status["grant_digest"])
+                or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}",status["run_id"])
+                or type(status["pid"]) is not int or status["pid"]<=1
+                or type(status["parent_pid"]) is not int or status["parent_pid"]<=1
+                or process_start(status["pid"])!=status["process_start"]
+                or process_start(status["parent_pid"])!=status["parent_start"]):
+            return None
+        proc=Path("/proc")/str(status["pid"])
+        binary=_rollback_native_file(Path("/usr/local/bin/frpc"))
+        exe=(proc/"exe").stat()
+        fields=(proc/"stat").read_text().rsplit(")",1)[1].split()
+        parent_args=(Path("/proc")/str(status["parent_pid"])/"cmdline").read_bytes().split(b"\0")
+        if ((exe.st_dev,exe.st_ino)!=binary[:2] or int(fields[1])!=status["parent_pid"] or fields[0]=="Z"
+                or b"/usr/local/lib/drlink/drlink_frpc_supervisor.py" not in parent_args):
+            return None
+        config=base/("rollback-"+status["grant_digest"])/(digest(status["proxy_name"])+".toml")
+        cfg_identity=_rollback_native_file(config,secret=True)
+        args=(proc/"cmdline").read_bytes().split(b"\0")
+        if (args!=[b"/usr/local/bin/frpc",b"-c",os.fsencode(config),b""]
+                or digest(config.read_text(encoding="utf-8"))!=status["configuration_digest"]
+                or _rollback_native_file(config,secret=True)!=cfg_identity
+                or process_start(status["pid"])!=status["process_start"]
+                or process_start(status["parent_pid"])!=status["parent_start"]):
+            return None
+        return status
+    except (ValueError,OSError,KeyError,TypeError,IndexError):
+        return None
 
 
 def live_status(config, invocation):

@@ -26,6 +26,173 @@ class Isolation(unittest.TestCase):
         self.s=Supervisor(self.config, self.root/'runtime', str(self.binary));self.addCleanup(self.s.close)
     def apply(self, text):
         self.config.write_text(text);self.s.reconcile()
+    def test_detached_rollback_child_is_one_shot_and_preserves_sibling(self):
+        from drlink_frpc_supervisor import OneShotRollbackChild
+        self.apply(HEADER+proxy("ordinary",6000))
+        sibling=self.s.children["ordinary"].process
+        launch={"grant_digest":"a"*64,"stage_digest":"b"*64,"boot_id":"fixture",
+            "invocation":"c"*32,"expires_at":time.time()+30}
+        context={"proxy_name":"candidate","wire":HEADER+proxy("candidate",6001)}
+        candidate=OneShotRollbackChild(launch,context,self.s.directory,str(self.binary))
+        self.s._rollback_child=candidate
+        self.s.selector.register(candidate.child.process.stdout,1,candidate)
+        proc=candidate.child.process
+        self.assertTrue(candidate.current())
+        proof=candidate.observation()
+        self.assertEqual(proof["pid"],proc.pid)
+        self.assertEqual(proof["activation"],"NOT_ACTIVE")
+        self.assertEqual(set(self.s.snapshot()["children"]),{"ordinary"})
+        with self.assertRaises(FileExistsError):
+            OneShotRollbackChild(launch,context,self.s.directory,str(self.binary))
+        candidate.consume(b"login to server success, get run id [fixture-run]\n[candidate] start proxy success\n")
+        self.assertTrue(candidate.observation()["local_ready"])
+        candidate.consume(b"session clo")
+        candidate.consume(b"sed\n")
+        self.assertFalse(candidate.current())
+        self.s._tick_rollback()
+        self.assertIsNotNone(proc.poll())
+        self.assertIsNone(self.s._rollback_child)
+        self.assertIsNone(sibling.poll())
+        self.assertEqual(set(self.s.children),{"ordinary"})
+
+    @unittest.skipUnless(sys.platform=="linux","native Linux FRP fixture")
+    def test_native_rollback_candidate_tls_registration_and_listener(self):
+        """Pinned stock FRP over loopback only: no installed units or real identities."""
+        import hashlib,platform,tarfile,socket,threading,subprocess,selectors,ipaddress
+        from datetime import datetime,timedelta,timezone
+        from http.server import BaseHTTPRequestHandler,HTTPServer
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes,serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.x509.oid import NameOID
+        from drlink_frpc_supervisor import OneShotRollbackChild,process_start
+        from frp_frontend import _main_frps_candidate_listener,_main_frps_registration_event
+        from types import SimpleNamespace
+        arch={"x86_64":"amd64","aarch64":"arm64"}.get(platform.machine())
+        if arch is None:
+            self.skipTest("no qualified native fixture for architecture")
+        package=Path(__file__).resolve().parents[1]/"third_party/frp/v0.71.0"
+        archive=package/("binaries/frp_0.71.0_linux_"+arch+".tar.gz")
+        qualification=json.loads((package/"QUALIFICATION.json").read_text())
+        expected=next(v["sha256"] for v in qualification["supported_platforms"] if v["filename"]==archive.name)
+        self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(),expected)
+        with tarfile.open(archive) as tar:
+            for name in ("frpc","frps"):
+                member=next(m for m in tar.getmembers() if m.name.endswith("/"+name) and m.isfile())
+                path=self.root/name
+                path.write_bytes(tar.extractfile(member).read())
+                path.chmod(0o700)
+        key=ec.generate_private_key(ec.SECP256R1())
+        name=x509.Name([x509.NameAttribute(NameOID.COMMON_NAME,"fixture")])
+        now=datetime.now(timezone.utc)
+        cert=x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key()).serial_number(
+            x509.random_serial_number()).not_valid_before(now-timedelta(days=1)).not_valid_after(now+timedelta(days=1)).add_extension(
+            x509.BasicConstraints(ca=True,path_length=None),critical=True).add_extension(
+            x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]),critical=False).sign(key,hashes.SHA256())
+        ca=self.root/"ca.pem";private=self.root/"key.pem"
+        ca.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+        private.write_bytes(key.private_bytes(serialization.Encoding.PEM,serialization.PrivateFormat.PKCS8,serialization.NoEncryption()))
+        private.chmod(0o600)
+        events=[]
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self,*args):
+                pass
+            def do_POST(self):
+                request=json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                events.append((request,self.headers.get("X-Frp-Reqid")))
+                body=json.dumps({"reject":request["op"]=="NewUserConn","unchange":True}).encode()
+                self.send_response(200);self.send_header("Content-Type","application/json")
+                self.send_header("Content-Length",str(len(body)));self.end_headers();self.wfile.write(body)
+        http=HTTPServer(("127.0.0.1",0),Handler)
+        thread=threading.Thread(target=http.serve_forever,daemon=True);thread.start()
+        def close_http():
+            http.shutdown();http.server_close();thread.join(timeout=3)
+        self.addCleanup(close_http)
+        def port():
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1",0))
+                return sock.getsockname()[1]
+        control=port();remote=port()
+        while remote==control:
+            remote=port()
+        cfg=self.root/"server.toml"
+        cfg.write_text('bindAddr = "127.0.0.1"\nbindPort = %d\nproxyBindAddr = "127.0.0.1"\n'
+            'auth.method = "token"\nauth.token = "fixture-only"\ntransport.tls.force = true\n'
+            'transport.tls.certFile = %s\ntransport.tls.keyFile = %s\n'
+            '[[httpPlugins]]\nname = "fixture"\naddr = "127.0.0.1:%d"\npath = "/callback"\n'
+            'ops = ["NewProxy", "CloseProxy", "NewUserConn"]\n'%
+            (control,json.dumps(str(ca)),json.dumps(str(private)),http.server_port))
+        server=subprocess.Popen([str(self.root/"frps"),"-c",str(cfg)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        def close_server():
+            if server.poll() is None:
+                server.terminate();server.wait(timeout=5)
+        self.addCleanup(close_server)
+        deadline=time.monotonic()+5
+        while time.monotonic()<deadline:
+            try:
+                with socket.create_connection(("127.0.0.1",control),timeout=.1):
+                    break
+            except OSError:
+                time.sleep(.05)
+        self.assertIsNone(server.poll())
+        candidate_name="fixture-rs-rb-"+("a"*26)
+        wire=('serverAddr = "127.0.0.1"\nserverPort = %d\nauth.method = "token"\nauth.token = "fixture-only"\n'
+            'transport.tls.enable = true\ntransport.tls.trustedCaFile = %s\n'
+            'metadatas.drlinkRollbackStage = "fixture-stage"\nmetadatas.drlinkRollbackExecution = "fixture-proof"\n'%
+            (control,json.dumps(str(ca))))+proxy(candidate_name,remote)
+        launch={"grant_digest":"e"*64,"stage_digest":"b"*64,"boot_id":"fixture","invocation":"c"*32,
+            "expires_at":time.time()+20}
+        child=OneShotRollbackChild(launch,{"proxy_name":candidate_name,"wire":wire},
+            self.s.directory,str(self.root/"frpc"))
+        self.s._rollback_child=child
+        self.s.selector.register(child.child.process.stdout,selectors.EVENT_READ,child)
+        deadline=time.monotonic()+8
+        while time.monotonic()<deadline and child.current() and not child.child.ready:
+            for key,_ in self.s.selector.select(.1):
+                if key.data is child:
+                    data=os.read(key.fileobj.fileno(),65536)
+                    if data:
+                        child.consume(data)
+                    else:
+                        child.failed=True
+        self.assertTrue(child.current())
+        self.assertTrue(child.child.ready)
+        self.assertTrue(child.observation()["local_ready"])
+        new=[(request,rid) for request,rid in events if request["op"]=="NewProxy"]
+        self.assertEqual(len(new),1)
+        content=new[0][0]["content"]
+        self.assertEqual(content["user"]["metas"],{"drlinkRollbackStage":"fixture-stage",
+            "drlinkRollbackExecution":"fixture-proof"})
+        event=_main_frps_registration_event("NewProxy",content,new[0][1])
+        self.assertEqual(event["name"],candidate_name)
+        self.assertEqual(event["port"],remote)
+        self.assertEqual(child.observation()["run_id"],event["run_id"])
+        start=process_start(server.pid)
+        identity=SimpleNamespace(pid=server.pid,current=lambda:server.poll() is None and process_start(server.pid)==start)
+        listener=_main_frps_candidate_listener(identity,remote,expected_uid=os.getuid())
+        self.assertGreater(listener["inode"],0)
+        self.s._stop_rollback_child()
+        deadline=time.monotonic()+5
+        while time.monotonic()<deadline and not any(r["op"]=="CloseProxy" for r,_ in events):
+            time.sleep(.05)
+        self.assertTrue(any(r["op"]=="CloseProxy" for r,_ in events))
+        with self.assertRaises(ValueError):
+            _main_frps_candidate_listener(identity,remote,expected_uid=os.getuid())
+
+    def test_detached_rollback_child_stops_at_monotonic_deadline(self):
+        from drlink_frpc_supervisor import OneShotRollbackChild
+        launch={"grant_digest":"d"*64,"stage_digest":"b"*64,"boot_id":"fixture",
+            "invocation":"c"*32,"expires_at":time.time()+30}
+        candidate=OneShotRollbackChild(launch,{"proxy_name":"candidate","wire":HEADER+proxy("candidate",6001)},
+            self.s.directory,str(self.binary))
+        self.s._rollback_child=candidate
+        self.s.selector.register(candidate.child.process.stdout,1,candidate)
+        proc=candidate.child.process
+        candidate.deadline=time.monotonic()-1
+        self.s._tick_rollback()
+        self.assertIsNotNone(proc.poll())
+        self.assertIsNone(self.s._rollback_child)
+
     def test_unrelated_create_disable_enable_delete_keeps_original_pid(self):
         base=HEADER+proxy('original',6000); self.apply(base)
         pid=self.s.children['original'].process.pid
