@@ -2197,7 +2197,7 @@ class HsiServiceHostnames(unittest.TestCase):
             for lid in list(supervisor._lanes):
                 supervisor.stop(lid)
 
-    def test_verified_public_web_lease_uses_existing_remote_policy(self):
+    def test_verified_public_web_lease_uses_existing_remote_policy(self,migration=False):
         import frp_mgmt_auth as mgmt
         import drlink_mgmt_sync as sync
         import drlink_runtime_policy as policy
@@ -2217,8 +2217,18 @@ class HsiServiceHostnames(unittest.TestCase):
         self.plane.set_rule_action("remote","allow-office","allow")
         self.plane.set_rule_enabled("remote","allow-office",True)
         v24.ensure_policy_mode(self.plane,"remote","whitelist",oneshot=True)
-        publication=self.plane.reserve_pending_web_publication(OWNER_A,"portal",
-            destination="this-host",service="web-origin",enabled=True)
+        if migration:
+            registry=Path(self.tmp,"var/lib/drlink/runtime/client-inventory.json")
+            registry.parent.mkdir(parents=True,exist_ok=True)
+            cfg["registry_file"]=str(registry)
+            Path(self.tmp,"etc/drlink/config.json").write_text(json.dumps(cfg))
+            sync.server_upsert_remote_service(self.plane,sync.MgmtAuthContext(OWNER_A,{},"fixture",1),
+                {"name":"portal","destination":"this-host","service":"web-origin",
+                 "enabled":True,"public_hostname":"old.web.example.com","runtime_verified":True})
+            publication=dict(self.plane.conn.execute("SELECT * FROM published_services WHERE name='portal'").fetchone())
+        else:
+            publication=self.plane.reserve_pending_web_publication(OWNER_A,"portal",
+                destination="this-host",service="web-origin",enabled=True)
         pem=ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(
             serialization.Encoding.PEM,serialization.PublicFormat.SubjectPublicKeyInfo).decode()
         identity={"mgmt_status":"enrolled","mgmt_alg":mgmt.MGMT_ALG,"mgmt_pubkey":pem,
@@ -2226,10 +2236,53 @@ class HsiServiceHostnames(unittest.TestCase):
                   "mgmt_enrolled_at":"fixture"}
         allocator=mock.Mock()
         allocator.registry_lock.side_effect=contextlib.nullcontext
-        allocator.load_registry.return_value={"clients":{OWNER_A:dict(identity)}}
-        auth=sync.MgmtAuthContext(OWNER_A,dict(identity),"fixture",1,allocator=allocator)
+        if migration:
+            state={"schema_version":2,"clients":{OWNER_A:{**identity,"services":{"rs-portal":{
+                "name":"portal","protocol":"tcp","local_ip":publication["target_host"],
+                "local_port":publication["target_port"],"remote_port":publication["public_port"],
+                "enabled":True,"v24_remote_service":True,"pool_class":"normal"}}},OWNER_B:{"services":{}}}}
+            registry.write_text(json.dumps(state))
+            snapshot=registry.read_bytes()
+            row_before=dict(publication)
+            review=frp_frontend.review_port_web_migration(self.plane,OWNER_A,"portal")
+            self.assertEqual(review["source"]["status"],"HEALTHY")
+            from drlink_control_cli import dispatch
+            import frp_ctl_grammar as grammar
+            cmd=["set","managed-host",OWNER_A,"remote-service","portal","migration","prepare",
+                 "migration-review",review["digest"],"origin-host","origin.example.com"]
+            self.assertEqual(grammar.match(cmd,"server")["action"],"control_plane")
+            with mock.patch("sys.stdin",io.StringIO("n\n")),contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(dispatch(cmd,plane=self.plane),1)
+            self.assertEqual(frp_frontend._port_web_migrations(self.plane),{})
+            with mock.patch("sys.stdin",io.StringIO("y\n")),contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(dispatch(cmd,plane=self.plane),0)
+            prepared=frp_frontend._port_web_migrations(self.plane)[publication["id"]]
+            self.assertEqual(prepared["origin"],{"origin_host":"origin.example.com"})
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(dispatch(["show","managed-host",OWNER_A,"remote-services","migration",
+                    "portal","prepared"],plane=self.plane),0)
+            self.assertEqual(json.loads(output.getvalue()),prepared)
+            self.assertEqual(prepared["state"],"PREPARED")
+            self.assertEqual(registry.read_bytes(),snapshot)
+            self.assertEqual(dict(self.plane.conn.execute("SELECT * FROM published_services WHERE id=?",
+                (publication["id"],)).fetchone()),row_before)
+            self.assertEqual(frp_frontend._port_web_migrations(self.plane),{publication["id"]:prepared})
+            with self.assertRaisesRegex(ControlPlaneError,"reserved"):
+                self.plane.reserve_pending_web_publication(OWNER_B,"collision",destination="this-host",
+                    service="http",enabled=True,hostname=review["candidate"]["hostname"])
+            allocator.load_registry.return_value=state
+            auth=sync.MgmtAuthContext(OWNER_A,state["clients"][OWNER_A],"fixture",1,allocator=allocator)
+        else:
+            allocator.load_registry.return_value={"clients":{OWNER_A:dict(identity)}}
+            auth=sync.MgmtAuthContext(OWNER_A,dict(identity),"fixture",1,allocator=allocator)
         verifier=sync.AllocatorMgmtVerifier(allocator)
         plan=frp_frontend.plan_pending_web_ingress(self.plane)
+        if migration:
+            self.assertEqual(len(plan["routes"]),1)
+            self.assertEqual(plan["routes"][0]["state"],"REVIEWED_INTENT",plan)
+            self.assertEqual(plan["routes"][0]["migration_digest"],prepared["digest"])
+            self.assertEqual(plan["routes"][0]["id"],publication["id"])
+            self.assertEqual(plan["routes"][0]["hostname"],review["candidate"]["hostname"])
         with mock.patch.object(frp_frontend,"_web_relay_port_unoccupied",return_value=True):
             lease,control=frp_frontend._allocate_web_relay_lease(self.plane,auth,plan,
                 private_ports=range(18000,18010),lease_seconds=900,shared_control=True)
@@ -2273,14 +2326,47 @@ class HsiServiceHostnames(unittest.TestCase):
             with mock.patch.object(policy,"generation_status",return_value={
                     "healthy":True,"generation":rev,"revision":rev,"mismatch":False}):
                 self.assertEqual(policy.authorize_remote(self.plane,proxy_name=proxy,
-                    source_ip="198.51.100.9")["decision"],"DENY")
+                    source_ip="198.51.100.9")["decision"],"ALLOW" if migration else "DENY")
             self.assertEqual(self.plane.current_revision(),rev)
-            self.assertFalse(policy.build_proxy_map(self.plane)[proxy]["enabled"])
+            self.assertEqual(policy.build_proxy_map(self.plane)[proxy]["enabled"],migration)
+            if migration:
+                self.assertNotIn(publication["public_port"],frp_frontend._web_relay_scope_ports(claimed["scope"]))
+                with self.assertRaisesRegex(ValueError,"retired and released"):
+                    frp_frontend.cancel_prepared_port_web_migration(self.plane,publication_id=publication["id"],digest=prepared["digest"])
+                state["clients"][OWNER_A]["services"]["rs-portal"]["local_port"]+=1
+                registry.write_text(json.dumps(state))
+                self.assertFalse(frp_frontend.web_relay_lease_current(self.plane,allocator,claimed))
+                self.assertEqual(decide(proof=claimed)["decision"],"DENY")
+                state["clients"][OWNER_A]["services"]["rs-portal"]["local_port"]-=1
+                registry.write_bytes(snapshot)
             self.plane.operate("fixture-retire","Retire exact test lease",
                 lambda:frp_frontend._web_relay_store_lease(self.plane,{**claimed,"phase":"RETIRING"}))
             self.assertEqual(decide(proof=claimed)["decision"],"DENY")
         row=self.plane.conn.execute("SELECT enabled,public_port FROM published_services WHERE id=?",(publication["id"],)).fetchone()
-        self.assertEqual(tuple(row),(0,None))
+        self.assertEqual(tuple(row),(1,publication["public_port"]) if migration else (0,None))
+        if migration:
+            self.plane.operate("fixture-absence","Simulate exact independent native lease absence",
+                lambda:self.plane.conn.execute("DELETE FROM system_meta WHERE key=?",
+                    (frp_frontend._WEB_RELAY_LEASE_PREFIX+claimed["lease_id"],)))
+            with self.assertRaisesRegex(ControlPlaneError,"preparation changed"):
+                frp_frontend.cancel_prepared_port_web_migration(self.plane,publication_id=publication["id"],digest="0"*64)
+            cmd=["set","managed-host",OWNER_A,"remote-service","portal","migration","cancel","migration-review",prepared["digest"]]
+            self.assertEqual(grammar.match(cmd,"server")["action"],"control_plane")
+            with mock.patch("sys.stdin",io.StringIO("n\n")),contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(dispatch(cmd,plane=self.plane),1)
+            self.assertEqual(frp_frontend._port_web_migrations(self.plane)[publication["id"]],prepared)
+            with mock.patch("sys.stdin",io.StringIO("y\n")),contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(dispatch(cmd,plane=self.plane),0)
+            self.assertEqual(json.loads(output.getvalue()[output.getvalue().index("{"):])["state"],"CANCELLED")
+            self.assertEqual(frp_frontend.plan_pending_web_ingress(self.plane)["routes"],[])
+            self.assertEqual(registry.read_bytes(),snapshot)
+            self.assertEqual(dict(self.plane.conn.execute("SELECT * FROM published_services WHERE id=?",
+                (publication["id"],)).fetchone()),row_before)
+            self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM port_reservations WHERE released=0 AND service_id=?",
+                (publication["id"],)).fetchone()[0],1)
+
+    def test_parallel_port_web_preparation_uses_exact_native_lease_and_preserves_legacy(self):
+        self.test_verified_public_web_lease_uses_existing_remote_policy(migration=True)
 
     def test_managed_relay_discovery_hint_is_owner_and_selection_scoped(self):
         import drlink_mgmt_sync as mgmt

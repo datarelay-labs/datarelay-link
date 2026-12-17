@@ -3672,12 +3672,14 @@ def server_report_agent_lifecycle(plane, auth: MgmtAuthContext, body: dict) -> d
     # The signed v3 review still checks exact selection, plan, identity,
     # retained lease, issuance fence and capacity before reservation.
     if state=="connected" and auth.client.get("mgmt_mac_key"):
-        from frp_frontend import _managed_relay_selected
+        from frp_frontend import _managed_relay_selected,_port_web_migrations
         from frp_server_config import load_config
         try:
             candidate=plane.conn.execute(
                 "SELECT 1 FROM published_services WHERE client_id=? AND released=0 "
                 "AND publication_mode='fqdn' LIMIT 1",(machine_id,)).fetchone()
+            if candidate is None:
+                candidate=any(m["review"]["owner_id"]==machine_id for m in _port_web_migrations(plane).values())
             if candidate and _managed_relay_selected(plane,load_config(
                     Path(plane.root or '/')/'etc/drlink/config.json')):
                 result["web_relay_review_v3"]=True

@@ -867,8 +867,13 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             )
         if len(rest) in (5,6) and rest[2:4]==["remote-services","migration"]:
             import json
-            from frp_frontend import review_port_web_migration
+            from frp_frontend import review_port_web_migration,_port_web_migrations
             owner=plane.require_client(rest[1])["id"]
+            if len(rest)==6 and rest[5]=="prepared":
+                record=next((m for m in _port_web_migrations(plane).values()
+                    if m["review"]["owner_id"]==owner and m["review"]["source"]["name"].casefold()==rest[4].casefold()),None)
+                sys.stdout.write(json.dumps(record or {"state":"NOT_PREPARED"},indent=2)+"\n")
+                return 0
             review=review_port_web_migration(plane,owner,rest[4],
                 hostname=rest[5] if len(rest)==6 else "auto")
             sys.stdout.write(json.dumps(review,indent=2)+"\n")
@@ -1596,6 +1601,43 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         if len(rest) < 4:
             raise ControlPlaneError("Usage: set managed-host <HOST> remote-service <NAME>")
         host, name = rest[1], rest[3]
+        if len(rest)>4 and rest[4]=="migration":
+            import json,re
+            from drlink_control_cli import _confirm_from_stdin
+            from frp_frontend import (review_port_web_migration,prepare_port_web_migration,
+                cancel_prepared_port_web_migration,_port_web_migrations)
+            from frp_hostname import WEB_ORIGIN_CLI_FIELDS
+            owner=plane.require_client(host)["id"]
+            fields=v24.parse_kv_tokens(rest[4:],allowed={"migration","migration-review","hostname",
+                "origin-host","origin-tls-name","origin-trust"},resource="Port migration",
+                allowed_hint="migration prepare|cancel migration-review <DIGEST> [hostname FQDN|auto] [origin-host ... origin-tls-name ... origin-trust ...]")
+            operation=fields.get("migration");digest=fields.get("migration-review")
+            if operation not in ("prepare","cancel") or not isinstance(digest,str) or not re.fullmatch(r"[0-9a-f]{64}",digest):
+                raise ControlPlaneError("Migration requires prepare|cancel and exact migration-review digest")
+            try:
+                if operation=="prepare":
+                    review=review_port_web_migration(plane,owner,name,hostname=fields.get("hostname","auto"))
+                    if review["digest"]!=digest:
+                        raise ControlPlaneError("Port to FQDN review is stale; no changes applied")
+                    origin={key:fields[cli] for key,cli in WEB_ORIGIN_CLI_FIELDS.items() if cli in fields}
+                    sys.stdout.write(json.dumps({"review":review,"origin_overrides":origin},indent=2)+"\n")
+                    if not _confirm_from_stdin("Prepare exact parallel FQDN while retaining the original Port? No cutover. [y/N]:"):
+                        return 1
+                    result=prepare_port_web_migration(plane,review,origin_fields=origin)
+                else:
+                    if set(fields)!={"migration","migration-review"}:
+                        raise ControlPlaneError("Cancel requires only the exact preparation digest")
+                    record=next((m for m in _port_web_migrations(plane).values()
+                        if m["review"]["owner_id"]==owner and m["review"]["source"]["name"].casefold()==name.casefold()),None)
+                    if record is None or record["digest"]!=digest:
+                        raise ControlPlaneError("Port migration preparation changed; review again")
+                    if not _confirm_from_stdin("Withdraw the prepared FQDN after verified private Relay retirement? Keep original Port. [y/N]:"):
+                        return 1
+                    result=cancel_prepared_port_web_migration(plane,publication_id=record["review"]["source"]["id"],digest=digest)
+            except (OSError,ValueError) as exc:
+                raise ControlPlaneError(str(exc)) from exc
+            sys.stdout.write(json.dumps(result,indent=2)+"\n")
+            return 0
         pending = v24.pending_web_managed_record(plane,plane.require_client(host)["id"],name)
         if len(rest) == 4:
             from drlink_v24_wizard import run_managed_remote_service_wizard

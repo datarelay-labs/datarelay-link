@@ -398,8 +398,17 @@ def authorize_remote(
                 "SELECT * FROM published_services WHERE id=? AND released=0",
                 (mapped["published_id"],)).fetchone()
             epoch=plane.conn.execute("SELECT epoch FROM server_epoch WHERE id=1").fetchone()
-            if (publication is None or publication["publication_mode"]!="fqdn"
-                    or publication["public_port"] is not None or epoch is None
+            # A parallel Port migration can enter only through the exact
+            # installed public lease proof, not through an ordinary callback
+            # or a qualification binding. The legacy policy lane is unchanged.
+            parallel=False
+            if publication is not None and publication["publication_mode"]=="port":
+                from frp_frontend import _port_web_migrations
+                parallel=(verified_public_relay_lease is not None
+                          and publication["id"] in _port_web_migrations(plane))
+            if (publication is None or (not parallel and (
+                    publication["publication_mode"]!="fqdn" or publication["public_port"] is not None))
+                    or epoch is None
                     or binding.get("server_epoch")!=epoch[0]
                     or binding.get("publication_id")!=mapped["published_id"]
                     or binding.get("generation")!=int(publication["row_version"])

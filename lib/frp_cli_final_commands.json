@@ -3465,7 +3465,9 @@
     "examples": [
       "set managed-host ubuntu-prod group edge",
       "set managed-host ubuntu-prod remote-service https",
-      "set managed-host ubuntu-prod remote-service portal service https publication fqdn enabled"
+      "set managed-host ubuntu-prod remote-service portal service https publication fqdn enabled",
+      "set managed-host <HOST> remote-service <NAME> migration prepare migration-review <DIGEST>",
+      "set managed-host <HOST> remote-service <NAME> migration cancel migration-review <PREPARATION-DIGEST>"
     ],
     "args": [
       {
@@ -3556,6 +3558,7 @@
       "show managed-host <HOST>",
       "show managed-host <HOST> remote-services",
       "show managed-host <HOST> remote-services migration <NAME> [FQDN|auto]",
+      "show managed-host <HOST> remote-services migration <NAME> prepared",
       "show managed-host <HOST> agent",
       "show managed-host <HOST> addresses"
     ],

@@ -822,6 +822,7 @@ def find(tokens, role=None, include_aliases=False):
                                  "publication": ["fqdn","port"], "application": ["http","https"],
                                  "public-scheme": ["http","https"], "tls": ["server","passthrough"],
                                  "origin-host":None,"origin-tls-name":None,"origin-trust":None,
+                                 "migration":["prepare","cancel"],"migration-review":None,
                                  "enabled": False, "disabled": False}
                     if setting else {}, destructive=True, risk="outage" if setting else "irreversible",
                     confirmation="none" if setting else "y_n",

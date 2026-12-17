@@ -383,7 +383,7 @@ def _web_ingress_name(value):
     return name
 
 
-def web_ingress_reserved_hosts(plane, *, config=None, include_legacy_routes=True):
+def web_ingress_reserved_hosts(plane, *, config=None, include_legacy_routes=True, exclude_migration=None, include_migrations=True):
     """Shared reservation/reconciliation authority inventory.
 
     Use the caller's existing database snapshot, and include every configured,
@@ -448,14 +448,17 @@ def web_ingress_reserved_hosts(plane, *, config=None, include_legacy_routes=True
             "SELECT public_hostname FROM published_services WHERE publication_mode='port' "
             "AND released=0 AND public_hostname IS NOT NULL"):
             add(row['public_hostname'])
+    if include_migrations:
+        reserved.update(m["review"]["candidate"]["hostname"] for sid,m in _port_web_migrations(plane).items()
+                        if sid!=exclude_migration)
     return reserved
 
 
-def choose_web_publication_hostname(plane,owner_id,name,*,config,hostname=None,existing=None):
+def choose_web_publication_hostname(plane,owner_id,name,*,config,hostname=None,existing=None,exclude_migration=None):
     """Canonical pending assignment. Migration preview must not exclude the old port row."""
     from frp_hostname import normalize_public_hostname
     from frp_server_config import publication_domain
-    reserved=web_ingress_reserved_hosts(plane,config=config)
+    reserved=web_ingress_reserved_hosts(plane,config=config,exclude_migration=exclude_migration)
     domain=publication_domain(config)
     def unavailable(candidate):
         return candidate in reserved or plane.conn.execute(
@@ -481,16 +484,24 @@ def choose_web_publication_hostname(plane,owner_id,name,*,config,hostname=None,e
     return candidate,"explicit"
 
 
-def review_port_web_migration(plane,owner_id,name,*,hostname="auto"):
-    """Non-mutating replacement review. Never retire or reassign the old port.
+def _port_web_migration_registry(plane,cfg):
+    root=Path(plane.root or "/").resolve()
+    registry=Path(cfg["registry_file"])
+    if not registry.is_absolute() or root!=Path("/") and root not in registry.resolve().parents:
+        raise ValueError("invalid authoritative registry path")
+    return registry
 
-    The same registry snapshot and SQLite read transaction bind the old
-    endpoint, exact selector and candidate hostname. No candidate reservation
-    or policy mutation is implied by the review digest.
-    """
-    from frp_control_locks import ExclusiveFileLock,registry_lock_path,LockTimeout,acquire_lifecycle_lock
+
+def _read_port_web_migration_registry(path):
+    state=json.loads(path.read_text(encoding="utf-8"),object_pairs_hook=_unique_json)
+    if not isinstance(state,dict) or state.get("schema_version")!=2 or not isinstance(state.get("clients"),dict):
+        raise ValueError("invalid authoritative registry inventory")
+    return state
+
+
+def _review_port_web_migration_locked(plane,owner_id,name,*,hostname,cfg,state,exclude_migration=None):
+    """One owned SQLite snapshot and caller-observed exact registry."""
     from frp_server_config import load_config
-    from drlink_control_db import ControlPlaneError
     from drlink_mgmt_sync import (_require_managed_host,pending_web_service_review,
         pending_web_destination_review,conflicting_remote_service_binding)
     from drlink_upgrade_reconcile import resolve_authoritative_remote_target
@@ -499,137 +510,144 @@ def review_port_web_migration(plane,owner_id,name,*,hostname="auto"):
     from drlink_mcp_tls import select_remote_service_certificate,McpTlsError
     from frp_infrastructure_ports import (web_relay_port_pool,coerce_port,protected_listen_ports,
         is_tcp_relay_port)
+    if not plane.conn.in_transaction:
+        raise ValueError("migration requires owned policy snapshot")
     root=Path(plane.root or "/").resolve()
     config_path=root/"etc/drlink/config.json"
+    owner=_require_managed_host(plane,owner_id)
+    row=plane.conn.execute(
+        "SELECT p.*,m.destination_name,m.destination_client_id,m.service_object_id,m.pool_class,"
+        "m.pending_allocation,m.delete_pending,m.runtime_verified,m.status AS runtime_status,"
+        "o.name AS object_name FROM published_services p JOIN remote_service_meta m ON m.service_id=p.id "
+        "JOIN service_objects o ON o.id=m.service_object_id "
+        "WHERE p.client_id=? AND p.name=? COLLATE NOCASE AND p.released=0",
+        (owner_id,name)).fetchone()
+    if row is None or row["publication_mode"]!="port" or row["public_port"] is None:
+        raise ValueError("existing Port Remote Service required")
+    if row["pending_allocation"] or row["delete_pending"] or row["pool_class"]!="normal":
+        raise ValueError("Port service is pending, deleting or Fixed TCP")
+    if plane.conn.execute("SELECT 1 FROM managed_remote_service_requests WHERE client_id=? "
+            "AND name=? COLLATE NOCASE AND status='PENDING'",(owner_id,row["name"])).fetchone():
+        raise ValueError("pending managed request conflicts with migration")
+    port=row["public_port"]
+    # A matching SQL/registry row is not authority to replace a
+    # listener that now collides with the configured infrastructure.
+    protected=protected_listen_ports(cfg)
+    for key in ("allocator_public_port","frp_control_public_port"):
+        endpoint_port=coerce_port(cfg.get(key))
+        if endpoint_port is not None:
+            protected.add(endpoint_port)
+    if port in protected or is_tcp_relay_port(port,cfg):
+        raise ValueError("existing Port service conflicts with infrastructure or Fixed TCP pool")
+    claim=plane.conn.execute("SELECT client_id,service_id,service_name FROM port_reservations "
+        "WHERE public_port=? AND released=0",(port,)).fetchall()
+    if len(claim)!=1 or (claim[0]["client_id"],claim[0]["service_id"],
+            str(claim[0]["service_name"]).casefold())!=(owner_id,row["id"],row["name"].casefold()):
+        raise ValueError("exact existing port reservation unavailable")
+    proxy_id=remote_service_proxy_id(row["name"])
+    matches=[]
+    for client_id,client in state["clients"].items():
+        if not isinstance(client,dict) or not isinstance(client.get("services"),dict):
+            raise ValueError("invalid registry service inventory")
+        for sid,service in client["services"].items():
+            if not isinstance(service,dict):
+                raise ValueError("invalid registry service record")
+            if coerce_port(service.get("remote_port"))==port:
+                matches.append((client_id,sid,service))
+    if len(matches)!=1 or matches[0][:2]!=(owner_id,proxy_id):
+        raise ValueError("exact existing registry ownership unavailable")
+    legacy=matches[0][2]
+    expected={"name":row["name"],"protocol":"tcp","local_ip":row["target_host"],
+        "local_port":row["target_port"],"remote_port":port,"enabled":bool(row["enabled"]),
+        "v24_remote_service":True,"pool_class":"normal"}
+    if any(legacy.get(k)!=v for k,v in expected.items()) or type(legacy.get("enabled")) is not bool:
+        raise ValueError("existing registry endpoint differs from publication")
+    target=resolve_authoritative_remote_target(plane,destination=row["destination_name"],
+        owner_client_id=owner_id,service_name=row["object_name"])
+    service=target["service_object"]
+    if (service["type"]!="tcp" or service["application"] not in ("http","https")
+            or (target["target_host"],target["target_port"],target["target_mode"],
+                target.get("destination_client_id"),service["id"])!=(
+                row["target_host"],row["target_port"],row["target_mode"],
+                row["destination_client_id"],row["service_object_id"])):
+        raise ValueError("explicit HTTP/HTTPS object and unchanged effective target required")
+    duplicate=conflicting_remote_service_binding(plane,owner_id=owner_id,name=row["name"],
+        destination=row["destination_name"],service=row["object_name"],
+        service_object_id=service["id"],target=target)
+    if duplicate:
+        raise ValueError("duplicate effective binding: "+duplicate)
+    proxy=expected_proxy_name(owner["hostname"] or "",owner_id,proxy_id)
+    mapped=build_proxy_map(plane).get(proxy)
+    if not mapped or mapped["published_id"]!=row["id"] or mapped["client_id"]!=owner_id:
+        raise ValueError("canonical policy proxy ownership unavailable")
+    def frontend_authority():
+        return {"frontend":existing_web_frontend_review(plane,cfg,reserved_ports=(port,)),
+                "reserved_hosts":sorted(web_ingress_reserved_hosts(plane,config=cfg,exclude_migration=exclude_migration))}
+    prior_frontend=frontend_authority()
+    assigned,host_intent=choose_web_publication_hostname(plane,owner_id,row["name"],
+        config=cfg,hostname=hostname,exclude_migration=exclude_migration)
+    app=service["application"]
+    blockers=[]
+    try:
+        if relay_installed_http_port(cfg)!=80:
+            blockers.append("PUBLIC_INGRESS_NOT_SELECTED")
+        if not web_relay_port_pool(cfg):
+            blockers.append("PRIVATE_RELAY_POOL_NOT_CONFIGURED")
+    except ValueError:
+        blockers.append("INVALID_INGRESS_TOPOLOGY")
+    cert=None
+    if app=="https":
+        try:
+            cert=select_remote_service_certificate(root,assigned)
+        except McpTlsError:
+            blockers.append("CERTIFICATE_SCOPE_INVALID")
+        if cert is None:
+            blockers.append("CERTIFICATE_REQUIRED")
+    epoch=plane.conn.execute("SELECT epoch FROM server_epoch WHERE id=1").fetchone()
+    if not epoch or not epoch[0]:
+        raise ValueError("Server epoch unavailable")
+    review={"schema_version":1,"state":"REVIEW_ONLY","activation":"NOT_ACTIVE",
+        "server_epoch":epoch[0],"revision":plane.current_revision(),
+        "config_digest":_web_ingress_digest(cfg),
+        "frontend_digest":_web_ingress_digest(prior_frontend),"owner_id":owner_id,
+        "source":{"id":row["id"],"generation":row["row_version"],"name":row["name"],
+            "port":port,"hostname":row["public_hostname"],"enabled":bool(row["enabled"]),
+            "runtime_verified":bool(row["runtime_verified"]),"status":row["runtime_status"],
+            "proxy_name":proxy,"registry_digest":_web_ingress_digest(expected)},
+        "candidate":{"hostname":assigned,"hostname_intent":host_intent,
+            "application":app,"public_scheme":app,"tls_mode":"server" if app=="https" else None,
+            "desired_enabled":bool(row["enabled"]),"public_port":None,
+            "origin_host":assigned,"origin_tls_name":assigned if app=="https" else None,
+            "origin_trust":"CANDIDATE_MATERIAL_REQUIRED" if app=="https" else "NOT_REQUIRED",
+            "certificate":None if cert is None else {k:cert[k] for k in
+                ("scope_id","revision","fingerprint_sha256","chain_sha256","not_after")}},
+        "selector":{"service":pending_web_service_review(service),
+            "destination":pending_web_destination_review(plane,owner_id,row["destination_name"],resolved=target)},
+        "blockers":blockers+["REPLACEMENT_RUNTIME_AND_CUTOVER_NOT_QUALIFIED"]}
+    if load_config(config_path)!=cfg or frontend_authority()!=prior_frontend:
+        raise ValueError("Server configuration or frontend authority changed during migration review")
+    review["digest"]=_web_ingress_digest(review)
+    return review
+
+
+def review_port_web_migration(plane,owner_id,name,*,hostname="auto"):
+    """Read-only exact replacement review, never reserves or retires a port."""
+    from frp_control_locks import ExclusiveFileLock,registry_lock_path,LockTimeout,acquire_lifecycle_lock
+    from frp_server_config import load_config
+    from drlink_control_db import ControlPlaneError
+    root=Path(plane.root or "/").resolve()
     try:
         if plane.conn.in_transaction:
             raise ValueError("migration review requires an independent snapshot")
-        cfg=load_config(config_path)
-        registry=Path(cfg["registry_file"])
-        if not registry.is_absolute() or root!=Path("/") and root not in registry.resolve().parents:
-            raise ValueError("invalid authoritative registry path")
-        with acquire_lifecycle_lock(root), ExclusiveFileLock(registry_lock_path(root,registry)):
-            if load_config(config_path)!=cfg:
+        cfg=load_config(root/"etc/drlink/config.json")
+        registry=_port_web_migration_registry(plane,cfg)
+        with acquire_lifecycle_lock(root),ExclusiveFileLock(registry_lock_path(root,registry)):
+            if load_config(root/"etc/drlink/config.json")!=cfg:
                 raise ValueError("Server configuration changed during migration review")
-            state=json.loads(registry.read_text(encoding="utf-8"),object_pairs_hook=_unique_json)
-            if not isinstance(state,dict) or state.get("schema_version")!=2 or not isinstance(state.get("clients"),dict):
-                raise ValueError("invalid authoritative registry inventory")
+            state=_read_port_web_migration_registry(registry)
             plane.conn.execute("BEGIN")
             try:
-                owner=_require_managed_host(plane,owner_id)
-                row=plane.conn.execute(
-                    "SELECT p.*,m.destination_name,m.destination_client_id,m.service_object_id,m.pool_class,"
-                    "m.pending_allocation,m.delete_pending,m.runtime_verified,m.status AS runtime_status,"
-                    "o.name AS object_name FROM published_services p JOIN remote_service_meta m ON m.service_id=p.id "
-                    "JOIN service_objects o ON o.id=m.service_object_id "
-                    "WHERE p.client_id=? AND p.name=? COLLATE NOCASE AND p.released=0",
-                    (owner_id,name)).fetchone()
-                if row is None or row["publication_mode"]!="port" or row["public_port"] is None:
-                    raise ValueError("existing Port Remote Service required")
-                if row["pending_allocation"] or row["delete_pending"] or row["pool_class"]!="normal":
-                    raise ValueError("Port service is pending, deleting or Fixed TCP")
-                if plane.conn.execute("SELECT 1 FROM managed_remote_service_requests WHERE client_id=? "
-                        "AND name=? COLLATE NOCASE AND status='PENDING'",(owner_id,row["name"])).fetchone():
-                    raise ValueError("pending managed request conflicts with migration")
-                port=row["public_port"]
-                # A matching SQL/registry row is not authority to replace a
-                # listener that now collides with the configured infrastructure.
-                protected=protected_listen_ports(cfg)
-                for key in ("allocator_public_port","frp_control_public_port"):
-                    endpoint_port=coerce_port(cfg.get(key))
-                    if endpoint_port is not None:
-                        protected.add(endpoint_port)
-                if port in protected or is_tcp_relay_port(port,cfg):
-                    raise ValueError("existing Port service conflicts with infrastructure or Fixed TCP pool")
-                claim=plane.conn.execute("SELECT client_id,service_id,service_name FROM port_reservations "
-                    "WHERE public_port=? AND released=0",(port,)).fetchall()
-                if len(claim)!=1 or (claim[0]["client_id"],claim[0]["service_id"],
-                        str(claim[0]["service_name"]).casefold())!=(owner_id,row["id"],row["name"].casefold()):
-                    raise ValueError("exact existing port reservation unavailable")
-                proxy_id=remote_service_proxy_id(row["name"])
-                matches=[]
-                for client_id,client in state["clients"].items():
-                    if not isinstance(client,dict) or not isinstance(client.get("services"),dict):
-                        raise ValueError("invalid registry service inventory")
-                    for sid,service in client["services"].items():
-                        if not isinstance(service,dict):
-                            raise ValueError("invalid registry service record")
-                        if coerce_port(service.get("remote_port"))==port:
-                            matches.append((client_id,sid,service))
-                if len(matches)!=1 or matches[0][:2]!=(owner_id,proxy_id):
-                    raise ValueError("exact existing registry ownership unavailable")
-                legacy=matches[0][2]
-                expected={"name":row["name"],"protocol":"tcp","local_ip":row["target_host"],
-                    "local_port":row["target_port"],"remote_port":port,"enabled":bool(row["enabled"]),
-                    "v24_remote_service":True,"pool_class":"normal"}
-                if any(legacy.get(k)!=v for k,v in expected.items()) or type(legacy.get("enabled")) is not bool:
-                    raise ValueError("existing registry endpoint differs from publication")
-                target=resolve_authoritative_remote_target(plane,destination=row["destination_name"],
-                    owner_client_id=owner_id,service_name=row["object_name"])
-                service=target["service_object"]
-                if (service["type"]!="tcp" or service["application"] not in ("http","https")
-                        or (target["target_host"],target["target_port"],target["target_mode"],
-                            target.get("destination_client_id"),service["id"])!=(
-                            row["target_host"],row["target_port"],row["target_mode"],
-                            row["destination_client_id"],row["service_object_id"])):
-                    raise ValueError("explicit HTTP/HTTPS object and unchanged effective target required")
-                duplicate=conflicting_remote_service_binding(plane,owner_id=owner_id,name=row["name"],
-                    destination=row["destination_name"],service=row["object_name"],
-                    service_object_id=service["id"],target=target)
-                if duplicate:
-                    raise ValueError("duplicate effective binding: "+duplicate)
-                proxy=expected_proxy_name(owner["hostname"] or "",owner_id,proxy_id)
-                mapped=build_proxy_map(plane).get(proxy)
-                if not mapped or mapped["published_id"]!=row["id"] or mapped["client_id"]!=owner_id:
-                    raise ValueError("canonical policy proxy ownership unavailable")
-                def frontend_authority():
-                    return {"frontend":existing_web_frontend_review(plane,cfg,reserved_ports=(port,)),
-                            "reserved_hosts":sorted(web_ingress_reserved_hosts(plane,config=cfg))}
-                prior_frontend=frontend_authority()
-                assigned,host_intent=choose_web_publication_hostname(plane,owner_id,row["name"],
-                    config=cfg,hostname=hostname)
-                app=service["application"]
-                blockers=[]
-                try:
-                    if relay_installed_http_port(cfg)!=80:
-                        blockers.append("PUBLIC_INGRESS_NOT_SELECTED")
-                    if not web_relay_port_pool(cfg):
-                        blockers.append("PRIVATE_RELAY_POOL_NOT_CONFIGURED")
-                except ValueError:
-                    blockers.append("INVALID_INGRESS_TOPOLOGY")
-                cert=None
-                if app=="https":
-                    try:
-                        cert=select_remote_service_certificate(root,assigned)
-                    except McpTlsError:
-                        blockers.append("CERTIFICATE_SCOPE_INVALID")
-                    if cert is None:
-                        blockers.append("CERTIFICATE_REQUIRED")
-                epoch=plane.conn.execute("SELECT epoch FROM server_epoch WHERE id=1").fetchone()
-                if not epoch or not epoch[0]:
-                    raise ValueError("Server epoch unavailable")
-                review={"schema_version":1,"state":"REVIEW_ONLY","activation":"NOT_ACTIVE",
-                    "server_epoch":epoch[0],"revision":plane.current_revision(),
-                    "config_digest":_web_ingress_digest(cfg),
-                    "frontend_digest":_web_ingress_digest(prior_frontend),"owner_id":owner_id,
-                    "source":{"id":row["id"],"generation":row["row_version"],"name":row["name"],
-                        "port":port,"hostname":row["public_hostname"],"enabled":bool(row["enabled"]),
-                        "runtime_verified":bool(row["runtime_verified"]),"status":row["runtime_status"],
-                        "proxy_name":proxy,"registry_digest":_web_ingress_digest(expected)},
-                    "candidate":{"hostname":assigned,"hostname_intent":host_intent,
-                        "application":app,"public_scheme":app,"tls_mode":"server" if app=="https" else None,
-                        "desired_enabled":bool(row["enabled"]),"public_port":None,
-                        "origin_host":assigned,"origin_tls_name":assigned if app=="https" else None,
-                        "origin_trust":"CANDIDATE_MATERIAL_REQUIRED" if app=="https" else "NOT_REQUIRED",
-                        "certificate":None if cert is None else {k:cert[k] for k in
-                            ("scope_id","revision","fingerprint_sha256","chain_sha256","not_after")}},
-                    "selector":{"service":pending_web_service_review(service),
-                        "destination":pending_web_destination_review(plane,owner_id,row["destination_name"],resolved=target)},
-                    "blockers":blockers+["REPLACEMENT_RUNTIME_AND_CUTOVER_NOT_QUALIFIED"]}
-                if load_config(config_path)!=cfg or frontend_authority()!=prior_frontend:
-                    raise ValueError("Server configuration or frontend authority changed during migration review")
-                review["digest"]=_web_ingress_digest(review)
-                return review
+                return _review_port_web_migration_locked(plane,owner_id,name,hostname=hostname,cfg=cfg,state=state)
             finally:
                 plane._rollback_open_transaction()
     except (OSError,ValueError,TypeError,KeyError,LockTimeout) as exc:
@@ -646,6 +664,128 @@ def assert_port_web_migration_review_current(plane,review):
     if current!=review:
         raise ValueError("Port to FQDN review is stale")
     return current
+
+
+_PORT_WEB_MIGRATION_PREFIX="port_web_migration:"
+
+
+def _port_web_migrations(plane):
+    """Durable, non-secret source-linked preparations; reject ambiguous records."""
+    result={}
+    names=set()
+    for row in plane.conn.execute("SELECT key,value FROM system_meta WHERE key GLOB ?",
+                                  (_PORT_WEB_MIGRATION_PREFIX+"*",)):
+        record=json.loads(row["value"],object_pairs_hook=_unique_json)
+        if (not isinstance(record,dict) or set(record)!={"schema_version","state","review","origin","digest"}
+                or type(record["schema_version"]) is not int or record["schema_version"]!=1
+                or record["state"]!="PREPARED"
+                or record["digest"]!=_web_ingress_digest({k:v for k,v in record.items() if k!="digest"})):
+            raise ValueError("invalid Port migration preparation")
+        review=record["review"]
+        if (not isinstance(review,dict) or review.get("state")!="REVIEW_ONLY"
+                or review.get("activation")!="NOT_ACTIVE"
+                or review.get("digest")!=_web_ingress_digest({k:v for k,v in review.items() if k!="digest"})):
+            raise ValueError("invalid prepared Port migration review")
+        sid=review["source"]["id"]
+        name=_web_ingress_name(review["candidate"]["hostname"])
+        if row["key"]!=_PORT_WEB_MIGRATION_PREFIX+sid or sid in result or name in names:
+            raise ValueError("ambiguous prepared Port migration identity")
+        names.add(name);result[sid]=record
+    return result
+
+
+def _current_prepared_port_web_migration(plane,record,*,cfg,state):
+    """Re-observe exact source and candidate without extending authority."""
+    review=record["review"]
+    source=review["source"]
+    candidate=review["candidate"]
+    current=_review_port_web_migration_locked(plane,review["owner_id"],source["name"],
+        hostname="auto" if candidate["hostname_intent"]=="auto" else candidate["hostname"],
+        cfg=cfg,state=state,exclude_migration=source["id"])
+    # The preparation itself advances policy revision; all authority-bearing
+    # source, dependency, frontend, registry and candidate fields stay exact.
+    if {k:v for k,v in current.items() if k not in ("revision","digest")}!={
+            k:v for k,v in review.items() if k not in ("revision","digest")}:
+        raise ValueError("prepared Port migration authority changed")
+    from frp_hostname import normalize_web_origin_fields
+    origin=record["origin"]
+    if normalize_web_origin_fields(origin,application=candidate["application"],tls_mode=candidate["tls_mode"])!=origin:
+        raise ValueError("prepared Port migration origin changed")
+    if candidate["application"]=="https":
+        import drlink_mcp_tls as tls
+        if not origin.get("origin_trust_ref"):
+            raise ValueError("prepared HTTPS migration requires named Server origin trust")
+        tls._read_reviewed_origin_trust(plane.root,origin["origin_trust_ref"])
+    return current
+
+
+def prepare_port_web_migration(plane,review,*,origin_fields=None):
+    """Reserve exact successor FQDN without replacing the original Port row.
+
+    Explicit operator preparation, not cutover. The existing native Lease
+    lifecycle may provision a separate child only after exact current review.
+    No existing Web lease may be invalidated implicitly by this operation.
+    """
+    from frp_control_locks import ExclusiveFileLock,registry_lock_path,acquire_lifecycle_lock
+    from frp_server_config import load_config
+    from frp_hostname import normalize_web_origin_fields
+    from drlink_control_db import ControlPlaneError
+    root=Path(plane.root or "/").resolve()
+    cfg=load_config(root/"etc/drlink/config.json")
+    registry=_port_web_migration_registry(plane,cfg)
+    if plane.conn.in_transaction:
+        raise ValueError("migration preparation requires independent transaction")
+    with acquire_lifecycle_lock(root),ExclusiveFileLock(registry_lock_path(root,registry)):
+        assert_web_relay_quiescent(root)
+        state=_read_port_web_migration_registry(registry)
+        def writer():
+            if _port_web_migrations(plane):
+                raise ControlPlaneError("Resolve the retained Port migration before preparing another")
+            source=review["source"];candidate=review["candidate"]
+            current=_review_port_web_migration_locked(plane,review["owner_id"],source["name"],
+                hostname="auto" if candidate["hostname_intent"]=="auto" else candidate["hostname"],
+                cfg=cfg,state=state)
+            if current!=review:
+                raise ControlPlaneError("Port to FQDN review is stale; no changes applied")
+            if (review["blockers"]!=["REPLACEMENT_RUNTIME_AND_CUTOVER_NOT_QUALIFIED"]
+                    or not source["enabled"] or not source["runtime_verified"] or source["status"]!="HEALTHY"):
+                raise ControlPlaneError("Verified serving Port and eligible FQDN are required")
+            origin=normalize_web_origin_fields(origin_fields or {},application=candidate["application"],
+                                               tls_mode=candidate["tls_mode"])
+            record={"schema_version":1,"state":"PREPARED","review":review,"origin":origin}
+            record["digest"]=_web_ingress_digest(record)
+            _current_prepared_port_web_migration(plane,record,cfg=cfg,state=state)
+            if _read_port_web_migration_registry(registry)!=state:
+                raise ControlPlaneError("Port registry changed during preparation")
+            plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?)",
+                (_PORT_WEB_MIGRATION_PREFIX+source["id"],json.dumps(record,sort_keys=True,separators=(",",":"))))
+            return {"entity":{"type":"published-service","id":source["id"],"name":source["name"]},
+                    "operation":"prepare-port-web-migration","after":"Reserved reviewed FQDN; retained Port unchanged",
+                    "migration":record}
+        return plane._mutate("prepare Port to FQDN migration","Prepare exact parallel replacement",writer)["migration"]
+
+
+def cancel_prepared_port_web_migration(plane,*,publication_id,digest):
+    """Withdraw a preparation only after every private runtime is absent."""
+    from frp_control_locks import ExclusiveFileLock,registry_lock_path,acquire_lifecycle_lock
+    from frp_server_config import load_config
+    from drlink_control_db import ControlPlaneError
+    root=Path(plane.root or "/").resolve()
+    cfg=load_config(root/"etc/drlink/config.json")
+    registry=_port_web_migration_registry(plane,cfg)
+    if plane.conn.in_transaction:
+        raise ValueError("migration cancellation requires independent transaction")
+    with acquire_lifecycle_lock(root),ExclusiveFileLock(registry_lock_path(root,registry)):
+        assert_web_relay_quiescent(root)
+        def writer():
+            record=_port_web_migrations(plane).get(publication_id)
+            if record is None or record["digest"]!=digest:
+                raise ControlPlaneError("Port migration preparation changed; review again")
+            plane.conn.execute("DELETE FROM system_meta WHERE key=?",(_PORT_WEB_MIGRATION_PREFIX+publication_id,))
+            return {"entity":{"type":"published-service","id":publication_id},
+                    "operation":"cancel-port-web-migration","after":"Withdrew unexposed FQDN; retained Port unchanged",
+                    "state":"CANCELLED","activation":"NOT_ACTIVE"}
+        return plane._mutate("cancel Port to FQDN migration","Withdraw exact retired preparation",writer)
 
 
 _UNREAD_WEB_INGRESS_CERTS = object()
@@ -672,7 +812,9 @@ def plan_pending_web_ingress(plane, *, records=_UNREAD_WEB_INGRESS_CERTS):
         epoch = epoch_row[0]
         revision = plane.current_revision()
         cfg = server_config.load_config(Path(plane.root or '/') / 'etc/drlink/config.json')
-        reserved = web_ingress_reserved_hosts(plane,config=cfg)
+        migrations = _port_web_migrations(plane)
+        reserved = web_ingress_reserved_hosts(plane,config=cfg,include_migrations=False)
+        migration_hosts = {m["review"]["candidate"]["hostname"]:sid for sid,m in migrations.items()}
         proxies = policy.build_proxy_map(plane)
         topology = {'deployment_mode': normalize_deployment_mode(cfg.get('deployment_mode')),
                     'reserved_authorities': sorted(reserved),
@@ -689,31 +831,53 @@ def plan_pending_web_ingress(plane, *, records=_UNREAD_WEB_INGRESS_CERTS):
                 records = None
         routes = []
         seen = set()
+        observed_migrations=set()
         for row in plane.conn.execute(
                 "SELECT p.*,m.destination_name,m.destination_client_id,m.service_object_id,"
                 "m.pending_allocation,m.delete_pending,m.runtime_verified,o.name AS service_name "
                 "FROM published_services p LEFT JOIN remote_service_meta m ON m.service_id=p.id "
                 "LEFT JOIN service_objects o ON o.id=m.service_object_id "
-                "WHERE p.publication_mode='fqdn' AND p.released=0 ORDER BY p.id"):
+                "WHERE p.released=0 AND (p.publication_mode='fqdn' OR "
+                "EXISTS (SELECT 1 FROM system_meta k WHERE k.key=?||p.id)) ORDER BY p.id",
+                (_PORT_WEB_MIGRATION_PREFIX,)):
+            migration=migrations.get(row['id'])
+            assigned=(migration['review']['candidate']['hostname'] if migration else row['public_hostname'])
             route = {'id':row['id'], 'generation':int(row['row_version']), 'owner_id':row['client_id'],
-                     'name':row['name'], 'hostname':row['public_hostname'], 'state':'PENDING_INGRESS',
+                     'name':row['name'], 'hostname':assigned, 'state':'PENDING_INGRESS',
                      'activation':'NOT_ACTIVE', 'blockers':[]}
             routes.append(route)
+            if migration:
+                observed_migrations.add(row['id'])
+                route['migration_digest']=migration['digest']
             try:
-                host = _web_ingress_name(row['public_hostname'])
-                if host in reserved or host in seen:
+                host = _web_ingress_name(assigned)
+                if (host in reserved or host in seen
+                        or host in migration_hosts and migration_hosts[host]!=row['id']):
                     raise ValueError('hostname conflicts with another or reserved authority')
                 seen.add(host)
-                if row['public_port'] is not None or row['enabled'] or row['runtime_verified']:
-                    raise ValueError('pending publication has unexpected runtime exposure')
-                if plane.conn.execute(
-                        "SELECT 1 FROM port_reservations WHERE released=0 AND "
-                        "(service_id=? OR (client_id=? AND service_name=? COLLATE NOCASE))",
-                        (row['id'],row['client_id'],row['name'])).fetchone():
-                    raise ValueError('pending publication has existing public port reservation')
-                if row['delete_pending'] or not row['pending_allocation'] or not row['service_name']:
-                    raise ValueError('pending publication metadata is incomplete')
-                intent = json.loads(row['publication_intent_json'])
+                if migration:
+                    # Never relax the ordinary pending-FQDN invariant. A
+                    # parallel route is a distinct, explicit reviewed intent
+                    # on the same source ID with independent private ports.
+                    registry=_port_web_migration_registry(plane,cfg)
+                    state=_read_port_web_migration_registry(registry)
+                    _current_prepared_port_web_migration(plane,migration,cfg=cfg,state=state)
+                    if _read_port_web_migration_registry(registry)!=state:
+                        raise ValueError('Port registry changed during replacement review')
+                    candidate=migration['review']['candidate']
+                    intent={k:candidate[k] for k in ('application','public_scheme','tls_mode','hostname_intent','desired_enabled')}
+                    intent.update(migration['origin'])
+                else:
+                    if row['public_port'] is not None or row['enabled'] or row['runtime_verified']:
+                        raise ValueError('pending publication has unexpected runtime exposure')
+                    if plane.conn.execute(
+                            "SELECT 1 FROM port_reservations WHERE released=0 AND "
+                            "(service_id=? OR (client_id=? AND service_name=? COLLATE NOCASE))",
+                            (row['id'],row['client_id'],row['name'])).fetchone():
+                        raise ValueError('pending publication has existing public port reservation')
+                    if row['delete_pending'] or not row['pending_allocation'] or not row['service_name']:
+                        raise ValueError('pending publication metadata is incomplete')
+                    intent = json.loads(row['publication_intent_json'])
                 base_fields={'application','public_scheme','tls_mode','hostname_intent','desired_enabled'}
                 if (not isinstance(intent,dict) or not base_fields.issubset(intent)
                         or set(intent)-base_fields-set(WEB_ORIGIN_FIELDS)
@@ -775,6 +939,13 @@ def plan_pending_web_ingress(plane, *, records=_UNREAD_WEB_INGRESS_CERTS):
                 route['state'] = 'REVIEWED_INTENT'
             except (ControlPlaneError, tls.McpTlsError, TypeError, ValueError, KeyError) as exc:
                 route['blockers'].append(str(exc))
+        for sid in sorted(set(migrations)-observed_migrations):
+            migration=migrations[sid]
+            review=migration['review']
+            routes.append({'id':sid,'generation':review['source']['generation'],'owner_id':review['owner_id'],
+                'name':review['source']['name'],'hostname':review['candidate']['hostname'],
+                'state':'PENDING_INGRESS','activation':'NOT_ACTIVE','migration_digest':migration['digest'],
+                'blockers':['prepared Port migration source is absent']})
         plan = {'schema_version':1,'server_epoch':epoch,'revision':revision,
                 'activation':'NOT_ACTIVE','transport':'LOOPBACK_QUALIFICATION_ONLY',
                 'topology':topology,'routes':routes}
@@ -803,6 +974,9 @@ def review_web_certificate_successor(plane, *, inventory, candidate, base_revisi
             or candidate['sans']!=matches[0]['sans']):
         raise ValueError('certificate successor scope or revision changed')
     prior=plan_pending_web_ingress(plane,records=inventory)
+    if any('migration_digest' in r and (r.get('certificate') or {}).get('scope_id')==scope
+           for r in prior['routes']):
+        raise ValueError('certificate change requires resolving the prepared Port migration')
     projected=[r for r in inventory if r['scope_id']!=scope]+[candidate]
     successor=plan_pending_web_ingress(plane,records=projected)
     if {k:v for k,v in prior.items() if k not in ('routes','digest')}!={
@@ -1349,6 +1523,15 @@ def _review_web_relay_scope_locked(plane,auth,plan,*,state,relay_bindings,
     forbidden.update(ports)
     selected=[r for r in plan['routes'] if r['owner_id']==owner_id
               and r['state']!='DESIRED_DISABLED']
+    migrations=_port_web_migrations(plane)
+    for route in selected:
+        if 'migration_digest' in route:
+            record=migrations.get(route['id'])
+            if record is None or record['digest']!=route['migration_digest']:
+                raise ValueError('Port migration preparation changed')
+            from frp_server_config import load_config
+            cfg=load_config(Path(plane.root or '/')/'etc/drlink/config.json')
+            _current_prepared_port_web_migration(plane,record,cfg=cfg,state=state)
     if not selected:
         raise ValueError('owner has no reviewed enabled web publication')
     owner_plan={**plan,'routes':selected}
