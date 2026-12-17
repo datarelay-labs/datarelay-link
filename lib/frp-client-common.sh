@@ -6838,12 +6838,12 @@ PY
 frp_client_check_candidate_execution_floor() {
   local candidate="$1" kind="$2" floor_lib
   floor_lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-  python3 - "$floor_lib" "$(frp_client_state_path)" "$candidate" "$kind" <<'PYFLOOR'
+  python3 - "$floor_lib" "$(frp_client_state_path)" "$candidate" "$kind" "$(frp_client_path /var/lib/drlink/drlink.db)" "$(frp_client_path /usr/local/lib/drlink/frp_frontend.py)" <<'PYFLOOR'
 import sys
 sys.path.insert(0,sys.argv[1])
 from drlink_v24_runtime import assert_agent_execution_candidate_compatible
 from drlink_control_db import ControlPlaneError
-try:assert_agent_execution_candidate_compatible(sys.argv[2],sys.argv[3],bundle=sys.argv[4]=="bundle")
+try:assert_agent_execution_candidate_compatible(sys.argv[2],sys.argv[3],bundle=sys.argv[4]=="bundle",port_db=sys.argv[5],installed_module=sys.argv[6])
 except (ControlPlaneError,OSError,ValueError) as exc:raise SystemExit(str(exc))
 PYFLOOR
 }
@@ -6852,12 +6852,12 @@ frp_client_assert_execution_payload_compatible() {
   local payload="$1" floor_lib
   # Use the running source's existing Agent library. Do not import staged code.
   floor_lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-  python3 - "$floor_lib" "$(frp_client_state_path)" "$payload" <<'PYFLOOR'
+  python3 - "$floor_lib" "$(frp_client_state_path)" "$payload" "$(frp_client_path /var/lib/drlink/drlink.db)" "$(frp_client_path /usr/local/lib/drlink/frp_frontend.py)" <<'PYFLOOR'
 import sys
 sys.path.insert(0,sys.argv[1])
 from drlink_v24_runtime import assert_agent_execution_payload_compatible
 from drlink_control_db import ControlPlaneError
-try:assert_agent_execution_payload_compatible(sys.argv[2],sys.argv[3])
+try:assert_agent_execution_payload_compatible(sys.argv[2],sys.argv[3],port_db=sys.argv[4],installed_module=sys.argv[5])
 except (ControlPlaneError,OSError,ValueError) as exc:raise SystemExit(str(exc))
 PYFLOOR
 }

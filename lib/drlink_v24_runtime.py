@@ -172,15 +172,22 @@ def agent_execution_floor_required(state_path):
     return "execution_identity" in state
 
 
-def assert_agent_execution_candidate_compatible(state_path,candidate,*,bundle=False):
+def assert_agent_execution_candidate_compatible(state_path,candidate,*,bundle=False,
+                                                port_db=None,installed_module=None):
     from drlink_control_db import assert_execution_candidate_contract
+    if port_db is not None:
+        from frp_frontend import assert_port_transition_candidate_compatible
+        assert_port_transition_candidate_compatible(port_db,installed_module,candidate,bundle=bundle)
     if agent_execution_floor_required(state_path):
         assert_execution_candidate_contract(candidate,"agent",bundle=bundle)
 
 
-def assert_agent_execution_payload_compatible(state_path,payload):
+def assert_agent_execution_payload_compatible(state_path,payload,*,port_db=None,installed_module=None):
     """Keep approved/withdrawn Agent state out of incompatible software."""
     from drlink_control_db import payload_floor_constant
+    if port_db is not None:
+        from frp_frontend import assert_port_transition_payload_compatible
+        assert_port_transition_payload_compatible(port_db,installed_module,payload)
     if not agent_execution_floor_required(state_path):return
     lib=Path(payload)/"usr/local/lib/drlink"
     if min(payload_floor_constant(lib/name) for name in ("drlink_v24_runtime.py","drlink_ai_agent.py"))<UEI_SECURITY_FLOOR:

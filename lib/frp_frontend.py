@@ -1595,7 +1595,7 @@ def _port_finalization_records(plane):
 
 
 # Installed payload capability for the existing verified-update/restore gates.
-PORT_TRANSITION_RESTORE_FLOOR = 1
+PORT_TRANSITION_RESTORE_FLOOR = 2
 
 
 def has_port_transition_state(conn):
@@ -1605,6 +1605,47 @@ def has_port_transition_state(conn):
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='system_meta'").fetchone():
         return False
     return conn.execute("SELECT 1 FROM system_meta WHERE key GLOB 'port_web_*' LIMIT 1").fetchone() is not None
+
+
+def port_transition_update_floor_required(db, installed_module):
+    """Read retained migration authority before selecting executable payloads."""
+    import sqlite3
+    from contextlib import closing
+    from drlink_control_db import payload_floor_constant
+    db=Path(db)
+    try:
+        if lstat_if_present(db) is None:
+            if payload_floor_constant(Path(installed_module),name="PORT_TRANSITION_RESTORE_FLOOR"):
+                raise ValueError("current Port transition history missing")
+            return False
+        if db.is_symlink() or not db.is_file():
+            raise ValueError("unsafe Port transition inventory")
+        with closing(sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True,timeout=2)) as conn:
+            if (payload_floor_constant(Path(installed_module),name="PORT_TRANSITION_RESTORE_FLOOR")
+                    and not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='system_meta'").fetchone()):
+                raise ValueError("current Port transition inventory missing")
+            return has_port_transition_state(conn)
+    except (OSError,ValueError,sqlite3.Error) as exc:
+        raise ValueError("PORT_TRANSITION_FLOOR: "+str(exc)) from exc
+
+
+def assert_port_transition_candidate_compatible(db,installed_module,candidate,*,bundle=False):
+    if not port_transition_update_floor_required(db,installed_module):
+        return
+    from drlink_control_db import execution_candidate_members,_floor_constant_from_bytes
+    member="lib/frp_frontend.py"
+    data=execution_candidate_members(candidate,(member,),bundle=bundle).get(member,b"")
+    if _floor_constant_from_bytes(data,"PORT_TRANSITION_RESTORE_FLOOR")<PORT_TRANSITION_RESTORE_FLOOR:
+        raise ValueError("PORT_TRANSITION_FLOOR: incompatible candidate before bootstrap")
+
+
+def assert_port_transition_payload_compatible(db,installed_module,payload):
+    if not port_transition_update_floor_required(db,installed_module):
+        return
+    from drlink_control_db import payload_floor_constant
+    module=Path(payload)/"usr/local/lib/drlink/frp_frontend.py"
+    if payload_floor_constant(module,name="PORT_TRANSITION_RESTORE_FLOOR")<PORT_TRANSITION_RESTORE_FLOOR:
+        raise ValueError("PORT_TRANSITION_FLOOR: incompatible staged payload; no downgrade or rollback allowed")
 
 
 def port_transition_restore_inventory(conn):

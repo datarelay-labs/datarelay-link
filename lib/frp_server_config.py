@@ -688,6 +688,10 @@ def server_legacy_execution_disabled(root=None):
 
 def assert_server_execution_candidate_compatible(root,candidate,*,bundle=False):
     from drlink_control_db import assert_execution_candidate_contract
+    from frp_frontend import assert_port_transition_candidate_compatible
+    base=Path(root or "/").absolute()
+    assert_port_transition_candidate_compatible(base/"var/lib/drlink/drlink.db",
+        base/"usr/local/lib/drlink/frp_frontend.py",candidate,bundle=bundle)
     if server_execution_floor_required(root):
         assert_execution_candidate_contract(candidate,"server",bundle=bundle)
 
@@ -695,6 +699,10 @@ def assert_server_execution_candidate_compatible(root,candidate,*,bundle=False):
 def assert_server_execution_payload_compatible(root,payload):
     """Supported software updates/rollbacks may not erase the execution floor."""
     from drlink_control_db import payload_floor_constant,UEI_SECURITY_FLOOR
+    from frp_frontend import assert_port_transition_payload_compatible
+    base=Path(root or "/").absolute()
+    assert_port_transition_payload_compatible(base/"var/lib/drlink/drlink.db",
+        base/"usr/local/lib/drlink/frp_frontend.py",payload)
     if not server_execution_floor_required(root):return
     payload=Path(payload)
     lib=payload/"usr/local/lib/drlink"
