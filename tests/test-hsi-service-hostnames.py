@@ -2302,6 +2302,166 @@ class HsiServiceHostnames(unittest.TestCase):
         self.assertEqual(reviewed["lanes"]["b"]["action"],"RETAIN")
         self.assertEqual(reviewed["lanes"]["b"]["successor_scope"]["plan_digest"],solo_after["digest"])
 
+    def test_rollback_live_native_intent_and_lease_authorities(self):
+        """Exact journal/cohort transformation; no installed reload or admission."""
+        import time
+        from copy import deepcopy
+        import frp_frontend as f
+        def seal(value):
+            value["digest"]=f._web_ingress_digest({k:v for k,v in value.items() if k!="digest"})
+            return value
+        now=int(time.time())
+        boot="11111111-1111-4111-8111-111111111111"
+        for shared in (True,False):
+            with self.subTest(shared=shared):
+                def route(sid,owner):
+                    return {"id":sid,"owner_id":owner,"generation":1,"proxy_name":"proxy-"+sid,
+                        "selector_digest":"a"*64,"state":"REVIEWED_INTENT","blockers":[],
+                        "hostname":sid+".example.com","public_scheme":"http","application":"http",
+                        "tls_mode":None,"certificate":None,"origin_tls_name":None,"origin_trust_sha256":None}
+                routes=[route("target",OWNER_A),route("unrelated",OWNER_B)]
+                if shared:
+                    routes.append(route("sibling",OWNER_A))
+                routes=sorted(routes,key=lambda r:r["id"])
+                def plan(items,revision):
+                    return seal({"schema_version":1,"activation":"NOT_ACTIVE","transport":"LOOPBACK_QUALIFICATION_ONLY",
+                        "server_epoch":"epoch","revision":revision,"topology":{"public_http":True},"routes":items})
+                prior=plan(routes,1)
+                after=plan([r for r in routes if r["id"]!="target"],2)
+                def lease(lid,owner,base):
+                    scope=seal({"schema_version":1,"state":"NOT_ACTIVE","plan_digest":prior["digest"],
+                        "server_epoch":"epoch","owner_id":owner,"enrollment_binding":"c"*64,
+                        "control_port":base,"callback_port":base+1,"inventory_port":base+2,
+                        "routes":{r["proxy_name"]:{"publication_id":r["id"],"owner_id":owner,
+                            "generation":r["generation"],"server_epoch":"epoch","proxy_name":r["proxy_name"],
+                            "selector_digest":r["selector_digest"],"relay_port":base+3+i,
+                            "target_mode":"self","target_host":"127.0.0.1","target_port":19080}
+                            for i,r in enumerate(r for r in routes if r["owner_id"]==owner)}})
+                    control=seal({"schema_version":1,"activation":"NOT_ACTIVE","deployment_mode":"single443",
+                        "lease_id":lid,"owner_id":owner,"server_epoch":"epoch","scope_digest":scope["digest"],
+                        "control_host":"control.example.com","control_port":443,
+                        "control_tls_name":"drlink-relay-"+lid+".control.example.com","private_port":base})
+                    return {"schema_version":1,"lease_id":lid,"phase":"RESERVED","scope":scope,
+                        "created_at":now-10,"expires_at":now+900,
+                        "material_receipt":{"csr_sha256":"b"*64,"agent_certificate_sha256":"c"*64,
+                            "server_certificate_sha256":"d"*64,"issued_at":now-9,"control_review":control},
+                        "runtime_claim":{"claim_id":lid,"claimed_at":now-8}}
+                a,b="1"*32,"2"*32
+                records={a:lease(a,OWNER_A,18000),b:lease(b,OWNER_B,18100)}
+                proof=seal({"state":"ADOPTED_CHILD_CORRELATED","run_id":"run","request_id":"request",
+                    "proxy_name":"candidate","port":25001,"listener":{"inode":1},"boot_id":boot,
+                    "invocation":"3"*32,"pid":100,"process_start":"10","observed_at":now})
+                projection=f._project_rollback_frontend_cohort("target",prior,after,records)
+                review=seal({"version":1,"state":"REVIEW_ONLY","activation":"NOT_ACTIVE",
+                    "publication_id":"target","prior_plan":prior,"successor_plan":after,
+                    "native_identity":f._rollback_adoption_native_identity(proof),**projection})
+                candidate=f.rollback_publication_candidate(review)
+                consents={lid:seal({"protocol_version":7,"lease_id":lid,"server_epoch":"epoch",
+                    **review["cohort"][lid],**candidate,"state":"AUTHORIZED_NOT_ACTIVE","activation":"NOT_ACTIVE"})
+                    for lid in records}
+                controls=[l["material_receipt"]["control_review"] for l in records.values()]
+                def web(p,bindings,socket_generation):
+                    return {"schema_version":1,"plan_digest":p["digest"],"server_epoch":"epoch",
+                        "http_port":80,"ipv6":False,"public_http":True,"socket_generation":socket_generation,
+                        "routes":[{"publication_id":r["id"],"lease_id":a if r["owner_id"]==OWNER_A else b,
+                            "relay_port":bindings[r["id"]]["port"],
+                            **{k:r[k] for k in ("hostname","owner_id","proxy_name","generation","selector_digest",
+                                "public_scheme","application","tls_mode","certificate","origin_tls_name","origin_trust_sha256")}}
+                            for r in p["routes"]]}
+                before=web(prior,review["prior_bindings"],"4"*32)
+                successor=web(after,review["successor_bindings"],"5"*32)
+                def snapshot(w,sha,**kwargs):
+                    directory=str(Path(self.tmp,"sockets"))
+                    return seal({"transaction_id":w["socket_generation"],"socket_generation":w["socket_generation"],
+                        "plan_digest":w["plan_digest"],"candidate_sha256":sha,"phase":"STAGED","pending":None,
+                        "directory":directory,"boot_id":boot,
+                        "sockets":{f.native_ingress_socket_path(directory,r,socket_generation=w["socket_generation"]):[1,2]
+                            for r in w["routes"]},**kwargs})
+                old=snapshot(before,"6"*64)
+                new=snapshot(successor,"7"*64,prior_sha256="6"*64,rollback_publication_successor=candidate)
+                def intent(**kwargs):
+                    return f.build_rollback_publication_native_intent(review,consents,**{
+                        "before":before,"after":successor,"predecessor":old,"snapshot":new,
+                        "native_proof":proof,"control_reviews":controls,**kwargs})
+                native=intent()
+                with mock.patch("time.time",return_value=now+5):
+                    with self.assertRaisesRegex(ValueError,"fresh rollback adopted child"):
+                        intent()
+                with self.assertRaisesRegex(ValueError,"successor route changed"):
+                    changed=deepcopy(successor)
+                    changed["routes"][0]["relay_port"]+=1
+                    intent(after=changed)
+                with self.assertRaisesRegex(ValueError,"native child identity"):
+                    intent(native_proof=seal({**proof,"run_id":"foreign"}))
+                with self.assertRaisesRegex(ValueError,"control cohort"):
+                    intent(control_reviews=controls[:1])
+                with self.assertRaisesRegex(ValueError,"resource sockets changed"):
+                    intent(snapshot=seal({**new,"sockets":{}}))
+                commit={"schema_version":1,"intent_digest":native["digest"],"boot_id":boot,"workers":[[200,"20"]]}
+                prepared=f.prepare_rollback_publication_lease_authorities(review,consents,records,
+                    native_intent=native,native_commit=commit)
+                self.assertEqual(set(prepared),set(records))
+                for lid,item in prepared.items():
+                    self.assertEqual(item["scope"],records[lid]["scope"])
+                    self.assertEqual(f._web_relay_lease_ports(item),f._web_relay_lease_ports(records[lid]))
+                    with self.assertRaisesRegex(ValueError,"awaits durable journal"):
+                        f.web_relay_effective_plan_digest(item)
+                with self.assertRaisesRegex(ValueError,"cohort changed"):
+                    f.prepare_rollback_publication_lease_authorities(review,consents,{a:records[a]},
+                        native_intent=native,native_commit=commit)
+                journal={"resource_phase":"ACTIVE","resource_record":new,"web_predecessor":{"resource_record":old},
+                    "current_web_review":successor,"previous_web_review":before,
+                    "candidate_sha256":new["candidate_sha256"],"previous_sha256":old["candidate_sha256"],
+                    "previous_reviews":controls,"current_reviews":controls,
+                    "worker_predecessor":{"boot_id":boot,"workers":[[199,"19"]]},
+                    "rollback_publication_transition":native,"rollback_publication_commit":commit}
+                def confirm(**kwargs):
+                    return f.confirm_rollback_publication_lease_authorities(review,consents,prepared,
+                        native_intent=native,native_commit=commit,journal={**journal,**kwargs})
+                for changes in ({"resource_phase":"APPLYING"},{"rollback_publication_commit":None},
+                        {"worker_predecessor":{"boot_id":boot,"workers":commit["workers"]}},
+                        {"current_reviews":[]},{"current_web_review":before}):
+                    with self.assertRaisesRegex(ValueError,"durable native journal"):
+                        confirm(**changes)
+                committed=confirm()
+                self.assertEqual(committed[a]["phase"],"RESERVED" if shared else "RETIRING")
+                self.assertEqual(committed[b]["phase"],"RESERVED")
+                for lid,item in committed.items():
+                    self.assertEqual(item["scope"],records[lid]["scope"])
+                    self.assertEqual(f._web_relay_lease_ports(item),f._web_relay_lease_ports(records[lid]))
+                    if item["phase"]=="RESERVED":
+                        self.assertEqual(f.web_relay_effective_plan_digest(item),after["digest"])
+                        self.assertEqual(f._web_relay_effective_scope(item),review["lanes"][lid]["successor_scope"])
+                    else:
+                        with self.assertRaisesRegex(ValueError,"retired lane"):
+                            f.web_relay_effective_plan_digest(item)
+                with self.assertRaisesRegex(ValueError,"retired"):
+                    f.web_relay_policy_route(committed[a],records[a]["scope"]["routes"]["proxy-target"])
+                if shared:
+                    wire=records[a]["scope"]["routes"]["proxy-sibling"]
+                    self.assertEqual(f.web_relay_policy_route(committed[a],wire),wire)
+                # Actual SQLite lease reader validates receipts and retains the
+                # original allocation inventory. This is not a native journal.
+                self.plane.conn.execute("BEGIN IMMEDIATE")
+                try:
+                    for items in (prepared,committed):
+                        for lid,item in items.items():
+                            self.plane.conn.execute("INSERT OR REPLACE INTO system_meta(key,value) VALUES(?,?)",
+                                (f._WEB_RELAY_LEASE_PREFIX+lid,json.dumps(item)))
+                        saved,ports=f._web_relay_leases_locked(self.plane)
+                        self.assertEqual(saved,items)
+                        self.assertEqual(ports,{p for item in records.values() for p in f._web_relay_lease_ports(item)})
+                    broken=deepcopy(committed[b])
+                    authority=broken["rollback_publication_authority"]
+                    authority["lane"]["quarantined_wire_ports"].pop()
+                    seal(authority)
+                    self.plane.conn.execute("UPDATE system_meta SET value=? WHERE key=?",
+                        (json.dumps(broken),f._WEB_RELAY_LEASE_PREFIX+b))
+                    with self.assertRaisesRegex(ValueError,"effective lane changed"):
+                        f._web_relay_leases_locked(self.plane)
+                finally:
+                    self.plane._rollback_open_transaction()
+
     def _exercise_port_rollback_reservation(self,rb,proof,real,mod,registry,ap,agent_root,owner_key,*,recover_epoch=False,commit_cold=False):
         """Actual SQLite and allocator mirror/live CAS, synthetic native proof."""
         import time

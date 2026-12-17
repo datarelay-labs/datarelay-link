@@ -1377,19 +1377,22 @@ class PrivateWebRelaySupervisor:
                     or scope['digest']!=request['scope_digest']):
                 return None
             try:
-                routes=list(scope['routes'].values())
+                import frp_frontend as frontend
+                effective=frontend._web_relay_effective_scope(lease)
+                routes=[scope['routes'][proxy] for proxy in effective['routes']]
                 if not routes or not lane['fence'].online_control_current(self._inventory(lane)):
                     return None
                 self._verified_public_web_lease(lane,routes[0])
                 scheduler=self._ingress
-                import frp_frontend as frontend
                 for wire in routes:
                     route=frontend.web_relay_policy_route(lease,wire)
                     item=scheduler.routes.get(route['publication_id'])
                     if (item is None or item['lease_id']!=lease['lease_id']
                             or item['route']!=route or not scheduler.peer._route_listener_current(route)):
                         return None
-                if not lane['peer'].listening_ports_current([r['relay_port'] for r in routes]):
+                # Even a removed effective route retains its signed FRPS wire
+                # listener until the original lease is independently retired.
+                if not lane['peer'].listening_ports_current([r['relay_port'] for r in scope['routes'].values()]):
                     return None
                 return self._verified_public_web_lease(lane,routes[0])
             except Exception:

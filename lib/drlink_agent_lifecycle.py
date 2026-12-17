@@ -499,12 +499,13 @@ class SharedPrivateRelaySession:
         self.rollback_publication_supported=False
         self._rollback_publication_attempts={}
         self._next_rollback_publication_review=0
+        self._rollback_publication_selection=None
 
     def observe_rollback_publication(self):
         """One consent per explicitly selected exact rollback review.
 
-        Do not change the effective serving plan or original wire identity.
-        A later separately proven committed transition must adopt it.
+        Adopt only the exact previously attempted committed candidate from
+        authenticated status. Preserve the original signed wire identity.
         """
         import drlink_mgmt_sync as mgmt
         from frp_frontend import _web_ingress_digest
@@ -519,10 +520,27 @@ class SharedPrivateRelaySession:
             status=mgmt.request_private_rollback_publication(root=str(self.agent.root),lease=self.lease)
         except mgmt.MgmtSyncError:
             return
-        if (status["original_plan_digest"]!=self.digest
-                or status["effective_plan_digest"]!=self.effective_plan_digest):
-            raise ValueError("rollback publication consent cannot change serving plan")
+        if status["original_plan_digest"]!=self.digest:
+            raise ValueError("rollback publication original wire plan changed")
+        effective=status["effective_plan_digest"]
+        committed=status.get("committed")
+        if effective!=self.effective_plan_digest:
+            if (committed is None or self._rollback_publication_selection is not None
+                    or committed["prior_plan_digest"]!=self.effective_plan_digest
+                    or committed["successor_plan_digest"]!=effective
+                    or self._rollback_publication_attempts.get(_web_ingress_digest(committed))!=committed):
+                raise ValueError("rollback publication consent cannot change serving plan without adoption")
+            self._rollback_publication_selection={k:status[k] for k in (
+                "original_plan_digest","effective_plan_digest","committed")}
+            self.effective_plan_digest=effective
+        elif committed is not None and self._rollback_publication_selection is None:
+            raise ValueError("rollback publication committed selection was not adopted")
+        elif self._rollback_publication_selection is not None and (
+                committed!=self._rollback_publication_selection["committed"]):
+            raise ValueError("rollback publication committed selection changed")
         candidate=status["candidate"]
+        if self._rollback_publication_selection is not None and candidate is not None:
+            raise ValueError("rollback publication requires lease rollover")
         if candidate is None:
             return
         key=_web_ingress_digest(candidate)
@@ -543,7 +561,8 @@ class SharedPrivateRelaySession:
         """
         import drlink_mgmt_sync as mgmt
         from frp_frontend import _web_ingress_digest
-        if (not self.port_finalization_supported or not self.managed or not self.renewable
+        if (self._rollback_publication_selection is not None
+                or not self.port_finalization_supported or not self.managed or not self.renewable
                 or self.finished or self.lease is None or self.promotion_requested
                 or self.successor_agent is not None
                 or os.path.lexists(self.agent.workspace/"relay-replacement-intent.json")
@@ -591,7 +610,7 @@ class SharedPrivateRelaySession:
         """
         import drlink_mgmt_sync as mgmt
         from frp_frontend import _web_ingress_digest
-        if (self._port_finalization_selection is not None or not self.certificate_supported or not self.managed or not self.renewable
+        if (self._rollback_publication_selection is not None or self._port_finalization_selection is not None or not self.certificate_supported or not self.managed or not self.renewable
                 or self.finished or self.lease is None or self.promotion_requested
                 or self.successor_agent is not None
                 or os.path.lexists(self.agent.workspace/'relay-replacement-intent.json')
@@ -999,9 +1018,17 @@ class SharedPrivateRelaySession:
                 if self.agent.reconcile()['state']!='CHILD_STARTED':
                     self.retire()
                     return
-                self.observe_certificate_successor()
-                self.observe_port_finalization()
-                self.observe_rollback_publication()
+                # A rollback may supersede a previously committed v5/v6
+                # authority. Resolve our own pending v7 attempt before those
+                # older status protocols can observe the new effective plan.
+                if self._rollback_publication_attempts:
+                    self.observe_rollback_publication()
+                    self.observe_certificate_successor()
+                    self.observe_port_finalization()
+                else:
+                    self.observe_certificate_successor()
+                    self.observe_port_finalization()
+                    self.observe_rollback_publication()
                 if self.successor_agent is not None and not self.successor_local_stopped:
                     try:
                         self.reconcile_successor()

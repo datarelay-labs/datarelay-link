@@ -1518,13 +1518,13 @@ def _request_private_port_transition_consent(*,root,lease,candidate,rollback):
     if candidate is None:
         expected["expires_at"]=lease["expires_at"]
         fields=set(expected)|{"original_plan_digest","effective_plan_digest","candidate"}
-        if (not isinstance(reply,dict) or set(reply) not in ((fields,) if rollback else (fields,fields|{"committed"}))
+        if (not isinstance(reply,dict) or set(reply) not in (fields,fields|{"committed"})
                 or any(reply[k]!=v for k,v in expected.items()) or type(reply["protocol_version"]) is not int
                 or any(not isinstance(reply[k],str) or not re.fullmatch(r"[0-9a-f]{64}",reply[k])
                     for k in ("original_plan_digest","effective_plan_digest"))
                 or reply["candidate"] is not None and (not validate_candidate(reply["candidate"])
                     or reply["candidate"]["prior_plan_digest"]!=reply["effective_plan_digest"])
-                or "committed" in reply and (not valid_port_finalization_candidate(reply["committed"])
+                or "committed" in reply and (not validate_candidate(reply["committed"])
                     or reply["candidate"] is not None
                     or reply["committed"]["successor_plan_digest"]!=reply["effective_plan_digest"])):
             raise MgmtSyncError("Private Port finalization status receipt invalid.")
@@ -4019,6 +4019,10 @@ def server_report_agent_lifecycle(plane, auth: MgmtAuthContext, body: dict) -> d
                     result["web_relay_port_finalization_v6"]=True
                 from frp_frontend import (_PORT_WEB_ROLLBACK_ADOPTION_PREFIX,
                     _port_rollback_holds,_rollback_effect,_rollback_adoption,_rollback_publication_preparation)
+                if any(l["scope"]["owner_id"]==machine_id and l["phase"]=="RESERVED"
+                        and l.get("rollback_publication_authority",{}).get("state")=="COMMITTED"
+                        for l in _web_relay_leases_locked(plane)[0].values()):
+                    result["web_relay_rollback_publication_v7"]=True
                 if (plane.conn.execute("SELECT 1 FROM system_meta WHERE key GLOB ? LIMIT 1",
                         (_PORT_WEB_ROLLBACK_ADOPTION_PREFIX+"*",)).fetchone()
                         and any(l["scope"]["owner_id"]==machine_id and l["phase"]=="RESERVED"

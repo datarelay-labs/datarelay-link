@@ -1450,6 +1450,14 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
             consent.update(protocol_version=7,**candidate,lease_digest="6"*64,claim_id="7"*32,
                 state="AUTHORIZED_NOT_ACTIVE",activation="NOT_ACTIVE")
             consent["digest"]=frontend._web_ingress_digest(consent)
+            committed_status={**status,"effective_plan_digest":candidate["successor_plan_digest"],
+                "candidate":None,"committed":candidate}
+            request.return_value=committed_status
+            self.assertEqual(mgmt.request_private_rollback_publication(root=self.root,lease=lease),committed_status)
+            for bad in ({"candidate":candidate},{"effective_plan_digest":"9"*64},{"committed":None}):
+                request.return_value={**committed_status,**bad}
+                with self.assertRaises(mgmt.MgmtSyncError):
+                    mgmt.request_private_rollback_publication(root=self.root,lease=lease)
             request.return_value=consent
             self.assertEqual(mgmt.request_private_rollback_publication(root=self.root,lease=lease,candidate=candidate),consent)
             self.assertEqual(request.call_args.args[2]["protocol_version"],7)
@@ -1479,6 +1487,24 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"cannot change serving plan"):
                 session.observe_rollback_publication()
             self.assertEqual(session.effective_plan_digest,session.digest)
+            accepted=next(iter(session._rollback_publication_attempts.values()))
+            status={**status,"effective_plan_digest":accepted["successor_plan_digest"],
+                "candidate":None,"committed":accepted}
+            session._next_rollback_publication_review=0
+            session.observe_rollback_publication()
+            self.assertEqual(session.effective_plan_digest,accepted["successor_plan_digest"])
+            self.assertEqual(session.digest,accepted["prior_plan_digest"])
+            self.assertEqual(session._rollback_publication_selection["committed"],accepted)
+            session.certificate_supported=True
+            session.port_finalization_supported=True
+            with mock.patch.object(mgmt,"request_private_web_certificate_successor") as cert, \
+                 mock.patch.object(mgmt,"request_private_port_finalization") as forward:
+                session.observe_certificate_successor()
+                session.observe_port_finalization()
+                cert.assert_not_called();forward.assert_not_called()
+            session._next_rollback_publication_review=0
+            session.observe_rollback_publication()
+            self.assertEqual(len([c for c in call.call_args_list if "candidate" in c.kwargs]),1)
 
     def test_certificate_client_status_and_consent_exact_scope(self):
         import drlink_mgmt_sync as mgmt

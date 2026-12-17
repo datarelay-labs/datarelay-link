@@ -1431,7 +1431,7 @@ def _review_port_web_finalization_locked(plane,sid,*,require_live_cutover):
     for lid,lease in sorted(records.items()):
         if (lease["phase"]!="RESERVED" or _web_relay_role(records,lease)!="SERVING"
                 or "runtime_claim" not in lease or "direct_ingress" in lease
-                or "port_finalization_authority" in lease
+                or "port_finalization_authority" in lease or "rollback_publication_authority" in lease
                 or web_relay_effective_plan_digest(lease)!=prior["digest"]):
             raise ValueError("Port finalization requires settled serving cohort")
         owned=_web_relay_publication_bindings(lease)
@@ -1625,7 +1625,7 @@ def _port_finalization_records(plane):
 
 
 # Installed payload capability for the existing verified-update/restore gates.
-PORT_TRANSITION_RESTORE_FLOOR = 11
+PORT_TRANSITION_RESTORE_FLOOR = 12
 
 
 def has_port_transition_state(conn):
@@ -1634,7 +1634,9 @@ def has_port_transition_state(conn):
         return False
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='system_meta'").fetchone():
         return False
-    return conn.execute("SELECT 1 FROM system_meta WHERE key GLOB 'port_web_*' LIMIT 1").fetchone() is not None
+    return conn.execute("SELECT 1 FROM system_meta WHERE key GLOB 'port_web_*' "
+        "OR (key GLOB 'web_relay_lease:*' AND instr(value,?)>0) LIMIT 1",
+        ('"rollback_publication_authority"',)).fetchone() is not None
 
 
 def port_transition_update_floor_required(db, installed_module):
@@ -1692,6 +1694,12 @@ def _port_transition_settled_inventory(conn,*,allow_rollback_review=False):
     from types import SimpleNamespace
     if not has_port_transition_state(conn):
         return {}
+    # Even an orphaned new lane receipt is unresolved transition history.
+    # Ordinary restore must never discard it by treating the absence of
+    # the publication marker as a settled/legacy installation.
+    if conn.execute("SELECT 1 FROM system_meta WHERE key GLOB 'web_relay_lease:*' "
+            "AND instr(value,?)>0 LIMIT 1",('"rollback_publication_authority"',)).fetchone():
+        raise ValueError("Rollback publication lane authority requires reviewed recovery")
     keys=(_PORT_FINALIZATION_HOLD_PREFIX+"*",_PORT_WEB_SERVER_ABSENCE_PREFIX+"*")
     if allow_rollback_review:
         keys+=(_PORT_WEB_ROLLBACK_PREFIX+"*",)
@@ -2734,10 +2742,12 @@ def _authenticated_port_transition_consent(plane,verifier,headers,raw,*,authoriz
                 reply={**request,"owner_id":auth.machine_id,"expires_at":lease["expires_at"],
                     "original_plan_digest":lease["scope"]["plan_digest"],"effective_plan_digest":effective,
                     "candidate":candidate,"activation":"NOT_ACTIVE"}
-                authority=lease.get("port_finalization_authority")
-                if authority is not None and not rollback:
+                authority=lease.get("rollback_publication_authority" if rollback else "port_finalization_authority")
+                if authority is not None:
                     if authority["state"]!="COMMITTED" or candidate is not None:
-                        raise ValueError("Port finalization committed scope unavailable")
+                        raise ValueError("Port transition committed scope unavailable")
+                    if not rollback and "rollback_publication_authority" in lease:
+                        raise ValueError("Port finalization superseded by rollback publication")
                     reply["committed"]=authority["candidate"]
         finally:
             plane._rollback_open_transaction()
@@ -4354,6 +4364,7 @@ def _project_rollback_frontend_cohort(sid,prior,successor,records):
     for lid,lease in sorted(records.items()):
         scope=_web_relay_effective_scope(lease)
         if (lease["lease_id"]!=lid or lease["phase"]!="RESERVED"
+                or "rollback_publication_authority" in lease
                 or _web_relay_role(records,lease)!="SERVING" or "runtime_claim" not in lease
                 or "direct_ingress" in lease or scope["owner_id"] in owners
                 or scope["server_epoch"]!=prior["server_epoch"] or scope["plan_digest"]!=prior["digest"]
@@ -7263,7 +7274,7 @@ def _review_web_certificate_lease_set_locked(plane,allocator,state,certificate_r
         if (lease['phase']!='RESERVED' or _web_relay_role(records,lease)!='SERVING'
                 or 'replacement' in lease and 'promotion_anchor' not in lease
                 or 'direct_ingress' in lease or 'runtime_claim' not in lease
-                or "port_finalization_authority" in lease
+                or "port_finalization_authority" in lease or "rollback_publication_authority" in lease
                 or control is None or web_relay_effective_plan_digest(lease)!=review['prior']['digest']):
             raise ValueError('certificate successor requires settled claimed serving leases')
         owner=scope['owner_id']
@@ -7940,7 +7951,7 @@ def prepare_port_finalization_lease_authorities(review,consents,records,*,native
     if (native_commit["boot_id"]!=native_intent["absence"]["boot_id"]
             or set(records)!=set(review["cohort"])
             or any(_port_finalization_lease_identity(lease)!=review["cohort"][lid]
-                or "port_finalization_authority" in lease for lid,lease in records.items())):
+                or "port_finalization_authority" in lease or "rollback_publication_authority" in lease for lid,lease in records.items())):
         raise ValueError("Port finalization exact native cohort changed")
     source_generation=review["successor_publication"]["row_version"]-1
     projected=_project_port_finalization_scopes(review["publication_id"],review["prior_plan"],
@@ -7961,8 +7972,272 @@ def prepare_port_finalization_lease_authorities(review,consents,records,*,native
     return updated
 
 
+def _rollback_lane_projection(lease,sid,successor_digest):
+    """Subtract exactly one publication from prior effective, not wire, scope."""
+    from copy import deepcopy
+    if "rollback_publication_authority" in lease:
+        raise ValueError("rollback publication requires lease rollover")
+    prior=_web_relay_effective_scope(lease)
+    scope=deepcopy(prior)
+    removed=[r["publication_id"] for r in scope["routes"].values() if r["publication_id"]==sid]
+    if len(removed)>1:
+        raise ValueError("ambiguous rollback lane target")
+    scope["routes"]={k:v for k,v in scope["routes"].items() if v["publication_id"]!=sid}
+    if scope["routes"]:
+        scope["plan_digest"]=successor_digest
+        scope["digest"]=_web_ingress_digest({k:v for k,v in scope.items() if k!="digest"})
+        _validate_web_relay_scope(scope)
+    else:
+        scope=None
+    return {"action":"RETAIN" if scope is not None else "RETIRE",
+        "wire_scope_digest":lease["scope"]["digest"],"effective_scope_digest":prior["digest"],
+        "successor_scope":scope,"removed_publications":removed,
+        "quarantined_wire_ports":sorted(_web_relay_scope_ports(lease["scope"]))}
+
+
+def _validate_rollback_publication_lease_authority(lease):
+    """Validate a single durable lane receipt, not an installed native proof.
+
+    Wire identity remains immutable and all original ports remain allocated.
+    PREPARED and RETIRE never provide an effective serving scope.
+    """
+    if "rollback_publication_authority" not in lease:
+        return None
+    authority=lease["rollback_publication_authority"]
+    prior={k:v for k,v in lease.items() if k!="rollback_publication_authority"}
+    fields={"version","state","publication_id","candidate","consent","lane",
+        "runtime_digest","prior_authority_digest","native_intent_digest","native_commit","digest"}
+    def digest(v):
+        return isinstance(v,str) and re.fullmatch(r"[0-9a-f]{64}",v) is not None
+    if (not isinstance(authority,dict) or set(authority)!=fields
+            or type(authority["version"]) is not int or authority["version"]!=1
+            or authority["state"] not in ("PREPARED","COMMITTED")
+            or not isinstance(authority["publication_id"],str) or not authority["publication_id"]
+            or not all(digest(authority[k]) for k in ("runtime_digest","prior_authority_digest","native_intent_digest","digest"))
+            or authority["digest"]!=_web_ingress_digest({k:v for k,v in authority.items() if k!="digest"})
+            or not valid_rollback_publication_candidate(authority["candidate"])
+            or authority["candidate"]["prior_plan_digest"]!=web_relay_effective_plan_digest(prior)
+            or authority["runtime_digest"]!=_web_relay_certificate_runtime_digest(prior)
+            or authority["prior_authority_digest"]!=_web_ingress_digest({
+                k:prior[k] for k in ("certificate_authority","port_finalization_authority") if k in prior})
+            or "runtime_claim" not in prior or "direct_ingress" in prior
+            or "control_review" not in prior.get("material_receipt",{})
+            or "replacement" in prior and "promotion_anchor" not in prior):
+        raise ValueError("invalid rollback publication lease authority")
+    scope=lease["scope"];consent=authority["consent"]
+    expected={"protocol_version":7,"lease_id":lease["lease_id"],"server_epoch":scope["server_epoch"],
+        "owner_id":scope["owner_id"],"scope_digest":scope["digest"],
+        "claim_id":lease["runtime_claim"]["claim_id"],
+        "lease_digest":consent.get("lease_digest") if isinstance(consent,dict) else None,
+        **authority["candidate"],"state":"AUTHORIZED_NOT_ACTIVE","activation":"NOT_ACTIVE"}
+    expected["digest"]=_web_ingress_digest(expected)
+    if consent!=expected or not digest(expected["lease_digest"]):
+        raise ValueError("rollback publication lease consent changed")
+    _validate_web_relay_commit_receipt(authority["native_commit"],authority["native_intent_digest"])
+    lane=_rollback_lane_projection(prior,authority["publication_id"],authority["candidate"]["successor_plan_digest"])
+    if authority["lane"]!=lane:
+        raise ValueError("rollback publication effective lane changed")
+    if authority["state"]=="COMMITTED" and lane["action"]=="RETIRE" and lease["phase"]!="RETIRING":
+        raise ValueError("rollback retired lane must remain fenced")
+    return lane
+
+
+def build_rollback_publication_native_intent(review,consents,*,before,after,predecessor,snapshot,
+        native_proof,control_reviews,serving_anchors=None):
+    """Bind exact route-subtraction resources, prior controls, and adopted child.
+
+    LIVE_LAST_ROUTE uses a separate clean frontend retirement transaction.
+    Keeping the controls here is intentional: retired lanes are drained
+    and reaped later, never freed by an HTTP route removal.
+    """
+    import time
+    from copy import deepcopy
+    if (not isinstance(native_proof,dict) or type(native_proof.get("observed_at")) is not int
+            or not 0<=int(time.time())-native_proof["observed_at"]<5):
+        raise ValueError("fresh rollback adopted child proof required")
+    result={"version":1,"state":"PREPARED_NOT_ACTIVE","review":deepcopy(review),
+        "consents":deepcopy(consents),"authorization":assert_rollback_publication_consents(review,consents),
+        "before":deepcopy(before),"after":deepcopy(after),
+        "predecessor_resource_digest":predecessor["digest"],"resource_digest":snapshot["digest"],
+        "transaction_id":snapshot["transaction_id"],"prior_sha256":snapshot["prior_sha256"],
+        "candidate_sha256":snapshot["candidate_sha256"],"native_proof":deepcopy(native_proof),
+        "control_reviews":deepcopy(control_reviews),"serving_anchors":deepcopy(serving_anchors)}
+    result["digest"]=_web_ingress_digest(result)
+    return _validate_rollback_publication_native_intent(result,review,consents,
+        predecessor=predecessor,snapshot=snapshot)
+
+
+def _validate_rollback_publication_native_intent(intent,review,consents,*,predecessor=None,snapshot=None):
+    import drlink_mcp_tls as tls
+    fields={"version","state","review","consents","authorization","before","after",
+        "predecessor_resource_digest","resource_digest","transaction_id","prior_sha256","candidate_sha256",
+        "native_proof","control_reviews","serving_anchors","digest"}
+    def digest(v):
+        return isinstance(v,str) and re.fullmatch(r"[0-9a-f]{64}",v) is not None
+    if (not isinstance(intent,dict) or set(intent)!=fields
+            or type(intent["version"]) is not int or intent["version"]!=1
+            or intent["state"]!="PREPARED_NOT_ACTIVE" or review["mode"]!="LIVE"
+            or intent["review"]!=review or intent["consents"]!=consents
+            or intent["authorization"]!=assert_rollback_publication_consents(review,consents)
+            or not all(digest(intent[k]) for k in ("predecessor_resource_digest","resource_digest",
+                "prior_sha256","candidate_sha256","digest"))
+            or intent["predecessor_resource_digest"]==intent["resource_digest"]
+            or intent["prior_sha256"]==intent["candidate_sha256"]
+            or not isinstance(intent["transaction_id"],str) or not re.fullmatch(r"[0-9a-f]{32}",intent["transaction_id"])
+            or intent["digest"]!=_web_ingress_digest({k:v for k,v in intent.items() if k!="digest"})):
+        raise ValueError("invalid rollback publication native intent")
+    proof=intent["native_proof"]
+    # The installed owner must additionally verify the signed adopted child
+    # and independently re-observe the actual FRPS journal/listener.
+    if (not isinstance(proof,dict) or proof.get("state")!="ADOPTED_CHILD_CORRELATED"
+            or proof.get("digest")!=_web_ingress_digest({k:v for k,v in proof.items() if k!="digest"})
+            or _rollback_adoption_native_identity(proof)!=review["native_identity"]
+            or type(proof.get("observed_at")) is not int):
+        raise ValueError("rollback publication native child identity changed")
+    controls=intent["control_reviews"]
+    tls._relay_frontend_review_digest(controls)
+    if (not isinstance(controls,list) or len(controls)!=len(review["cohort"])
+            or {r["lease_id"] for r in controls}!=set(review["cohort"])
+            or any(r["owner_id"]!=review["cohort"][r["lease_id"]]["owner_id"]
+                or r["scope_digest"]!=review["cohort"][r["lease_id"]]["scope_digest"]
+                or r["server_epoch"]!=review["prior_plan"]["server_epoch"] for r in controls)):
+        raise ValueError("rollback publication native control cohort changed")
+    if intent["serving_anchors"] is not None:
+        tls._relay_anchor_digest(controls,intent["serving_anchors"])
+    validate_web_relay_control_routes(controls,public_host=controls[0]["control_host"],
+        frontend_port=controls[0]["control_port"],serving_anchors=intent["serving_anchors"])
+    before,after=intent["before"],intent["after"]
+    if tls._web_frontend_review_digest(before) is None or tls._web_frontend_review_digest(after) is None:
+        raise ValueError("rollback publication requires live native reviews")
+    if (before["plan_digest"]!=review["prior_plan"]["digest"]
+            or after["plan_digest"]!=review["successor_plan"]["digest"]
+            or before["server_epoch"]!=review["prior_plan"]["server_epoch"]
+            or after["server_epoch"]!=before["server_epoch"]
+            or before.get("socket_generation")==after.get("socket_generation")
+            or after.get("socket_generation")!=intent["transaction_id"]
+            or {k:v for k,v in before.items() if k not in ("plan_digest","socket_generation","routes")}!=
+                {k:v for k,v in after.items() if k not in ("plan_digest","socket_generation","routes")}):
+        raise ValueError("rollback publication native frontend scope changed")
+    sid=review["publication_id"]
+    old={r["publication_id"]:r for r in before["routes"]}
+    new={r["publication_id"]:r for r in after["routes"]}
+    owners={v["owner_id"]:lid for lid,v in review["cohort"].items()}
+    if (set(old)!=set(review["prior_bindings"]) or set(new)!=set(review["successor_bindings"])
+            or set(new)!=set(old)-{sid} or any(new[k]!=old[k] for k in new)):
+        raise ValueError("rollback publication native successor route changed")
+    for rid,route in old.items():
+        binding=review["prior_bindings"][rid]
+        expected={k:binding[k] for k in ("owner_id","proxy_name","generation","selector_digest")}
+        expected.update(relay_port=binding["port"],lease_id=owners[binding["owner_id"]])
+        if any(route[k]!=v for k,v in expected.items()):
+            raise ValueError("rollback publication native predecessor binding changed")
+    for snap,digest_key,web in ((predecessor,"predecessor_resource_digest",before),
+                                (snapshot,"resource_digest",after)):
+        if snap is None:
+            continue
+        if (snap["digest"]!=intent[digest_key]
+                or snap["digest"]!=_web_ingress_digest({k:v for k,v in snap.items() if k!="digest"})
+                or snap["plan_digest"]!=web["plan_digest"] or snap["phase"]!="STAGED"
+                or snap["pending"] is not None or snap.get("socket_generation")!=web["socket_generation"]
+                or snap.get("boot_id",proof["boot_id"])!=proof["boot_id"]):
+            raise ValueError("rollback publication native resource identity changed")
+        expected_sockets={native_ingress_socket_path(snap["directory"],r,
+            socket_generation=web["socket_generation"]) for r in web["routes"]}
+        if set(snap["sockets"])!=expected_sockets:
+            raise ValueError("rollback publication native resource sockets changed")
+    if predecessor is not None and predecessor["candidate_sha256"]!=intent["prior_sha256"]:
+        raise ValueError("rollback publication predecessor config changed")
+    if snapshot is not None and (any(snapshot[k]!=intent[k] for k in ("transaction_id","prior_sha256","candidate_sha256"))
+            or snapshot.get("rollback_publication_successor")!=rollback_publication_candidate(review)):
+        raise ValueError("rollback publication successor config changed")
+    return intent
+
+
+def prepare_rollback_publication_lease_authorities(review,consents,records,*,native_intent,native_commit):
+    """Exact all-owner PREPARED set. Does not write DB or activate a lane."""
+    from copy import deepcopy
+    candidate=rollback_publication_candidate(review)
+    _validate_rollback_publication_native_intent(native_intent,review,consents)
+    _validate_web_relay_commit_receipt(native_commit,native_intent["digest"])
+    if (native_commit["boot_id"]!=native_intent["native_proof"]["boot_id"]
+            or set(records)!=set(review["cohort"])
+            or any(_port_finalization_lease_identity(lease)!=review["cohort"][lid]
+                or "rollback_publication_authority" in lease or lease["phase"]!="RESERVED"
+                or "control_review" not in lease.get("material_receipt",{}) for lid,lease in records.items())
+            or sorted(native_intent["control_reviews"],key=lambda r:r["lease_id"])!=sorted(
+                [lease["material_receipt"]["control_review"] for lease in records.values()],key=lambda r:r["lease_id"])):
+        raise ValueError("rollback publication exact native cohort changed")
+    projection=_project_rollback_frontend_cohort(review["publication_id"],review["prior_plan"],
+        review["successor_plan"],records)
+    if any(review[k]!=v for k,v in projection.items()):
+        raise ValueError("rollback publication successor cohort changed")
+    updated={}
+    for lid,lease in records.items():
+        authority={"version":1,"state":"PREPARED","publication_id":review["publication_id"],
+            "candidate":deepcopy(candidate),"consent":deepcopy(consents[lid]),"lane":deepcopy(review["lanes"][lid]),
+            "runtime_digest":_web_relay_certificate_runtime_digest(lease),
+            "prior_authority_digest":_web_ingress_digest({
+                k:lease[k] for k in ("certificate_authority","port_finalization_authority") if k in lease}),
+            "native_intent_digest":native_intent["digest"],"native_commit":deepcopy(native_commit)}
+        authority["digest"]=_web_ingress_digest(authority)
+        value={**deepcopy(lease),"rollback_publication_authority":authority}
+        _validate_rollback_publication_lease_authority(value)
+        updated[lid]=value
+    return updated
+
+
+def confirm_rollback_publication_lease_authorities(review,consents,prepared,*,native_intent,native_commit,journal):
+    """Derive exact committed lanes only after a distinct durable journal confirmation.
+
+    Installed caller must independently validate the actual native owner,
+    resource files and worker receipt before and during its SQL transaction.
+    """
+    from copy import deepcopy
+    _validate_rollback_publication_native_intent(native_intent,review,consents,
+        predecessor=journal["web_predecessor"]["resource_record"],snapshot=journal["resource_record"])
+    _validate_web_relay_commit_receipt(native_commit,native_intent["digest"])
+    workers=journal.get("worker_predecessor",{})
+    _validate_web_relay_commit_receipt({"schema_version":1,"intent_digest":native_intent["digest"],
+        "boot_id":workers.get("boot_id"),"workers":workers.get("workers")},native_intent["digest"])
+    if (journal.get("resource_phase")!="ACTIVE" or journal.get("rollback_publication_transition")!=native_intent
+            or journal.get("rollback_publication_commit")!=native_commit
+            or journal.get("current_web_review")!=native_intent["after"]
+            or journal.get("previous_web_review")!=native_intent["before"]
+            or journal.get("candidate_sha256")!=native_intent["candidate_sha256"]
+            or journal.get("previous_sha256")!=native_intent["prior_sha256"]
+            or journal.get("previous_reviews")!=native_intent["control_reviews"]
+            or journal.get("current_reviews")!=native_intent["control_reviews"]
+            or journal.get("previous_serving_anchors")!=native_intent["serving_anchors"]
+            or journal.get("current_serving_anchors")!=native_intent["serving_anchors"]
+            or native_commit["boot_id"]!=native_intent["native_proof"]["boot_id"]
+            or workers["boot_id"]!=native_commit["boot_id"]
+            or {tuple(w) for w in workers["workers"]}&{tuple(w) for w in native_commit["workers"]}):
+        raise ValueError("rollback publication durable native journal commit unavailable")
+    prior={lid:{k:v for k,v in lease.items() if k!="rollback_publication_authority"}
+        for lid,lease in prepared.items()}
+    if prepare_rollback_publication_lease_authorities(review,consents,prior,
+            native_intent=native_intent,native_commit=native_commit)!=prepared:
+        raise ValueError("rollback publication prepared cohort changed")
+    result=deepcopy(prepared)
+    for lease in result.values():
+        authority=lease["rollback_publication_authority"]
+        authority["state"]="COMMITTED"
+        if authority["lane"]["action"]=="RETIRE":
+            lease["phase"]="RETIRING"
+        authority["digest"]=_web_ingress_digest({k:v for k,v in authority.items() if k!="digest"})
+        _validate_rollback_publication_lease_authority(lease)
+    return result
+
+
 def web_relay_effective_plan_digest(lease):
     """Return only a serving-effective plan, never a prepared DB receipt."""
+    if "rollback_publication_authority" in lease:
+        lane=_validate_rollback_publication_lease_authority(lease)
+        if lease["rollback_publication_authority"]["state"]!="COMMITTED":
+            raise ValueError("rollback publication authority awaits durable journal commit")
+        if lane["action"]!="RETAIN":
+            raise ValueError("rollback publication retired lane has no serving authority")
+        return lane["successor_scope"]["plan_digest"]
     effective=_validated_certificate_plan_digest(lease)
     if ('certificate_authority' in lease
             and lease['certificate_authority']['state']!='COMMITTED'):
@@ -8023,6 +8298,8 @@ def _validated_certificate_plan_digest(lease):
 def _web_relay_effective_scope(lease):
     scope=lease['scope']
     effective=web_relay_effective_plan_digest(lease)
+    if "rollback_publication_authority" in lease:
+        return _validate_rollback_publication_lease_authority(lease)["successor_scope"]
     if "port_finalization_authority" in lease:
         return _validate_port_finalization_lease_authority(lease)
     if effective==scope['plan_digest']:
@@ -8035,10 +8312,13 @@ def _web_relay_effective_scope(lease):
 def web_relay_policy_route(lease,wire):
     if not isinstance(wire,dict) or lease["scope"]["routes"].get(wire.get("proxy_name"))!=wire:
         raise ValueError("relay signed wire route changed")
-    if "port_finalization_authority" not in lease:
+    if "port_finalization_authority" not in lease and "rollback_publication_authority" not in lease:
         web_relay_effective_plan_digest(lease)
         return wire
-    return _web_relay_effective_scope(lease)["routes"][wire["proxy_name"]]
+    effective=_web_relay_effective_scope(lease)["routes"].get(wire["proxy_name"])
+    if effective is None:
+        raise ValueError("relay route retired by rollback publication")
+    return effective
 
 
 def _web_relay_runtime_same(current,observed):
@@ -8400,7 +8680,7 @@ def _web_relay_leases_locked(plane):
                                   (_WEB_RELAY_LEASE_PREFIX+'*',)):
         lease=json.loads(row['value'],object_pairs_hook=_unique_json)
         fields={'schema_version','lease_id','phase','scope','created_at','expires_at'}
-        if (not isinstance(lease,dict) or set(lease)-{'material_receipt','runtime_claim','direct_ingress','retirement_receipt','renew_until','replacement','promotion_intent','promotion_commit','promotion_anchor','certificate_authority','port_finalization_authority'}!=fields
+        if (not isinstance(lease,dict) or set(lease)-{'material_receipt','runtime_claim','direct_ingress','retirement_receipt','renew_until','replacement','promotion_intent','promotion_commit','promotion_anchor','certificate_authority','port_finalization_authority','rollback_publication_authority'}!=fields
                 or type(lease['schema_version']) is not int or lease['schema_version']!=1
                 or not isinstance(lease['lease_id'],str)
                 or not re.fullmatch(r'[0-9a-f]{32}',lease['lease_id'])
@@ -8469,6 +8749,8 @@ def _web_relay_leases_locked(plane):
             _validated_certificate_plan_digest(lease)
         if "port_finalization_authority" in lease:
             _validate_port_finalization_lease_authority(lease)
+        if "rollback_publication_authority" in lease:
+            _validate_rollback_publication_lease_authority(lease)
         scope=lease['scope']
         ports=_web_relay_lease_ports(lease)
         owner=scope.get('owner_id')
@@ -9390,7 +9672,7 @@ def observe_authenticated_web_certificate_successor(plane,verifier,headers,raw,*
             effective=_validated_certificate_plan_digest(lease)
             candidate=None
             if stage is not None:
-                if "port_finalization_authority" in lease:
+                if "port_finalization_authority" in lease or "rollback_publication_authority" in lease:
                     raise ValueError("certificate succession requires lease rollover")
                 cohort=stage['lease_set']
                 if (cohort['prior_plan_digest']!=effective
