@@ -297,6 +297,56 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
             self.assertEqual(lifecycle.reconcile_once(self.root)["port_web_rollback_state"],"OBSERVED_NOT_ACTIVE")
             self.assertEqual(report.call_count,2)
 
+    def test_rollback_restart_lifecycle_retries_receipt_and_refuses_old_authority(self):
+        import time,base64
+        import drlink_mgmt_sync as mgmt
+        import frp_frontend as f
+        now=int(time.time())
+        req={"version":1,"state":"RESTART_REVIEW_SELECTED","activation":"NOT_ACTIVE",
+            "publication_id":"pub","owner_id":"a"*32,"server_epoch":"new","retained_epoch":"old",
+            "generation":2,"intent_digest":"b"*64,"stage_digest":"c"*64,
+            "candidate_digest":"d"*64,"preparation_digest":"e"*64,"review_digest":"f"*64,
+            "challenge":"1"*64,"issued_at":now,"expires_at":now+120}
+        req["digest"]=f._web_ingress_digest(req)
+        ack={"version":1,"state":"RESTART_REVIEW_OBSERVED","activation":"NOT_ACTIVE",
+            "request_digest":req["digest"],"configuration_digest":"2"*64,
+            **{k:req[k] for k in ("owner_id","publication_id","server_epoch","generation","candidate_digest")},
+            "observed_at":now,"signature":base64.b64encode(b"fixture-signature").decode()}
+        heartbeat={"state":"connected","server_epoch":"new","remote_service_negotiated":["epoch_v1"],
+            "remote_service_requests":[],"port_web_rollback_restart":req}
+        with mock.patch.object(mgmt,"resolve_mgmt_base_url",return_value="https://control.example.com"), \
+             mock.patch.object(mgmt,"mgmt_insecure_tls_enabled",return_value=False), \
+             mock.patch.object(mgmt,"_load_response_mac",return_value="a"*64), \
+             mock.patch.object(f,"requested_agent_port_releases",return_value=[]), \
+             mock.patch.object(mgmt,"_request_json",return_value=heartbeat) as request:
+            self.assertEqual(mgmt.report_agent_lifecycle_on_server(root=self.root),heartbeat)
+            self.assertTrue(request.call_args.args[2]["port_web_rollback_restart_v1"])
+            request.return_value={**heartbeat,"server_epoch":"old"}
+            with self.assertRaisesRegex(mgmt.MgmtSyncError,"Unexpected Port restart"):
+                mgmt.report_agent_lifecycle_on_server(root=self.root)
+            request.return_value={**heartbeat,"port_web_rollback_restart_ack":ack}
+            self.assertEqual(mgmt.report_agent_lifecycle_on_server(root=self.root,port_rollback_restart_ack=ack),request.return_value)
+            self.assertEqual(request.call_args.args[2]["port_web_rollback_restart_ack"],ack)
+            request.return_value=heartbeat
+            with self.assertRaisesRegex(mgmt.MgmtSyncError,"not confirmed"):
+                mgmt.report_agent_lifecycle_on_server(root=self.root,port_rollback_restart_ack=ack)
+        with mock.patch.object(lifecycle,"heartbeat_once",side_effect=[heartbeat,heartbeat,
+                {**heartbeat,"port_web_rollback_restart_ack":ack}]), \
+             mock.patch.object(lifecycle,"load_lifecycle_intent",return_value="running"), \
+             mock.patch.object(lifecycle,"reconciliation_needed",return_value=False), \
+             mock.patch.object(lifecycle,"local_verification_retry_needed",return_value=False), \
+             mock.patch.object(lifecycle,"current_runtime_verification_lost",return_value=False), \
+             mock.patch.object(cp,"ControlPlane"),mock.patch.object(v24,"ensure_v2_schema"), \
+             mock.patch.object(f,"store_agent_rollback_restart_observation",return_value=ack), \
+             mock.patch.object(mgmt,"report_agent_lifecycle_on_server",side_effect=[
+                mgmt.MgmtSyncError("lost receipt"),{"port_web_rollback_restart_ack":ack}]) as report, \
+             mock.patch.object(f,"retain_agent_rollback_launch") as launch:
+            self.assertEqual(lifecycle.reconcile_once(self.root)["port_web_rollback_generation_state"],"GENERATION_PENDING")
+            self.assertEqual(lifecycle.reconcile_once(self.root)["port_web_rollback_generation_state"],"RESTART_REVIEW_OBSERVED_NOT_ACTIVE")
+            self.assertEqual(lifecycle.reconcile_once(self.root)["port_web_rollback_generation_state"],"RESTART_REVIEW_OBSERVED_NOT_ACTIVE")
+            self.assertEqual(report.call_count,2)
+            launch.assert_not_called()
+
     def test_rollback_generation_delivery_retries_lost_signed_receipt_without_runtime(self):
         import time,base64
         import drlink_mgmt_sync as mgmt

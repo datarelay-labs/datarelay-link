@@ -3861,13 +3861,65 @@ class HsiServiceHostnames(unittest.TestCase):
                                         with self.assertRaisesRegex(ValueError,"dedicated serving recovery"):
                                             owner.recover_stale_epoch(sid,ri["digest"],epoch)
                                         self.assertEqual(real.load_registry(),successor)
+                                        # New epoch, new challenge; signed historical
+                                        # observation is never a registration grant.
+                                        f.withdraw_agent_rollback_launches(ap)
+                                        with mock.patch.object(drlink_mcp_tls,"_read_private_relay_frontend_journal",return_value=None), \
+                                             mock.patch.object(drlink_mcp_tls,"_read_web_resource_inventory",return_value={}):
+                                            selected=owner.select_committed_cold_restart(sid,prepared["digest"],epoch)
+                                            self.assertEqual(owner.select_committed_cold_restart(sid,prepared["digest"],epoch),selected)
+                                            req=selected["request"]
+                                            self.assertEqual(req["server_epoch"],epoch)
+                                            self.assertEqual(req["retained_epoch"],ri["server_epoch"])
+                                            self.assertNotIn("grant",req)
+                                            restart_caps={**adopt_caps,"port_web_rollback_restart_v1":True}
+                                            response=sync.server_report_agent_lifecycle(self.plane,auth,restart_caps)
+                                            self.assertEqual(response["port_web_rollback_restart"],req)
+                                            self.assertNotIn("port_web_rollback_registration_grant",response)
+                                            self.assertNotIn("port_web_rollback_restart",sync.server_report_agent_lifecycle(self.plane,auth,adopt_caps))
+                                            foreign=sync.MgmtAuthContext(OWNER_B,successor["clients"][OWNER_B],"fixture",1,allocator=real)
+                                            with self.assertRaisesRegex(ValueError,"explicitly enrolled"):
+                                                f.port_rollback_restart_delivery(self.plane,foreign,epoch)
+                                            # The fixture's second owner is not enrolled. Isolate
+                                            # owner selection after the enrollment boundary as well.
+                                            with mock.patch.object(f,"_relay_management_identity",return_value="foreign"):
+                                                self.assertEqual(f.port_rollback_restart_delivery(self.plane,foreign,epoch),{})
+                                            with self.assertRaisesRegex(ValueError,"identity or epoch"):
+                                                f.store_agent_rollback_restart_observation(ap,req,root=str(agent_root),observed_epoch=ri["server_epoch"])
+                                            ack=f.store_agent_rollback_restart_observation(ap,req,root=str(agent_root),observed_epoch=epoch)
+                                            self.assertEqual(f.store_agent_rollback_restart_observation(ap,req,root=str(agent_root),observed_epoch=epoch),ack)
+                                            bad={**ack,"configuration_digest":"0"*64}
+                                            with self.assertRaisesRegex(sync.MgmtSyncError,"not accepted"):
+                                                sync.server_report_agent_lifecycle(self.plane,auth,{**restart_caps,"port_web_rollback_restart_ack":bad})
+                                            response=sync.server_report_agent_lifecycle(self.plane,auth,{**restart_caps,"port_web_rollback_restart_ack":ack})
+                                            self.assertEqual(response["port_web_rollback_restart_ack"],ack)
+                                            saved=f._rollback_restart_record(self.plane,sid,hold,prepared)
+                                            self.assertEqual(saved["ack"],ack)
+                                            self.plane.conn.execute("BEGIN IMMEDIATE")
+                                            try:
+                                                changed={**recovered,"cold_frontend":{**new_cold,"workers":[[227,"146"]]}}
+                                                changed["digest"]=f._web_ingress_digest({k:v for k,v in changed.items() if k!="digest"})
+                                                with self.assertRaisesRegex(ValueError,"in-flight native generation changed"):
+                                                    f._write_rollback_restart_selection(self.plane,hold,prepared,changed)
+                                            finally:
+                                                self.plane._rollback_open_transaction()
+                                            self.assertTrue(f.port_rollback_candidate_fenced(self.plane,ri["candidate_proxy_name"]))
+                                            self.assertFalse(f.main_frps_registration_allowed(self.plane,{"proxy_name":ri["candidate_proxy_name"],"proxy_type":"tcp","remote_port":port}))
+                                            self.assertEqual(dict(self.plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone()),review["successor_publication"])
+                                            self.assertEqual(config.read_bytes(),untouched_config)
+                                            self.assertEqual(state_path.read_bytes(),untouched_state)
+                                            self.assertTrue(all(l["state"]=="WITHDRAWN" for l in f.agent_rollback_launches(ap.conn).values()))
+                                        with mock.patch("time.time",return_value=req["expires_at"]):
+                                            self.assertNotIn("port_web_rollback_restart",sync.server_report_agent_lifecycle(self.plane,auth,restart_caps))
+                                            with self.assertRaisesRegex(ValueError,"expired"):
+                                                f.store_agent_rollback_restart_observation(ap,req,root=str(agent_root),observed_epoch=epoch)
                                 self.plane.conn.execute("BEGIN IMMEDIATE")
                                 try:
                                     self.plane.conn.execute("DELETE FROM system_meta WHERE key=?",
                                         (f._PORT_WEB_ROLLBACK_PUBLICATION_PREFIX+sid,))
-                                    # Restoring the historical record is not necessary to
-                                    # retain the original hold's candidate fence.
-                                    self.assertTrue(f.port_rollback_candidate_fenced(self.plane,ri["candidate_proxy_name"]))
+                                    # An orphaned restart record fails closed.
+                                    with self.assertRaisesRegex(ValueError,"orphan rollback restart"):
+                                        f.port_rollback_candidate_fenced(self.plane,ri["candidate_proxy_name"])
                                 finally:
                                     self.plane._rollback_open_transaction()
                                 return reserved

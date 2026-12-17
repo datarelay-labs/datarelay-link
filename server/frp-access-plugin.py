@@ -4947,7 +4947,7 @@ class SharedRelayFrontendOwner:
     def reconcile_port_rollback_readiness(self,*,reserve_digest=None,abort_digest=None,stage_digest=None,
             registration_stage=None,observe_grant=None,apply_grant=None,reverse_grant=None,adopt_grant=None,
             recover_digest=None,recover_epoch=None,publication_grant=None,publication_commit=None,
-            publication_recover=None,publication_epoch=None):
+            publication_recover=None,publication_epoch=None,select_restart=False):
         """Selected native owner; reserve/abort only on exact internal dispatch.
 
         Ordinary reconciliation never reserves from a review or observation.
@@ -4959,7 +4959,8 @@ class SharedRelayFrontendOwner:
         if (len(choices)>1 or len(operations)>1 or (operations and stage_digest is None)
                 or (recover_digest is None)!=(recover_epoch is None)
                 or publication_commit is not None and publication_grant is None
-                or (publication_recover is None)!=(publication_epoch is None)):
+                or (publication_recover is None)!=(publication_epoch is None)
+                or type(select_restart) is not bool or select_restart and publication_recover is None):
             raise ValueError("Port rollback reservation, abort and staging are exclusive")
         dispatch_digest=choices[0] if choices else None
         import frp_frontend as frontend
@@ -5167,6 +5168,9 @@ class SharedRelayFrontendOwner:
                     if publication_recover is not None:
                         if stage is not None:
                             raise ValueError("rollback committed recovery requires cold native owner")
+                        if select_restart:
+                            return owner.select_committed_cold_restart(record["intent"]["publication_id"],
+                                publication_recover,publication_epoch)
                         return owner.review_committed_cold_recovery(record["intent"]["publication_id"],
                             publication_recover,publication_epoch)
                     if publication_grant is not None:

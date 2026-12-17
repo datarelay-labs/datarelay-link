@@ -292,6 +292,21 @@ def _reconcile_once(root: Optional[str] = None) -> dict:
         if (not root or str(root)=="/") and platform.system()=="Linux":
             from frp_frontend import withdraw_agent_rollback_launches
             withdraw_agent_rollback_launches(plane,keep=launch_keep)
+        restart=(heartbeat or {}).get("port_web_rollback_restart")
+        if restart is not None:
+            try:
+                from frp_frontend import store_agent_rollback_restart_observation
+                from drlink_mgmt_sync import report_agent_lifecycle_on_server
+                ack=store_agent_rollback_restart_observation(plane,restart,root=root,
+                    observed_epoch=heartbeat.get("server_epoch"))
+                if heartbeat.get("port_web_rollback_restart_ack")!=ack:
+                    confirmed=report_agent_lifecycle_on_server(root=root,state="connected",port_rollback_restart_ack=ack)
+                    if confirmed.get("port_web_rollback_restart_ack")!=ack:
+                        raise ValueError("rollback restart observation not confirmed")
+                generation_status="RESTART_REVIEW_OBSERVED_NOT_ACTIVE"
+            except (ValueError,OSError,RuntimeError,ControlPlaneError,MgmtSyncError,LockTimeout,KeyError,TypeError):
+                generation_status="GENERATION_PENDING"
+                logging.getLogger(__name__).warning("Port rollback restart review pending; candidate fenced")
         retirement=(heartbeat or {}).get("port_web_retirement_intent")
         retirement_status=None
         if retirement is not None:
