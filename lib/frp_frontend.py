@@ -1633,7 +1633,7 @@ def _port_finalization_records(plane):
 
 
 # Installed payload capability for the existing verified-update/restore gates.
-PORT_TRANSITION_RESTORE_FLOOR = 16
+PORT_TRANSITION_RESTORE_FLOOR = 17
 
 
 def has_port_transition_state(conn):
@@ -1643,8 +1643,8 @@ def has_port_transition_state(conn):
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='system_meta'").fetchone():
         return False
     return conn.execute("SELECT 1 FROM system_meta WHERE key GLOB 'port_web_*' "
-        "OR (key GLOB 'web_relay_lease:*' AND instr(value,?)>0) LIMIT 1",
-        ('"rollback_publication_authority"',)).fetchone() is not None
+        "OR (key GLOB 'web_relay_lease:*' AND (instr(value,?)>0 OR instr(value,?)>0)) LIMIT 1",
+        ('"rollback_publication_authority"','"native_boot"')).fetchone() is not None
 
 
 def port_transition_update_floor_required(db, installed_module):
@@ -1706,8 +1706,9 @@ def _port_transition_settled_inventory(conn,*,allow_rollback_review=False):
     # Ordinary restore must never discard it by treating the absence of
     # the publication marker as a settled/legacy installation.
     if conn.execute("SELECT 1 FROM system_meta WHERE key GLOB 'web_relay_lease:*' "
-            "AND instr(value,?)>0 LIMIT 1",('"rollback_publication_authority"',)).fetchone():
-        raise ValueError("Rollback publication lane authority requires reviewed recovery")
+            "AND (instr(value,?)>0 OR instr(value,?)>0) LIMIT 1",
+            ('"rollback_publication_authority"','"native_boot"')).fetchone():
+        raise ValueError("Rollback publication lane or native boot authority requires reviewed recovery")
     keys=(_PORT_FINALIZATION_HOLD_PREFIX+"*",_PORT_WEB_SERVER_ABSENCE_PREFIX+"*")
     if allow_rollback_review:
         keys+=(_PORT_WEB_ROLLBACK_PREFIX+"*",)
@@ -9608,10 +9609,7 @@ def _web_relay_leases_locked(plane):
                     raise ValueError('invalid retained relay control review')
         if 'runtime_claim' in lease:
             claim=lease['runtime_claim']
-            if ('material_receipt' not in lease or not isinstance(claim,dict)
-                    or set(claim)!={'claim_id','claimed_at'}
-                    or not isinstance(claim['claim_id'],str) or not re.fullmatch(r'[0-9a-f]{32}',claim['claim_id'])
-                    or type(claim['claimed_at']) is not int
+            if ('material_receipt' not in lease or not _valid_web_relay_runtime_claim(claim)
                     or not lease['material_receipt']['issued_at']<=claim['claimed_at']<lease['expires_at']):
                 raise ValueError('invalid durable relay runtime claim')
         if 'retirement_receipt' in lease:
@@ -10306,6 +10304,85 @@ def web_relay_draining_current(plane,allocator,lease):
     return _web_relay_authority_current(plane,allocator,lease,draining=True)
 
 
+def _valid_web_relay_runtime_claim(claim):
+    """Historical claims remain readable but cannot prove a native reboot."""
+    if (not isinstance(claim,dict) or set(claim) not in (
+            {"claim_id","claimed_at"},{"claim_id","claimed_at","native_boot"})
+            or not isinstance(claim["claim_id"],str) or not re.fullmatch(r"[0-9a-f]{32}",claim["claim_id"])
+            or type(claim["claimed_at"]) is not int):
+        return False
+    native=claim.get("native_boot")
+    return "native_boot" not in claim or (isinstance(native,dict)
+        and set(native)=={"host_digest","boot_id"}
+        and isinstance(native["host_digest"],str) and re.fullmatch(r"[0-9a-f]{64}",native["host_digest"])
+        and isinstance(native["boot_id"],str) and re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}",native["boot_id"])
+        and native["boot_id"]!="00000000-0000-0000-0000-000000000000")
+
+
+def installed_relay_boot_identity():
+    """Canonical native Allocator, same host and volatile runtime mount.
+
+    Never persist or expose the raw machine identity. A noncanonical mount,
+    missing identity or unknown service owner is not reboot evidence.
+    """
+    import drlink_mcp_tls as tls
+    tls._require_installed_source_service("drlink-allocator.service")
+    path=Path("/etc/machine-id")
+    if path.resolve(strict=True)!=path:
+        raise ValueError("native relay machine identity is not canonical")
+    with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),"rb") as stream:
+        info=os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022:
+            raise ValueError("native relay machine identity unavailable")
+        raw=stream.read(128).strip()
+    if not re.fullmatch(rb"[0-9a-f]{32}",raw) or raw==b"0"*32:
+        raise ValueError("native relay machine identity unavailable")
+    run=Path("/run")
+    workspace=Path("/run/drlink/allocator")
+    if (run.resolve(strict=True)!=run or workspace.resolve(strict=True)!=workspace
+            or not os.path.ismount(run) or os.path.ismount(workspace)
+            or os.path.ismount(workspace.parent)
+            or workspace.stat().st_dev!=run.stat().st_dev):
+        raise ValueError("native relay volatile workspace unavailable")
+    # Read the kernel mount table, not a filesystem naming convention.
+    with open("/proc/self/mountinfo",encoding="ascii") as stream:
+        mounts=[]
+        for i,line in enumerate(stream):
+            if i>=65536:
+                raise ValueError("native mount inventory exceeds bound")
+            left,sep,right=line.partition(" - ")
+            fields=left.split();fs=right.split()
+            if not sep or len(fields)<6 or not fs:
+                raise ValueError("native mount inventory unavailable")
+            if fields[4]=="/run":
+                mounts.append((fields[3],fs[0]))
+            elif fields[4]=="/run/drlink" or fields[4].startswith("/run/drlink/allocator/") or fields[4]=="/run/drlink/allocator":
+                raise ValueError("native relay workspace has nested mount")
+        if mounts!=[("/", "tmpfs")]:
+            raise ValueError("native relay workspace is not on canonical volatile mount")
+    for parent in (run,workspace.parent):
+        info=parent.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022:
+            raise ValueError("native relay workspace ancestry changed")
+    info=workspace.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid!=0 or stat.S_IMODE(info.st_mode)!=0o700:
+        raise ValueError("native relay workspace ownership changed")
+    return {"host_digest":hashlib.sha256(b"drlink-private-relay-host-v1:"+raw).hexdigest(),
+            "boot_id":tls._native_boot_id()}
+
+
+def rebooted_web_relay_claim(plane,lease,identity):
+    """Only an exact same-host, same-epoch, earlier native boot can retire a claim."""
+    claim=lease.get("runtime_claim")
+    if not _valid_web_relay_runtime_claim(claim) or "native_boot" not in claim:
+        return False
+    old=claim["native_boot"]
+    epoch=plane.conn.execute("SELECT epoch FROM server_epoch WHERE id=1").fetchone()
+    return (lease["phase"]=="RETIRING" and "direct_ingress" not in lease
+        and old["host_digest"]==identity["host_digest"] and old["boot_id"]!=identity["boot_id"]
+        and epoch is not None and epoch[0]==lease["scope"]["server_epoch"])
+
+
 def claim_web_relay_runtime(plane,allocator,lease,*,preparation_predecessor=None):
     """Durable one-shot child-start admission; never a listener or policy grant.
 
@@ -10318,6 +10395,14 @@ def claim_web_relay_runtime(plane,allocator,lease,*,preparation_predecessor=None
     import drlink_mgmt_sync as mgmt
     if plane.conn.in_transaction:
         raise ValueError('relay runtime claim requires independent transaction')
+    native=None
+    if Path(plane.root or '/').resolve()==Path('/'):
+        try:
+            native=installed_relay_boot_identity()
+        except (OSError,ValueError):
+            # Legacy/noncanonical volatile layout can still serve using the
+            # existing claim contract, but cannot claim reboot retirement.
+            _LOG.warning('Native relay boot evidence unavailable; cold claims remain quarantined')
     with allocator.registry_lock():
         state=allocator.load_registry()
         def writer():
@@ -10338,7 +10423,12 @@ def claim_web_relay_runtime(plane,allocator,lease,*,preparation_predecessor=None
             now=int(time.time())
             if not current['material_receipt']['issued_at']<=now<web_relay_operational_deadline(current):
                 raise ValueError('relay runtime claim expired')
-            current={**current,'runtime_claim':{'claim_id':secrets.token_hex(16),'claimed_at':now}}
+            claim={'claim_id':secrets.token_hex(16),'claimed_at':now}
+            if native is not None:
+                if installed_relay_boot_identity()!=native:
+                    raise ValueError('native relay boot identity changed before claim')
+                claim['native_boot']=native
+            current={**current,'runtime_claim':claim}
             _web_relay_store_lease(plane,current)
             return current
         return plane.operate('web-relay-runtime-claim','Claimed private relay child lifetime; not active',writer)
@@ -11856,7 +11946,7 @@ def _validate_web_relay_committed_selection(selection):
     prior_material=selection['predecessor_material']
     material_fields={'csr_sha256','agent_certificate_sha256','server_certificate_sha256',
                      'issued_at','control_review'}
-    if (not isinstance(claim,dict) or set(claim)!={'claim_id','claimed_at'}
+    if (not _valid_web_relay_runtime_claim(claim)
             or claim['claim_id']!=intent['candidate_claim_id']
             or not isinstance(material,dict) or set(material)!=material_fields
             or not isinstance(prior_material,dict) or set(prior_material)!=material_fields
@@ -11960,8 +12050,7 @@ def _web_relay_reviewed_anchors(reviews,anchors):
         link=anchor['replacement']
         claim=anchor['runtime_claim']
         if (type(anchor['created_at']) is not int
-                or not isinstance(claim,dict) or set(claim)!={'claim_id','claimed_at'}
-                or type(claim['claimed_at']) is not int
+                or not _valid_web_relay_runtime_claim(claim)
                 or not anchor['created_at']<=anchor['material_receipt']['issued_at']<=claim['claimed_at']
                 or current not in reviews or current.get('replacement')!=link
                 or current['owner_id'] in result

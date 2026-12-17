@@ -665,7 +665,10 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
         owner.reviews=[]
         supervisor._web_resources=None
         supervisor._ingress=None
+        supervisor._draining_ingress=None
+        supervisor._direct_ingress={}
         lease={"lease_id":"lease","phase":"RETIRING",
+               "runtime_claim":{"claim_id":"a"*32,"claimed_at":1},
                "material_receipt":{"control_review":{"lease_id":"lease"}}}
         retired={**lease,"retirement_receipt":{"claim_id":"fixture"}}
         supervisor._lanes={"lease":{"lease":lease}}
@@ -706,12 +709,85 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
                     raise ValueError("receipt changed")
             cold_release.side_effect=release_cold
             self.assertEqual(owner._release_retired_lanes(),1)
+            unclaimed={k:v for k,v in lease.items() if k!="runtime_claim"}
+            ledger.return_value=({"lease":unclaimed},set())
+            self.assertEqual(owner._release_retired_lanes(),1)
+            self.assertEqual(cold_release.call_args.args[2],unclaimed)
+            supervisor.persist_local_retirement.assert_called_once_with(lease)
+            ledger.return_value=({"lease":retired},set())
             owner.generation._workers.return_value={(789,123)}
             self.assertEqual(owner._release_retired_lanes(),0)
             owner.generation.verify_exact.return_value=False
             with self.assertRaisesRegex(ValueError,"generation proof"):
                 owner._release_retired_lanes()
             self.assertTrue(owner.blocked)
+
+    def test_cold_reboot_relay_releases_only_with_fresh_exact_retirement(self):
+        from unittest import mock
+        import hashlib
+        from types import SimpleNamespace
+        import drlink_mcp_tls as tls
+        import frp_frontend as frontend
+        owner=object.__new__(self.plugin.SharedRelayFrontendOwner)
+        supervisor=mock.Mock()
+        supervisor._allocator.registry_lock=mock.MagicMock()
+        supervisor._lanes={};supervisor._direct_ingress={}
+        supervisor._web_resources=None;supervisor._ingress=None;supervisor._draining_ingress=None
+        owner.supervisor=supervisor;owner.blocked=False;owner._web_stage=None;owner.reviews=[]
+        owner.generation=mock.Mock();owner.generation.base=Path("/")
+        raw=b"clean";owner.sha256=hashlib.sha256(raw).hexdigest()
+        workers=frozenset({(200,"20")})
+        owner.generation.path.read_bytes.return_value=raw
+        owner.generation.verified_generation=(owner.sha256,workers)
+        owner.generation.reload_pending=False;owner.generation.verify_exact.return_value=True
+        owner.generation._workers.return_value=workers
+        owner.generation._source_boundary_current.return_value=True
+        old={"host_digest":"a"*64,"boot_id":"11111111-1111-4111-8111-111111111111"}
+        new={**old,"boot_id":"22222222-2222-4222-8222-222222222222"}
+        lease={"lease_id":"lease","phase":"RETIRING","scope":{"server_epoch":"epoch"},
+               "runtime_claim":{"claim_id":"a"*32,"claimed_at":1,"native_boot":old},
+               "material_receipt":{"control_review":{"lease_id":"lease"}}}
+        retired={**lease,"retirement_receipt":{"claim_id":"a"*32}}
+        supervisor._plane.conn.execute.return_value.fetchone.return_value=("epoch",)
+        def persist(plane,allocator,current,*,local_absence):
+            self.assertEqual(current,lease)
+            if not local_absence(current):
+                raise ValueError("reboot absence changed")
+            return retired
+        def release(plane,allocator,current,*,supervisor_absence):
+            self.assertEqual(current,retired)
+            self.assertTrue(supervisor_absence(current))
+        with mock.patch.object(tls,"_read_web_resource_record",return_value=None), \
+             mock.patch.object(tls,"_read_private_relay_frontend_journal",return_value=None), \
+             mock.patch.object(frontend,"_web_relay_leases_locked",return_value=({"lease":lease},set())), \
+             mock.patch.object(frontend,"installed_relay_boot_identity",return_value=old) as identity, \
+             mock.patch.object(self.plugin.os,"scandir") as scan, \
+             mock.patch.object(frontend,"_web_relay_lease_ports",return_value=[18001]), \
+             mock.patch.object(frontend,"_web_relay_port_unoccupied",return_value=True) as free, \
+             mock.patch.object(frontend,"record_web_relay_runtime_retired",side_effect=persist) as record, \
+             mock.patch.object(frontend,"release_retired_web_relay_lease",side_effect=release) as reclaim:
+            scan.return_value.__enter__.return_value=[]
+            self.assertEqual(owner._release_retired_lanes(),0)
+            identity.return_value={**new,"host_digest":"b"*64}
+            self.assertEqual(owner._release_retired_lanes(),0)
+            identity.return_value=new
+            supervisor._plane.conn.execute.return_value.fetchone.return_value=("restored",)
+            self.assertEqual(owner._release_retired_lanes(),0)
+            supervisor._plane.conn.execute.return_value.fetchone.return_value=("epoch",)
+            scan.return_value.__enter__.return_value=[SimpleNamespace(name="relay-unknown")]
+            self.assertEqual(owner._release_retired_lanes(),0)
+            scan.return_value.__enter__.return_value=[]
+            free.return_value=False
+            self.assertEqual(owner._release_retired_lanes(),0)
+            record.assert_not_called();reclaim.assert_not_called()
+            free.return_value=True
+            owner.generation._workers.return_value={(201,"21")}
+            self.assertEqual(owner._release_retired_lanes(),0)
+            record.assert_not_called()
+            owner.generation._workers.return_value=workers
+            self.assertEqual(owner._release_retired_lanes(),1)
+            record.assert_called_once();reclaim.assert_called_once()
+            supervisor.stop.assert_not_called()
 
     def test_private_relay_dispatch_withholds_material_until_child_ready(self):
         from unittest import mock

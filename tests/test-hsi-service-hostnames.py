@@ -6017,6 +6017,30 @@ class HsiServiceHostnames(unittest.TestCase):
             # supervisor lifetime. This fixture exercises reservation and
             # recovery, not raw passthrough adoption or real traffic.
             retained=frp_frontend._web_relay_leases_locked(self.plane)[0][claimed["lease_id"]]
+            # Durable boot-bound claims remain valid in the existing SQLite
+            # reader; historical claims do not gain reboot evidence.
+            f=frp_frontend
+            old_boot={"host_digest":"a"*64,"boot_id":"11111111-1111-4111-8111-111111111111"}
+            new_boot={**old_boot,"boot_id":"22222222-2222-4222-8222-222222222222"}
+            self.assertFalse(f.rebooted_web_relay_claim(self.plane,retained,new_boot))
+            self.plane.conn.execute("SAVEPOINT reboot_claim")
+            try:
+                durable={**retained,"runtime_claim":{**retained["runtime_claim"],"native_boot":old_boot}}
+                f._web_relay_store_lease(self.plane,durable)
+                read=f._web_relay_leases_locked(self.plane)[0][claimed["lease_id"]]
+                self.assertEqual(read,durable)
+                self.assertTrue(f.rebooted_web_relay_claim(self.plane,read,new_boot))
+                self.assertFalse(f.rebooted_web_relay_claim(self.plane,read,old_boot))
+                self.assertFalse(f.rebooted_web_relay_claim(self.plane,read,{**new_boot,"host_digest":"b"*64}))
+                self.assertFalse(f.rebooted_web_relay_claim(self.plane,{**read,"direct_ingress":{}},new_boot))
+                self.assertFalse(f.rebooted_web_relay_claim(self.plane,{**read,"phase":"RESERVED"},new_boot))
+                bad={**durable,"runtime_claim":{**durable["runtime_claim"],"native_boot":{**old_boot,"boot_id":"invalid"}}}
+                f._web_relay_store_lease(self.plane,bad)
+                with self.assertRaisesRegex(ValueError,"invalid durable relay runtime claim"):
+                    f._web_relay_leases_locked(self.plane)
+            finally:
+                self.plane.conn.execute("ROLLBACK TO reboot_claim")
+                self.plane.conn.execute("RELEASE reboot_claim")
             direct_proxy=next(iter(retained["scope"]["routes"]))
             route=retained["scope"]["routes"][direct_proxy]
             retained["direct_ingress"]={direct_proxy:{

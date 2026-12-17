@@ -3031,8 +3031,42 @@ class SharedRelayFrontendOwner:
         import frp_frontend as frontend
         with supervisor._allocator.registry_lock():
             records,_=frontend._web_relay_leases_locked(supervisor._plane)
+        def unclaimed(lease):
+            # Material issuance is not child-start authority. The durable
+            # one-shot claim precedes every local path, callback and child.
+            lid=lease["lease_id"]
+            return ("material_receipt" in lease and "runtime_claim" not in lease
+                    and "direct_ingress" not in lease and lid not in supervisor._lanes
+                    and not any(key[0]==lid for key in getattr(supervisor,"_direct_ingress",{}))
+                    and not any(r["lease_id"]==lid for r in self.reviews))
+        def reboot_identity():
+            if (self.generation.base!=Path("/") or supervisor._lanes
+                    or getattr(supervisor,"_direct_ingress",{})
+                    or getattr(supervisor,"_ingress",None) is not None
+                    or getattr(supervisor,"_draining_ingress",None) is not None):
+                return None
+            try:
+                identity=frontend.installed_relay_boot_identity()
+                with os.scandir("/run/drlink/allocator") as entries:
+                    # A current owner or leftover directory cannot be
+                    # silently treated as absent, even after a real reboot.
+                    for index,entry in enumerate(entries):
+                        if index>=4096 or entry.name.startswith(("relay-","shared-web-")):
+                            return None
+                if frontend.installed_relay_boot_identity()!=identity:
+                    return None
+                return identity
+            except (OSError,ValueError):
+                return None
+        cold=None
+        if any(l["phase"]=="RETIRING" and l["lease_id"] not in supervisor._lanes
+                and "retirement_receipt" not in l and "native_boot" in l.get("runtime_claim",{})
+                for l in records.values()):
+            cold=reboot_identity()
         retired=[lease for lease in records.values() if lease["phase"]=="RETIRING"
-                 and (lease["lease_id"] in supervisor._lanes or "retirement_receipt" in lease)]
+                 and (lease["lease_id"] in supervisor._lanes or "retirement_receipt" in lease
+                      or unclaimed(lease)
+                      or cold is not None and frontend.rebooted_web_relay_claim(supervisor._plane,lease,cold))]
         if not retired:
             return 0
         scheduler=getattr(supervisor,"_ingress",None)
@@ -3050,11 +3084,11 @@ class SharedRelayFrontendOwner:
             self.blocked=True
             raise ValueError("retired relay generation proof unavailable")
         receipt=self.generation.verified_generation
-        def absence(lease):
+        def generation_absent(lease):
             review=lease.get("material_receipt",{}).get("control_review")
             lane=supervisor._lanes.get(lease["lease_id"])
             if ((lane is not None and lane["lease"]!=lease)
-                    or "retirement_receipt" not in lease or review is None
+                    or review is None
                     or any(r["lease_id"]==lease["lease_id"] for r in self.reviews)
                     or self.blocked or self.generation.reload_pending
                     or self.generation.verified_generation!=receipt or receipt is None):
@@ -3068,6 +3102,15 @@ class SharedRelayFrontendOwner:
                     and tls._read_private_relay_frontend_journal(self.generation.base) is None
                     and frozenset(self.generation._workers())==receipt[1]
                     and self.generation._source_boundary_current(receipt[1],expected))
+        def absence(lease):
+            return (generation_absent(lease)
+                    and ("retirement_receipt" in lease or unclaimed(lease)))
+        def reboot_absent(lease):
+            return (cold is not None and generation_absent(lease)
+                    and reboot_identity()==cold
+                    and frontend.rebooted_web_relay_claim(supervisor._plane,lease,cold)
+                    and all(frontend._web_relay_port_unoccupied(p)
+                            for p in frontend._web_relay_lease_ports(lease)))
         released=0
         for lease in retired:
             try:
@@ -3077,8 +3120,15 @@ class SharedRelayFrontendOwner:
                     supervisor.persist_local_retirement(lease)
                     supervisor.release(lease["lease_id"],ingress_absence=absence)
                 else:
-                    # The reader validates the exact claim/material binding.
-                    # No old PID, path or credentials are replayed.
+                    # No old PID, path or credentials are replayed. A newly
+                    # proved reboot gets the existing durable retirement
+                    # receipt before release; unclaimed material never had
+                    # permission to start in the first place.
+                    if "retirement_receipt" not in lease and not unclaimed(lease):
+                        if not reboot_absent(lease):
+                            continue
+                        lease=frontend.record_web_relay_runtime_retired(
+                            supervisor._plane,supervisor._allocator,lease,local_absence=reboot_absent)
                     frontend.release_retired_web_relay_lease(supervisor._plane,supervisor._allocator,
                         lease,supervisor_absence=absence)
                 released+=1
