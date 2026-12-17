@@ -1116,7 +1116,7 @@ def _request_json(
                                                 "port_web_retirement_execute","port_web_retirement_result",
                                                 "port_web_release_receipts","port_web_rollback_intent",
                                                 "port_web_rollback_ack","port_web_rollback_generation",
-                                                "port_web_rollback_generation_ack"))))
+                                                "port_web_rollback_generation_ack","port_web_rollback_registration_grant"))))
                                         else {}))
     except MgmtSyncError as exc:
         if relay_write:
@@ -1842,6 +1842,7 @@ def report_agent_lifecycle_on_server(
         body["port_web_retirement_v1"]=True
         body["port_web_rollback_observation_v1"]=True
         body["port_web_rollback_generation_v1"]=True
+        body["port_web_rollback_registration_v1"]=True
         from frp_frontend import requested_agent_port_releases
         release_intents=requested_agent_port_releases(root)
         if release_intents:
@@ -1886,8 +1887,10 @@ def report_agent_lifecycle_on_server(
                 raise ValueError("rollback acknowledgement changed")
         except (ValueError,TypeError,KeyError) as exc:
             raise MgmtSyncError("Unexpected Port rollback observation") from exc
-    if any(k in response for k in ("port_web_rollback_generation","port_web_rollback_generation_ack")):
-        from frp_frontend import _validate_port_rollback_generation,_validate_port_rollback_generation_ack
+    if any(k in response for k in ("port_web_rollback_generation","port_web_rollback_generation_ack",
+            "port_web_rollback_registration_grant")):
+        from frp_frontend import (_validate_port_rollback_generation,_validate_port_rollback_generation_ack,
+            _validate_port_rollback_registration_grant)
         try:
             if (not retirement_capable or "epoch_v1" not in response.get("remote_service_negotiated",[])):
                 raise ValueError("rollback generation requires authenticated epoch")
@@ -1899,6 +1902,11 @@ def report_agent_lifecycle_on_server(
             if (port_rollback_generation_ack is not None and
                     response.get("port_web_rollback_generation_ack")!=port_rollback_generation_ack):
                 raise ValueError("rollback generation observation changed")
+            if "port_web_rollback_registration_grant" in response:
+                if body.get("port_web_rollback_registration_v1") is not True:
+                    raise ValueError("rollback registration capability not negotiated")
+                _validate_port_rollback_registration_grant(response["port_web_rollback_registration_grant"],
+                    {"stage":stage,"ack":response.get("port_web_rollback_generation_ack")})
         except (ValueError,TypeError,KeyError) as exc:
             raise MgmtSyncError("Unexpected Port rollback generation") from exc
     if "port_web_release_receipts" in response:
@@ -3906,7 +3914,8 @@ def server_report_agent_lifecycle(plane, auth: MgmtAuthContext, body: dict) -> d
             if ("port_web_rollback_generation_ack" in body or plane.conn.execute("SELECT 1 FROM system_meta "
                     "WHERE key GLOB ? LIMIT 1",(_PORT_WEB_ROLLBACK_GENERATION_PREFIX+"*",)).fetchone()):
                 result.update(port_rollback_generation_delivery(plane,auth,result["server_epoch"],
-                    body.get("port_web_rollback_generation_ack")))
+                    body.get("port_web_rollback_generation_ack"),
+                    registration_capable=body.get("port_web_rollback_registration_v1") is True))
         except (ValueError,OSError,KeyError,TypeError,RuntimeError,ControlPlaneError) as exc:
             if "port_web_rollback_generation_ack" in body:
                 raise MgmtSyncError("Port rollback generation observation not accepted") from exc

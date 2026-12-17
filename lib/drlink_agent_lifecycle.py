@@ -205,12 +205,19 @@ def _reconcile_once(root: Optional[str] = None) -> dict:
             try:
                 receipt=store_agent_port_rollback_generation(plane,generation,root=root,
                     observed_epoch=heartbeat.get("server_epoch"))
+                authority=heartbeat
                 if heartbeat.get("port_web_rollback_generation_ack")!=receipt:
-                    response=report_agent_lifecycle_on_server(root=root,state="connected",
+                    authority=report_agent_lifecycle_on_server(root=root,state="connected",
                         port_rollback_generation_ack=receipt)
-                    if response.get("port_web_rollback_generation_ack")!=receipt:
+                    if authority.get("port_web_rollback_generation_ack")!=receipt:
                         raise ValueError("Port rollback generation observation unconfirmed")
                 generation_status="GENERATION_STAGED"
+                grant=authority.get("port_web_rollback_registration_grant")
+                if grant is not None:
+                    from frp_frontend import store_agent_port_rollback_registration
+                    store_agent_port_rollback_registration(plane,generation,grant,root=root,
+                        observed_epoch=heartbeat.get("server_epoch"))
+                    generation_status="REGISTRATION_PROOF_RETAINED"
             except (ValueError,OSError,RuntimeError,ControlPlaneError,MgmtSyncError,LockTimeout):
                 generation_status="GENERATION_PENDING"
                 logging.getLogger(__name__).warning("Port rollback generation staging pending; runtime unchanged")

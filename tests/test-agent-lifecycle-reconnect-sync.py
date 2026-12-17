@@ -328,6 +328,23 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
             self.assertEqual(mgmt.report_agent_lifecycle_on_server(root=self.root,port_rollback_generation_ack=receipt),
                 request.return_value)
             self.assertEqual(request.call_args.args[2]["port_web_rollback_generation_ack"],receipt)
+            native={"version":1,"state":"CANDIDATE_ABSENT_NOT_RESERVED","intent_digest":intent["digest"],
+                "target_digest":"3"*64,"boot_id":"12345678-1234-1234-1234-123456789abc",
+                "invocation":"4"*32,"pid":123,"process_start":"42","config_sha256":"5"*64,
+                "binary_sha256":sorted(frontend._MAIN_FRPS_QUALIFIED_SHA256)[0],
+                "journal_identity":[1,2,3,4,5],"observed_at":now}
+            native["digest"]=frontend._web_ingress_digest(native)
+            grant={"version":1,"state":"REGISTER_CANDIDATE","activation":"NOT_ACTIVE",
+                "stage_digest":stage["digest"],"ack_digest":frontend._web_ingress_digest(receipt),
+                "challenge":"6"*64,"issued_at":now,"expires_at":now+60,"native":native}
+            grant["digest"]=frontend._web_ingress_digest(grant)
+            request.return_value={**heartbeat,"port_web_rollback_generation_ack":receipt,
+                "port_web_rollback_registration_grant":grant}
+            self.assertEqual(mgmt.report_agent_lifecycle_on_server(root=self.root),request.return_value)
+            self.assertIs(request.call_args.args[2]["port_web_rollback_registration_v1"],True)
+            request.return_value={**request.return_value,"port_web_rollback_registration_grant":{**grant,"challenge":"7"*64}}
+            with self.assertRaisesRegex(mgmt.MgmtSyncError,"Unexpected Port rollback generation"):
+                mgmt.report_agent_lifecycle_on_server(root=self.root)
             with mock.patch.object(mgmt,"mgmt_insecure_tls_enabled",return_value=True):
                 with self.assertRaisesRegex(mgmt.MgmtSyncError,"requires authenticated HTTPS"):
                     mgmt.report_agent_lifecycle_on_server(root=self.root,port_rollback_generation_ack=receipt)
@@ -347,6 +364,20 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
             self.assertEqual(lifecycle.reconcile_once(self.root)["port_web_rollback_generation_state"],"GENERATION_STAGED")
             self.assertEqual(lifecycle.reconcile_once(self.root)["port_web_rollback_generation_state"],"GENERATION_STAGED")
             self.assertEqual(report.call_count,2)
+        with mock.patch.object(lifecycle,"heartbeat_once",return_value=heartbeat), \
+             mock.patch.object(lifecycle,"load_lifecycle_intent",return_value="running"), \
+             mock.patch.object(lifecycle,"reconciliation_needed",return_value=False), \
+             mock.patch.object(lifecycle,"local_verification_retry_needed",return_value=False), \
+             mock.patch.object(lifecycle,"current_runtime_verification_lost",return_value=False), \
+             mock.patch.object(cp,"ControlPlane"),mock.patch.object(v24,"ensure_v2_schema"), \
+             mock.patch.object(frontend,"store_agent_port_rollback_generation",return_value=receipt), \
+             mock.patch.object(frontend,"store_agent_port_rollback_registration") as retain, \
+             mock.patch.object(mgmt,"report_agent_lifecycle_on_server",return_value={**heartbeat,
+                "port_web_rollback_generation_ack":receipt,"port_web_rollback_registration_grant":grant}):
+            result=lifecycle.reconcile_once(self.root)
+            self.assertEqual(result["port_web_rollback_generation_state"],"REGISTRATION_PROOF_RETAINED")
+            retain.assert_called_once()
+            self.assertEqual(retain.call_args.args[1:3],(stage,grant))
 
     def test_port_retirement_delivery_retry_preserves_existing_relay_hint(self):
         import drlink_mgmt_sync as mgmt

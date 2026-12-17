@@ -4477,14 +4477,15 @@ class SharedRelayFrontendOwner:
                 raise ValueError("Port finalization consent cohort unavailable")
             return frontend.assert_port_finalization_consents(review,retained["consents"])
 
-    def reconcile_port_rollback_readiness(self,*,reserve_digest=None,abort_digest=None,stage_digest=None):
+    def reconcile_port_rollback_readiness(self,*,reserve_digest=None,abort_digest=None,stage_digest=None,
+            registration_stage=None):
         """Selected native owner; reserve/abort only on exact internal dispatch.
 
         Ordinary reconciliation never reserves from a review or observation.
         The compensating transaction coordinator supplies the exact digest.
         """
         choices=[d for d in (reserve_digest,abort_digest,stage_digest) if d is not None]
-        if len(choices)>1:
+        if len(choices)>1 or (registration_stage is not None and stage_digest is None):
             raise ValueError("Port rollback reservation, abort and staging are exclusive")
         dispatch_digest=choices[0] if choices else None
         import frp_frontend as frontend
@@ -4503,7 +4504,10 @@ class SharedRelayFrontendOwner:
                     generation=frontend._port_rollback_generation(plane,sid,hold)
                     if generation is not None and hold["state"]=="RESERVED":
                         stage_record=generation["stage"]
-                        status=("EXPIRED" if not stage_record["issued_at"]<=int(time.time())<stage_record["expires_at"]
+                        status=("REGISTRATION_ARMED" if "grant" in generation
+                            and generation["grant"]["issued_at"]<=int(time.time())<generation["grant"]["expires_at"]
+                            else "REGISTRATION_EXPIRED" if "grant" in generation
+                            else "EXPIRED" if not stage_record["issued_at"]<=int(time.time())<stage_record["expires_at"]
                             else "STAGED" if generation["ack"] is not None else "PENDING")
                         return {"state":"ROLLBACK_GENERATION_"+status,"activation":"NOT_ACTIVE"}
                     return {"state":"ROLLBACK_RESERVATION_"+hold["state"],"activation":"NOT_ACTIVE"}
@@ -4593,9 +4597,14 @@ class SharedRelayFrontendOwner:
                     if abort_digest is not None:
                         return owner.abort(record["intent"]["publication_id"],abort_digest)
                     if stage_digest is not None:
-                        staged=owner.stage_generation(record["intent"]["publication_id"],stage_digest)
-                        return {"state":"ROLLBACK_GENERATION_"+("STAGED" if staged["ack"] is not None else "PENDING"),
+                        staged=owner.stage_generation(record["intent"]["publication_id"],stage_digest,
+                            registration_stage=registration_stage)
+                        result={"state":"ROLLBACK_GENERATION_"+("REGISTRATION_ARMED" if "grant" in staged
+                            else "STAGED" if staged["ack"] is not None else "PENDING"),
                             "activation":"NOT_ACTIVE","stage_digest":staged["stage"]["digest"]}
+                        if "grant" in staged:
+                            result["grant_digest"]=staged["grant"]["digest"]
+                        return result
                     hold=owner.run(record["intent"]["publication_id"],reserve_digest)
                     return {"state":"ROLLBACK_RESERVATION_"+hold["state"],"activation":"NOT_ACTIVE",
                         "reservation_digest":hold["digest"]}

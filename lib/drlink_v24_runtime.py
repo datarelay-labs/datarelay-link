@@ -435,6 +435,28 @@ def render_port_rollback_candidate(canonical,state,stage):
     return draft
 
 
+def render_port_rollback_registration_candidate(canonical,state,record,proof,*,public_key):
+    """Build an exact signed candidate wire config, never write or start it."""
+    import hashlib
+    from frp_frontend import _validate_port_rollback_registration_proof
+    from drlink_frpc_supervisor import split_config
+    _validate_port_rollback_registration_proof(proof,record,public_key=public_key)
+    draft=render_port_rollback_candidate(canonical,state,record["stage"])
+    if hashlib.sha256(draft.encode("utf-8")).hexdigest()!=record["ack"]["configuration_digest"]:
+        raise ValueError("Port rollback registration draft changed")
+    # A bearer proof in native login metadata must never travel over an
+    # unverified control transport. Do not silently repair/fallback to Direct.
+    common,section=draft.split("[[proxies]]",1)
+    if (len(re.findall(r"^transport\.tls\.enable\s*=\s*true\s*$",common,re.M))!=1
+            or len(re.findall(r'^transport\.tls\.trustedCaFile\s*=\s*"[^"\n]+"\s*$',common,re.M))!=1):
+        raise ValueError("Port rollback registration requires verified native TLS")
+    wire=common+'metadatas.drlinkRollbackExecution = '+json.dumps(json.dumps(proof,
+        sort_keys=True,separators=(",",":")))+"\n[[proxies]]"+section
+    if set(split_config(wire))!={proof["proxy_name"]}:
+        raise ValueError("Port rollback registration wire identity changed")
+    return wire
+
+
 def _load_customer_proxy(root):
     """Return (saved Agent customer proxy or None, error text).
 

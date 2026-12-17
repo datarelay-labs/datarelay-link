@@ -2354,6 +2354,23 @@ class HsiServiceHostnames(unittest.TestCase):
                 state["services"]["other"]["remote_port"]=port+3
                 state_path.write_text(json.dumps(state))
                 config.write_text(original_config.replace("remotePort = "+str(port),"remotePort = "+str(port+3)))
+            # The registration wire proof may travel only over verified
+            # native TLS. Use a disposable CA and the existing canonical
+            # transport in this isolated fixture, not a real host change.
+            from cryptography import x509
+            from cryptography.hazmat.primitives import hashes
+            from cryptography.x509.oid import NameOID
+            from datetime import datetime,timedelta,timezone
+            ca=agent_root/"fixture-ca.pem"
+            cn=x509.Name([x509.NameAttribute(NameOID.COMMON_NAME,"fixture")])
+            now_cert=datetime.now(timezone.utc)
+            cert=x509.CertificateBuilder().subject_name(cn).issuer_name(cn).public_key(owner_key.public_key()).serial_number(
+                x509.random_serial_number()).not_valid_before(now_cert-timedelta(days=1)).not_valid_after(
+                now_cert+timedelta(days=1)).add_extension(x509.BasicConstraints(ca=True,path_length=None),critical=True).sign(
+                owner_key,hashes.SHA256())
+            ca.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+            config.write_text(config.read_text().replace("transport.tls.enable = true",
+                "transport.tls.enable = true\ntransport.tls.trustedCaFile = "+json.dumps(str(ca)),1))
             untouched_config=config.read_bytes()
             untouched_state=state_path.read_bytes()
             receipt=f.store_agent_port_rollback_generation(ap,stage,root=str(agent_root),observed_epoch=ri["server_epoch"])
@@ -2367,6 +2384,7 @@ class HsiServiceHostnames(unittest.TestCase):
             # FRP binary (verify only, no client/server network process).
             import platform,tarfile,hashlib,subprocess
             arch={"x86_64":"amd64","aarch64":"arm64"}.get(platform.machine())
+            binary=None
             if platform.system()=="Linux" and arch:
                 package=ROOT/"third_party/frp/v0.71.0"
                 archive=package/("binaries/frp_0.71.0_linux_"+arch+".tar.gz")
@@ -2383,7 +2401,7 @@ class HsiServiceHostnames(unittest.TestCase):
                 checked=subprocess.run([str(binary),"verify","-c",str(detached)],stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,timeout=10)
                 self.assertEqual(checked.returncode,0,"pinned native FRPC rejected detached candidate")
-                detached.unlink();binary.unlink()
+                detached.unlink()
             self.assertEqual(config.read_bytes(),untouched_config)
             self.assertEqual(state_path.read_bytes(),untouched_state)
             self.assertEqual(f.agent_port_web_executions(ap.conn),local_guard)
@@ -2428,6 +2446,99 @@ class HsiServiceHostnames(unittest.TestCase):
                         observed_epoch=ri["server_epoch"])
                     self.assertEqual(f.port_rollback_generation_delivery(self.plane,auth,ri["server_epoch"],updated)
                         ["port_web_rollback_generation_ack"],updated)
+            # The next explicit native-owner operation authorizes only one
+            # registration, not data access or an ordinary desired service.
+            staged_record=f._port_rollback_generation(self.plane,sid)
+            active_stage=staged_record["stage"]
+            journal_path=agent_root/"fixture-main-frps-journal"
+            with journal_path.open("w+b") as journal:
+                journal.write(b"fixture header\n");journal.flush()
+                offset=journal.tell()
+                def native_proof(*_):
+                    value={**fresh(),"journal_identity":f._main_frps_journal_identity(journal)}
+                    value["digest"]=f._web_ingress_digest({k:v for k,v in value.items() if k!="digest"})
+                    return value
+                with mock.patch.object(f,"observe_port_rollback_candidate_absence",side_effect=native_proof), \
+                     mock.patch("time.time",return_value=active_stage["issued_at"]+1):
+                    with self.assertRaisesRegex(ValueError,"exact signed stage"):
+                        owner.stage_generation(sid,ri["digest"],registration_stage="0"*64)
+                    armed=owner.stage_generation(sid,ri["digest"],registration_stage=active_stage["digest"])
+                    grant=armed["grant"]
+                    self.assertEqual(owner.stage_generation(sid,ri["digest"],registration_stage=active_stage["digest"]),armed)
+                    with self.assertRaisesRegex(ValueError,"grant retained"):
+                        owner.stage_generation(sid,ri["digest"])
+                    self.assertNotIn("port_web_rollback_registration_grant",sync.server_report_agent_lifecycle(self.plane,auth,caps))
+                    delivered=sync.server_report_agent_lifecycle(self.plane,auth,{**caps,"port_web_rollback_registration_v1":True})
+                    self.assertEqual(delivered["port_web_rollback_registration_grant"],grant)
+                    with self.assertRaisesRegex(ValueError,"grant drain pending"):
+                        owner.abort(sid,ri["digest"])
+                    signed_proof=f.store_agent_port_rollback_registration(ap,active_stage,grant,root=str(agent_root),
+                        observed_epoch=ri["server_epoch"])
+                    self.assertEqual(f.store_agent_port_rollback_registration(ap,active_stage,grant,root=str(agent_root),
+                        observed_epoch=ri["server_epoch"]),signed_proof)
+                    wire=runtime.render_port_rollback_registration_candidate(config.read_text(),
+                        json.loads(state_path.read_text()),armed,signed_proof,public_key=auth.client["mgmt_pubkey"])
+                    self.assertEqual(set(supervisor.split_config(wire)),{ri["candidate_proxy_name"]})
+                    with self.assertRaisesRegex(ValueError,"dedicated execution owner"):
+                        supervisor.reject_detached_rollback_candidate(wire)
+                    if binary is not None:
+                        detached=agent_root/"fixture-signed.toml"
+                        detached.write_text(wire);detached.chmod(0o600)
+                        checked=subprocess.run([str(binary),"verify","-c",str(detached)],stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,timeout=10)
+                        self.assertEqual(checked.returncode,0,"pinned native FRPC rejected signed candidate")
+                        detached.unlink();binary.unlink()
+                    content={"proxy_name":ri["candidate_proxy_name"],"proxy_type":"tcp","remote_port":port,
+                        "user":{"user":"","run_id":"run-one","metas":{"drlinkRollbackStage":active_stage["digest"],
+                            "drlinkRollbackExecution":json.dumps(signed_proof)}}}
+                    native=grant["native"]
+                    header={"tracking":True,"boot_id":native["boot_id"],"invocation":native["invocation"],
+                        "config":{"sha256":native["config_sha256"]},"binary":{"sha256":native["binary_sha256"]}}
+                    process=SimpleNamespace(pid=native["pid"],start=native["process_start"],current=lambda:True)
+                    def gate(body,request="request-one",h=header,proc=process):
+                        journal.seek(offset)
+                        event=f._main_frps_registration_event("NewProxy",body,request)
+                        return f._main_frps_rollback_registration_allowed(self.plane,body,h,proc,journal,event)
+                    self.assertFalse(gate({**content,"remote_port":port+1}))
+                    self.assertFalse(gate({**content,"group":"foreign"}))
+                    self.assertFalse(gate(content,h={**header,"invocation":"0"*32}))
+                    self.assertFalse(gate(content,proc=SimpleNamespace(pid=process.pid+1,start=process.start,current=lambda:True)))
+                    bad={**signed_proof,"signature":receipt["signature"]}
+                    bad_content={**content,"user":{**content["user"],"metas":{**content["user"]["metas"],
+                        "drlinkRollbackExecution":json.dumps(bad)}}}
+                    with self.assertRaisesRegex(ValueError,"signature rejected"):
+                        gate(bad_content)
+                    self.assertTrue(gate(content))
+                    # Simulate the existing native callback's durable append.
+                    event=f._main_frps_registration_event("NewProxy",content,"request-one")
+                    journal.seek(0,2);journal.write((json.dumps(event)+"\n").encode());journal.flush()
+                    replay={**content,"user":{**content["user"],"run_id":"run-two"}}
+                    self.assertFalse(gate(replay,"request-two"))
+                    close=f._main_frps_registration_event("CloseProxy",content,"close-one")
+                    journal.seek(0,2);journal.write((json.dumps(close)+"\n").encode());journal.flush()
+                    self.assertFalse(gate(replay,"request-three"))
+                    # SKIP_ACTIVATION intentionally leaves the fixture runtime
+                    # generation stale. Keep the real mismatch denial, then
+                    # qualify only the generation to exercise the candidate fence.
+                    self.assertEqual(policy.authorize_remote(self.plane,proxy_name=ri["candidate_proxy_name"],
+                        source_ip="198.51.100.9")["decision"],"DENY")
+                    with mock.patch.object(policy,"generation_status",return_value={
+                            "healthy":True,"generation":self.plane.current_revision(),
+                            "revision":self.plane.current_revision(),"mismatch":False}):
+                        decision=policy.authorize_remote(self.plane,proxy_name=ri["candidate_proxy_name"],
+                            source_ip="198.51.100.9")
+                        self.assertEqual(decision["decision"],"DENY")
+                        self.assertEqual(decision["reason"],"PORT_ROLLBACK_CANDIDATE_NOT_ACTIVE")
+                        # No accidental generic mapping can undo the hold.
+                        with mock.patch.object(policy,"build_proxy_map",side_effect=AssertionError("ordinary map must not run")):
+                            self.assertEqual(policy.authorize_remote(self.plane,proxy_name=ri["candidate_proxy_name"],
+                                source_ip="198.51.100.9")["reason"],"PORT_ROLLBACK_CANDIDATE_NOT_ACTIVE")
+                    self.assertEqual(config.read_bytes(),untouched_config)
+                    self.assertEqual(state_path.read_bytes(),untouched_state)
+                with mock.patch("time.time",return_value=grant["expires_at"]):
+                    self.assertFalse(gate(content,"request-four"))
+                    self.assertNotIn("port_web_rollback_registration_grant",
+                        f.port_rollback_generation_delivery(self.plane,auth,ri["server_epoch"],registration_capable=True))
             # An unrelated configuration revision invalidates compensation,
             # but must not prevent a freshly proven reserve-only withdrawal.
             if ri["phase"]=="RELEASED":
@@ -2465,6 +2576,8 @@ class HsiServiceHostnames(unittest.TestCase):
             self.assertEqual(f.plan_pending_web_ingress(self.plane),before_plan)
             self.assertIsNone(f._port_rollback_record(self.plane,sid))
             self.assertIsNone(f._port_rollback_generation(self.plane,sid))
+            self.assertFalse(f.main_frps_registration_allowed(self.plane,{"proxy_name":ri["candidate_proxy_name"],
+                "proxy_type":"tcp","remote_port":port}))
             self.assertEqual(self.plane.conn.execute("SELECT released FROM port_reservations WHERE public_port=?",(port,)).fetchone()[0],
                 1 if ri["phase"]=="RELEASED" else 0)
             self.assertEqual(dict(self.plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone()),before_row)

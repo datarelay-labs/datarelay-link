@@ -371,9 +371,19 @@ def authorize_remote(
         return result
 
     try:
+        # Compensation registration is only a native candidate bind. Even
+        # an ordinary SQL alias created later cannot grant data admission
+        # before the verified successor frontend/publication transaction.
+        from frp_frontend import port_rollback_candidate_fenced
+        if port_rollback_candidate_fenced(plane,proxy_name):
+            result["reason"]="PORT_ROLLBACK_CANDIDATE_NOT_ACTIVE"
+            return result
         mapped = build_proxy_map(plane).get(proxy_name)
     except ControlPlaneError as exc:
         result["reason"] = str(exc)
+        return result
+    except (ValueError,TypeError,KeyError):
+        result["reason"]=REASON_AUTHORIZATION_ERROR
         return result
 
     if mapped is None:
