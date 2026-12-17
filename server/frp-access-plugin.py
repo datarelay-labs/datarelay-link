@@ -4478,15 +4478,17 @@ class SharedRelayFrontendOwner:
             return frontend.assert_port_finalization_consents(review,retained["consents"])
 
     def reconcile_port_rollback_readiness(self,*,reserve_digest=None,abort_digest=None,stage_digest=None,
-            registration_stage=None,observe_grant=None,apply_grant=None,reverse_grant=None,adopt_grant=None):
+            registration_stage=None,observe_grant=None,apply_grant=None,reverse_grant=None,adopt_grant=None,
+            recover_digest=None,recover_epoch=None,publication_grant=None):
         """Selected native owner; reserve/abort only on exact internal dispatch.
 
         Ordinary reconciliation never reserves from a review or observation.
         The compensating transaction coordinator supplies the exact digest.
         """
-        choices=[d for d in (reserve_digest,abort_digest,stage_digest) if d is not None]
-        operations=[d for d in (registration_stage,observe_grant,apply_grant,reverse_grant,adopt_grant) if d is not None]
-        if len(choices)>1 or len(operations)>1 or (operations and stage_digest is None):
+        choices=[d for d in (reserve_digest,abort_digest,stage_digest,recover_digest) if d is not None]
+        operations=[d for d in (registration_stage,observe_grant,apply_grant,reverse_grant,adopt_grant,publication_grant) if d is not None]
+        if (len(choices)>1 or len(operations)>1 or (operations and stage_digest is None)
+                or (recover_digest is None)!=(recover_epoch is None)):
             raise ValueError("Port rollback reservation, abort and staging are exclusive")
         dispatch_digest=choices[0] if choices else None
         import frp_frontend as frontend
@@ -4548,8 +4550,10 @@ class SharedRelayFrontendOwner:
                     raise ValueError("Port rollback native owner unsettled")
                 stage=self._web_stage
                 scheduler=supervisor._ingress
+                if recover_digest is not None and stage is not None:
+                    raise ValueError("Port rollback epoch recovery requires cold native authority")
                 if stage is None:
-                    if ((record["intent"]["phase"]!="RELEASED" and abort_digest is None)
+                    if ((record["intent"]["phase"]!="RELEASED" and abort_digest is None and recover_digest is None)
                             or scheduler is not None or supervisor._lanes or self.reviews
                             or tls._read_private_relay_frontend_journal(self.generation.base) is not None
                             or tls._read_web_resource_inventory(self.generation.base)
@@ -4604,8 +4608,12 @@ class SharedRelayFrontendOwner:
                 if dispatch_digest is not None:
                     owner=frontend.NativePortRollbackReservation(plane,supervisor._allocator,
                         self.generation,current=current)
+                    if recover_digest is not None:
+                        return owner.recover_stale_epoch(record["intent"]["publication_id"],recover_digest,recover_epoch)
                     if abort_digest is not None:
                         return owner.abort(record["intent"]["publication_id"],abort_digest)
+                    if publication_grant is not None:
+                        return owner.review_publication_successor(record["intent"]["publication_id"],stage_digest,publication_grant)
                     if adopt_grant is not None:
                         return owner.adopt_existing_child(record["intent"]["publication_id"],stage_digest,adopt_grant)
                     if apply_grant is not None or reverse_grant is not None:

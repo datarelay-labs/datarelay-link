@@ -4287,6 +4287,213 @@ def _new_rollback_adoption_lease(record,effect,previous,proof):
     return _validate_rollback_adoption_lease(lease,record,effect=effect,fresh=True)
 
 
+def _validate_rollback_adopted_native_proof(proof,record,effect,adoption,*,public_key):
+    """Fresh, exact continuation observation; no new registration authority."""
+    import time
+    lease=adoption["lease"]
+    receipt=adoption["receipt"]
+    _validate_rollback_adoption_lease(lease,record,effect=effect,fresh=True)
+    _validate_rollback_adoption_receipt(receipt,lease,record,public_key=public_key,fresh=True)
+    baseline=effect["proof"]
+    if (not isinstance(proof,dict) or set(proof)!=set(baseline)|{"adoption_digest"}
+            or proof["state"]!="ADOPTED_CHILD_CORRELATED"
+            or proof["adoption_digest"]!=lease["digest"]
+            or proof["agent_child_digest"]!=_web_ingress_digest(receipt)
+            or proof["digest"]!=_web_ingress_digest({k:v for k,v in proof.items() if k!="digest"})
+            or type(proof["observed_at"]) is not int
+            or not receipt["observation"]["observed_at"]<=proof["observed_at"]<lease["expires_at"]
+            or not 0<=int(time.time())-proof["observed_at"]<5
+            or not isinstance(proof["journal_identity"],list) or len(proof["journal_identity"])!=5
+            or any(type(v) is not int or v<0 for v in proof["journal_identity"])
+            or proof["journal_identity"][:2]!=baseline["journal_identity"][:2]
+            or proof["journal_identity"][2]<baseline["journal_identity"][2]
+            or any(proof[k]!=baseline[k] for k in baseline if k not in
+                ("state","agent_child_digest","observed_at","journal_identity","digest"))):
+        raise ValueError("rollback adopted native proof changed")
+    return proof
+
+
+def _project_rollback_frontend_cohort(sid,prior,successor,records):
+    """Exact route subtraction, never alter signed wire scope or release ports.
+
+    A retained lane keeps its original private ports and material. A lane
+    with no surviving routes must be independently drained and reaped; it
+    cannot be represented as an invalid empty serving scope.
+    """
+    import time
+    from copy import deepcopy
+    before={r["id"]:r for r in prior["routes"]}
+    after={r["id"]:r for r in successor["routes"]}
+    if (len(before)!=len(prior["routes"]) or len(after)!=len(successor["routes"])
+            or sid not in before or set(after)!=set(before)-{sid}
+            or any(after[k]!=before[k] for k in after)
+            or prior["server_epoch"]!=successor["server_epoch"]):
+        raise ValueError("rollback successor changed unrelated route authority")
+    if not records:
+        return {"mode":"COLD","cohort":{},"prior_bindings":{},"successor_bindings":{},"lanes":{}}
+    bindings={};cohort={};lanes={};scopes={}
+    owners=set()
+    for lid,lease in sorted(records.items()):
+        scope=_web_relay_effective_scope(lease)
+        if (lease["lease_id"]!=lid or lease["phase"]!="RESERVED"
+                or _web_relay_role(records,lease)!="SERVING" or "runtime_claim" not in lease
+                or "direct_ingress" in lease or scope["owner_id"] in owners
+                or scope["server_epoch"]!=prior["server_epoch"] or scope["plan_digest"]!=prior["digest"]
+                or not lease["created_at"]<=int(time.time())<web_relay_operational_deadline(lease)):
+            raise ValueError("rollback cutover requires exact settled serving cohort")
+        owners.add(scope["owner_id"])
+        owned=_web_relay_publication_bindings(lease)
+        if set(owned)&set(bindings):
+            raise ValueError("rollback cutover duplicate publication binding")
+        bindings.update(owned)
+        cohort[lid]=_port_finalization_lease_identity(lease)
+        scopes[lid]=scope
+    validate_web_ingress_relay_bindings(prior,bindings)
+    if sid not in bindings:
+        raise ValueError("rollback cutover serving target binding unavailable")
+    remaining={rid:binding for rid,binding in bindings.items() if rid!=sid}
+    if remaining:
+        validate_web_ingress_relay_bindings(successor,remaining)
+    elif any(r["state"]!="DESIRED_DISABLED" for r in successor["routes"]):
+        raise ValueError("rollback cutover successor binding set incomplete")
+    for lid,scope in scopes.items():
+        lease=records[lid]
+        next_scope=deepcopy(scope)
+        removed=[r for r in scope["routes"].values() if r["publication_id"]==sid]
+        if len(removed)>1:
+            raise ValueError("rollback cutover ambiguous target route")
+        for route in removed:
+            if scope["routes"].get(route["proxy_name"])!=route:
+                raise ValueError("rollback cutover target proxy changed")
+            del next_scope["routes"][route["proxy_name"]]
+        # Never release a listener based only on this detached projection.
+        # Wire ports remain quarantined even if the effective scope shrinks.
+        wire_ports=sorted(_web_relay_scope_ports(lease["scope"]))
+        if next_scope["routes"]:
+            next_scope["plan_digest"]=successor["digest"]
+            next_scope["digest"]=_web_ingress_digest({k:v for k,v in next_scope.items() if k!="digest"})
+            _validate_web_relay_scope(next_scope)
+            if not set(_web_relay_scope_ports(next_scope)).issubset(wire_ports):
+                raise ValueError("rollback cutover changed private wire ports")
+            action="RETAIN"
+        else:
+            next_scope=None
+            action="RETIRE"
+        lanes[lid]={"action":action,"wire_scope_digest":lease["scope"]["digest"],
+            "effective_scope_digest":scope["digest"],"successor_scope":next_scope,
+            "removed_publications":[r["publication_id"] for r in removed],
+            "quarantined_wire_ports":wire_ports}
+    return {"mode":"LIVE" if remaining else "LIVE_LAST_ROUTE","cohort":cohort,
+        "prior_bindings":bindings,"successor_bindings":remaining,"lanes":lanes}
+
+
+def _project_rollback_publication_sqlite(plane,hold,stage):
+    """Project a disabled same-ID Port row and plan; always unwind the savepoint.
+
+    No serving permission is created. Historical operation values are
+    identified before temporary removal from the active route inventory.
+    Actual publication commit must retain them as immutable retirement history.
+    """
+    if not plane.conn.in_transaction:
+        raise ValueError("rollback publication preview requires owned SQLite snapshot")
+    plane.conn.execute("SAVEPOINT rollback_publication_preview")
+    try:
+        intent=stage["intent"];sid=intent["publication_id"]
+        source=plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone()
+        meta=plane.conn.execute("SELECT * FROM remote_service_meta WHERE service_id=?",(sid,)).fetchone()
+        if (not plane.conn.in_transaction or source is None or meta is None
+                or source["row_version"]!=intent["generation"] or source["client_id"]!=intent["owner_id"]
+                or source["name"]!=intent["name"] or source["released"] or meta["delete_pending"]):
+            raise ValueError("rollback publication source changed")
+        candidate=stage["candidate"]["publication"]
+        history={}
+        if intent["phase"]=="LEGACY_FENCED":
+            for prefix in (_PORT_WEB_MIGRATION_PREFIX,_PORT_WEB_CUTOVER_PREFIX,
+                    _PORT_WEB_RETIRE_PREFIX,_PORT_WEB_EXECUTION_PREFIX):
+                row=plane.conn.execute("SELECT value FROM system_meta WHERE key=?",(prefix+sid,)).fetchone()
+                if row is None:
+                    raise ValueError("rollback publication history unavailable")
+                history[prefix]=_web_ingress_digest(json.loads(row[0],object_pairs_hook=_unique_json))
+                if plane.conn.execute("DELETE FROM system_meta WHERE key=?",(prefix+sid,)).rowcount!=1:
+                    raise ValueError("rollback publication history changed")
+        else:
+            history[_PORT_FINALIZATION_HOLD_PREFIX]=intent["release_digest"]
+        if plane.conn.execute("UPDATE published_services SET service_type=?,publication_mode='port',"
+                "public_port=?,public_hostname=NULL,publication_intent_json=NULL,enabled=0,row_version=? "
+                "WHERE id=? AND client_id=? AND name=? AND row_version=? AND released=0",
+                (candidate["service_type"],candidate["public_port"],candidate["row_version"],
+                 sid,intent["owner_id"],intent["name"],intent["generation"])).rowcount!=1:
+            raise ValueError("rollback publication projection changed")
+        if plane.conn.execute("UPDATE remote_service_meta SET status='DEGRADED',pending_allocation=0,runtime_verified=0,"
+                "reason='Compensating Port generation not qualified.' WHERE service_id=? AND delete_pending=0",
+                (sid,)).rowcount!=1:
+            raise ValueError("rollback publication metadata changed")
+        projected=dict(plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone())
+        if any(projected[k]!=v for k,v in candidate.items()):
+            raise ValueError("rollback publication projection differs from staged candidate")
+        if dict(plane.conn.execute("SELECT * FROM port_reservations WHERE public_port=?",
+                (intent["candidate_port"],)).fetchone())!=hold["claim"]:
+            raise ValueError("rollback publication numeric claim changed")
+        return (projected,dict(plane.conn.execute("SELECT * FROM remote_service_meta WHERE service_id=?",(sid,)).fetchone()),
+                history,plan_pending_web_ingress(plane))
+
+    finally:
+        plane.conn.execute("ROLLBACK TO SAVEPOINT rollback_publication_preview")
+        plane.conn.execute("RELEASE SAVEPOINT rollback_publication_preview")
+
+
+def _review_rollback_publication_locked(plane,hold,cfg,state):
+    """Detached actual SQL projection and full native Web cohort impact."""
+    from copy import deepcopy
+    if not plane.conn.in_transaction:
+        raise ValueError("rollback publication review requires owned SQLite snapshot")
+    _assert_port_rollback_generation_current(plane,hold,cfg,state)
+    sid=hold["request"]["intent"]["publication_id"]
+    record=_port_rollback_generation(plane,sid,hold)
+    effect=_rollback_effect(plane,sid,hold)
+    adoption=_rollback_adoption(plane,sid,hold,effect)
+    if effect is None or effect["state"]!="REGISTRY_COMMITTED" or adoption is None or adoption["receipt"] is None:
+        raise ValueError("rollback publication requires adopted disabled candidate")
+    lease=adoption["lease"]
+    key=state["clients"][hold["request"]["intent"]["owner_id"]]["mgmt_pubkey"]
+    _validate_rollback_adoption_lease(lease,record,effect=effect,fresh=True)
+    _validate_rollback_adoption_receipt(adoption["receipt"],lease,record,public_key=key,fresh=True)
+    if _rollback_effect_registry_views(hold,effect,state)[2]!="CANDIDATE":
+        raise ValueError("rollback publication candidate registry missing")
+    prior=plan_pending_web_ingress(plane)
+    records,_=_web_relay_leases_locked(plane)
+    source=dict(plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone())
+    source_meta=dict(plane.conn.execute("SELECT * FROM remote_service_meta WHERE service_id=?",(sid,)).fetchone())
+    projected,projected_meta,history,successor=_project_rollback_publication_sqlite(plane,hold,record["stage"])
+    successor["revision"]=prior["revision"]+1
+    successor["digest"]=_web_ingress_digest({k:v for k,v in successor.items() if k!="digest"})
+    # Only the exact original legacy HTTPS authority may disappear from
+    # the topology; never reintroduce a fenced legacy SNI on compensation.
+    expected=deepcopy(prior["topology"])
+    old_host=source["public_hostname"]
+    legacy=expected.get("existing_frontend",{}).get("legacy_sni",{})
+    if old_host in legacy:
+        if legacy[old_host]!=source["public_port"]:
+            raise ValueError("rollback publication legacy SNI changed")
+        del legacy[old_host]
+    actual_hosts=set(successor["topology"]["reserved_authorities"])
+    prior_hosts=set(expected["reserved_authorities"])
+    if actual_hosts-prior_hosts or prior_hosts-actual_hosts not in (set(),{old_host}):
+        raise ValueError("rollback publication changed unrelated reserved authority")
+    expected["reserved_authorities"]=sorted(actual_hosts)
+    if successor["topology"]!=expected:
+        raise ValueError("rollback publication changed unrelated frontend topology")
+    projection=_project_rollback_frontend_cohort(sid,prior,successor,records)
+    result={"version":1,"state":"REVIEW_ONLY","activation":"NOT_ACTIVE","publication_id":sid,
+        "hold_digest":hold["digest"],"effect_digest":effect["digest"],"stage_digest":record["stage"]["digest"],
+        "child_identity":lease["child_identity"],"native_identity":lease["native_identity"],
+        "prior_publication_digest":_web_ingress_digest(source),"prior_metadata_digest":_web_ingress_digest(source_meta),
+        "successor_publication":projected,"successor_metadata":projected_meta,"historical_records":history,
+        "prior_plan":prior,"successor_plan":successor,**projection}
+    result["digest"]=_web_ingress_digest(result)
+    return result
+
+
 def _rollback_effect_predecessor(plane,hold,state):
     effect=_rollback_effect(plane,hold["request"]["intent"]["publication_id"],hold)
     if effect is None:
@@ -4493,13 +4700,31 @@ def _assert_reserve_only_registry_preserved(hold,state,previous):
             raise ValueError("Port rollback registry reservation must be preserved")
 
 
-def _assert_port_rollback_hold_sqlite(plane,hold,*,release_only=False):
+def _assert_port_rollback_recovery_epoch(plane,hold,epoch):
+    """Old-epoch history is never executable. Only exact cold withdrawal is eligible."""
+    row=plane.conn.execute("SELECT epoch FROM server_epoch WHERE id=1").fetchone()
+    intent=hold["request"]["intent"]
+    if (not isinstance(epoch,str) or not epoch or row is None or row[0]!=epoch
+            or epoch==intent["server_epoch"] or _web_relay_leases_locked(plane)[0]):
+        raise ValueError("rollback recovery requires exact new epoch and empty private lease inventory")
+    source=_port_rollback_source_row(plane,intent["owner_id"],intent["name"])
+    if source is None or _web_ingress_digest(dict(source))!=hold["request"]["review"]["source_digest"]:
+        raise ValueError("rollback recovery predecessor changed")
+    return epoch
+
+
+def _assert_port_rollback_hold_sqlite(plane,hold,*,release_only=False,recovery_epoch=None):
     record=hold["request"]
     intent=record["intent"]
     sid=intent["publication_id"]
     row=_port_rollback_source_row(plane,intent["owner_id"],intent["name"])
-    if (row is None or row["id"]!=sid
-            or plane.conn.execute("SELECT epoch FROM server_epoch WHERE id=1").fetchone()[0]!=intent["server_epoch"]
+    if recovery_epoch is not None:
+        if not release_only:
+            raise ValueError("rollback recovery cannot authorize forward effects")
+        _assert_port_rollback_recovery_epoch(plane,hold,recovery_epoch)
+    epoch=plane.conn.execute("SELECT epoch FROM server_epoch WHERE id=1").fetchone()
+    if (row is None or row["id"]!=sid or epoch is None
+            or epoch[0]!=(recovery_epoch if recovery_epoch is not None else intent["server_epoch"])
             or (not release_only and (_web_ingress_digest(dict(row))!=record["review"]["source_digest"]
                 or plane.current_revision()!=record["review"]["revision"]))):
         raise ValueError("Port rollback held source or generation changed")
@@ -5723,12 +5948,12 @@ def consume_agent_rollback_launch(plane,launch,*,invocation,boot_id,root=None):
     return plane.operate("consume rollback launch","Consume before one-shot child creation",writer)
 
 
-def _prepare_port_rollback_abort(plane,hold,proof):
+def _prepare_port_rollback_abort(plane,hold,proof,*,recovery_epoch=None):
     """Mark an exact non-executable hold for withdrawal before registry writes."""
     sid=hold["request"]["intent"]["publication_id"]
     if not plane.conn.in_transaction or _port_rollback_holds(plane).get(sid)!=hold:
         raise ValueError("Port rollback abort reservation changed")
-    _assert_port_rollback_hold_sqlite(plane,hold,release_only=True)
+    _assert_port_rollback_hold_sqlite(plane,hold,release_only=True,recovery_epoch=recovery_epoch)
     _validate_port_rollback_native_proof(hold["request"],proof)
     if _rollback_effect(plane,sid,hold) is not None:
         raise ValueError("rollback registry effect must be reversed before reservation withdrawal")
@@ -5746,7 +5971,7 @@ def _prepare_port_rollback_abort(plane,hold,proof):
     return result
 
 
-def _commit_port_rollback_abort(plane,hold,state):
+def _commit_port_rollback_abort(plane,hold,state,*,recovery_epoch=None):
     """Clear only the reserve-only transaction; never clear retirement history."""
     intent=hold["request"]["intent"]
     sid=intent["publication_id"]
@@ -5754,7 +5979,7 @@ def _commit_port_rollback_abort(plane,hold,state):
             or _port_rollback_holds(plane).get(sid)!=hold
             or _port_rollback_registry_successor(hold,state)!=state):
         raise ValueError("Port rollback abort registry or reservation changed")
-    _assert_port_rollback_hold_sqlite(plane,hold,release_only=True)
+    _assert_port_rollback_hold_sqlite(plane,hold,release_only=True,recovery_epoch=recovery_epoch)
     if intent["phase"]=="RELEASED":
         if plane.conn.execute("UPDATE port_reservations SET released=1 WHERE public_port=? "
                 "AND client_id=? AND service_id=? AND service_name=? AND released=0",
@@ -5787,6 +6012,17 @@ class NativePortRollbackReservation:
         tls._installed_control_transaction_owner(generation.base,generation.reload_exact,generation.verify_exact)
         self.plane,self.allocator,self.generation,self.current=plane,allocator,generation,current
 
+    def _withdrawal_epoch(self,hold):
+        epoch=getattr(self,"_recovery_epoch",None)
+        if epoch is not None:
+            from frp_server_config import load_config
+            _assert_port_rollback_recovery_epoch(self.plane,hold,epoch)
+            cfg=load_config(self.generation.base/"etc/drlink/config.json")
+            if (_web_ingress_digest(cfg)!=hold["request"]["review"]["config_digest"]
+                    or self.current(hold["request"]) is not True):
+                raise ValueError("rollback recovery native authority changed")
+        return epoch
+
     def assert_current(self,hold):
         from frp_server_config import load_config
         plane=self.plane
@@ -5800,7 +6036,8 @@ class NativePortRollbackReservation:
         cfg=load_config(self.generation.base/"etc/drlink/config.json")
         if Path(self.allocator.registry_file).resolve()!=_port_web_migration_registry(plane,cfg).resolve():
             raise ValueError("Port rollback allocator registry identity changed")
-        _assert_port_rollback_hold_sqlite(plane,hold,release_only=hold["state"]=="ABORTING")
+        _assert_port_rollback_hold_sqlite(plane,hold,release_only=hold["state"]=="ABORTING",
+            recovery_epoch=self._withdrawal_epoch(hold) if hold["state"]=="ABORTING" else None)
 
     def run(self,sid,digest):
         import time
@@ -5903,7 +6140,7 @@ class NativePortRollbackReservation:
                 or Path(self.allocator.registry_file).resolve()!=_port_web_migration_registry(plane,cfg).resolve()):
             raise ValueError("rollback registry effect owner changed")
         if reverse:
-            _assert_port_rollback_hold_sqlite(plane,hold,release_only=True)
+            _assert_port_rollback_hold_sqlite(plane,hold,release_only=True,recovery_epoch=self._withdrawal_epoch(hold))
             row=_port_rollback_source_row(plane,hold["request"]["intent"]["owner_id"],hold["request"]["intent"]["name"])
             if _web_ingress_digest(dict(row))!=hold["request"]["review"]["source_digest"]:
                 raise ValueError("rollback registry effect predecessor changed")
@@ -5955,7 +6192,7 @@ class NativePortRollbackReservation:
             if reverse:
                 if effect is None:
                     raise ValueError("rollback registry effect unavailable for reversal")
-                _assert_port_rollback_hold_sqlite(plane,hold,release_only=True)
+                _assert_port_rollback_hold_sqlite(plane,hold,release_only=True,recovery_epoch=self._withdrawal_epoch(hold))
                 proof=observe_port_rollback_candidate_absence(plane,hold["request"])
                 _validate_port_rollback_native_proof(hold["request"],proof)
                 adoption=_rollback_adoption(plane,sid,hold,effect)
@@ -6069,15 +6306,8 @@ class NativePortRollbackReservation:
                 _validate_port_rollback_child_receipt(record["child"],record,public_key=client["mgmt_pubkey"],fresh=True)
                 _validate_rollback_correlated_proof(proof,record)
             else:
-                _validate_rollback_adoption_receipt(prior["receipt"],prior["lease"],record,
-                    public_key=client["mgmt_pubkey"],fresh=True)
-                if (proof.get("state")!="ADOPTED_CHILD_CORRELATED"
-                        or proof.get("adoption_digest")!=prior["lease"]["digest"]
-                        or proof.get("agent_child_digest")!=_web_ingress_digest(prior["receipt"])
-                        or proof.get("digest")!=_web_ingress_digest({k:v for k,v in proof.items() if k!="digest"})
-                        or not 0<=int(time.time())-proof["observed_at"]<5
-                        or proof["observed_at"]>=prior["lease"]["expires_at"]):
-                    raise ValueError("rollback adopted native proof changed")
+                _validate_rollback_adopted_native_proof(proof,record,effect,prior,
+                    public_key=client["mgmt_pubkey"])
             lease=_new_rollback_adoption_lease(record,effect,prior,proof)
             value={"lease":lease,"receipt":None}
             def writer():
@@ -6095,6 +6325,51 @@ class NativePortRollbackReservation:
                 return value
             return plane.operate("adopt existing rollback child","Retain bounded exact child; no data admission",writer)
 
+    def review_publication_successor(self,sid,digest,grant_digest):
+        """Selected current owner; detached SQL/route/lease projection only."""
+        from frp_control_locks import acquire_lifecycle_lock
+        from frp_server_config import load_config
+        plane=self.plane
+        if plane.conn.in_transaction:
+            raise ValueError("rollback publication review requires independent transaction")
+        with acquire_lifecycle_lock(self.generation.base,timeout=30),self.allocator.remote_service_transaction():
+            hold=_port_rollback_holds(plane).get(sid)
+            if hold is None or hold["request"]["intent"]["digest"]!=digest or hold["state"]!="RESERVED":
+                raise ValueError("rollback publication reservation changed")
+            self.assert_current(hold)
+            record=_port_rollback_generation(plane,sid,hold)
+            effect=_rollback_effect(plane,sid,hold)
+            adoption=_rollback_adoption(plane,sid,hold,effect)
+            if (record is None or record.get("grant",{}).get("digest")!=grant_digest
+                    or effect is None or effect["state"]!="REGISTRY_COMMITTED"
+                    or adoption is None or adoption["receipt"] is None):
+                raise ValueError("rollback publication requires current adopted child")
+            cfg=load_config(self.generation.base/"etc/drlink/config.json")
+            state=self.allocator.load_registry()
+            registry=_port_web_migration_registry(plane,cfg)
+            mirror=registry.resolve().parent.parent/"registry.json"
+            if (registry.is_symlink() or not registry.is_file()
+                    or mirror!=registry.resolve() and os.path.lexists(mirror)
+                    and (mirror.is_symlink() or not mirror.is_file() or _rollback_effect_registry_views(
+                        hold,effect,_read_port_web_migration_registry(mirror))[2]!="CANDIDATE")):
+                raise ValueError("rollback publication registry authority unavailable")
+            proof=observe_port_rollback_candidate_registration(plane,sid,grant_digest,adoption=adoption)
+            key=state["clients"][hold["request"]["intent"]["owner_id"]]["mgmt_pubkey"]
+            _validate_rollback_adopted_native_proof(proof,record,effect,adoption,public_key=key)
+            plane.conn.execute("BEGIN IMMEDIATE")
+            try:
+                self.assert_current(hold)
+                result=_review_rollback_publication_locked(plane,hold,cfg,state)
+                if (_rollback_adoption(plane,sid,hold,effect)!=adoption
+                        or self.allocator.load_registry()!=state
+                        or load_config(self.generation.base/"etc/drlink/config.json")!=cfg):
+                    raise ValueError("rollback publication review authority changed")
+                _validate_rollback_adopted_native_proof(proof,record,effect,adoption,public_key=key)
+            finally:
+                plane._rollback_open_transaction()
+            self.assert_current(hold)
+            return result
+
     def observe_registration(self,sid,digest,grant_digest):
         """Read-only exact selected-owner observation; never switch frontend."""
         from frp_control_locks import acquire_lifecycle_lock
@@ -6109,6 +6384,34 @@ class NativePortRollbackReservation:
             receipt=observe_port_rollback_candidate_registration(plane,sid,grant_digest)
             self.assert_current(hold)
             return receipt
+
+    def recover_stale_epoch(self,sid,digest,current_epoch):
+        """Explicit selected cold owner: reverse old effects, then withdraw.
+
+        Preserve all original history and guard identities. The fresh epoch
+        is a recovery target, never a substitute for the old signed epoch.
+        Each existing reverse/abort CAS rechecks it and independent absence.
+        No native registration, lease renewal or serving authority is issued.
+        """
+        plane=self.plane
+        if plane.conn.in_transaction or getattr(self,"_recovery_epoch",None) is not None:
+            raise ValueError("rollback epoch recovery requires independent owner")
+        hold=_port_rollback_holds(plane).get(sid)
+        if hold is None or hold["request"]["intent"]["digest"]!=digest:
+            raise ValueError("rollback epoch recovery request changed")
+        _assert_port_rollback_recovery_epoch(plane,hold,current_epoch)
+        self._recovery_epoch=current_epoch
+        try:
+            self._withdrawal_epoch(hold)
+            effect=_rollback_effect(plane,sid,hold)
+            if effect is not None:
+                record=_port_rollback_generation(plane,sid,hold)
+                self.reconcile_generation_registry(sid,digest,record["grant"]["digest"],reverse=True)
+            result=self.abort(sid,digest)
+            return {**result,"state":"STALE_EPOCH_RECOVERED","recovery_epoch":current_epoch,
+                "retained_epoch":hold["request"]["intent"]["server_epoch"]}
+        finally:
+            self._recovery_epoch=None
 
     def abort(self,sid,digest):
         """Explicit withdrawal only; expiry alone never releases a claim."""
@@ -6132,14 +6435,15 @@ class NativePortRollbackReservation:
             # Unrelated revision/selector drift may invalidate compensation but
             # does not authorize retaining an unused numeric claim forever.
             # Historical identity, actual claim and native absence stay exact.
-            _assert_port_rollback_hold_sqlite(plane,hold,release_only=True)
+            recovery_epoch=self._withdrawal_epoch(hold)
+            _assert_port_rollback_hold_sqlite(plane,hold,release_only=True,recovery_epoch=recovery_epoch)
             state=self.allocator.load_registry()
             _port_rollback_registry_successor(hold,state)
             proof=observe_port_rollback_candidate_absence(plane,record)
             def prepare():
                 if self.current(record) is not True or self.allocator.load_registry()!=state:
                     raise ValueError("Port rollback abort authority changed")
-                return _prepare_port_rollback_abort(plane,hold,proof)
+                return _prepare_port_rollback_abort(plane,hold,proof,recovery_epoch=recovery_epoch)
             hold=plane.operate("prepare Port rollback abort","Retain quarantine through explicit withdrawal",prepare)
             return self._reconcile_registry(hold)
 
@@ -6167,8 +6471,8 @@ class NativePortRollbackReservation:
             _validate_port_rollback_native_proof(record,proof)
             if self.allocator.load_registry()!=successor:
                 raise ValueError("Port rollback registry reservation readback changed")
-            return (_commit_port_rollback_abort(plane,hold,successor) if hold["state"]=="ABORTING"
-                    else _commit_port_rollback_reservation(plane,hold,successor))
+            return (_commit_port_rollback_abort(plane,hold,successor,recovery_epoch=self._withdrawal_epoch(hold))
+                    if hold["state"]=="ABORTING" else _commit_port_rollback_reservation(plane,hold,successor))
         if hold["state"]=="ABORTING":
             return plane.operate("commit Port rollback abort","Withdraw only reserve-only transaction",commit)
         return plane.operate("commit Port rollback reservation","Retain non-executable exact reservation",commit)

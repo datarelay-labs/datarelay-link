@@ -2215,7 +2215,62 @@ class HsiServiceHostnames(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"not uniquely observed"):
             f._main_frps_candidate_listener(identity,port,expected_uid=os.getuid())
 
-    def _exercise_port_rollback_reservation(self,rb,proof,real,mod,registry,ap,agent_root,owner_key):
+    def test_rollback_frontend_cohort_preserves_unrelated_routes_and_wire_ports(self):
+        import time
+        import copy
+        import frp_frontend as f
+        now=int(time.time())
+        def route(sid,owner,port):
+            return {"id":sid,"owner_id":owner,"generation":1,"proxy_name":"proxy-"+sid,
+                "selector_digest":"a"*64,"state":"REVIEWED_INTENT","blockers":[],"fixture_port":port}
+        target=route("target","owner-a",18100)
+        sibling=route("sibling","owner-a",18101)
+        unrelated=route("unrelated","owner-b",18102)
+        def plan(routes,revision):
+            result={"schema_version":1,"activation":"NOT_ACTIVE","transport":"LOOPBACK_QUALIFICATION_ONLY",
+                "server_epoch":"epoch","revision":revision,"topology":{},"routes":routes}
+            result["digest"]=f._web_ingress_digest(result)
+            return result
+        prior=plan([target,sibling,unrelated],1)
+        after=plan([sibling,unrelated],2)
+        def lease(lid,owner,routes,base):
+            scope={"schema_version":1,"state":"NOT_ACTIVE","plan_digest":prior["digest"],"server_epoch":"epoch",
+                "owner_id":owner,"control_port":base,"callback_port":base+1,"inventory_port":base+2,"routes":{}}
+            for r in routes:
+                scope["routes"][r["proxy_name"]]={"publication_id":r["id"],"owner_id":owner,"generation":r["generation"],
+                    "proxy_name":r["proxy_name"],"selector_digest":r["selector_digest"],"relay_port":r["fixture_port"]}
+            scope["digest"]=f._web_ingress_digest(scope)
+            return {"lease_id":lid,"scope":scope,"phase":"RESERVED","created_at":now-1,
+                "expires_at":now+60,"runtime_claim":{"claim_id":"a"*32}}
+        records={"a":lease("a","owner-a",[target,sibling],18200),
+                 "b":lease("b","owner-b",[unrelated],18300)}
+        original=copy.deepcopy(records)
+        reviewed=f._project_rollback_frontend_cohort("target",prior,after,records)
+        self.assertEqual(reviewed["mode"],"LIVE")
+        self.assertEqual(set(reviewed["successor_bindings"]),{"sibling","unrelated"})
+        self.assertEqual(reviewed["lanes"]["a"]["action"],"RETAIN")
+        self.assertEqual(reviewed["lanes"]["a"]["removed_publications"],["target"])
+        self.assertIn(18100,reviewed["lanes"]["a"]["quarantined_wire_ports"])
+        self.assertEqual(reviewed["lanes"]["a"]["successor_scope"]["routes"],{
+            sibling["proxy_name"]:records["a"]["scope"]["routes"][sibling["proxy_name"]]})
+        self.assertEqual(reviewed["lanes"]["b"]["successor_scope"]["routes"],records["b"]["scope"]["routes"])
+        self.assertEqual(records,original)
+        with self.assertRaisesRegex(ValueError,"unrelated route"):
+            f._project_rollback_frontend_cohort("target",prior,plan([{**sibling,"generation":2},unrelated],2),records)
+        with self.assertRaisesRegex(ValueError,"settled serving cohort"):
+            f._project_rollback_frontend_cohort("target",prior,after,{**records,"b":{**records["b"],"phase":"RETIRING"}})
+        solo_prior=plan([target,unrelated],1)
+        solo_after=plan([unrelated],2)
+        prior=solo_prior
+        records={"a":lease("a","owner-a",[target],18200),
+                 "b":lease("b","owner-b",[unrelated],18300)}
+        reviewed=f._project_rollback_frontend_cohort("target",solo_prior,solo_after,records)
+        self.assertEqual(reviewed["lanes"]["a"]["action"],"RETIRE")
+        self.assertIsNone(reviewed["lanes"]["a"]["successor_scope"])
+        self.assertEqual(reviewed["lanes"]["b"]["action"],"RETAIN")
+        self.assertEqual(reviewed["lanes"]["b"]["successor_scope"]["plan_digest"],solo_after["digest"])
+
+    def _exercise_port_rollback_reservation(self,rb,proof,real,mod,registry,ap,agent_root,owner_key,*,recover_epoch=False):
         """Actual SQLite and allocator mirror/live CAS, synthetic native proof."""
         import time
         import frp_frontend as f
@@ -2697,9 +2752,60 @@ class HsiServiceHostnames(unittest.TestCase):
                         native_proof={**correlated,"state":"ADOPTED_CHILD_CORRELATED","observed_at":renewal_time,
                             "adoption_digest":lease["digest"],"agent_child_digest":f._web_ingress_digest(adopted_receipt)}
                         native_proof["digest"]=f._web_ingress_digest({k:v for k,v in native_proof.items() if k!="digest"})
+                        before_meta=dict(self.plane.conn.execute("SELECT * FROM remote_service_meta WHERE service_id=?",(sid,)).fetchone())
+                        before_history=dict(self.plane.conn.execute("SELECT key,value FROM system_meta WHERE key GLOB 'port_web_*'").fetchall())
                         with mock.patch.object(f,"observe_port_rollback_candidate_registration",return_value=native_proof):
+                            if ri["phase"]=="RELEASED":
+                                # The release fixture has changed the plan by
+                                # allocating the old numeric port to OWNER_B,
+                                # or retained a RETIRING cold lease. Neither is
+                                # current native serving authority. Verify the
+                                # rejection, then simulate exact reaping in
+                                # this isolated fixture (no native processes).
+                                stale_records=f._web_relay_leases_locked(self.plane)[0]
+                                self.assertTrue(stale_records)
+                                with self.assertRaisesRegex(ValueError,"settled serving cohort|awaits durable journal commit"):
+                                    owner.review_publication_successor(sid,ri["digest"],grant["digest"])
+                                self.assertEqual(f._web_relay_leases_locked(self.plane)[0],stale_records)
+                                def fixture_reap():
+                                    for lid in stale_records:
+                                        self.assertEqual(self.plane.conn.execute("DELETE FROM system_meta WHERE key=?",
+                                            (f._WEB_RELAY_LEASE_PREFIX+lid,)).rowcount,1)
+                                self.plane.operate("fixture-reap","Synthetic old native lane absence",fixture_reap)
+                                self.assertFalse(f._web_relay_leases_locked(self.plane)[0])
+                            review=owner.review_publication_successor(sid,ri["digest"],grant["digest"])
+                            self.assertEqual(review,owner.review_publication_successor(sid,ri["digest"],grant["digest"]))
+                            self.assertEqual(review["activation"],"NOT_ACTIVE")
+                            self.assertEqual(review["prior_plan"],before_plan)
+                            self.assertEqual(review["successor_plan"]["revision"],before_plan["revision"]+1)
+                            self.assertEqual(review["successor_publication"]["id"],sid)
+                            self.assertEqual(review["successor_publication"]["row_version"],ri["next_generation"])
+                            self.assertEqual(review["successor_publication"]["public_port"],port)
+                            self.assertEqual(review["successor_publication"]["publication_mode"],"port")
+                            self.assertEqual(review["successor_publication"]["enabled"],0)
+                            self.assertEqual(review["successor_metadata"]["runtime_verified"],0)
+                            self.assertEqual(review["successor_plan"]["routes"],[r for r in before_plan["routes"] if r["id"]!=sid])
+                            self.assertNotIn(sid,review["successor_bindings"])
+                            self.assertEqual(review["mode"],"LIVE_LAST_ROUTE" if review["cohort"] else "COLD")
+                            for lane in review["lanes"].values():
+                                self.assertEqual(lane["action"],"RETIRE")
+                                self.assertIsNone(lane["successor_scope"])
+                                self.assertTrue(lane["quarantined_wire_ports"])
+                            with mock.patch.object(f,"_project_rollback_frontend_cohort",side_effect=ValueError("injected successor review fault")):
+                                with self.assertRaisesRegex(ValueError,"injected successor review fault"):
+                                    owner.review_publication_successor(sid,ri["digest"],grant["digest"])
+                            self.assertEqual(dict(self.plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone()),before_row)
+                            self.assertEqual(dict(self.plane.conn.execute("SELECT * FROM remote_service_meta WHERE service_id=?",(sid,)).fetchone()),before_meta)
+                            self.assertEqual(dict(self.plane.conn.execute("SELECT key,value FROM system_meta WHERE key GLOB 'port_web_*'").fetchall()),before_history)
+                            self.assertEqual(f.plan_pending_web_ingress(self.plane),before_plan)
                             renewed=owner.adopt_existing_child(sid,ri["digest"],grant["digest"])
                             self.assertEqual(owner.adopt_existing_child(sid,ri["digest"],grant["digest"]),renewed)
+                        bad_native={**native_proof,"listener":{**native_proof["listener"],"inode":native_proof["listener"]["inode"]+1}}
+                        bad_native["digest"]=f._web_ingress_digest({k:v for k,v in bad_native.items() if k!="digest"})
+                        with self.assertRaisesRegex(ValueError,"native proof changed"):
+                            f._validate_rollback_adopted_native_proof(bad_native,
+                                f._port_rollback_generation(self.plane,sid),committed,prior,
+                                public_key=auth.client["mgmt_pubkey"])
                         next_lease=renewed["lease"]
                         self.assertEqual(next_lease["sequence"],2)
                         self.assertEqual(next_lease["previous_digest"],lease["digest"])
@@ -2744,6 +2850,39 @@ class HsiServiceHostnames(unittest.TestCase):
                                 source_ip="198.51.100.9")["reason"],"PORT_ROLLBACK_CANDIDATE_NOT_ACTIVE")
                     self.assertEqual(config.read_bytes(),untouched_config)
                     self.assertEqual(state_path.read_bytes(),untouched_state)
+                if recover_epoch:
+                    self.assertFalse(f._web_relay_leases_locked(self.plane)[0])
+                    new_epoch=v24.rotate_server_epoch(self.plane)
+                    rotated_plan=f.plan_pending_web_ingress(self.plane)
+                    with mock.patch("time.time",return_value=next_lease["expires_at"]-1):
+                        with self.assertRaisesRegex(ValueError,"grant drain pending"):
+                            owner.recover_stale_epoch(sid,ri["digest"],new_epoch)
+                        self.assertEqual(f.port_rollback_adoption_delivery(self.plane,auth,new_epoch),{})
+                    with mock.patch("time.time",return_value=next_lease["expires_at"]):
+                        with self.assertRaisesRegex(ValueError,"held source or generation changed"):
+                            owner.reconcile_generation_registry(sid,ri["digest"],grant["digest"],reverse=True)
+                        with self.assertRaisesRegex(ValueError,"exact new epoch"):
+                            owner.recover_stale_epoch(sid,ri["digest"],ri["server_epoch"])
+                        with mock.patch.object(mod,"atomic_write_json",side_effect=fail_live_effect):
+                            with self.assertRaisesRegex(OSError,"injected effect live write fault"):
+                                owner.recover_stale_epoch(sid,ri["digest"],new_epoch)
+                        retained=f._port_rollback_holds(self.plane)[sid]
+                        self.assertEqual(f._rollback_effect(self.plane,sid,retained)["state"],"REVERSING")
+                        with mock.patch.object(f,"_commit_port_rollback_abort",side_effect=ValueError("injected abort commit fault")):
+                            with self.assertRaisesRegex(ValueError,"injected abort commit fault"):
+                                owner.recover_stale_epoch(sid,ri["digest"],new_epoch)
+                        retained=f._port_rollback_holds(self.plane)[sid]
+                        self.assertEqual(retained["state"],"ABORTING")
+                        self.assertIn(port,real.protected_ports())
+                        result=owner.recover_stale_epoch(sid,ri["digest"],new_epoch)
+                        self.assertEqual(result["state"],"STALE_EPOCH_RECOVERED")
+                        self.assertEqual(result["retained_epoch"],ri["server_epoch"])
+                    self.assertEqual(f.read_port_rollback_holds(self.tmp),{})
+                    self.assertEqual(f.plan_pending_web_ingress(self.plane),rotated_plan)
+                    self.assertEqual(dict(self.plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone()),before_row)
+                    self.assertNotIn(port,real.protected_ports())
+                    self.assertEqual(real.load_registry()["clients"],before["clients"])
+                    return reserved
                 with mock.patch("time.time",return_value=next_lease["expires_at"]):
                     self.assertFalse(gate(content,"request-four"))
                     self.assertNotIn("port_web_rollback_registration_grant",
@@ -3922,7 +4061,7 @@ class HsiServiceHostnames(unittest.TestCase):
                                         f.review_port_rollback_readiness(self.plane,sid,native_current=current,native_observe=lambda *_:proof)
                                     if rollback_reserve:
                                         held=self._exercise_port_rollback_reservation(f._port_rollback_record(self.plane,sid),
-                                            proof,real,mod,registry,ap,agent_root,owner_key)
+                                            proof,real,mod,registry,ap,agent_root,owner_key,recover_epoch=registry_release=="cold")
                                         self.assertEqual(held["registry_before"]["state"],"ABSENT")
                                         self.assertEqual(f._port_finalization_records(self.plane)[sid],released)
                                         self.assertEqual(f.agent_port_web_executions(ap.conn),guard)
