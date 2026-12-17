@@ -3129,7 +3129,8 @@ def _render_current_frontend_config(base, *, enabled=None, acme_challenge_hostna
             and cfg.get('remote_service_sni_enabled') is True):
         service_sni_routes = frontend.service_sni_routes_from_db(str(base))
         if (installed_web_resources is not None
-                and getattr(installed_web_resources,"port_finalization_review",None) is not None):
+                and getattr(installed_web_resources,"port_finalization_review",None) is not None
+                and getattr(installed_web_resources,"port_finalization_commit",None) is None):
             service_sni_routes=frontend.project_port_finalization_legacy_sni(
                 installed_web_resources.port_finalization_review,service_sni_routes)
         if service_sni_routes:
@@ -7729,7 +7730,8 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                                       promotion_pair=None,commit_promotion=None,
                                       retiring_control_review=None,serving_anchors=None,
                                       committed_removal=None,previous_serving_anchors=None,
-                                      observe_committed_selection=None,certificate_owner=None):
+                                      observe_committed_selection=None,certificate_owner=None,
+                                      port_finalization_owner=None):
     """Apply a reviewed frontend generation and compensate on failure.
 
     The native lifecycle owns all three adapters, not an HTTP request.
@@ -7769,9 +7771,19 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
     current_digest=_relay_frontend_review_digest(current)
     web_input=deepcopy(reviewed_web_ingress)
     certifying=certificate_owner is not None
-    if web_resources is not None and getattr(web_resources,"port_finalization_review",None) is not None:
-        raise McpTlsError("detached Port finalization requires dedicated native transaction owner",
-            failure_class="PROXY_CONFIG_INVALID")
+    finalizing=port_finalization_owner is not None
+    port_detached=web_resources is not None and getattr(web_resources,"port_finalization_review",None) is not None
+    if finalizing or port_detached:
+        from frp_frontend import NativePortFinalizationTransition
+        if (not port_detached or type(port_finalization_owner) is not NativePortFinalizationTransition
+                or installed is None or port_finalization_owner.resources is not web_resources
+                or port_finalization_owner.predecessor is not predecessor_resources
+                or port_finalization_owner.generation is not installed
+                or certifying or promotion_pair is not None or commit_promotion is not None
+                or retiring_control_review is not None or committed_removal is not None
+                or previous!=current):
+            raise McpTlsError("detached Port finalization requires dedicated native transaction owner",
+                failure_class="PROXY_CONFIG_INVALID")
     detached=web_resources is not None and getattr(web_resources,'certificate_successor',None) is not None
     if detached or certifying:
         from frp_frontend import NativeWebCertificateTransition
@@ -7852,6 +7864,8 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
     def current_matches():
         if certifying:
             certificate_owner.assert_current()
+        if finalizing:
+            port_finalization_owner.assert_current()
         if removing and observe_committed_selection()!=committed_removal:
             return False
         if _relay_frontend_review_digest(review_current())!=current_digest:
@@ -7914,7 +7928,7 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                         or intent['previous_web_digest']!=before_digest
                         or intent['current_web_digest']!=after_digest):
                     raise McpTlsError('Web promotion intent changed',failure_class='PROXY_CONFIG_INVALID')
-            elif not certifying and (not prior_web or not web.get('socket_generation')
+            elif not certifying and not finalizing and (not prior_web or not web.get('socket_generation')
                     or prior_web.get('socket_generation')==web.get('socket_generation')
                     or {k:v for k,v in prior_web.items() if k!='socket_generation'}!={
                         k:v for k,v in web.items() if k!='socket_generation'}):
@@ -7936,6 +7950,8 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
             raise McpTlsError('private relay frontend recovery required',failure_class='PROXY_CONFIG_INVALID')
         certificate_intent=(certificate_owner.build_intent(prior_web,web,resources,current,serving_anchors)
                             if certifying else None)
+        port_intent=(port_finalization_owner.build_intent(prior_web,web,resources,current,serving_anchors)
+                     if finalizing else None)
         old=path.read_bytes()
         if (hashlib.sha256(old).hexdigest()!=expected_sha256
                 or _relay_frontend_marker(old)!=(previous_digest if previous else None)
@@ -8019,6 +8035,8 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
             _validate_committed_removal_journal(journal)
         if certifying:
             journal['certificate_transition']=deepcopy(certificate_intent)
+        if finalizing:
+            journal["port_finalization_transition"]=deepcopy(port_intent)
         if promoting:
             journal.update(promotion_intent=deepcopy(intent),promotion_controls=deepcopy(current))
             if serving_anchors is not None:
@@ -8102,6 +8120,14 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                             {**expected_record,'resource_phase':'ACTIVE','certificate_commit':commit}
                             or certificate_owner.confirm_journal_commit() is not True):
                         raise ValueError('certificate generation commit unconfirmed')
+                if finalizing:
+                    commit=port_finalization_owner.commit()
+                    journal["port_finalization_commit"]=deepcopy(commit)
+                    _store_private_relay_frontend_journal(base,journal)
+                    if (_read_private_relay_frontend_journal(base)!=
+                            {**expected_record,"resource_phase":"ACTIVE","port_finalization_commit":commit}
+                            or port_finalization_owner.confirm_journal_commit() is not True):
+                        raise ValueError("Port finalization generation commit unconfirmed")
                 if promoting:
                     # The exact ACTIVE frontend proof precedes the ledger
                     # commit. Failure retains both generations; no scheduler

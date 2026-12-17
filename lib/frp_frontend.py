@@ -705,6 +705,10 @@ def assert_port_web_migration_release_unfenced(plane, *, owner_id, publication_i
         raise ControlPlaneError("Port migration release requires an owned transaction")
     try:
         records=_port_web_migrations(plane)
+        for sid,hold in _port_finalization_holds(plane).items():
+            if (hold["owner_id"]==owner_id and (publication_id is None or sid==publication_id)
+                    and (name is None or hold["name"].casefold()==name.casefold())):
+                raise ControlPlaneError("Port finalization quarantine is retained; ordinary endpoint release denied")
         for sid, record in records.items():
             review=record["review"]
             if (review["owner_id"]==owner_id
@@ -823,7 +827,8 @@ def _port_web_cutover(plane,publication_id):
 def port_web_legacy_fenced(plane,publication_id):
     """Sticky even after native lease loss; no implicit raw Port fallback."""
     record=_port_web_cutover(plane,publication_id)
-    return record is not None and record["state"]=="LEGACY_FENCED"
+    return ((record is not None and record["state"]=="LEGACY_FENCED")
+            or publication_id in _port_finalization_holds(plane))
 
 
 def _legacy_port_registration_targets(plane):
@@ -861,7 +866,9 @@ def main_frps_registration_allowed(plane,content):
     if owns:
         plane.conn.execute("BEGIN")
     try:
-        for target in _legacy_port_registration_targets(plane):
+        targets=_legacy_port_registration_targets(plane)
+        targets.extend(h["target"] for h in _port_finalization_holds(plane).values())
+        for target in targets:
             if (name in target["names"] or port==target["port"]
                     or kind in ("tcp","udp") and port==0):
                 return False
@@ -1481,6 +1488,243 @@ def _review_port_web_finalization_locked(plane,sid,*,require_live_cutover):
                                  "publication_id":sid,"registry_digest":source["registry_digest"]}}
     result["digest"]=_web_ingress_digest(result)
     return result
+
+
+_PORT_FINALIZATION_HOLD_PREFIX="port_web_finalization_hold:"
+
+
+def _port_finalization_holds(plane):
+    """Durable cross-authority quarantine, independent of a live lease.
+
+    A released SQL row alone cannot free a legacy numeric endpoint. Records
+    survive process restarts and must be resolved by an explicit transaction.
+    """
+    holds={}
+    names=set()
+    ports=set()
+    for row in plane.conn.execute("SELECT key,value FROM system_meta WHERE key GLOB ?",
+                                  (_PORT_FINALIZATION_HOLD_PREFIX+"*",)):
+        record=json.loads(row[1],object_pairs_hook=_unique_json)
+        fields={"version","state","publication_id","owner_id","name","port","generation",
+                "server_epoch","target","registry_digest","review_digest","plan_digest",
+                "execution","absence","native_commit","digest"}
+        if (not isinstance(record,dict) or set(record)!=fields
+                or type(record["version"]) is not int or record["version"]!=1
+                or record["state"] not in ("PREPARED","JOURNAL_CONFIRMED")
+                or record["digest"]!=_web_ingress_digest({k:v for k,v in record.items() if k!="digest"})
+                or any(not isinstance(record[k],str) or not record[k] for k in
+                    ("publication_id","owner_id","name","server_epoch"))
+                or any(not isinstance(record[k],str) or not re.fullmatch(r"[0-9a-f]{64}",record[k])
+                    for k in ("registry_digest","review_digest","plan_digest"))
+                or type(record["generation"]) is not int or record["generation"]<1
+                or type(record["port"]) is not int or not 1<=record["port"]<=65535):
+            raise ValueError("invalid Port finalization quarantine")
+        sid=record["publication_id"]
+        target=record["target"]
+        execution=record["execution"]
+        if (not isinstance(target,dict) or set(target)!={"publication_id","names","port"}
+                or target["publication_id"]!=sid or target["port"]!=record["port"]
+                or not isinstance(target["names"],list) or not target["names"]
+                or any(not isinstance(n,str) or not n or len(n)>256 for n in target["names"])
+                or target["names"]!=sorted(set(target["names"]))
+                or not isinstance(execution,dict) or set(execution)!={"intent","grant","result"}):
+            raise ValueError("invalid Port finalization retired target")
+        intent=execution["intent"]
+        _validate_port_web_execution(execution["grant"],intent)
+        _validate_port_web_agent_absence(execution["result"],intent)
+        absence=_validate_main_frps_absence(record["absence"],sid)
+        commit=record["native_commit"]
+        if (any(intent[k]!=record[k] for k in ("publication_id","owner_id","name","port","server_epoch"))
+                or intent["generation"]+1!=record["generation"]
+                or intent["proxy_name"] not in target["names"]
+                or absence["intent_digest"]!=intent["digest"]
+                or absence["agent_result_digest"]!=_web_ingress_digest(execution["result"])
+                or absence["target_digest"]!=_web_ingress_digest(target)
+                or not isinstance(commit,dict)
+                or not isinstance(commit.get("intent_digest"),str)
+                or not re.fullmatch(r"[0-9a-f]{64}",commit["intent_digest"])):
+            raise ValueError("Port finalization quarantine identity changed")
+        _validate_web_relay_commit_receipt(commit,commit.get("intent_digest"))
+        if (commit["boot_id"]!=absence["boot_id"] or row[0]!=_PORT_FINALIZATION_HOLD_PREFIX+sid
+                or sid in holds or record["port"] in ports or names.intersection(target["names"])):
+            raise ValueError("ambiguous Port finalization quarantine")
+        holds[sid]=record
+        ports.add(record["port"])
+        names.update(target["names"])
+    return holds
+
+
+def port_finalization_quarantined_ports(plane):
+    return {r["port"] for r in _port_finalization_holds(plane).values()}
+
+
+def read_port_finalization_holds(root):
+    import sqlite3
+    from contextlib import closing
+    from types import SimpleNamespace
+    from drlink_control_db import db_path
+    path=db_path(root)
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return {}
+    with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True,timeout=2)) as conn:
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='system_meta'").fetchone() is None:
+            raise ValueError("Port finalization quarantine inventory unavailable")
+        return _port_finalization_holds(SimpleNamespace(conn=conn))
+
+
+def read_port_finalization_quarantined_ports(root):
+    return {hold["port"] for hold in read_port_finalization_holds(root).values()}
+
+
+def assert_port_finalization_registry_preserved(root,state):
+    """Ordinary registry writes must retain the exact quarantined projection.
+
+    An independent dedicated release/recovery owner is required to remove it.
+    Do not infer that a missing registry record means a free port.
+    """
+    from drlink_v24_runtime import remote_service_proxy_id
+    from frp_infrastructure_ports import coerce_port
+    holds=read_port_finalization_holds(root)
+    if not holds:
+        return
+    if not isinstance(state,dict) or not isinstance(state.get("clients"),dict):
+        raise ValueError("Port finalization registry inventory unavailable")
+    for hold in holds.values():
+        intent=hold["execution"]["intent"]
+        expected={"name":hold["name"],"protocol":"tcp","local_ip":intent["target_host"],
+            "local_port":intent["target_port"],"remote_port":hold["port"],
+            "enabled":True,"v24_remote_service":True,"pool_class":"normal"}
+        proxy_id=remote_service_proxy_id(hold["name"])
+        matches=[]
+        for owner,client in state["clients"].items():
+            if not isinstance(client,dict) or not isinstance(client.get("services"),dict):
+                raise ValueError("Port finalization registry service inventory unavailable")
+            for name,service in client["services"].items():
+                if not isinstance(service,dict):
+                    raise ValueError("Port finalization registry service record unavailable")
+                if coerce_port(service.get("remote_port"))==hold["port"]:
+                    matches.append((owner,name,service))
+        if (len(matches)!=1 or matches[0][:2]!=(hold["owner_id"],proxy_id)
+                or _web_ingress_digest(expected)!=hold["registry_digest"]
+                or any(matches[0][2].get(k)!=v for k,v in expected.items())
+                or type(matches[0][2].get("enabled")) is not bool):
+            raise ValueError("Port finalization quarantine registry projection must be preserved")
+
+
+def _port_finalization_store_hold(plane,record):
+    plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (_PORT_FINALIZATION_HOLD_PREFIX+record["publication_id"],
+         json.dumps(record,sort_keys=True,separators=(",",":"))))
+
+
+def _write_port_finalization_sqlite_preparation(plane,review,consents,*,native_intent,native_commit):
+    """Owned write transaction only; no registry write or serving grant.
+
+    Native owner is responsible for live proof before and after this writer.
+    The same-ID canonical publication, full PREPARED cohort and durable Port
+    quarantine are indivisible. SQL release is not allocator availability.
+    """
+    from drlink_control_db import utc_now_iso
+    if not plane.conn.in_transaction:
+        raise ValueError("Port finalization requires owned SQLite transaction")
+    assert_port_finalization_data_current(plane,review,consents)
+    sid=review["publication_id"]
+    if _port_finalization_holds(plane):
+        raise ValueError("existing Port finalization quarantine requires resolution")
+    records,_=_web_relay_leases_locked(plane)
+    prepared=prepare_port_finalization_lease_authorities(review,consents,records,
+        native_intent=native_intent,native_commit=native_commit)
+    release=review["release_candidate"]
+    pub=review["successor_publication"]
+    execution=_port_web_execution(plane,sid)
+    targets=[r for r in _legacy_port_registration_targets(plane) if r["publication_id"]==sid]
+    if len(targets)!=1:
+        raise ValueError("exact Port finalization target unavailable")
+    row=plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone()
+    if row is None or _web_ingress_digest(dict(row))!=review["prior_publication_digest"]:
+        raise ValueError("Port finalization publication changed")
+    hold={"version":1,"state":"PREPARED","publication_id":sid,"owner_id":release["owner_id"],
+        "name":release["name"],"port":release["port"],"generation":pub["row_version"],
+        "server_epoch":review["prior_plan"]["server_epoch"],"target":targets[0],
+        "registry_digest":release["registry_digest"],"review_digest":review["digest"],
+        "plan_digest":review["successor_plan"]["digest"],"execution":execution,
+        "absence":native_intent["absence"],"native_commit":native_commit}
+    hold["digest"]=_web_ingress_digest(hold)
+    _port_finalization_store_hold(plane,hold)
+    if _port_finalization_holds(plane)!={sid:hold}:
+        raise ValueError("Port finalization quarantine write unconfirmed")
+    if plane.conn.execute("UPDATE port_reservations SET released=1 WHERE public_port=? AND client_id=? "
+            "AND service_id=? AND service_name=? AND released=0",
+            (hold["port"],hold["owner_id"],sid,hold["name"])).rowcount!=1:
+        raise ValueError("Port finalization reservation changed")
+    if plane.conn.execute("UPDATE published_services SET service_type=?,publication_mode=?,public_port=NULL,"
+            "public_hostname=?,publication_intent_json=?,enabled=0,row_version=?,updated_at=? "
+            "WHERE id=? AND client_id=? AND row_version=? AND released=0 AND publication_mode='port' "
+            "AND public_port=? AND enabled=1",
+            (pub["service_type"],pub["publication_mode"],pub["public_hostname"],pub["publication_intent_json"],
+             pub["row_version"],utc_now_iso(),sid,hold["owner_id"],hold["generation"]-1,hold["port"])).rowcount!=1:
+        raise ValueError("Port finalization source publication changed")
+    if plane.conn.execute("UPDATE remote_service_meta SET status='DEGRADED',pending_allocation=1,runtime_verified=0,"
+            "reason='Shared web ingress not qualified.' WHERE service_id=? AND delete_pending=0",(sid,)).rowcount!=1:
+        raise ValueError("Port finalization source metadata changed")
+    for prefix in (_PORT_WEB_MIGRATION_PREFIX,_PORT_WEB_CUTOVER_PREFIX,
+                   _PORT_WEB_RETIRE_PREFIX,_PORT_WEB_EXECUTION_PREFIX):
+        if plane.conn.execute("DELETE FROM system_meta WHERE key=?",(prefix+sid,)).rowcount!=1:
+            raise ValueError("Port finalization original migration authority changed")
+    for lease in prepared.values():
+        _web_relay_store_lease(plane,lease)
+    if _web_relay_leases_locked(plane)[0]!=prepared:
+        raise ValueError("Port finalization prepared cohort incomplete")
+    actual=plan_pending_web_ingress(plane)
+    actual["revision"]+=1
+    actual["digest"]=_web_ingress_digest({k:v for k,v in actual.items() if k!="digest"})
+    if actual!=review["successor_plan"]:
+        raise ValueError("Port finalization SQLite successor differs from review")
+    return {"entity":{"type":"published-service","id":sid},"operation":"prepare-port-finalization",
+        "hold":hold,"prepared_leases":prepared}
+
+
+def _assert_port_finalization_hold_current(plane,review,prepared,hold):
+    if not plane.conn.in_transaction:
+        raise ValueError("Port finalization hold requires coherent SQLite snapshot")
+    sid=review["publication_id"]
+    if (_port_finalization_holds(plane)!={sid:hold}
+            or hold["review_digest"]!=review["digest"]
+            or hold["plan_digest"]!=review["successor_plan"]["digest"]
+            or _web_relay_leases_locked(plane)[0]!=prepared
+            or plan_pending_web_ingress(plane)!=review["successor_plan"]):
+        raise ValueError("Port finalization prepared authority changed")
+    row=plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone()
+    if row is None or {k:row[k] for k in review["successor_publication"]}!=review["successor_publication"]:
+        raise ValueError("Port finalization successor publication changed")
+    if plane.conn.execute("SELECT 1 FROM port_reservations WHERE public_port=? AND released=0",
+                          (hold["port"],)).fetchone():
+        raise ValueError("Port finalization quarantined port was reallocated")
+    return hold
+
+
+def _write_port_finalization_journal_confirmation(plane,review,consents,prepared,hold,*,native_intent,native_commit,journal):
+    """Keep numeric quarantine even after exact journal confirmation.
+
+    Registry reconciliation and release require their own fresh independent
+    native absence observation. This operation cannot make a port allocatable.
+    """
+    if hold["state"]!="PREPARED" or hold["native_commit"]!=native_commit:
+        raise ValueError("Port finalization quarantine is not prepared")
+    _assert_port_finalization_hold_current(plane,review,prepared,hold)
+    committed=confirm_port_finalization_lease_authorities(review,consents,prepared,
+        native_intent=native_intent,native_commit=native_commit,journal=journal)
+    confirmed={**hold,"state":"JOURNAL_CONFIRMED"}
+    confirmed["digest"]=_web_ingress_digest({k:v for k,v in confirmed.items() if k!="digest"})
+    _port_finalization_store_hold(plane,confirmed)
+    for lease in committed.values():
+        _web_relay_store_lease(plane,lease)
+    _assert_port_finalization_hold_current(plane,review,committed,confirmed)
+    return {"entity":{"type":"published-service","id":hold["publication_id"]},
+        "operation":"confirm-port-finalization-journal","hold":confirmed,"committed_leases":committed}
 
 
 def assert_port_finalization_data_current(plane,review,consents):
@@ -3916,7 +4160,7 @@ def web_relay_protected_ports(plane):
         configured=web_relay_port_pool(load_config(path))
     except FileNotFoundError:
         configured=set()
-    return configured|web_relay_leased_ports(plane)
+    return configured|web_relay_leased_ports(plane)|port_finalization_quarantined_ports(plane)
 
 
 def read_web_relay_port_inventory(root):
@@ -4010,6 +4254,9 @@ def assert_web_relay_quiescent(root,*,allow_legacy_unreadable=False):
                 if legacy:
                     return
                 raise ValueError('private Relay lease inventory unavailable before maintenance')
+            if conn.execute("SELECT 1 FROM system_meta WHERE key GLOB ? LIMIT 1",
+                            (_PORT_FINALIZATION_HOLD_PREFIX+'*',)).fetchone() is not None:
+                raise ValueError("Port finalization quarantine requires explicit recovery before maintenance")
             retained=conn.execute("SELECT 1 FROM system_meta WHERE key GLOB ? LIMIT 1",
                                   (_WEB_RELAY_LEASE_PREFIX+'*',)).fetchone()
     except sqlite3.Error as exc:
@@ -4865,6 +5112,202 @@ def assert_web_certificate_successor_consents(current,consents):
             'consent_digests':{lid:consents[lid]['digest'] for lid in sorted(consents)}}
     result['digest']=_web_ingress_digest(result)
     return result
+
+
+class NativePortFinalizationTransition:
+    """Dedicated installed native owner; never an HTTP or CLI release grant.
+
+    Native ACTIVE proof precedes the atomic canonical SQLite conversion and
+    PREPARED cohort. The original registry and numeric quarantine survive
+    both commits; release/recovery is a separate independently proven phase.
+    """
+    def __init__(self,plane,allocator,*,generation,resources,predecessor,review,consents,
+                 staged_intent,leases,control_reviews,serving_anchors=None):
+        import drlink_mcp_tls as tls
+        from copy import deepcopy
+        if (type(generation) is not tls.NativeInstalledRelayFrontendGeneration
+                or generation.base!=Path("/") or Path(plane.root or "/").resolve()!=generation.base
+                or type(resources) is not NativeWebIngressResources
+                or type(predecessor) is not NativeWebIngressResources
+                or resources.root!=generation.base or predecessor.root!=generation.base
+                or resources.installed_generation is not generation
+                or predecessor.installed_generation is not generation
+                or resources.peer is None or resources.peer.generation is not generation
+                or resources.transferred or not predecessor.transferred
+                or resources.predecessor_digest!=predecessor.record_digest
+                or resources.port_finalization_review!=review
+                or resources.port_finalization_consents!=consents
+                or predecessor.plan!=review["prior_plan"] or resources.plan!=review["successor_plan"]
+                or predecessor.bindings!=review["prior_bindings"]
+                or resources.bindings!=review["successor_bindings"]):
+            raise ValueError("Port finalization requires exact installed native resource owners")
+        tls._installed_control_transaction_owner(generation.base,generation.reload_exact,generation.verify_exact)
+        self.plane=plane
+        self.allocator=allocator
+        self.generation=generation
+        self.resources=resources
+        self.predecessor=predecessor
+        self.review,self.consents,self.staged_intent=deepcopy((review,consents,staged_intent))
+        self.leases,self.control_reviews,self.serving_anchors=deepcopy((leases,control_reviews,serving_anchors))
+        self.intent=None
+        self.hold=None
+        self.prepared_leases=None
+        self.committed_leases=None
+        self.commit_receipt=None
+        self.assert_current()
+
+    def _assert_current_locked(self,state):
+        import drlink_mgmt_sync as mgmt
+        plane=self.plane
+        if not plane.conn.in_transaction:
+            raise ValueError("Port finalization requires an owned data snapshot")
+        assert_port_finalization_data_current(plane,self.review,self.consents)
+        records,_=_web_relay_leases_locked(plane)
+        if (records!={l["lease_id"]:l for l in self.leases}
+                or len(records)!=len(self.leases)
+                or sorted(self.control_reviews,key=lambda r:r["lease_id"])!=sorted(
+                    [l["material_receipt"]["control_review"] for l in records.values()],
+                    key=lambda r:r["lease_id"])):
+            raise ValueError("Port finalization serving cohort changed")
+        for lease in records.values():
+            owner=lease["scope"]["owner_id"]
+            auth=mgmt.MgmtAuthContext(owner,state["clients"][owner],"",0,allocator=self.allocator)
+            _review_current_web_relay_scope_locked(plane,auth,lease,state)
+        self.resources.assert_record_current()
+
+    def assert_current(self):
+        if self.plane.conn.in_transaction:
+            raise ValueError("Port finalization requires independent data review")
+        with self.allocator.registry_lock():
+            state=self.allocator.load_registry()
+            self.plane.conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._assert_current_locked(state)
+            finally:
+                self.plane._rollback_open_transaction()
+        return True
+
+    def build_intent(self,before,after,snapshot,controls,anchors):
+        import drlink_mcp_tls as tls
+        if (self.intent is not None or controls!=self.control_reviews or anchors!=self.serving_anchors
+                or snapshot["digest"]!=self.resources.record_digest):
+            raise ValueError("Port finalization native intent owner changed")
+        self.assert_current()
+        predecessor=tls._read_web_resource_record(self.generation.base,self.predecessor.transaction_id)
+        staged=self.staged_intent
+        _validate_port_finalization_native_intent(staged,self.review,self.consents,
+            predecessor=predecessor,snapshot=snapshot)
+        if (staged["before"]!=before or staged["after"]!=after
+                or staged["control_reviews"]!=controls or staged["serving_anchors"]!=anchors):
+            raise ValueError("Port finalization staged native intent changed")
+        self.intent=build_port_finalization_native_intent(self.review,self.consents,
+            before=before,after=after,predecessor=predecessor,snapshot=snapshot,
+            historical_absence=staged["historical_absence"],
+            fresh_absence=observe_main_frps_legacy_absence(self.plane,self.review["publication_id"]),
+            control_reviews=controls,serving_anchors=anchors)
+        return self.intent
+
+    def _native_proof(self,*,confirmed):
+        import drlink_mcp_tls as tls
+        generation=self.generation
+        resources=self.resources
+        record=tls._read_private_relay_frontend_journal(generation.base)
+        workers=frozenset(generation._admission_workers())
+        if (record is None or record.get("resource_phase")!="ACTIVE"
+                or record.get("port_finalization_transition")!=self.intent
+                or (record.get("port_finalization_commit")!=self.commit_receipt if confirmed
+                    else "port_finalization_commit" in record)
+                or record["resource_record"]["digest"]!=resources.record_digest
+                or record["candidate_sha256"]!=resources.candidate_sha256
+                or generation.path.read_bytes()!=record["candidate"]
+                or not workers or generation.reload_pending
+                or generation.verified_generation!=(resources.candidate_sha256,workers)
+                or generation.verified_web_review!=record["current_web_review"]
+                or generation.verified_web_peer is not resources.peer
+                or not generation._master_current() or not resources.peer.current()
+                or not generation._source_boundary_current(workers,tls._expected_relay_generation(
+                    record["candidate"],self.control_reviews,record["current_web_review"]))
+                or {tuple(w) for w in record["worker_predecessor"]["workers"]}&workers):
+            raise ValueError("Port finalization exact native ACTIVE proof unavailable")
+        resources.assert_record_current()
+        tls._require_installed_web_transaction(generation,record,record["resource_record"],stage=resources)
+        receipt={"schema_version":1,"intent_digest":self.intent["digest"],
+            "boot_id":tls._native_boot_id(),"workers":[list(w) for w in sorted(workers)]}
+        _validate_web_relay_commit_receipt(receipt,self.intent["digest"])
+        if receipt["boot_id"]!=self.intent["absence"]["boot_id"] or confirmed and receipt!=self.commit_receipt:
+            raise ValueError("Port finalization native worker cohort changed")
+        return record,receipt
+
+    def commit(self):
+        if self.plane.conn.in_transaction or self.intent is None or self.commit_receipt is not None:
+            raise ValueError("Port finalization commit ownership unavailable")
+        observed,commit=self._native_proof(confirmed=False)
+        plane=self.plane
+        with self.allocator.registry_lock():
+            state=self.allocator.load_registry()
+            # Fresh independent proof after native reload, while the original
+            # registration fence and allocator reservation are still present.
+            fresh=observe_main_frps_legacy_absence(plane,self.review["publication_id"])
+            prior=self.intent["absence"]
+            if (fresh["observed_at"]<prior["observed_at"] or any(fresh[k]!=prior[k] for k in
+                    ("boot_id","invocation","pid","process_start","config_sha256","binary_sha256",
+                     "intent_digest","agent_result_digest","target_digest"))):
+                raise ValueError("Port finalization main FRPS generation changed")
+            def writer():
+                self._assert_current_locked(state)
+                if self._native_proof(confirmed=False)!=(observed,commit):
+                    raise ValueError("Port finalization native proof changed before SQLite preparation")
+                result=_write_port_finalization_sqlite_preparation(plane,self.review,self.consents,
+                    native_intent=self.intent,native_commit=commit)
+                if self._native_proof(confirmed=False)!=(observed,commit):
+                    raise ValueError("Port finalization native proof changed during SQLite preparation")
+                return result
+            result=plane._mutate("prepare Port finalization",
+                "Convert exact publication and retain complete prepared lease cohort and numeric quarantine",writer)
+            if (plane.current_revision()!=self.review["successor_plan"]["revision"]
+                    or plan_pending_web_ingress(plane)!=self.review["successor_plan"]
+                    or _port_finalization_holds(plane)!={self.review["publication_id"]:result["hold"]}
+                    or _web_relay_leases_locked(plane)[0]!=result["prepared_leases"]
+                    or self.allocator.load_registry()!=state):
+                raise ValueError("Port finalization SQLite preparation readback changed")
+        self.hold=result["hold"]
+        self.prepared_leases=result["prepared_leases"]
+        self.commit_receipt=commit
+        return commit
+
+    def confirm_journal_commit(self):
+        import drlink_mgmt_sync as mgmt
+        plane=self.plane
+        if (plane.conn.in_transaction or self.commit_receipt is None or self.prepared_leases is None
+                or self.hold is None or self.committed_leases is not None):
+            raise ValueError("Port finalization journal confirmation ownership unavailable")
+        observed=self._native_proof(confirmed=True)
+        with self.allocator.registry_lock():
+            state=self.allocator.load_registry()
+            def writer():
+                if self._native_proof(confirmed=True)!=observed:
+                    raise ValueError("Port finalization durable journal proof changed")
+                result=_write_port_finalization_journal_confirmation(plane,self.review,self.consents,
+                    self.prepared_leases,self.hold,native_intent=self.intent,
+                    native_commit=self.commit_receipt,journal=observed[0])
+                for lease in result["committed_leases"].values():
+                    owner=lease["scope"]["owner_id"]
+                    auth=mgmt.MgmtAuthContext(owner,state["clients"][owner],"",0,allocator=self.allocator)
+                    _review_current_web_relay_scope_locked(plane,auth,lease,state)
+                if self._native_proof(confirmed=True)!=observed:
+                    raise ValueError("Port finalization durable journal proof changed during confirmation")
+                return result
+            result=plane.operate("confirm Port finalization journal",
+                "Commit exact effective lease cohort; numeric Port remains quarantined",writer)
+            if (_web_relay_leases_locked(plane)[0]!=result["committed_leases"]
+                    or _port_finalization_holds(plane)!={self.review["publication_id"]:result["hold"]}
+                    or self._native_proof(confirmed=True)!=observed
+                    or self.allocator.load_registry()!=state):
+                raise ValueError("Port finalization journal confirmation readback changed")
+        self.hold=result["hold"]
+        self.committed_leases=result["committed_leases"]
+        self.resources.port_finalization_commit=self.commit_receipt
+        return True
 
 
 class NativeWebCertificateTransition:

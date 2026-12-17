@@ -2362,6 +2362,13 @@ class Allocator:
         state['schema_version'] = REGISTRY_SCHEMA_VERSION
         require_registry_v2(state)
         validate_registry_invariants(state, self.cfg)
+        try:
+            from frp_frontend import assert_port_finalization_registry_preserved
+            if RP is None:
+                raise ValueError("SQLite authority unavailable")
+            assert_port_finalization_registry_preserved(RP.root_from_cfg(self.cfg),state)
+        except Exception as exc:
+            raise RegistrySchemaError("Port finalization quarantine registry authority unavailable: %s" % exc) from exc
         Path(self.registry_file).parent.mkdir(parents=True, exist_ok=True)
         atomic_write_json(self.registry_file, state)
 
@@ -2374,7 +2381,8 @@ class Allocator:
         # allocator registry projection. Hold the existing registry transaction
         # while choosing/reserving a port. Do not infer free from corrupt state.
         try:
-            from frp_frontend import read_web_relay_leased_ports,relay_installed_http_port
+            from frp_frontend import (read_web_relay_leased_ports,relay_installed_http_port,
+                                      read_port_finalization_quarantined_ports)
             if RP is None:
                 raise ValueError("SQLite authority unavailable")
             root=RP.root_from_cfg(self.cfg)
@@ -2392,6 +2400,7 @@ class Allocator:
                 # Retain in-memory protected ports and still verify the DB.
                 current=None
             protected.update(read_web_relay_leased_ports(root))
+            protected.update(read_port_finalization_quarantined_ports(root))
         except Exception as exc:
             raise RegistrySchemaError("Private web relay port inventory unavailable") from exc
         return protected

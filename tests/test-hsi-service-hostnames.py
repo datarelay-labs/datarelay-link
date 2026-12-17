@@ -2197,7 +2197,7 @@ class HsiServiceHostnames(unittest.TestCase):
             for lid in list(supervisor._lanes):
                 supervisor.stop(lid)
 
-    def test_verified_public_web_lease_uses_existing_remote_policy(self,migration=False,cutover=False):
+    def test_verified_public_web_lease_uses_existing_remote_policy(self,migration=False,cutover=False,finalization_commit=False):
         import frp_mgmt_auth as mgmt
         import drlink_mgmt_sync as sync
         import drlink_runtime_policy as policy
@@ -2822,6 +2822,74 @@ class HsiServiceHostnames(unittest.TestCase):
                                 {k:v for k,v in bad["port_finalization_authority"].items() if k!="digest"})
                             with self.assertRaisesRegex(ValueError,"effective scope changed"):
                                 f.web_relay_effective_plan_digest(bad)
+                            if finalization_commit:
+                                # Actual SQLite revision commit, independent
+                                # read-only quarantine lookup and journal
+                                # confirmation. Native evidence is synthetic.
+                                def prepare():
+                                    return f._write_port_finalization_sqlite_preparation(self.plane,preview,consents,
+                                        native_intent=native_intent,native_commit=commit)
+                                def interrupted():
+                                    prepare()
+                                    raise ValueError("injected precommit fault")
+                                with self.assertRaisesRegex(ControlPlaneError,"injected precommit fault"):
+                                    self.plane._mutate("fixture-prepare","fixture",interrupted)
+                                self.assertEqual(self.plane.current_revision(),rev)
+                                self.assertEqual(f._port_finalization_holds(self.plane),{})
+                                self.assertEqual(f.plan_pending_web_ingress(self.plane),plan)
+                                self.assertEqual(registry.read_bytes(),snapshot)
+                                transaction=self.plane._mutate("fixture-prepare","fixture",prepare)
+                                hold=transaction["hold"]
+                                self.assertEqual(transaction["prepared_leases"],prepared_set)
+                                self.assertEqual(self.plane.current_revision(),rev+1)
+                                self.assertEqual(f.plan_pending_web_ingress(self.plane),successor)
+                                self.assertEqual(f.read_port_finalization_quarantined_ports(self.tmp),{intent["port"]})
+                                self.assertIn(intent["port"],f.web_relay_protected_ports(self.plane))
+                                self.assertEqual(f._port_web_migrations(self.plane),{})
+                                self.assertEqual(f._port_finalization_holds(self.plane),{sid:hold})
+                                self.assertEqual(registry.read_bytes(),snapshot)
+                                f.assert_port_finalization_registry_preserved(self.tmp,json.loads(snapshot))
+                                changed_registry=json.loads(snapshot)
+                                changed_registry["clients"][OWNER_A]["services"].pop("rs-portal")
+                                with self.assertRaisesRegex(ValueError,"must be preserved"):
+                                    f.assert_port_finalization_registry_preserved(self.tmp,changed_registry)
+                                changed_registry=json.loads(snapshot)
+                                changed_registry["clients"][OWNER_A]["services"]["rs-portal"]["remote_port"]+=1
+                                with self.assertRaisesRegex(ValueError,"must be preserved"):
+                                    f.assert_port_finalization_registry_preserved(self.tmp,changed_registry)
+                                self.assertFalse(f.main_frps_registration_allowed(self.plane,
+                                    {"proxy_name":"unrelated","proxy_type":"tcp","remote_port":intent["port"]}))
+                                self.assertFalse(f.main_frps_registration_allowed(self.plane,
+                                    {"proxy_name":proxy,"proxy_type":"tcp","remote_port":intent["port"]+1}))
+                                self.assertEqual(decide(proof=prepared_lease)["decision"],"DENY")
+                                with self.assertRaisesRegex(ControlPlaneError,"quarantine"):
+                                    apply_upgrade_reconciliation(self.plane,json.loads(snapshot))
+                                def confirm_write(journal_receipt):
+                                    return f._write_port_finalization_journal_confirmation(self.plane,preview,consents,
+                                        prepared_set,hold,native_intent=native_intent,native_commit=commit,journal=journal_receipt)
+                                with self.assertRaisesRegex(ValueError,"durable native journal"):
+                                    self.plane.operate("fixture-confirm","fixture",lambda:confirm_write(
+                                        {**native_journal,"port_finalization_commit":None}))
+                                self.assertEqual(f._port_finalization_holds(self.plane),{sid:hold})
+                                confirmed=self.plane.operate("fixture-confirm","fixture",lambda:confirm_write(native_journal))
+                                self.assertEqual(confirmed["hold"]["state"],"JOURNAL_CONFIRMED")
+                                self.assertEqual(confirmed["committed_leases"],{claimed["lease_id"]:committed})
+                                self.assertEqual(decide(proof=committed)["decision"],"ALLOW")
+                                self.assertTrue(f.web_relay_lease_current(self.plane,allocator,committed))
+                                self.assertEqual(decide(proof=claimed)["decision"],"DENY")
+                                self.assertEqual(f.read_port_finalization_quarantined_ports(self.tmp),{intent["port"]})
+                                self.assertEqual(registry.read_bytes(),snapshot)
+                                self.assertEqual(self.plane.current_revision(),rev+1)
+                                # A cold process losing all private leases still
+                                # has the independent numeric hold in SQLite.
+                                self.plane.operate("fixture-retirement","Synthetic lease removal",
+                                    lambda:self.plane.conn.execute("DELETE FROM system_meta WHERE key=?",
+                                        (f._WEB_RELAY_LEASE_PREFIX+claimed["lease_id"],)))
+                                self.assertEqual(f.read_port_finalization_quarantined_ports(self.tmp),{intent["port"]})
+                                self.assertFalse(f.main_frps_registration_allowed(self.plane,
+                                    {"proxy_name":proxy,"proxy_type":"tcp","remote_port":intent["port"]}))
+                                self.assertEqual(f._port_finalization_holds(self.plane),{sid:confirmed["hold"]})
+                                return
                             # Exercise real SQLite ledger parsing and the
                             # canonical policy in a rolled-back fixture.
                             self.plane.conn.execute("BEGIN IMMEDIATE")
@@ -2899,6 +2967,10 @@ class HsiServiceHostnames(unittest.TestCase):
 
     def test_port_web_cutover_fences_only_after_native_owner_confirmation(self):
         self.test_verified_public_web_lease_uses_existing_remote_policy(migration=True,cutover=True)
+
+    def test_port_finalization_sqlite_commit_retains_numeric_quarantine(self):
+        self.test_verified_public_web_lease_uses_existing_remote_policy(migration=True,cutover=True,
+            finalization_commit=True)
 
     def test_managed_relay_discovery_hint_is_owner_and_selection_scoped(self):
         import drlink_mgmt_sync as mgmt

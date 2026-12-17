@@ -3936,14 +3936,19 @@ class SharedRelayFrontendOwner:
         """Internal all-owner certificate transaction; not installed dispatch."""
         return self._apply_staged_web_successor(promotion=False,certificate=True)
 
-    def _apply_staged_web_successor(self,*,promotion,certificate=False):
+    def apply_staged_port_finalization_successor(self):
+        """Internal native conversion, not an automatic installed dispatch or Port release."""
+        return self._apply_staged_web_successor(promotion=False,port_finalization=True)
+
+    def _apply_staged_web_successor(self,*,promotion,certificate=False,port_finalization=False):
         import drlink_mcp_tls as tls
         supervisor=self.supervisor
         with supervisor._lock:
             old=self._web_stage
             stage=getattr(self,"_web_successor",None)
             prior=getattr(supervisor,"_ingress",None)
-            if stage is not None and stage.get("port_finalization_review") is not None:
+            port_detached=stage is not None and stage.get("port_finalization_review") is not None
+            if port_detached!=port_finalization or port_finalization and (promotion or certificate):
                 raise ValueError("Port finalization requires separate native transaction owner")
             detached=stage is not None and stage.get("certificate_successor") is not None
             if detached!=certificate or certificate and promotion:
@@ -3974,6 +3979,17 @@ class SharedRelayFrontendOwner:
                 raise ValueError("shared Web successor control review changed")
             promotion_options={"serving_anchors":anchors} if anchors is not None else {}
             certificate_owner=None
+            port_owner=None
+            if port_finalization:
+                from frp_control_locks import acquire_lifecycle_lock
+                with acquire_lifecycle_lock(self.generation.base,timeout=30):
+                    port_owner=frontend.NativePortFinalizationTransition(supervisor._plane,supervisor._allocator,
+                        generation=self.generation,resources=resources,predecessor=old["resources"],
+                        review=stage["port_finalization_review"],consents=stage["port_finalization_consents"],
+                        staged_intent=stage["port_finalization_native_intent"],
+                        leases=[lane["lease"] for lane in supervisor._lanes.values()],
+                        control_reviews=candidate,serving_anchors=anchors)
+                promotion_options["port_finalization_owner"]=port_owner
             if certificate:
                 from frp_control_locks import acquire_lifecycle_lock
                 with acquire_lifecycle_lock(self.generation.base,timeout=30):
@@ -4067,6 +4083,14 @@ class SharedRelayFrontendOwner:
                         raise ValueError('certificate generation serving cohort commit unavailable')
                     for lid,value in committed.items():
                         supervisor._lanes[lid]['lease']=value
+                if port_owner is not None:
+                    committed=port_owner.committed_leases
+                    if (committed is None or set(committed)!=set(supervisor._lanes)
+                            or resources.port_finalization_commit!=port_owner.commit_receipt
+                            or port_owner.hold["state"]!="JOURNAL_CONFIRMED"):
+                        raise ValueError("Port finalization serving cohort commit unavailable")
+                    for lid,value in committed.items():
+                        supervisor._lanes[lid]["lease"]=value
                 # The old scheduler owns its accepted connections and FDs.
                 # Only the new scheduler can admit after the committed ACTIVE.
                 self._web_stage=stage

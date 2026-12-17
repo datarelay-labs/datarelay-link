@@ -1960,6 +1960,9 @@ def apply_upgrade_reconciliation(
     """
     if not isinstance(registry, dict) or not isinstance(registry.get("clients"), dict):
         raise ControlPlaneError("upgrade reconcile: registry is missing a clients object")
+    from frp_frontend import _port_finalization_holds
+    if _port_finalization_holds(plane):
+        raise ControlPlaneError("Port finalization quarantine retained; explicit recovery required before reconciliation")
     plan = preview_upgrade_reconciliation(plane, registry)
     if plan["pending_web_conflicts"]:
         raise ControlPlaneError("Pending FQDN conflicts with legacy registry service; no reconciliation applied")
@@ -1970,6 +1973,8 @@ def apply_upgrade_reconciliation(
 
     def write():
         with plane.batch():
+            if _port_finalization_holds(plane):
+                raise ControlPlaneError("Port finalization quarantine retained; explicit recovery required before reconciliation")
             if _pending_web_registry_conflicts(plane, registry):
                 raise ControlPlaneError("Pending FQDN conflicts with legacy registry service; no reconciliation applied")
             # Ordinary upgrade repair must not interpret a missing legacy
