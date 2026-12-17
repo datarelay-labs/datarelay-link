@@ -2742,6 +2742,8 @@ class HsiServiceHostnames(unittest.TestCase):
                                 self.assertEqual(recovery["workers"][boot],[[199,"19"],[200,"20"]])
                                 self.assertEqual(recovery["resource_digests"],sorted([old["digest"],new2["digest"]]))
                                 self.assertTrue(all(l["phase"]=="RETIRING" for l in f._web_relay_leases_locked(plane)[0].values()))
+                                with self.assertRaisesRegex(ValueError,"retired pre-SQL"):
+                                    f._begin_interrupted_rollback_withdrawal(plane,hold,recovery,"epoch",{}, {})
                                 self.assertEqual(f._write_rollback_frontend_quarantine(plane,retiring,boot_id=boot,
                                     running_workers=[(300,"30")]),recovery)
                                 with self.assertRaisesRegex(ValueError,"retained journal changed"):
@@ -2902,6 +2904,14 @@ class HsiServiceHostnames(unittest.TestCase):
             native.apply_selected_last_route_rollback.assert_called_once()
             self.assertEqual(dispatch()["state"],"LAST_ROUTE_DRAINING")
             self.assertEqual(native.apply_selected_last_route_rollback.call_count,2)
+            history={"hold":{"request":{"intent":{"publication_id":"target","digest":stage}}},
+                "final_epoch":"new","digest":"f"*64}
+            with mock.patch.object(f,"interrupted_rollback_withdrawal_history",return_value=history):
+                self.assertEqual(native.reconcile_port_rollback_readiness(recover_digest=stage,recover_epoch="wrong")["state"],"ROLLBACK_DEFERRED")
+                result=native.reconcile_port_rollback_readiness(recover_digest=stage,recover_epoch="new")
+                self.assertEqual(result["state"],"INTERRUPTED_WITHDRAWN")
+                self.assertEqual(result["history_digest"],history["digest"])
+                native.apply_staged_rollback_publication_successor.assert_called_once()
 
     def test_rollback_empty_lane_reaper_keeps_unrelated_scheduler(self):
         """Execute actual supervisor selection/teardown seam with native observations mocked."""
@@ -2988,7 +2998,7 @@ class HsiServiceHostnames(unittest.TestCase):
             self.assertEqual(owner._reap_rollback_empty_lanes(),"RETIRED")
             reclaim.assert_called_once()
 
-    def _exercise_port_rollback_reservation(self,rb,proof,real,mod,registry,ap,agent_root,owner_key,*,recover_epoch=False,commit_cold=False):
+    def _exercise_port_rollback_reservation(self,rb,proof,real,mod,registry,ap,agent_root,owner_key,*,recover_epoch=False,commit_cold=False,interrupt_pre_sql=False):
         """Actual SQLite and allocator mirror/live CAS, synthetic native proof."""
         import time
         import frp_frontend as f
@@ -3687,6 +3697,88 @@ class HsiServiceHostnames(unittest.TestCase):
                             self.assertEqual(dict(self.plane.conn.execute("SELECT * FROM remote_service_meta WHERE service_id=?",(sid,)).fetchone()),before_meta)
                             self.assertEqual(dict(self.plane.conn.execute("SELECT key,value FROM system_meta WHERE key GLOB 'port_web_*'").fetchall()),before_history)
                             self.assertEqual(f.plan_pending_web_ingress(self.plane),before_plan)
+                            if interrupt_pre_sql:
+                                # Exercise the complete owner/registry/SQL withdrawal
+                                # using real signed adoption and canonical rows. Only
+                                # the mixed native journal shape is synthetic here;
+                                # its full validator is covered by the LIVE fixture.
+                                self.assertEqual(review["mode"],"COLD")
+                                boot=native_proof["boot_id"]
+                                cold={"frontend_sha256":"e"*64,"boot_id":boot,
+                                    "invocation":"f"*32,"master_pid":125,"master_start":"44","workers":[[126,"45"]]}
+                                native={"review":review,"consents":{},"native_proof":native_proof,
+                                    "resource_digest":"1"*64,"predecessor_resource_digest":"2"*64}
+                                recovery={"version":1,"state":"COLD_RETIRED","activation":"NOT_ACTIVE",
+                                    "publication_id":sid,"hold_digest":hold["digest"],"native_intent":native,
+                                    "sql_preparation_digest":None,"journal_commit":None,
+                                    "resource_digests":["1"*64,"2"*64],"workers":{boot:[[124,"43"]]},
+                                    "cold_frontend":cold}
+                                recovery["digest"]=f._web_ingress_digest(recovery)
+                                owner.generation.render_candidate=mock.Mock(return_value=(b"cold",{}))
+                                self.plane.operate("fixture interrupted journal","Synthetic retired mixed journal",
+                                    lambda:self.plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?)",
+                                        (f._PORT_WEB_ROLLBACK_RECOVERY_PREFIX+sid,json.dumps(recovery))))
+                                with mock.patch.object(f,"_validate_rollback_publication_native_intent"), \
+                                     mock.patch.object(f,"_port_cold_frontend_identity",return_value=cold), \
+                                     mock.patch.object(drlink_mcp_tls,"_read_private_relay_frontend_journal",return_value=None), \
+                                     mock.patch.object(drlink_mcp_tls,"_read_web_resource_inventory",return_value={}):
+                                    with self.assertRaisesRegex(ValueError,"grant drain"):
+                                        owner.withdraw_interrupted_frontend(sid,ri["digest"],ri["server_epoch"])
+                                    with mock.patch("time.time",return_value=lease["expires_at"]+1):
+                                        with self.assertRaisesRegex(ValueError,"cold authority"):
+                                            owner.withdraw_interrupted_frontend(sid,ri["digest"],"wrong-epoch")
+                                        with mock.patch.object(mod,"atomic_write_json",side_effect=fail_live_effect):
+                                            with self.assertRaisesRegex(OSError,"injected effect live write fault"):
+                                                owner.withdraw_interrupted_frontend(sid,ri["digest"],ri["server_epoch"])
+                                        retained=f._port_rollback_holds(self.plane)[sid]
+                                        pending=f._interrupted_rollback_withdrawal(self.plane,sid,retained)
+                                        self.assertEqual(pending["recovery"],recovery)
+                                        self.assertEqual(pending["adoption"],prior)
+                                        self.assertIsNone(f._rollback_publication_recovery(self.plane,sid,retained))
+                                        self.assertEqual(f._rollback_effect(self.plane,sid,retained)["state"],"REVERSING")
+                                        self.assertIn(port,real.protected_ports())
+                                        with self.assertRaisesRegex(ValueError,"selected cold withdrawal"):
+                                            owner.abort(sid,ri["digest"])
+                                        with self.assertRaisesRegex(ValueError,"forward effects denied"):
+                                            f._assert_port_rollback_hold_sqlite(self.plane,retained)
+                                        new_epoch=v24.rotate_server_epoch(self.plane)
+                                        with mock.patch.object(f,"_commit_port_rollback_abort",side_effect=ValueError("injected abort commit fault")):
+                                            with self.assertRaisesRegex(ValueError,"injected abort commit fault"):
+                                                owner.withdraw_interrupted_frontend(sid,ri["digest"],new_epoch)
+                                        aborting=f._port_rollback_holds(self.plane)[sid]
+                                        self.assertEqual(aborting["state"],"ABORTING")
+                                        self.assertEqual(f._interrupted_rollback_withdrawal(self.plane,sid,aborting),pending)
+                                        self.assertIn(port,real.protected_ports())
+                                        result=owner.withdraw_interrupted_frontend(sid,ri["digest"],new_epoch)
+                                    self.assertEqual(result["state"],"INTERRUPTED_WITHDRAWN")
+                                    self.assertEqual(f._port_rollback_holds(self.plane),{})
+                                    key=f._PORT_WEB_ROLLBACK_WITHDRAWN_PREFIX+ri["digest"]
+                                    archive=f.port_transition_restore_inventory(self.plane.conn)[key]
+                                    self.assertEqual(archive["digest"],result["history_digest"])
+                                    self.assertEqual(archive["final_epoch"],new_epoch)
+                                    self.assertEqual(archive["recovery"],recovery)
+                                    self.assertEqual(archive["adoption"],prior)
+                                    self.assertEqual(f.interrupted_rollback_withdrawal_history(self.plane,ri["digest"]),archive)
+                                    self.assertIsNone(f.interrupted_rollback_withdrawal_history(self.plane,"0"*64))
+                                    corrupted={**archive,"final_epoch":"tampered"}
+                                    with self.assertRaisesRegex(ValueError,"invalid interrupted rollback"):
+                                        f._validate_interrupted_rollback_withdrawal(corrupted,sid,terminal=True)
+                                    self.plane.conn.execute("SAVEPOINT archive_loss")
+                                    try:
+                                        self.plane.conn.execute("DELETE FROM system_meta WHERE key=?",(key,))
+                                        self.assertNotIn(key,f.port_transition_restore_inventory(self.plane.conn))
+                                        # Ordinary restore cannot erase history.
+                                        with mock.patch.object(f,"port_transition_restore_inventory",side_effect=[
+                                                {key:archive},{}]):
+                                            with self.assertRaisesRegex(ValueError,"history differs"):
+                                                f.assert_port_transition_restore_floor(self.plane.conn,self.plane.conn)
+                                    finally:
+                                        self.plane.conn.execute("ROLLBACK TO archive_loss")
+                                        self.plane.conn.execute("RELEASE archive_loss")
+                                    self.assertEqual(dict(self.plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone()),before_row)
+                                    self.assertEqual(real.load_registry()["clients"],before["clients"])
+                                    self.assertNotIn(port,real.protected_ports())
+                                return reserved
                             if commit_cold:
                                 self.assertEqual(review["mode"],"COLD")
                                 revision=self.plane.current_revision()
@@ -5043,7 +5135,8 @@ class HsiServiceHostnames(unittest.TestCase):
                                     if rollback_reserve:
                                         held=self._exercise_port_rollback_reservation(f._port_rollback_record(self.plane,sid),
                                             proof,real,mod,registry,ap,agent_root,owner_key,
-                                            recover_epoch=registry_release=="cold",commit_cold=rollback_reserve=="commit-cold")
+                                            recover_epoch=registry_release=="cold",commit_cold=rollback_reserve=="commit-cold",
+                                            interrupt_pre_sql=rollback_reserve=="interrupt-pre-sql")
                                         self.assertEqual(held["registry_before"]["state"],"ABSENT")
                                         self.assertEqual(f._port_finalization_records(self.plane)[sid],released)
                                         self.assertEqual(f.agent_port_web_executions(ap.conn),guard)
@@ -5192,6 +5285,10 @@ class HsiServiceHostnames(unittest.TestCase):
     def test_port_rollback_cold_publication_commit_keeps_candidate_fenced(self):
         self.test_verified_public_web_lease_uses_existing_remote_policy(migration=True,cutover=True,
             finalization_commit=True,registry_release=True,rollback_reserve="commit-cold")
+
+    def test_interrupted_pre_sql_rollback_withdraws_with_history(self):
+        self.test_verified_public_web_lease_uses_existing_remote_policy(migration=True,cutover=True,
+            finalization_commit=True,registry_release=True,rollback_reserve="interrupt-pre-sql")
 
     def test_port_rollback_cold_reservation_recovers_after_epoch_rotation(self):
         self.test_verified_public_web_lease_uses_existing_remote_policy(migration=True,cutover=True,

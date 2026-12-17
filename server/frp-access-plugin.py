@@ -4973,6 +4973,16 @@ class SharedRelayFrontendOwner:
             plane=supervisor._plane
             try:
                 holds=frontend._port_rollback_holds(plane)
+                if recover_digest is not None or abort_digest is not None:
+                    history=frontend.interrupted_rollback_withdrawal_history(plane,recover_digest or abort_digest)
+                    if history is not None:
+                        supervisor._installed_qualification_owner(self)
+                        intent=history["hold"]["request"]["intent"]
+                        if recover_digest is not None and history["final_epoch"]!=recover_epoch:
+                            raise ValueError("interrupted rollback historical recovery selection changed")
+                        return {"state":"INTERRUPTED_WITHDRAWN","activation":"NOT_ACTIVE",
+                            "publication_id":intent["publication_id"],"intent_digest":intent["digest"],
+                            "history_digest":history["digest"]}
                 if publication_commit is not None:
                     supervisor._installed_qualification_owner(self)
                     # Existing explicit selection path: the stage/registration
@@ -5025,6 +5035,10 @@ class SharedRelayFrontendOwner:
                     sid,hold=next(iter(holds.items()))
                     prepared=frontend._rollback_publication_preparation(plane,sid,hold)
                     recovery=frontend._rollback_publication_recovery(plane,sid,hold)
+                    pending=frontend._interrupted_rollback_withdrawal(plane,sid,hold)
+                    if pending is not None:
+                        return {"state":"ROLLBACK_INTERRUPTED_WITHDRAWING","activation":"NOT_ACTIVE",
+                            "history_digest":pending["digest"]}
                     if recovery is not None:
                         return {"state":"ROLLBACK_FRONTEND_"+recovery["state"],"activation":"NOT_ACTIVE",
                             "retirement_digest":recovery["digest"],
@@ -5137,10 +5151,19 @@ class SharedRelayFrontendOwner:
                 if dispatch_digest is not None:
                     owner=frontend.NativePortRollbackReservation(plane,supervisor._allocator,
                         self.generation,current=current)
-                    if recover_digest is not None:
-                        return owner.recover_stale_epoch(record["intent"]["publication_id"],recover_digest,recover_epoch)
-                    if abort_digest is not None:
-                        return owner.abort(record["intent"]["publication_id"],abort_digest)
+                    if recover_digest is not None or abort_digest is not None:
+                        sid=record["intent"]["publication_id"]
+                        hold=holds.get(sid)
+                        recovery=frontend._rollback_publication_recovery(plane,sid,hold)
+                        pending=frontend._interrupted_rollback_withdrawal(plane,sid,hold)
+                        if recovery is not None or pending is not None:
+                            if stage is not None:
+                                raise ValueError("interrupted rollback withdrawal requires cold owner")
+                            epoch=recover_epoch if recover_digest is not None else record["intent"]["server_epoch"]
+                            return owner.withdraw_interrupted_frontend(sid,recover_digest or abort_digest,epoch)
+                        if recover_digest is not None:
+                            return owner.recover_stale_epoch(sid,recover_digest,recover_epoch)
+                        return owner.abort(sid,abort_digest)
                     if publication_recover is not None:
                         if stage is not None:
                             raise ValueError("rollback committed recovery requires cold native owner")
