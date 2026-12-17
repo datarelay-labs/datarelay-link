@@ -4478,14 +4478,14 @@ class SharedRelayFrontendOwner:
             return frontend.assert_port_finalization_consents(review,retained["consents"])
 
     def reconcile_port_rollback_readiness(self,*,reserve_digest=None,abort_digest=None,stage_digest=None,
-            registration_stage=None,observe_grant=None,apply_grant=None,reverse_grant=None):
+            registration_stage=None,observe_grant=None,apply_grant=None,reverse_grant=None,adopt_grant=None):
         """Selected native owner; reserve/abort only on exact internal dispatch.
 
         Ordinary reconciliation never reserves from a review or observation.
         The compensating transaction coordinator supplies the exact digest.
         """
         choices=[d for d in (reserve_digest,abort_digest,stage_digest) if d is not None]
-        operations=[d for d in (registration_stage,observe_grant,apply_grant,reverse_grant) if d is not None]
+        operations=[d for d in (registration_stage,observe_grant,apply_grant,reverse_grant,adopt_grant) if d is not None]
         if len(choices)>1 or len(operations)>1 or (operations and stage_digest is None):
             raise ValueError("Port rollback reservation, abort and staging are exclusive")
         dispatch_digest=choices[0] if choices else None
@@ -4505,6 +4505,12 @@ class SharedRelayFrontendOwner:
                     generation=frontend._port_rollback_generation(plane,sid,hold)
                     effect=frontend._rollback_effect(plane,sid,hold)
                     if effect is not None:
+                        adoption=frontend._rollback_adoption(plane,sid,hold,effect)
+                        if adoption is not None:
+                            lease=adoption["lease"]
+                            status=("EXPIRED" if int(time.time())>=lease["expires_at"] else
+                                "OBSERVED" if adoption["receipt"] is not None else "PENDING")
+                            return {"state":"ROLLBACK_ADOPTION_"+status,"activation":"NOT_ACTIVE"}
                         return {"state":"ROLLBACK_EFFECT_"+effect["state"],"activation":"NOT_ACTIVE"}
                     if generation is not None and hold["state"]=="RESERVED":
                         stage_record=generation["stage"]
@@ -4600,6 +4606,8 @@ class SharedRelayFrontendOwner:
                         self.generation,current=current)
                     if abort_digest is not None:
                         return owner.abort(record["intent"]["publication_id"],abort_digest)
+                    if adopt_grant is not None:
+                        return owner.adopt_existing_child(record["intent"]["publication_id"],stage_digest,adopt_grant)
                     if apply_grant is not None or reverse_grant is not None:
                         return owner.reconcile_generation_registry(record["intent"]["publication_id"],stage_digest,
                             reverse_grant if reverse_grant is not None else apply_grant,reverse=reverse_grant is not None)

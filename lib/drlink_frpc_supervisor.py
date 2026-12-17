@@ -564,6 +564,7 @@ class OneShotRollbackChild:
         self._log_tail=b""
         self._login_buffer=b""
         self.run_id=None
+        self.adoption=None
         self.deadline=time.monotonic()+max(0,launch["expires_at"]-time.time())
         if self.deadline<=time.monotonic():
             raise ValueError("rollback candidate expired before spawn")
@@ -590,7 +591,8 @@ class OneShotRollbackChild:
     def current(self):
         child=self.child
         if (child is None or self.failed or time.monotonic()>=self.deadline
-                or time.time()>=self.launch["expires_at"] or child.process.poll() is not None
+                or time.time()>=(self.adoption["expires_at"] if self.adoption else self.launch["expires_at"])
+                or child.process.poll() is not None
                 or process_start(child.process.pid)!=child.start):
             return False
         if self.ready_seen and not child.ready:
@@ -602,13 +604,39 @@ class OneShotRollbackChild:
         if not self.current():
             raise ValueError("rollback candidate child not current")
         child=self.child
-        return {"version":1,"state":"CANDIDATE_CHILD_OBSERVED","activation":"NOT_ACTIVE",
+        result={"version":1,"state":"CANDIDATE_CHILD_OBSERVED","activation":"NOT_ACTIVE",
             "grant_digest":self.launch["grant_digest"],"stage_digest":self.launch["stage_digest"],
             "boot_id":self.launch["boot_id"],"invocation":self.launch["invocation"],
             "parent_pid":os.getpid(),"parent_start":process_start(os.getpid()),
             "pid":child.process.pid,"process_start":child.start,"proxy_name":child.name,
             "configuration_digest":self.wire_digest,"local_ready":bool(child.ready and self.run_id),
             "run_id":self.run_id,"expires_at":self.launch["expires_at"],"observed_at":int(time.time())}
+        if self.adoption is not None:
+            result.update(adoption_digest=self.adoption["digest"],adoption_expires_at=self.adoption["expires_at"])
+        return result
+
+    def adopt(self,lease):
+        """Continue only a live child before its old absolute AND monotonic expiry."""
+        from frp_frontend import _rollback_child_identity,_web_ingress_digest
+        if not self.current() or not self.run_id or not self.child.ready:
+            raise ValueError("rollback child cannot be revived")
+        prior=self.adoption
+        if lease==prior:
+            return
+        if (lease["grant_digest"]!=self.launch["grant_digest"] or lease["stage_digest"]!=self.launch["stage_digest"]
+                or lease["sequence"]!=(prior["sequence"]+1 if prior else 1)
+                or lease["previous_digest"]!=(prior["digest"] if prior else None)
+                or lease["child_identity"]!=_web_ingress_digest(_rollback_child_identity(self.observation()))
+                or not lease["issued_at"]<=time.time()<lease["expires_at"]
+                or lease["expires_at"]<=(prior["expires_at"] if prior else self.launch["expires_at"])
+                or prior is not None and any(lease[k]!=prior[k] for k in ("effect_digest","child_identity","native_identity"))):
+            raise ValueError("rollback child adoption authority changed")
+        # Extend by only the authorized wall-clock delta, never reset an
+        # already expired monotonic deadline or absorb a clock rollback.
+        old_expiry=prior["expires_at"] if prior else self.launch["expires_at"]
+        self.deadline=min(self.deadline+lease["expires_at"]-old_expiry,
+            time.monotonic()+max(0,lease["expires_at"]-time.time()))
+        self.adoption=dict(lease)
 
     def consume(self,data):
         # Do not persist native logs, which could contain login metadata.
@@ -747,7 +775,8 @@ class Supervisor:
         from drlink_control_db import open_control_db_readonly
         from drlink_agent_lifecycle import load_lifecycle_intent
         from drlink_mcp_tls import _native_boot_id
-        from frp_frontend import agent_rollback_launches,agent_rollback_launch_context,consume_agent_rollback_launch
+        from frp_frontend import (agent_rollback_launches,agent_rollback_launch_context,
+            consume_agent_rollback_launch,agent_rollback_adoption)
         from frp_control_locks import ExclusiveFileLock
         from contextlib import ExitStack
         from drlink_v24_runtime import _client_state_path
@@ -801,7 +830,11 @@ class Supervisor:
                     plane.conn.execute("BEGIN")
                     if agent_rollback_launches(plane.conn).get(launch["grant_digest"])!=launch:
                         raise ValueError("rollback candidate authority changed")
-                    context=agent_rollback_launch_context(plane,launch,root="/")
+                    retained=agent_rollback_adoption(plane,launch)
+                    lease=retained["lease"] if retained else None
+                    if candidate.adoption is not None and lease is None:
+                        raise ValueError("rollback child adoption withdrawn")
+                    context=agent_rollback_launch_context(plane,launch,root="/",adoption=lease)
                     if (digest(context["wire"])!=candidate.wire_digest
                             or _rollback_transport_identity(context["wire"])!=candidate.trust_identity
                             or inputs!=candidate.input_identity
@@ -810,6 +843,8 @@ class Supervisor:
                                 (Path(self.binary),False)))!=inputs
                             or not candidate.installed_process_current(inputs[-1])):
                         raise ValueError("rollback candidate inputs changed")
+                    if lease is not None:
+                        candidate.adopt(lease)
                     return
                 # Validate the trusted CA before consuming the grant. Re-read
                 # all inputs before spawning under the same owner locks.
@@ -987,7 +1022,8 @@ def read_installed_rollback_child_observation(invocation):
         status=json.loads(path.read_text(encoding="utf-8"))
         if (_rollback_native_file(path,secret=True)!=before or status["invocation"]!=invocation
                 or status["boot_id"]!=_native_boot_id() or status["local_ready"] is not True
-                or not 0<=time.time()-status["observed_at"]<3 or time.time()>=status["expires_at"]
+                or not 0<=time.time()-status["observed_at"]<3
+                or time.time()>=status.get("adoption_expires_at",status["expires_at"])
                 or not re.fullmatch(r"[0-9a-f]{64}",status["grant_digest"])
                 or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}",status["run_id"])
                 or type(status["pid"]) is not int or status["pid"]<=1

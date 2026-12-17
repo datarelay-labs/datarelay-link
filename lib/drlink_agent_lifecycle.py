@@ -214,7 +214,34 @@ def _reconcile_once(root: Optional[str] = None) -> dict:
         generation=(heartbeat or {}).get("port_web_rollback_generation")
         generation_status=None
         launch_keep=None
-        if generation is not None:
+        adoption=(heartbeat or {}).get("port_web_rollback_adoption")
+        if adoption is not None and (not root or str(root)=="/") and platform.system()=="Linux":
+            try:
+                from drlink_v24_runtime import _supervised_invocation
+                from drlink_frpc_supervisor import read_installed_rollback_child_observation
+                from frp_frontend import retain_agent_rollback_adoption,sign_agent_rollback_adoption_receipt
+                from drlink_mgmt_sync import report_agent_lifecycle_on_server
+                invocation=_supervised_invocation(root)
+                observation=read_installed_rollback_child_observation(invocation) if invocation else None
+                if observation is None:
+                    raise ValueError("rollback adoption has no live native child")
+                retain_agent_rollback_adoption(plane,adoption,observation,root=root,
+                    observed_epoch=heartbeat.get("server_epoch"))
+                launch_keep=adoption["grant_digest"]
+                generation_status="ADOPTION_RETAINED"
+                if observation.get("adoption_digest")==adoption["digest"]:
+                    receipt=sign_agent_rollback_adoption_receipt(plane,adoption,observation,root=root)
+                    confirmed=report_agent_lifecycle_on_server(root=root,state="connected",
+                        port_rollback_adoption_receipt=receipt)
+                    if (confirmed.get("port_web_rollback_adoption")!=adoption or
+                            confirmed.get("port_web_rollback_adoption_receipt")!=receipt):
+                        raise ValueError("rollback adopted child receipt not confirmed")
+                    generation_status="ADOPTED_CHILD_OBSERVED"
+            except (ValueError,OSError,RuntimeError,ControlPlaneError,MgmtSyncError,LockTimeout,KeyError,TypeError):
+                launch_keep=None
+                generation_status="GENERATION_PENDING"
+                logging.getLogger(__name__).warning("Port rollback adoption pending; candidate fenced")
+        elif generation is not None and adoption is None:
             from frp_frontend import store_agent_port_rollback_generation
             from drlink_mgmt_sync import report_agent_lifecycle_on_server
             try:
@@ -1807,7 +1834,8 @@ def installed_private_relay_start(attempt_id, *, epoch, digest):
 
 def rollback_generation_heartbeat_delay(result,idle):
     if isinstance(result,dict) and result.get("port_web_rollback_generation_state") in (
-            "GENERATION_STAGED","REGISTRATION_PROOF_RETAINED","NATIVE_LAUNCH_RETAINED","NATIVE_CHILD_OBSERVED"):
+            "GENERATION_STAGED","REGISTRATION_PROOF_RETAINED","NATIVE_LAUNCH_RETAINED","NATIVE_CHILD_OBSERVED",
+            "ADOPTION_RETAINED","ADOPTED_CHILD_OBSERVED"):
         return min(idle,2)
     return idle
 

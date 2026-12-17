@@ -55,6 +55,41 @@ class Isolation(unittest.TestCase):
         self.assertIsNone(sibling.poll())
         self.assertEqual(set(self.s.children),{"ordinary"})
 
+    def test_rollback_child_adoption_preserves_pid_and_never_revives(self):
+        from drlink_frpc_supervisor import OneShotRollbackChild
+        from frp_frontend import _rollback_child_identity,_web_ingress_digest
+        from unittest import mock
+        now=int(time.time())
+        launch={"grant_digest":"a"*64,"stage_digest":"b"*64,"boot_id":"fixture",
+            "invocation":"c"*32,"expires_at":now+10}
+        candidate=OneShotRollbackChild(launch,{"proxy_name":"candidate","wire":HEADER+proxy("candidate",6001)},
+            self.s.directory,str(self.binary))
+        self.s._rollback_child=candidate
+        self.s.selector.register(candidate.child.process.stdout,1,candidate)
+        candidate.consume(b"login to server success, get run id [fixture-run]\n[candidate] start proxy success\n")
+        before=candidate.observation()
+        lease={"grant_digest":launch["grant_digest"],"stage_digest":launch["stage_digest"],"sequence":1,
+            "previous_digest":None,"digest":"d"*64,"child_identity":_web_ingress_digest(_rollback_child_identity(before)),
+            "effect_digest":"e"*64,"native_identity":"f"*64,"issued_at":now,"expires_at":now+30}
+        with self.assertRaisesRegex(ValueError,"authority changed"):
+            candidate.adopt({**lease,"child_identity":"0"*64})
+        candidate.adopt(lease)
+        self.assertEqual(candidate.observation()["pid"],before["pid"])
+        with mock.patch("time.time",return_value=now+11):
+            self.assertTrue(candidate.current())
+            self.assertEqual(candidate.observation()["adoption_digest"],lease["digest"])
+            renewed={**lease,"sequence":2,"previous_digest":lease["digest"],"digest":"1"*64,
+                "issued_at":now+11,"expires_at":now+50}
+            candidate.adopt(renewed)
+            self.assertEqual(candidate.observation()["run_id"],before["run_id"])
+            with self.assertRaisesRegex(ValueError,"authority changed"):
+                candidate.adopt(lease)
+        candidate.deadline=time.monotonic()-1
+        with self.assertRaisesRegex(ValueError,"cannot be revived"):
+            candidate.adopt({**renewed,"sequence":3,"previous_digest":renewed["digest"],"expires_at":now+60})
+        self.s._tick_rollback()
+        self.assertIsNone(self.s._rollback_child)
+
     @unittest.skipUnless(sys.platform=="linux","native Linux FRP fixture")
     def test_native_rollback_candidate_tls_registration_and_listener(self):
         """Pinned stock FRP over loopback only: no installed units or real identities."""
@@ -171,6 +206,23 @@ class Isolation(unittest.TestCase):
         identity=SimpleNamespace(pid=server.pid,current=lambda:server.poll() is None and process_start(server.pid)==start)
         listener=_main_frps_candidate_listener(identity,remote,expected_uid=os.getuid())
         self.assertGreater(listener["inode"],0)
+        # Keep the actual pinned FRPC/FRPS pair running; exercise an adopted
+        # deadline using the same PID, RunID, listener inode and native session.
+        from unittest import mock
+        from frp_frontend import _rollback_child_identity,_web_ingress_digest
+        obs=child.observation()
+        lease={"grant_digest":launch["grant_digest"],"stage_digest":launch["stage_digest"],
+            "sequence":1,"previous_digest":None,"digest":"d"*64,
+            "child_identity":_web_ingress_digest(_rollback_child_identity(obs)),
+            "effect_digest":"e"*64,"native_identity":"f"*64,"issued_at":int(time.time()),
+            "expires_at":int(launch["expires_at"])+30}
+        child.adopt(lease)
+        with mock.patch("time.time",return_value=launch["expires_at"]+1):
+            self.assertTrue(child.current())
+            self.assertEqual(child.observation()["pid"],obs["pid"])
+            self.assertEqual(child.observation()["run_id"],event["run_id"])
+            self.assertEqual(_main_frps_candidate_listener(identity,remote,expected_uid=os.getuid()),listener)
+            self.assertEqual(len([r for r,_ in events if r["op"]=="NewProxy"]),1)
         self.s._stop_rollback_child()
         deadline=time.monotonic()+5
         while time.monotonic()<deadline and not any(r["op"]=="CloseProxy" for r,_ in events):

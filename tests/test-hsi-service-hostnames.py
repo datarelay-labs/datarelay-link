@@ -2536,9 +2536,6 @@ class HsiServiceHostnames(unittest.TestCase):
                         f.port_rollback_generation_delivery(self.plane,auth,ri["server_epoch"],registration_capable=True,
                             child_receipt=f.sign_agent_rollback_child_observation(ap,active_stage,grant,
                                 {**observation,"run_id":"foreign"},root=str(agent_root)))
-                    f.withdraw_agent_rollback_launches(ap)
-                    self.assertEqual(f.retain_agent_rollback_launch(ap,active_stage,grant,
-                        invocation=launch["invocation"],boot_id=launch["boot_id"])["state"],"WITHDRAWN")
                     with self.assertRaisesRegex(ValueError,"dedicated execution owner"):
                         supervisor.reject_detached_rollback_candidate(wire)
                     if binary is not None:
@@ -2643,6 +2640,84 @@ class HsiServiceHostnames(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError,"grant drain pending"):
                             owner.reconcile_generation_registry(sid,ri["digest"],grant["digest"],reverse=True)
                         self.assertFalse(gate(content))
+                    # Adoption can only continue the consumed exact child and
+                    # cannot revive its original registration permission.
+                    adopt_caps={**caps,"port_web_rollback_registration_v1":True,
+                        "port_web_rollback_adoption_v1":True}
+                    issue_time=grant["expires_at"]-10
+                    with mock.patch("time.time",return_value=issue_time):
+                        observation={**observation,"observed_at":issue_time}
+                        latest=f.sign_agent_rollback_child_observation(ap,active_stage,grant,observation,root=str(agent_root))
+                        f.port_rollback_generation_delivery(self.plane,auth,ri["server_epoch"],
+                            registration_capable=True,child_receipt=latest)
+                        initial_proof={**correlated,"observed_at":issue_time,
+                            "agent_child_digest":f._web_ingress_digest(latest)}
+                        initial_proof["digest"]=f._web_ingress_digest({k:v for k,v in initial_proof.items() if k!="digest"})
+                        with mock.patch.object(f,"observe_port_rollback_candidate_registration",return_value=initial_proof):
+                            adopted=owner.adopt_existing_child(sid,ri["digest"],grant["digest"])
+                            self.assertEqual(owner.adopt_existing_child(sid,ri["digest"],grant["digest"]),adopted)
+                        lease=adopted["lease"]
+                        self.assertGreater(lease["expires_at"],grant["expires_at"])
+                        self.assertEqual(lease["sequence"],1)
+                        self.assertNotIn("port_web_rollback_registration_grant",
+                            f.port_rollback_generation_delivery(self.plane,auth,ri["server_epoch"],registration_capable=True))
+                        delivery=sync.server_report_agent_lifecycle(self.plane,auth,adopt_caps)
+                        self.assertEqual(delivery["port_web_rollback_adoption"],lease)
+                        self.assertNotIn("port_web_rollback_registration_grant",delivery)
+                        late=sync.server_report_agent_lifecycle(self.plane,auth,{**adopt_caps,
+                            "port_web_rollback_child_receipt":latest})
+                        self.assertEqual(late["port_web_rollback_child_receipt"],latest)
+                        self.assertEqual(late["port_web_rollback_adoption"],lease)
+                        self.assertNotIn("port_web_rollback_registration_grant",late)
+                        self.assertEqual(f._port_rollback_generation(self.plane,sid)["child"],latest)
+                        self.assertNotIn("port_web_rollback_adoption",
+                            sync.server_report_agent_lifecycle(self.plane,auth,caps))
+                        with self.assertRaisesRegex(ValueError,"live child changed"):
+                            f.retain_agent_rollback_adoption(ap,lease,{**observation,"pid":102},
+                                root=str(agent_root),observed_epoch=ri["server_epoch"])
+                        local=f.retain_agent_rollback_adoption(ap,lease,observation,root=str(agent_root),observed_epoch=ri["server_epoch"])
+                        self.assertEqual(f.retain_agent_rollback_adoption(ap,lease,observation,root=str(agent_root),
+                            observed_epoch=ri["server_epoch"]),local)
+                    renewal_time=grant["expires_at"]+2
+                    with mock.patch("time.time",return_value=renewal_time):
+                        consumed=f.agent_rollback_launches(ap.conn)[grant["digest"]]
+                        self.assertEqual(f.agent_rollback_launch_context(ap,consumed,root=str(agent_root),adoption=lease)["wire"],wire)
+                        with self.assertRaisesRegex(ValueError,"authority changed"):
+                            f.agent_rollback_launch_context(ap,consumed,root=str(agent_root))
+                        observation={**observation,"observed_at":renewal_time,"adoption_digest":lease["digest"],
+                            "adoption_expires_at":lease["expires_at"]}
+                        adopted_receipt=f.sign_agent_rollback_adoption_receipt(ap,lease,observation,root=str(agent_root))
+                        with self.assertRaisesRegex(ValueError,"identity changed"):
+                            f.port_rollback_adoption_delivery(self.plane,auth,ri["server_epoch"],
+                                {**adopted_receipt,"observation":{**observation,"run_id":"foreign"}})
+                        confirmed=sync.server_report_agent_lifecycle(self.plane,auth,{**adopt_caps,
+                            "port_web_rollback_adoption_receipt":adopted_receipt})
+                        self.assertEqual(confirmed["port_web_rollback_adoption_receipt"],adopted_receipt)
+                        prior=f._rollback_adoption(self.plane,sid,hold)
+                        native_proof={**correlated,"state":"ADOPTED_CHILD_CORRELATED","observed_at":renewal_time,
+                            "adoption_digest":lease["digest"],"agent_child_digest":f._web_ingress_digest(adopted_receipt)}
+                        native_proof["digest"]=f._web_ingress_digest({k:v for k,v in native_proof.items() if k!="digest"})
+                        with mock.patch.object(f,"observe_port_rollback_candidate_registration",return_value=native_proof):
+                            renewed=owner.adopt_existing_child(sid,ri["digest"],grant["digest"])
+                            self.assertEqual(owner.adopt_existing_child(sid,ri["digest"],grant["digest"]),renewed)
+                        next_lease=renewed["lease"]
+                        self.assertEqual(next_lease["sequence"],2)
+                        self.assertEqual(next_lease["previous_digest"],lease["digest"])
+                        self.assertGreater(next_lease["expires_at"],lease["expires_at"])
+                        f.retain_agent_rollback_adoption(ap,next_lease,observation,root=str(agent_root),observed_epoch=ri["server_epoch"])
+                        with self.assertRaisesRegex(ValueError,"stale or changed"):
+                            f.retain_agent_rollback_adoption(ap,lease,observation,root=str(agent_root),observed_epoch=ri["server_epoch"])
+                        with self.assertRaisesRegex(ValueError,"grant drain pending"):
+                            owner.reconcile_generation_registry(sid,ri["digest"],grant["digest"],reverse=True)
+                        self.assertFalse(gate(content))
+                    with mock.patch("time.time",return_value=next_lease["expires_at"]):
+                        with self.assertRaisesRegex(ValueError,"expired"):
+                            owner.adopt_existing_child(sid,ri["digest"],grant["digest"])
+                        self.assertNotIn("port_web_rollback_adoption",
+                            f.port_rollback_adoption_delivery(self.plane,auth,ri["server_epoch"]))
+                        f.withdraw_agent_rollback_launches(ap)
+                        self.assertEqual(f.retain_agent_rollback_launch(ap,active_stage,grant,
+                            invocation=launch["invocation"],boot_id=launch["boot_id"])["state"],"WITHDRAWN")
                     replay={**content,"user":{**content["user"],"run_id":"run-two"}}
                     self.assertFalse(gate(replay,"request-two"))
                     close=f._main_frps_registration_event("CloseProxy",content,"close-one")
@@ -2669,7 +2744,7 @@ class HsiServiceHostnames(unittest.TestCase):
                                 source_ip="198.51.100.9")["reason"],"PORT_ROLLBACK_CANDIDATE_NOT_ACTIVE")
                     self.assertEqual(config.read_bytes(),untouched_config)
                     self.assertEqual(state_path.read_bytes(),untouched_state)
-                with mock.patch("time.time",return_value=grant["expires_at"]):
+                with mock.patch("time.time",return_value=next_lease["expires_at"]):
                     self.assertFalse(gate(content,"request-four"))
                     self.assertNotIn("port_web_rollback_registration_grant",
                         f.port_rollback_generation_delivery(self.plane,auth,ri["server_epoch"],registration_capable=True))

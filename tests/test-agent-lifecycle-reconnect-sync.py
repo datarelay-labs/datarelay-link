@@ -54,7 +54,7 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
         return mock.call(self.plane.return_value, root=self.root, force_runtime=False)
 
     def test_rollback_generation_only_accelerates_current_heartbeat(self):
-        for state in ("GENERATION_STAGED","REGISTRATION_PROOF_RETAINED","NATIVE_LAUNCH_RETAINED","NATIVE_CHILD_OBSERVED"):
+        for state in ("GENERATION_STAGED","REGISTRATION_PROOF_RETAINED","NATIVE_LAUNCH_RETAINED","NATIVE_CHILD_OBSERVED","ADOPTION_RETAINED","ADOPTED_CHILD_OBSERVED"):
             self.assertEqual(lifecycle.rollback_generation_heartbeat_delay({"port_web_rollback_generation_state":state},30),2)
         for result in ({},{"status":"HEARTBEAT"},{"port_web_rollback_generation_state":"GENERATION_PENDING"},None):
             self.assertEqual(lifecycle.rollback_generation_heartbeat_delay(result,30),30)
@@ -352,9 +352,30 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
             request.return_value={**request.return_value,"port_web_rollback_registration_grant":{**grant,"challenge":"7"*64}}
             with self.assertRaisesRegex(mgmt.MgmtSyncError,"Unexpected Port rollback generation"):
                 mgmt.report_agent_lifecycle_on_server(root=self.root)
+            lease={"server_epoch":"epoch","digest":"8"*64}
+            adoption_receipt={"lease_digest":lease["digest"]}
+            response={**heartbeat,"port_web_rollback_adoption":lease,
+                "port_web_rollback_adoption_receipt":adoption_receipt}
+            request.return_value=response
+            self.assertEqual(mgmt.report_agent_lifecycle_on_server(root=self.root,
+                port_rollback_adoption_receipt=adoption_receipt),response)
+            self.assertTrue(request.call_args.args[2]["port_web_rollback_adoption_v1"])
+            self.assertEqual(request.call_args.args[2]["port_web_rollback_adoption_receipt"],adoption_receipt)
+            request.return_value={**response,"port_web_rollback_adoption_receipt":{}}
+            with self.assertRaisesRegex(mgmt.MgmtSyncError,"Unexpected Port rollback adoption"):
+                mgmt.report_agent_lifecycle_on_server(root=self.root,port_rollback_adoption_receipt=adoption_receipt)
+            request.return_value={**response,"port_web_rollback_adoption":{**lease,"server_epoch":"other"}}
+            with self.assertRaisesRegex(mgmt.MgmtSyncError,"Unexpected Port rollback adoption"):
+                mgmt.report_agent_lifecycle_on_server(root=self.root,port_rollback_adoption_receipt=adoption_receipt)
+            request.return_value={**response,"port_web_rollback_generation_ack":receipt,
+                "port_web_rollback_registration_grant":grant}
+            with self.assertRaisesRegex(mgmt.MgmtSyncError,"Unexpected Port rollback adoption"):
+                mgmt.report_agent_lifecycle_on_server(root=self.root,port_rollback_adoption_receipt=adoption_receipt)
             with mock.patch.object(mgmt,"mgmt_insecure_tls_enabled",return_value=True):
                 with self.assertRaisesRegex(mgmt.MgmtSyncError,"requires authenticated HTTPS"):
                     mgmt.report_agent_lifecycle_on_server(root=self.root,port_rollback_generation_ack=receipt)
+                with self.assertRaisesRegex(mgmt.MgmtSyncError,"requires authenticated HTTPS"):
+                    mgmt.report_agent_lifecycle_on_server(root=self.root,port_rollback_adoption_receipt=adoption_receipt)
         with mock.patch.object(lifecycle,"heartbeat_once",side_effect=[heartbeat,heartbeat,
                     {**heartbeat,"port_web_rollback_generation_ack":receipt}]), \
              mock.patch.object(lifecycle,"load_lifecycle_intent",return_value="running"), \

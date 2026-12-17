@@ -1625,7 +1625,7 @@ def _port_finalization_records(plane):
 
 
 # Installed payload capability for the existing verified-update/restore gates.
-PORT_TRANSITION_RESTORE_FLOOR = 9
+PORT_TRANSITION_RESTORE_FLOOR = 10
 
 
 def has_port_transition_state(conn):
@@ -4154,6 +4154,139 @@ def _rollback_effect_registry_views(hold,effect,state):
     return old,successor,side
 
 
+_PORT_WEB_ROLLBACK_ADOPTION_PREFIX="port_web_rollback_adoption:"
+_PORT_WEB_AGENT_ROLLBACK_ADOPTION_PREFIX="port_web_agent_rollback_adoption:"
+_ROLLBACK_ADOPTION_TTL=60
+
+
+def _rollback_child_identity(observation):
+    return {k:v for k,v in observation.items() if k not in
+        ("observed_at","adoption_digest","adoption_expires_at")}
+
+
+def _validate_rollback_adoption_lease(lease,record,*,effect=None,fresh=False):
+    """Bounded continuation of an existing child; never registration authority."""
+    import time
+    stage=record["stage"];intent=stage["intent"];grant=record["grant"]
+    fields={"version","state","activation","owner_id","publication_id","server_epoch","generation",
+        "stage_digest","grant_digest","effect_digest","child_identity","native_identity",
+        "sequence","previous_digest","issued_at","expires_at","digest"}
+    if (not isinstance(lease,dict) or set(lease)!=fields or type(lease["version"]) is not int
+            or lease["version"]!=1 or lease["state"]!="RETAIN_EXISTING_CHILD"
+            or lease["activation"]!="NOT_ACTIVE"
+            or any(lease[k]!=intent[k] for k in ("owner_id","publication_id","server_epoch"))
+            or type(lease["generation"]) is not int or lease["generation"]!=intent["next_generation"]
+            or lease["stage_digest"]!=stage["digest"] or lease["grant_digest"]!=grant["digest"]
+            or any(not isinstance(lease[k],str) or not re.fullmatch(r"[0-9a-f]{64}",lease[k])
+                for k in ("effect_digest","child_identity","native_identity"))
+            or type(lease["sequence"]) is not int or lease["sequence"]<1
+            or (lease["previous_digest"] is not None and
+                (not isinstance(lease["previous_digest"],str) or not re.fullmatch(r"[0-9a-f]{64}",lease["previous_digest"])))
+            or (lease["sequence"]==1)!=(lease["previous_digest"] is None)
+            or type(lease["issued_at"]) is not int or type(lease["expires_at"]) is not int
+            or not grant["issued_at"]<=lease["issued_at"]<lease["expires_at"]<=stage["expires_at"]
+            or lease["expires_at"]-lease["issued_at"]>_ROLLBACK_ADOPTION_TTL
+            or lease["sequence"]==1 and lease["issued_at"]>=grant["expires_at"]
+            or lease["digest"]!=_web_ingress_digest({k:v for k,v in lease.items() if k!="digest"})):
+        raise ValueError("invalid rollback adoption lease")
+    if effect is not None and (effect["state"]!="REGISTRY_COMMITTED"
+            or lease["effect_digest"]!=effect["digest"]
+            or lease["child_identity"]!=_web_ingress_digest(_rollback_child_identity(effect["child"]["observation"]))
+            or lease["native_identity"]!=_rollback_adoption_native_identity(effect["proof"])):
+        raise ValueError("rollback adoption effect changed")
+    if fresh and not lease["issued_at"]<=int(time.time())<lease["expires_at"]:
+        raise ValueError("rollback adoption lease expired")
+    return lease
+
+
+def _rollback_adoption_native_identity(proof):
+    return _web_ingress_digest({k:proof[k] for k in
+        ("run_id","request_id","proxy_name","port","listener","boot_id","invocation","pid","process_start")})
+
+
+def _rollback_adoption_signature_message(receipt):
+    import frp_mgmt_auth as mgmt
+    return mgmt.canonical_json({"domain":"drlink.port-rollback.adopted-child.v1",
+        "receipt":{k:v for k,v in receipt.items() if k!="signature"}})
+
+
+def _validate_rollback_adoption_receipt(receipt,lease,record,*,public_key=None,fresh=False):
+    import base64,time
+    import frp_mgmt_auth as mgmt
+    _validate_rollback_adoption_lease(lease,record)
+    if (not isinstance(receipt,dict) or set(receipt)!={"lease_digest","observation","signature"}
+            or receipt["lease_digest"]!=lease["digest"]):
+        raise ValueError("invalid rollback adoption receipt")
+    obs=receipt["observation"]
+    if not isinstance(obs,dict) or obs.get("adoption_digest")!=lease["digest"] or obs.get("adoption_expires_at")!=lease["expires_at"]:
+        raise ValueError("rollback adoption child lease changed")
+    identity=_rollback_child_identity(obs)
+    # Identity includes all original typed observation fields except time.
+    # Compare to the immutable signed child anchor, not an arbitrary process.
+    if (set(obs)!=set(identity)|{"observed_at","adoption_digest","adoption_expires_at"}
+            or _web_ingress_digest(identity)!=lease["child_identity"]
+            or type(obs["observed_at"]) is not int
+            or not lease["issued_at"]<=obs["observed_at"]<lease["expires_at"]):
+        raise ValueError("rollback adopted child identity changed")
+    if fresh and (not 0<=int(time.time())-obs["observed_at"]<5 or time.time()>=lease["expires_at"]):
+        raise ValueError("rollback adopted child observation expired")
+    sig=receipt["signature"]
+    try:
+        if not isinstance(sig,str) or not 1<=len(sig)<=160:
+            raise ValueError("signature length")
+        raw=base64.b64decode(sig,validate=True)
+        if not 8<=len(raw)<=80 or base64.b64encode(raw).decode("ascii")!=sig:
+            raise ValueError("signature encoding")
+    except (ValueError,TypeError) as exc:
+        raise ValueError("invalid rollback adoption signature") from exc
+    if public_key is not None and not mgmt.verify_signature(public_key,_rollback_adoption_signature_message(receipt),sig):
+        raise ValueError("rollback adoption signature rejected")
+    return receipt
+
+
+def _rollback_adoption(plane,sid,hold,effect=None):
+    value=_read_port_web_operation(plane,_PORT_WEB_ROLLBACK_ADOPTION_PREFIX,sid)
+    if value is None:
+        return None
+    if effect is None:
+        effect=_rollback_effect(plane,sid,hold)
+    if effect is None or effect["state"]!="REGISTRY_COMMITTED":
+        raise ValueError("rollback adoption requires committed disabled registry")
+    if not isinstance(value,dict) or set(value)!={"lease","receipt"}:
+        raise ValueError("invalid retained rollback adoption")
+    record=_port_rollback_generation(plane,sid,hold)
+    _validate_rollback_adoption_lease(value["lease"],record,effect=effect)
+    if value["receipt"] is not None:
+        _validate_rollback_adoption_receipt(value["receipt"],value["lease"],record)
+    return value
+
+
+def _store_rollback_adoption(plane,sid,value):
+    plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (_PORT_WEB_ROLLBACK_ADOPTION_PREFIX+sid,json.dumps(value,sort_keys=True,separators=(",",":"))))
+
+
+def _new_rollback_adoption_lease(record,effect,previous,proof):
+    import time
+    now=int(time.time());stage=record["stage"];intent=stage["intent"];grant=record["grant"]
+    prior=previous["lease"] if previous else None
+    if _rollback_adoption_native_identity(proof)!=_rollback_adoption_native_identity(effect["proof"]):
+        raise ValueError("rollback adoption native identity changed")
+    if prior is not None and (previous["receipt"] is None or now>=prior["expires_at"]):
+        raise ValueError("rollback adoption prior lease not acknowledged or expired")
+    lease={"version":1,"state":"RETAIN_EXISTING_CHILD","activation":"NOT_ACTIVE",
+        **{k:intent[k] for k in ("owner_id","publication_id","server_epoch")},
+        "generation":intent["next_generation"],"stage_digest":stage["digest"],"grant_digest":grant["digest"],
+        "effect_digest":effect["digest"],"child_identity":_web_ingress_digest(_rollback_child_identity(effect["child"]["observation"])),
+        "native_identity":_rollback_adoption_native_identity(proof),
+        "sequence":prior["sequence"]+1 if prior else 1,"previous_digest":prior["digest"] if prior else None,
+        "issued_at":now,"expires_at":min(now+_ROLLBACK_ADOPTION_TTL,stage["expires_at"])}
+    if lease["expires_at"]<=(prior["expires_at"] if prior else grant["expires_at"]):
+        raise ValueError("rollback adoption cannot extend current bounded deadline")
+    lease["digest"]=_web_ingress_digest(lease)
+    return _validate_rollback_adoption_lease(lease,record,effect=effect,fresh=True)
+
+
 def _rollback_effect_predecessor(plane,hold,state):
     effect=_rollback_effect(plane,hold["request"]["intent"]["publication_id"],hold)
     if effect is None:
@@ -4191,6 +4324,11 @@ def _port_rollback_holds(plane):
         sid=key[len(_PORT_WEB_ROLLBACK_EFFECT_PREFIX):]
         if sid not in result or _rollback_effect(plane,sid,result[sid]) is None:
             raise ValueError("orphan Port rollback effect")
+    for key, in plane.conn.execute("SELECT key FROM system_meta WHERE key GLOB ?",
+            (_PORT_WEB_ROLLBACK_ADOPTION_PREFIX+"*",)):
+        sid=key[len(_PORT_WEB_ROLLBACK_ADOPTION_PREFIX):]
+        if sid not in result or _rollback_adoption(plane,sid,result[sid]) is None:
+            raise ValueError("orphan Port rollback adoption")
     return result
 
 
@@ -4974,7 +5112,7 @@ def _main_frps_candidate_listener(identity,port,*,expected_uid=0):
     return before
 
 
-def observe_port_rollback_candidate_registration(plane,sid,grant_digest):
+def observe_port_rollback_candidate_registration(plane,sid,grant_digest,*,adoption=None):
     """Independent installed permit + listener observation, NOT data admission.
 
     The journal identifies the RunID that received the one-shot permit and
@@ -5002,8 +5140,16 @@ def observe_port_rollback_candidate_registration(plane,sid,grant_digest):
                     if record is None or record.get("grant",{}).get("digest")!=grant_digest:
                         raise ValueError("rollback candidate grant changed")
                     grant=record["grant"];native=grant["native"]
-                    if not grant["issued_at"]<=int(time.time())<grant["expires_at"]:
-                        raise ValueError("rollback candidate grant expired")
+                    retained=_rollback_adoption(plane,sid,hold)
+                    if adoption is not None:
+                        if retained!=adoption or adoption["receipt"] is None:
+                            raise ValueError("rollback adopted native observation changed")
+                        _validate_rollback_adoption_lease(adoption["lease"],record,fresh=True)
+                        expires=adoption["lease"]["expires_at"]
+                    else:
+                        if retained is not None or not grant["issued_at"]<=int(time.time())<grant["expires_at"]:
+                            raise ValueError("rollback candidate grant expired or adopted")
+                        expires=grant["expires_at"]
                     cfg=load_config(cfg_path)
                     registry=_port_web_migration_registry(plane,cfg)
                     state=_read_port_web_migration_registry(registry)
@@ -5031,10 +5177,15 @@ def observe_port_rollback_candidate_registration(plane,sid,grant_digest):
                             or header["binary"]["file"]!=_main_frps_binary_identity()["file"]
                             or load_config(cfg_path)!=cfg or _read_port_web_migration_registry(registry)!=state
                             or not port_rollback_candidate_fenced(plane,intent["candidate_proxy_name"])
-                            or time.time()>=grant["expires_at"]):
+                            or time.time()>=expires):
                         raise ValueError("rollback candidate observation authority changed")
                     child=record.get("child")
-                    if child is not None:
+                    if adoption is not None:
+                        _validate_rollback_adoption_receipt(adoption["receipt"],adoption["lease"],record,
+                            public_key=client["mgmt_pubkey"],fresh=True)
+                        if adoption["receipt"]["observation"]["run_id"]!=event["run_id"]:
+                            raise ValueError("rollback adopted Agent and native FRPS RunID mismatch")
+                    elif child is not None:
                         _validate_port_rollback_child_receipt(child,record,public_key=client["mgmt_pubkey"],fresh=True)
                         if child["observation"]["run_id"]!=event["run_id"]:
                             raise ValueError("rollback Agent and native FRPS RunID mismatch")
@@ -5045,7 +5196,11 @@ def observe_port_rollback_candidate_registration(plane,sid,grant_digest):
                         "boot_id":native["boot_id"],"invocation":native["invocation"],
                         "pid":identity.pid,"process_start":identity.start,
                         "journal_identity":journal,"observed_at":int(time.time())}
-                    if child is not None:
+                    if adoption is not None:
+                        receipt["state"]="ADOPTED_CHILD_CORRELATED"
+                        receipt["adoption_digest"]=adoption["lease"]["digest"]
+                        receipt["agent_child_digest"]=_web_ingress_digest(adoption["receipt"])
+                    elif child is not None:
                         receipt["agent_child_digest"]=_web_ingress_digest(child)
                     receipt["digest"]=_web_ingress_digest(receipt)
                     return receipt
@@ -5053,6 +5208,51 @@ def observe_port_rollback_candidate_registration(plane,sid,grant_digest):
                     plane._rollback_open_transaction()
             finally:
                 identity.close()
+
+
+def port_rollback_adoption_delivery(plane,auth,epoch,receipt=None):
+    """Only disclose a selected owner's current continuation lease, never renew it."""
+    import time
+    if auth.allocator is None or not epoch:
+        raise ValueError("rollback adoption requires enrolled epoch")
+    def writer(cfg,state):
+        client=state["clients"].get(auth.machine_id)
+        if (_relay_management_identity(client)!=_relay_management_identity(auth.client)
+                or auth.allocator.load_registry()!=state
+                or any(mid!=auth.machine_id and isinstance(other,dict) and other.get("mgmt_status")=="enrolled"
+                    and other.get("mgmt_fingerprint")==client.get("mgmt_fingerprint")
+                    for mid,other in state["clients"].items())):
+            raise ValueError("rollback adoption enrollment changed")
+        current=[]
+        for sid,hold in _port_rollback_holds(plane).items():
+            intent=hold["request"]["intent"]
+            if (intent["owner_id"]!=auth.machine_id or intent["server_epoch"]!=epoch
+                    or hold["request"]["review"]["enrollment_binding"]!=_relay_management_identity(client)):
+                continue
+            adoption=_rollback_adoption(plane,sid,hold)
+            if adoption is None or not adoption["lease"]["issued_at"]<=int(time.time())<adoption["lease"]["expires_at"]:
+                continue
+            _assert_port_rollback_generation_current(plane,hold,cfg,state)
+            current.append((sid,hold,adoption))
+        if len(current)!=1:
+            if receipt is not None:
+                raise ValueError("rollback adoption receipt not owned or expired")
+            return {}
+        sid,hold,adoption=current[0]
+        record=_port_rollback_generation(plane,sid,hold)
+        if receipt is not None:
+            _validate_rollback_adoption_receipt(receipt,adoption["lease"],record,
+                public_key=client["mgmt_pubkey"],fresh=True)
+            prior=adoption["receipt"]
+            if prior is not None and receipt["observation"]["observed_at"]<prior["observation"]["observed_at"]:
+                raise ValueError("rollback adoption observation regressed")
+            adoption={**adoption,"receipt":receipt}
+            _store_rollback_adoption(plane,sid,adoption)
+        result={"port_web_rollback_adoption":adoption["lease"]}
+        if receipt is not None:
+            result["port_web_rollback_adoption_receipt"]=receipt
+        return result
+    return _port_rollback_snapshot(plane,writer,write=receipt is not None)
 
 
 def port_rollback_generation_delivery(plane,auth,epoch,ack=None,*,registration_capable=False,child_receipt=None):
@@ -5103,6 +5303,8 @@ def port_rollback_generation_delivery(plane,auth,epoch,ack=None,*,registration_c
             # every readback; an ordinary digest is not authentication.
             _validate_port_rollback_generation_ack(record["ack"],stage,public_key=client["mgmt_pubkey"])
             result["port_web_rollback_generation_ack"]=record["ack"]
+        hold=_port_rollback_holds(plane).get(stage["intent"]["publication_id"])
+        adopted=_rollback_adoption(plane,stage["intent"]["publication_id"],hold) if hold else None
         if child_receipt is not None:
             if registration_capable is not True or "grant" not in record:
                 raise ValueError("rollback child receipt requires registered candidate grant")
@@ -5110,13 +5312,20 @@ def port_rollback_generation_delivery(plane,auth,epoch,ack=None,*,registration_c
             prior=record.get("child")
             if prior is not None:
                 old=prior["observation"];new=child_receipt["observation"]
-                if ({k:v for k,v in old.items() if k!="observed_at"}!={k:v for k,v in new.items() if k!="observed_at"}
+                if (_rollback_child_identity(old)!=_rollback_child_identity(new)
                         or new["observed_at"]<old["observed_at"]):
                     raise ValueError("rollback child observation identity changed")
-            record={**record,"child":child_receipt}
-            _store_port_rollback_generation(plane,stage["intent"]["publication_id"],record)
+            if adopted is not None:
+                # The selected owner may issue the lease while this heartbeat
+                # is in flight. Echo exact signed current identity, never
+                # overwrite the adoption anchor or return registration authority.
+                if _web_ingress_digest(_rollback_child_identity(child_receipt["observation"]))!=adopted["lease"]["child_identity"]:
+                    raise ValueError("rollback child adoption identity changed")
+            else:
+                record={**record,"child":child_receipt}
+                _store_port_rollback_generation(plane,stage["intent"]["publication_id"],record)
             result["port_web_rollback_child_receipt"]=child_receipt
-        if (registration_capable is True and "grant" in record
+        if (registration_capable is True and "grant" in record and adopted is None
                 and record["grant"]["issued_at"]<=int(time.time())<record["grant"]["expires_at"]):
             result["port_web_rollback_registration_grant"]=record["grant"]
         return result
@@ -5348,7 +5557,102 @@ def withdraw_agent_rollback_launches(plane,*,keep=None):
     plane.operate("withdraw rollback launch","Fence detached candidate; preserve consumed history",writer)
 
 
-def agent_rollback_launch_context(plane,launch,*,root=None):
+def agent_rollback_adoption(plane,launch):
+    """Local continuation record cannot arm or revive a launch."""
+    value=_read_port_web_operation(plane,_PORT_WEB_AGENT_ROLLBACK_ADOPTION_PREFIX,launch["grant_digest"])
+    if value is None:
+        return None
+    sid=launch["publication_id"]
+    local=_read_port_web_operation(plane,_PORT_WEB_AGENT_ROLLBACK_GENERATION_PREFIX,sid)
+    if not isinstance(local,dict) or set(local)!={"stage","ack","registration"}:
+        raise ValueError("rollback local adoption generation unavailable")
+    record={"stage":local["stage"],"ack":local["ack"],"grant":local["registration"]["grant"]}
+    if (not isinstance(value,dict) or set(value)!={"lease","observation"}
+            or launch["state"]!="CONSUMED"):
+        raise ValueError("rollback adoption requires consumed launch")
+    lease=_validate_rollback_adoption_lease(value["lease"],record)
+    if (lease["grant_digest"]!=launch["grant_digest"] or lease["stage_digest"]!=launch["stage_digest"]
+            or value["observation"]["boot_id"]!=launch["boot_id"]
+            or value["observation"]["invocation"]!=launch["invocation"]
+            or _web_ingress_digest(_rollback_child_identity(value["observation"]))!=lease["child_identity"]):
+        raise ValueError("rollback local adoption identity changed")
+    return value
+
+
+def retain_agent_rollback_adoption(plane,lease,observation,*,root=None,observed_epoch):
+    """Persist a fresh authenticated lease only for the still-live exact child.
+
+    Supervisor independently checks the process and its previous monotonic
+    deadline before applying. The ledger never allows another process start.
+    """
+    import time
+    import drlink_v24 as v24
+    sid=lease["publication_id"]
+    def writer():
+        local=_read_port_web_operation(plane,_PORT_WEB_AGENT_ROLLBACK_GENERATION_PREFIX,sid)
+        if not isinstance(local,dict) or set(local)!={"stage","ack","registration"}:
+            raise ValueError("rollback local adoption generation unavailable")
+        record={"stage":local["stage"],"ack":local["ack"],"grant":local["registration"]["grant"]}
+        _validate_rollback_adoption_lease(lease,record,fresh=True)
+        if (lease["server_epoch"]!=observed_epoch or
+                v24.load_agent_identity(root).get("machine_id")!=lease["owner_id"]):
+            raise ValueError("rollback local adoption epoch or owner changed")
+        launch=agent_rollback_launches(plane.conn).get(lease["grant_digest"])
+        if launch is None or launch["state"]!="CONSUMED":
+            raise ValueError("rollback adoption requires consumed launch")
+        if (not isinstance(observation,dict) or observation.get("local_ready") is not True
+                or not 0<=int(time.time())-observation["observed_at"]<3
+                or any(observation[k]!=launch[k] for k in ("boot_id","invocation","grant_digest","stage_digest","expires_at"))
+                or _web_ingress_digest(_rollback_child_identity(observation))!=lease["child_identity"]):
+            raise ValueError("rollback adoption local live child changed")
+        prior=agent_rollback_adoption(plane,launch)
+        if prior is not None and prior["lease"]==lease:
+            # A response may be repeated before the supervisor applies it.
+            if observation.get("adoption_digest") not in (lease["digest"],lease["previous_digest"]):
+                raise ValueError("rollback adoption local observation changed")
+            return prior
+        if prior is None:
+            if (lease["sequence"]!=1 or "adoption_digest" in observation
+                    or time.time()>=launch["expires_at"]):
+                raise ValueError("rollback adoption original child expired")
+        else:
+            old=prior["lease"]
+            if (lease["sequence"]!=old["sequence"]+1 or lease["previous_digest"]!=old["digest"]
+                    or observation.get("adoption_digest")!=old["digest"]
+                    or observation.get("adoption_expires_at")!=old["expires_at"]
+                    or time.time()>=old["expires_at"] or lease["issued_at"]<old["issued_at"]
+                    or lease["expires_at"]<=old["expires_at"]
+                    or any(lease[k]!=old[k] for k in ("effect_digest","child_identity","native_identity"))):
+                raise ValueError("rollback adoption renewal is stale or changed")
+        value={"lease":lease,"observation":observation}
+        plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (_PORT_WEB_AGENT_ROLLBACK_ADOPTION_PREFIX+launch["grant_digest"],json.dumps(value,sort_keys=True,separators=(",",":"))))
+        return value
+    return plane.operate("retain rollback adoption","Preserve exact existing child without spawn authority",writer)
+
+
+def sign_agent_rollback_adoption_receipt(plane,lease,observation,*,root=None):
+    import frp_mgmt_auth as mgmt
+    from drlink_mgmt_sync import _identity_key_path
+    launch=agent_rollback_launches(plane.conn).get(lease["grant_digest"])
+    if launch is None or launch["state"]!="CONSUMED":
+        raise ValueError("rollback adoption requires consumed launch")
+    prior=agent_rollback_adoption(plane,launch)
+    if prior is None or prior["lease"]!=lease:
+        raise ValueError("rollback adoption lease not retained")
+    context=agent_rollback_launch_context(plane,launch,root=root,adoption=lease)
+    if hashlib.sha256(context["wire"].encode("utf-8")).hexdigest()!=observation["configuration_digest"]:
+        raise ValueError("rollback adopted configuration changed")
+    local=_read_port_web_operation(plane,_PORT_WEB_AGENT_ROLLBACK_GENERATION_PREFIX,launch["publication_id"])
+    record={"stage":local["stage"],"ack":local["ack"],"grant":local["registration"]["grant"]}
+    receipt={"lease_digest":lease["digest"],"observation":observation}
+    key=_identity_key_path(root)
+    receipt["signature"]=mgmt.management_request_signer(key)(_rollback_adoption_signature_message(receipt))
+    return _validate_rollback_adoption_receipt(receipt,lease,record,
+        public_key=mgmt.canonicalize_pubkey_from_private(key),fresh=True)
+
+
+def agent_rollback_launch_context(plane,launch,*,root=None,adoption=None):
     """Reconstruct the exact wire config under the caller's local runtime locks."""
     import time
     import drlink_v24 as v24
@@ -5361,9 +5665,14 @@ def agent_rollback_launch_context(plane,launch,*,root=None):
         raise ValueError("local rollback registration unavailable")
     stage=local["stage"];intent=stage["intent"];registration=local["registration"]
     grant=registration["grant"]
+    if adoption is not None:
+        retained=agent_rollback_adoption(plane,launch)
+        if retained is None or retained["lease"]!=adoption:
+            raise ValueError("rollback local adoption authority changed")
+        _validate_rollback_adoption_lease(adoption,{"stage":stage,"ack":local["ack"],"grant":grant},fresh=True)
     if (stage["digest"]!=launch["stage_digest"] or grant["digest"]!=launch["grant_digest"]
             or grant["expires_at"]!=launch["expires_at"]
-            or not grant["issued_at"]<=int(time.time())<grant["expires_at"]
+            or not grant["issued_at"]<=int(time.time())<(adoption["expires_at"] if adoption is not None else grant["expires_at"])
             or v24.load_agent_identity(root).get("machine_id")!=intent["owner_id"]):
         raise ValueError("local rollback launch authority changed")
     observation=_read_port_web_operation(plane,_PORT_WEB_AGENT_ROLLBACK_PREFIX,sid)
@@ -5649,13 +5958,21 @@ class NativePortRollbackReservation:
                 _assert_port_rollback_hold_sqlite(plane,hold,release_only=True)
                 proof=observe_port_rollback_candidate_absence(plane,hold["request"])
                 _validate_port_rollback_native_proof(hold["request"],proof)
-                if proof["observed_at"]<record["grant"]["expires_at"]:
+                adoption=_rollback_adoption(plane,sid,hold,effect)
+                if proof["observed_at"]<max(record["grant"]["expires_at"],
+                        adoption["lease"]["expires_at"] if adoption else 0):
                     raise ValueError("rollback registry effect grant drain pending")
                 _rollback_effect_registry_views(hold,effect,state)
                 def prepare_reverse():
                     if (_rollback_effect(plane,sid,hold)!=effect or self.current(hold["request"]) is not True
                             or self.allocator.load_registry()!=state):
                         raise ValueError("rollback registry reversal authority changed")
+                    if _rollback_adoption(plane,sid,hold,effect)!=adoption:
+                        raise ValueError("rollback adoption changed before reversal")
+                    if adoption is not None:
+                        if plane.conn.execute("DELETE FROM system_meta WHERE key=?",
+                                (_PORT_WEB_ROLLBACK_ADOPTION_PREFIX+sid,)).rowcount!=1:
+                            raise ValueError("rollback adoption withdrawal changed")
                     changed=_rollback_effect_state(effect,"REVERSING")
                     _store_rollback_effect(plane,sid,changed)
                     self.assert_effect_current(hold,changed,proof,reverse=True)
@@ -5664,6 +5981,8 @@ class NativePortRollbackReservation:
                     effect=plane.operate("prepare rollback registry reversal","Retain exact compensation until native absence",prepare_reverse)
             else:
                 self.assert_current(hold)
+                if _rollback_adoption(plane,sid,hold,effect) is not None:
+                    raise ValueError("rollback adopted generation requires continuation owner")
                 proof=observe_port_rollback_candidate_registration(plane,sid,grant_digest)
                 _validate_rollback_correlated_proof(proof,record)
                 if effect is None:
@@ -5709,6 +6028,72 @@ class NativePortRollbackReservation:
                 _store_rollback_effect(plane,sid,changed)
                 return changed
             return plane.operate("commit rollback registry effect","Retain disabled registry or exact predecessor",commit)
+
+    def adopt_existing_child(self,sid,digest,grant_digest):
+        """Explicit selected owner: continuation only, no new native registration."""
+        import time
+        from frp_control_locks import acquire_lifecycle_lock
+        from frp_server_config import load_config
+        plane=self.plane
+        if plane.conn.in_transaction:
+            raise ValueError("rollback adoption requires independent transaction")
+        with acquire_lifecycle_lock(self.generation.base,timeout=30),self.allocator.remote_service_transaction():
+            hold=_port_rollback_holds(plane).get(sid)
+            if hold is None or hold["request"]["intent"]["digest"]!=digest or hold["state"]!="RESERVED":
+                raise ValueError("rollback adoption reservation changed")
+            self.assert_current(hold)
+            effect=_rollback_effect(plane,sid,hold)
+            if effect is None or effect["state"]!="REGISTRY_COMMITTED":
+                raise ValueError("rollback adoption requires committed disabled registry")
+            record=_port_rollback_generation(plane,sid,hold)
+            if record["grant"]["digest"]!=grant_digest:
+                raise ValueError("rollback adoption grant changed")
+            prior=_rollback_adoption(plane,sid,hold,effect)
+            cfg=load_config(self.generation.base/"etc/drlink/config.json")
+            state=self.allocator.load_registry()
+            registry=_port_web_migration_registry(plane,cfg)
+            if registry.is_symlink() or not registry.is_file() or _rollback_effect_registry_views(hold,effect,state)[2]!="CANDIDATE":
+                raise ValueError("rollback adoption registry unavailable")
+            mirror=registry.resolve().parent.parent/"registry.json"
+            if mirror!=registry.resolve() and os.path.lexists(mirror):
+                if mirror.is_symlink() or not mirror.is_file() or _rollback_effect_registry_views(
+                        hold,effect,_read_port_web_migration_registry(mirror))[2]!="CANDIDATE":
+                    raise ValueError("rollback adoption registry mirror unavailable")
+            # Idempotent delivery of an unacknowledged lease, not a renewal.
+            if prior is not None and prior["receipt"] is None:
+                _validate_rollback_adoption_lease(prior["lease"],record,effect=effect,fresh=True)
+                return prior
+            proof=observe_port_rollback_candidate_registration(plane,sid,grant_digest,adoption=prior)
+            client=state["clients"][hold["request"]["intent"]["owner_id"]]
+            if prior is None:
+                _validate_port_rollback_child_receipt(record["child"],record,public_key=client["mgmt_pubkey"],fresh=True)
+                _validate_rollback_correlated_proof(proof,record)
+            else:
+                _validate_rollback_adoption_receipt(prior["receipt"],prior["lease"],record,
+                    public_key=client["mgmt_pubkey"],fresh=True)
+                if (proof.get("state")!="ADOPTED_CHILD_CORRELATED"
+                        or proof.get("adoption_digest")!=prior["lease"]["digest"]
+                        or proof.get("agent_child_digest")!=_web_ingress_digest(prior["receipt"])
+                        or proof.get("digest")!=_web_ingress_digest({k:v for k,v in proof.items() if k!="digest"})
+                        or not 0<=int(time.time())-proof["observed_at"]<5
+                        or proof["observed_at"]>=prior["lease"]["expires_at"]):
+                    raise ValueError("rollback adopted native proof changed")
+            lease=_new_rollback_adoption_lease(record,effect,prior,proof)
+            value={"lease":lease,"receipt":None}
+            def writer():
+                self.assert_current(hold)
+                if (_rollback_effect(plane,sid,hold)!=effect or _rollback_adoption(plane,sid,hold,effect)!=prior
+                        or _port_rollback_generation(plane,sid,hold)!=record
+                        or load_config(self.generation.base/"etc/drlink/config.json")!=cfg
+                        or self.allocator.load_registry()!=state
+                        or not 0<=int(time.time())-proof["observed_at"]<5
+                        or time.time()>=(prior["lease"]["expires_at"] if prior else record["grant"]["expires_at"])):
+                    raise ValueError("rollback adoption authority changed before commit")
+                _assert_port_rollback_generation_current(plane,hold,cfg,state)
+                _validate_rollback_adoption_lease(lease,record,effect=effect,fresh=True)
+                _store_rollback_adoption(plane,sid,value)
+                return value
+            return plane.operate("adopt existing rollback child","Retain bounded exact child; no data admission",writer)
 
     def observe_registration(self,sid,digest,grant_digest):
         """Read-only exact selected-owner observation; never switch frontend."""

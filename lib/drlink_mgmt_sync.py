@@ -1117,7 +1117,8 @@ def _request_json(
                                                 "port_web_release_receipts","port_web_rollback_intent",
                                                 "port_web_rollback_ack","port_web_rollback_generation",
                                                 "port_web_rollback_generation_ack","port_web_rollback_registration_grant",
-                                                "port_web_rollback_child_receipt"))))
+                                                "port_web_rollback_child_receipt","port_web_rollback_adoption",
+                                                "port_web_rollback_adoption_receipt"))))
                                         else {}))
     except MgmtSyncError as exc:
         if relay_write:
@@ -1820,7 +1821,8 @@ def report_agent_lifecycle_on_server(
     *, root: Optional[str] = None, state: str = "connected",
     remote_service_results: Optional[list] = None, port_retirement_ack: Optional[dict] = None,
     port_retirement_result: Optional[dict] = None, port_rollback_ack: Optional[dict] = None,
-    port_rollback_generation_ack: Optional[dict] = None, port_rollback_child_receipt: Optional[dict] = None
+    port_rollback_generation_ack: Optional[dict] = None, port_rollback_child_receipt: Optional[dict] = None,
+    port_rollback_adoption_receipt: Optional[dict] = None
 ) -> dict:
     """Report signed Agent presence independently from AI job polling."""
     base = resolve_mgmt_base_url(root)
@@ -1844,6 +1846,7 @@ def report_agent_lifecycle_on_server(
         body["port_web_rollback_observation_v1"]=True
         body["port_web_rollback_generation_v1"]=True
         body["port_web_rollback_registration_v1"]=True
+        body["port_web_rollback_adoption_v1"]=True
         from frp_frontend import requested_agent_port_releases
         release_intents=requested_agent_port_releases(root)
         if release_intents:
@@ -1873,6 +1876,10 @@ def report_agent_lifecycle_on_server(
         if not retirement_capable:
             raise MgmtSyncError("Port rollback child receipt requires authenticated HTTPS lifecycle")
         body["port_web_rollback_child_receipt"]=port_rollback_child_receipt
+    if port_rollback_adoption_receipt is not None:
+        if not retirement_capable:
+            raise MgmtSyncError("Port rollback adoption receipt requires authenticated HTTPS lifecycle")
+        body["port_web_rollback_adoption_receipt"]=port_rollback_adoption_receipt
     response = _request_json("POST", base + "/v1/agent-lifecycle", body, root=root)
     if any(k in response for k in ("port_web_retirement_intent","port_web_retirement_ack",
             "port_web_retirement_execute","port_web_retirement_result")) and not retirement_capable:
@@ -1915,10 +1922,28 @@ def report_agent_lifecycle_on_server(
             if "port_web_rollback_child_receipt" in response:
                 if port_rollback_child_receipt is None or response["port_web_rollback_child_receipt"]!=port_rollback_child_receipt:
                     raise ValueError("rollback child receipt changed")
-                _validate_port_rollback_child_receipt(port_rollback_child_receipt,{"stage":stage,
-                    "ack":response.get("port_web_rollback_generation_ack"),"grant":response["port_web_rollback_registration_grant"]})
+                if "port_web_rollback_adoption" not in response:
+                    _validate_port_rollback_child_receipt(port_rollback_child_receipt,{"stage":stage,
+                        "ack":response.get("port_web_rollback_generation_ack"),"grant":response["port_web_rollback_registration_grant"]})
+                # The adoption transition may have committed after this
+                # signed receipt was sent. Exact MAC-authenticated echo is
+                # sufficient; the local adoption ledger validates the lease.
         except (ValueError,TypeError,KeyError) as exc:
             raise MgmtSyncError("Unexpected Port rollback generation") from exc
+    if "port_web_rollback_adoption" in response or "port_web_rollback_adoption_receipt" in response:
+        # Full lease validation uses the exact retained local stage/grant.
+        # Here require the negotiated authenticated epoch and exact echo.
+        lease=response.get("port_web_rollback_adoption")
+        if (not retirement_capable or body.get("port_web_rollback_adoption_v1") is not True
+                or "epoch_v1" not in response.get("remote_service_negotiated",[])
+                or not isinstance(lease,dict) or lease.get("server_epoch")!=response.get("server_epoch")
+                or "port_web_rollback_registration_grant" in response
+                or ("port_web_rollback_adoption_receipt" in response and
+                    (port_rollback_adoption_receipt is None or
+                     response["port_web_rollback_adoption_receipt"]!=port_rollback_adoption_receipt))):
+            raise MgmtSyncError("Unexpected Port rollback adoption")
+    if port_rollback_adoption_receipt is not None and response.get("port_web_rollback_adoption_receipt")!=port_rollback_adoption_receipt:
+        raise MgmtSyncError("Port rollback adoption receipt not confirmed")
     if "port_web_release_receipts" in response:
         receipts=response["port_web_release_receipts"]
         if (not retirement_capable or not release_intents or not isinstance(receipts,list)
@@ -3936,6 +3961,25 @@ def server_report_agent_lifecycle(plane, auth: MgmtAuthContext, body: dict) -> d
             if "port_web_rollback_generation_ack" in body or "port_web_rollback_child_receipt" in body:
                 raise MgmtSyncError("Port rollback generation observation not accepted") from exc
             _LOG.debug("Port rollback generation withheld: %s",type(exc).__name__)
+    adoption_capable=(generation_capable and body.get("port_web_rollback_registration_v1") is True
+        and body.get("port_web_rollback_adoption_v1") is True)
+    if "port_web_rollback_adoption_receipt" in body and (not adoption_capable or
+            not isinstance(body["port_web_rollback_adoption_receipt"],dict)):
+        raise MgmtAuthError("Port rollback adoption requires enrolled capability")
+    if adoption_capable:
+        from frp_frontend import port_rollback_adoption_delivery,_PORT_WEB_ROLLBACK_ADOPTION_PREFIX
+        try:
+            if ("port_web_rollback_adoption_receipt" in body or plane.conn.execute("SELECT 1 FROM system_meta "
+                    "WHERE key GLOB ? LIMIT 1",(_PORT_WEB_ROLLBACK_ADOPTION_PREFIX+"*",)).fetchone()):
+                adopted=port_rollback_adoption_delivery(plane,auth,result["server_epoch"],
+                    body.get("port_web_rollback_adoption_receipt"))
+                if adopted:
+                    result.pop("port_web_rollback_registration_grant",None)
+                    result.update(adopted)
+        except (ValueError,OSError,KeyError,TypeError,RuntimeError,ControlPlaneError) as exc:
+            if "port_web_rollback_adoption_receipt" in body:
+                raise MgmtSyncError("Port rollback adoption receipt not accepted") from exc
+            _LOG.debug("Port rollback adoption withheld: %s",type(exc).__name__)
     if state=="connected" and auth.client.get("mgmt_mac_key"):
         from frp_frontend import _managed_relay_selected,_port_web_migrations
         from frp_server_config import load_config
