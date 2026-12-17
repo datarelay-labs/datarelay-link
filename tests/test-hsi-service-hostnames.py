@@ -2384,6 +2384,102 @@ class HsiServiceHostnames(unittest.TestCase):
                         "before":before,"after":successor,"predecessor":old,"snapshot":new,
                         "native_proof":proof,"control_reviews":controls,**kwargs})
                 native=intent()
+                # Serialize a real two-generation resource inventory and
+                # frontend journal in an isolated root, with no reload.
+                # Both retained-sibling and empty-owner lanes are covered.
+                import base64,hashlib,tempfile
+                tls=drlink_mcp_tls
+                with tempfile.TemporaryDirectory(dir=self.tmp,prefix="rbj-") as tmp:
+                    base=Path(tmp).resolve()
+                    path=base/"etc/drlink/frontend.conf"
+                    path.parent.mkdir(parents=True)
+                    def isolated(w):
+                        return {**{k:v for k,v in w.items() if k!="public_http"},"http_port":18480}
+                    first,second=isolated(before),isolated(successor)
+                    def raw(w):
+                        return (tls._PRIVATE_WEB_FRONTEND_MARKER+tls._web_frontend_review_digest(w).encode()+b"\n"
+                            +tls._PRIVATE_RELAY_FRONTEND_MARKER+tls._relay_frontend_review_digest(controls).encode()+b"\n")
+                    first_raw,second_raw=raw(first),raw(second)
+                    clean=b"clean frontend"
+                    sha=lambda data:hashlib.sha256(data).hexdigest()
+                    enc=lambda data:base64.b64encode(data).decode()
+                    def owned(w,prior_raw,next_raw,**extra):
+                        directory=str(base/"sockets")
+                        gen=w["socket_generation"]
+                        return {"schema_version":1,"transaction_id":gen,"socket_generation":gen,
+                            "plan_digest":w["plan_digest"],"prior_sha256":sha(prior_raw),
+                            "candidate_sha256":sha(next_raw),"phase":"STAGED","pending":None,
+                            "directory":directory,"directory_identity":[1,2],"worker_uid":1000,
+                            "material_dir":str(base/("shared-"+gen)),"material_identity":[1,3],
+                            "files":{},"sockets":{f.native_ingress_socket_path(directory,r,
+                                socket_generation=gen):[1,4+i] for i,r in enumerate(w["routes"])},**extra}
+                    path.write_bytes(first_raw)
+                    first_digest=tls._store_web_resource_record(base,owned(first,clean,first_raw),previous_digest=None)
+                    first_record=tls._read_web_resource_record(base,first["socket_generation"])
+                    first_journal={"schema_version":3,"previous":enc(clean),"candidate":enc(first_raw),
+                        "previous_sha256":sha(clean),"candidate_sha256":sha(first_raw),
+                        "previous_reviews":[],"current_reviews":controls,"previous_web_review":None,
+                        "current_web_review":first,"retired_web_reviews":[],"resource_record":first_record,
+                        "resource_phase":"ACTIVE","termination_identity":None}
+                    tls._store_private_relay_frontend_journal(base,first_journal)
+                    second_record=owned(second,first_raw,second_raw,rollback_publication_successor=candidate)
+                    with self.assertRaisesRegex(ValueError,"predecessor authority changed"):
+                        tls._store_web_resource_record(base,{**second_record,
+                            "rollback_publication_successor":{**candidate,"prior_plan_digest":"0"*64}},
+                            previous_digest=None,predecessor_digest=first_digest)
+                    digest=tls._store_web_resource_record(base,second_record,previous_digest=None,
+                        predecessor_digest=first_digest)
+                    second_record=tls._read_web_resource_record(base,second["socket_generation"])
+                    self.assertEqual(second_record["digest"],digest)
+                    with self.assertRaisesRegex(ValueError,"cannot change ownership"):
+                        tls._store_web_resource_record(base,{**second_record,
+                            "rollback_publication_successor":{**candidate,"lane_digest":"0"*64}},
+                            previous_digest=digest)
+                    self.assertEqual(tls._recovery_web_resource_pair(base,
+                        tls._read_private_relay_frontend_journal(base),tls._read_web_resource_inventory(base),first_raw),
+                        (first_record,second_record))
+                    ni=intent(before=first,after=second,predecessor=first_record,snapshot=second_record)
+                    nc={"schema_version":1,"intent_digest":ni["digest"],"boot_id":boot,"workers":[[200,"20"]]}
+                    j={"schema_version":3,"previous":enc(first_raw),"candidate":enc(second_raw),
+                        "previous_sha256":sha(first_raw),"candidate_sha256":sha(second_raw),
+                        "previous_reviews":controls,"current_reviews":controls,"previous_web_review":first,
+                        "current_web_review":second,"retired_web_reviews":[],"resource_record":second_record,
+                        "resource_phase":"APPLYING","termination_identity":None,
+                        "web_predecessor":{"resource_record":first_record,"review":first,
+                            "termination_identity":None,"reaped":False},
+                        "worker_predecessor":{"boot_id":boot,"prior_sha256":sha(first_raw),
+                            "candidate_sha256":sha(second_raw),"workers":[[199,"19"]],
+                            "started_ns":10**9,"deadline_ns":301*10**9},
+                        "rollback_publication_transition":ni}
+                    tls._store_private_relay_frontend_journal(base,j)
+                    self.assertEqual(tls._read_private_relay_frontend_journal(base)["resource_phase"],"APPLYING")
+                    with self.assertRaisesRegex(ValueError,"commit before ACTIVE"):
+                        tls._store_private_relay_frontend_journal(base,{**j,"rollback_publication_commit":nc})
+                        tls._read_private_relay_frontend_journal(base)
+                    j["resource_phase"]="ACTIVE"
+                    tls._store_private_relay_frontend_journal(base,j)
+                    with self.assertRaisesRegex(ValueError,"requires committed"):
+                        tls._web_active_resource_inventory(tls._read_private_relay_frontend_journal(base))
+                    j["rollback_publication_commit"]=nc
+                    j["web_predecessor"]["scheduler_drained"]=True
+                    tls._store_private_relay_frontend_journal(base,j)
+                    observed=tls._read_private_relay_frontend_journal(base)
+                    self.assertEqual(observed["rollback_publication_commit"],nc)
+                    self.assertEqual(tls._web_active_resource_inventory(observed),tls._read_web_resource_inventory(base))
+                    for bad in ({**j,"rollback_publication_commit":{**nc,"workers":[[199,"19"]]}},
+                                {**j,"rollback_publication_commit":{**nc,"intent_digest":"0"*64}},
+                                {k:v for k,v in j.items() if k!="rollback_publication_transition"}):
+                        tls._store_private_relay_frontend_journal(base,bad)
+                        with self.assertRaises(ValueError):
+                            tls._read_private_relay_frontend_journal(base)
+                    tls._store_private_relay_frontend_journal(base,j)
+                    observed=tls._read_private_relay_frontend_journal(base)
+                    retirement=tls._plan_installed_reboot_web_retirement(second_raw,clean,observed,second_record)
+                    tls._store_private_relay_frontend_journal(base,retirement)
+                    observed=tls._read_private_relay_frontend_journal(base)
+                    self.assertEqual(observed["resource_phase"],"RETIRING")
+                    self.assertEqual(observed["rollback_publication_transition"],ni)
+                    self.assertEqual(observed["rollback_publication_commit"],nc)
                 with mock.patch("time.time",return_value=now+5):
                     with self.assertRaisesRegex(ValueError,"fresh rollback adopted child"):
                         intent()
@@ -2440,27 +2536,119 @@ class HsiServiceHostnames(unittest.TestCase):
                 if shared:
                     wire=records[a]["scope"]["routes"]["proxy-sibling"]
                     self.assertEqual(f.web_relay_policy_route(committed[a],wire),wire)
-                # Actual SQLite lease reader validates receipts and retains the
-                # original allocation inventory. This is not a native journal.
-                self.plane.conn.execute("BEGIN IMMEDIATE")
+                # Actual SQLite publication/claim/lease transaction. The
+                # prior native identity and adoption verifier are fixtures;
+                # the canonical row, archive, CAS and shared receipt are not.
+                plane=self.plane
+                plane.conn.execute("BEGIN IMMEDIATE")
                 try:
-                    for items in (prepared,committed):
-                        for lid,item in items.items():
-                            self.plane.conn.execute("INSERT OR REPLACE INTO system_meta(key,value) VALUES(?,?)",
-                                (f._WEB_RELAY_LEASE_PREFIX+lid,json.dumps(item)))
-                        saved,ports=f._web_relay_leases_locked(self.plane)
-                        self.assertEqual(saved,items)
+                    for lid,item in prepared.items():
+                        f._web_relay_store_lease(plane,item)
+                    with self.assertRaisesRegex(ValueError,"lacks exact shared durable receipt"):
+                        f._web_relay_leases_locked(plane)
+                    for item in records.values():
+                        f._web_relay_store_lease(plane,item)
+                    plane.conn.execute("INSERT INTO published_services(id,client_id,name,service_type,target_mode,target_host,"
+                        "target_port,enabled,released,row_version,created_at,updated_at,publication_mode,public_hostname,publication_intent_json)"
+                        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        ("target",OWNER_A,"target","http","self","127.0.0.1",19080,0,0,1,"now","now",
+                         "fqdn","target.example.com",json.dumps({"public_scheme":"http","application":"http","tls_mode":None,"desired_enabled":True})))
+                    plane.conn.execute("INSERT INTO remote_service_meta(service_id,status,pending_allocation) VALUES(?,?,?)",
+                        ("target","DEGRADED",0))
+                    plane.conn.execute("INSERT INTO port_reservations(public_port,client_id,service_id,service_name,created_at)"
+                        " VALUES(?,?,?,?,?)",(25001,OWNER_A,"target","target","now"))
+                    pub=dict(plane.conn.execute("SELECT * FROM published_services WHERE id='target'").fetchone())
+                    meta=dict(plane.conn.execute("SELECT * FROM remote_service_meta WHERE service_id='target'").fetchone())
+                    claim=dict(plane.conn.execute("SELECT * FROM port_reservations WHERE public_port=25001").fetchone())
+                    phase="LEGACY_FENCED" if shared else "RELEASED"
+                    old_hold={"state":"RELEASED","digest":"d"*64}
+                    archive={prefix:{"digest":"a"*64,"fixture":prefix} for prefix in
+                        (f._PORT_WEB_MIGRATION_PREFIX,f._PORT_WEB_CUTOVER_PREFIX,
+                         f._PORT_WEB_RETIRE_PREFIX,f._PORT_WEB_EXECUTION_PREFIX)} if shared else {}
+                    for prefix,value in archive.items():
+                        plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?)",
+                            (prefix+"target",json.dumps(value)))
+                    history={prefix:f._web_ingress_digest(v) for prefix,v in archive.items()} if shared else {
+                        f._PORT_FINALIZATION_HOLD_PREFIX:old_hold["digest"]}
+                    prior_history={"preparation_digest":"a"*64,"cutover_digest":"a"*64,
+                        "execution_digest":f._web_ingress_digest(archive[f._PORT_WEB_EXECUTION_PREFIX])} if shared else {}
+                    hold={"state":"RESERVED","digest":"b"*64,"claim":claim,"request":{"intent":{
+                        "publication_id":"target","owner_id":OWNER_A,"phase":phase,"release_digest":old_hold["digest"]},
+                        "review":{"history":prior_history}}}
+                    next_pub={**pub,"public_port":25001,"public_hostname":None,"publication_intent_json":None,
+                        "publication_mode":"port","row_version":2}
+                    next_meta={**meta,"reason":"Compensating Port generation not qualified."}
+                    review2=seal({**review,"hold_digest":hold["digest"],"effect_digest":"c"*64,"stage_digest":"e"*64,
+                        "child_identity":{"fixture":"child"},"prior_publication_digest":f._web_ingress_digest(pub),
+                        "prior_metadata_digest":f._web_ingress_digest(meta),"successor_publication":next_pub,
+                        "successor_metadata":next_meta,"historical_records":history})
+                    candidate2=f.rollback_publication_candidate(review2)
+                    consent2={lid:seal({"protocol_version":7,"lease_id":lid,"server_epoch":"epoch",
+                        **review2["cohort"][lid],**candidate2,"state":"AUTHORIZED_NOT_ACTIVE","activation":"NOT_ACTIVE"})
+                        for lid in records}
+                    new2=seal({**new,"rollback_publication_successor":candidate2})
+                    native2=f.build_rollback_publication_native_intent(review2,consent2,before=before,after=successor,
+                        predecessor=old,snapshot=new2,native_proof=proof,control_reviews=controls)
+                    commit2={**commit,"intent_digest":native2["digest"]}
+                    journal2={**journal,"resource_record":new2,"rollback_publication_transition":native2,
+                        "rollback_publication_commit":commit2}
+                    uncommitted={k:v for k,v in journal2.items() if k!="rollback_publication_commit"}
+                    stage={"stage":{"digest":"e"*64,"candidate":{"publication":next_pub}}}
+                    effect={"digest":"c"*64}
+                    adoption={"lease":{"child_identity":review2["child_identity"],"native_identity":review2["native_identity"]},
+                        "receipt":{"fixture":True}}
+                    final_revision=False
+                    def actual_plan(_):
+                        row=plane.conn.execute("SELECT publication_mode FROM published_services WHERE id='target'").fetchone()
+                        return deepcopy(prior if row[0]=="fqdn" else plan(after["routes"],2 if final_revision else 1))
+                    with contextlib.ExitStack() as mocks:
+                        for name,value in (("_port_rollback_holds",{"target":hold}),("_port_rollback_generation",stage),
+                                ("_rollback_effect",effect),("_rollback_adoption",adoption),
+                                ("_review_rollback_publication_locked",review2),("_port_finalization_records",{"target":old_hold})):
+                            mocks.enter_context(mock.patch.object(f,name,return_value=value))
+                        mocks.enter_context(mock.patch.object(f,"_validate_rollback_adopted_native_proof"))
+                        mocks.enter_context(mock.patch.object(f,"plan_pending_web_ingress",side_effect=actual_plan))
+                        args=(plane,hold,{},{"clients":{OWNER_A:{"mgmt_pubkey":"fixture"}}},review2,consent2)
+                        opts={"native_intent":native2,"native_commit":commit2,"native_proof":proof,"native_journal":uncommitted}
+                        # Force an error after publication and archive writes; the
+                        # enclosing transaction savepoint restores all authorities.
+                        plane.conn.execute("SAVEPOINT fail_reverse")
+                        with mock.patch.object(f,"_web_relay_store_lease",side_effect=ValueError("injected lease write failure")):
+                            with self.assertRaisesRegex(ValueError,"injected lease write failure"):
+                                f._write_live_rollback_publication(*args,**opts)
+                        plane.conn.execute("ROLLBACK TO fail_reverse")
+                        plane.conn.execute("RELEASE fail_reverse")
+                        self.assertEqual(dict(plane.conn.execute("SELECT * FROM published_services WHERE id='target'").fetchone()),pub)
+                        self.assertEqual(f._web_relay_leases_locked(plane)[0],records)
+                        for prefix,value in archive.items():
+                            self.assertEqual(f._read_port_web_operation(plane,prefix,"target"),value)
+                        result=f._write_live_rollback_publication(*args,**opts)
+                        value=result["preparation"];saved=result["prepared_leases"]
+                        self.assertEqual(value["state"],"SQL_PREPARED_LIVE")
+                        self.assertEqual(value["history_archive"],archive)
+                        self.assertEqual(f._web_relay_leases_locked(plane)[0],saved)
+                        self.assertEqual(f._rollback_publication_preparation(plane,"target",hold),value)
+                        self.assertTrue(f.port_web_legacy_fenced(plane,"target"))
+                        final_revision=True
+                        with self.assertRaisesRegex(ValueError,"durable native journal"):
+                            f._write_live_rollback_journal_confirmation(plane,hold,value,saved,journal=uncommitted)
+                        confirmed=f._write_live_rollback_journal_confirmation(plane,hold,value,saved,journal=journal2)
+                        self.assertEqual(confirmed["preparation"]["state"],"JOURNAL_CONFIRMED_LIVE")
+                        items=confirmed["committed_leases"]
+                        actual,ports=f._web_relay_leases_locked(plane)
+                        self.assertEqual(actual,items)
                         self.assertEqual(ports,{p for item in records.values() for p in f._web_relay_lease_ports(item)})
-                    broken=deepcopy(committed[b])
-                    authority=broken["rollback_publication_authority"]
-                    authority["lane"]["quarantined_wire_ports"].pop()
-                    seal(authority)
-                    self.plane.conn.execute("UPDATE system_meta SET value=? WHERE key=?",
-                        (json.dumps(broken),f._WEB_RELAY_LEASE_PREFIX+b))
-                    with self.assertRaisesRegex(ValueError,"effective lane changed"):
-                        f._web_relay_leases_locked(self.plane)
+                        self.assertEqual(dict(plane.conn.execute("SELECT * FROM published_services WHERE id='target'").fetchone()),next_pub)
+                        self.assertEqual(dict(plane.conn.execute("SELECT * FROM port_reservations WHERE public_port=25001").fetchone()),claim)
+                        broken=deepcopy(items[b])
+                        authority=broken["rollback_publication_authority"]
+                        authority["lane"]["quarantined_wire_ports"].pop()
+                        seal(authority)
+                        f._web_relay_store_lease(plane,broken)
+                        with self.assertRaisesRegex(ValueError,"effective lane changed"):
+                            f._web_relay_leases_locked(plane)
                 finally:
-                    self.plane._rollback_open_transaction()
+                    plane._rollback_open_transaction()
 
     def _exercise_port_rollback_reservation(self,rb,proof,real,mod,registry,ap,agent_root,owner_key,*,recover_epoch=False,commit_cold=False):
         """Actual SQLite and allocator mirror/live CAS, synthetic native proof."""

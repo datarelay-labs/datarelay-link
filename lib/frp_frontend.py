@@ -835,8 +835,15 @@ def _port_web_cutover(plane,publication_id):
 def port_web_legacy_fenced(plane,publication_id):
     """Sticky even after native lease loss; no implicit raw Port fallback."""
     record=_port_web_cutover(plane,publication_id)
-    return ((record is not None and record["state"]=="LEGACY_FENCED")
-            or publication_id in _port_finalization_records(plane))
+    if ((record is not None and record["state"]=="LEGACY_FENCED")
+            or publication_id in _port_finalization_records(plane)):
+        return True
+    if _read_port_web_operation(plane,_PORT_WEB_ROLLBACK_PUBLICATION_PREFIX,publication_id) is not None:
+        hold=_port_rollback_holds(plane).get(publication_id)
+        if hold is None:
+            raise ValueError("orphan rollback publication history")
+        return _rollback_publication_preparation(plane,publication_id,hold) is not None
+    return False
 
 
 def _legacy_port_registration_targets(plane):
@@ -879,7 +886,8 @@ def main_frps_registration_allowed(plane,content):
         if any(name in h["target"]["names"] for h in retired.values()):
             return False
         targets.extend(h["target"] for h in retired.values() if h["state"]!="RELEASED")
-        targets.extend({"names":[h["request"]["intent"]["candidate_proxy_name"]],
+        targets.extend({"names":sorted(set(h["request"]["review"]["retired_names"])|
+                {h["request"]["intent"]["candidate_proxy_name"]}),
             "port":h["request"]["intent"]["candidate_port"]} for h in _port_rollback_holds(plane).values())
         for target in targets:
             if (name in target["names"] or port==target["port"]
@@ -1625,7 +1633,7 @@ def _port_finalization_records(plane):
 
 
 # Installed payload capability for the existing verified-update/restore gates.
-PORT_TRANSITION_RESTORE_FLOOR = 12
+PORT_TRANSITION_RESTORE_FLOOR = 13
 
 
 def has_port_transition_state(conn):
@@ -4637,10 +4645,12 @@ def _rollback_publication_preparation(plane,sid,hold):
     value=_read_port_web_operation(plane,_PORT_WEB_ROLLBACK_PUBLICATION_PREFIX,sid)
     if value is None:
         return None
-    fields={"version","state","activation","publication_id","hold_digest","review",
-        "native_proof","cold_frontend","consent","digest"}
+    live=isinstance(value,dict) and value.get("state") in ("SQL_PREPARED_LIVE","JOURNAL_CONFIRMED_LIVE")
+    fields={"version","state","activation","publication_id","hold_digest","review","native_proof","consent","digest"}
+    fields|=({"native_intent","native_commit","predecessor_workers","history_archive","lane_receipts"}
+             if live else {"cold_frontend"})
     if (not isinstance(value,dict) or set(value)!=fields or type(value["version"]) is not int
-            or value["version"]!=1 or value["state"]!="SQL_COMMITTED_COLD"
+            or value["version"]!=1 or not live and value["state"]!="SQL_COMMITTED_COLD"
             or value["activation"]!="NOT_ACTIVE" or value["publication_id"]!=sid
             or hold is None or hold["state"]!="RESERVED" or value["hold_digest"]!=hold["digest"]
             or value["digest"]!=_web_ingress_digest({k:v for k,v in value.items() if k!="digest"})):
@@ -4650,26 +4660,56 @@ def _rollback_publication_preparation(plane,sid,hold):
     record=_port_rollback_generation(plane,sid,hold)
     effect=_rollback_effect(plane,sid,hold)
     adoption=_rollback_adoption(plane,sid,hold,effect)
-    if (intent["phase"]!="RELEASED" or review["mode"]!="COLD"
+    if (review["mode"]!=("LIVE" if live else "COLD")
+            or not live and intent["phase"]!="RELEASED"
             or review["publication_id"]!=sid or review["hold_digest"]!=hold["digest"]
             or record is None or effect is None or adoption is None or adoption["receipt"] is None
             or review["effect_digest"]!=effect["digest"] or review["stage_digest"]!=record["stage"]["digest"]
             or review["child_identity"]!=adoption["lease"]["child_identity"]
             or review["native_identity"]!=adoption["lease"]["native_identity"]
-            or value["consent"]!=assert_rollback_publication_consents(review,{})):
+            or value["consent"]!=assert_rollback_publication_consents(review,
+                value["native_intent"]["consents"] if live else {})):
         raise ValueError("rollback publication preparation identity changed")
-    _validate_rollback_cold_frontend_receipt(value["cold_frontend"])
     _validate_rollback_adopted_native_proof(value["native_proof"],record,effect,adoption,
         public_key=None,fresh=False)
-    if value["cold_frontend"]["boot_id"]!=value["native_proof"]["boot_id"]:
-        raise ValueError("rollback publication native boot changed")
+    if live:
+        native=value["native_intent"]
+        _validate_rollback_publication_native_intent(native,review,native["consents"])
+        _validate_rollback_adopted_native_proof(native["native_proof"],record,effect,adoption,
+            public_key=None,fresh=False)
+        commit=_validate_web_relay_commit_receipt(value["native_commit"],native["digest"])
+        workers=_validate_web_relay_commit_receipt(value["predecessor_workers"],native["digest"])
+        if (commit["boot_id"]!=value["native_proof"]["boot_id"] or workers["boot_id"]!=commit["boot_id"]
+                or {tuple(w) for w in workers["workers"]}&{tuple(w) for w in commit["workers"]}
+                or not isinstance(value["lane_receipts"],dict) or set(value["lane_receipts"])!=set(review["cohort"])
+                or any(not isinstance(d,str) or not re.fullmatch(r"[0-9a-f]{64}",d)
+                       for d in value["lane_receipts"].values())):
+            raise ValueError("rollback publication live journal or cohort identity changed")
+    else:
+        _validate_rollback_cold_frontend_receipt(value["cold_frontend"])
+        if value["cold_frontend"]["boot_id"]!=value["native_proof"]["boot_id"]:
+            raise ValueError("rollback publication native boot changed")
     candidate=record["stage"]["candidate"]["publication"]
     if any(review["successor_publication"].get(k)!=v for k,v in candidate.items()):
         raise ValueError("rollback publication prepared projection changed")
-    old=_port_finalization_records(plane).get(sid)
-    if (old is None or old["state"]!="RELEASED" or old["digest"]!=intent["release_digest"]
-            or review["historical_records"]!={_PORT_FINALIZATION_HOLD_PREFIX:old["digest"]}):
-        raise ValueError("rollback publication retirement history changed")
+    if intent["phase"]=="RELEASED":
+        old=_port_finalization_records(plane).get(sid)
+        if (old is None or old["state"]!="RELEASED" or old["digest"]!=intent["release_digest"]
+                or review["historical_records"]!={_PORT_FINALIZATION_HOLD_PREFIX:old["digest"]}
+                or live and value["history_archive"]!={}):
+            raise ValueError("rollback publication retirement history changed")
+    else:
+        archive=value["history_archive"]
+        prefixes=(_PORT_WEB_MIGRATION_PREFIX,_PORT_WEB_CUTOVER_PREFIX,
+                  _PORT_WEB_RETIRE_PREFIX,_PORT_WEB_EXECUTION_PREFIX)
+        if (not live or not isinstance(archive,dict) or set(archive)!=set(prefixes)
+                or {k:_web_ingress_digest(v) for k,v in archive.items()}!=review["historical_records"]
+                or any(_read_port_web_operation(plane,k,sid) is not None for k in prefixes)
+                or {"preparation_digest":archive[_PORT_WEB_MIGRATION_PREFIX]["digest"],
+                    "cutover_digest":archive[_PORT_WEB_CUTOVER_PREFIX]["digest"],
+                    "execution_digest":_web_ingress_digest(archive[_PORT_WEB_EXECUTION_PREFIX])}
+                   !=hold["request"]["review"]["history"]):
+            raise ValueError("rollback publication immutable fenced history changed")
     return value
 
 
@@ -4681,7 +4721,8 @@ def _assert_committed_cold_publication_sqlite(plane,hold,prepared,epoch):
     meta=plane.conn.execute("SELECT * FROM remote_service_meta WHERE service_id=?",(sid,)).fetchone()
     claim=plane.conn.execute("SELECT * FROM port_reservations WHERE public_port=?",
         (hold["claim"]["public_port"],)).fetchone()
-    if (not plane.conn.in_transaction or not isinstance(epoch,str) or not epoch
+    if (prepared.get("state")!="SQL_COMMITTED_COLD" or not plane.conn.in_transaction
+            or not isinstance(epoch,str) or not epoch
             or actual_epoch is None or actual_epoch[0]!=epoch
             or _port_rollback_holds(plane).get(sid)!=hold
             or _rollback_publication_preparation(plane,sid,hold)!=prepared
@@ -4758,6 +4799,137 @@ def _write_cold_rollback_publication(plane,hold,cfg,state,review,proof,cold_fron
         raise ValueError("rollback cold publication successor differs from review")
     return {"entity":{"type":"published-service","id":sid},"operation":"prepare-cold-rollback-publication",
         "state":value["state"],"activation":"NOT_ACTIVE","preparation":value}
+
+
+def _store_live_rollback_publication(plane,sid,value,*,previous=None):
+    """CAS one shared receipt; the caller owns the same SQLite transaction."""
+    encoded=json.dumps(value,sort_keys=True,separators=(",",":"))
+    key=_PORT_WEB_ROLLBACK_PUBLICATION_PREFIX+sid
+    if previous is None:
+        plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?)",(key,encoded))
+    elif plane.conn.execute("UPDATE system_meta SET value=? WHERE key=? AND value=?",
+            (encoded,key,json.dumps(previous,sort_keys=True,separators=(",",":")))).rowcount!=1:
+        raise ValueError("rollback publication shared receipt changed")
+
+
+def _write_live_rollback_publication(plane,hold,cfg,state,review,consents,*,native_intent,native_commit,
+                                     native_proof,native_journal):
+    """Atomic disabled Port successor + complete PREPARED Web cohort.
+
+    Called only by the selected installed native owner after independent
+    ACTIVE proof. The compensation child still has no data admission.
+    """
+    if not plane.conn.in_transaction:
+        raise ValueError("rollback live publication requires owned SQLite transaction")
+    sid=hold["request"]["intent"]["publication_id"]
+    intent=hold["request"]["intent"]
+    if (_port_rollback_holds(plane).get(sid)!=hold or review["mode"]!="LIVE"
+            or _rollback_publication_preparation(plane,sid,hold) is not None
+            or _review_rollback_publication_locked(plane,hold,cfg,state)!=review):
+        raise ValueError("rollback live publication selected review changed")
+    record=_port_rollback_generation(plane,sid,hold)
+    effect=_rollback_effect(plane,sid,hold)
+    adoption=_rollback_adoption(plane,sid,hold,effect)
+    key=state["clients"][intent["owner_id"]]["mgmt_pubkey"]
+    _validate_rollback_adopted_native_proof(native_proof,record,effect,adoption,public_key=key)
+    _validate_rollback_adopted_native_proof(native_intent["native_proof"],record,effect,adoption,
+        public_key=key,fresh=False)
+    if (native_journal.get("resource_phase")!="ACTIVE"
+            or "rollback_publication_commit" in native_journal
+            or native_journal.get("rollback_publication_transition")!=native_intent):
+        raise ValueError("rollback live publication requires uncommitted exact ACTIVE journal")
+    records,_=_web_relay_leases_locked(plane)
+    prepared=prepare_rollback_publication_lease_authorities(review,consents,records,
+        native_intent=native_intent,native_commit=native_commit)
+    # Validate the exact native/worker receipt shape without treating it
+    # as a durable commit. Confirmation reads the real committed journal.
+    confirm_rollback_publication_lease_authorities(review,consents,prepared,
+        native_intent=native_intent,native_commit=native_commit,
+        journal={**native_journal,"rollback_publication_commit":native_commit})
+    worker=native_journal["worker_predecessor"]
+    predecessor_workers={"schema_version":1,"intent_digest":native_intent["digest"],
+        "boot_id":worker["boot_id"],"workers":worker["workers"]}
+    archive={}
+    if intent["phase"]=="LEGACY_FENCED":
+        for prefix in (_PORT_WEB_MIGRATION_PREFIX,_PORT_WEB_CUTOVER_PREFIX,
+                       _PORT_WEB_RETIRE_PREFIX,_PORT_WEB_EXECUTION_PREFIX):
+            value=_read_port_web_operation(plane,prefix,sid)
+            if value is None or _web_ingress_digest(value)!=review["historical_records"].get(prefix):
+                raise ValueError("rollback live publication fenced history changed")
+            archive[prefix]=value
+            if plane.conn.execute("DELETE FROM system_meta WHERE key=?",(prefix+sid,)).rowcount!=1:
+                raise ValueError("rollback live publication history CAS changed")
+    pub=review["successor_publication"];meta=review["successor_metadata"]
+    prior=plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone()
+    prior_meta=plane.conn.execute("SELECT * FROM remote_service_meta WHERE service_id=?",(sid,)).fetchone()
+    if (prior is None or prior_meta is None or _web_ingress_digest(dict(prior))!=review["prior_publication_digest"]
+            or _web_ingress_digest(dict(prior_meta))!=review["prior_metadata_digest"]):
+        raise ValueError("rollback live publication predecessor changed")
+    if plane.conn.execute("UPDATE published_services SET service_type=?,publication_mode='port',"
+            "public_port=?,public_hostname=NULL,publication_intent_json=NULL,enabled=0,row_version=? "
+            "WHERE id=? AND client_id=? AND name=? AND row_version=? AND released=0",
+            (pub["service_type"],pub["public_port"],pub["row_version"],sid,pub["client_id"],
+             pub["name"],pub["row_version"]-1)).rowcount!=1:
+        raise ValueError("rollback live publication CAS changed")
+    if plane.conn.execute("UPDATE remote_service_meta SET status=?,pending_allocation=?,runtime_verified=?,reason=? "
+            "WHERE service_id=? AND delete_pending=0",
+            (meta["status"],meta["pending_allocation"],meta["runtime_verified"],meta["reason"],sid)).rowcount!=1:
+        raise ValueError("rollback live publication metadata CAS changed")
+    value={"version":1,"state":"SQL_PREPARED_LIVE","activation":"NOT_ACTIVE","publication_id":sid,
+        "hold_digest":hold["digest"],"review":review,"native_proof":native_proof,
+        "consent":assert_rollback_publication_consents(review,consents),"native_intent":native_intent,
+        "native_commit":native_commit,"predecessor_workers":predecessor_workers,"history_archive":archive,
+        "lane_receipts":{lid:l["rollback_publication_authority"]["digest"] for lid,l in prepared.items()}}
+    value["digest"]=_web_ingress_digest(value)
+    _store_live_rollback_publication(plane,sid,value)
+    for lease in prepared.values():
+        _web_relay_store_lease(plane,lease)
+    _assert_live_rollback_publication_sqlite(plane,hold,value,prepared,predict_revision=True)
+    return {"entity":{"type":"published-service","id":sid},"operation":"prepare-live-rollback-publication",
+        "state":value["state"],"activation":"NOT_ACTIVE","preparation":value,"prepared_leases":prepared}
+
+
+def _assert_live_rollback_publication_sqlite(plane,hold,value,leases,*,predict_revision=False):
+    sid=value["publication_id"];review=value["review"]
+    pub=plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone()
+    meta=plane.conn.execute("SELECT * FROM remote_service_meta WHERE service_id=?",(sid,)).fetchone()
+    claim=plane.conn.execute("SELECT * FROM port_reservations WHERE public_port=?",
+                            (hold["claim"]["public_port"],)).fetchone()
+    if (not plane.conn.in_transaction or _port_rollback_holds(plane).get(sid)!=hold
+            or _rollback_publication_preparation(plane,sid,hold)!=value
+            or pub is None or dict(pub)!=review["successor_publication"]
+            or meta is None or dict(meta)!=review["successor_metadata"]
+            or claim is None or dict(claim)!=hold["claim"]
+            or _web_relay_leases_locked(plane)[0]!=leases):
+        raise ValueError("rollback live publication durable authority changed")
+    actual=plan_pending_web_ingress(plane)
+    if predict_revision:
+        actual["revision"]+=1
+        actual["digest"]=_web_ingress_digest({k:v for k,v in actual.items() if k!="digest"})
+    if actual!=review["successor_plan"]:
+        raise ValueError("rollback live publication successor differs from review")
+
+
+def _write_live_rollback_journal_confirmation(plane,hold,value,prepared,*,journal):
+    """Distinct transaction: only exact durable native receipt can commit lanes."""
+    if value["state"]!="SQL_PREPARED_LIVE":
+        raise ValueError("rollback live publication is not prepared")
+    _assert_live_rollback_publication_sqlite(plane,hold,value,prepared)
+    native=value["native_intent"]
+    committed=confirm_rollback_publication_lease_authorities(value["review"],native["consents"],prepared,
+        native_intent=native,native_commit=value["native_commit"],journal=journal)
+    if value["predecessor_workers"]!={"schema_version":1,"intent_digest":native["digest"],
+            "boot_id":journal["worker_predecessor"]["boot_id"],"workers":journal["worker_predecessor"]["workers"]}:
+        raise ValueError("rollback live publication predecessor cohort changed")
+    confirmed={**value,"state":"JOURNAL_CONFIRMED_LIVE",
+        "lane_receipts":{lid:l["rollback_publication_authority"]["digest"] for lid,l in committed.items()}}
+    confirmed["digest"]=_web_ingress_digest({k:v for k,v in confirmed.items() if k!="digest"})
+    _store_live_rollback_publication(plane,value["publication_id"],confirmed,previous=value)
+    for lease in committed.values():
+        _web_relay_store_lease(plane,lease)
+    _assert_live_rollback_publication_sqlite(plane,hold,confirmed,committed)
+    return {"entity":{"type":"published-service","id":value["publication_id"]},
+        "operation":"confirm-live-rollback-publication","preparation":confirmed,"committed_leases":committed}
 
 
 def _rollback_effect_predecessor(plane,hold,state):
@@ -8759,6 +8931,28 @@ def _web_relay_leases_locked(plane):
         owners.setdefault(owner,[]).append(lease)
         used.update(ports)
         records[lease['lease_id']]=lease
+    authorities={lid:l["rollback_publication_authority"] for lid,l in records.items()
+                 if "rollback_publication_authority" in l}
+    if authorities or plane.conn.execute("SELECT 1 FROM system_meta WHERE key GLOB ? LIMIT 1",
+            (_PORT_WEB_ROLLBACK_PUBLICATION_PREFIX+"*",)).fetchone():
+        retained={}
+        for sid,hold in _port_rollback_holds(plane).items():
+            publication=_rollback_publication_preparation(plane,sid,hold)
+            if publication is not None and publication["state"] in ("SQL_PREPARED_LIVE","JOURNAL_CONFIRMED_LIVE"):
+                retained[sid]=publication
+        for lid,authority in authorities.items():
+            publication=retained.get(authority["publication_id"])
+            if (publication is None or publication["lane_receipts"].get(lid)!=authority["digest"]
+                    or publication["native_intent"]["digest"]!=authority["native_intent_digest"]
+                    or publication["native_commit"]!=authority["native_commit"]
+                    or authority["state"]!=("PREPARED" if publication["state"]=="SQL_PREPARED_LIVE" else "COMMITTED")):
+                raise ValueError("rollback publication lane lacks exact shared durable receipt")
+        for sid,publication in retained.items():
+            lids=set(publication["lane_receipts"])
+            if (publication["state"]=="SQL_PREPARED_LIVE" and not lids<=set(records)
+                    or any(lid not in authorities or authorities[lid]["publication_id"]!=sid
+                           for lid in lids&set(records))):
+                raise ValueError("rollback publication shared durable cohort incomplete")
     for owner,owned in owners.items():
         candidates=[r for r in owned if 'replacement' in r and 'promotion_anchor' not in r]
         if any(r['replacement']['predecessor_lease_id'] in records for r in owned
@@ -9782,6 +9976,50 @@ def assert_web_certificate_successor_consents(current,consents):
     return result
 
 
+def assert_rollback_publication_data_current(plane,review,consents):
+    """Recheck detached data under the existing lifecycle ownership."""
+    from frp_server_config import load_config
+    assert_rollback_publication_consents(review,consents)
+    cfg_path=Path(plane.root or "/")/"etc/drlink/config.json"
+    cfg=load_config(cfg_path)
+    registry=_port_web_migration_registry(plane,cfg)
+    state=_read_port_web_migration_registry(registry)
+    own=not plane.conn.in_transaction
+    if own:
+        plane.conn.execute("BEGIN IMMEDIATE")
+    try:
+        hold=_port_rollback_holds(plane).get(review["publication_id"])
+        if (hold is None or _review_rollback_publication_locked(plane,hold,cfg,state)!=review
+                or load_config(cfg_path)!=cfg or _read_port_web_migration_registry(registry)!=state):
+            raise ValueError("rollback publication detached data authority changed")
+    finally:
+        if own:
+            plane._rollback_open_transaction()
+    return review
+
+
+def project_rollback_publication_legacy_sni(review,observed):
+    rollback_publication_candidate(review)
+    before=review["prior_plan"]["topology"]["existing_frontend"]["legacy_sni"]
+    after=review["successor_plan"]["topology"]["existing_frontend"]["legacy_sni"]
+    if (observed!=before or set(after)-set(before) or len(set(before)-set(after))>1
+            or any(before[k]!=v for k,v in after.items())):
+        raise ValueError("rollback publication detached legacy SNI changed")
+    return dict(after)
+
+
+def observe_rollback_publication_child(plane,review):
+    sid=review["publication_id"]
+    hold=_port_rollback_holds(plane).get(sid)
+    if hold is None:
+        raise ValueError("rollback publication hold unavailable")
+    record=_port_rollback_generation(plane,sid,hold)
+    adoption=_rollback_adoption(plane,sid,hold)
+    if record is None or adoption is None or adoption["receipt"] is None:
+        raise ValueError("rollback publication adopted child unavailable")
+    return observe_port_rollback_candidate_registration(plane,sid,record["grant"]["digest"],adoption=adoption)
+
+
 class NativePortFinalizationTransition:
     """Dedicated installed native owner; never an HTTP or CLI release grant.
 
@@ -9975,6 +10213,204 @@ class NativePortFinalizationTransition:
         self.hold=result["hold"]
         self.committed_leases=result["committed_leases"]
         self.resources.port_finalization_commit=self.commit_receipt
+        return True
+
+
+class NativeRollbackPublicationTransition:
+    """Dedicated installed native owner; never an HTTP or CLI release grant.
+
+    Native ACTIVE proof precedes the atomic canonical SQLite conversion and
+    PREPARED cohort. The original registry and numeric quarantine survive
+    both commits; release/recovery is a separate independently proven phase.
+    """
+    def __init__(self,plane,allocator,*,generation,resources,predecessor,review,consents,
+                 staged_intent,leases,control_reviews,serving_anchors=None):
+        import drlink_mcp_tls as tls
+        from copy import deepcopy
+        if (type(generation) is not tls.NativeInstalledRelayFrontendGeneration
+                or generation.base!=Path("/") or Path(plane.root or "/").resolve()!=generation.base
+                or type(resources) is not NativeWebIngressResources
+                or type(predecessor) is not NativeWebIngressResources
+                or resources.root!=generation.base or predecessor.root!=generation.base
+                or resources.installed_generation is not generation
+                or predecessor.installed_generation is not generation
+                or resources.peer is None or resources.peer.generation is not generation
+                or resources.transferred or not predecessor.transferred
+                or resources.predecessor_digest!=predecessor.record_digest
+                or review["mode"]!="LIVE"
+                or any(lane["action"]!="RETAIN" for lane in review["lanes"].values())
+                or resources.rollback_publication_review!=review
+                or resources.rollback_publication_consents!=consents
+                or predecessor.plan!=review["prior_plan"] or resources.plan!=review["successor_plan"]
+                or predecessor.bindings!=review["prior_bindings"]
+                or resources.bindings!=review["successor_bindings"]):
+            raise ValueError("rollback publication requires exact installed native resource owners")
+        tls._installed_control_transaction_owner(generation.base,generation.reload_exact,generation.verify_exact)
+        self.plane=plane
+        self.allocator=allocator
+        self.generation=generation
+        self.resources=resources
+        self.predecessor=predecessor
+        self.review,self.consents,self.staged_intent=deepcopy((review,consents,staged_intent))
+        self.leases,self.control_reviews,self.serving_anchors=deepcopy((leases,control_reviews,serving_anchors))
+        self.intent=None
+        self.hold=None
+        self.preparation=None
+        self.registry_state=None
+        self.prepared_leases=None
+        self.committed_leases=None
+        self.commit_receipt=None
+        self.assert_current()
+
+    def _assert_current_locked(self,state):
+        import drlink_mgmt_sync as mgmt
+        plane=self.plane
+        if not plane.conn.in_transaction:
+            raise ValueError("rollback publication requires an owned data snapshot")
+        assert_rollback_publication_data_current(plane,self.review,self.consents)
+        records,_=_web_relay_leases_locked(plane)
+        if (records!={l["lease_id"]:l for l in self.leases}
+                or len(records)!=len(self.leases)
+                or sorted(self.control_reviews,key=lambda r:r["lease_id"])!=sorted(
+                    [l["material_receipt"]["control_review"] for l in records.values()],
+                    key=lambda r:r["lease_id"])):
+            raise ValueError("rollback publication serving cohort changed")
+        for lease in records.values():
+            owner=lease["scope"]["owner_id"]
+            auth=mgmt.MgmtAuthContext(owner,state["clients"][owner],"",0,allocator=self.allocator)
+            _review_current_web_relay_scope_locked(plane,auth,lease,state)
+        self.resources.assert_record_current()
+
+    def assert_current(self):
+        if self.plane.conn.in_transaction:
+            raise ValueError("rollback publication requires independent data review")
+        with self.allocator.registry_lock():
+            state=self.allocator.load_registry()
+            self.plane.conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._assert_current_locked(state)
+            finally:
+                self.plane._rollback_open_transaction()
+        return True
+
+    def build_intent(self,before,after,snapshot,controls,anchors):
+        import drlink_mcp_tls as tls
+        if (self.intent is not None or controls!=self.control_reviews or anchors!=self.serving_anchors
+                or snapshot["digest"]!=self.resources.record_digest):
+            raise ValueError("rollback publication native intent owner changed")
+        self.assert_current()
+        predecessor=tls._read_web_resource_record(self.generation.base,self.predecessor.transaction_id)
+        staged=self.staged_intent
+        _validate_rollback_publication_native_intent(staged,self.review,self.consents,
+            predecessor=predecessor,snapshot=snapshot)
+        if (staged["before"]!=before or staged["after"]!=after
+                or staged["control_reviews"]!=controls or staged["serving_anchors"]!=anchors):
+            raise ValueError("rollback publication staged native intent changed")
+        self.intent=build_rollback_publication_native_intent(self.review,self.consents,
+            before=before,after=after,predecessor=predecessor,snapshot=snapshot,
+            native_proof=observe_rollback_publication_child(self.plane,self.review),
+            control_reviews=controls,serving_anchors=anchors)
+        return self.intent
+
+    def _native_proof(self,*,confirmed):
+        import drlink_mcp_tls as tls
+        generation=self.generation
+        resources=self.resources
+        record=tls._read_private_relay_frontend_journal(generation.base)
+        workers=frozenset(generation._admission_workers())
+        if (record is None or record.get("resource_phase")!="ACTIVE"
+                or record.get("rollback_publication_transition")!=self.intent
+                or (record.get("rollback_publication_commit")!=self.commit_receipt if confirmed
+                    else "rollback_publication_commit" in record)
+                or record["resource_record"]["digest"]!=resources.record_digest
+                or record["candidate_sha256"]!=resources.candidate_sha256
+                or generation.path.read_bytes()!=record["candidate"]
+                or not workers or generation.reload_pending
+                or generation.verified_generation!=(resources.candidate_sha256,workers)
+                or generation.verified_web_review!=record["current_web_review"]
+                or generation.verified_web_peer is not resources.peer
+                or not generation._master_current() or not resources.peer.current()
+                or not generation._source_boundary_current(workers,tls._expected_relay_generation(
+                    record["candidate"],self.control_reviews,record["current_web_review"]))
+                or {tuple(w) for w in record["worker_predecessor"]["workers"]}&workers):
+            raise ValueError("rollback publication exact native ACTIVE proof unavailable")
+        resources.assert_record_current()
+        tls._require_installed_web_transaction(generation,record,record["resource_record"],stage=resources)
+        receipt={"schema_version":1,"intent_digest":self.intent["digest"],
+            "boot_id":tls._native_boot_id(),"workers":[list(w) for w in sorted(workers)]}
+        _validate_web_relay_commit_receipt(receipt,self.intent["digest"])
+        if receipt["boot_id"]!=self.intent["native_proof"]["boot_id"] or confirmed and receipt!=self.commit_receipt:
+            raise ValueError("rollback publication native worker cohort changed")
+        return record,receipt
+
+    def commit(self):
+        if self.plane.conn.in_transaction or self.intent is None or self.commit_receipt is not None:
+            raise ValueError("rollback publication commit ownership unavailable")
+        observed,commit=self._native_proof(confirmed=False)
+        plane=self.plane
+        with self.allocator.registry_lock():
+            state=self.allocator.load_registry()
+            from frp_server_config import load_config
+            cfg=load_config(Path(plane.root or "/")/"etc/drlink/config.json")
+            proof=observe_rollback_publication_child(plane,self.review)
+            hold=_port_rollback_holds(plane).get(self.review["publication_id"])
+            def writer():
+                self._assert_current_locked(state)
+                if self._native_proof(confirmed=False)!=(observed,commit):
+                    raise ValueError("rollback publication native proof changed before SQLite preparation")
+                result=_write_live_rollback_publication(plane,hold,cfg,state,self.review,self.consents,
+                    native_intent=self.intent,native_commit=commit,native_proof=proof,native_journal=observed)
+                if self._native_proof(confirmed=False)!=(observed,commit):
+                    raise ValueError("rollback publication native proof changed during SQLite preparation")
+                return result
+            result=plane._mutate("prepare rollback publication",
+                "Convert exact publication and retain complete prepared lease cohort and numeric quarantine",writer)
+            if (plane.current_revision()!=self.review["successor_plan"]["revision"]
+                    or plan_pending_web_ingress(plane)!=self.review["successor_plan"]
+                    or _port_rollback_holds(plane).get(self.review["publication_id"])!=hold
+                    or _web_relay_leases_locked(plane)[0]!=result["prepared_leases"]
+                    or self.allocator.load_registry()!=state):
+                raise ValueError("rollback publication SQLite preparation readback changed")
+        self.hold=hold
+        self.preparation=result["preparation"]
+        self.registry_state=state
+        self.prepared_leases=result["prepared_leases"]
+        self.commit_receipt=commit
+        return commit
+
+    def confirm_journal_commit(self):
+        import drlink_mgmt_sync as mgmt
+        plane=self.plane
+        if (plane.conn.in_transaction or self.commit_receipt is None or self.prepared_leases is None
+                or self.hold is None or self.committed_leases is not None):
+            raise ValueError("rollback publication journal confirmation ownership unavailable")
+        observed=self._native_proof(confirmed=True)
+        with self.allocator.registry_lock():
+            state=self.allocator.load_registry()
+            if state!=self.registry_state:
+                raise ValueError("rollback publication registry changed before confirmation")
+            def writer():
+                if self._native_proof(confirmed=True)!=observed:
+                    raise ValueError("rollback publication durable journal proof changed")
+                result=_write_live_rollback_journal_confirmation(plane,self.hold,self.preparation,
+                    self.prepared_leases,journal=observed[0])
+                for lease in result["committed_leases"].values():
+                    owner=lease["scope"]["owner_id"]
+                    auth=mgmt.MgmtAuthContext(owner,state["clients"][owner],"",0,allocator=self.allocator)
+                    _review_current_web_relay_scope_locked(plane,auth,lease,state)
+                if self._native_proof(confirmed=True)!=observed:
+                    raise ValueError("rollback publication durable journal proof changed during confirmation")
+                return result
+            result=plane.operate("confirm rollback publication journal",
+                "Commit exact effective lease cohort; numeric Port remains quarantined",writer)
+            if (_web_relay_leases_locked(plane)[0]!=result["committed_leases"]
+                    or _port_rollback_holds(plane).get(self.review["publication_id"])!=self.hold
+                    or self._native_proof(confirmed=True)!=observed
+                    or self.allocator.load_registry()!=state):
+                raise ValueError("rollback publication journal confirmation readback changed")
+        self.preparation=result["preparation"]
+        self.committed_leases=result["committed_leases"]
+        self.resources.rollback_publication_commit=self.commit_receipt
         return True
 
 
@@ -11765,7 +12201,8 @@ class NativeWebIngressResources:
     The pre-existing dedicated worker account/directory is never modified.
     """
     def __init__(self,plane,plan,*,workspace,relay_bindings,directory,worker_uid,http_port,prior_sha256,ipv6=False,destinations=None,installed_generation=None,predecessor=None,certificate_successor=None,certificate_lease_set_digest=None,
-                 port_finalization_review=None,port_finalization_consents=None):
+                 port_finalization_review=None,port_finalization_consents=None,
+                 rollback_publication_review=None,rollback_publication_consents=None):
         import secrets
         import drlink_mcp_tls as tls
         from copy import deepcopy
@@ -11818,7 +12255,19 @@ class NativeWebIngressResources:
         if len(selected)>256 or any(r.get('origin_tls_name') and r.get('origin_trust')!='SERVER_MANAGED'
                                     for r in selected):
             raise ValueError('native web resource scope unavailable')
-        if port_finalization_review is not None:
+        if rollback_publication_review is not None:
+            review=rollback_publication_review
+            if (certificate_successor is not None or certificate_lease_set_digest is not None
+                    or port_finalization_review is not None or port_finalization_consents is not None
+                    or predecessor is None or not public_http or review["mode"]!="LIVE"
+                    or any(lane["action"]!="RETAIN" for lane in review["lanes"].values())
+                    or predecessor.plan!=review["prior_plan"] or predecessor.bindings!=review["prior_bindings"]
+                    or plan!=review["successor_plan"] or relay_bindings!=review["successor_bindings"]):
+                raise ValueError("rollback publication requires exact retained-lane predecessor")
+            assert_rollback_publication_data_current(plane,review,rollback_publication_consents)
+        elif rollback_publication_consents is not None:
+            raise ValueError("rollback publication consent without review")
+        elif port_finalization_review is not None:
             if (certificate_successor is not None or certificate_lease_set_digest is not None
                     or predecessor is None or not public_http
                     or predecessor.plan!=port_finalization_review["prior_plan"]
@@ -11843,6 +12292,8 @@ class NativeWebIngressResources:
             raise ValueError('certificate generation requires complete serving lease review')
         self.certificate_successor=deepcopy(certificate_successor)
         self.certificate_lease_set_digest=certificate_lease_set_digest
+        self.rollback_publication_review=deepcopy(rollback_publication_review)
+        self.rollback_publication_consents=deepcopy(rollback_publication_consents)
         self.port_finalization_review=deepcopy(port_finalization_review)
         self.port_finalization_consents=deepcopy(port_finalization_consents)
         self.root=root
@@ -11918,6 +12369,8 @@ class NativeWebIngressResources:
                 'lease_set_digest':self.certificate_lease_set_digest}
         if getattr(self,"port_finalization_review",None) is not None:
             result["port_finalization_successor"]=port_finalization_candidate(self.port_finalization_review)
+        if getattr(self,"rollback_publication_review",None) is not None:
+            result["rollback_publication_successor"]=rollback_publication_candidate(self.rollback_publication_review)
         return result
 
     def _persist(self):
@@ -11981,7 +12434,8 @@ class NativeWebIngressResources:
                 os.fsync(stream.fileno())
             self._complete_creation(self.material_dir)
             return str(path)
-        if self.certificate_successor is not None or getattr(self,"port_finalization_review",None) is not None:
+        if (self.certificate_successor is not None or getattr(self,"port_finalization_review",None) is not None
+                or getattr(self,"rollback_publication_review",None) is not None):
             self._assert_plan_current(plane)
         self.cert_files,self.trust_files,_=_materialize_web_ingress_material(
             plane,self.plan,root=self.root,write=write,certificate_successor=self.certificate_successor)
@@ -12013,6 +12467,19 @@ class NativeWebIngressResources:
         self._assert_plan_current(plane)
 
     def _assert_plan_current(self,plane):
+        if getattr(self,"rollback_publication_review",None) is not None:
+            if getattr(self,"rollback_publication_commit",None) is not None:
+                import drlink_mcp_tls as tls
+                record=tls._read_private_relay_frontend_journal(self.root)
+                if (record is None or record.get("resource_phase")!="ACTIVE"
+                        or record.get("rollback_publication_commit")!=self.rollback_publication_commit
+                        or record["resource_record"]["digest"]!=self.record_digest):
+                    raise ValueError("rollback publication committed resource changed")
+                assert_pending_web_ingress_plan_current(plane,self.plan)
+            else:
+                assert_rollback_publication_data_current(plane,self.rollback_publication_review,
+                    self.rollback_publication_consents)
+            return
         if getattr(self,"port_finalization_review",None) is not None:
             if getattr(self,"port_finalization_commit",None) is not None:
                 import drlink_mcp_tls as tls
@@ -12120,6 +12587,9 @@ class NativeWebIngressResources:
         if (getattr(self,'port_finalization_review',None) is not None
                 and getattr(self,'port_finalization_commit',None) is None):
             raise ValueError('detached Port finalization cannot transfer before authority commit')
+        if (getattr(self,"rollback_publication_review",None) is not None
+                and getattr(self,"rollback_publication_commit",None) is None):
+            raise ValueError("detached rollback publication cannot transfer before authority commit")
         self.assert_record_current()
         if self.transferred or self.candidate_sha256!=peer.digest or peer is not self.peer or not peer.current():
             raise ValueError('web resource handoff lacks verified generation')
@@ -12134,6 +12604,7 @@ class NativeWebIngressResources:
                 or record['current_web_review']!=peer.generation.verified_web_review
                 or record.get('certificate_commit')!=getattr(self,'certificate_commit',None)
                 or record.get('port_finalization_commit')!=getattr(self,'port_finalization_commit',None)
+                or record.get('rollback_publication_commit')!=getattr(self,'rollback_publication_commit',None)
                 or record['candidate']!=peer.generation.path.read_bytes()):
             raise ValueError('web resource handoff lacks committed active generation')
         self.transferred=True

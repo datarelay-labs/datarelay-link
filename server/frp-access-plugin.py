@@ -3375,9 +3375,28 @@ class SharedRelayFrontendOwner:
             return self._stage_web_ingress(http_port=resources.http_port,ipv6_source=None,
                 destinations=resources.destinations,successor=True,port_finalization=(review,consents))
 
+    def stage_rollback_publication_successor(self):
+        """Explicit detached reverse candidate; not automatic installed dispatch."""
+        from copy import deepcopy
+        import frp_frontend as frontend
+        with self.supervisor._lock:
+            review=self._current_rollback_publication_consent_review()
+            retained=getattr(self,"_rollback_publication_consents",None)
+            if (review is None or retained is None or review["mode"]!="LIVE"
+                    or any(lane["action"]!="RETAIN" for lane in review["lanes"].values())):
+                raise ValueError("rollback publication requires exact retained-lane consent")
+            consents=deepcopy(retained["consents"])
+            frontend.assert_rollback_publication_consents(review,consents)
+            resources=self._web_stage["resources"]
+            if resources.ipv6:
+                raise ValueError("rollback publication requires active IPv4 generation")
+            return self._stage_web_ingress(http_port=resources.http_port,ipv6_source=None,
+                destinations=resources.destinations,successor=True,
+                rollback_publication=(review,consents))
+
     def _stage_web_ingress(self,*,http_port,ipv6_source,destinations,successor,preparation_lease_id=None,
                            promotion_pair=None,cancelled_preparation=None,committed_removal=None,
-                           certificate_identity=None,port_finalization=None):
+                           certificate_identity=None,port_finalization=None,rollback_publication=None):
         import hashlib
         import pwd
         import drlink_mcp_tls as tls
@@ -3389,7 +3408,7 @@ class SharedRelayFrontendOwner:
             scheduler=getattr(self.supervisor,"_ingress",None)
             if self.generation.base==Path("/"):
                 if (frontend._port_finalization_holds(self.supervisor._plane)
-                        or port_finalization is None and self._port_finalization_blocks_successor()):
+                        or port_finalization is None and rollback_publication is None and self._port_finalization_blocks_successor()):
                     raise ValueError("Port finalization quarantine must resolve before another Web stage")
             if (self.blocked or active is not None and (
                         active.get("cancelled_preparation_id") is not None
@@ -3585,6 +3604,23 @@ class SharedRelayFrontendOwner:
                 plan=review["successor_plan"]
                 bindings=review["successor_bindings"]
                 resource_options.update(port_finalization_review=review,port_finalization_consents=consents)
+            if rollback_publication is not None:
+                review,consents=rollback_publication
+                retained=getattr(self,"_rollback_publication_consents",None)
+                if (not installed or predecessor is None or not successor
+                        or any(v is not None for v in (promotion_pair,preparation_lease_id,
+                            cancelled_preparation,committed_removal,certificate_identity,port_finalization))
+                        or self._published_preparation_id() is not None or reviews!=self.reviews
+                        or retained is None or retained["selection"]["review_digest"]!=review["digest"]
+                        or retained["consents"]!=consents
+                        or review["mode"]!="LIVE"
+                        or any(lane["action"]!="RETAIN" for lane in review["lanes"].values())
+                        or plan!=review["prior_plan"] or bindings!=review["prior_bindings"]):
+                    raise ValueError("rollback publication stage authority changed")
+                frontend.assert_rollback_publication_data_current(plane,review,consents)
+                plan=review["successor_plan"]
+                bindings=review["successor_bindings"]
+                resource_options.update(rollback_publication_review=review,rollback_publication_consents=consents)
             if promotion_pair is not None:
                 bindings=frontend.project_web_relay_promotion_bindings(bindings,*promotion_pair)
             stage=None
@@ -3599,6 +3635,8 @@ class SharedRelayFrontendOwner:
                        "candidate_sha256":None,"peer":None}
                 if port_finalization is not None:
                     stage.update(port_finalization_review=review,port_finalization_consents=consents)
+                if rollback_publication is not None:
+                    stage.update(rollback_publication_review=review,rollback_publication_consents=consents)
                 if certificate_review is not None:
                     stage["certificate_successor"]=certificate_review
                     stage["certificate_lease_set"]=certificate_leases
@@ -3666,6 +3704,14 @@ class SharedRelayFrontendOwner:
                         historical_absence=frontend._read_port_web_operation(
                             plane,frontend._PORT_WEB_SERVER_ABSENCE_PREFIX,sid),
                         fresh_absence=frontend.observe_main_frps_legacy_absence(plane,sid),
+                        control_reviews=reviews,serving_anchors=anchors)
+                if rollback_publication is not None:
+                    frontend.assert_rollback_publication_data_current(plane,review,consents)
+                    stage["rollback_publication_native_intent"]=frontend.build_rollback_publication_native_intent(
+                        review,consents,before=journal["current_web_review"],after=reviewed,
+                        predecessor=journal["resource_record"],
+                        snapshot=tls._read_web_resource_record(self.generation.base,resources.transaction_id),
+                        native_proof=frontend.observe_rollback_publication_child(plane,review),
                         control_reviews=reviews,serving_anchors=anchors)
                 if promotion_pair is not None:
                     # Record the exact staged resource generation and hashes
@@ -3985,7 +4031,11 @@ class SharedRelayFrontendOwner:
         """Internal native conversion, not an automatic installed dispatch or Port release."""
         return self._apply_staged_web_successor(promotion=False,port_finalization=True)
 
-    def _apply_staged_web_successor(self,*,promotion,certificate=False,port_finalization=False):
+    def apply_staged_rollback_publication_successor(self):
+        """Internal retained-lane native transaction, no permanent Port admission."""
+        return self._apply_staged_web_successor(promotion=False,rollback_publication=True)
+
+    def _apply_staged_web_successor(self,*,promotion,certificate=False,port_finalization=False,rollback_publication=False):
         import drlink_mcp_tls as tls
         from drlink_control_db import ControlPlaneError
         supervisor=self.supervisor
@@ -3993,6 +4043,9 @@ class SharedRelayFrontendOwner:
             old=self._web_stage
             stage=getattr(self,"_web_successor",None)
             prior=getattr(supervisor,"_ingress",None)
+            reverse_detached=stage is not None and stage.get("rollback_publication_review") is not None
+            if reverse_detached!=rollback_publication or rollback_publication and (promotion or certificate or port_finalization):
+                raise ValueError("rollback publication requires separate native transaction owner")
             port_detached=stage is not None and stage.get("port_finalization_review") is not None
             if port_detached!=port_finalization or port_finalization and (promotion or certificate):
                 raise ValueError("Port finalization requires separate native transaction owner")
@@ -4026,6 +4079,21 @@ class SharedRelayFrontendOwner:
             promotion_options={"serving_anchors":anchors} if anchors is not None else {}
             certificate_owner=None
             port_owner=None
+            reverse_owner=None
+            if rollback_publication:
+                from frp_control_locks import acquire_lifecycle_lock
+                with acquire_lifecycle_lock(self.generation.base,timeout=30):
+                    retained=getattr(self,"_rollback_publication_consents",None)
+                    if (retained is None or retained["selection"]["review_digest"]!=stage["rollback_publication_review"]["digest"]
+                            or retained["consents"]!=stage["rollback_publication_consents"]):
+                        raise ValueError("rollback publication selected consent changed")
+                    reverse_owner=frontend.NativeRollbackPublicationTransition(supervisor._plane,supervisor._allocator,
+                        generation=self.generation,resources=resources,predecessor=old["resources"],
+                        review=stage["rollback_publication_review"],consents=stage["rollback_publication_consents"],
+                        staged_intent=stage["rollback_publication_native_intent"],
+                        leases=[lane["lease"] for lane in supervisor._lanes.values()],
+                        control_reviews=candidate,serving_anchors=anchors)
+                promotion_options["rollback_publication_owner"]=reverse_owner
             if port_finalization:
                 from frp_control_locks import acquire_lifecycle_lock
                 with acquire_lifecycle_lock(self.generation.base,timeout=30):
@@ -4111,8 +4179,8 @@ class SharedRelayFrontendOwner:
                 self._web_predecessor=old
                 supervisor._draining_ingress=prior
                 return prior.begin_drain(receipt,old["resources"])
-            preflight=review() if port_finalization else None
-            if port_finalization:
+            preflight=review() if port_finalization or rollback_publication else None
+            if port_finalization or rollback_publication:
                 before=tls._read_private_relay_frontend_journal(self.generation.base)
                 before_inventory=tls._read_web_resource_inventory(self.generation.base)
                 before_workers=self.generation.verified_generation
@@ -4122,7 +4190,7 @@ class SharedRelayFrontendOwner:
                     expected_sha256=self.sha256,previous_reviews=previous,
                     current_reviews=candidate,review_current=control_review,
                     reload_exact=self.generation.reload_exact,verify_exact=self.generation.verify_exact,
-                    reviewed_web_ingress=preflight if port_finalization else review(),web_review_current=review,web_resources=resources,
+                    reviewed_web_ingress=preflight if port_finalization or rollback_publication else review(),web_review_current=review,web_resources=resources,
                     predecessor_resources=old["resources"],successor_probe=stage["probe"],
                     fence_predecessor=fence,**promotion_options,**retiring_options)
                 if (result["config_sha256"]!=stage["candidate_sha256"]
@@ -4143,6 +4211,14 @@ class SharedRelayFrontendOwner:
                         raise ValueError("Port finalization serving cohort commit unavailable")
                     for lid,value in committed.items():
                         supervisor._lanes[lid]["lease"]=value
+                if reverse_owner is not None:
+                    committed=reverse_owner.committed_leases
+                    if (committed is None or set(committed)!=set(supervisor._lanes)
+                            or resources.rollback_publication_commit!=reverse_owner.commit_receipt
+                            or reverse_owner.preparation["state"]!="JOURNAL_CONFIRMED_LIVE"):
+                        raise ValueError("rollback publication serving cohort commit unavailable")
+                    for lid,value in committed.items():
+                        supervisor._lanes[lid]["lease"]=value
                 # The old scheduler owns its accepted connections and FDs.
                 # Only the new scheduler can admit after the committed ACTIVE.
                 self._web_stage=stage
@@ -4155,7 +4231,7 @@ class SharedRelayFrontendOwner:
                 return {**scheduled,"config_sha256":self.sha256,
                         "web_review_digest":result["web_review_digest"],"predecessor":"DRAINING"}
             except BaseException as exc:
-                if port_finalization and isinstance(exc,(ValueError,OSError,ControlPlaneError,tls.McpTlsError)):
+                if (port_finalization or rollback_publication) and isinstance(exc,(ValueError,OSError,ControlPlaneError,tls.McpTlsError)):
                     # A stale detached review or temporarily unavailable
                     # FRPS observation can fail before any journal write.
                     # Prove that exact boundary; never reset a blocked owner,
@@ -4166,8 +4242,12 @@ class SharedRelayFrontendOwner:
                             and supervisor._ingress is prior
                             and getattr(supervisor,"_draining_ingress",None) is None
                             and getattr(self,"_web_predecessor",None) is None
-                            and port_owner.commit_receipt is None
+                            and (port_owner if port_finalization else reverse_owner).commit_receipt is None
                             and not frontend._port_finalization_holds(supervisor._plane)
+                            and (not rollback_publication or frontend._rollback_publication_preparation(
+                                supervisor._plane,stage["rollback_publication_review"]["publication_id"],
+                                frontend._port_rollback_holds(supervisor._plane).get(
+                                    stage["rollback_publication_review"]["publication_id"])) is None)
                             and frontend._web_relay_leases_locked(supervisor._plane)[0]==before_lanes
                             and before is not None and before["resource_phase"]=="ACTIVE"
                             and tls._read_private_relay_frontend_journal(self.generation.base)==before

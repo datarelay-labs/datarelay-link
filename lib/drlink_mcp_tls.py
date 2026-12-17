@@ -3133,6 +3133,11 @@ def _render_current_frontend_config(base, *, enabled=None, acme_challenge_hostna
                 and getattr(installed_web_resources,"port_finalization_commit",None) is None):
             service_sni_routes=frontend.project_port_finalization_legacy_sni(
                 installed_web_resources.port_finalization_review,service_sni_routes)
+        if (installed_web_resources is not None
+                and getattr(installed_web_resources,"rollback_publication_review",None) is not None
+                and getattr(installed_web_resources,"rollback_publication_commit",None) is None):
+            service_sni_routes=frontend.project_rollback_publication_legacy_sni(
+                installed_web_resources.rollback_publication_review,service_sni_routes)
         if service_sni_routes:
             stream_module_path = frontend.find_stream_module_path()
     source_options={}
@@ -3850,6 +3855,14 @@ def _validate_web_resource_record(base,record):
                 or proof["successor_plan_digest"]!=record.get("plan_digest")
                 or not record.get("socket_generation")):
             raise ValueError("invalid detached Port finalization resource identity")
+    if isinstance(record,dict) and "rollback_publication_successor" in record:
+        from frp_frontend import valid_rollback_publication_candidate
+        fields.add("rollback_publication_successor")
+        proof=record["rollback_publication_successor"]
+        if ({"certificate_successor","port_finalization_successor"}&set(record) or not valid_rollback_publication_candidate(proof)
+                or proof["successor_plan_digest"]!=record.get("plan_digest")
+                or not record.get("socket_generation")):
+            raise ValueError("invalid detached rollback publication resource identity")
     # Old installed receipts remain readable for quarantine, but cannot
     # establish reboot absence. New installed writers must bind a boot ID.
     if base==Path('/') and isinstance(record,dict) and 'boot_id' in record:
@@ -3969,7 +3982,7 @@ def _store_web_resource_record(base,record,*,previous_digest,installed_generatio
                                              installed_generation=installed_generation)
             if _web_active_resource_inventory(_read_private_relay_frontend_journal(base))!=records:
                 raise ValueError('web generation predecessor inventory changed')
-        elif predecessor_digest is not None or existing is None and ({'certificate_successor','port_finalization_successor'}&set(record)):
+        elif predecessor_digest is not None or existing is None and ({'certificate_successor','port_finalization_successor','rollback_publication_successor'}&set(record)):
             raise ValueError('unexpected or missing web generation predecessor')
         if existing is not None and len(records)>1 and existing['phase']!='STAGED':
             journal=_read_private_relay_frontend_journal(base)
@@ -3988,6 +4001,7 @@ def _store_web_resource_record(base,record,*,previous_digest,installed_generatio
             if (record.get('boot_id')!=existing.get('boot_id')
                     or record.get('certificate_successor')!=existing.get('certificate_successor')
                     or record.get('port_finalization_successor')!=existing.get('port_finalization_successor')
+                    or record.get('rollback_publication_successor')!=existing.get('rollback_publication_successor')
                     or any(record[k]!=existing[k] for k in immutable)
                     or existing['material_identity'] is not None
                         and record['material_identity']!=existing['material_identity']
@@ -4015,7 +4029,9 @@ def _assert_web_candidate_predecessor(base,predecessor,candidate,expected_digest
             or (candidate.get('certificate_successor') is not None and
                 candidate['certificate_successor']['prior_plan_digest']!=predecessor['plan_digest'])
             or (candidate.get('port_finalization_successor') is not None and
-                candidate['port_finalization_successor']['prior_plan_digest']!=predecessor['plan_digest'])):
+                candidate['port_finalization_successor']['prior_plan_digest']!=predecessor['plan_digest'])
+            or (candidate.get('rollback_publication_successor') is not None and
+                candidate['rollback_publication_successor']['prior_plan_digest']!=predecessor['plan_digest'])):
         raise ValueError('web generation predecessor authority changed')
     if base==Path('/'):
         _require_installed_web_transaction(installed_generation,journal,predecessor)
@@ -4100,6 +4116,7 @@ def _recovery_web_resource_pair(base,journal,inventory,observed):
                 or successor['candidate_sha256']==journal['candidate_sha256']
                 or ('certificate_successor' in successor and successor['certificate_successor']['prior_plan_digest']!=current['plan_digest'])
                 or ('port_finalization_successor' in successor and successor['port_finalization_successor']['prior_plan_digest']!=current['plan_digest'])
+                or ('rollback_publication_successor' in successor and successor['rollback_publication_successor']['prior_plan_digest']!=current['plan_digest'])
                 or any(os.fsencode(p) in observed for p in _web_resource_paths(successor))):
             raise ValueError('overlapping Web recovery successor is not proven unpublished')
         return current,successor
@@ -4604,7 +4621,25 @@ def _validate_port_finalization_snapshot_commit(record,snapshot):
     return commit
 
 
-def _web_resource_review_matches(snapshot,web,certificate_transition=None,port_finalization_transition=None):
+def _validate_rollback_publication_snapshot_commit(record,snapshot):
+    import frp_frontend as frontend
+    if "rollback_publication_successor" not in snapshot:
+        if "rollback_publication_transition" in record or "rollback_publication_commit" in record:
+            raise ValueError("unexpected rollback publication journal authority")
+        return None
+    transition=record.get("rollback_publication_transition")
+    if not isinstance(transition,dict):
+        raise ValueError("rollback publication journal intent missing")
+    frontend._validate_rollback_publication_native_intent(transition,transition["review"],transition["consents"],
+        snapshot=snapshot)
+    commit=frontend._validate_web_relay_commit_receipt(record.get("rollback_publication_commit"),transition["digest"])
+    if commit["boot_id"]!=transition["native_proof"]["boot_id"]:
+        raise ValueError("rollback publication commit boot changed")
+    return commit
+
+
+def _web_resource_review_matches(snapshot,web,certificate_transition=None,port_finalization_transition=None,
+                                 rollback_publication_transition=None):
     from frp_frontend import native_ingress_socket_path
     if web is None:
         return False
@@ -4624,6 +4659,14 @@ def _web_resource_review_matches(snapshot,web,certificate_transition=None,port_f
             port_finalization_transition["review"],port_finalization_transition["consents"],snapshot=snapshot)
     elif port_finalization_transition is not None:
         return False
+    if "rollback_publication_successor" in snapshot:
+        if rollback_publication_transition is None or web!=rollback_publication_transition.get("after"):
+            return False
+        import frp_frontend as frontend
+        frontend._validate_rollback_publication_native_intent(rollback_publication_transition,
+            rollback_publication_transition["review"],rollback_publication_transition["consents"],snapshot=snapshot)
+    elif rollback_publication_transition is not None:
+        return False
     return (web['plan_digest']==snapshot['plan_digest']
             and web.get('socket_generation')==snapshot.get('socket_generation')
             and set(snapshot['sockets'])=={native_ingress_socket_path(snapshot['directory'],r,
@@ -4641,7 +4684,7 @@ def _validate_web_termination_receipt(web,identity,*,required):
 def _validate_web_journal_predecessor(base,record,snapshot):
     """Bind a published predecessor independently of its successor."""
     prior=record['web_predecessor']
-    if (not isinstance(prior,dict) or set(prior)-{'scheduler_drained','certificate_transition','certificate_commit','port_finalization_transition','port_finalization_commit'}!={
+    if (not isinstance(prior,dict) or set(prior)-{'scheduler_drained','certificate_transition','certificate_commit','port_finalization_transition','port_finalization_commit','rollback_publication_transition','rollback_publication_commit'}!={
             'resource_record','review','termination_identity','reaped'}
             or type(prior['reaped']) is not bool
             or 'scheduler_drained' in prior and prior['scheduler_drained'] is not True):
@@ -4650,7 +4693,7 @@ def _validate_web_journal_predecessor(base,record,snapshot):
     web=prior['review']
     _web_frontend_review_digest(web)
     if (old['phase']!='STAGED' or old['pending'] is not None
-            or not _web_resource_review_matches(old,web,prior.get('certificate_transition'),prior.get('port_finalization_transition'))
+            or not _web_resource_review_matches(old,web,prior.get('certificate_transition'),prior.get('port_finalization_transition'),prior.get('rollback_publication_transition'))
             or old['candidate_sha256']!=snapshot['prior_sha256']
             or old['transaction_id']==snapshot['transaction_id']):
         raise ValueError('invalid Web predecessor journal binding')
@@ -4661,6 +4704,7 @@ def _validate_web_journal_predecessor(base,record,snapshot):
     elif 'certificate_transition' in prior or 'certificate_commit' in prior:
         raise ValueError('unexpected certificate predecessor authority')
     _validate_port_finalization_snapshot_commit(prior,old)
+    _validate_rollback_publication_snapshot_commit(prior,old)
     _validate_web_termination_receipt(web,prior['termination_identity'],required=True)
     actual=_read_web_resource_record(base,old['transaction_id'])
     phase=record['resource_phase']
@@ -4674,7 +4718,7 @@ def _validate_web_journal_predecessor(base,record,snapshot):
                 or not record['previous_reviews'] or not _journal_same_serving_controls(record)
                 or current is None or current.get('socket_generation')==web.get('socket_generation')
                 or ('promotion_intent' not in record and 'certificate_transition' not in record
-                    and 'port_finalization_transition' not in record and
+                    and 'port_finalization_transition' not in record and 'rollback_publication_transition' not in record and
                     {k:v for k,v in current.items() if k!='socket_generation'}!={
                     k:v for k,v in web.items() if k!='socket_generation'})
                 or record['retired_web_reviews'] or phase=='APPLYING' and prior['reaped']):
@@ -4701,6 +4745,8 @@ def _web_active_resource_inventory(journal):
         raise ValueError('certificate generation requires committed serving authority')
     if "port_finalization_successor" in current and "port_finalization_commit" not in journal:
         raise ValueError("Port finalization generation requires committed serving authority")
+    if "rollback_publication_successor" in current and "rollback_publication_commit" not in journal:
+        raise ValueError("rollback publication generation requires committed serving authority")
     records={current['transaction_id']:current}
     for prior in _retained_web_snapshots(journal):
         if prior['reaped']:
@@ -4781,7 +4827,7 @@ def _validate_retained_predecessors(base,record):
             if index!=0:
                 raise ValueError('control-only cohort must precede Web generations')
             continue
-        if (not isinstance(web,dict) or set(web)-{'scheduler_drained','certificate_transition','certificate_commit','port_finalization_transition','port_finalization_commit'}!={
+        if (not isinstance(web,dict) or set(web)-{'scheduler_drained','certificate_transition','certificate_commit','port_finalization_transition','port_finalization_commit','rollback_publication_transition','rollback_publication_commit'}!={
                 'resource_record','review','termination_identity','reaped'}
                 or type(web['reaped']) is not bool
                 or web.get('scheduler_drained') is not True and not web['reaped']):
@@ -4793,7 +4839,7 @@ def _validate_retained_predecessors(base,record):
                 or snapshot['candidate_sha256']!=receipt['prior_sha256']
                 or prior_receipt is not None and snapshot['prior_sha256']!=prior_receipt['prior_sha256']
                 or snapshot.get('boot_id',boot)!=boot
-                or not _web_resource_review_matches(snapshot,web['review'],web.get('certificate_transition'),web.get('port_finalization_transition'))
+                or not _web_resource_review_matches(snapshot,web['review'],web.get('certificate_transition'),web.get('port_finalization_transition'),web.get('rollback_publication_transition'))
                 or snapshot['transaction_id'] in snapshots):
             raise ValueError('invalid retained Web resource binding')
         if 'certificate_successor' in snapshot:
@@ -4801,6 +4847,7 @@ def _validate_retained_predecessors(base,record):
         elif 'certificate_transition' in web or 'certificate_commit' in web:
             raise ValueError('unexpected retained certificate authority')
         _validate_port_finalization_snapshot_commit(web,snapshot)
+        _validate_rollback_publication_snapshot_commit(web,snapshot)
         actual=_read_web_resource_record(base,snapshot['transaction_id'])
         if (actual is not None and actual!=snapshot
                 or actual is None and not web['reaped'] and record['resource_phase']!='RETIRING'
@@ -4872,6 +4919,10 @@ def _read_private_relay_frontend_journal(base):
             fields.add("port_finalization_transition")
         if "port_finalization_commit" in record:
             fields.add("port_finalization_commit")
+        if "rollback_publication_transition" in record:
+            fields.add("rollback_publication_transition")
+        if "rollback_publication_commit" in record:
+            fields.add("rollback_publication_commit")
         for side in ('previous','current'):
             key=side+'_serving_anchors'
             if key in record:
@@ -4957,23 +5008,55 @@ def _read_private_relay_frontend_journal(base):
                         raise ValueError("Port finalization native commit cohort changed")
             elif finalization is not None or "port_finalization_commit" in record:
                 raise ValueError("unexpected Port finalization journal authority")
+            rollback=record.get("rollback_publication_transition")
+            if "rollback_publication_successor" in snapshot:
+                import frp_frontend as frontend
+                if (not isinstance(rollback,dict) or predecessor is None
+                        or any(k in record for k in ('promotion_intent','committed_removal','certificate_transition','port_finalization_transition'))
+                        or predecessor['review']!=rollback.get("before")):
+                    raise ValueError("rollback publication journal requires exact predecessor")
+                frontend._validate_rollback_publication_native_intent(rollback,rollback["review"],
+                    rollback["consents"],predecessor=predecessor["resource_record"],snapshot=snapshot)
+                if record["resource_phase"] in ("APPLYING","ACTIVE"):
+                    if ("worker_predecessor" not in record
+                            or record["previous_reviews"]!=rollback["control_reviews"]
+                            or record["current_reviews"]!=rollback["control_reviews"]
+                            or _journal_serving_anchors(record,"previous")!=rollback["serving_anchors"]
+                            or _journal_serving_anchors(record,"current")!=rollback["serving_anchors"]):
+                        raise ValueError("rollback publication native control or worker authority changed")
+                elif record["previous_reviews"] and (
+                        record["previous_reviews"]!=rollback["control_reviews"]
+                        or _journal_serving_anchors(record,"previous")!=rollback["serving_anchors"]):
+                    raise ValueError("rollback publication retirement control authority changed")
+                if "rollback_publication_commit" in record:
+                    if record["resource_phase"]=="APPLYING":
+                        raise ValueError("rollback publication commit before ACTIVE proof")
+                    commit=_validate_rollback_publication_snapshot_commit(record,snapshot)
+                    worker=record.get("worker_predecessor")
+                    if (snapshot.get("boot_id",commit["boot_id"])!=commit["boot_id"]
+                            or record["resource_phase"]=="ACTIVE" and (worker is None
+                                or worker["boot_id"]!=commit["boot_id"]
+                                or {tuple(w) for w in worker["workers"]}&{tuple(w) for w in commit["workers"]})):
+                        raise ValueError("rollback publication native commit cohort changed")
+            elif rollback is not None or "rollback_publication_commit" in record:
+                raise ValueError("unexpected rollback publication journal authority")
             if record['resource_phase'] in ('APPLYING','ACTIVE'):
                 web=record['current_web_review']
-                if (not _web_resource_review_matches(snapshot,web,certificate_transition,finalization)
+                if (not _web_resource_review_matches(snapshot,web,certificate_transition,finalization,rollback)
                         or snapshot['prior_sha256']!=record['previous_sha256']
                         or snapshot['candidate_sha256']!=record['candidate_sha256']
                         or (record['previous_web_review'] is not None)!=(predecessor is not None)):
                     raise ValueError('web journal initial generation mismatch')
             else:
                 if (record['current_web_review'] is not None
-                        or not any(_web_resource_review_matches(snapshot,w,certificate_transition,finalization)
+                        or not any(_web_resource_review_matches(snapshot,w,certificate_transition,finalization,rollback)
                                    for w in record['retired_web_reviews'])):
                     raise ValueError('web journal retirement identity mismatch')
             all_reviews=[w for w in (record['previous_web_review'],record['current_web_review'],
                                       *record['retired_web_reviews']) if w is not None]
-            matching=[w for w in all_reviews if _web_resource_review_matches(snapshot,w,certificate_transition,finalization)]
+            matching=[w for w in all_reviews if _web_resource_review_matches(snapshot,w,certificate_transition,finalization,rollback)]
             if (not matching or any(
-                    not _web_resource_review_matches(snapshot,w,certificate_transition,finalization)
+                    not _web_resource_review_matches(snapshot,w,certificate_transition,finalization,rollback)
                     and not any(w==old['review'] for old in _retained_web_snapshots(record))
                     for w in all_reviews if predecessor is not None
                     or w['plan_digest']==snapshot['plan_digest'])):
@@ -4986,7 +5069,7 @@ def _read_private_relay_frontend_journal(base):
                     required=record['resource_phase']=='ACTIVE')
         elif (resources:=_read_web_resource_record(base)) is not None:
             web=record['current_web_review']
-            if ('certificate_successor' in resources or 'port_finalization_successor' in resources or resources['phase']!='STAGED' or resources['pending'] is not None
+            if ('certificate_successor' in resources or 'port_finalization_successor' in resources or 'rollback_publication_successor' in resources or resources['phase']!='STAGED' or resources['pending'] is not None
                     or resources['prior_sha256']!=record['previous_sha256']
                     or resources['candidate_sha256']!=record['candidate_sha256']
                     or web is None or resources['plan_digest']!=web['plan_digest']
@@ -5023,6 +5106,20 @@ def _read_private_relay_frontend_journal(base):
                      else removal[2] if removal is not None and web in removal[:2]
                      else web_relay_serving_control_reviews(record[reviews],serving_anchors=anchors))
             owners={(r['owner_id'],r['lease_id'],r['server_epoch']) for r in serving.values()}
+            # A reviewed reverse transition may leave a now route-empty
+            # control lane alive solely for drain/retirement. Only the exact
+            # committed resource review may subtract that owner from Web
+            # coverage; every control mapping is still bound and verified.
+            if version==3:
+                reverse=record.get('rollback_publication_transition')
+                if reverse is None or web!=reverse.get('after'):
+                    reverse=next((p.get('rollback_publication_transition')
+                        for p in _retained_web_snapshots(record) if p['review']==web),None)
+                if reverse is not None and web==reverse['after']:
+                    retiring={lid for lid,lane in reverse['review']['lanes'].items() if lane['action']=='RETIRE'}
+                    if record[reviews]!=reverse['control_reviews'] or _journal_serving_anchors(record,side)!=reverse['serving_anchors']:
+                        raise ValueError('rollback publication retained control authority changed')
+                    owners={owner for owner in owners if owner[1] not in retiring}
             if (any(r['server_epoch']!=web['server_epoch'] for r in record[reviews])
                     or owners!={(r['owner_id'],r['lease_id'],web['server_epoch']) for r in web['routes']}):
                 raise ValueError('private web frontend journal lease mismatch')
@@ -7303,7 +7400,7 @@ def _plan_installed_reboot_web_retirement(observed,target,record,resources):
         if any(os.fsencode(p) in target for p in _web_resource_paths(prior['resource_record'])):
             raise ValueError('cold recovery target references Web predecessor')
     for key in ('web_predecessor','retained_predecessors','promotion_intent','promotion_controls',
-                'promotion_serving_anchors','committed_removal','certificate_transition','certificate_commit','port_finalization_transition','port_finalization_commit'):
+                'promotion_serving_anchors','committed_removal','certificate_transition','certificate_commit','port_finalization_transition','port_finalization_commit','rollback_publication_transition','rollback_publication_commit'):
         if key in record:
             result[key]=record[key]
     anchors=_journal_serving_anchors(record,'previous' if observed==record['previous'] else 'current')
@@ -7420,6 +7517,9 @@ def prepare_installed_reboot_web_frontend():
         path=NativeSystemdFrontendIdentity.CONFIG
         observed=path.read_bytes()
         record=_read_private_relay_frontend_journal(base)
+        if record is not None and ("rollback_publication_transition" in record or any(
+                "rollback_publication_transition" in p for p in _retained_web_snapshots(record))):
+            raise ValueError("rollback publication prestart requires dedicated durable data owner")
         inventory=_read_web_resource_inventory(base)
         resources,successor=_recovery_web_resource_pair(base,record,inventory,observed)
         if record is None and resources is None and _relay_frontend_marker(observed) is None and _web_frontend_marker(observed) is None:
@@ -7500,6 +7600,9 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
     installed = _installed_control_transaction_owner(base,reload_exact,verify_exact)
     if installed is not None:
         record=_read_private_relay_frontend_journal(base)
+        if record is not None and ("rollback_publication_transition" in record or any(
+                "rollback_publication_transition" in p for p in _retained_web_snapshots(record))):
+            raise ValueError("rollback publication recovery requires dedicated durable data owner")
         resources,_=_recovery_web_resource_pair(base,record,_read_web_resource_inventory(base),
                                                 installed.path.read_bytes())
         _require_installed_web_transaction(installed,record,resources)
@@ -7507,6 +7610,10 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
         raise McpTlsError('private relay quarantine unconfirmed',failure_class='PROXY_CONFIG_INVALID')
     with ExclusiveFileLock(lifecycle_lock_path(base),timeout=30):
         record=_read_private_relay_frontend_journal(base)
+        if installed is not None and record is not None and (
+                "rollback_publication_transition" in record or any(
+                    "rollback_publication_transition" in p for p in _retained_web_snapshots(record))):
+            raise ValueError("rollback publication recovery requires dedicated durable data owner")
         inventory=_read_web_resource_inventory(base)
         path=base/'etc/drlink/frontend.conf'
         if not path.is_file() or path.is_symlink() or path.resolve()!=path:
@@ -7606,7 +7713,7 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
             journal.update(schema_version=3,resource_record=record['resource_record'],
                            resource_phase='RETIRING',termination_identity=record['termination_identity'])
             for key in ('web_predecessor','retained_predecessors','promotion_intent','promotion_controls',
-                        'promotion_serving_anchors','committed_removal','certificate_transition','certificate_commit','port_finalization_transition','port_finalization_commit'):
+                        'promotion_serving_anchors','committed_removal','certificate_transition','certificate_commit','port_finalization_transition','port_finalization_commit','rollback_publication_transition','rollback_publication_commit'):
                 if key in record:
                     journal[key]=record[key]
             anchors=_journal_serving_anchors(record,
@@ -7737,7 +7844,7 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                                       retiring_control_review=None,serving_anchors=None,
                                       committed_removal=None,previous_serving_anchors=None,
                                       observe_committed_selection=None,certificate_owner=None,
-                                      port_finalization_owner=None):
+                                      port_finalization_owner=None,rollback_publication_owner=None):
     """Apply a reviewed frontend generation and compensate on failure.
 
     The native lifecycle owns all three adapters, not an HTTP request.
@@ -7778,6 +7885,18 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
     web_input=deepcopy(reviewed_web_ingress)
     certifying=certificate_owner is not None
     finalizing=port_finalization_owner is not None
+    reversing=rollback_publication_owner is not None
+    rollback_detached=web_resources is not None and getattr(web_resources,"rollback_publication_review",None) is not None
+    if reversing or rollback_detached:
+        from frp_frontend import NativeRollbackPublicationTransition
+        if (not rollback_detached or type(rollback_publication_owner) is not NativeRollbackPublicationTransition
+                or installed is None or rollback_publication_owner.resources is not web_resources
+                or rollback_publication_owner.predecessor is not predecessor_resources
+                or rollback_publication_owner.generation is not installed
+                or certifying or finalizing or promotion_pair is not None or commit_promotion is not None
+                or retiring_control_review is not None or committed_removal is not None or previous!=current):
+            raise McpTlsError("detached rollback publication requires dedicated native transaction owner",
+                failure_class="PROXY_CONFIG_INVALID")
     port_detached=web_resources is not None and getattr(web_resources,"port_finalization_review",None) is not None
     if finalizing or port_detached:
         from frp_frontend import NativePortFinalizationTransition
@@ -7872,6 +7991,8 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
             certificate_owner.assert_current()
         if finalizing:
             port_finalization_owner.assert_current()
+        if reversing:
+            rollback_publication_owner.assert_current()
         if removing and observe_committed_selection()!=committed_removal:
             return False
         if _relay_frontend_review_digest(review_current())!=current_digest:
@@ -7934,7 +8055,7 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                         or intent['previous_web_digest']!=before_digest
                         or intent['current_web_digest']!=after_digest):
                     raise McpTlsError('Web promotion intent changed',failure_class='PROXY_CONFIG_INVALID')
-            elif not certifying and not finalizing and (not prior_web or not web.get('socket_generation')
+            elif not certifying and not finalizing and not reversing and (not prior_web or not web.get('socket_generation')
                     or prior_web.get('socket_generation')==web.get('socket_generation')
                     or {k:v for k,v in prior_web.items() if k!='socket_generation'}!={
                         k:v for k,v in web.items() if k!='socket_generation'}):
@@ -7958,6 +8079,8 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                             if certifying else None)
         port_intent=(port_finalization_owner.build_intent(prior_web,web,resources,current,serving_anchors)
                      if finalizing else None)
+        rollback_intent=(rollback_publication_owner.build_intent(prior_web,web,resources,current,serving_anchors)
+                         if reversing else None)
         old=path.read_bytes()
         if (hashlib.sha256(old).hexdigest()!=expected_sha256
                 or _relay_frontend_marker(old)!=(previous_digest if previous else None)
@@ -8024,7 +8147,7 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
             journal['web_predecessor']={'resource_record':prior_journal['resource_record'],
                 'review':prior_web,'termination_identity':prior_journal['termination_identity'],
                 'reaped':False}
-            for key in ('certificate_transition','certificate_commit','port_finalization_transition','port_finalization_commit'):
+            for key in ('certificate_transition','certificate_commit','port_finalization_transition','port_finalization_commit','rollback_publication_transition','rollback_publication_commit'):
                 if key in prior_journal:
                     journal['web_predecessor'][key]=deepcopy(prior_journal[key])
             retained=_web_next_retained_chain(prior_journal,generation)
@@ -8043,6 +8166,8 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
             journal['certificate_transition']=deepcopy(certificate_intent)
         if finalizing:
             journal["port_finalization_transition"]=deepcopy(port_intent)
+        if reversing:
+            journal["rollback_publication_transition"]=deepcopy(rollback_intent)
         if promoting:
             journal.update(promotion_intent=deepcopy(intent),promotion_controls=deepcopy(current))
             if serving_anchors is not None:
@@ -8134,6 +8259,14 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                             {**expected_record,"resource_phase":"ACTIVE","port_finalization_commit":commit}
                             or port_finalization_owner.confirm_journal_commit() is not True):
                         raise ValueError("Port finalization generation commit unconfirmed")
+                if reversing:
+                    commit=rollback_publication_owner.commit()
+                    journal["rollback_publication_commit"]=deepcopy(commit)
+                    _store_private_relay_frontend_journal(base,journal)
+                    if (_read_private_relay_frontend_journal(base)!=
+                            {**expected_record,"resource_phase":"ACTIVE","rollback_publication_commit":commit}
+                            or rollback_publication_owner.confirm_journal_commit() is not True):
+                        raise ValueError("rollback publication generation commit unconfirmed")
                 if promoting:
                     # The exact ACTIVE frontend proof precedes the ledger
                     # commit. Failure retains both generations; no scheduler
