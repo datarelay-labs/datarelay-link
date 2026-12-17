@@ -2573,7 +2573,7 @@
     "roles": "server",
     "category": "System",
     "summary": "Rollback a staged Remote Service certificate",
-    "detail": "Restore one prior validated staged certificate using exact scope/revision CAS after verified Relay retirement; no live activation claim.",
+    "detail": "Restore one prior validated certificate using exact scope/revision CAS after retirement, or request supervised live rollback requiring all serving owner consents; request is not activation.",
     "examples": [
       "system certificate remote-service rollback <SCOPE> <REVISION>"
     ],
@@ -2645,7 +2645,7 @@
     "roles": "server",
     "category": "System",
     "summary": "Promote a retained Remote Service certificate candidate",
-    "detail": "Select the exact retained successor only after verified Relay retirement; no live activation.",
+    "detail": "Select the exact retained successor after verified Relay retirement, or request supervised live selection requiring all serving owner consents; request is not activation.",
     "examples": [
       "system certificate remote-service promote <SCOPE> <REVISION> <CANDIDATE-REVISION>"
     ],

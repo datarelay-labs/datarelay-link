@@ -831,12 +831,20 @@ def _read_remote_service_record(path):
             _remote_service_cert_identity(record["previous"], scope)
         if record["version"] == 3:
             pending=record["pending_replacement"]
-            if (revoked or not isinstance(pending,dict) or set(pending)!={"base_revision","revision","current"}
+            if (revoked or not isinstance(pending,dict) or set(pending)-{"live_selection"}!={"base_revision","revision","current"}
                     or pending["base_revision"]!=record["revision"]
                     or not isinstance(pending["revision"],str) or not re.fullmatch(r"[0-9a-f]{64}",pending["revision"])
                     or pending["revision"]==record["revision"]):
                 raise ValueError("invalid retained certificate successor")
             _remote_service_cert_identity(pending["current"],scope)
+            if "live_selection" in pending:
+                selection=_validate_live_certificate_selection(pending["live_selection"])
+                if (selection["scope_id"]!=scope or selection["base_revision"]!=record["revision"]
+                        or selection["candidate_revision"]!=pending["revision"]):
+                    raise ValueError("live certificate selection candidate identity changed")
+                if (selection["operation"]=="rollback"
+                        and pending["current"]!=record["previous"]):
+                    raise ValueError("live rollback material differs from retained prior")
         return record
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         raise McpTlsError("invalid staged certificate record", failure_class="INVALID_CERT") from exc
@@ -897,8 +905,11 @@ def _pending_remote_service_view(scope,pending):
             "state":"STAGED","current":pending["current"],"previous":None})
     except (McpTlsError,ValueError,TypeError):
         view={"scope_id":scope,"revision":pending["revision"],"state":"INVALID","activation":"NOT_ACTIVE"}
-    return {**view,"material_state":view["state"],"state":"PENDING_REPLACEMENT",
+    result={**view,"material_state":view["state"],"state":"PENDING_REPLACEMENT",
             "base_revision":pending["base_revision"]}
+    if "live_selection" in pending:
+        result["live_selection"]=dict(pending["live_selection"])
+    return result
 
 
 def _remote_service_record(path: Path) -> dict:
@@ -964,6 +975,102 @@ def _read_retained_certificate_successor(root,scope,revision,candidate_revision)
     return record,pending
 
 
+_LIVE_CERTIFICATE_SELECTION_SECONDS=600
+
+
+def _validate_live_certificate_selection(selection):
+    fields={"schema_version","operation","request_id","boot_id","prior_sha256",
+            "resource_digest","prior_plan_digest","scope_id","base_revision","candidate_revision","created_ns","deadline_ns"}
+    if (not isinstance(selection,dict) or set(selection)!=fields
+            or type(selection["schema_version"]) is not int or selection["schema_version"]!=1
+            or selection["operation"] not in ("promote","rollback")
+            or not isinstance(selection["request_id"],str) or not re.fullmatch(r"[0-9a-f]{32}",selection["request_id"])
+            or not isinstance(selection["boot_id"],str) or not re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}",selection["boot_id"])
+            or any(not isinstance(selection[k],str) or not re.fullmatch(r"[0-9a-f]{64}",selection[k])
+                   for k in ("prior_sha256","resource_digest","prior_plan_digest","scope_id","base_revision","candidate_revision"))
+            or selection["base_revision"]==selection["candidate_revision"]
+            or type(selection["created_ns"]) is not int or type(selection["deadline_ns"]) is not int
+            or selection["created_ns"]<=0
+            or selection["deadline_ns"]-selection["created_ns"]!=_LIVE_CERTIFICATE_SELECTION_SECONDS*10**9):
+        raise ValueError("invalid live certificate selection request")
+    return selection
+
+
+def _live_certificate_selection_current(root,scope,pending,*,allow_transition=False):
+    """An operator request is bound to the exact existing native generation.
+
+    Not a serving grant. During its own journaled transition the previous
+    resource and intent must match. Cold recovery never reconstructs it.
+    """
+    selection=_validate_live_certificate_selection(pending["live_selection"])
+    now=time.monotonic_ns()
+    if (selection["scope_id"]!=scope or selection["base_revision"]!=pending["base_revision"]
+            or selection["candidate_revision"]!=pending["revision"]):
+        raise ValueError("live certificate selection candidate identity changed")
+    if (selection["boot_id"]!=_native_boot_id()
+            or not selection["created_ns"]<=now<selection["deadline_ns"]):
+        raise ValueError("live certificate selection expired or previous boot")
+    base=_root(root)
+    journal=_read_private_relay_frontend_journal(base)
+    if journal is None or journal.get("schema_version")!=3:
+        raise ValueError("live certificate selection native generation unavailable")
+    raw=(base/"etc/drlink/frontend.conf").read_bytes()
+    if journal["resource_phase"]=="ACTIVE" and journal["candidate_sha256"]==selection["prior_sha256"]:
+        snapshot=journal["resource_record"]
+        web=journal["current_web_review"]
+        if (raw!=journal["candidate"]
+                or _read_web_resource_record(base,snapshot["transaction_id"])!=snapshot
+                or "certificate_successor" in snapshot and "certificate_commit" not in journal):
+            raise ValueError("live certificate selection active resource changed")
+    elif allow_transition and journal["resource_phase"] in ("APPLYING","ACTIVE"):
+        intent=journal.get("certificate_transition") or {}
+        predecessor=journal.get("web_predecessor") or {}
+        if (journal["previous_sha256"]!=selection["prior_sha256"]
+                or intent.get("scope_id")!=scope or intent.get("base_revision")!=pending["base_revision"]
+                or intent.get("candidate_revision")!=pending["revision"]
+                or raw not in (journal["previous"],journal["candidate"])
+                or predecessor.get("reaped") is not False):
+            raise ValueError("live certificate selection transition changed")
+        snapshot=predecessor["resource_record"]
+        web=predecessor["review"]
+    else:
+        raise ValueError("live certificate selection generation changed")
+    if (snapshot["digest"]!=selection["resource_digest"] or web["plan_digest"]!=selection["prior_plan_digest"]
+            or not any((r.get("certificate") or {}).get("scope_id")==scope for r in web["routes"])):
+        raise ValueError("live certificate selection serving scope changed")
+    return selection
+
+
+def _request_live_certificate_selection(root,scope,record,pending,operation):
+    """Called only by the confirmed local operator, under lifecycle/registry locks."""
+    base=_root(root)
+    journal=_read_private_relay_frontend_journal(base)
+    if journal is None or journal.get("schema_version")!=3 or journal.get("resource_phase")!="ACTIVE":
+        raise ValueError("verified Relay retirement or active native generation required")
+    now=time.monotonic_ns()
+    selection={"schema_version":1,"operation":operation,"request_id":secrets.token_hex(16),
+               "boot_id":_native_boot_id(),"prior_sha256":journal["candidate_sha256"],
+               "resource_digest":journal["resource_record"]["digest"],
+               "prior_plan_digest":journal["current_web_review"]["plan_digest"],
+               "scope_id":scope,"base_revision":pending["base_revision"],"candidate_revision":pending["revision"],
+               "created_ns":now,"deadline_ns":now+_LIVE_CERTIFICATE_SELECTION_SECONDS*10**9}
+    candidate={**pending,"live_selection":selection}
+    _live_certificate_selection_current(base,scope,candidate)
+    for item in remote_service_certificate_status(base):
+        other=item.get("pending_replacement",{})
+        if item["scope_id"]==scope or "live_selection" not in other:
+            continue
+        try:
+            _live_certificate_selection_current(base,item["scope_id"],other)
+        except ValueError:
+            continue
+        raise McpTlsError("another live certificate selection is pending",failure_class="CERT_SCOPE_CONFLICT")
+    _selected_retained_certificate_record(base,scope,record,candidate)
+    updated={**record,"version":3,"pending_replacement":candidate}
+    _write_remote_service_record(_remote_service_store(base)/(scope+".json"),updated)
+    return _pending_remote_service_view(scope,candidate)
+
+
 def review_retained_web_certificate_successor(plane, *, scope, revision, candidate_revision):
     """Detached non-secret review for the future native generation owner."""
     from frp_frontend import review_web_certificate_successor, _web_ingress_digest
@@ -983,6 +1090,10 @@ def review_retained_web_certificate_successor(plane, *, scope, revision, candida
     review=review_web_certificate_successor(plane,inventory=inventory,candidate=candidate,base_revision=revision)
     if before!=_web_ingress_digest(load_config(config)) or inventory!=remote_service_certificate_status(base):
         raise McpTlsError("certificate authority changed during review",failure_class="CERT_SCOPE_CONFLICT")
+    if "live_selection" in pending:
+        review["live_selection"]=_live_certificate_selection_current(base,scope,pending,allow_transition=True)
+    elif base.resolve()==Path("/"):
+        raise McpTlsError("live certificate selection requires confirmed operator request",failure_class="CERT_SCOPE_CONFLICT")
     review["config_digest"]=before
     review["digest"]=_web_ingress_digest(review)
     return review
@@ -1031,12 +1142,13 @@ def _selected_retained_certificate_record(root,scope,record,pending):
     for item in remote_service_certificate_status(root):
         if item["scope_id"]!=scope and (item["state"]=="INVALID" or set(item.get("sans",()))&set(names)):
             raise McpTlsError("conflicting or invalid staged certificate scope",failure_class="CERT_SCOPE_CONFLICT")
+    rollback=pending.get("live_selection",{}).get("operation")=="rollback"
     return {"version":2,"revision":pending["revision"],"state":"STAGED",
-            "current":pending["current"],"previous":record["current"]}
+            "current":pending["current"],"previous":None if rollback else record["current"]}
 
 
 def resolve_remote_service_certificate_candidate(root, *, scope, revision, candidate_revision, operation):
-    """Explicit dual-CAS resolution of the retained successor, never live activation."""
+    """Explicit dual-CAS resolution or short-lived live selection request; never direct activation."""
     from frp_frontend import assert_web_relay_quiescent
     if (any(not isinstance(value,str) or not re.fullmatch(r"[0-9a-f]{64}",value)
             for value in (scope,revision,candidate_revision)) or operation not in ("promote","discard")):
@@ -1052,8 +1164,12 @@ def resolve_remote_service_certificate_candidate(root, *, scope, revision, candi
                 try:
                     assert_web_relay_quiescent(base)
                 except ValueError as exc:
-                    raise McpTlsError("certificate promotion requires verified Relay retirement",
-                                      failure_class="CERT_SCOPE_CONFLICT") from exc
+                    try:
+                        return _request_live_certificate_selection(base,scope,record,pending,
+                            pending.get("live_selection",{}).get("operation","promote"))
+                    except (ValueError,OSError) as unavailable:
+                        raise McpTlsError("certificate promotion requires verified Relay retirement or exact active native generation",
+                                          failure_class="CERT_SCOPE_CONFLICT") from unavailable
                 updated=_selected_retained_certificate_record(base,scope,record,pending)
             else:
                 updated={k:v for k,v in record.items() if k!="pending_replacement"}
@@ -1097,11 +1213,11 @@ def change_remote_service_certificate(root, *, scope, revision, operation):
                 from frp_frontend import assert_web_relay_quiescent
                 try:
                     assert_web_relay_quiescent(_root(root))
-                except ValueError as exc:
-                    raise McpTlsError("certificate rollback requires verified Relay retirement",
-                                      failure_class="CERT_SCOPE_CONFLICT") from exc
+                    live=False
+                except ValueError:
+                    live=True
                 if record.get("pending_replacement") is not None:
-                    raise McpTlsError("resolve retained certificate candidate before rollback",failure_class="CERT_SCOPE_CONFLICT")
+                    raise McpTlsError("resolve retained certificate candidate before rollback; live rollback requires verified Relay retirement or exact active native generation",failure_class="CERT_SCOPE_CONFLICT")
                 if os.path.lexists(_issuance_receipt_path(_root(root))):
                     raise McpTlsError("TLS issuance recovery required before certificate rollback",
                                       failure_class="TLS_ISSUANCE_RECOVERY_REQUIRED")
@@ -1111,6 +1227,13 @@ def change_remote_service_certificate(root, *, scope, revision, operation):
                                       failure_class="CERT_SCOPE_CONFLICT")
                 _, host, cert = _remote_service_cert_identity(previous, scope)
                 validate_remote_service_certificate(cert, previous["key_pem"], hostname=host)
+                if live:
+                    pending={"base_revision":revision,"revision":secrets.token_hex(32),"current":previous}
+                    try:
+                        return _request_live_certificate_selection(root,scope,record,pending,"rollback")
+                    except (ValueError,OSError) as unavailable:
+                        raise McpTlsError("certificate rollback requires verified Relay retirement or exact active native generation",
+                                          failure_class="CERT_SCOPE_CONFLICT") from unavailable
                 updated = {"state": "STAGED", "current": previous, "previous": None}
             updated.update(version=2, revision=secrets.token_hex(32))
             view = _remote_service_record_view(scope, updated)

@@ -750,7 +750,7 @@ class HsiServiceHostnames(unittest.TestCase):
             cancel(third)
             release(lease)
 
-    def test_certificate_successor_binds_all_durable_serving_leases(self,commit_fault=False,journal_fault=False,supervisor_apply=False,finalize_fault=False):
+    def test_certificate_successor_binds_all_durable_serving_leases(self,commit_fault=False,journal_fault=False,supervisor_apply=False,finalize_fault=False,operator_approval=False):
         import runpy
         import frp_mgmt_auth as mgmt
         import drlink_mgmt_sync as sync
@@ -773,6 +773,9 @@ class HsiServiceHostnames(unittest.TestCase):
         material_class=runpy.run_path(str(ROOT/'tests/test-hsi-certificate-scope.py'))['ScopeTests']
         material_class.setUpClass()
         material=material_class()
+        prior_certificate=None
+        if operator_approval=='rollback':
+            prior_certificate=tls._stage_remote_service_material(root,*material.material(('portal.web.example.com',)))
         first=tls._stage_remote_service_material(root,*material.material(('portal.web.example.com',)))
         plan=f.plan_pending_web_ingress(self.plane)
         clients={}
@@ -902,6 +905,43 @@ class HsiServiceHostnames(unittest.TestCase):
         generation.verified_generation=(digest,frozenset(workers))
         generation.verified_web_review=active_review;generation.verified_web_peer=peer
         active.transfer(peer)
+        if operator_approval:
+            from drlink_control_cli import dispatch
+            if operator_approval=='rollback':
+                tls.resolve_remote_service_certificate_candidate(root,scope=first['scope_id'],revision=first['revision'],
+                    candidate_revision=candidate['revision'],operation='discard')
+                cmd=['system','certificate','remote-service','rollback',first['scope_id'],first['revision']]
+            else:
+                cmd=['system','certificate','remote-service','promote',first['scope_id'],first['revision'],candidate['revision']]
+            with mock.patch('sys.stdin',io.StringIO('n\n')),contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(dispatch(cmd,plane=self.plane),1)
+            self.assertNotIn('live_selection',tls.remote_service_certificate_status(root)[0].get('pending_replacement',{}))
+            with mock.patch('sys.stdin',io.StringIO('y\n')),contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(dispatch(cmd,plane=self.plane),0)
+            self.assertIn('Live rollback requested; NOT ACTIVE' if operator_approval=='rollback'
+                          else 'Live selection requested; NOT ACTIVE',output.getvalue())
+            self.assertNotIn('PRIVATE KEY',output.getvalue())
+            candidate=tls.remote_service_certificate_status(root)[0]['pending_replacement']
+            if operator_approval=='rollback':
+                self.assertEqual(candidate['fingerprint_sha256'],prior_certificate['fingerprint_sha256'])
+                self.assertNotEqual(candidate['revision'],prior_certificate['revision'])
+            self.assertEqual(candidate['live_selection']['prior_sha256'],digest)
+            self.assertEqual(candidate['live_selection']['resource_digest'],snapshot['digest'])
+            self.assertEqual(f.plan_pending_web_ingress(self.plane),plan)
+            with mock.patch.object(tls,'_native_boot_id',return_value='12345678-1234-1234-1234-123456789abc'):
+                with self.assertRaisesRegex(ValueError,'previous boot'):
+                    tls._live_certificate_selection_current(root,first['scope_id'],candidate)
+            with mock.patch.object(time,'monotonic_ns',return_value=candidate['live_selection']['deadline_ns']):
+                with self.assertRaisesRegex(ValueError,'expired'):
+                    tls._live_certificate_selection_current(root,first['scope_id'],candidate)
+            self.plane.conn.execute('BEGIN')
+            try:
+                review=tls.review_retained_web_certificate_successor(self.plane,scope=first['scope_id'],
+                    revision=first['revision'],candidate_revision=candidate['revision'])
+            finally:
+                self.plane._rollback_open_transaction()
+            self.assertEqual(review['live_selection'],candidate['live_selection'])
+            receipt=observe()
         resources=f.NativeWebIngressResources(self.plane,review['successor'],workspace=workspace,
             relay_bindings=bindings,directory=directory,worker_uid=os.geteuid(),http_port=18480,
             prior_sha256=digest,predecessor=active,certificate_successor=review,
@@ -1062,6 +1102,9 @@ class HsiServiceHostnames(unittest.TestCase):
             self.assertTrue(scheduler.current())
         def apply():
             if supervisor_apply:
+                if operator_approval:
+                    self.assertEqual(owner.reconcile_live_certificate_selection(),'SCHEDULED')
+                    return {'state':'SCHEDULED','config_sha256':owner.sha256,'predecessor':'DRAINING'}
                 return owner.apply_staged_web_certificate_successor()
             return tls.transition_private_relay_frontend(root,expected_sha256=digest,
                 previous_reviews=controls,current_reviews=controls,review_current=lambda:controls,
@@ -1164,6 +1207,11 @@ class HsiServiceHostnames(unittest.TestCase):
                 self.assertEqual(committed['certificate_commit'],transaction.commit_receipt)
             self.assertEqual(f.plan_pending_web_ingress(self.plane),review['successor'])
             self.assertEqual(tls.select_remote_service_certificate(root,'portal.web.example.com')['revision'],candidate['revision'])
+            if operator_approval=='rollback':
+                self.assertIsNone(tls.remote_service_certificate_status(root)[0]['rollback_candidate'])
+            if operator_approval:
+                self.assertNotIn('pending_replacement',tls.remote_service_certificate_status(root)[0])
+                self.assertIsNone(owner.reconcile_live_certificate_selection())
             updated=({lid:lane['lease'] for lid,lane in supervisor._lanes.items()} if supervisor_apply
                      else transaction.committed_leases)
             self.assertEqual(set(updated),{lease['lease_id'] for lease in leases})
@@ -1214,6 +1262,12 @@ class HsiServiceHostnames(unittest.TestCase):
 
     def test_certificate_successor_commit_uncertainty_fences_all_leases(self):
         self.test_certificate_successor_binds_all_durable_serving_leases(commit_fault=True)
+
+    def test_operator_confirmed_live_certificate_selection_supervisor(self):
+        self.test_certificate_successor_binds_all_durable_serving_leases(supervisor_apply=True,operator_approval=True)
+
+    def test_operator_confirmed_live_certificate_rollback_supervisor(self):
+        self.test_certificate_successor_binds_all_durable_serving_leases(supervisor_apply=True,operator_approval='rollback')
 
     def test_certificate_successor_supervisor_schedules_only_finalized_cohort(self):
         self.test_certificate_successor_binds_all_durable_serving_leases(supervisor_apply=True)

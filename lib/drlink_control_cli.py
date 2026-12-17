@@ -1581,7 +1581,7 @@ def _remote_service_certificate(plane: ControlPlane, rest):
             if not _confirm_from_stdin(
                     "Confirm certificate candidate %s for scope %s current %s candidate %s? %s [y/N]" % (
                         operation,scope,revision,candidate_revision,
-                        "Promotion requires verified Relay retirement; no live activation." if operation=="promote"
+                        "Select when retired, or request live selection with exact active generation and all serving consents." if operation=="promote"
                         else "Discard preserves the selected certificate and its renewal policy.")):
                 sys.stdout.write("Cancelled. No changes applied.\n")
                 return 1
@@ -1589,13 +1589,15 @@ def _remote_service_certificate(plane: ControlPlane, rest):
                 revision=revision,candidate_revision=candidate_revision,operation=operation)
             mcp_tls._audit(plane,"remote_service_certificate_candidate_"+operation,hostname=scope,
                 extra={"revision":view["revision"],"candidate_revision":candidate_revision},purpose="remote-service")
+            if view.get("live_selection"):
+                sys.stdout.write("Live selection requested; NOT ACTIVE. Check certificate status for the selected revision.\n")
             sys.stdout.write(json.dumps(view,indent=2)+"\n")
             return 0
         if len(rest) == 3 and rest[0] in ("rollback", "revoke"):
             operation, scope, revision = rest
             if not _confirm_from_stdin(
                     "Confirm staged certificate %s for scope %s revision %s? %s No MCP change. [y/N]"
-                    % (operation, scope, revision, "Rollback requires verified Relay retirement." if operation=="rollback"
+                    % (operation, scope, revision, "Restore when retired, or request live rollback with exact active generation and all serving consents." if operation=="rollback"
                        else "Revocation withdraws current scope and all retained private material; this may retire web Relay routes.")):
                 sys.stdout.write("Cancelled. No changes applied.\n")
                 return 1
@@ -1604,6 +1606,8 @@ def _remote_service_certificate(plane: ControlPlane, rest):
             mcp_tls._audit(plane, "remote_service_certificate_" + operation,
                            hostname=view["scope_id"], extra={"revision": view["revision"],
                            "fingerprint": view["fingerprint_sha256"]}, purpose="remote-service")
+            if view.get("live_selection"):
+                sys.stdout.write("Live rollback requested; NOT ACTIVE. Check certificate status for the selected revision.\n")
             sys.stdout.write(json.dumps(view, indent=2) + "\n")
             return 0
         if len(rest) == 3 and rest[0] == "import-origin-trust" and not any(arg.startswith("-") for arg in rest[1:]):

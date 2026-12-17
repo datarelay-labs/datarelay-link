@@ -3092,7 +3092,7 @@ class SharedRelayFrontendOwner:
                     if scheduler is not None:
                         result=self.recheck_web_ingress()
                         self._release_unpublished_web_replacements()
-                        certificate=self.reconcile_staged_web_certificate_successor()
+                        certificate=self.reconcile_live_certificate_selection()
                         if certificate is not None:
                             result['certificate_successor']=certificate
                         if (getattr(self,"_web_predecessor",None) is not None
@@ -3733,6 +3733,60 @@ class SharedRelayFrontendOwner:
             if not self.discard_staged_web_successor():
                 raise ValueError('stale certificate successor discard unconfirmed')
             return 'STALE_DISCARDED'
+
+    def reconcile_live_certificate_selection(self):
+        """Execute one exact operator-approved selection through existing owner.
+
+        Imports alone confer no selection authority. The persisted request
+        is short-lived and bound to the existing native generation; neither
+        a stale stage nor a recovered generation can replay its consent.
+        """
+        import drlink_mcp_tls as tls
+        from frp_control_locks import acquire_lifecycle_lock
+        with self.supervisor._lock:
+            stage=getattr(self,'_web_successor',None)
+            if stage is not None:
+                state=self.reconcile_staged_web_certificate_successor()
+                if (state=='AUTHORIZED_NOT_ACTIVE'
+                        and stage['certificate_successor'].get('live_selection') is not None):
+                    # The transaction independently rechecks the exact
+                    # approved request and all consents under lifecycle lock.
+                    try:
+                        result=self.apply_staged_web_certificate_successor()
+                    except (ValueError,tls.McpTlsError):
+                        if self.blocked:
+                            raise
+                        return 'SELECTION_DEFERRED'
+                    return result['state']
+                return state
+            if (self.blocked or self._web_stage is None
+                    or getattr(self,'_web_predecessor',None) is not None
+                    or getattr(self.supervisor,'_draining_ingress',None) is not None
+                    or self._published_preparation_id() is not None):
+                return None
+            candidates=[]
+            with acquire_lifecycle_lock(self.generation.base,timeout=30):
+                for item in tls.remote_service_certificate_status(self.generation.base):
+                    pending=item.get('pending_replacement',{})
+                    if 'live_selection' not in pending:
+                        continue
+                    try:
+                        tls._live_certificate_selection_current(self.generation.base,item['scope_id'],pending)
+                    except ValueError:
+                        continue
+                    candidates.append((item['scope_id'],item['revision'],pending['revision']))
+            if not candidates:
+                return None
+            if len(candidates)!=1:
+                raise ValueError('ambiguous live certificate selection requests')
+            scope,revision,candidate_revision=candidates[0]
+            try:
+                self.stage_web_certificate_successor(scope=scope,revision=revision,candidate_revision=candidate_revision)
+            except (ValueError,tls.McpTlsError):
+                if self.blocked:
+                    raise
+                return 'SELECTION_DEFERRED'
+            return 'CONSENT_PENDING'
 
     def observe_certificate_successor(self,owner_id,request):
         """Return only the authenticated owner's live proof and opaque candidate."""

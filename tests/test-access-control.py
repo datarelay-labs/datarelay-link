@@ -2334,6 +2334,42 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
                 owner.reconcile_staged_web_certificate_successor()
             owner.discard_staged_web_successor.assert_called_once()
 
+    def test_live_certificate_selection_reconciliation_requires_explicit_operator_request(self):
+        from unittest import mock
+        from threading import RLock
+        import drlink_mcp_tls as tls
+        owner=object.__new__(self.plugin.SharedRelayFrontendOwner)
+        owner.supervisor=mock.Mock(_lock=RLock(),_draining_ingress=None)
+        owner.generation=mock.Mock(base=self.root)
+        owner.blocked=False;owner._web_stage={};owner._web_predecessor=None;owner._web_successor=None
+        owner._published_preparation_id=mock.Mock(return_value=None)
+        owner.stage_web_certificate_successor=mock.Mock()
+        owner.apply_staged_web_certificate_successor=mock.Mock(return_value={'state':'SCHEDULED'})
+        owner.reconcile_staged_web_certificate_successor=mock.Mock(return_value='AUTHORIZED_NOT_ACTIVE')
+        pending={'revision':'b'*64}
+        item={'scope_id':'a'*64,'revision':'c'*64,'pending_replacement':pending}
+        with mock.patch.object(tls,'remote_service_certificate_status',return_value=[item]), \
+                mock.patch.object(tls,'_live_certificate_selection_current',return_value={}) as current:
+            self.assertIsNone(owner.reconcile_live_certificate_selection())
+            owner.stage_web_certificate_successor.assert_not_called()
+            pending['live_selection']={'request_id':'d'*32}
+            current.side_effect=ValueError('expired')
+            self.assertIsNone(owner.reconcile_live_certificate_selection())
+            owner.stage_web_certificate_successor.assert_not_called()
+            current.side_effect=None
+            self.assertEqual(owner.reconcile_live_certificate_selection(),'CONSENT_PENDING')
+            owner.stage_web_certificate_successor.assert_called_once_with(scope=item['scope_id'],revision=item['revision'],candidate_revision=pending['revision'])
+            owner._web_successor={'certificate_successor':{}}
+            self.assertEqual(owner.reconcile_live_certificate_selection(),'AUTHORIZED_NOT_ACTIVE')
+            owner.apply_staged_web_certificate_successor.assert_not_called()
+            owner._web_successor['certificate_successor']['live_selection']=pending['live_selection']
+            owner.reconcile_staged_web_certificate_successor.return_value='CONSENT_PENDING'
+            self.assertEqual(owner.reconcile_live_certificate_selection(),'CONSENT_PENDING')
+            owner.apply_staged_web_certificate_successor.assert_not_called()
+            owner.reconcile_staged_web_certificate_successor.return_value='AUTHORIZED_NOT_ACTIVE'
+            self.assertEqual(owner.reconcile_live_certificate_selection(),'SCHEDULED')
+            owner.apply_staged_web_certificate_successor.assert_called_once()
+
     def test_certificate_v5_dispatch_requires_installed_owner_and_never_applies_implicitly(self):
         from unittest import mock
         from threading import RLock
