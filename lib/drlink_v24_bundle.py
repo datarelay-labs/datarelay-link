@@ -446,6 +446,7 @@ def _validate_remote_service_item(item: dict) -> dict:
         "name": name,
         "destination": dest.strip(),
         "service": svc.strip(),
+        **({"publication":"port"} if "publication" in item else {}),
     }
     if "enabled" in item:
         out["enabled"] = _parse_bool_field(item.get("enabled"))
@@ -2914,6 +2915,7 @@ def export_configuration_v24(plane: ControlPlane, *, live_pending=False) -> str:
             services.append(
                 {
                     "name": row["name"],
+                    "publication": "port",
                     "destination": row["destination"],
                     "service": row["service_object"],
                     "enabled": bool(row["enabled"]),

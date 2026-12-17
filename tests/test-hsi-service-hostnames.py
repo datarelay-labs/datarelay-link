@@ -125,10 +125,21 @@ class HsiServiceHostnames(unittest.TestCase):
             self.assertIn("https://"+record["public_hostname"],output.getvalue())
             self.assertIn("PENDING_INGRESS",output.getvalue())
             self.assertIn("not live ingress verification",output.getvalue())
+            self.assertIn("FQDN configuration readiness",output.getvalue())
+            self.assertIn("Blocked:",output.getvalue())
+            self.assertIn("covering staged certificate missing",output.getvalue())
             self.assertNotIn(":443",output.getvalue().split("https://"+record["public_hostname"],1)[0])
         self.assertEqual(self.plane.current_revision(),revision)
         row=self.plane.conn.execute("SELECT enabled,public_port FROM published_services WHERE id=?",(record["id"],)).fetchone()
         self.assertEqual(tuple(row),(0,None))
+        for plan in ({"routes":[]},{"routes":[{"id":record["id"],"owner_id":OWNER_A,
+                         "generation":record["generation"]+1,"hostname":record["public_hostname"]}]}):
+            output=io.StringIO()
+            with mock.patch.object(frp_frontend,"plan_pending_web_ingress",return_value=plan),contextlib.redirect_stdout(output):
+                self.assertEqual(cli.handle_show(self.plane,["managed-host",OWNER_A,"remote-services"]),0)
+            self.assertIn("Review unavailable or publication changed",output.getvalue())
+            self.assertIn("PENDING_INGRESS",output.getvalue())
+        self.assertEqual(self.plane.current_revision(),revision)
 
     def test_pending_fqdn_explicit_collision_legacy_migration_and_tls_validation(self):
         cfg=Path(self.tmp,"etc/drlink/config.json")
@@ -8514,6 +8525,75 @@ class HsiServiceHostnames(unittest.TestCase):
         self.assertTrue(v24.pending_web_managed_record(self.plane,OWNER_A,"portal")["desired_enabled"])
         self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM port_reservations").fetchone()[0],0)
         self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM managed_remote_service_requests").fetchone()[0],0)
+
+    def test_explicit_legacy_tcp_web_wizard_and_port_bundle_mode(self):
+        from drlink_v24_wizard import ScriptedIO,set_wizard_io
+        import drlink_mgmt_sync as mgmt
+        cfg=Path(self.tmp,"etc/drlink/config.json")
+        registry=Path(self.tmp,"var/lib/drlink/runtime/client-inventory.json")
+        registry.parent.mkdir(parents=True,exist_ok=True)
+        registry.write_text(json.dumps({"schema_version":2,"clients":{OWNER_A:{"services":{}}}}))
+        cfg.write_text(json.dumps({"role":"server","publication_domain":"web.example.com",
+                                   "registry_file":str(registry)}))
+        v24.set_service_object(self.plane,"custom-web",type="tcp",port=8181,oneshot=True)
+        def run(answers):
+            out=[]
+            set_wizard_io(ScriptedIO(answers,out=out))
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(cli.handle_set(self.plane,["managed-host",OWNER_A,"remote-service","custom"]),0)
+            finally:
+                set_wizard_io(None)
+            return "".join(out)
+        before=self.plane.current_revision()
+        obj=v24.get_service_object(self.plane,"custom-web")
+        text=run(["","custom-web","","none","4","0"])
+        self.assertIn("Origin application (explicit Web intent)",text)
+        self.assertEqual(self.plane.current_revision(),before)
+        text=run(["","custom-web","","none","4","https","3"])
+        self.assertIn("PENDING_INGRESS",text)
+        self.assertEqual(self.plane.current_revision(),before)
+        text=run(["","custom-web","","none","4","https","1"])
+        row=v24.pending_web_managed_record(self.plane,OWNER_A,"custom")
+        self.assertEqual((row["application"],row["public_scheme"],row["tls_mode"]),("https","https","server"))
+        self.assertEqual(v24.get_service_object(self.plane,"custom-web"),obj)
+        self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM port_reservations").fetchone()[0],0)
+        # Explicit Port export/plan survives even for an application-classified
+        # TCP object; snapshots cannot silently acquire future Web defaults.
+        self.plane.conn.execute("INSERT INTO agent_remote_services(name,destination,service_object,enabled,updated_at)"
+            " VALUES('port-copy','this-host','https',0,'now')")
+        self.plane.commit_if_autonomous()
+        with mock.patch.object(v24,"detect_cli_role",return_value="agent"), \
+             mock.patch.object(mgmt,"use_live_mgmt_path",return_value=False):
+            snapshot=export_configuration_v24(self.plane)
+            parsed=parse_v24_bundle(snapshot)["body"]["remoteServices"]
+            self.assertEqual(parsed[0]["publication"],"port")
+            plan=prepare_v24_plan(self.plane,snapshot,role="agent")
+            self.assertTrue(plan.no_change)
+            self.assertEqual(plan.raw["remoteServices"][0]["publication"],"port")
+        with self.assertRaisesRegex(BundleError,"unsupported port publication"):
+            _validate_remote_service_item({"name":"x","destination":"this-host","service":"https","publication":"invalid"})
+
+    def test_agent_pending_web_wizard_cancel_is_read_only(self):
+        from drlink_v24_wizard import ScriptedIO,_reviewed_web_wizard
+        import drlink_mgmt_sync as mgmt
+        cfg=Path(self.tmp,"etc/drlink/config.json")
+        registry=Path(self.tmp,"var/lib/drlink/runtime/client-inventory.json")
+        registry.parent.mkdir(parents=True,exist_ok=True)
+        registry.write_text(json.dumps({"schema_version":2,"clients":{OWNER_A:{"services":{}}}}))
+        cfg.write_text(json.dumps({"role":"server","publication_domain":"web.example.com",
+                                   "registry_file":str(registry)}))
+        v24.change_pending_web_managed(self.plane,OWNER_A,"portal",{"service":"https","enabled":"yes"})
+        catalog=mgmt.build_catalog_payload(self.plane,machine_id=OWNER_A)
+        before=self.plane.current_revision()
+        with mock.patch.object(mgmt,"fetch_server_catalog",return_value=catalog), \
+             mock.patch.object(mgmt,"refresh_pending_web_projection") as refresh, \
+             mock.patch.object(v24,"change_pending_web_agent") as change, \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(_reviewed_web_wizard(self.plane,ScriptedIO(["3"],out=[]),"portal"),0)
+            refresh.assert_not_called()
+            change.assert_not_called()
+        self.assertEqual(self.plane.current_revision(),before)
 
     def test_managed_server_pending_fqdn_cli_and_reviewed_cancel(self):
         cfg=Path(self.tmp,"etc/drlink/config.json")

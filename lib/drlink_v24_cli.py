@@ -363,6 +363,44 @@ _CONNECTION_DISPLAY_NOTE = (
 )
 
 
+def _show_pending_web_readiness(plane, rows):
+    """Read-only plan diagnostics, never an installed serving observation.
+
+    Use the canonical planner once for the displayed FQDN rows. An exact
+    generation match is necessary before explaining prerequisites; never
+    infer health or exposure from a reviewed plan or from a certificate.
+    """
+    selected=[r for r in rows if r["publication_mode"]=="fqdn"]
+    if not selected:
+        return
+    import frp_frontend as frontend
+    import drlink_mcp_tls as tls
+    import sqlite3
+    try:
+        plan=frontend.plan_pending_web_ingress(plane)
+        routes={r["id"]:r for r in plan["routes"]}
+    except (ControlPlaneError,tls.McpTlsError,OSError,ValueError,KeyError,TypeError,sqlite3.Error):
+        routes={}
+    sys.stdout.write("\nFQDN configuration readiness (live ingress unverified):\n")
+    for row in selected:
+        route=routes.get(row["id"])
+        if (route is None or route["owner_id"]!=row["client_id"]
+                or route["generation"]!=row["row_version"]
+                or route["hostname"]!=row["public_hostname"]):
+            detail="Review unavailable or publication changed; review again."
+        elif route["state"]=="DESIRED_DISABLED":
+            detail="Desired state disabled."
+        elif route["blockers"]:
+            # The planner's messages may contain multiline exception text;
+            # only show a bounded first line in the local operator view.
+            detail="Blocked: "+"; ".join(" ".join(str(b).split())[:240] for b in route["blockers"][:4])
+        elif route["state"]=="REVIEWED_INTENT":
+            detail="Intent reviewed; native ingress and target health not verified."
+        else:
+            detail="Pending ingress review."
+        sys.stdout.write("  %s (%s): %s\n" % (row["name"],row["public_hostname"],detail))
+
+
 def _agent_authenticated_management(plane, runtime_level):
     """One bounded signed Server catalog read before projecting Agent HEALTHY.
 
@@ -827,6 +865,7 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             sys.stdout.write("  ".join(str(value).ljust(widths[i]) for i, value in enumerate(line)).rstrip() + "\n")
         sys.stdout.write("\nTotal: %d Managed Services\n" % len(table))
         sys.stdout.write(_CONNECTION_DISPLAY_NOTE)
+        _show_pending_web_readiness(plane,rows)
         return 0
     if res in ("managed-hosts",):
         _require_server(plane, "Managed Hosts")
@@ -910,7 +949,7 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         client = plane.require_client(rest[1])
         if view == "remote-services":
             services = plane.conn.execute(
-                "SELECT s.name, s.public_port, s.public_hostname, s.enabled, s.publication_mode, "
+                "SELECT s.id, s.client_id, s.row_version, s.name, s.public_port, s.public_hostname, s.enabled, s.publication_mode, "
                 "s.publication_intent_json, s.service_type, s.target_port, m.destination_name, m.status, "
                 "m.service_object_id, m.pending_allocation, m.runtime_verified, "
                 "o.name AS object_name, o.type AS object_type, o.application AS object_application "
@@ -961,6 +1000,7 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                 )
             if services:
                 sys.stdout.write(_CONNECTION_DISPLAY_NOTE)
+                _show_pending_web_readiness(plane,services)
             latest = {}
             for request in v24.managed_remote_service_requests(plane, client["id"]):
                 latest.setdefault(request["name"].lower(), request)

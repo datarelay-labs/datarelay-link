@@ -307,7 +307,7 @@ function Invoke-FrpInteractiveRemoteWizard {
     $webChoice=$false
     if (-not $existing -and $catalog) {
         $obj=@($catalog.serviceObjects | Where-Object { $_ -and $_.name -ieq $service })
-        if ($obj.Count -eq 1 -and $obj[0].type -ceq 'tcp' -and $obj[0].application -cin @('http','https') -and
+        if ($obj.Count -eq 1 -and $obj[0].type -ceq 'tcp' -and
             (Test-FrpV24PendingWebCatalogMarker -Catalog $catalog)) {
             $webChoice=$true
         }
@@ -319,8 +319,18 @@ function Invoke-FrpInteractiveRemoteWizard {
                 $catalog=Get-FrpV24Catalog -ReadOnly -RequireLive
                 $live=Get-FrpV24PendingWebRecord -Name $Name -Catalog $catalog
                 if ($live) { throw 'ERROR: PUBLICATION_CONFLICT: FQDN appeared during review' }
+                $objects=@($catalog.serviceObjects | Where-Object { $_ -and $_.name -ieq $service })
+                if ($objects.Count -ne 1 -or $objects[0].type -cne 'tcp') {
+                    throw 'ERROR: FQDN requires an ordinary TCP Service Object'
+                }
+                $app=$objects[0].application
+                if ($app -cnotin @('http','https')) {
+                    $app=Read-FrpInteractiveLine -Prompt 'Origin application (explicit http/https; empty cancels): ' -NoCompletion
+                    if (-not $app) { Write-Host 'No changes were applied.'; return }
+                    if ($app -cnotin @('http','https')) { throw 'ERROR: choose http or https' }
+                }
                 Invoke-FrpInteractivePendingWebWizard -Name $Name -Catalog $catalog -Current $null -Initial @{
-                    name=$Name;publication='fqdn';destination=$dest;service=$service;enabled=($enabled -ieq 'enabled')
+                    name=$Name;publication='fqdn';destination=$dest;service=$service;enabled=($enabled -ieq 'enabled');application=$app
                 }
             } catch { Write-Host $_.Exception.Message }
             return
@@ -329,7 +339,7 @@ function Invoke-FrpInteractiveRemoteWizard {
         $answer = Read-FrpInteractiveLine -Prompt 'Apply changes? [y/N]: ' -NoCompletion
     }
     if ($answer -ine 'y' -and $answer -ine 'yes') { Write-Host 'No changes were applied.'; return }
-    Invoke-FrpInteractiveCommand -Entry $Entry -Tokens @('set','remote-service',$Name,'destination',$dest,'service',$service,$enabled)
+    Invoke-FrpInteractiveCommand -Entry $Entry -Tokens @('set','remote-service',$Name,'destination',$dest,'service',$service,'publication','port',$enabled)
 }
 
 function Invoke-FrpInteractiveMenu {

@@ -1969,15 +1969,15 @@ def _remote_service_destination_error(plane: ControlPlane, value: str, names: li
 
 
 def _web_object_application(plane, service, *, agent):
-    """Use explicit effective metadata; never infer from service name or port."""
+    """Return classified application or ordinary TCP eligibility, never infer Web."""
     if agent:
         row = plane.conn.execute("SELECT payload FROM agent_object_catalog WHERE "
                                  "kind='service-object' AND name=? COLLATE NOCASE",(service,)).fetchone()
         if row:
             obj = json.loads(row["payload"])
-            return obj.get("application") if obj.get("type") == "tcp" else None
+            return (obj.get("application") or "tcp") if obj.get("type") == "tcp" else None
     obj = v24.get_service_object(plane,service)
-    return obj["application"] if obj and obj["type"] == "tcp" else None
+    return (obj["application"] or "tcp") if obj and obj["type"] == "tcp" else None
 
 
 def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None):
@@ -1994,7 +1994,8 @@ def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None):
         catalog = mgmt.fetch_server_catalog(root=plane.root)
         epoch,records = mgmt.pending_web_catalog_records(catalog)
         current = next((r for r in records if r["name"].casefold()==name.casefold()),None)
-        mgmt.refresh_pending_web_projection(plane,catalog)
+        # A review/cancel must not refresh the persisted Agent projection.
+        # The existing write path checks cached and reviewed identities at Apply.
     if initial is not None and current:
         raise ControlPlaneError("PUBLICATION_CONFLICT: review existing FQDN instead")
     if initial is None and not current:
@@ -2003,14 +2004,15 @@ def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None):
     if current:
         values = dict(current)
     else:
-        if managed:
-            app = _web_object_application(plane,initial["service"],agent=False)
-        else:
-            obj = next((r for r in catalog.get("serviceObjects",[])
-                        if str(r.get("name","")).casefold()==initial["service"].casefold()),{})
-            app = obj.get("application") if obj.get("type")=="tcp" else None
+        objects = [r for r in catalog.get("serviceObjects",[])
+                   if str(r.get("name","")).casefold()==initial["service"].casefold()]
+        if len(objects)!=1 or objects[0].get("type")!="tcp":
+            raise ControlPlaneError("FQDN requires an ordinary TCP Service Object")
+        app=objects[0].get("application")
         if app not in ("http","https"):
-            raise ControlPlaneError("FQDN requires explicit HTTP/HTTPS Service Object")
+            # Explicit per-publication override, not a change to the shared
+            # Service Object, and never a guess based on its port or name.
+            app=_ask_choice(io,"Origin application (explicit Web intent)",["http","https"])
         values = dict(destination=initial["destination"],service=initial["service"],
                       desired_enabled=initial["enabled"],application=app,public_scheme=app,
                       tls_mode="server" if app=="https" else None,
@@ -2240,7 +2242,7 @@ def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
                     hostname_review,
                     "Enabled     : %s" % ("YES" if enabled else "NO"),
                 ],
-                offer_web=not existing and not session.inline and _web_object_application(plane,service,agent=True) in ("http","https"),
+                offer_web=not existing and not session.inline and _web_object_application(plane,service,agent=True) in ("tcp","http","https"),
             )
             if action == "web":
                 return _reviewed_web_wizard(plane,io,name,initial=session.draft)
@@ -2364,7 +2366,7 @@ def run_managed_remote_service_wizard(plane: ControlPlane, host: str, name: str)
                 "Enabled      : %s" % ("YES" if enabled else "NO"),
                 "Hostname     : %s" % (hostname or "-"),
                 "Apply        : queued for owning Agent; no access policy change",
-            ], offer_web=not existing and not session.inline and _web_object_application(plane,service,agent=False) in ("http","https"))
+            ], offer_web=not existing and not session.inline and _web_object_application(plane,service,agent=False) in ("tcp","http","https"))
             if action == "web":
                 return _reviewed_web_wizard(plane,io,name,client=client,initial=session.draft)
             if action == "cancel":

@@ -15,6 +15,8 @@ try {
         @{name='invalid-enabled';valid=$false;item=@{name='keep';destination='this-host';service='ssh';enabled='sometimes'}},
         @{name='unknown-item-field';valid=$false;item=@{name='keep';destination='this-host';service='ssh';typo='x'}},
         @{name='existing-omitted-fields';valid=$true;item=@{name='keep'}},
+        @{name='explicit-port';valid=$true;item=@{name='keep';publication='port'}},
+        @{name='port-web-conflict';valid=$false;item=@{name='keep';publication='port';application='http'}},
         @{name='existing-enabled-patch';valid=$true;item=@{name='keep';enabled=$true}},
         @{name='hostname-change';valid=$true;op='UPDATE';hostname='new.example.com';item=@{name='keep';publicHostname='NEW.Example.com.'}},
         @{name='hostname-equivalent';valid=$true;op='NO_CHANGE';hostname='old.example.com';item=@{name='keep';publicHostname='OLD.Example.com.'}},
@@ -65,6 +67,12 @@ try {
     }
     $text = Export-FrpV24AgentBundleText
     Assert-FrpTrue ($text -match "publicHostname: 'old.example.com'") 'export retains hostname'
+    Assert-FrpTrue ($text -match 'publication: port') 'export pins Port mode for future Web defaults'
+    $file=Join-Path $env:FRP_WINDOWS_ROOT 'port-snapshot.yaml'
+    Set-Content -LiteralPath $file -Value $text
+    $roundtrip=Get-FrpV24BundlePlan -Bundle (Read-FrpV24AgentBundle -Path $file)
+    Assert-FrpEqual 'NO_CHANGE' $roundtrip[0].op 'explicit Port export roundtrip'
+    Assert-FrpEqual 'port' $roundtrip[0].item.publication 'review preserves explicit Port intent'
     $record = ConvertTo-FrpServiceRecord -Item @{id='keep';local_port=22;public_hostname=''}
     Assert-FrpTrue (Test-FrpObjectHasProperty -Object $record -Name 'public_hostname') 'state normalization retains explicit clear'
     Assert-FrpEqual '' $record.public_hostname 'empty hostname survives normalization'

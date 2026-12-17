@@ -2773,6 +2773,7 @@ function Export-FrpV24AgentBundleText {
         $item = $map[$key]
         $count++
         [void]$lines.Add(('    - name: {0}' -f (ConvertTo-FrpV24YamlScalar -Text ([string]$item.id))))
+        [void]$lines.Add('      publication: port')
         [void]$lines.Add(('      destination: {0}' -f (ConvertTo-FrpV24YamlScalar -Text ([string]$item.destination))))
         [void]$lines.Add(('      service: {0}' -f (ConvertTo-FrpV24YamlScalar -Text ([string]$item.service_object))))
         [void]$lines.Add(('      enabled: {0}' -f $(if ($item.enabled -eq $false) { 'false' } else { 'true' })))
