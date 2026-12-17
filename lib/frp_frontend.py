@@ -1437,6 +1437,15 @@ def _web_relay_certificate_runtime_digest(lease):
 
 
 def web_relay_effective_plan_digest(lease):
+    """Return only a serving-effective plan, never a prepared DB receipt."""
+    effective=_validated_certificate_plan_digest(lease)
+    if ('certificate_authority' in lease
+            and lease['certificate_authority']['state']!='COMMITTED'):
+        raise ValueError('certificate lease authority awaits durable journal commit')
+    return effective
+
+
+def _validated_certificate_plan_digest(lease):
     """Original signed scope or a separately committed certificate-only binding.
 
     The signed scope, Agent credential, enrollment and runtime claim stay
@@ -1448,12 +1457,13 @@ def web_relay_effective_plan_digest(lease):
     if 'certificate_authority' not in lease:
         return scope['plan_digest']
     authority=lease['certificate_authority']
-    fields={'schema_version','prior_plan_digest','plan_digest','runtime_digest',
+    fields={'schema_version','state','prior_plan_digest','plan_digest','runtime_digest',
             'consent','native_commit','intent_digest','digest'}
     def digest(v):
         return isinstance(v,str) and re.fullmatch(r'[0-9a-f]{64}',v) is not None
     if (not isinstance(authority,dict) or set(authority)!=fields
-            or type(authority['schema_version']) is not int or authority['schema_version']!=1
+            or type(authority['schema_version']) is not int or authority['schema_version']!=2
+            or authority['state'] not in ('PREPARED','COMMITTED')
             or not all(digest(authority[k]) for k in ('prior_plan_digest','plan_digest',
                 'runtime_digest','intent_digest','digest'))
             or authority['digest']!=_web_ingress_digest({k:v for k,v in authority.items() if k!='digest'})
@@ -1913,7 +1923,9 @@ def _web_relay_leases_locked(plane):
         if 'promotion_anchor' in lease:
             _validate_web_relay_promotion_anchor(lease)
         if 'certificate_authority' in lease:
-            web_relay_effective_plan_digest(lease)
+            # Prepared receipts retain ports for quarantine/recovery, but
+            # cannot enter any effective-plan or admission check.
+            _validated_certificate_plan_digest(lease)
         scope=lease['scope']
         ports=_web_relay_lease_ports(lease)
         owner=scope.get('owner_id')
@@ -2971,6 +2983,7 @@ class NativeWebCertificateTransition:
         self.review,self.cohort,self.consents=deepcopy((review,cohort,consents))
         self.leases,self.control_reviews,self.serving_anchors=deepcopy((leases,control_reviews,serving_anchors))
         self.intent=None
+        self.prepared_leases=None
         self.committed_leases=None
         self.commit_receipt=None
         self.assert_current()
@@ -2996,7 +3009,6 @@ class NativeWebCertificateTransition:
 
     def commit(self):
         import drlink_mcp_tls as tls
-        import drlink_mgmt_sync as mgmt
         from copy import deepcopy
         plane=self.plane
         generation=self.generation
@@ -3050,47 +3062,93 @@ class NativeWebCertificateTransition:
                 updated={}
                 for lease in self.leases:
                     lid=lease['lease_id']
-                    authority={'schema_version':1,'prior_plan_digest':fresh['prior_plan_digest'],
+                    authority={'schema_version':2,'state':'PREPARED','prior_plan_digest':fresh['prior_plan_digest'],
                         'plan_digest':fresh['successor_plan_digest'],
                         'runtime_digest':_web_relay_certificate_runtime_digest(lease),
                         'consent':deepcopy(self.consents[lid]),'native_commit':deepcopy(commit),
                         'intent_digest':commit['intent_digest']}
                     authority['digest']=_web_ingress_digest(authority)
                     value={**lease,'certificate_authority':authority}
-                    web_relay_effective_plan_digest(value)
+                    _validated_certificate_plan_digest(value)
                     _web_relay_store_lease(plane,value)
                     updated[lid]=value
-                # A write is not sufficient: review every new effective scope
-                # against current selected material and unchanged policy.
+                # This first DB transaction only retains the new authority.
+                # A durable journal receipt is required before the second
+                # transaction may make any of these scopes effective.
                 if _web_relay_leases_locked(plane)[0]!=updated:
-                    raise ValueError('certificate successor lease commit incomplete')
-                for lease in updated.values():
-                    owner=lease['scope']['owner_id']
-                    auth=mgmt.MgmtAuthContext(owner,state['clients'][owner],'',0,allocator=self.allocator)
-                    _review_current_web_relay_scope_locked(plane,auth,lease,state)
+                    raise ValueError('certificate successor lease preparation incomplete')
                 if native_proof()!=(observed,commit):
                     raise ValueError('certificate transition native proof changed before commit')
                 return updated
-            updated=plane.operate('web-certificate-generation-commit',
-                'Selected reviewed certificate and atomically bound every serving lease; no scheduler handoff',writer)
+            updated=plane.operate('web-certificate-generation-prepare',
+                'Selected reviewed certificate and retained prepared authority for every lease; no serving grant',writer)
             if _web_relay_leases_locked(plane)[0]!=updated or plan_pending_web_ingress(plane)!=self.review['successor']:
                 raise ValueError('certificate generation commit readback unconfirmed')
-        self.committed_leases=updated
+        self.prepared_leases=updated
         self.commit_receipt=commit
         return commit
 
     def confirm_journal_commit(self):
         import drlink_mcp_tls as tls
-        record=tls._read_private_relay_frontend_journal(self.generation.base)
-        if (self.commit_receipt is None or self.committed_leases is None or record is None
-                or record.get('resource_phase')!='ACTIVE' or record.get('certificate_transition')!=self.intent
-                or record.get('certificate_commit')!=self.commit_receipt
-                or record['resource_record']['digest']!=self.resources.record_digest):
-            raise ValueError('certificate transition durable journal commit unavailable')
+        import drlink_mgmt_sync as mgmt
+        generation=self.generation
+        plane=self.plane
+        resources=self.resources
+        if (plane.conn.in_transaction or self.commit_receipt is None or self.prepared_leases is None
+                or self.committed_leases is not None):
+            raise ValueError('certificate transition journal confirmation ownership unavailable')
+        def proof():
+            record=tls._read_private_relay_frontend_journal(generation.base)
+            workers=generation._admission_workers()
+            if (record is None or record.get('resource_phase')!='ACTIVE'
+                    or record.get('certificate_transition')!=self.intent
+                    or record.get('certificate_commit')!=self.commit_receipt
+                    or record['resource_record']['digest']!=resources.record_digest
+                    or record['candidate_sha256']!=resources.candidate_sha256
+                    or generation.path.read_bytes()!=record['candidate']
+                    or {tuple(w) for w in self.commit_receipt['workers']}!=workers
+                    or self.commit_receipt['boot_id']!=tls._native_boot_id()
+                    or generation.reload_pending
+                    or generation.verified_generation!=(resources.candidate_sha256,frozenset(workers))
+                    or generation.verified_web_review!=record['current_web_review']
+                    or generation.verified_web_peer is not resources.peer
+                    or not generation._master_current() or not resources.peer.current()):
+                raise ValueError('certificate transition durable journal commit unavailable')
+            resources.assert_record_current()
+            return record
+        observed=proof()
         with self.allocator.registry_lock():
-            if _web_relay_leases_locked(self.plane)[0]!=self.committed_leases:
-                raise ValueError('certificate transition committed lease cohort changed')
-        self.resources.certificate_commit=self.commit_receipt
+            state=self.allocator.load_registry()
+            def finalize():
+                if (_web_relay_leases_locked(plane)[0]!=self.prepared_leases
+                        or plan_pending_web_ingress(plane)!=self.review['successor']
+                        or proof()!=observed):
+                    raise ValueError('certificate transition prepared cohort changed')
+                updated={}
+                for lid,lease in self.prepared_leases.items():
+                    authority={k:v for k,v in lease['certificate_authority'].items() if k!='digest'}
+                    if authority['state']!='PREPARED':
+                        raise ValueError('certificate authority not prepared')
+                    authority['state']='COMMITTED'
+                    authority['digest']=_web_ingress_digest(authority)
+                    value={**lease,'certificate_authority':authority}
+                    _web_relay_store_lease(plane,value)
+                    updated[lid]=value
+                if _web_relay_leases_locked(plane)[0]!=updated:
+                    raise ValueError('certificate transition finalized cohort incomplete')
+                for value in updated.values():
+                    owner=value['scope']['owner_id']
+                    auth=mgmt.MgmtAuthContext(owner,state['clients'][owner],'',0,allocator=self.allocator)
+                    _review_current_web_relay_scope_locked(plane,auth,value,state)
+                if proof()!=observed:
+                    raise ValueError('certificate transition journal proof changed before finalization')
+                return updated
+            updated=plane.operate('web-certificate-generation-finalize',
+                'Confirmed exact durable native journal and finalized all certificate authorities',finalize)
+            if _web_relay_leases_locked(plane)[0]!=updated or proof()!=observed:
+                raise ValueError('certificate transition finalization readback unconfirmed')
+        self.committed_leases=updated
+        resources.certificate_commit=self.commit_receipt
         return True
 
 

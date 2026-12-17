@@ -2242,7 +2242,11 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
                         owner.apply_staged_web_ingress()
                     client.sendall(b"x")
                     self.assertEqual(client.recv(1),b"y")
-                    self.assertTrue(owner.discard_staged_web_successor())
+                    if certificate:
+                        with mock.patch.object(frontend,'review_web_certificate_lease_set',return_value={'digest':'8'*64}):
+                            self.assertEqual(owner.reconcile_staged_web_certificate_successor(),'STALE_DISCARDED')
+                    else:
+                        self.assertTrue(owner.discard_staged_web_successor())
                     self.assertFalse(candidate.material_dir.exists())
                     self.assertEqual(tls._read_web_resource_inventory(root),{active.transaction_id:snapshot})
                     self.assertTrue(scheduler.current())
@@ -2301,6 +2305,34 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
                              {'state':'SCHEDULED','activation':'NOT_ACTIVE'})
             owner.stage_web_ingress.assert_called_once_with(http_port=18480)
             owner.apply_staged_web_ingress.assert_called_once_with()
+
+    def test_certificate_reconciliation_discards_only_stale_unpublished_stage(self):
+        from unittest import mock
+        from threading import RLock
+        import frp_frontend as frontend
+        import drlink_mcp_tls as tls
+        owner=object.__new__(self.plugin.SharedRelayFrontendOwner)
+        owner.supervisor=mock.Mock(_lock=RLock())
+        owner.generation=mock.Mock(base=self.root)
+        owner._web_successor={'certificate_successor':{'digest':'a'*64},'certificate_consents':{}}
+        owner._current_certificate_successor_authority=mock.Mock(return_value={'lease_set':{'lease_digests':{'b'*32:'c'*64}}})
+        owner.discard_staged_web_successor=mock.Mock(return_value=True)
+        owner.apply_staged_web_certificate_successor=mock.Mock()
+        with mock.patch.object(frontend,'assert_web_certificate_successor_consents',return_value={'state':'AUTHORIZED_NOT_ACTIVE'}) as check:
+            self.assertEqual(owner.reconcile_staged_web_certificate_successor(),'CONSENT_PENDING')
+            check.assert_not_called()
+            owner._web_successor['certificate_consents']={'b'*32:{}}
+            self.assertEqual(owner.reconcile_staged_web_certificate_successor(),'AUTHORIZED_NOT_ACTIVE')
+            check.assert_called_once()
+            owner.discard_staged_web_successor.assert_not_called()
+            owner.apply_staged_web_certificate_successor.assert_not_called()
+            owner._current_certificate_successor_authority.side_effect=tls.McpTlsError('candidate changed',failure_class='CERT_SCOPE_CONFLICT')
+            self.assertEqual(owner.reconcile_staged_web_certificate_successor(),'STALE_DISCARDED')
+            owner.discard_staged_web_successor.assert_called_once()
+            owner._current_certificate_successor_authority.side_effect=OSError('ownership unavailable')
+            with self.assertRaises(OSError):
+                owner.reconcile_staged_web_certificate_successor()
+            owner.discard_staged_web_successor.assert_called_once()
 
     def test_certificate_v5_dispatch_requires_installed_owner_and_never_applies_implicitly(self):
         from unittest import mock

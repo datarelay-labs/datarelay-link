@@ -750,7 +750,7 @@ class HsiServiceHostnames(unittest.TestCase):
             cancel(third)
             release(lease)
 
-    def test_certificate_successor_binds_all_durable_serving_leases(self,commit_fault=False):
+    def test_certificate_successor_binds_all_durable_serving_leases(self,commit_fault=False,journal_fault=False,supervisor_apply=False,finalize_fault=False):
         import runpy
         import frp_mgmt_auth as mgmt
         import drlink_mgmt_sync as sync
@@ -1020,7 +1020,49 @@ class HsiServiceHostnames(unittest.TestCase):
             if len(stores)==2:
                 raise OSError('fixture interrupted second owner ledger write')
             return original_store(plane,value)
+        owner=None
+        scheduler=None
+        if supervisor_apply:
+            import threading
+            plugin=runpy.run_path(str(ROOT/'server/frp-access-plugin.py'))
+            supervisor=object.__new__(plugin['PrivateWebRelaySupervisor'])
+            supervisor._plane=self.plane
+            supervisor._allocator=allocator
+            supervisor._lock=threading.RLock()
+            supervisor._ingress=None
+            supervisor._draining_ingress=None
+            supervisor._direct_ingress={}
+            supervisor._web_resources=active
+            supervisor._lanes={l['lease_id']:{'lease':l,
+                'source_bindings':f.NativeWebIngressSourceBindings(l['scope'],
+                    authority_current=lambda:True,peer_current=lambda:True)} for l in leases}
+            # Only FRPS child/control transport observations are fixture
+            # boundaries; every serving authority is checked in actual SQLite.
+            supervisor._authority_current=lambda lane:f.web_relay_lease_current(self.plane,allocator,lane['lease'])
+            supervisor.shared_control_reviews=lambda **kw:[l['lease']['material_receipt']['control_review']
+                for l in supervisor._lanes.values()]
+            owner=object.__new__(plugin['SharedRelayFrontendOwner'])
+            owner.supervisor=supervisor;owner.generation=generation;owner.reviews=controls
+            owner.sha256=digest;owner.blocked=False;owner._web_predecessor=None;owner._retained_web_stages=[]
+            owner._web_stage={'resources':active,'peer':peer}
+            owner._web_successor={'resources':resources,'peer':successor_peer,'probe':probe,
+                'prior_sha256':digest,'candidate_sha256':candidate_sha,'certificate_successor':review,
+                'certificate_lease_set':receipt,'certificate_consents':consents}
+            routes={r['publication_id']:{'lease_id':l['lease_id'],'route':r,'mode':'HTTP'}
+                for l in leases for r in l['scope']['routes'].values()}
+            scheduler=plugin['SharedRelayIngressScheduler'](supervisor,peer,routes,capacity=4)
+            supervisor._ingress=scheduler
+            def cleanup(owner=owner):
+                owner.retire_ingress()
+                for item in (scheduler,supervisor._ingress,supervisor._draining_ingress):
+                    if item is not None and item._thread.ident is not None:
+                        item._thread.join(5)
+            self.addCleanup(cleanup)
+            scheduler.start()
+            self.assertTrue(scheduler.current())
         def apply():
+            if supervisor_apply:
+                return owner.apply_staged_web_certificate_successor()
             return tls.transition_private_relay_frontend(root,expected_sha256=digest,
                 previous_reviews=controls,current_reviews=controls,review_current=lambda:controls,
                 reload_exact=generation.reload_exact,verify_exact=generation.verify_exact,
@@ -1030,6 +1072,58 @@ class HsiServiceHostnames(unittest.TestCase):
         with mock.patch('drlink_frpc_supervisor.process_start',side_effect=lambda pid:starts.get(pid,'')), \
                 mock.patch.object(signal,'pidfd_send_signal',side_effect=reload), \
                 mock.patch.object(tls,'_validate_frontend_candidate'):
+            if journal_fault or finalize_fault:
+                store=tls._store_private_relay_frontend_journal
+                observed=[]
+                finalize_writes=[]
+                def fail_journal(base,record):
+                    if 'certificate_commit' in record:
+                        observed.append(f._web_relay_leases_locked(self.plane)[0])
+                        if journal_fault:
+                            raise OSError('fixture post-DB journal write failure')
+                    return store(base,record)
+                def fail_finalize(plane,value):
+                    if value.get('certificate_authority',{}).get('state')=='COMMITTED':
+                        finalize_writes.append(value['lease_id'])
+                        if finalize_fault and len(finalize_writes)==2:
+                            raise OSError('fixture interrupted second finalized owner')
+                    return original_store(plane,value)
+                with mock.patch.object(tls,'_store_private_relay_frontend_journal',side_effect=fail_journal), \
+                        mock.patch.object(f,'_web_relay_store_lease',side_effect=fail_finalize):
+                    with self.assertRaisesRegex(tls.McpTlsError,'paired quarantine required'):
+                        apply()
+                self.assertEqual(len(observed),1)
+                self.assertEqual(len(finalize_writes),2 if finalize_fault else 0)
+                values=observed[0]
+                self.assertEqual(f._web_relay_leases_locked(self.plane)[0],values)
+                self.assertEqual(set(values),{l['lease_id'] for l in leases})
+                self.assertTrue(all(l['certificate_authority']['state']=='PREPARED' for l in values.values()))
+                self.assertEqual(f.web_relay_leased_ports(self.plane),before[1])
+                for value in values.values():
+                    with self.assertRaisesRegex(ValueError,'awaits durable journal commit'):
+                        f.web_relay_effective_plan_digest(value)
+                self.assertFalse(any(f.web_relay_lease_current(self.plane,allocator,l) for l in values.values()),
+                                 'DB-only certificate authority must never be current')
+                failed=tls._read_private_relay_frontend_journal(root)
+                self.assertEqual(failed['resource_phase'],'ACTIVE')
+                self.assertEqual('certificate_commit' in failed,finalize_fault)
+                self.assertIsNone(generation.verified_generation)
+                self.assertFalse(resources.transferred)
+                if supervisor_apply:
+                    self.assertTrue(owner.blocked)
+                    self.assertIs(supervisor._ingress,scheduler)
+                    self.assertIs(supervisor._draining_ingress,scheduler)
+                    self.assertFalse(scheduler.current())
+                    self.assertEqual({lid:lane['lease'] for lid,lane in supervisor._lanes.items()},before[0])
+                with self.assertRaisesRegex(ValueError,'before authority commit'):
+                    resources.transfer(successor_peer)
+                recovery=tls._plan_installed_reboot_web_retirement(failed['candidate'],b'clean',failed,failed['resource_record'])
+                tls._store_private_relay_frontend_journal(root,recovery)
+                self.assertEqual(tls._read_private_relay_frontend_journal(root)['resource_phase'],'RETIRING')
+                recovered=f.recover_web_relay_leases(self.plane,allocator)
+                self.assertEqual({l['lease_id']:l for l in recovered},{lid:{**l,'phase':'RETIRING'} for lid,l in values.items()})
+                self.assertEqual(f.web_relay_leased_ports(self.plane),before[1])
+                return
             if commit_fault:
                 with mock.patch.object(f,'_web_relay_store_lease',side_effect=fail_second_store):
                     with self.assertRaisesRegex(tls.McpTlsError,'paired quarantine required'):
@@ -1056,13 +1150,26 @@ class HsiServiceHostnames(unittest.TestCase):
             result=apply()
             self.assertEqual(result['config_sha256'],candidate_sha)
             committed=tls._read_private_relay_frontend_journal(root)
-            self.assertEqual(committed['certificate_commit'],transaction.commit_receipt)
+            if supervisor_apply:
+                self.assertEqual(result['state'],'SCHEDULED')
+                self.assertEqual(result['predecessor'],'DRAINING')
+                self.assertIs(supervisor._draining_ingress,scheduler)
+                self.assertTrue(scheduler.draining())
+                self.assertIs(supervisor._ingress.peer,successor_peer)
+                self.assertTrue(supervisor._ingress.current())
+                self.assertIsNone(owner._web_successor)
+                self.assertFalse(owner.blocked)
+                self.assertEqual(committed['certificate_commit'],resources.certificate_commit)
+            else:
+                self.assertEqual(committed['certificate_commit'],transaction.commit_receipt)
             self.assertEqual(f.plan_pending_web_ingress(self.plane),review['successor'])
             self.assertEqual(tls.select_remote_service_certificate(root,'portal.web.example.com')['revision'],candidate['revision'])
-            updated=transaction.committed_leases
+            updated=({lid:lane['lease'] for lid,lane in supervisor._lanes.items()} if supervisor_apply
+                     else transaction.committed_leases)
             self.assertEqual(set(updated),{lease['lease_id'] for lease in leases})
             for lease in leases:
                 value=updated[lease['lease_id']]
+                self.assertEqual(value['certificate_authority']['state'],'COMMITTED')
                 self.assertEqual(value['scope'],lease['scope'])
                 self.assertEqual({k:v for k,v in value.items() if k!='certificate_authority'},lease)
                 self.assertEqual(f.web_relay_effective_plan_digest(value),review['successor']['digest'])
@@ -1071,7 +1178,8 @@ class HsiServiceHostnames(unittest.TestCase):
                 tampered=deepcopy(value);tampered['runtime_claim']['claim_id']='0'*32
                 with self.assertRaisesRegex(ValueError,'committed certificate lease authority'):
                     f.web_relay_effective_plan_digest(tampered)
-            resources.transfer(successor_peer)
+            if not supervisor_apply:
+                resources.transfer(successor_peer)
             self.assertTrue(resources.transferred)
             self.assertEqual(resources.review(self.plane)['plan'],review['successor'])
             selected=status_reply(updated[leases[0]['lease_id']],None)
@@ -1106,6 +1214,15 @@ class HsiServiceHostnames(unittest.TestCase):
 
     def test_certificate_successor_commit_uncertainty_fences_all_leases(self):
         self.test_certificate_successor_binds_all_durable_serving_leases(commit_fault=True)
+
+    def test_certificate_successor_supervisor_schedules_only_finalized_cohort(self):
+        self.test_certificate_successor_binds_all_durable_serving_leases(supervisor_apply=True)
+
+    def test_certificate_successor_post_db_journal_failure_fences_new_authority(self):
+        self.test_certificate_successor_binds_all_durable_serving_leases(journal_fault=True,supervisor_apply=True)
+
+    def test_certificate_successor_finalize_failure_quarantines_entire_cohort(self):
+        self.test_certificate_successor_binds_all_durable_serving_leases(finalize_fault=True)
 
     def test_managed_replacement_retains_exact_predecessor_and_distinct_ports(self):
         import frp_mgmt_auth as mgmt

@@ -3092,6 +3092,9 @@ class SharedRelayFrontendOwner:
                     if scheduler is not None:
                         result=self.recheck_web_ingress()
                         self._release_unpublished_web_replacements()
+                        certificate=self.reconcile_staged_web_certificate_successor()
+                        if certificate is not None:
+                            result['certificate_successor']=certificate
                         if (getattr(self,"_web_predecessor",None) is not None
                                 or getattr(self,"_retained_web_stages",[])):
                             result["predecessor"]="REAPED" if self.reap_web_predecessor() else "DRAINING"
@@ -3697,6 +3700,39 @@ class SharedRelayFrontendOwner:
                 or stage["probe"].peer is not resources.peer or stage["probe"].used):
             raise ValueError("certificate successor staged authority changed")
         return {"lease_set":current,"candidate_sha256":stage["candidate_sha256"]}
+
+    def reconcile_staged_web_certificate_successor(self):
+        """Retire stale *unpublished* certificate resources, never select material.
+
+        An operational renewal changes the complete consent cohort. A
+        replaced/discarded candidate changes its detached review. Neither
+        permits replaying consent or discarding the serving generation.
+        The caller still has to explicitly authorize and apply a fresh stage.
+        """
+        import drlink_mcp_tls as tls
+        import frp_frontend as frontend
+        from frp_control_locks import acquire_lifecycle_lock
+        with self.supervisor._lock:
+            stage=getattr(self,'_web_successor',None)
+            if stage is None or stage.get('certificate_successor') is None:
+                return None
+            with acquire_lifecycle_lock(self.generation.base,timeout=30):
+                try:
+                    authority=self._current_certificate_successor_authority()
+                except (ValueError,tls.McpTlsError):
+                    authority=None
+                if authority is not None:
+                    consents=stage.get('certificate_consents',{})
+                    if set(consents)!=set(authority['lease_set']['lease_digests']):
+                        return 'CONSENT_PENDING'
+                    frontend.assert_web_certificate_successor_consents(authority,consents)
+                    return 'AUTHORIZED_NOT_ACTIVE'
+            # The exact discard owns its own lifecycle lock and verifies
+            # unchanged active journal/config/scheduler before removing only
+            # detached resources. It raises on ambiguity and never replays.
+            if not self.discard_staged_web_successor():
+                raise ValueError('stale certificate successor discard unconfirmed')
+            return 'STALE_DISCARDED'
 
     def observe_certificate_successor(self,owner_id,request):
         """Return only the authenticated owner's live proof and opaque candidate."""
