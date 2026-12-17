@@ -429,7 +429,7 @@ def build_desired_runtime_services(
     """Merge legacy client-state services with v2.4 Remote Services."""
     from frp_frontend import agent_port_web_executions
     retired=agent_port_web_executions(plane_db.conn)
-    retired_ports={r["intent"]["port"] for r in retired.values()}
+    retired_ports={r["intent"]["port"] for r in retired.values() if "release" not in r}
     retired_proxy_ids=set(retired)|{remote_service_proxy_id(name).casefold() for name in retired}
     services = {}
     rows = list(

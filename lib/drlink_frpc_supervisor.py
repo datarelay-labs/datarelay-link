@@ -87,7 +87,7 @@ def suppress_retired_proxy_config(text,records):
                         "tcp",intent["target_host"],intent["target_port"],intent["port"]):
                     raise ValueError("retired proxy identity conflicts with rendered endpoint")
                 remove=True
-            elif proxy.get("remotePort")==intent["port"]:
+            elif "release" not in record and proxy.get("remotePort")==intent["port"]:
                 raise ValueError("retained retirement Port conflicts with another proxy")
         if not remove:
             kept.append(section)

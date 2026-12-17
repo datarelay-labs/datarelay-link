@@ -200,6 +200,36 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
             self.assertEqual(result,{"status":"SYNCHRONIZED","web_relay_review_v3":True})
             sync.assert_called_once()
 
+    def test_release_receipt_request_and_adoption_preserve_v6_hint(self):
+        import drlink_mgmt_sync as mgmt
+        import frp_frontend as frontend
+        digest="a"*64
+        receipt={"intent_digest":digest}
+        heartbeat={"state":"connected","port_web_release_receipts":[receipt],
+            "web_relay_review_v3":True,"web_relay_renew_v1":True,
+            "web_relay_certificate_v5":True,"web_relay_port_finalization_v6":True}
+        with mock.patch.object(mgmt,"resolve_mgmt_base_url",return_value="https://control.example.com"), \
+             mock.patch.object(mgmt,"mgmt_insecure_tls_enabled",return_value=False), \
+             mock.patch.object(mgmt,"_load_response_mac",return_value="b"*64), \
+             mock.patch.object(frontend,"requested_agent_port_releases",return_value=[digest]), \
+             mock.patch.object(mgmt,"_request_json",return_value=heartbeat) as request:
+            self.assertEqual(mgmt.report_agent_lifecycle_on_server(root=self.root),heartbeat)
+            self.assertEqual(request.call_args.args[2]["port_web_release_intents"],[digest])
+            request.return_value={**heartbeat,"port_web_release_receipts":[{"intent_digest":"c"*64}]}
+            with self.assertRaisesRegex(mgmt.MgmtSyncError,"Unexpected Port release"):
+                mgmt.report_agent_lifecycle_on_server(root=self.root)
+        with mock.patch.object(lifecycle,"heartbeat_once",return_value=heartbeat), \
+             mock.patch.object(lifecycle,"load_lifecycle_intent",return_value="running"), \
+             mock.patch.object(lifecycle,"reconciliation_needed",return_value=False), \
+             mock.patch.object(lifecycle,"local_verification_retry_needed",return_value=False), \
+             mock.patch.object(lifecycle,"current_runtime_verification_lost",return_value=False), \
+             mock.patch.object(cp,"ControlPlane"),mock.patch.object(v24,"ensure_v2_schema"), \
+             mock.patch.object(frontend,"adopt_agent_port_release",return_value=True) as adopt:
+            result=lifecycle.reconcile_once(self.root)
+            self.assertTrue(result["web_relay_port_finalization_v6"])
+            self.assertEqual(result["port_web_release_adopted"],1)
+            adopt.assert_called_once()
+
     def test_port_retirement_delivery_retry_preserves_existing_relay_hint(self):
         import drlink_mgmt_sync as mgmt
         import frp_frontend as frontend
@@ -1166,6 +1196,14 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
             consent.update(protocol_version=6,**candidate,lease_digest="6"*64,claim_id="7"*32,
                 state="AUTHORIZED_NOT_ACTIVE",activation="NOT_ACTIVE")
             consent["digest"]=frontend._web_ingress_digest(consent)
+            committed_status={**status,"effective_plan_digest":candidate["successor_plan_digest"],
+                "candidate":None,"committed":candidate}
+            request.return_value=committed_status
+            self.assertEqual(mgmt.request_private_port_finalization(root=self.root,lease=lease),committed_status)
+            for bad in ({"candidate":candidate},{"effective_plan_digest":"9"*64},{"committed":None}):
+                request.return_value={**committed_status,**bad}
+                with self.assertRaises(mgmt.MgmtSyncError):
+                    mgmt.request_private_port_finalization(root=self.root,lease=lease)
             request.return_value=consent
             self.assertEqual(mgmt.request_private_port_finalization(root=self.root,lease=lease,candidate=candidate),consent)
             request.return_value={**consent,"claim_id":"0"*32}
@@ -1192,6 +1230,21 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
             session._next_port_finalization_review=0
             with self.assertRaisesRegex(ValueError,"without adoption"):
                 session.observe_port_finalization()
+            accepted=next(iter(session._port_finalization_attempts.values()))
+            status={**status,"effective_plan_digest":accepted["successor_plan_digest"],
+                "candidate":None,"committed":accepted}
+            session._next_port_finalization_review=0
+            session.observe_port_finalization()
+            self.assertEqual(session.effective_plan_digest,accepted["successor_plan_digest"])
+            self.assertEqual(session.digest,accepted["prior_plan_digest"])
+            self.assertEqual(session._port_finalization_selection["committed"],accepted)
+            session.certificate_supported=True
+            with mock.patch.object(mgmt,"request_private_web_certificate_successor") as certificate:
+                session.observe_certificate_successor()
+                certificate.assert_not_called()
+            session._next_port_finalization_review=0
+            session.observe_port_finalization()
+            self.assertEqual(len([c for c in call.call_args_list if "candidate" in c.kwargs]),1)
 
     def test_certificate_client_status_and_consent_exact_scope(self):
         import drlink_mgmt_sync as mgmt
@@ -1262,6 +1315,55 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
             session._next_certificate_review=0
             with self.assertRaisesRegex(ValueError,'not consented'):
                 session.observe_certificate_successor()
+
+    def test_port_finalization_selection_chains_certificate_and_rollover(self):
+        import drlink_mgmt_sync as mgmt
+        import time
+        relay,agent,_,workspace=self._shared_fixture()
+        relay.managed=True;relay.renewable=True
+        relay.reserve_started=True;relay.attempted=True
+        relay.managed_attempt={"attempt_id":"a"*32,"sequence":1}
+        original=relay.digest
+        certificate_plan="8"*64
+        effective="9"*64
+        lease={"lease_id":"b"*32,"owner_id":"c"*32,"server_epoch":relay.epoch,
+               "scope_digest":"d"*64,"expires_at":int(time.time())+3600}
+        relay.lease=lease
+        certificate={"original_plan_digest":original,"effective_plan_digest":certificate_plan,
+            "committed":dict(certificate_review_digest="1"*64,lease_set_digest="2"*64,
+                successor_plan_digest=certificate_plan,candidate_sha256="4"*64)}
+        candidate=dict(finalization_review_digest="5"*64,prior_plan_digest=certificate_plan,
+            successor_plan_digest=effective,cohort_digest="6"*64,binding_digest="7"*64)
+        relay.effective_plan_digest=certificate_plan
+        relay._certificate_selection=certificate
+        relay.port_finalization_supported=True
+        status={"original_plan_digest":original,"effective_plan_digest":certificate_plan,"candidate":candidate}
+        with mock.patch.object(mgmt,"request_private_port_finalization",return_value=status) as request:
+            relay.observe_port_finalization()
+            self.assertEqual(request.call_count,2)
+            request.return_value={**status,"effective_plan_digest":effective,"candidate":None,"committed":candidate}
+            relay._next_port_finalization_review=0
+            relay.observe_port_finalization()
+        self.assertEqual(relay.effective_plan_digest,effective)
+        review={"state":"RETIRE_REQUIRED","retained_lease":lease,"managed_lifecycle":True,
+                "server_epoch":relay.epoch,"plan_digest":effective,"managed_next_sequence":2}
+        observed={**lease,"ingress_state":"INGRESS_READY","authority_current":True}
+        with mock.patch.object(lifecycle,"load_lifecycle_intent",return_value="running"), \
+             mock.patch.object(mgmt,"request_private_web_relay_lease_action",return_value=observed), \
+             mock.patch.object(mgmt,"request_private_web_relay_review",return_value=review), \
+             mock.patch.object(mgmt,"request_private_web_relay_reservation",
+                side_effect=mgmt.MgmtAmbiguousWriteError("lost")) as reserve:
+            with self.assertRaises(mgmt.MgmtAmbiguousWriteError):
+                relay.reserve_successor()
+            self.assertEqual(reserve.call_args.kwargs["plan_digest"],effective)
+        intent=lifecycle._managed_receipt(workspace/"relay-replacement-intent.json")
+        self.assertEqual(intent["certificate_selection"],certificate)
+        self.assertEqual(intent["port_finalization_selection"],relay._port_finalization_selection)
+        self.assertEqual(lifecycle._validate_relay_replacement_intent(intent,lease,relay.epoch,original,
+            relay.managed_attempt),intent["replacement"])
+        tampered={k:v for k,v in intent.items() if k!="certificate_selection"}
+        with self.assertRaisesRegex(ValueError,"Port finalization selection changed"):
+            lifecycle._validate_relay_replacement_intent(tampered,lease,relay.epoch,original,relay.managed_attempt)
 
     def test_certificate_selection_binds_new_attempt_and_cancellation_to_effective_plan(self):
         import drlink_mgmt_sync as mgmt

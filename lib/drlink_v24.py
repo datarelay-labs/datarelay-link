@@ -8537,8 +8537,9 @@ def _synchronize_agent_remote_services_locked(plane_db, *, root: Optional[str] =
         catalog_error = str(exc).strip()
 
     def _finish(result: dict) -> dict:
-        if retired:
-            result={**result,"retained_port_retirement":sorted(retired)}
+        pending=sorted(name for name,record in retired.items() if "release" not in record)
+        if pending:
+            result={**result,"retained_port_retirement":pending}
         error = catalog_error or reconciliation_error
         if not error:
             return result
@@ -9308,7 +9309,8 @@ def set_remote_service_agent(
             ) from exc
 
     from frp_frontend import agent_port_web_executions
-    if name.casefold() in agent_port_web_executions(plane_db.conn) and enabled is not False:
+    retired=agent_port_web_executions(plane_db.conn).get(name.casefold())
+    if retired is not None and ("release" in retired or enabled is not False):
         raise ControlPlaneError("Port retirement retained; ordinary enable or re-publication denied")
     if pending_web_agent_record(plane_db,name):
         raise ControlPlaneError("Pending FQDN must use the online web publication workflow")
@@ -10816,6 +10818,8 @@ def project_enrolled_services_into_agent_catalog(
     identity = load_agent_identity(root)
     self_destination = identity.get("hostname") or identity.get("label") or "this-host"
     self_client_id = str(identity.get("machine_id") or "").strip() or None
+    from frp_frontend import agent_port_web_executions
+    retired=agent_port_web_executions(plane_db.conn)
     results = []
     wrote = False
     now = utc_now_iso()
@@ -10830,6 +10834,8 @@ def project_enrolled_services_into_agent_catalog(
         try:
             name = validate_public_name(sid_s.lower(), "Remote Service name")
         except ControlPlaneError:
+            continue
+        if name.casefold() in retired:
             continue
         preset = str(rec.get("preset") or "tcp").strip().lower()
         service_obj = preset if preset in ("ssh", "http", "https", "tcp") else "tcp"

@@ -2907,6 +2907,24 @@ class HsiServiceHostnames(unittest.TestCase):
                                 self.assertEqual(f.read_port_finalization_quarantined_ports(self.tmp),{intent["port"]})
                                 self.assertEqual(registry.read_bytes(),snapshot)
                                 self.assertEqual(self.plane.current_revision(),rev+1)
+                                release_request={**body,"port_web_release_intents":[intent["digest"]]}
+                                self.assertEqual(sync.server_report_agent_lifecycle(self.plane,auth,
+                                    release_request)["port_web_release_receipts"],[])
+                                if registry_release!="cold":
+                                    _,adopted_status=consent6(request6,observe=lambda *_:(committed,None))
+                                    self.assertEqual(adopted_status["committed"],candidate)
+                                    self.assertEqual(adopted_status["effective_plan_digest"],successor["digest"])
+                                    self.assertEqual(adopted_status["original_plan_digest"],plan["digest"])
+                                    self.assertIsNone(adopted_status["candidate"])
+                                    with mock.patch.object(sync,"_authenticate_mgmt_api",return_value=auth), \
+                                         mock.patch.object(sync,"_commit_auth_nonce"):
+                                        status5=f.observe_authenticated_web_certificate_successor(self.plane,verifier,{},
+                                            json.dumps({**request6,"protocol_version":5}).encode(),
+                                            observe=lambda *_:(committed,None))
+                                    self.assertEqual(status5["effective_plan_digest"],plan["digest"])
+                                    self.assertIsNone(status5["committed"])
+                                    self.assertTrue(sync.server_report_agent_lifecycle(self.plane,auth,body)[
+                                        "web_relay_port_finalization_v6"])
                                 if registry_release:
                                     # Real registry writer + SQLite transactions
                                     # with synthetic native observations, never
@@ -2966,6 +2984,9 @@ class HsiServiceHostnames(unittest.TestCase):
                                             released=release_owner.run(sid)
                                             writer.assert_called_once()
                                     self.assertEqual(released["state"],"RELEASED")
+                                    if registry_release!="cold":
+                                        self.assertTrue(f.web_relay_lease_current(self.plane,allocator,committed))
+                                        self.assertEqual(decide(proof=committed)["decision"],"ALLOW")
                                     if registry_release=="cold":
                                         self.assertEqual(released["cold_retirement"],cold_receipt)
                                         self.assertTrue(release_owner._qualify_cold.called)
@@ -2995,6 +3016,62 @@ class HsiServiceHostnames(unittest.TestCase):
                                     self.assertEqual(real.load_registry(),reuse)
                                     self.assertNotIn(intent["port"],real.protected_ports())
                                     self.assertEqual(f._port_finalization_records(self.plane)[sid],released)
+                                    self.assertEqual(f.requested_agent_port_releases(str(agent_root)),[intent["digest"]])
+                                    delivery=sync.server_report_agent_lifecycle(self.plane,auth,release_request)
+                                    receipts=delivery["port_web_release_receipts"]
+                                    self.assertEqual(len(receipts),1)
+                                    handoff=receipts[0]
+                                    self.assertEqual(handoff["release_digest"],released["digest"])
+                                    self.assertEqual(handoff["publication"]["id"],sid)
+                                    self.assertEqual(handoff["publication"]["generation"],intent["generation"]+1)
+                                    self.assertIsNone(handoff["publication"]["public_port"])
+                                    self.assertNotIn("port_web_release_receipts",sync.server_report_agent_lifecycle(self.plane,auth,body))
+                                    other_auth=sync.MgmtAuthContext(OWNER_B,old_state["clients"][OWNER_B],"fixture",1,allocator=allocator)
+                                    with self.assertRaises(sync.MgmtSyncError):
+                                        sync.server_report_agent_lifecycle(self.plane,other_auth,release_request)
+                                    signed=sync._with_response_mac(delivery,auth)
+                                    with mock.patch.object(sync,"_load_response_mac",return_value=auth.client["mgmt_mac_key"]):
+                                        self.assertEqual(sync._verify_response_mac(dict(signed),request_nonce=auth.nonce,
+                                            require_key=True)["port_web_release_receipts"],receipts)
+                                        with self.assertRaises(sync.MgmtSyncError):
+                                            sync._verify_response_mac({**signed,"port_web_release_receipts":[]},
+                                                request_nonce=auth.nonce,require_key=True)
+                                    bad={**handoff,"retired_port":intent["port"]+1}
+                                    bad["digest"]=f._web_ingress_digest({k:v for k,v in bad.items() if k!="digest"})
+                                    with self.assertRaisesRegex(ValueError,"invalid Agent Port release"):
+                                        f.adopt_agent_port_release(ap,bad,root=str(agent_root))
+                                    self.assertIn("portal",f.agent_port_web_executions(ap.conn))
+                                    self.assertTrue(f.adopt_agent_port_release(ap,handoff,root=str(agent_root)))
+                                    self.assertFalse(f.adopt_agent_port_release(ap,handoff,root=str(agent_root)))
+                                    self.assertIsNone(ap.conn.execute("SELECT 1 FROM agent_remote_services WHERE name='portal'").fetchone())
+                                    self.assertEqual(v24.pending_web_agent_record(ap,"portal"),handoff["publication"])
+                                    guard=f.agent_port_web_executions(ap.conn)
+                                    self.assertEqual(guard["portal"]["release"],handoff)
+                                    self.assertEqual(f.requested_agent_port_releases(str(agent_root)),[])
+                                    with self.assertRaisesRegex(ControlPlaneError,"retirement retained"):
+                                        v24.set_remote_service_agent(ap,"portal",enabled=False,
+                                            root=str(agent_root),server_reachable=False)
+                                    with self.assertRaisesRegex(ValueError,"already adopted"):
+                                        f.store_agent_port_web_retirement_intent(ap,intent,root=str(agent_root))
+                                    # A stale enrollment seed and stale TOML cannot
+                                    # resurrect the name; a different service can
+                                    # use the released numeric endpoint locally.
+                                    stale_state={**state,"services":{"portal":{"id":"portal","remote_port":intent["port"],
+                                        "local_ip":intent["target_host"],"local_port":intent["target_port"],"enabled":True}}}
+                                    self.assertEqual(v24.project_enrolled_services_into_agent_catalog(ap,
+                                        root=str(agent_root),state=stale_state),[])
+                                    self.assertNotIn("portal",runtime.build_desired_runtime_services(ap,stale_state,root=str(agent_root)))
+                                    reuse_state={**stale_state,"services":{**stale_state["services"],
+                                        "other":{**sibling,"remote_port":intent["port"]}}}
+                                    desired=runtime.build_desired_runtime_services(ap,reuse_state,root=str(agent_root))
+                                    self.assertEqual(set(desired),{"other"})
+                                    self.assertEqual(desired["other"]["remote_port"],intent["port"])
+                                    new_config=original.replace('remotePort = '+str(sibling["remote_port"]),
+                                        'remotePort = '+str(intent["port"]))
+                                    filtered=agent_supervisor.split_config(
+                                        agent_supervisor.suppress_retired_proxy_config(new_config,guard))
+                                    self.assertEqual(set(filtered),{sibling_name})
+                                    self.assertIn('remotePort = '+str(intent["port"]),filtered[sibling_name])
                                     return
                                 # A cold process losing all private leases still
                                 # has the independent numeric hold in SQLite.

@@ -1113,7 +1113,8 @@ def _request_json(
                                     **({"require_key":True} if relay_write or uei_claim
                                         or (path=="/v1/agent-lifecycle" and (
                                             any(k in data for k in ("port_web_retirement_intent","port_web_retirement_ack",
-                                                "port_web_retirement_execute","port_web_retirement_result"))))
+                                                "port_web_retirement_execute","port_web_retirement_result",
+                                                "port_web_release_receipts"))))
                                         else {}))
     except MgmtSyncError as exc:
         if relay_write:
@@ -1502,12 +1503,16 @@ def request_private_port_finalization(*,root,lease,candidate=None):
     expected={**body,"owner_id":owner,"activation":"NOT_ACTIVE"}
     if candidate is None:
         expected["expires_at"]=lease["expires_at"]
-        if (not isinstance(reply,dict) or set(reply)!=set(expected)|{"original_plan_digest","effective_plan_digest","candidate"}
+        fields=set(expected)|{"original_plan_digest","effective_plan_digest","candidate"}
+        if (not isinstance(reply,dict) or set(reply) not in (fields,fields|{"committed"})
                 or any(reply[k]!=v for k,v in expected.items()) or type(reply["protocol_version"]) is not int
                 or any(not isinstance(reply[k],str) or not re.fullmatch(r"[0-9a-f]{64}",reply[k])
                     for k in ("original_plan_digest","effective_plan_digest"))
                 or reply["candidate"] is not None and (not valid_port_finalization_candidate(reply["candidate"])
-                    or reply["candidate"]["prior_plan_digest"]!=reply["effective_plan_digest"])):
+                    or reply["candidate"]["prior_plan_digest"]!=reply["effective_plan_digest"])
+                or "committed" in reply and (not valid_port_finalization_candidate(reply["committed"])
+                    or reply["candidate"] is not None
+                    or reply["committed"]["successor_plan_digest"]!=reply["effective_plan_digest"])):
             raise MgmtSyncError("Private Port finalization status receipt invalid.")
     else:
         expected["state"]="AUTHORIZED_NOT_ACTIVE"
@@ -1829,8 +1834,13 @@ def report_agent_lifecycle_on_server(
     parsed=urlparse(base)
     retirement_capable=(lifecycle=="connected" and parsed.scheme=="https"
         and bool(parsed.hostname) and not mgmt_insecure_tls_enabled() and bool(_load_response_mac(root)))
+    release_intents=[]
     if retirement_capable:
         body["port_web_retirement_v1"]=True
+        from frp_frontend import requested_agent_port_releases
+        release_intents=requested_agent_port_releases(root)
+        if release_intents:
+            body["port_web_release_intents"]=release_intents
     if port_retirement_ack is not None:
         if not retirement_capable:
             raise MgmtSyncError("Port retirement requires authenticated HTTPS lifecycle")
@@ -1847,6 +1857,13 @@ def report_agent_lifecycle_on_server(
     if any(k in response for k in ("port_web_retirement_intent","port_web_retirement_ack",
             "port_web_retirement_execute","port_web_retirement_result")) and not retirement_capable:
         raise MgmtSyncError("Unexpected Port retirement directive")
+    if "port_web_release_receipts" in response:
+        receipts=response["port_web_release_receipts"]
+        if (not retirement_capable or not release_intents or not isinstance(receipts,list)
+                or len(receipts)>len(release_intents)
+                or any(not isinstance(r,dict) or r.get("intent_digest") not in release_intents for r in receipts)
+                or len({r["intent_digest"] for r in receipts})!=len(receipts)):
+            raise MgmtSyncError("Unexpected Port release receipt")
     if "epoch_v1" in response.get("remote_service_negotiated", []):
         epoch = response.get("server_epoch")
         requests = response.get("remote_service_requests")
@@ -3802,6 +3819,15 @@ def server_report_agent_lifecycle(plane, auth: MgmtAuthContext, body: dict) -> d
             result.pop("port_web_retirement_ack",None)
             result.pop("port_web_retirement_execute",None)
             _LOG.debug("Port retirement delivery withheld: %s",type(exc).__name__)
+    if "port_web_release_intents" in body:
+        if not (state=="connected" and auth.client.get("mgmt_mac_key")
+                and body.get("port_web_retirement_v1") is True):
+            raise MgmtAuthError("Port release requires enrolled lifecycle")
+        from frp_frontend import port_release_delivery
+        try:
+            result["port_web_release_receipts"]=port_release_delivery(plane,auth,body["port_web_release_intents"])
+        except (ValueError,OSError,KeyError,TypeError) as exc:
+            raise MgmtSyncError("Port release observation unavailable") from exc
     if state=="connected" and auth.client.get("mgmt_mac_key"):
         from frp_frontend import _managed_relay_selected,_port_web_migrations
         from frp_server_config import load_config
@@ -3822,10 +3848,12 @@ def server_report_agent_lifecycle(plane, auth: MgmtAuthContext, body: dict) -> d
                 # Do not add periodic v6 polling to normal Relay sessions.
                 # This is only a discovery hint; the native owner validates
                 # the complete candidate and the enrolled caller separately.
-                from frp_frontend import _PORT_WEB_SERVER_ABSENCE_PREFIX
-                if any(plane.conn.execute("SELECT 1 FROM system_meta WHERE key=?",
+                from frp_frontend import _PORT_WEB_SERVER_ABSENCE_PREFIX,_web_relay_leases_locked
+                if (any(plane.conn.execute("SELECT 1 FROM system_meta WHERE key=?",
                         (_PORT_WEB_SERVER_ABSENCE_PREFIX+sid,)).fetchone()
-                        for sid in _port_web_migrations(plane)):
+                        for sid in _port_web_migrations(plane))
+                        or any(l["scope"]["owner_id"]==machine_id and "port_finalization_authority" in l
+                            for l in _web_relay_leases_locked(plane)[0].values())):
                     result["web_relay_port_finalization_v6"]=True
         except (OSError,ValueError,TypeError,KeyError) as exc:
             # Optional discovery must not suppress ordinary presence.

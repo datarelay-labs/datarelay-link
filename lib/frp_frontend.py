@@ -2564,6 +2564,11 @@ def authenticated_port_finalization(plane,verifier,headers,raw,*,authorize,obser
                 reply={**request,"owner_id":auth.machine_id,"expires_at":lease["expires_at"],
                     "original_plan_digest":lease["scope"]["plan_digest"],"effective_plan_digest":effective,
                     "candidate":candidate,"activation":"NOT_ACTIVE"}
+                authority=lease.get("port_finalization_authority")
+                if authority is not None:
+                    if authority["state"]!="COMMITTED" or candidate is not None:
+                        raise ValueError("Port finalization committed scope unavailable")
+                    reply["committed"]=authority["candidate"]
         finally:
             plane._rollback_open_transaction()
     if authorize:
@@ -2838,13 +2843,15 @@ def store_agent_port_web_retirement_intent(plane,intent,*,root=None):
                 runtime.remote_service_proxy_id(intent["name"]))!=intent["proxy_name"]):
         raise ValueError("Port retirement Agent identity changed")
     def write():
+        armed=agent_port_web_executions(plane.conn).get(intent["name"].casefold())
+        if armed is not None and "release" in armed:
+            raise ValueError("Agent Port release already adopted; retired intent cannot be replayed")
         row=plane.conn.execute("SELECT * FROM agent_remote_services WHERE name=? COLLATE NOCASE",
             (intent["name"],)).fetchone()
         if (row is None or row["name"]!=intent["name"] or not row["enabled"]
                 or row["endpoint_port"]!=intent["port"] or row["pending_allocation"]
                 or row["delete_pending"] or row["pool_class"]!="normal"):
             raise ValueError("local Port retirement endpoint changed")
-        armed=agent_port_web_executions(plane.conn).get(intent["name"].casefold())
         if armed is not None and armed["intent"]==intent:
             stored=_read_port_web_operation(plane,_PORT_WEB_AGENT_RETIRE_PREFIX,intent["publication_id"])
             if stored is None or stored["intent"]!=intent:
@@ -2862,10 +2869,16 @@ def store_agent_port_web_retirement_intent(plane,intent,*,root=None):
         record={"intent":intent,"ack":ack}
         existing=plane.conn.execute("SELECT key,value FROM system_meta WHERE key GLOB ?",
             (_PORT_WEB_AGENT_RETIRE_PREFIX+"*",)).fetchall()
-        if existing and (len(existing)!=1 or existing[0]["key"]!=key
-                or json.loads(existing[0]["value"],object_pairs_hook=_unique_json)!=record):
-            raise ValueError("different local Port retirement intent retained")
-        if existing:
+        same=False
+        for prior in existing:
+            saved=json.loads(prior["value"],object_pairs_hook=_unique_json)
+            if prior["key"]==key and saved==record:
+                same=True
+                continue
+            retained=agent_port_web_executions(plane.conn).get(saved["intent"]["name"].casefold())
+            if retained is None or retained["intent"]!=saved["intent"] or "release" not in retained:
+                raise ValueError("different local Port retirement intent retained")
+        if same:
             raise NoOpMutation("Port retirement intent unchanged")
         plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?)",
             (key,json.dumps(record,sort_keys=True,separators=(",",":"))))
@@ -2984,16 +2997,171 @@ def port_web_execution_delivery(plane,auth,intent):
         plane._rollback_open_transaction()
 
 
+def _validate_agent_port_release(receipt,intent):
+    """Non-secret, same-ID release handoff carried by authenticated heartbeat."""
+    from drlink_mgmt_sync import pending_web_catalog_records,MgmtSyncError
+    fields={"version","state","owner_id","publication_id","server_epoch","intent_digest",
+        "retired_port","release_digest","publication","digest"}
+    if (not isinstance(receipt,dict) or set(receipt)!=fields
+            or type(receipt["version"]) is not int or receipt["version"]!=1
+            or receipt["state"]!="PORT_RELEASED"
+            or any(receipt[k]!=intent[k] for k in ("owner_id","publication_id","server_epoch"))
+            or receipt["intent_digest"]!=intent["digest"]
+            or type(receipt["retired_port"]) is not int or receipt["retired_port"]!=intent["port"]
+            or not isinstance(receipt["release_digest"],str) or not re.fullmatch(r"[0-9a-f]{64}",receipt["release_digest"])
+            or receipt["digest"]!=_web_ingress_digest({k:v for k,v in receipt.items() if k!="digest"})):
+        raise ValueError("invalid Agent Port release receipt")
+    pub=receipt["publication"]
+    try:
+        _,records=pending_web_catalog_records({"pendingWebPublicationCAS":1,
+            "pendingWebPublicationEpoch":intent["server_epoch"],"ownedPendingWebPublications":[pub]})
+    except MgmtSyncError as exc:
+        raise ValueError("invalid Agent Port release FQDN projection") from exc
+    if (records!=[pub] or pub["id"]!=intent["publication_id"] or pub["name"]!=intent["name"]
+            or pub["generation"]<intent["generation"]+1):
+        raise ValueError("Agent Port release publication changed")
+    return receipt
+
+
+def requested_agent_port_releases(root):
+    """Request only locally armed, not-yet-adopted release receipts."""
+    from drlink_control_db import db_path,open_control_db_readonly
+    path=db_path(root)
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return []
+    conn=open_control_db_readonly(root)
+    try:
+        records=agent_port_web_executions(conn)
+        return sorted(r["intent"]["digest"] for r in records.values() if "release" not in r)[:64]
+    finally:
+        conn.close()
+
+
+def port_release_delivery(plane,auth,requested):
+    """Only exact enrolled owner and current FQDN identity; no native effects."""
+    import drlink_mgmt_sync as mgmt
+    if (not isinstance(requested,list) or len(requested)>64
+            or any(not isinstance(d,str) or not re.fullmatch(r"[0-9a-f]{64}",d) for d in requested)
+            or len(set(requested))!=len(requested) or plane.conn.in_transaction
+            or auth.allocator is None):
+        raise ValueError("invalid Agent Port release request")
+    if not requested:
+        return []
+    with auth.allocator.registry_lock():
+        state=auth.allocator.load_registry()
+        if _relay_management_identity(state.get("clients",{}).get(auth.machine_id))!=_relay_management_identity(auth.client):
+            raise ValueError("Agent Port release enrollment changed")
+        plane.conn.execute("BEGIN")
+        try:
+            epoch=plane.conn.execute("SELECT epoch FROM server_epoch WHERE id=1").fetchone()[0]
+            result=[]
+            for sid,hold in _port_finalization_records(plane).items():
+                intent=hold["execution"]["intent"]
+                if (hold["state"]!="RELEASED" or hold["owner_id"]!=auth.machine_id
+                        or hold["server_epoch"]!=epoch or intent["digest"] not in requested):
+                    continue
+                row=plane.conn.execute("SELECT p.*,m.destination_name,o.name AS service_name "
+                    "FROM published_services p LEFT JOIN remote_service_meta m ON m.service_id=p.id "
+                    "LEFT JOIN service_objects o ON o.id=m.service_object_id "
+                    "WHERE p.id=? AND p.client_id=? AND p.released=0 AND p.publication_mode='fqdn'",
+                    (sid,auth.machine_id)).fetchone()
+                if row is None or row["name"]!=hold["name"] or row["public_port"] is not None:
+                    continue
+                pub={"id":sid,"name":row["name"],"generation":int(row["row_version"]),
+                    "public_hostname":row["public_hostname"],"public_port":None,"publication_mode":"fqdn",
+                    "state":"PENDING_INGRESS","destination":row["destination_name"],"service":row["service_name"],
+                    "server_epoch":epoch,**mgmt._pending_web_intent_projection(row["publication_intent_json"])}
+                receipt={"version":1,"state":"PORT_RELEASED","owner_id":auth.machine_id,"publication_id":sid,
+                    "server_epoch":epoch,"intent_digest":intent["digest"],"retired_port":hold["port"],
+                    "release_digest":hold["digest"],"publication":pub}
+                receipt["digest"]=_web_ingress_digest(receipt)
+                result.append(_validate_agent_port_release(receipt,intent))
+            return result
+        finally:
+            plane._rollback_open_transaction()
+
+
+def adopt_agent_port_release(plane,receipt,*,root=None):
+    """Atomically replace the retired local Port row with the FQDN projection.
+
+    Only the authenticated lifecycle caller may supply a receipt. Keep the
+    original execution guard forever; the numeric floor is removed only by
+    this exact release observation. No local FRP restart or publication write.
+    """
+    import drlink_v24 as v24
+    import drlink_v24_runtime as runtime
+    from drlink_control_db import utc_now_iso
+    from frp_control_locks import ExclusiveFileLock
+    root=root if root is not None else plane.root
+    if plane.conn.in_transaction:
+        raise ValueError("Agent Port release requires independent transaction")
+    state_path=runtime._client_state_path(root)
+    with ExclusiveFileLock(state_path.with_name("client-synchronize.lock"),timeout=0), \
+         ExclusiveFileLock(state_path.with_name("client-runtime-apply.lock"),timeout=0):
+        if not isinstance(receipt,dict) or not isinstance(receipt.get("publication_id"),str):
+            raise ValueError("invalid Agent Port release receipt")
+        sid=receipt["publication_id"]
+        def writer():
+            records=agent_port_web_executions(plane.conn)
+            matches=[r for r in records.values() if r["intent"]["publication_id"]==sid]
+            if len(matches)!=1:
+                raise ValueError("Agent Port release requires exact armed intent")
+            record=matches[0]
+            intent=record["intent"]
+            _validate_agent_port_release(receipt,intent)
+            if v24.load_agent_identity(root).get("machine_id")!=intent["owner_id"]:
+                raise ValueError("Agent Port release owner changed")
+            existing=record.get("release")
+            if existing is not None:
+                if existing["release_digest"]!=receipt["release_digest"]:
+                    raise ValueError("Agent Port release history changed")
+                # A repeat must never overwrite a later catalog or revive a row.
+                return False
+            row=plane.conn.execute("SELECT name,endpoint_port,pending_allocation,delete_pending,pool_class,runtime_verified "
+                "FROM agent_remote_services WHERE name=? COLLATE NOCASE",(intent["name"],)).fetchone()
+            if row is None or tuple(row)!=(intent["name"],intent["port"],0,0,"normal",0):
+                raise ValueError("Agent Port release local endpoint changed")
+            pub=receipt["publication"]
+            cached=plane.conn.execute("SELECT name,payload FROM agent_object_catalog "
+                "WHERE kind='pending-web-publication' AND name=? COLLATE NOCASE",(intent["name"],)).fetchall()
+            if len(cached)>1:
+                raise ValueError("Agent Port release ambiguous cached FQDN")
+            if cached:
+                prior=json.loads(cached[0]["payload"],object_pairs_hook=_unique_json)
+                if (prior["id"]!=sid or prior["server_epoch"]!=intent["server_epoch"]
+                        or prior["generation"]>pub["generation"]
+                        or prior["generation"]==pub["generation"] and prior!=pub):
+                    raise ValueError("Agent Port release cached FQDN changed")
+            plane.conn.execute("DELETE FROM agent_object_catalog WHERE kind='pending-web-publication' AND name=? COLLATE NOCASE",
+                (intent["name"],))
+            plane.conn.execute("INSERT INTO agent_object_catalog(kind,name,payload,synced_at) VALUES(?,?,?,?)",
+                ("pending-web-publication",pub["name"],json.dumps(pub,sort_keys=True),utc_now_iso()))
+            if plane.conn.execute("DELETE FROM agent_remote_services WHERE name=? COLLATE NOCASE",
+                                  (intent["name"],)).rowcount!=1:
+                raise ValueError("Agent Port release row changed")
+            updated={**record,"release":receipt}
+            plane.conn.execute("UPDATE system_meta SET value=? WHERE key=?",
+                (json.dumps(updated,sort_keys=True,separators=(",",":")),_PORT_WEB_AGENT_EXECUTION_PREFIX+sid))
+            if agent_port_web_executions(plane.conn).get(intent["name"].casefold())!=updated:
+                raise ValueError("Agent Port release local guard unconfirmed")
+            return True
+        return plane.operate("adopt Port release","Same-ID FQDN projection; retain legacy-name suppression",writer)
+
+
 def agent_port_web_executions(conn):
     """Authoritative sticky local guard, read by renderer and native supervisor."""
     result={}
     for row in conn.execute("SELECT key,value FROM system_meta WHERE key GLOB ?",
                             (_PORT_WEB_AGENT_EXECUTION_PREFIX+"*",)):
         record=json.loads(row[1],object_pairs_hook=_unique_json)
-        if not isinstance(record,dict) or set(record)!={"intent","grant"}:
+        if not isinstance(record,dict) or set(record) not in ({"intent","grant"},{"intent","grant","release"}):
             raise ValueError("invalid local Port retirement execution")
         intent=validate_port_web_retirement_intent(record["intent"])
         _validate_port_web_execution(record["grant"],intent)
+        if "release" in record:
+            _validate_agent_port_release(record["release"],intent)
         if row[0]!=_PORT_WEB_AGENT_EXECUTION_PREFIX+intent["publication_id"] or intent["name"].casefold() in result:
             raise ValueError("ambiguous local Port retirement execution")
         result[intent["name"].casefold()]=record
@@ -5496,9 +5664,14 @@ def observe_authenticated_web_certificate_successor(plane,verifier,headers,raw,*
                     or _relay_management_identity(state.get('clients',{}).get(auth.machine_id))!=_relay_management_identity(auth.client)):
                 raise ValueError('certificate status serving scope changed')
             _review_current_web_relay_scope_locked(plane,auth,lease,state)
-            effective=web_relay_effective_plan_digest(lease)
+            web_relay_effective_plan_digest(lease) # validate entire authority chain
+            # v5 is strictly the certificate-only layer. v6 owns the later
+            # Port transition; never misrepresent it as certificate consent.
+            effective=_validated_certificate_plan_digest(lease)
             candidate=None
             if stage is not None:
+                if "port_finalization_authority" in lease:
+                    raise ValueError("certificate succession requires lease rollover")
                 cohort=stage['lease_set']
                 if (cohort['prior_plan_digest']!=effective
                         or cohort['lease_digests']!={lid:_web_ingress_digest(item) for lid,item in sorted(records.items())}):

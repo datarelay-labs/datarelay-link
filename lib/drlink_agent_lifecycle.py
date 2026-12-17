@@ -170,6 +170,16 @@ def _reconcile_once(root: Optional[str] = None) -> dict:
                 heartbeat = retried
                 server_requests_reconciliation = (server_requests_reconciliation or
                                                   bool(heartbeat.get("reconcile_required")))
+        from frp_frontend import adopt_agent_port_release
+        from frp_control_locks import LockTimeout
+        from drlink_control_db import ControlPlaneError
+        from drlink_mgmt_sync import MgmtSyncError
+        released=0
+        for receipt in (heartbeat or {}).get("port_web_release_receipts",[]):
+            try:
+                released+=int(adopt_agent_port_release(plane,receipt,root=root))
+            except (ValueError,OSError,ControlPlaneError,MgmtSyncError,LockTimeout):
+                logging.getLogger(__name__).warning("Port release adoption pending; local restrictions unchanged")
         retirement=(heartbeat or {}).get("port_web_retirement_intent")
         retirement_status=None
         if retirement is not None:
@@ -213,6 +223,8 @@ def _reconcile_once(root: Optional[str] = None) -> dict:
         # It is not reservation authority: a fresh signed v3 review is still
         # required before any local private material or remote write.
         def relay_hint(result):
+            if released and isinstance(result,dict):
+                result={**result,"port_web_release_adopted":released}
             if retirement_status is not None and isinstance(result,dict):
                 result={**result,"port_web_retirement_state":retirement_status}
             if ((heartbeat or {}).get("web_relay_review_v3") is True
@@ -224,6 +236,8 @@ def _reconcile_once(root: Optional[str] = None) -> dict:
                         hint["web_relay_promotion_v4"]=True
                     if heartbeat.get("web_relay_certificate_v5") is True:
                         hint["web_relay_certificate_v5"]=True
+                    if heartbeat.get("web_relay_port_finalization_v6") is True:
+                        hint["web_relay_port_finalization_v6"]=True
                 return hint
             return result
 
@@ -363,12 +377,14 @@ class SharedPrivateRelaySession:
         self.port_finalization_supported=False
         self._port_finalization_attempts={}
         self._next_port_finalization_review=0
+        self._port_finalization_selection=None
 
     def observe_port_finalization(self):
         """Live managed owner consents once per exact detached review.
 
         A lost response consumes the attempt; only a new reviewed candidate
-        can receive another consent. This protocol never adopts a plan.
+        can receive another consent. Adopt only an exact signed committed
+        observation after our own attempt, preserving original wire identity.
         """
         import drlink_mgmt_sync as mgmt
         from frp_frontend import _web_ingress_digest
@@ -383,9 +399,22 @@ class SharedPrivateRelaySession:
             status=mgmt.request_private_port_finalization(root=str(self.agent.root),lease=self.lease)
         except mgmt.MgmtSyncError:
             return
-        if (status["original_plan_digest"]!=self.digest
-                or status["effective_plan_digest"]!=self.effective_plan_digest):
-            raise ValueError("Port finalization status changed the live plan without adoption")
+        if status["original_plan_digest"]!=self.digest:
+            raise ValueError("Port finalization original plan changed")
+        effective=status["effective_plan_digest"]
+        committed=status.get("committed")
+        if effective!=self.effective_plan_digest:
+            if (committed is None or self._port_finalization_selection is not None
+                    or committed["prior_plan_digest"]!=self.effective_plan_digest
+                    or committed["successor_plan_digest"]!=effective
+                    or self._port_finalization_attempts.get(_web_ingress_digest(committed))!=committed):
+                raise ValueError("Port finalization status changed the live plan without adoption")
+            self._port_finalization_selection={k:status[k] for k in (
+                "original_plan_digest","effective_plan_digest","committed")}
+            self.effective_plan_digest=effective
+        elif self._port_finalization_selection is not None and (
+                committed!=self._port_finalization_selection["committed"]):
+            raise ValueError("Port finalization committed selection changed")
         candidate=status["candidate"]
         if candidate is None:
             return
@@ -407,7 +436,7 @@ class SharedPrivateRelaySession:
         """
         import drlink_mgmt_sync as mgmt
         from frp_frontend import _web_ingress_digest
-        if (not self.certificate_supported or not self.managed or not self.renewable
+        if (self._port_finalization_selection is not None or not self.certificate_supported or not self.managed or not self.renewable
                 or self.finished or self.lease is None or self.promotion_requested
                 or self.successor_agent is not None
                 or os.path.lexists(self.agent.workspace/'relay-replacement-intent.json')
@@ -480,8 +509,10 @@ class SharedPrivateRelaySession:
                 'attempt':{'attempt_id':secrets.token_hex(16),'sequence':review['managed_next_sequence']}})
             intent={'state':'REPLACEMENT_ATTEMPT','owner_id':prior['owner_id'],'server_epoch':self.epoch,
                     'plan_digest':self.effective_plan_digest,'replacement':link}
-            if self.effective_plan_digest!=self.digest:
+            if self._certificate_selection is not None:
                 intent['certificate_selection']=self._certificate_selection
+            if self._port_finalization_selection is not None:
+                intent['port_finalization_selection']=self._port_finalization_selection
             _validate_relay_replacement_intent(intent,self.lease,self.epoch,self.digest,self.managed_attempt)
             _store_relay_receipt(base,intent,marker='relay-replacement-intent.json')
             lease=mgmt.request_private_web_relay_reservation(root=str(self.agent.root),
@@ -522,7 +553,7 @@ class SharedPrivateRelaySession:
             link=_validate_relay_replacement_intent(intent,self.lease,self.epoch,self.digest,self.managed_attempt)
             if (intent['plan_digest']!=self.effective_plan_digest
                     or intent.get('certificate_selection')!=self._certificate_selection
-                        and self.effective_plan_digest!=self.digest
+                    or intent.get('port_finalization_selection')!=self._port_finalization_selection
                     or lease.get('replacement')!=link
                     or lease.get('owner_id')!=self.lease['owner_id']
                     or lease.get('server_epoch')!=self.epoch
@@ -644,6 +675,7 @@ class SharedPrivateRelaySession:
         self._certificate_attempts.clear()
         self._port_finalization_attempts.clear()
         self._next_port_finalization_review=0
+        self._port_finalization_selection=None
         self._certificate_pending=False
         self._next_certificate_review=0
         self.agent=candidate
@@ -1066,6 +1098,17 @@ def _validate_relay_replacement_intent(intent,prior,epoch,original_digest,attemp
                 or selection['effective_plan_digest']==original_digest):
             raise ValueError('Relay successor certificate selection changed')
         expected.update(plan_digest=selection['effective_plan_digest'],certificate_selection=selection)
+    if 'port_finalization_selection' in intent:
+        from frp_frontend import valid_port_finalization_candidate
+        selection=intent['port_finalization_selection']
+        if (not isinstance(selection,dict) or set(selection)!={
+                'original_plan_digest','effective_plan_digest','committed'}
+                or selection['original_plan_digest']!=original_digest
+                or not valid_port_finalization_candidate(selection['committed'])
+                or selection['committed']['prior_plan_digest']!=expected['plan_digest']
+                or selection['effective_plan_digest']!=selection['committed']['successor_plan_digest']):
+            raise ValueError('Relay successor Port finalization selection changed')
+        expected.update(plan_digest=selection['effective_plan_digest'],port_finalization_selection=selection)
     if (intent!=expected or link['predecessor_lease_id']!=prior['lease_id']
             or link['predecessor_scope_digest']!=prior['scope_digest']
             or link['predecessor_attempt']!=attempt):
