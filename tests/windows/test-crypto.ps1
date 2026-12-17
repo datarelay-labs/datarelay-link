@@ -53,6 +53,28 @@ try {
     catch { $rejected = $_.Exception.Message -match 'HMAC verification' }
     Assert-FrpTrue $rejected 'tampered lifecycle response rejected'
 
+    # Exercise the actual bounded certificate-only import path on modern CLR.
+    if ($PSVersionTable.PSEdition -eq 'Core' -and [Environment]::Version.Major -ge 6) {
+        $fixtureKey = [System.Security.Cryptography.RSA]::Create(2048)
+        try {
+            $request = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=relay-test', $fixtureKey, [System.Security.Cryptography.HashAlgorithmName]::SHA256, [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
+            $cert = $request.CreateSelfSigned([DateTimeOffset]::UtcNow.AddMinutes(-1), [DateTimeOffset]::UtcNow.AddMinutes(5))
+            try {
+                $der = [Convert]::ToBase64String($cert.RawData)
+                $pem = "-----BEGIN CERTIFICATE-----`n$der`n-----END CERTIFICATE-----`n"
+                $method = [FrpCryptoNative].GetMethod('RelayCertificate', [Reflection.BindingFlags]'NonPublic,Static')
+                $loaded = $method.Invoke($null, [object[]]@($pem))
+                try {
+                    Assert-FrpEqual $der ([Convert]::ToBase64String($loaded.RawData)) 'Relay certificate import preserves DER'
+                    Assert-FrpTrue (-not $loaded.HasPrivateKey) 'Relay certificate import has no private key'
+                } finally { $loaded.Dispose() }
+                $rejected = $false
+                try { $method.Invoke($null, [object[]]@('invalid PEM')) | Out-Null } catch { $rejected = $true }
+                Assert-FrpTrue $rejected 'Relay certificate import rejects malformed PEM'
+            } finally { $cert.Dispose() }
+        } finally { $fixtureKey.Dispose() }
+    }
+
     # Relay CSR uses the same P-256 key implementation on both Windows CLR variants.
     $relayKey=New-FrpEcdsaIdentity
     $csr=[FrpCryptoNative]::RelayCsr($relayKey.PrivatePem,('a'*32),('b'*32))

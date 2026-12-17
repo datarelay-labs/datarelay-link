@@ -8,7 +8,7 @@ $script:FrpCryptoTypeReady = $false
 
 function Initialize-FrpCryptoTypes {
     if ($script:FrpCryptoTypeReady) { return }
-    if ([type]::GetType('FrpCryptoNative')) {
+    if ('FrpCryptoNative' -as [type]) {
         $script:FrpCryptoTypeReady = $true
         return
     }
@@ -399,12 +399,22 @@ public static class FrpCryptoNative
 }
 '@
 
+    # .NET 9+ treats the general certificate import constructor as obsolete.
+    # Relay input is one bounded public certificate, not PKCS#12/private
+    # material. Use the certificate-only loader when present; preserve the
+    # existing DER path on older .NET and the Windows PowerShell CLR.
+    $modernRelayMethods = $relayMethods
+    if ('System.Security.Cryptography.X509Certificates.X509CertificateLoader' -as [type]) {
+        $modernRelayMethods = $modernRelayMethods.Replace(
+            'new System.Security.Cryptography.X509Certificates.X509Certificate2(PemToBytes(pem))',
+            'System.Security.Cryptography.X509Certificates.X509CertificateLoader.LoadCertificate(PemToBytes(pem))')
+    }
     try {
-        Add-Type -TypeDefinition ($modern.Replace("    // RELAY_CRYPTO_METHODS",$relayMethods)) -Language CSharp -ErrorAction Stop | Out-Null
+        Add-Type -TypeDefinition ($modern.Replace("    // RELAY_CRYPTO_METHODS",$modernRelayMethods)) -Language CSharp -ErrorAction Stop | Out-Null
         $script:FrpCryptoTypeReady = $true
         return
     } catch {
-        if ($_.Exception.Message -match 'FrpCryptoNative|already exists') {
+        if ('FrpCryptoNative' -as [type]) {
             $script:FrpCryptoTypeReady = $true
             return
         }
@@ -740,7 +750,7 @@ public static class FrpCryptoNative
         Add-Type -TypeDefinition ($legacy.Replace("    // RELAY_CRYPTO_METHODS",$relayMethods)) -Language CSharp -ReferencedAssemblies @('System.Core') -ErrorAction Stop | Out-Null
         $script:FrpCryptoTypeReady = $true
     } catch {
-        if ($_.Exception.Message -match 'FrpCryptoNative|already exists') {
+        if ('FrpCryptoNative' -as [type]) {
             $script:FrpCryptoTypeReady = $true
             return
         }
