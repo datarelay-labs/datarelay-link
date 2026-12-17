@@ -1483,8 +1483,18 @@ def request_private_web_certificate_successor(*,root,lease,candidate=None):
 
 def request_private_port_finalization(*,root,lease,candidate=None):
     """Protocol v6: exact signed read or consent, not a release operation."""
+    return _request_private_port_transition_consent(root=root,lease=lease,candidate=candidate,rollback=False)
+
+
+def request_private_rollback_publication(*,root,lease,candidate=None):
+    """Protocol v7: exact signed rollback consent; never activate a Port."""
+    return _request_private_port_transition_consent(root=root,lease=lease,candidate=candidate,rollback=True)
+
+
+def _request_private_port_transition_consent(*,root,lease,candidate,rollback):
     import re
-    from frp_frontend import valid_port_finalization_candidate,_web_ingress_digest
+    from frp_frontend import valid_port_finalization_candidate,valid_rollback_publication_candidate,_web_ingress_digest
+    validate_candidate=valid_rollback_publication_candidate if rollback else valid_port_finalization_candidate
     base=resolve_mgmt_base_url(root)
     parsed=urlparse(base or "")
     owner=_agent_identity(root).get("machine_id")
@@ -1497,9 +1507,9 @@ def request_private_port_finalization(*,root,lease,candidate=None):
             or not isinstance(lease.get("scope_digest"),str) or not re.fullmatch(r"[0-9a-f]{64}",lease["scope_digest"])
             or not isinstance(lease.get("server_epoch"),str) or not lease["server_epoch"]
             or type(lease.get("expires_at")) is not int or lease["expires_at"]<=int(time.time())
-            or candidate is not None and not valid_port_finalization_candidate(candidate)):
+            or candidate is not None and not validate_candidate(candidate)):
         raise MgmtSyncError("Private Port finalization scope invalid.")
-    body={"protocol_version":6,**{k:lease[k] for k in ("lease_id","server_epoch","scope_digest")}}
+    body={"protocol_version":7 if rollback else 6,**{k:lease[k] for k in ("lease_id","server_epoch","scope_digest")}}
     path="/v1/web-relay/status" if candidate is None else "/v1/web-relay/promote"
     if candidate is not None:
         body.update(candidate)
@@ -1508,11 +1518,11 @@ def request_private_port_finalization(*,root,lease,candidate=None):
     if candidate is None:
         expected["expires_at"]=lease["expires_at"]
         fields=set(expected)|{"original_plan_digest","effective_plan_digest","candidate"}
-        if (not isinstance(reply,dict) or set(reply) not in (fields,fields|{"committed"})
+        if (not isinstance(reply,dict) or set(reply) not in ((fields,) if rollback else (fields,fields|{"committed"}))
                 or any(reply[k]!=v for k,v in expected.items()) or type(reply["protocol_version"]) is not int
                 or any(not isinstance(reply[k],str) or not re.fullmatch(r"[0-9a-f]{64}",reply[k])
                     for k in ("original_plan_digest","effective_plan_digest"))
-                or reply["candidate"] is not None and (not valid_port_finalization_candidate(reply["candidate"])
+                or reply["candidate"] is not None and (not validate_candidate(reply["candidate"])
                     or reply["candidate"]["prior_plan_digest"]!=reply["effective_plan_digest"])
                 or "committed" in reply and (not valid_port_finalization_candidate(reply["committed"])
                     or reply["candidate"] is not None
@@ -4007,6 +4017,20 @@ def server_report_agent_lifecycle(plane, auth: MgmtAuthContext, body: dict) -> d
                         or any(l["scope"]["owner_id"]==machine_id and "port_finalization_authority" in l
                             for l in _web_relay_leases_locked(plane)[0].values())):
                     result["web_relay_port_finalization_v6"]=True
+                from frp_frontend import (_PORT_WEB_ROLLBACK_ADOPTION_PREFIX,
+                    _port_rollback_holds,_rollback_effect,_rollback_adoption)
+                if (plane.conn.execute("SELECT 1 FROM system_meta WHERE key GLOB ? LIMIT 1",
+                        (_PORT_WEB_ROLLBACK_ADOPTION_PREFIX+"*",)).fetchone()
+                        and any(l["scope"]["owner_id"]==machine_id and l["phase"]=="RESERVED"
+                            for l in _web_relay_leases_locked(plane)[0].values())):
+                    for sid,hold in _port_rollback_holds(plane).items():
+                        effect=_rollback_effect(plane,sid,hold)
+                        if effect is not None and effect["state"]=="REGISTRY_COMMITTED":
+                            adoption=_rollback_adoption(plane,sid,hold,effect)
+                            if (adoption is not None and adoption["receipt"] is not None
+                                    and adoption["lease"]["expires_at"]>int(time.time())):
+                                result["web_relay_rollback_publication_v7"]=True
+                                break
         except (OSError,ValueError,TypeError,KeyError) as exc:
             # Optional discovery must not suppress ordinary presence.
             _LOG.debug('Managed Relay discovery hint withheld: %s',type(exc).__name__)

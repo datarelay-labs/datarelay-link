@@ -1706,6 +1706,12 @@ class PrivateWebRelaySupervisor:
                             raise ValueError('shared relay delivery generation changed')
                     return 200,issued['agent_response']
                 if (path in ('/v1/web-relay/status','/v1/web-relay/promote')
+                        and isinstance(request,dict) and request.get('protocol_version')==7):
+                    if not installed or shared_frontend is None or shared_frontend.blocked:
+                        raise ValueError('Port rollback requires installed qualification owner')
+                    return 200,shared_frontend.rollback_publication_request(verifier,headers,raw,
+                        authorize=path.endswith('/promote'))
+                if (path in ('/v1/web-relay/status','/v1/web-relay/promote')
                         and isinstance(request,dict) and request.get('protocol_version')==6):
                     if not installed or shared_frontend is None or shared_frontend.blocked:
                         raise ValueError('Port finalization requires installed qualification owner')
@@ -4476,6 +4482,76 @@ class SharedRelayFrontendOwner:
             if retained is None or retained["review_digest"]!=review["digest"]:
                 raise ValueError("Port finalization consent cohort unavailable")
             return frontend.assert_port_finalization_consents(review,retained["consents"])
+
+    def select_rollback_publication_consents(self,*,stage_digest,grant_digest):
+        """Explicit internal selection. A plain publication review never arms consent."""
+        import frp_frontend as frontend
+        with self.supervisor._lock:
+            review=self.reconcile_port_rollback_readiness(stage_digest=stage_digest,publication_grant=grant_digest)
+            candidate=frontend.rollback_publication_candidate(review)
+            selection={"stage_digest":stage_digest,"grant_digest":grant_digest,
+                "review_digest":candidate["rollback_review_digest"]}
+            prior=getattr(self,"_rollback_publication_consents",None)
+            if prior is None or prior["selection"]!=selection:
+                self._rollback_publication_consents={"selection":selection,"consents":{}}
+            return candidate
+
+    def _current_rollback_publication_consent_review(self):
+        import frp_frontend as frontend
+        retained=getattr(self,"_rollback_publication_consents",None)
+        if retained is None:
+            return None
+        selection=retained["selection"]
+        review=self.reconcile_port_rollback_readiness(stage_digest=selection["stage_digest"],
+            publication_grant=selection["grant_digest"])
+        try:
+            candidate=frontend.rollback_publication_candidate(review)
+        except (ValueError,KeyError,TypeError):
+            return None
+        # Never silently refresh an explicitly selected generation. Fresh
+        # adoption, a changed lease, or changed plan requires reselection.
+        if candidate["rollback_review_digest"]!=selection["review_digest"]:
+            return None
+        return review
+
+    def rollback_publication_request(self,verifier,headers,raw,*,authorize):
+        """Collect only live, exactly selected all-owner receipts; no cutover."""
+        import frp_frontend as frontend
+        import drlink_mgmt_sync as mgmt
+        supervisor=self.supervisor
+        if not isinstance(verifier,mgmt.AllocatorMgmtVerifier) or verifier.allocator is not supervisor._allocator:
+            raise ValueError("Port rollback requires exact native verifier")
+        # The review acquires its own lifecycle/allocator transaction.
+        # Do not acquire the lifecycle lock a second time around it.
+        with supervisor._lock:
+            def observe(owner,request):
+                lease=supervisor._observe_public_ingress(owner,request)
+                if lease is None:
+                    raise ValueError("Port rollback requires verified public ingress")
+                return lease,self._current_rollback_publication_consent_review()
+            receipt,reply=frontend.authenticated_rollback_publication(supervisor._plane,
+                verifier,headers,raw,authorize=authorize,observe=observe)
+            if receipt is not None:
+                review=self._current_rollback_publication_consent_review()
+                candidate=frontend.rollback_publication_candidate(review)
+                if any(receipt[k]!=v for k,v in candidate.items()):
+                    raise ValueError("Port rollback candidate changed before retention")
+                retained=self._rollback_publication_consents["consents"]
+                lid=receipt["lease_id"]
+                if lid in retained and retained[lid]!=receipt:
+                    raise ValueError("Port rollback consent changed")
+                retained[lid]=receipt
+            return reply
+
+    def review_rollback_publication_consents(self):
+        """Re-observe the exact complete cohort for a later native transaction."""
+        import frp_frontend as frontend
+        with self.supervisor._lock:
+            review=self._current_rollback_publication_consent_review()
+            if review is None:
+                raise ValueError("Port rollback consent review unavailable")
+            return frontend.assert_rollback_publication_consents(review,
+                self._rollback_publication_consents["consents"])
 
     def reconcile_port_rollback_readiness(self,*,reserve_digest=None,abort_digest=None,stage_digest=None,
             registration_stage=None,observe_grant=None,apply_grant=None,reverse_grant=None,adopt_grant=None,

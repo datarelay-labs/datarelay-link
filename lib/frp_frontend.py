@@ -2665,6 +2665,17 @@ def authenticated_port_finalization(plane,verifier,headers,raw,*,authorize,obser
     No new lease, native configuration, revision, reservation or port effect.
     The caller retains receipts only in the live owner's memory.
     """
+    return _authenticated_port_transition_consent(plane,verifier,headers,raw,
+        authorize=authorize,observe=observe,rollback=False)
+
+
+def authenticated_rollback_publication(plane,verifier,headers,raw,*,authorize,observe):
+    """v7 signed consent boundary; native owner selects, never activates here."""
+    return _authenticated_port_transition_consent(plane,verifier,headers,raw,
+        authorize=authorize,observe=observe,rollback=True)
+
+
+def _authenticated_port_transition_consent(plane,verifier,headers,raw,*,authorize,observe,rollback):
     import drlink_mgmt_sync as mgmt
     import frp_mgmt_auth as identity
     if (not isinstance(verifier,mgmt.AllocatorMgmtVerifier) or plane.conn.in_transaction
@@ -2673,12 +2684,15 @@ def authenticated_port_finalization(plane,verifier,headers,raw,*,authorize,obser
         raise ValueError("invalid Port finalization consent boundary")
     request=json.loads(raw.decode("utf-8"),object_pairs_hook=_unique_json)
     fields={"protocol_version","lease_id","server_epoch","scope_digest"}
-    if (not isinstance(request,dict) or set(request)!=(fields|_PORT_FINALIZATION_FIELDS if authorize else fields)
-            or type(request["protocol_version"]) is not int or request["protocol_version"]!=6
+    version=7 if rollback else 6
+    candidate_fields=_ROLLBACK_PUBLICATION_CONSENT_FIELDS if rollback else _PORT_FINALIZATION_FIELDS
+    validate_candidate=valid_rollback_publication_candidate if rollback else valid_port_finalization_candidate
+    if (not isinstance(request,dict) or set(request)!=(fields|candidate_fields if authorize else fields)
+            or type(request["protocol_version"]) is not int or request["protocol_version"]!=version
             or not isinstance(request["lease_id"],str) or not re.fullmatch(r"[0-9a-f]{32}",request["lease_id"])
             or not isinstance(request["scope_digest"],str) or not re.fullmatch(r"[0-9a-f]{64}",request["scope_digest"])
             or not isinstance(request["server_epoch"],str) or not request["server_epoch"]
-            or authorize and not valid_port_finalization_candidate({k:request[k] for k in _PORT_FINALIZATION_FIELDS})):
+            or authorize and not validate_candidate({k:request[k] for k in candidate_fields})):
         raise ValueError("invalid Port finalization request")
     op=identity.MGMT_OP_WEB_RELAY_PROMOTE if authorize else identity.MGMT_OP_WEB_RELAY_STATUS
     path="/v1/web-relay/promote" if authorize else "/v1/web-relay/status"
@@ -2695,15 +2709,19 @@ def authenticated_port_finalization(plane,verifier,headers,raw,*,authorize,obser
             if (lease is None or lease["scope"]["owner_id"]!=auth.machine_id
                     or lease["scope"]["server_epoch"]!=request["server_epoch"]
                     or lease["scope"]["digest"]!=request["scope_digest"]
-                    or not _web_relay_runtime_same(lease,observed)
+                    or (lease!=observed if rollback else not _web_relay_runtime_same(lease,observed))
                     or _relay_management_identity(state.get("clients",{}).get(auth.machine_id))!=_relay_management_identity(auth.client)):
                 raise ValueError("Port finalization serving scope changed")
             _review_current_web_relay_scope_locked(plane,auth,lease,state)
             effective=web_relay_effective_plan_digest(lease)
             candidate=None
             if review is not None:
-                _assert_port_finalization_cohort(plane,review,records)
-                candidate=port_finalization_candidate(review)
+                if rollback:
+                    assert_rollback_publication_cohort(plane,review,records)
+                    candidate=rollback_publication_candidate(review)
+                else:
+                    _assert_port_finalization_cohort(plane,review,records)
+                    candidate=port_finalization_candidate(review)
             if authorize:
                 if candidate is None or any(request[k]!=v for k,v in candidate.items()):
                     raise ValueError("Port finalization consent candidate changed")
@@ -2717,13 +2735,13 @@ def authenticated_port_finalization(plane,verifier,headers,raw,*,authorize,obser
                     "original_plan_digest":lease["scope"]["plan_digest"],"effective_plan_digest":effective,
                     "candidate":candidate,"activation":"NOT_ACTIVE"}
                 authority=lease.get("port_finalization_authority")
-                if authority is not None:
+                if authority is not None and not rollback:
                     if authority["state"]!="COMMITTED" or candidate is not None:
                         raise ValueError("Port finalization committed scope unavailable")
                     reply["committed"]=authority["candidate"]
         finally:
             plane._rollback_open_transaction()
-    if authorize:
+    if authorize or rollback:
         # Native generation and candidate are re-observed after authentication
         # and snapshot validation. A stale receipt is never accepted.
         fresh_lease,fresh_review=observe(auth.machine_id,request)
@@ -4490,6 +4508,92 @@ def _review_rollback_publication_locked(plane,hold,cfg,state):
         "prior_publication_digest":_web_ingress_digest(source),"prior_metadata_digest":_web_ingress_digest(source_meta),
         "successor_publication":projected,"successor_metadata":projected_meta,"historical_records":history,
         "prior_plan":prior,"successor_plan":successor,**projection}
+    result["digest"]=_web_ingress_digest(result)
+    return result
+
+
+_ROLLBACK_PUBLICATION_CONSENT_FIELDS=frozenset((
+    "rollback_review_digest","prior_plan_digest","successor_plan_digest",
+    "cohort_digest","lane_digest","binding_digest"))
+
+
+def valid_rollback_publication_candidate(value):
+    return (isinstance(value,dict) and set(value)==_ROLLBACK_PUBLICATION_CONSENT_FIELDS
+        and all(isinstance(v,str) and re.fullmatch(r"[0-9a-f]{64}",v) for v in value.values())
+        and value["prior_plan_digest"]!=value["successor_plan_digest"])
+
+
+def rollback_publication_candidate(review):
+    """Bind the adopted Port child and exact all-owner route subtraction.
+
+    A receipt for Port-to-FQDN finalization cannot authorize the opposite
+    transition. No candidate, including a cold one, grants data admission.
+    """
+    if (not isinstance(review,dict) or type(review.get("version")) is not int
+            or review["version"]!=1 or review.get("state")!="REVIEW_ONLY"
+            or review.get("activation")!="NOT_ACTIVE"
+            or review.get("digest")!=_web_ingress_digest({k:v for k,v in review.items() if k!="digest"})):
+        raise ValueError("invalid rollback publication consent review")
+    prior=review["prior_plan"];successor=review["successor_plan"]
+    cohort=review["cohort"];lanes=review["lanes"]
+    mode=review["mode"]
+    if (prior["server_epoch"]!=successor["server_epoch"]
+            or successor["revision"]!=prior["revision"]+1
+            or any(plan["digest"]!=_web_ingress_digest({k:v for k,v in plan.items() if k!="digest"})
+                for plan in (prior,successor))
+            or not isinstance(cohort,dict) or not isinstance(lanes,dict)
+            or set(cohort)!=set(lanes)
+            or mode not in ("COLD","LIVE","LIVE_LAST_ROUTE")
+            or (mode=="COLD")!= (not cohort)
+            or (mode=="LIVE")!=bool(review["successor_bindings"])
+            or mode=="COLD" and review["prior_bindings"]):
+        raise ValueError("invalid rollback publication consent cohort")
+    result={"rollback_review_digest":review["digest"],
+        "prior_plan_digest":prior["digest"],"successor_plan_digest":successor["digest"],
+        "cohort_digest":_web_ingress_digest(cohort),"lane_digest":_web_ingress_digest(lanes),
+        "binding_digest":_web_ingress_digest(review["successor_bindings"])}
+    if not valid_rollback_publication_candidate(result):
+        raise ValueError("invalid rollback publication consent candidate")
+    return result
+
+
+def assert_rollback_publication_cohort(plane,review,records):
+    """Recompute from current SQLite serving records, never trust a cached review."""
+    if not plane.conn.in_transaction:
+        raise ValueError("rollback publication cohort requires owned SQLite snapshot")
+    rollback_publication_candidate(review)
+    if plan_pending_web_ingress(plane)!=review["prior_plan"]:
+        raise ValueError("rollback publication consent prior plan changed")
+    projected=_project_rollback_frontend_cohort(review["publication_id"],
+        review["prior_plan"],review["successor_plan"],records)
+    if any(review[k]!=v for k,v in projected.items()):
+        raise ValueError("rollback publication consent cohort changed")
+
+
+def assert_rollback_publication_consents(review,consents):
+    """Validate exact retained authenticated receipts, not caller-provided grants.
+
+    The native owner must acquire and retain receipts through the signed
+    management boundary, then independently re-observe the live cohort.
+    Cold reviews have no serving owners; they still require native proof.
+    """
+    candidate=rollback_publication_candidate(review)
+    cohort=review["cohort"]
+    if not isinstance(consents,dict) or set(consents)!=set(cohort):
+        raise ValueError("rollback publication requires every serving owner consent")
+    owners=set()
+    for lid,item in consents.items():
+        expected={"protocol_version":7,"lease_id":lid,
+            "server_epoch":review["prior_plan"]["server_epoch"],
+            **cohort[lid],**candidate,"state":"AUTHORIZED_NOT_ACTIVE","activation":"NOT_ACTIVE"}
+        expected["digest"]=_web_ingress_digest(expected)
+        if (not isinstance(item,dict) or type(item.get("protocol_version")) is not int
+                or item!=expected or item["owner_id"] in owners):
+            raise ValueError("rollback publication consent does not match exact cohort")
+        owners.add(item["owner_id"])
+    result={"state":"AUTHORIZED_NOT_ACTIVE" if cohort else "COLD_NO_SERVING_COHORT",
+        "activation":"NOT_ACTIVE","candidate":candidate,
+        "consent_digests":{lid:consents[lid]["digest"] for lid in sorted(consents)}}
     result["digest"]=_web_ingress_digest(result)
     return result
 

@@ -2255,6 +2255,38 @@ class HsiServiceHostnames(unittest.TestCase):
             sibling["proxy_name"]:records["a"]["scope"]["routes"][sibling["proxy_name"]]})
         self.assertEqual(reviewed["lanes"]["b"]["successor_scope"]["routes"],records["b"]["scope"]["routes"])
         self.assertEqual(records,original)
+        def consent_review(projection,source,successor):
+            review={"version":1,"state":"REVIEW_ONLY","activation":"NOT_ACTIVE",
+                "publication_id":"target","prior_plan":source,"successor_plan":successor,**projection}
+            review["digest"]=f._web_ingress_digest(review)
+            return review
+        review=consent_review(reviewed,prior,after)
+        candidate=f.rollback_publication_candidate(review)
+        self.assertFalse(f.valid_port_finalization_candidate(candidate))
+        def receipt(lid):
+            value={"protocol_version":7,"lease_id":lid,"server_epoch":"epoch",
+                **review["cohort"][lid],**candidate,"state":"AUTHORIZED_NOT_ACTIVE","activation":"NOT_ACTIVE"}
+            value["digest"]=f._web_ingress_digest(value)
+            return value
+        consents={lid:receipt(lid) for lid in records}
+        self.assertEqual(f.assert_rollback_publication_consents(review,consents)["state"],"AUTHORIZED_NOT_ACTIVE")
+        with self.assertRaisesRegex(ValueError,"every serving owner"):
+            f.assert_rollback_publication_consents(review,{"a":consents["a"]})
+        for field,value in (("protocol_version",6),("owner_id","owner-a"),("lease_digest","0"*64),
+                ("claim_id","0"*32),("lane_digest","0"*64),("server_epoch","foreign")):
+            altered={**consents["b"],field:value}
+            altered["digest"]=f._web_ingress_digest({k:v for k,v in altered.items() if k!="digest"})
+            with self.assertRaisesRegex(ValueError,"exact cohort"):
+                f.assert_rollback_publication_consents(review,{**consents,"b":altered})
+        changed=copy.deepcopy(review)
+        changed["lanes"]["a"]["quarantined_wire_ports"].append(18400)
+        changed["digest"]=f._web_ingress_digest({k:v for k,v in changed.items() if k!="digest"})
+        with self.assertRaisesRegex(ValueError,"exact cohort"):
+            f.assert_rollback_publication_consents(changed,consents)
+        cold=consent_review(f._project_rollback_frontend_cohort("target",prior,after,{}),prior,after)
+        self.assertEqual(f.assert_rollback_publication_consents(cold,{})["state"],"COLD_NO_SERVING_COHORT")
+        with self.assertRaisesRegex(ValueError,"every serving owner"):
+            f.assert_rollback_publication_consents(cold,consents)
         with self.assertRaisesRegex(ValueError,"unrelated route"):
             f._project_rollback_frontend_cohort("target",prior,plan([{**sibling,"generation":2},unrelated],2),records)
         with self.assertRaisesRegex(ValueError,"settled serving cohort"):
@@ -2791,6 +2823,85 @@ class HsiServiceHostnames(unittest.TestCase):
                                 self.assertEqual(lane["action"],"RETIRE")
                                 self.assertIsNone(lane["successor_scope"])
                                 self.assertTrue(lane["quarantined_wire_ports"])
+                            if review["cohort"]:
+                                import base64
+                                import frp_mgmt_auth as mgmt
+                                from cryptography.hazmat.primitives import hashes
+                                from cryptography.hazmat.primitives.asymmetric import ec
+                                records=f._web_relay_leases_locked(self.plane)[0]
+                                lid,serving=next(iter(records.items()))
+                                # Allocator fixture bypasses its constructor; use
+                                # its real nonce implementation in the test root.
+                                real.nonce_file=Path(real.registry_file).resolve().parent/"mgmt-nonces.json"
+                                verifier=sync.AllocatorMgmtVerifier(real)
+                                target=f.rollback_publication_candidate(review)
+                                import runpy,threading
+                                from types import SimpleNamespace
+                                plugin=runpy.run_path(str(ROOT/"server/frp-access-plugin.py"))
+                                native=object.__new__(plugin["SharedRelayFrontendOwner"])
+                                native.supervisor=SimpleNamespace(_lock=threading.RLock(),_allocator=real,
+                                    _plane=self.plane,_observe_public_ingress=lambda *_:serving)
+                                native.reconcile_port_rollback_readiness=mock.Mock(return_value=review)
+                                self.assertIsNone(native._current_rollback_publication_consent_review())
+                                self.assertEqual(native.select_rollback_publication_consents(stage_digest=ri["digest"],
+                                    grant_digest=grant["digest"]),target)
+                                with self.assertRaisesRegex(ValueError,"every serving owner"):
+                                    native.review_rollback_publication_consents()
+                                request={"protocol_version":7,"lease_id":lid,
+                                    "server_epoch":serving["scope"]["server_epoch"],
+                                    "scope_digest":serving["scope"]["digest"]}
+                                def signed(body,authorize):
+                                    path="/v1/web-relay/promote" if authorize else "/v1/web-relay/status"
+                                    op=mgmt.MGMT_OP_WEB_RELAY_PROMOTE if authorize else mgmt.MGMT_OP_WEB_RELAY_STATUS
+                                    raw=json.dumps(body).encode()
+                                    timestamp=int(time.time());nonce=mgmt.new_nonce()
+                                    message=mgmt.signed_message(OWNER_A,raw,timestamp,nonce,op=op,method="POST",path=path)
+                                    if isinstance(message,str):message=message.encode()
+                                    signature=base64.b64encode(owner_key.sign(message,ec.ECDSA(hashes.SHA256()))).decode()
+                                    headers={"X-Machine-Id":OWNER_A,"X-Timestamp":str(timestamp),"X-Mgmt-Nonce":nonce,
+                                        "X-Mgmt-Signature":signature,"X-Mgmt-Auth":"1"}
+                                    return headers,raw
+                                def verify7(body,authorize,observe=None):
+                                    headers,raw=signed(body,authorize)
+                                    return f.authenticated_rollback_publication(self.plane,verifier,headers,raw,
+                                        authorize=authorize,observe=observe or (lambda *_:(serving,review)))
+                                no_receipt,status=verify7(request,False)
+                                self.assertIsNone(no_receipt)
+                                self.assertEqual(status["candidate"],target)
+                                with self.assertRaisesRegex(ValueError,"candidate changed"):
+                                    verify7({**request,**target,"lane_digest":"0"*64},True)
+                                headers,raw=signed({**request,**target},True)
+                                receipt,reply=f.authenticated_rollback_publication(self.plane,verifier,headers,raw,
+                                    authorize=True,observe=lambda *_:(serving,review))
+                                self.assertEqual(f.assert_rollback_publication_consents(review,{lid:receipt})["state"],
+                                    "AUTHORIZED_NOT_ACTIVE")
+                                headers2,raw2=signed({**request,**target},True)
+                                self.assertEqual(native.rollback_publication_request(verifier,headers2,raw2,
+                                    authorize=True)["digest"],receipt["digest"])
+                                self.assertEqual(native.review_rollback_publication_consents(),
+                                    f.assert_rollback_publication_consents(review,{lid:receipt}))
+                                native.reconcile_port_rollback_readiness.return_value={"state":"ROLLBACK_DEFERRED"}
+                                with self.assertRaisesRegex(ValueError,"review unavailable"):
+                                    native.review_rollback_publication_consents()
+                                native.reconcile_port_rollback_readiness.return_value=review
+                                self.assertEqual(native.select_rollback_publication_consents(stage_digest=ri["digest"],
+                                    grant_digest=grant["digest"]),target)
+                                self.assertEqual(native.review_rollback_publication_consents()["state"],
+                                    "AUTHORIZED_NOT_ACTIVE")
+                                mac=reply.pop("response_hmac")
+                                self.assertEqual(mac,mgmt.hmac_hex(auth.client["mgmt_mac_key"],mgmt.canonical_json(reply)))
+                                with self.assertRaisesRegex(sync.MgmtAuthError,"replayed"):
+                                    f.authenticated_rollback_publication(self.plane,verifier,headers,raw,
+                                        authorize=True,observe=lambda *_:(serving,review))
+                                with self.assertRaisesRegex(ValueError,"native authority changed"):
+                                    verify7({**request,**target},True,observe=mock.Mock(
+                                        side_effect=[(serving,review),(serving,None)]))
+                                with self.assertRaisesRegex(ValueError,"invalid Port finalization request"):
+                                    f.authenticated_port_finalization(self.plane,verifier,headers,raw,
+                                        authorize=True,observe=lambda *_:(serving,review))
+                            else:
+                                self.assertEqual(f.assert_rollback_publication_consents(review,{})["state"],
+                                    "COLD_NO_SERVING_COHORT")
                             with mock.patch.object(f,"_project_rollback_frontend_cohort",side_effect=ValueError("injected successor review fault")):
                                 with self.assertRaisesRegex(ValueError,"injected successor review fault"):
                                     owner.review_publication_successor(sid,ri["digest"],grant["digest"])

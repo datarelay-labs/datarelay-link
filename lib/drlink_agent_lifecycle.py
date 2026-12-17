@@ -354,6 +354,8 @@ def _reconcile_once(root: Optional[str] = None) -> dict:
                         hint["web_relay_certificate_v5"]=True
                     if heartbeat.get("web_relay_port_finalization_v6") is True:
                         hint["web_relay_port_finalization_v6"]=True
+                    if heartbeat.get("web_relay_rollback_publication_v7") is True:
+                        hint["web_relay_rollback_publication_v7"]=True
                 return hint
             return result
 
@@ -494,6 +496,43 @@ class SharedPrivateRelaySession:
         self._port_finalization_attempts={}
         self._next_port_finalization_review=0
         self._port_finalization_selection=None
+        self.rollback_publication_supported=False
+        self._rollback_publication_attempts={}
+        self._next_rollback_publication_review=0
+
+    def observe_rollback_publication(self):
+        """One consent per explicitly selected exact rollback review.
+
+        Do not change the effective serving plan or original wire identity.
+        A later separately proven committed transition must adopt it.
+        """
+        import drlink_mgmt_sync as mgmt
+        from frp_frontend import _web_ingress_digest
+        if (not self.rollback_publication_supported or not self.managed or not self.renewable
+                or self.finished or self.lease is None or self.promotion_requested
+                or self.successor_agent is not None or self._certificate_pending
+                or os.path.lexists(self.agent.workspace/"relay-replacement-intent.json")
+                or time.monotonic()<self._next_rollback_publication_review):
+            return
+        self._next_rollback_publication_review=time.monotonic()+30
+        try:
+            status=mgmt.request_private_rollback_publication(root=str(self.agent.root),lease=self.lease)
+        except mgmt.MgmtSyncError:
+            return
+        if (status["original_plan_digest"]!=self.digest
+                or status["effective_plan_digest"]!=self.effective_plan_digest):
+            raise ValueError("rollback publication consent cannot change serving plan")
+        candidate=status["candidate"]
+        if candidate is None:
+            return
+        key=_web_ingress_digest(candidate)
+        if key in self._rollback_publication_attempts or len(self._rollback_publication_attempts)>=16:
+            return
+        self._rollback_publication_attempts[key]=dict(candidate)
+        try:
+            mgmt.request_private_rollback_publication(root=str(self.agent.root),lease=self.lease,candidate=candidate)
+        except mgmt.MgmtSyncError:
+            return
 
     def observe_port_finalization(self):
         """Live managed owner consents once per exact detached review.
@@ -962,6 +1001,7 @@ class SharedPrivateRelaySession:
                     return
                 self.observe_certificate_successor()
                 self.observe_port_finalization()
+                self.observe_rollback_publication()
                 if self.successor_agent is not None and not self.successor_local_stopped:
                     try:
                         self.reconcile_successor()
@@ -1008,6 +1048,7 @@ class ManagedPrivateRelayLifecycle:
         self.promotion_supported=False
         self.certificate_supported=False
         self.port_finalization_supported=False
+        self.rollback_publication_supported=False
         self.successor_factory=successor_factory
         self.retry_seconds=retry_seconds
         self.session=None
@@ -1160,6 +1201,7 @@ class ManagedPrivateRelayLifecycle:
         try:
             self.session.certificate_supported=self.certificate_supported
             self.session.port_finalization_supported=self.port_finalization_supported
+            self.session.rollback_publication_supported=self.rollback_publication_supported
             self.session.tick(stopping=stopping)
         except Exception:
             # Only the exact completed local stop and confirmed revocation
@@ -1876,6 +1918,7 @@ def _worker_loop(root: Optional[str] = None, *, relay=None) -> int:
                         relay.promotion_supported=(result or {}).get("web_relay_promotion_v4") is True
                         relay.certificate_supported=(result or {}).get("web_relay_certificate_v5") is True
                         relay.port_finalization_supported=(result or {}).get("web_relay_port_finalization_v6") is True
+                        relay.rollback_publication_supported=(result or {}).get("web_relay_rollback_publication_v7") is True
                         relay.resume()
                 elif relay is not None and (failed or status == "PAUSED"):
                     # Never catch a failed teardown as a heartbeat failure.
