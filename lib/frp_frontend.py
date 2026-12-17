@@ -729,6 +729,9 @@ def _current_prepared_port_web_migration(plane,record,*,cfg,state):
     review=record["review"]
     source=review["source"]
     candidate=review["candidate"]
+    hold=_port_rollback_holds(plane).get(source["id"])
+    if hold is not None:
+        state=_rollback_effect_predecessor(plane,hold,state)
     current=_review_port_web_migration_locked(plane,review["owner_id"],source["name"],
         hostname="auto" if candidate["hostname_intent"]=="auto" else candidate["hostname"],
         cfg=cfg,state=state,exclude_migration=source["id"])
@@ -1622,7 +1625,7 @@ def _port_finalization_records(plane):
 
 
 # Installed payload capability for the existing verified-update/restore gates.
-PORT_TRANSITION_RESTORE_FLOOR = 8
+PORT_TRANSITION_RESTORE_FLOOR = 9
 
 
 def has_port_transition_state(conn):
@@ -4023,6 +4026,144 @@ def _validate_port_rollback_hold(hold,sid):
     return hold
 
 
+_PORT_WEB_ROLLBACK_EFFECT_PREFIX="port_web_rollback_effect:"
+
+
+def _validate_rollback_correlated_proof(proof,record,*,fresh=True):
+    import time
+    stage=record["stage"];intent=stage["intent"];grant=record["grant"]
+    child=_validate_port_rollback_child_receipt(record["child"],record,fresh=fresh)
+    native=grant["native"]
+    fields={"version","state","activation","publication_id","grant_digest","stage_digest",
+        "run_id","request_id","proxy_name","port","listener","boot_id","invocation",
+        "pid","process_start","journal_identity","observed_at","agent_child_digest","digest"}
+    if (not isinstance(proof,dict) or set(proof)!=fields or type(proof["version"]) is not int
+            or proof["version"]!=1 or proof["state"]!="CANDIDATE_CORRELATED"
+            or proof["activation"]!="NOT_ACTIVE" or proof["publication_id"]!=intent["publication_id"]
+            or proof["grant_digest"]!=grant["digest"] or proof["stage_digest"]!=stage["digest"]
+            or proof["agent_child_digest"]!=_web_ingress_digest(child)
+            or proof["run_id"]!=child["observation"]["run_id"]
+            or proof["proxy_name"]!=intent["candidate_proxy_name"]
+            or type(proof["port"]) is not int or proof["port"]!=intent["candidate_port"]
+            or any(proof[k]!=native[k] for k in ("boot_id","invocation","pid","process_start"))
+            or not isinstance(proof["request_id"],str) or not proof["request_id"]
+            or not isinstance(proof["journal_identity"],list) or len(proof["journal_identity"])!=5
+            or any(type(v) is not int or v<0 for v in proof["journal_identity"])
+            or proof["journal_identity"][:2]!=native["journal_identity"][:2]
+            or proof["journal_identity"][2]<native["journal_identity"][2]
+            or type(proof["observed_at"]) is not int
+            or not child["observation"]["observed_at"]<=proof["observed_at"]<grant["expires_at"]
+            or proof["digest"]!=_web_ingress_digest({k:v for k,v in proof.items() if k!="digest"})):
+        raise ValueError("invalid correlated rollback effect proof")
+    listener=proof["listener"]
+    if (not isinstance(listener,dict) or set(listener)!={"family","address","inode"}
+            or listener["family"] not in ("tcp","tcp6")
+            or not isinstance(listener["address"],str)
+            or not re.fullmatch(r"[0-9A-Fa-f]{8}" if listener["family"]=="tcp" else r"[0-9A-Fa-f]{32}",listener["address"])
+            or type(listener["inode"]) is not int or listener["inode"]<=0):
+        raise ValueError("invalid correlated rollback listener")
+    if fresh and (not 0<=int(time.time())-proof["observed_at"]<5 or time.time()>=grant["expires_at"]):
+        raise ValueError("correlated rollback effect proof expired")
+    return proof
+
+
+def _rollback_effect(plane,sid,hold):
+    raw=_read_port_web_operation(plane,_PORT_WEB_ROLLBACK_EFFECT_PREFIX,sid)
+    if raw is None:
+        return None
+    fields={"version","state","activation","hold_digest","stage_digest","grant_digest",
+        "child","proof","prior_service","candidate_service","digest"}
+    if (not isinstance(raw,dict) or set(raw)!=fields or type(raw["version"]) is not int
+            or raw["version"]!=1 or raw["state"] not in ("APPLYING","REGISTRY_COMMITTED","REVERSING")
+            or raw["activation"]!="NOT_ACTIVE" or hold["state"]!="RESERVED"
+            or raw["hold_digest"]!=hold["digest"]
+            or raw["digest"]!=_web_ingress_digest({k:v for k,v in raw.items() if k!="digest"})):
+        raise ValueError("invalid retained rollback effect")
+    record=_port_rollback_generation(plane,sid,hold)
+    if record is None or "grant" not in record or "child" not in record:
+        raise ValueError("rollback effect has no exact generation")
+    if (raw["stage_digest"]!=record["stage"]["digest"] or raw["grant_digest"]!=record["grant"]["digest"]
+            or {k:v for k,v in raw["child"]["observation"].items() if k!="observed_at"}!=
+                {k:v for k,v in record["child"]["observation"].items() if k!="observed_at"}):
+        raise ValueError("rollback effect generation changed")
+    _validate_rollback_correlated_proof(raw["proof"],{**record,"child":raw["child"]},fresh=False)
+    intent=record["stage"]["intent"]
+    candidate={**record["stage"]["candidate"]["registry_service"],"name":intent["candidate_proxy_id"]}
+    if raw["candidate_service"]!=candidate:
+        raise ValueError("rollback effect candidate projection changed")
+    prior=raw["prior_service"]
+    if intent["phase"]=="RELEASED":
+        if prior is not None:
+            raise ValueError("rollback effect RELEASED predecessor changed")
+    elif not isinstance(prior,dict) or _web_ingress_digest(prior)!=hold["registry_before"]["service_digest"]:
+        raise ValueError("rollback effect fenced predecessor changed")
+    return raw
+
+
+def _store_rollback_effect(plane,sid,value):
+    plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (_PORT_WEB_ROLLBACK_EFFECT_PREFIX+sid,json.dumps(value,sort_keys=True,separators=(",",":"))))
+
+
+def _rollback_effect_state(effect,state):
+    result={**effect,"state":state}
+    result["digest"]=_web_ingress_digest({k:v for k,v in result.items() if k!="digest"})
+    return result
+
+
+def _rollback_effect_registry_views(hold,effect,state):
+    """Exact reversible service projection, never overwrite unrelated rows."""
+    from copy import deepcopy
+    from drlink_v24_runtime import remote_service_proxy_id
+    from frp_infrastructure_ports import coerce_port
+    intent=hold["request"]["intent"]
+    owner=intent["owner_id"];key=intent["candidate_proxy_id"];port=intent["candidate_port"]
+    prior_key=remote_service_proxy_id(intent["name"])
+    if key==prior_key:
+        raise ValueError("rollback effect proxy identity collision")
+    from drlink_runtime_policy import expected_proxy_name
+    old=deepcopy(state)
+    client=old["clients"][owner]
+    if expected_proxy_name(client.get("hostname") or "",owner,key)!=intent["candidate_proxy_name"]:
+        raise ValueError("rollback effect candidate hostname changed")
+    services=client["services"]
+    side="PREDECESSOR"
+    if key in services:
+        if services[key]!=effect["candidate_service"] or prior_key in services:
+            raise ValueError("rollback effect candidate registry changed")
+        side="CANDIDATE"
+        del services[key]
+        if effect["prior_service"] is not None:
+            services[prior_key]=deepcopy(effect["prior_service"])
+    if _port_rollback_registry_successor(hold,old)!=old or services.get(prior_key)!=effect["prior_service"]:
+        raise ValueError("rollback effect predecessor reservation changed")
+    successor=deepcopy(old)
+    services=successor["clients"][owner]["services"]
+    if effect["prior_service"] is not None:
+        del services[prior_key]
+    services[key]=deepcopy(effect["candidate_service"])
+    if side=="CANDIDATE" and successor!=state:
+        raise ValueError("rollback effect registry projection ambiguous")
+    for mid,client in successor["clients"].items():
+        for sid,svc in client["services"].items():
+            if (mid,sid)==(owner,key):
+                continue
+            if (coerce_port(svc.get("remote_port"))==port or
+                    expected_proxy_name(client.get("hostname") or "",mid,sid)==intent["candidate_proxy_name"]):
+                raise ValueError("rollback effect competing registry identity")
+    return old,successor,side
+
+
+def _rollback_effect_predecessor(plane,hold,state):
+    effect=_rollback_effect(plane,hold["request"]["intent"]["publication_id"],hold)
+    if effect is None:
+        return state
+    prior,_,side=_rollback_effect_registry_views(hold,effect,state)
+    if effect["state"]=="REGISTRY_COMMITTED" and side!="CANDIDATE":
+        raise ValueError("rollback effect committed registry missing")
+    return prior
+
+
 def _port_rollback_holds(plane):
     result={}
     ports=set()
@@ -4045,6 +4186,11 @@ def _port_rollback_holds(plane):
         sid=key[len(_PORT_WEB_ROLLBACK_GENERATION_PREFIX):]
         if sid not in result or _port_rollback_generation(plane,sid,result[sid]) is None:
             raise ValueError("orphan Port rollback generation")
+    for key, in plane.conn.execute("SELECT key FROM system_meta WHERE key GLOB ?",
+            (_PORT_WEB_ROLLBACK_EFFECT_PREFIX+"*",)):
+        sid=key[len(_PORT_WEB_ROLLBACK_EFFECT_PREFIX):]
+        if sid not in result or _rollback_effect(plane,sid,result[sid]) is None:
+            raise ValueError("orphan Port rollback effect")
     return result
 
 
@@ -4166,21 +4312,47 @@ def _port_rollback_registry_successor(hold,state):
 
 
 def assert_port_rollback_registry_preserved(root,state,*,previous=None):
-    """Ordinary allocator writes preserve the exact half already committed."""
-    for hold in read_port_rollback_holds(root).values():
-        projection=_port_rollback_registry_projection(hold["request"],state)
-        if hold["state"] in ("PREPARED","ABORTING"):
-            allowed=[hold["registry_before"]]
-            if hold["request"]["intent"]["phase"]=="RELEASED":
-                allowed.append({"state":"HELD","service_digest":None,"reserved_count":1})
-            if (projection not in allowed or previous is None
-                    or projection!=_port_rollback_registry_projection(hold["request"],previous)):
-                raise ValueError("Port rollback registry reservation must be preserved")
-        else:
-            expected=hold["registry_before"] if hold["request"]["intent"]["phase"]=="LEGACY_FENCED" else {
-                "state":"HELD","service_digest":None,"reserved_count":1}
-            if projection!=expected:
-                raise ValueError("Port rollback registry reservation must be preserved")
+    """Ordinary writes cannot cross either side of a durable compensation."""
+    from drlink_control_db import db_path
+    from types import SimpleNamespace
+    from contextlib import closing
+    import sqlite3
+    path=db_path(root)
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return
+    with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True,timeout=2)) as conn:
+        conn.execute("BEGIN")
+        plane=SimpleNamespace(conn=conn)
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='system_meta'").fetchone() is None:
+            raise ValueError("Port rollback reservation inventory unavailable")
+        for sid,hold in _port_rollback_holds(plane).items():
+            effect=_rollback_effect(plane,sid,hold)
+            if effect is not None:
+                _,_,side=_rollback_effect_registry_views(hold,effect,state)
+                if previous is None or side!=_rollback_effect_registry_views(hold,effect,previous)[2]:
+                    raise ValueError("Port rollback effect registry side must be preserved")
+                if effect["state"]=="REGISTRY_COMMITTED" and side!="CANDIDATE":
+                    raise ValueError("Port rollback committed candidate must be preserved")
+            else:
+                _assert_reserve_only_registry_preserved(hold,state,previous)
+
+
+def _assert_reserve_only_registry_preserved(hold,state,previous):
+    projection=_port_rollback_registry_projection(hold["request"],state)
+    if hold["state"] in ("PREPARED","ABORTING"):
+        allowed=[hold["registry_before"]]
+        if hold["request"]["intent"]["phase"]=="RELEASED":
+            allowed.append({"state":"HELD","service_digest":None,"reserved_count":1})
+        if (projection not in allowed or previous is None
+                or projection!=_port_rollback_registry_projection(hold["request"],previous)):
+            raise ValueError("Port rollback registry reservation must be preserved")
+    else:
+        expected=hold["registry_before"] if hold["request"]["intent"]["phase"]=="LEGACY_FENCED" else {
+            "state":"HELD","service_digest":None,"reserved_count":1}
+        if projection!=expected:
+            raise ValueError("Port rollback registry reservation must be preserved")
 
 
 def _assert_port_rollback_hold_sqlite(plane,hold,*,release_only=False):
@@ -4413,6 +4585,7 @@ def _assert_port_rollback_generation_current(plane,hold,cfg,state):
     if hold["state"]!="RESERVED":
         raise ValueError("Port rollback generation requires RESERVED claim")
     _assert_port_rollback_hold_sqlite(plane,hold)
+    state=_rollback_effect_predecessor(plane,hold,state)
     if (_web_ingress_digest(cfg)!=hold["request"]["review"]["config_digest"]
             or _port_rollback_registry_successor(hold,state)!=state
             or plan_pending_web_ingress(plane)["digest"]!=hold["request"]["review"]["plan_digest"]):
@@ -4627,6 +4800,8 @@ def _main_frps_rollback_registration_allowed(plane,content,header,identity,strea
         sid,hold=matches[0]
         record=_port_rollback_generation(plane,sid,hold)
         if hold["state"]!="RESERVED" or record is None or "grant" not in record:
+            return False
+        if _rollback_effect(plane,sid,hold) is not None:
             return False
         grant=record["grant"];stage=record["stage"]
         if (metas["drlinkRollbackStage"]!=stage["digest"]
@@ -5246,6 +5421,8 @@ def _prepare_port_rollback_abort(plane,hold,proof):
         raise ValueError("Port rollback abort reservation changed")
     _assert_port_rollback_hold_sqlite(plane,hold,release_only=True)
     _validate_port_rollback_native_proof(hold["request"],proof)
+    if _rollback_effect(plane,sid,hold) is not None:
+        raise ValueError("rollback registry effect must be reversed before reservation withdrawal")
     generation=_port_rollback_generation(plane,sid,hold)
     if generation is not None and "grant" in generation:
         # Candidate may have been registered: never release before the exact
@@ -5385,6 +5562,8 @@ class NativePortRollbackReservation:
             if hold is None or hold["state"]!="RESERVED" or hold["request"]["intent"]["digest"]!=digest:
                 raise ValueError("Port rollback generation reservation unavailable")
             self.assert_current(hold)
+            if _rollback_effect(plane,sid,hold) is not None:
+                raise ValueError("rollback registry effect requires exact recovery")
             state=self.allocator.load_registry()
             mirror=registry.resolve().parent.parent/"registry.json"
             if mirror!=registry.resolve() and os.path.lexists(mirror):
@@ -5403,6 +5582,133 @@ class NativePortRollbackReservation:
                 return _stage_port_rollback_generation(plane,hold,cfg,state,proof)
             return plane.operate("stage Port rollback generation" if registration_stage is None else
                 "authorize Port rollback candidate registration","Retain exact candidate authority; no data admission",writer)
+
+    def assert_effect_current(self,hold,effect,proof,*,reverse=False):
+        """Revalidate exact durable effect and independent observation at each CAS."""
+        from frp_server_config import load_config
+        plane=self.plane;sid=hold["request"]["intent"]["publication_id"]
+        cfg=load_config(self.generation.base/"etc/drlink/config.json")
+        if (_port_rollback_holds(plane).get(sid)!=hold
+                or _rollback_effect(plane,sid,hold)!=effect
+                or self.current(hold["request"]) is not True
+                or Path(self.allocator.registry_file).resolve()!=_port_web_migration_registry(plane,cfg).resolve()):
+            raise ValueError("rollback registry effect owner changed")
+        if reverse:
+            _assert_port_rollback_hold_sqlite(plane,hold,release_only=True)
+            row=_port_rollback_source_row(plane,hold["request"]["intent"]["owner_id"],hold["request"]["intent"]["name"])
+            if _web_ingress_digest(dict(row))!=hold["request"]["review"]["source_digest"]:
+                raise ValueError("rollback registry effect predecessor changed")
+            _validate_port_rollback_native_proof(hold["request"],proof)
+            record=_port_rollback_generation(plane,sid,hold)
+            if proof["observed_at"]<record["grant"]["expires_at"] or effect["state"]!="REVERSING":
+                raise ValueError("rollback registry effect grant drain pending")
+        else:
+            _assert_port_rollback_generation_current(plane,hold,cfg,self.allocator.load_registry())
+            record=_port_rollback_generation(plane,sid,hold)
+            state=self.allocator.load_registry()
+            client=state["clients"][hold["request"]["intent"]["owner_id"]]
+            _validate_port_rollback_child_receipt(record["child"],record,public_key=client["mgmt_pubkey"],fresh=True)
+            _validate_port_rollback_child_receipt(effect["child"],record,public_key=client["mgmt_pubkey"])
+            _validate_rollback_correlated_proof(proof,record)
+            if (effect["state"]=="REVERSING" or any(proof[k]!=effect["proof"][k] for k in
+                    ("run_id","request_id","listener","boot_id","invocation","pid","process_start"))):
+                raise ValueError("rollback registry effect native identity changed")
+        return True
+
+    def reconcile_generation_registry(self,sid,digest,grant_digest,*,reverse=False):
+        """Actual disabled successor registry CAS, with crash-safe exact reversal.
+
+        Publication/lease/frontend and data admission remain unchanged. The
+        effect ledger is subordinate to the original hold, never a grant.
+        """
+        from frp_control_locks import acquire_lifecycle_lock
+        from frp_server_config import load_config
+        from drlink_v24_runtime import remote_service_proxy_id
+        plane=self.plane
+        if plane.conn.in_transaction:
+            raise ValueError("rollback registry effect requires independent transaction")
+        path=self.generation.base/"etc/drlink/config.json"
+        with acquire_lifecycle_lock(self.generation.base,timeout=30),self.allocator.remote_service_transaction():
+            cfg=load_config(path)
+            registry=_port_web_migration_registry(plane,cfg)
+            if (Path(self.allocator.registry_file).resolve()!=registry.resolve()
+                    or registry.is_symlink() or not registry.is_file()):
+                raise ValueError("rollback registry effect registry identity changed")
+            hold=_port_rollback_holds(plane).get(sid)
+            if (hold is None or hold["state"]!="RESERVED"
+                    or hold["request"]["intent"]["digest"]!=digest or self.current(hold["request"]) is not True):
+                raise ValueError("rollback registry effect reservation changed")
+            record=_port_rollback_generation(plane,sid,hold)
+            if record is None or record.get("grant",{}).get("digest")!=grant_digest or "child" not in record:
+                raise ValueError("rollback registry effect requires exact correlated generation")
+            effect=_rollback_effect(plane,sid,hold)
+            state=self.allocator.load_registry()
+            if reverse:
+                if effect is None:
+                    raise ValueError("rollback registry effect unavailable for reversal")
+                _assert_port_rollback_hold_sqlite(plane,hold,release_only=True)
+                proof=observe_port_rollback_candidate_absence(plane,hold["request"])
+                _validate_port_rollback_native_proof(hold["request"],proof)
+                if proof["observed_at"]<record["grant"]["expires_at"]:
+                    raise ValueError("rollback registry effect grant drain pending")
+                _rollback_effect_registry_views(hold,effect,state)
+                def prepare_reverse():
+                    if (_rollback_effect(plane,sid,hold)!=effect or self.current(hold["request"]) is not True
+                            or self.allocator.load_registry()!=state):
+                        raise ValueError("rollback registry reversal authority changed")
+                    changed=_rollback_effect_state(effect,"REVERSING")
+                    _store_rollback_effect(plane,sid,changed)
+                    self.assert_effect_current(hold,changed,proof,reverse=True)
+                    return changed
+                if effect["state"]!="REVERSING":
+                    effect=plane.operate("prepare rollback registry reversal","Retain exact compensation until native absence",prepare_reverse)
+            else:
+                self.assert_current(hold)
+                proof=observe_port_rollback_candidate_registration(plane,sid,grant_digest)
+                _validate_rollback_correlated_proof(proof,record)
+                if effect is None:
+                    intent=record["stage"]["intent"]
+                    _assert_port_rollback_generation_current(plane,hold,cfg,state)
+                    prior=state["clients"][intent["owner_id"]]["services"].get(remote_service_proxy_id(intent["name"]))
+                    effect={"version":1,"state":"APPLYING","activation":"NOT_ACTIVE","hold_digest":hold["digest"],
+                        "stage_digest":record["stage"]["digest"],"grant_digest":grant_digest,"child":record["child"],
+                        "proof":proof,"prior_service":prior,
+                        "candidate_service":{**record["stage"]["candidate"]["registry_service"],"name":intent["candidate_proxy_id"]}}
+                    effect["digest"]=_web_ingress_digest(effect)
+                    _rollback_effect_registry_views(hold,effect,state)
+                    def prepare():
+                        if (_rollback_effect(plane,sid,hold) is not None or self.current(hold["request"]) is not True
+                                or self.allocator.load_registry()!=state or load_config(path)!=cfg):
+                            raise ValueError("rollback registry effect preparation changed")
+                        _store_rollback_effect(plane,sid,effect)
+                        self.assert_effect_current(hold,effect,proof)
+                        return effect
+                    effect=plane.operate("prepare rollback registry effect","Retain exact disabled successor before registry writes",prepare)
+            self.assert_effect_current(hold,effect,proof,reverse=reverse)
+            prior,successor,_=_rollback_effect_registry_views(hold,effect,state)
+            target=prior if reverse else successor
+            self.allocator.commit_port_rollback_effect_registry(self,hold,effect,state,target,proof,reverse=reverse)
+            proof=(observe_port_rollback_candidate_absence(plane,hold["request"]) if reverse else
+                observe_port_rollback_candidate_registration(plane,sid,grant_digest))
+            def commit():
+                self.assert_effect_current(hold,effect,proof,reverse=reverse)
+                if self.allocator.load_registry()!=target:
+                    raise ValueError("rollback registry effect live readback changed")
+                mirror=registry.resolve().parent.parent/"registry.json"
+                if mirror!=registry.resolve() and os.path.lexists(mirror):
+                    if mirror.is_symlink() or not mirror.is_file():
+                        raise ValueError("rollback registry effect mirror unavailable")
+                    _,_,side=_rollback_effect_registry_views(hold,effect,_read_port_web_migration_registry(mirror))
+                    if side!=("PREDECESSOR" if reverse else "CANDIDATE"):
+                        raise ValueError("rollback registry effect mirror readback changed")
+                if reverse:
+                    if plane.conn.execute("DELETE FROM system_meta WHERE key=?",(_PORT_WEB_ROLLBACK_EFFECT_PREFIX+sid,)).rowcount!=1:
+                        raise ValueError("rollback registry effect reversal changed")
+                    return {"state":"REGISTRY_REVERSED","activation":"NOT_ACTIVE"}
+                changed=_rollback_effect_state(effect,"REGISTRY_COMMITTED")
+                _store_rollback_effect(plane,sid,changed)
+                return changed
+            return plane.operate("commit rollback registry effect","Retain disabled registry or exact predecessor",commit)
 
     def observe_registration(self,sid,digest,grant_digest):
         """Read-only exact selected-owner observation; never switch frontend."""
@@ -5455,6 +5761,8 @@ class NativePortRollbackReservation:
     def _reconcile_registry(self,hold):
         """Called under the same lifecycle and allocator transaction."""
         plane=self.plane
+        if _rollback_effect(plane,hold["request"]["intent"]["publication_id"],hold) is not None:
+            raise ValueError("rollback registry effect requires exact recovery")
         record=hold["request"]
         self.assert_current(hold)
         proof=observe_port_rollback_candidate_absence(plane,record)

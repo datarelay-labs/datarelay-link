@@ -53,6 +53,13 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
     def full_call(self):
         return mock.call(self.plane.return_value, root=self.root, force_runtime=False)
 
+    def test_rollback_generation_only_accelerates_current_heartbeat(self):
+        for state in ("GENERATION_STAGED","REGISTRATION_PROOF_RETAINED","NATIVE_LAUNCH_RETAINED","NATIVE_CHILD_OBSERVED"):
+            self.assertEqual(lifecycle.rollback_generation_heartbeat_delay({"port_web_rollback_generation_state":state},30),2)
+        for result in ({},{"status":"HEARTBEAT"},{"port_web_rollback_generation_state":"GENERATION_PENDING"},None):
+            self.assertEqual(lifecycle.rollback_generation_heartbeat_delay(result,30),30)
+        self.assertEqual(lifecycle.rollback_generation_heartbeat_delay({"port_web_rollback_generation_state":"NATIVE_CHILD_OBSERVED"},1),1)
+
     def test_long_lived_lifecycle_worker_owns_one_transport_scope(self):
         import drlink_mgmt_sync as mgmt
         from contextlib import contextmanager

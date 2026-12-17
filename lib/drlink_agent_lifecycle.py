@@ -1805,6 +1805,13 @@ def installed_private_relay_start(attempt_id, *, epoch, digest):
             return _worker_loop('/',relay=relay)
 
 
+def rollback_generation_heartbeat_delay(result,idle):
+    if isinstance(result,dict) and result.get("port_web_rollback_generation_state") in (
+            "GENERATION_STAGED","REGISTRATION_PROOF_RETAINED","NATIVE_LAUNCH_RETAINED","NATIVE_CHILD_OBSERVED"):
+        return min(idle,2)
+    return idle
+
+
 def _worker_loop(root: Optional[str] = None, *, relay=None) -> int:
     idle = max(5, int(os.environ.get("DRLINK_LIFECYCLE_IDLE_SECONDS") or DEFAULT_IDLE_SECONDS))
     retry = max(1, int(os.environ.get("DRLINK_LIFECYCLE_RETRY_SECONDS") or DEFAULT_RETRY_SECONDS))
@@ -1849,7 +1856,11 @@ def _worker_loop(root: Optional[str] = None, *, relay=None) -> int:
                     delay = backoff
                     backoff = min(MAX_RETRY_SECONDS, max(retry, backoff * 2))
                 else:
-                    delay = idle
+                    # Candidate receipts are fresh for <5 seconds; the normal
+                    # 30-second heartbeat can miss the entire registration
+                    # grant. Accelerate only while authenticated rollback work
+                    # is present. No new grant, spawn or restart is implied.
+                    delay = rollback_generation_heartbeat_delay(result,idle)
                     backoff = retry
                 next_reconcile = time.monotonic() + delay
             if relay is not None and not relay.finished and not stopping:

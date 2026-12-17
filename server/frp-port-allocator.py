@@ -2372,7 +2372,7 @@ class Allocator:
             holds=read_port_finalization_holds(root)
             rollback=read_port_rollback_holds(root)
             previous=self.load_registry() if (any(h["state"]=="REGISTRY_RETIRING" for h in holds.values())
-                or any(h["state"] in ("PREPARED","ABORTING") for h in rollback.values())) else None
+                or bool(rollback)) else None
             assert_port_finalization_registry_preserved(root,state,previous=previous)
             assert_port_rollback_registry_preserved(root,state,previous=previous)
         except Exception as exc:
@@ -2465,6 +2465,47 @@ class Allocator:
         owner.assert_current(hold)
         if self.load_registry()!=successor:
             raise RegistrySchemaError("Port rollback registry readback changed")
+
+    def commit_port_rollback_effect_registry(self,owner,hold,effect,original,successor,proof,*,reverse=False):
+        """Only exact selected owner may cross the two durable registry sides."""
+        from frp_frontend import (NativePortRollbackReservation,_port_rollback_holds,_rollback_effect,
+            _rollback_effect_registry_views,assert_port_finalization_registry_preserved)
+        from frp_control_locks import fsync_dir
+        sid=hold["request"]["intent"]["publication_id"]
+        if (type(owner) is not NativePortRollbackReservation or owner.allocator is not self
+                or getattr(self,"_remote_service_owner",None)!=threading.get_ident()
+                or owner.plane.conn.in_transaction or _port_rollback_holds(owner.plane).get(sid)!=hold
+                or _rollback_effect(owner.plane,sid,hold)!=effect or self.load_registry()!=original):
+            raise RegistrySchemaError("rollback registry effect exact owner or CAS unavailable")
+        owner.assert_effect_current(hold,effect,proof,reverse=reverse)
+        old,new,_=_rollback_effect_registry_views(hold,effect,original)
+        if successor!=(old if reverse else new):
+            raise RegistrySchemaError("rollback registry effect projection changed")
+        live=Path(self.registry_file)
+        if live.is_symlink() or not live.is_file():
+            raise RegistrySchemaError("rollback registry effect live registry unavailable")
+        mirror=live.resolve().parent.parent/"registry.json"
+        projections=[]
+        if mirror!=live.resolve() and os.path.lexists(mirror):
+            if mirror.is_symlink() or not mirror.is_file():
+                raise RegistrySchemaError("rollback registry effect legacy registry unavailable")
+            prior=load_json(mirror)
+            old,new,_=_rollback_effect_registry_views(hold,effect,prior)
+            projections.append((mirror,prior,old if reverse else new))
+        for path,before,after in [*projections,(live,original,successor)]:
+            require_registry_v2(after)
+            validate_registry_invariants(after,self.cfg)
+            assert_port_finalization_registry_preserved(owner.plane.root,after,previous=before)
+            owner.assert_effect_current(hold,effect,proof,reverse=reverse)
+            if load_json(path)!=before:
+                raise RegistrySchemaError("rollback registry effect CAS changed")
+            if before!=after:
+                atomic_write_json(path,after)
+            if load_json(path)!=after or not fsync_dir(path.parent):
+                raise RegistrySchemaError("rollback registry effect durability unconfirmed")
+        owner.assert_effect_current(hold,effect,proof,reverse=reverse)
+        if self.load_registry()!=successor:
+            raise RegistrySchemaError("rollback registry effect readback changed")
 
     def used_ports(self, state):
         return used_ports_from_state(state)

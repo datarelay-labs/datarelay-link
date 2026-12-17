@@ -2574,6 +2574,75 @@ class HsiServiceHostnames(unittest.TestCase):
                     journal.seek(0,2);journal.write((json.dumps(event)+"\n").encode());journal.flush()
                     journal.seek(offset)
                     self.assertEqual(f._rollback_candidate_registration_event(journal,armed),event)
+                    # Actual mirror/live disabled successor projection. Only
+                    # native correlation is synthetic in this fixture.
+                    current_record=f._port_rollback_generation(self.plane,sid)
+                    correlated={"version":1,"state":"CANDIDATE_CORRELATED","activation":"NOT_ACTIVE",
+                        "publication_id":sid,"grant_digest":grant["digest"],"stage_digest":active_stage["digest"],
+                        "run_id":event["run_id"],"request_id":event["request_id"],"proxy_name":event["name"],
+                        "port":port,"listener":{"family":"tcp","address":"0100007F","inode":12345},
+                        **{k:native[k] for k in ("boot_id","invocation","pid","process_start")},
+                        "journal_identity":f._main_frps_journal_identity(journal),"observed_at":int(time.time()),
+                        "agent_child_digest":f._web_ingress_digest(current_record["child"])}
+                    correlated["digest"]=f._web_ingress_digest(correlated)
+                    mirror=registry.parent.parent/"registry.json"
+                    actual=mod.atomic_write_json
+                    def fail_live_effect(path,value):
+                        if Path(path)==registry:
+                            raise OSError("injected effect live write fault")
+                        return actual(path,value)
+                    bad_proof={**correlated,"run_id":"foreign"}
+                    bad_proof["digest"]=f._web_ingress_digest({k:v for k,v in bad_proof.items() if k!="digest"})
+                    with mock.patch.object(f,"observe_port_rollback_candidate_registration",return_value=bad_proof):
+                        with self.assertRaisesRegex(ValueError,"invalid correlated"):
+                            owner.reconcile_generation_registry(sid,ri["digest"],grant["digest"])
+                    self.assertIsNone(f._rollback_effect(self.plane,sid,f._port_rollback_holds(self.plane)[sid]))
+                    with mock.patch.object(f,"observe_port_rollback_candidate_registration",return_value=correlated):
+                        with mock.patch.object(mod,"atomic_write_json",side_effect=fail_live_effect):
+                            with self.assertRaisesRegex(OSError,"injected effect live write fault"):
+                                owner.reconcile_generation_registry(sid,ri["digest"],grant["digest"])
+                        hold=f._port_rollback_holds(self.plane)[sid]
+                        effect=f._rollback_effect(self.plane,sid,hold)
+                        self.assertEqual(effect["state"],"APPLYING")
+                        self.assertEqual(real.load_registry(),durable)
+                        old,successor,side=f._rollback_effect_registry_views(hold,effect,real.load_registry())
+                        self.assertEqual(side,"PREDECESSOR")
+                        if mirror.exists():
+                            self.assertEqual(f._rollback_effect_registry_views(hold,effect,json.loads(mirror.read_text()))[2],"CANDIDATE")
+                        with real.remote_service_transaction():
+                            with self.assertRaisesRegex(mod.RegistrySchemaError,"must be preserved"):
+                                real.save_registry(successor)
+                        self.assertEqual(f.plan_pending_web_ingress(self.plane),before_plan)
+                        store=f._store_rollback_effect
+                        def fail_commit(plane,publication,value):
+                            if value["state"]=="REGISTRY_COMMITTED":
+                                raise ValueError("injected effect SQLite commit fault")
+                            return store(plane,publication,value)
+                        with mock.patch.object(f,"_store_rollback_effect",side_effect=fail_commit):
+                            with self.assertRaisesRegex(ValueError,"injected effect SQLite commit fault"):
+                                owner.reconcile_generation_registry(sid,ri["digest"],grant["digest"])
+                        self.assertEqual(real.load_registry(),successor)
+                        reopened=ControlPlane(self.tmp,read_only=True)
+                        try:
+                            retained=f._rollback_effect(reopened,sid,f._port_rollback_holds(reopened)[sid])
+                            self.assertEqual(retained["state"],"APPLYING")
+                        finally:
+                            reopened.close()
+                        committed=owner.reconcile_generation_registry(sid,ri["digest"],grant["digest"])
+                        self.assertEqual(committed["state"],"REGISTRY_COMMITTED")
+                        self.assertEqual(real.load_registry(),successor)
+                        candidate=successor["clients"][ri["owner_id"]]["services"][ri["candidate_proxy_id"]]
+                        self.assertIs(candidate["enabled"],False)
+                        self.assertEqual(candidate["name"],ri["candidate_proxy_id"])
+                        self.assertEqual(f.plan_pending_web_ingress(self.plane),before_plan)
+                        self.assertEqual(dict(self.plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone()),before_row)
+                        self.assertEqual(owner.reconcile_generation_registry(sid,ri["digest"],grant["digest"]),committed)
+                        with real.remote_service_transaction():
+                            with self.assertRaisesRegex(mod.RegistrySchemaError,"must be preserved"):
+                                real.save_registry(durable)
+                        with self.assertRaisesRegex(ValueError,"grant drain pending"):
+                            owner.reconcile_generation_registry(sid,ri["digest"],grant["digest"],reverse=True)
+                        self.assertFalse(gate(content))
                     replay={**content,"user":{**content["user"],"run_id":"run-two"}}
                     self.assertFalse(gate(replay,"request-two"))
                     close=f._main_frps_registration_event("CloseProxy",content,"close-one")
@@ -2604,6 +2673,19 @@ class HsiServiceHostnames(unittest.TestCase):
                     self.assertFalse(gate(content,"request-four"))
                     self.assertNotIn("port_web_rollback_registration_grant",
                         f.port_rollback_generation_delivery(self.plane,auth,ri["server_epoch"],registration_capable=True))
+                    # Reverse only after independent absence and grant drain.
+                    # An interrupted mirror-first reversal is independently recoverable.
+                    with mock.patch.object(mod,"atomic_write_json",side_effect=fail_live_effect):
+                        with self.assertRaisesRegex(OSError,"injected effect live write fault"):
+                            owner.reconcile_generation_registry(sid,ri["digest"],grant["digest"],reverse=True)
+                    hold=f._port_rollback_holds(self.plane)[sid]
+                    self.assertEqual(f._rollback_effect(self.plane,sid,hold)["state"],"REVERSING")
+                    self.assertEqual(f.plan_pending_web_ingress(self.plane),before_plan)
+                    self.assertEqual(real.load_registry(),successor)
+                    self.assertEqual(owner.reconcile_generation_registry(sid,ri["digest"],grant["digest"],reverse=True)["state"],"REGISTRY_REVERSED")
+                    self.assertIsNone(f._rollback_effect(self.plane,sid,hold))
+                    self.assertEqual(real.load_registry(),durable)
+                    self.assertEqual(f.plan_pending_web_ingress(self.plane),before_plan)
             # An unrelated configuration revision invalidates compensation,
             # but must not prevent a freshly proven reserve-only withdrawal.
             if ri["phase"]=="RELEASED":
@@ -2696,7 +2778,7 @@ class HsiServiceHostnames(unittest.TestCase):
         allocator=mock.Mock()
         allocator.registry_lock.side_effect=contextlib.nullcontext
         if migration:
-            state={"schema_version":2,"clients":{OWNER_A:{**identity,"services":{"rs-portal":{
+            state={"schema_version":2,"clients":{OWNER_A:{**identity,"hostname":"one","services":{"rs-portal":{
                 "name":"portal","protocol":"tcp","local_ip":publication["target_host"],
                 "local_port":publication["target_port"],"remote_port":publication["public_port"],
                 "enabled":True,"v24_remote_service":True,"pool_class":"normal"}}},OWNER_B:{"services":{}}}}

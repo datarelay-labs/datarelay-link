@@ -4478,15 +4478,15 @@ class SharedRelayFrontendOwner:
             return frontend.assert_port_finalization_consents(review,retained["consents"])
 
     def reconcile_port_rollback_readiness(self,*,reserve_digest=None,abort_digest=None,stage_digest=None,
-            registration_stage=None,observe_grant=None):
+            registration_stage=None,observe_grant=None,apply_grant=None,reverse_grant=None):
         """Selected native owner; reserve/abort only on exact internal dispatch.
 
         Ordinary reconciliation never reserves from a review or observation.
         The compensating transaction coordinator supplies the exact digest.
         """
         choices=[d for d in (reserve_digest,abort_digest,stage_digest) if d is not None]
-        if (len(choices)>1 or ((registration_stage is not None or observe_grant is not None) and stage_digest is None)
-                or (registration_stage is not None and observe_grant is not None)):
+        operations=[d for d in (registration_stage,observe_grant,apply_grant,reverse_grant) if d is not None]
+        if len(choices)>1 or len(operations)>1 or (operations and stage_digest is None):
             raise ValueError("Port rollback reservation, abort and staging are exclusive")
         dispatch_digest=choices[0] if choices else None
         import frp_frontend as frontend
@@ -4503,6 +4503,9 @@ class SharedRelayFrontendOwner:
                 if holds and dispatch_digest is None:
                     sid,hold=next(iter(holds.items()))
                     generation=frontend._port_rollback_generation(plane,sid,hold)
+                    effect=frontend._rollback_effect(plane,sid,hold)
+                    if effect is not None:
+                        return {"state":"ROLLBACK_EFFECT_"+effect["state"],"activation":"NOT_ACTIVE"}
                     if generation is not None and hold["state"]=="RESERVED":
                         stage_record=generation["stage"]
                         status=("REGISTRATION_ARMED" if "grant" in generation
@@ -4560,7 +4563,7 @@ class SharedRelayFrontendOwner:
                         raise ValueError("Port rollback serving owner unavailable")
                     journal=tls._read_private_relay_frontend_journal(self.generation.base)
                     receipt=self.generation.verified_generation
-                    plan_digest=(frontend.plan_pending_web_ingress(plane)["digest"] if abort_digest is not None
+                    plan_digest=(frontend.plan_pending_web_ingress(plane)["digest"] if abort_digest is not None or reverse_grant is not None
                                  else record["review"]["plan_digest"])
                     if (journal is None or receipt is None or journal.get("resource_phase")!="ACTIVE"
                             or journal["current_web_review"]["plan_digest"]!=plan_digest
@@ -4597,6 +4600,9 @@ class SharedRelayFrontendOwner:
                         self.generation,current=current)
                     if abort_digest is not None:
                         return owner.abort(record["intent"]["publication_id"],abort_digest)
+                    if apply_grant is not None or reverse_grant is not None:
+                        return owner.reconcile_generation_registry(record["intent"]["publication_id"],stage_digest,
+                            reverse_grant if reverse_grant is not None else apply_grant,reverse=reverse_grant is not None)
                     if observe_grant is not None:
                         return owner.observe_registration(record["intent"]["publication_id"],stage_digest,observe_grant)
                     if stage_digest is not None:
