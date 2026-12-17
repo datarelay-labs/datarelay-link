@@ -1110,7 +1110,10 @@ def _request_json(
         )
     try:
         return _verify_response_mac(data, root=root, request_nonce=headers.get("X-Mgmt-Nonce"),
-                                    **({"require_key":True} if relay_write or uei_claim else {}))
+                                    **({"require_key":True} if relay_write or uei_claim
+                                        or (path=="/v1/agent-lifecycle" and (
+                                            "port_web_retirement_intent" in data or "port_web_retirement_ack" in data))
+                                        else {}))
     except MgmtSyncError as exc:
         if relay_write:
             raise MgmtAmbiguousWriteError("Private relay response authentication failed; retire or reconcile lease.") from None
@@ -1762,7 +1765,7 @@ def report_remote_service_status_on_server(
 
 def report_agent_lifecycle_on_server(
     *, root: Optional[str] = None, state: str = "connected",
-    remote_service_results: Optional[list] = None
+    remote_service_results: Optional[list] = None, port_retirement_ack: Optional[dict] = None
 ) -> dict:
     """Report signed Agent presence independently from AI job polling."""
     base = resolve_mgmt_base_url(root)
@@ -1777,7 +1780,18 @@ def report_agent_lifecycle_on_server(
     body = {"state": lifecycle, "remote_service_capabilities": list(v24.MANAGED_REQUEST_CAPABILITIES)}
     if remote_service_results is not None:
         body["remote_service_results"] = remote_service_results
+    parsed=urlparse(base)
+    retirement_capable=(lifecycle=="connected" and parsed.scheme=="https"
+        and bool(parsed.hostname) and not mgmt_insecure_tls_enabled() and bool(_load_response_mac(root)))
+    if retirement_capable:
+        body["port_web_retirement_v1"]=True
+    if port_retirement_ack is not None:
+        if not retirement_capable:
+            raise MgmtSyncError("Port retirement requires authenticated HTTPS lifecycle")
+        body["port_web_retirement_ack"]=port_retirement_ack
     response = _request_json("POST", base + "/v1/agent-lifecycle", body, root=root)
+    if ("port_web_retirement_intent" in response or "port_web_retirement_ack" in response) and not retirement_capable:
+        raise MgmtSyncError("Unexpected Port retirement directive")
     if "epoch_v1" in response.get("remote_service_negotiated", []):
         epoch = response.get("server_epoch")
         requests = response.get("remote_service_requests")
@@ -3685,6 +3699,32 @@ def server_report_agent_lifecycle(plane, auth: MgmtAuthContext, body: dict) -> d
     # Additive owner-only discovery hint, not a grant or activation receipt.
     # The signed v3 review still checks exact selection, plan, identity,
     # retained lease, issuance fence and capacity before reservation.
+    if "port_web_retirement_ack" in body and not (state=="connected"
+            and auth.client.get("mgmt_mac_key") and body.get("port_web_retirement_v1") is True):
+        raise MgmtAuthError("Port retirement acknowledgement requires enrolled capability")
+    if state=="connected" and auth.client.get("mgmt_mac_key") and body.get("port_web_retirement_v1") is True:
+        from frp_frontend import (port_web_retirement_intent,acknowledge_port_web_retirement_intent,
+                                  _PORT_WEB_RETIRE_PREFIX,_unique_json)
+        try:
+            if "port_web_retirement_ack" in body:
+                result["port_web_retirement_ack"]=acknowledge_port_web_retirement_intent(
+                    plane,auth,body["port_web_retirement_ack"])
+            intent=port_web_retirement_intent(plane,auth)
+            if intent is not None:
+                result["port_web_retirement_intent"]=intent
+                receipt=plane.conn.execute("SELECT value FROM system_meta WHERE key=?",
+                    (_PORT_WEB_RETIRE_PREFIX+intent["publication_id"],)).fetchone()
+                if receipt is not None:
+                    stored=json.loads(receipt[0],object_pairs_hook=_unique_json)
+                    if stored["intent"]!=intent:
+                        raise ValueError("Port retirement receipt changed")
+                    result["port_web_retirement_ack"]=stored["ack"]
+        except (ValueError,TypeError,KeyError,OSError) as exc:
+            if "port_web_retirement_ack" in body:
+                raise MgmtSyncError("Port retirement acknowledgement not accepted") from exc
+            result.pop("port_web_retirement_intent",None)
+            result.pop("port_web_retirement_ack",None)
+            _LOG.debug("Port retirement delivery withheld: %s",type(exc).__name__)
     if state=="connected" and auth.client.get("mgmt_mac_key"):
         from frp_frontend import _managed_relay_selected,_port_web_migrations
         from frp_server_config import load_config

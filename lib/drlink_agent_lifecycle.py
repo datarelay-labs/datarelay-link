@@ -166,10 +166,30 @@ def _reconcile_once(root: Optional[str] = None) -> dict:
                 heartbeat = retried
                 server_requests_reconciliation = (server_requests_reconciliation or
                                                   bool(heartbeat.get("reconcile_required")))
+        retirement=(heartbeat or {}).get("port_web_retirement_intent")
+        retirement_status=None
+        if retirement is not None:
+            from frp_frontend import store_agent_port_web_retirement_intent
+            from drlink_mgmt_sync import report_agent_lifecycle_on_server, MgmtSyncError
+            from drlink_control_db import ControlPlaneError
+            try:
+                ack=store_agent_port_web_retirement_intent(plane,retirement,root=root)
+                if (heartbeat or {}).get("port_web_retirement_ack")!=ack:
+                    response=report_agent_lifecycle_on_server(root=root,state="connected",port_retirement_ack=ack)
+                    if response.get("port_web_retirement_ack")!=ack:
+                        raise ValueError("Port retirement delivery receipt unconfirmed")
+                retirement_status="INTENT_STORED"
+            except (ValueError,OSError,ControlPlaneError,MgmtSyncError):
+                # Optional delivery uncertainty must not tear down healthy Web
+                # transport or imply that the old proxy is already absent.
+                retirement_status="DELIVERY_PENDING"
+                logging.getLogger(__name__).warning("Port retirement intent not confirmed; no proxy effects")
         # An additive hint avoids probing legacy Servers on every heartbeat.
         # It is not reservation authority: a fresh signed v3 review is still
         # required before any local private material or remote write.
         def relay_hint(result):
+            if retirement_status is not None and isinstance(result,dict):
+                result={**result,"port_web_retirement_state":retirement_status}
             if ((heartbeat or {}).get("web_relay_review_v3") is True
                     and isinstance(result,dict)):
                 hint={**result,"web_relay_review_v3":True}

@@ -963,6 +963,159 @@ def fence_reviewed_port_web_cutover(plane,allocator,request,*,native_current):
         return plane.operate("fence legacy Port admission","Fence new legacy connections; retain source reservation",write)["cutover"]
 
 
+_PORT_WEB_RETIRE_PREFIX="port_web_retire:"
+_PORT_WEB_AGENT_RETIRE_PREFIX="port_web_agent_retire:"
+
+
+def validate_port_web_retirement_intent(intent):
+    """Typed non-executable instruction, bound to one legacy endpoint."""
+    fields={"version","state","owner_id","publication_id","generation","server_epoch",
+        "name","proxy_name","port","target_host","target_port","cutover_digest",
+        "lease_id","scope_digest","claim_id","digest"}
+    if (not isinstance(intent,dict) or set(intent)!=fields
+            or type(intent["version"]) is not int or intent["version"]!=1
+            or intent["state"]!="PREPARE_RETIREMENT"
+            or intent["digest"]!=_web_ingress_digest({k:v for k,v in intent.items() if k!="digest"})
+            or not all(isinstance(intent[k],str) and intent[k] for k in
+                ("publication_id","server_epoch","name","proxy_name","target_host","claim_id"))
+            or not all(isinstance(intent[k],str) and re.fullmatch(r"[0-9a-f]{32}",intent[k])
+                for k in ("owner_id","lease_id"))
+            or not all(isinstance(intent[k],str) and re.fullmatch(r"[0-9a-f]{64}",intent[k])
+                for k in ("cutover_digest","scope_digest","digest"))
+            or type(intent["generation"]) is not int or intent["generation"]<1
+            or any(type(intent[k]) is not int or not 1<=intent[k]<=65535 for k in ("port","target_port"))):
+        raise ValueError("invalid Port retirement intent")
+    return intent
+
+
+def _port_web_retirement_intent_locked(plane,auth):
+    """Only the authenticated owner of a current fenced preparation."""
+    if not plane.conn.in_transaction:
+        raise ValueError("Port retirement requires coherent policy snapshot")
+    migrations=_port_web_migrations(plane)
+    for sid,preparation in migrations.items():
+        review=preparation["review"]
+        if review["owner_id"]!=auth.machine_id:
+            continue
+        cutover=_port_web_cutover(plane,sid)
+        if cutover is None or cutover["state"]!="LEGACY_FENCED":
+            continue
+        live=_review_port_web_cutover_locked(plane,sid)
+        if live!=cutover["review"]:
+            raise ValueError("fenced replacement authority changed")
+        leases,_=_web_relay_leases_locked(plane)
+        lease=leases[live["lease_id"]]
+        if lease["scope"]["enrollment_binding"]!=_relay_management_identity(auth.client):
+            raise ValueError("Port retirement enrollment changed")
+        source=review["source"];selector=review["selector"]
+        intent={"version":1,"state":"PREPARE_RETIREMENT","owner_id":auth.machine_id,
+            "publication_id":sid,"generation":source["generation"],"server_epoch":live["server_epoch"],
+            "name":source["name"],"proxy_name":source["proxy_name"],"port":source["port"],
+            "target_host":selector["destination"]["target_host"],"target_port":selector["service"]["port"],
+            "cutover_digest":cutover["digest"],"lease_id":live["lease_id"],
+            "scope_digest":live["scope_digest"],"claim_id":live["claim_id"]}
+        intent["digest"]=_web_ingress_digest(intent)
+        return validate_port_web_retirement_intent(intent)
+    return None
+
+
+def port_web_retirement_intent(plane,auth):
+    if plane.conn.in_transaction:
+        raise ValueError("Port retirement delivery requires independent snapshot")
+    plane.conn.execute("BEGIN")
+    try:
+        return _port_web_retirement_intent_locked(plane,auth)
+    finally:
+        plane._rollback_open_transaction()
+
+
+def _validate_port_web_retirement_ack(ack):
+    if (not isinstance(ack,dict) or set(ack)!={"version","state","publication_id","intent_digest"}
+            or type(ack["version"]) is not int or ack["version"]!=1
+            or ack["state"]!="INTENT_STORED"
+            or not isinstance(ack["publication_id"],str) or not ack["publication_id"]
+            or not isinstance(ack["intent_digest"],str) or not re.fullmatch(r"[0-9a-f]{64}",ack["intent_digest"])):
+        raise ValueError("invalid Port retirement acknowledgement")
+    return ack
+
+
+def acknowledge_port_web_retirement_intent(plane,auth,ack):
+    """A receipt records only durable delivery, never Agent/FRPS absence."""
+    from drlink_control_db import NoOpMutation
+    _validate_port_web_retirement_ack(ack)
+    def write():
+        intent=_port_web_retirement_intent_locked(plane,auth)
+        if (intent is None or ack["publication_id"]!=intent["publication_id"]
+                or ack["intent_digest"]!=intent["digest"]):
+            raise ValueError("Port retirement acknowledgement changed or not owned")
+        key=_PORT_WEB_RETIRE_PREFIX+intent["publication_id"]
+        record={"intent":intent,"ack":ack}
+        row=plane.conn.execute("SELECT value FROM system_meta WHERE key=?",(key,)).fetchone()
+        if row is not None:
+            if json.loads(row[0],object_pairs_hook=_unique_json)!=record:
+                raise ValueError("different Port retirement receipt retained")
+            raise NoOpMutation("Port retirement receipt unchanged")
+        plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?)",
+            (key,json.dumps(record,sort_keys=True,separators=(",",":"))))
+        return {"entity":{"type":"published-service","id":intent["publication_id"]},
+                "operation":"ack-port-retirement-intent","ack":ack}
+    try:
+        return plane.operate("ack Port retirement intent","Agent stored exact retirement intent; no absence claim",write)["ack"]
+    except NoOpMutation:
+        return ack
+
+
+def store_agent_port_web_retirement_intent(plane,intent,*,root=None):
+    """Persist a verified heartbeat directive after checking the local endpoint.
+
+    No desired service mutation, runtime apply, or proxy stop is authorized by
+    the delivery phase. A later retirement transaction must consume it.
+    """
+    import drlink_v24 as v24
+    import drlink_v24_runtime as runtime
+    from drlink_control_db import NoOpMutation
+    from drlink_runtime_policy import expected_proxy_name
+    validate_port_web_retirement_intent(intent)
+    identity=v24.load_agent_identity(root)
+    if (identity.get("machine_id")!=intent["owner_id"]
+            or expected_proxy_name(identity.get("hostname") or "",intent["owner_id"],
+                runtime.remote_service_proxy_id(intent["name"]))!=intent["proxy_name"]):
+        raise ValueError("Port retirement Agent identity changed")
+    def write():
+        row=plane.conn.execute("SELECT * FROM agent_remote_services WHERE name=? COLLATE NOCASE",
+            (intent["name"],)).fetchone()
+        if (row is None or row["name"]!=intent["name"] or not row["enabled"]
+                or row["endpoint_port"]!=intent["port"] or row["pending_allocation"]
+                or row["delete_pending"] or row["pool_class"]!="normal"):
+            raise ValueError("local Port retirement endpoint changed")
+        state=runtime.load_client_state(root,strict=True)
+        desired=runtime.build_desired_runtime_services(plane,state,root=root,only_name=intent["name"])
+        proxy=desired.get(runtime.remote_service_proxy_id(intent["name"]))
+        if (not proxy or proxy["local_ip"]!=intent["target_host"]
+                or proxy["local_port"]!=intent["target_port"] or proxy["remote_port"]!=intent["port"]):
+            raise ValueError("local Port retirement target changed")
+        key=_PORT_WEB_AGENT_RETIRE_PREFIX+intent["publication_id"]
+        ack={"version":1,"state":"INTENT_STORED","publication_id":intent["publication_id"],
+            "intent_digest":intent["digest"]}
+        record={"intent":intent,"ack":ack}
+        existing=plane.conn.execute("SELECT key,value FROM system_meta WHERE key GLOB ?",
+            (_PORT_WEB_AGENT_RETIRE_PREFIX+"*",)).fetchall()
+        if existing and (len(existing)!=1 or existing[0]["key"]!=key
+                or json.loads(existing[0]["value"],object_pairs_hook=_unique_json)!=record):
+            raise ValueError("different local Port retirement intent retained")
+        if existing:
+            raise NoOpMutation("Port retirement intent unchanged")
+        plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?)",
+            (key,json.dumps(record,sort_keys=True,separators=(",",":"))))
+        return {"entity":{"type":"published-service","id":intent["publication_id"]},
+                "operation":"store-port-retirement-intent","ack":ack}
+    try:
+        return plane.operate("store Port retirement intent","Retain signed retirement identity without proxy effects",write)["ack"]
+    except NoOpMutation:
+        return {"version":1,"state":"INTENT_STORED","publication_id":intent["publication_id"],
+                "intent_digest":intent["digest"]}
+
+
 def cancel_prepared_port_web_migration(plane,*,publication_id,digest):
     """Withdraw a preparation only after every private runtime is absent."""
     from frp_control_locks import ExclusiveFileLock,registry_lock_path,acquire_lifecycle_lock

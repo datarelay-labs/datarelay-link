@@ -200,6 +200,28 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
             self.assertEqual(result,{"status":"SYNCHRONIZED","web_relay_review_v3":True})
             sync.assert_called_once()
 
+    def test_port_retirement_delivery_retry_preserves_existing_relay_hint(self):
+        import drlink_mgmt_sync as mgmt
+        import frp_frontend as frontend
+        intent={"digest":"fixture"}
+        ack={"state":"INTENT_STORED"}
+        heartbeat={"web_relay_review_v3":True,"port_web_retirement_intent":intent}
+        with mock.patch.object(lifecycle,"heartbeat_once",side_effect=[
+                    heartbeat,heartbeat,{**heartbeat,"port_web_retirement_ack":ack}]), \
+                mock.patch.object(lifecycle,"reconciliation_needed",return_value=False), \
+                mock.patch.object(lifecycle,"local_verification_retry_needed",return_value=False), \
+                mock.patch.object(lifecycle,"current_runtime_verification_lost",return_value=False), \
+                mock.patch.object(cp,"ControlPlane"),mock.patch.object(v24,"ensure_v2_schema"), \
+                mock.patch.object(frontend,"store_agent_port_web_retirement_intent",return_value=ack), \
+                mock.patch.object(mgmt,"report_agent_lifecycle_on_server",side_effect=[
+                    mgmt.MgmtSyncError("lost receipt"),{"port_web_retirement_ack":ack}]) as report:
+            first=lifecycle.reconcile_once(self.root)
+            self.assertEqual(first["port_web_retirement_state"],"DELIVERY_PENDING")
+            self.assertTrue(first["web_relay_review_v3"])
+            self.assertEqual(lifecycle.reconcile_once(self.root)["port_web_retirement_state"],"INTENT_STORED")
+            self.assertEqual(lifecycle.reconcile_once(self.root)["port_web_retirement_state"],"INTENT_STORED")
+            self.assertEqual(report.call_count,2)
+
     def test_pending_apply_prevents_worker_runtime_mutation(self):
         etc = Path(self.root) / "etc/frp"
         etc.mkdir(parents=True)

@@ -2222,6 +2222,8 @@ class HsiServiceHostnames(unittest.TestCase):
             registry.parent.mkdir(parents=True,exist_ok=True)
             cfg["registry_file"]=str(registry)
             Path(self.tmp,"etc/drlink/config.json").write_text(json.dumps(cfg))
+            if cutover:
+                self.plane.refresh_agent_lifecycle(OWNER_A,"connected")
             sync.server_upsert_remote_service(self.plane,sync.MgmtAuthContext(OWNER_A,{},"fixture",1),
                 {"name":"portal","destination":"this-host","service":"web-origin",
                  "enabled":True,"public_hostname":"old.web.example.com","runtime_verified":True})
@@ -2469,6 +2471,60 @@ class HsiServiceHostnames(unittest.TestCase):
                         self.assertEqual(decide(proof=claimed)["decision"],"ALLOW")
                         self.assertEqual(decide(source="203.0.113.9",proof=claimed)["decision"],"DENY")
                         self.assertEqual(f.plan_pending_web_ingress(self.plane),plan)
+                        # The actual heartbeat dispatcher signs this owner-only
+                        # directive. Delivery and receipt do not stop a proxy.
+                        body={"state":"connected","port_web_retirement_v1":True}
+                        direct_intent=f.port_web_retirement_intent(self.plane,auth)
+                        result=sync.server_report_agent_lifecycle(self.plane,auth,body)
+                        intent=result["port_web_retirement_intent"]
+                        self.assertEqual(intent,direct_intent)
+                        self.assertEqual(intent["cutover_digest"],fenced["digest"])
+                        self.assertEqual(intent["publication_id"],sid)
+                        self.assertEqual(intent["port"],publication["public_port"])
+                        self.assertNotIn("port_web_retirement_intent",sync.server_report_agent_lifecycle(
+                            self.plane,auth,{"state":"connected"}))
+                        other=sync.MgmtAuthContext(OWNER_B,identity,"fixture",1)
+                        self.assertNotIn("port_web_retirement_intent",sync.server_report_agent_lifecycle(
+                            self.plane,other,body))
+                        wire=sync._with_response_mac(result,auth)
+                        with mock.patch.object(sync,"_load_response_mac",return_value=identity["mgmt_mac_key"]):
+                            self.assertEqual(sync._verify_response_mac(dict(wire),request_nonce=auth.nonce,
+                                require_key=True)["port_web_retirement_intent"],intent)
+                            with self.assertRaises(sync.MgmtSyncError):
+                                sync._verify_response_mac(dict(wire),request_nonce="other",require_key=True)
+                            with self.assertRaises(sync.MgmtSyncError):
+                                sync._verify_response_mac({**wire,"port_web_retirement_intent":{**intent,"port":6001}},
+                                    request_nonce=auth.nonce,require_key=True)
+                        agent_root=Path(self.tmp,"retirement-agent")
+                        (agent_root/"etc/frp").mkdir(parents=True)
+                        (agent_root/"etc/drlink").mkdir(parents=True)
+                        (agent_root/"etc/drlink/config.json").write_text('{"role":"agent"}')
+                        agent_state=agent_root/"etc/frp/client-state.json"
+                        agent_state.write_text(json.dumps({"machine_id":OWNER_A,"hostname":"one","services":{}}))
+                        ap=ControlPlane(str(agent_root))
+                        try:
+                            v24.ensure_v2_schema(ap.conn)
+                            ap.conn.execute("INSERT INTO agent_object_catalog(kind,name,payload,synced_at) VALUES(?,?,?,?)",
+                                ("service-object","web-origin",json.dumps({"port":19080}),"fixture"))
+                            ap.conn.execute("INSERT INTO agent_remote_services(name,destination,service_object,enabled,status,endpoint_port,pending_allocation,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+                                ("portal","this-host","web-origin",1,"HEALTHY",intent["port"],0,"fixture"))
+                            ap.conn.commit()
+                            prior=dict(ap.conn.execute("SELECT * FROM agent_remote_services WHERE name='portal'").fetchone())
+                            ack=f.store_agent_port_web_retirement_intent(ap,intent,root=str(agent_root))
+                            self.assertEqual(ack["state"],"INTENT_STORED")
+                            self.assertEqual(f.store_agent_port_web_retirement_intent(ap,intent,root=str(agent_root)),ack)
+                            self.assertEqual(dict(ap.conn.execute("SELECT * FROM agent_remote_services WHERE name='portal'").fetchone()),prior)
+                            bad={**intent,"port":intent["port"]+1}
+                            bad["digest"]=f._web_ingress_digest({k:v for k,v in bad.items() if k!="digest"})
+                            with self.assertRaisesRegex(ValueError,"endpoint changed"):
+                                f.store_agent_port_web_retirement_intent(ap,bad,root=str(agent_root))
+                            with self.assertRaises(ValueError):
+                                f.acknowledge_port_web_retirement_intent(self.plane,other,ack)
+                            self.assertEqual(sync.server_report_agent_lifecycle(self.plane,auth,
+                                {**body,"port_web_retirement_ack":ack})["port_web_retirement_ack"],ack)
+                            self.assertEqual(sync.server_report_agent_lifecycle(self.plane,auth,body)["port_web_retirement_ack"],ack)
+                        finally:
+                            ap.close()
                         with self.assertRaisesRegex(ValueError,"unexecuted"):
                             f.cancel_requested_port_web_cutover(self.plane,sid,fenced["digest"])
                         with mock.patch("time.time",return_value=fenced["expires_at"]+1):
@@ -2477,6 +2533,9 @@ class HsiServiceHostnames(unittest.TestCase):
                             lambda:f._web_relay_store_lease(self.plane,{**claimed,"phase":"RETIRING"}))
                         self.assertEqual(decide(proof=claimed)["decision"],"DENY")
                         self.assertEqual(legacy()["reason"],"PORT_MIGRATION_LEGACY_FENCED")
+                        self.assertNotIn("port_web_retirement_intent",sync.server_report_agent_lifecycle(self.plane,auth,body))
+                        with self.assertRaises(sync.MgmtSyncError):
+                            sync.server_report_agent_lifecycle(self.plane,auth,{**body,"port_web_retirement_ack":ack})
                         self.assertEqual(registry.read_bytes(),snapshot)
                         self.assertEqual(dict(self.plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone()),row_before)
                         self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM port_reservations WHERE released=0 AND service_id=?",(sid,)).fetchone()[0],1)
