@@ -1141,6 +1141,58 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
         managed._advance_replacement()
         session.reserve_successor.assert_called_once()
 
+    def test_port_finalization_client_exact_review_and_one_shot_consent(self):
+        import drlink_mgmt_sync as mgmt
+        import frp_frontend as frontend
+        import time
+        owner="a"*32
+        lease=dict(lease_id="b"*32,owner_id=owner,server_epoch="epoch",scope_digest="c"*64,
+            expires_at=int(time.time())+900)
+        candidate=dict(finalization_review_digest="1"*64,prior_plan_digest="2"*64,
+            successor_plan_digest="3"*64,cohort_digest="4"*64,binding_digest="5"*64)
+        status={**lease,"protocol_version":6,"original_plan_digest":"2"*64,
+            "effective_plan_digest":"2"*64,"candidate":candidate,"activation":"NOT_ACTIVE"}
+        with mock.patch.object(mgmt,"resolve_mgmt_base_url",return_value="https://control.example.com"), \
+             mock.patch.object(mgmt,"_agent_identity",return_value={"machine_id":owner}), \
+             mock.patch.object(mgmt,"mgmt_insecure_tls_enabled",return_value=False), \
+             mock.patch.object(mgmt,"_request_json",return_value=status) as request:
+            self.assertEqual(mgmt.request_private_port_finalization(root=self.root,lease=lease),status)
+            for bad in ({"owner_id":"f"*32},{"effective_plan_digest":"9"*64},{"activation":"ACTIVE"},
+                        {"candidate":{**candidate,"other_owner":"f"*32}}):
+                request.return_value={**status,**bad}
+                with self.assertRaises(mgmt.MgmtSyncError):
+                    mgmt.request_private_port_finalization(root=self.root,lease=lease)
+            consent={k:lease[k] for k in ("lease_id","owner_id","server_epoch","scope_digest")}
+            consent.update(protocol_version=6,**candidate,lease_digest="6"*64,claim_id="7"*32,
+                state="AUTHORIZED_NOT_ACTIVE",activation="NOT_ACTIVE")
+            consent["digest"]=frontend._web_ingress_digest(consent)
+            request.return_value=consent
+            self.assertEqual(mgmt.request_private_port_finalization(root=self.root,lease=lease,candidate=candidate),consent)
+            request.return_value={**consent,"claim_id":"0"*32}
+            with self.assertRaises(mgmt.MgmtAmbiguousWriteError):
+                mgmt.request_private_port_finalization(root=self.root,lease=lease,candidate=candidate)
+        session,agent,_,_=self._shared_fixture()
+        session.managed=True;session.renewable=True
+        session.lease=lease
+        status={**status,"original_plan_digest":session.digest,"effective_plan_digest":session.digest,
+            "candidate":{**candidate,"prior_plan_digest":session.digest}}
+        def request(**kwargs):
+            if "candidate" in kwargs:
+                raise mgmt.MgmtAmbiguousWriteError("lost response")
+            return status
+        with mock.patch.object(mgmt,"request_private_port_finalization",side_effect=request) as call:
+            session.observe_port_finalization();call.assert_not_called()
+            session.port_finalization_supported=True
+            session.observe_port_finalization()
+            session._next_port_finalization_review=0
+            session.observe_port_finalization()
+            self.assertEqual(len([c for c in call.call_args_list if "candidate" in c.kwargs]),1)
+            self.assertEqual(session.effective_plan_digest,session.digest)
+            status={**status,"effective_plan_digest":"9"*64}
+            session._next_port_finalization_review=0
+            with self.assertRaisesRegex(ValueError,"without adoption"):
+                session.observe_port_finalization()
+
     def test_certificate_client_status_and_consent_exact_scope(self):
         import drlink_mgmt_sync as mgmt
         import frp_frontend as frontend

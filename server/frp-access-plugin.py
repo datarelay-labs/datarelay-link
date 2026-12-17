@@ -1696,6 +1696,12 @@ class PrivateWebRelaySupervisor:
                             raise ValueError('shared relay delivery generation changed')
                     return 200,issued['agent_response']
                 if (path in ('/v1/web-relay/status','/v1/web-relay/promote')
+                        and isinstance(request,dict) and request.get('protocol_version')==6):
+                    if not installed or shared_frontend is None or shared_frontend.blocked:
+                        raise ValueError('Port finalization requires installed qualification owner')
+                    return 200,shared_frontend.port_finalization_request(verifier,headers,raw,
+                        authorize=path.endswith('/promote'))
+                if (path in ('/v1/web-relay/status','/v1/web-relay/promote')
                         and isinstance(request,dict) and request.get('protocol_version')==5):
                     if not installed or shared_frontend is None or shared_frontend.blocked:
                         raise ValueError('certificate successor requires installed qualification owner')
@@ -4068,6 +4074,101 @@ class SharedRelayFrontendOwner:
                 raise ValueError("shared Web predecessor paths remain")
             self._retained_web_stages=[]
             return True
+
+    def _current_port_finalization_review(self):
+        """Live owner review, with no staged native or durable effect."""
+        import frp_frontend as frontend
+        import drlink_mcp_tls as tls
+        supervisor=self.supervisor
+        stage=self._web_stage
+        scheduler=supervisor._ingress
+        if (self.blocked or stage is None or scheduler is None or scheduler.direct
+                or scheduler.peer is not stage["peer"] or not scheduler.current()
+                or getattr(self,"_web_successor",None) is not None
+                or getattr(self,"_web_predecessor",None) is not None
+                or getattr(self,"_retained_web_stages",[])
+                or getattr(supervisor,"_draining_ingress",None) is not None):
+            return None
+        plane=supervisor._plane
+        migrations=frontend._port_web_migrations(plane)
+        if len(migrations)!=1:
+            return None
+        sid=next(iter(migrations))
+        if frontend._read_port_web_operation(plane,frontend._PORT_WEB_SERVER_ABSENCE_PREFIX,sid) is None:
+            return None
+        self.recheck_web_ingress()
+        if self.blocked or self._web_stage is not stage or supervisor._ingress is not scheduler:
+            return None
+        review=frontend.review_port_web_finalization(plane,sid)
+        if set(review["cohort"])!=set(supervisor._lanes):
+            return None
+        for lid,lane in supervisor._lanes.items():
+            if (not supervisor._authority_current(lane)
+                    or not scheduler.lease_admission_current(lid)
+                    or frontend._port_finalization_lease_identity(lane["lease"])!=review["cohort"][lid]):
+                return None
+        journal=tls._read_private_relay_frontend_journal(self.generation.base)
+        receipt=self.generation.verified_generation
+        if (journal is None or receipt is None or self.generation.reload_pending
+                or journal.get("resource_phase")!="ACTIVE"
+                or journal["resource_record"]["digest"]!=stage["resources"].record_digest
+                or journal["candidate_sha256"]!=receipt[0]
+                or self.generation.path.read_bytes()!=journal["candidate"]
+                or frozenset(self.generation._admission_workers())!=receipt[1]
+                or self.generation.verified_web_review!=journal["current_web_review"]
+                or journal["current_web_review"]["plan_digest"]!=review["prior_plan"]["digest"]
+                or not scheduler.current() or not self.generation._source_boundary_current(
+                    receipt[1],tls._expected_relay_generation(journal["candidate"],self.reviews,journal["current_web_review"]))):
+            return None
+        return review
+
+    def port_finalization_request(self,verifier,headers,raw,*,authorize):
+        """Collect exact all-owner consent; never promote or release here."""
+        import frp_frontend as frontend
+        import drlink_mgmt_sync as mgmt
+        from frp_control_locks import acquire_lifecycle_lock
+        if not isinstance(verifier,mgmt.AllocatorMgmtVerifier) or verifier.allocator is not self.supervisor._allocator:
+            raise ValueError("Port finalization requires exact native verifier")
+        with self.supervisor._lock,acquire_lifecycle_lock(self.generation.base,timeout=30):
+            def observe(owner,request):
+                lease=self.supervisor._observe_public_ingress(owner,request)
+                if lease is None:
+                    raise ValueError("Port finalization requires verified public ingress")
+                try:
+                    review=self._current_port_finalization_review()
+                except (ValueError,OSError,KeyError,TypeError):
+                    review=None
+                return lease,review
+            receipt,reply=frontend.authenticated_port_finalization(self.supervisor._plane,verifier,headers,raw,
+                authorize=authorize,observe=observe)
+            if receipt is not None:
+                review=self._current_port_finalization_review()
+                candidate=frontend.port_finalization_candidate(review)
+                if any(receipt[k]!=v for k,v in candidate.items()):
+                    raise ValueError("Port finalization candidate changed before retention")
+                key=candidate["finalization_review_digest"]
+                prior=getattr(self,"_port_finalization_consents",None)
+                if prior is None or prior["review_digest"]!=key:
+                    prior={"review_digest":key,"consents":{}}
+                    self._port_finalization_consents=prior
+                old=prior["consents"].get(receipt["lease_id"])
+                if old is not None and old!=receipt:
+                    raise ValueError("Port finalization consent changed")
+                prior["consents"][receipt["lease_id"]]=receipt
+            return reply
+
+    def review_port_finalization_consents(self):
+        """Exact live complete authorization for a later native transaction."""
+        import frp_frontend as frontend
+        from frp_control_locks import acquire_lifecycle_lock
+        with self.supervisor._lock,acquire_lifecycle_lock(self.generation.base,timeout=30):
+            review=self._current_port_finalization_review()
+            if review is None:
+                raise ValueError("Port finalization review unavailable")
+            retained=getattr(self,"_port_finalization_consents",None)
+            if retained is None or retained["review_digest"]!=review["digest"]:
+                raise ValueError("Port finalization consent cohort unavailable")
+            return frontend.assert_port_finalization_consents(review,retained["consents"])
 
     def reconcile_port_web_cutover(self):
         """Consume only an exact confirmed operator request on the live owner.

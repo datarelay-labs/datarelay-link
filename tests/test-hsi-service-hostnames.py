@@ -2231,7 +2231,8 @@ class HsiServiceHostnames(unittest.TestCase):
         else:
             publication=self.plane.reserve_pending_web_publication(OWNER_A,"portal",
                 destination="this-host",service="web-origin",enabled=True)
-        pem=ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(
+        owner_key=ec.generate_private_key(ec.SECP256R1())
+        pem=owner_key.public_key().public_bytes(
             serialization.Encoding.PEM,serialization.PublicFormat.SubjectPublicKeyInfo).decode()
         identity={"mgmt_status":"enrolled","mgmt_alg":mgmt.MGMT_ALG,"mgmt_pubkey":pem,
                   "mgmt_fingerprint":mgmt.pubkey_fingerprint(pem),"mgmt_mac_key":"a"*64,
@@ -2646,6 +2647,85 @@ class HsiServiceHostnames(unittest.TestCase):
                             self.assertNotIn("migration_digest",next(r for r in successor["routes"] if r["id"]==sid))
                             self.assertEqual(preview["release_candidate"]["port"],intent["port"])
                             self.assertEqual(f.review_port_web_finalization(self.plane,sid),preview)
+                            original_scope=claimed["scope"]
+                            projected=f._project_port_finalization_scopes(sid,preview["prior_plan"],
+                                preview["successor_plan"],{claimed["lease_id"]:claimed},
+                                preview["prior_bindings"],preview["successor_bindings"])[claimed["lease_id"]]
+                            self.assertEqual(projected["digest"],preview["successor_scope_digests"][claimed["lease_id"]])
+                            self.assertEqual(projected["plan_digest"],successor["digest"])
+                            self.assertEqual(projected["routes"][binding["proxy_name"]]["generation"],binding["generation"]+1)
+                            self.assertEqual(f._web_relay_scope_ports(projected),f._web_relay_scope_ports(original_scope))
+                            self.assertEqual(claimed["scope"]["routes"][binding["proxy_name"]],binding)
+                            self.assertEqual(f._web_relay_leases_locked(self.plane)[0][claimed["lease_id"]],claimed)
+                            self.assertTrue(sync.server_report_agent_lifecycle(self.plane,auth,body)["web_relay_port_finalization_v6"])
+                            candidate=f.port_finalization_candidate(preview)
+                            request6={"protocol_version":6,"lease_id":claimed["lease_id"],
+                                "server_epoch":claimed["scope"]["server_epoch"],
+                                "scope_digest":claimed["scope"]["digest"]}
+                            def consent6(body,authorize=False,identity=auth,observe=None):
+                                with mock.patch.object(sync,"_authenticate_mgmt_api",return_value=identity), \
+                                     mock.patch.object(sync,"_commit_auth_nonce"):
+                                    return f.authenticated_port_finalization(self.plane,verifier,{},json.dumps(body).encode(),
+                                        authorize=authorize,observe=observe or (lambda *_:(claimed,preview)))
+                            receipt,status6=consent6(request6)
+                            self.assertIsNone(receipt)
+                            self.assertEqual(status6["candidate"],candidate)
+                            self.assertEqual(status6["activation"],"NOT_ACTIVE")
+                            self.assertNotIn("cohort",status6)
+                            with self.assertRaisesRegex(ValueError,"scope changed"):
+                                consent6(request6,identity=sync.MgmtAuthContext(
+                                    OWNER_B,other.client,"fixture",1,allocator=allocator))
+                            with self.assertRaisesRegex(ValueError,"candidate changed"):
+                                consent6({**request6,**candidate,"binding_digest":"0"*64},True)
+                            receipt,reply6=consent6({**request6,**candidate},True)
+                            self.assertEqual(reply6["digest"],receipt["digest"])
+                            self.assertEqual(reply6["state"],"AUTHORIZED_NOT_ACTIVE")
+                            # Real P-256 signature and response HMAC through the
+                            # production verifier adapter, isolated nonce store.
+                            import base64,time
+                            from cryptography.hazmat.primitives import hashes
+                            nonces=set()
+                            def verify6(client,owner,headers,raw,**kwargs):
+                                return mgmt.verify_signed_mgmt_request(client["mgmt_pubkey"],owner,headers,raw,**kwargs)
+                            def consume6(owner,nonce,now):
+                                if (owner,nonce) in nonces:
+                                    return "replayed request"
+                                nonces.add((owner,nonce))
+                            allocator.verify_mgmt_against_client.side_effect=verify6
+                            allocator.commit_nonce.side_effect=consume6
+                            raw6=json.dumps({**request6,**candidate}).encode()
+                            timestamp=int(time.time());nonce=mgmt.new_nonce()
+                            message=mgmt.signed_message(OWNER_A,raw6,timestamp,nonce,
+                                op=mgmt.MGMT_OP_WEB_RELAY_PROMOTE,method="POST",path="/v1/web-relay/promote")
+                            if isinstance(message,str):message=message.encode()
+                            signature=base64.b64encode(owner_key.sign(message,ec.ECDSA(hashes.SHA256()))).decode()
+                            headers6={"X-Machine-Id":OWNER_A,"X-Timestamp":str(timestamp),"X-Mgmt-Nonce":nonce,
+                                "X-Mgmt-Signature":signature,"X-Mgmt-Auth":"1"}
+                            signed_receipt,signed_reply=f.authenticated_port_finalization(self.plane,verifier,
+                                headers6,raw6,authorize=True,observe=lambda *_:(claimed,preview))
+                            self.assertEqual(signed_receipt,receipt)
+                            mac=signed_reply.pop("response_hmac")
+                            self.assertEqual(mac,mgmt.hmac_hex(auth.client["mgmt_mac_key"],mgmt.canonical_json(signed_reply)))
+                            self.assertEqual(signed_reply["request_nonce"],nonce)
+                            with self.assertRaisesRegex(sync.MgmtAuthError,"replayed"):
+                                f.authenticated_port_finalization(self.plane,verifier,headers6,raw6,authorize=True,
+                                    observe=lambda *_:(claimed,preview))
+                            self.assertEqual(f.assert_port_finalization_consents(preview,{claimed["lease_id"]:receipt})["state"],
+                                "AUTHORIZED_NOT_ACTIVE")
+                            with self.assertRaisesRegex(ValueError,"every serving owner"):
+                                f.assert_port_finalization_consents(preview,{})
+                            with self.assertRaisesRegex(ValueError,"exact cohort"):
+                                f.assert_port_finalization_consents(preview,{claimed["lease_id"]:{**receipt,"claim_id":"0"*32}})
+                            with self.assertRaisesRegex(ValueError,"native authority changed"):
+                                consent6({**request6,**candidate},True,observe=mock.Mock(
+                                    side_effect=[(claimed,preview),(claimed,None)]))
+                            # Multiple owners are mandatory, and an existing
+                            # receipt cannot be repurposed for a changed cohort.
+                            two={**preview,"cohort":{**preview["cohort"],"b"*32:{
+                                "owner_id":OWNER_B,"scope_digest":"c"*64,"claim_id":"d"*32,"lease_digest":"e"*64}}}
+                            two["digest"]=f._web_ingress_digest({k:v for k,v in two.items() if k!="digest"})
+                            with self.assertRaisesRegex(ValueError,"every serving owner"):
+                                f.assert_port_finalization_consents(two,{claimed["lease_id"]:receipt})
                             self.assertEqual(self.plane.current_revision(),rev)
                             self.assertEqual(f.plan_pending_web_ingress(self.plane),plan)
                             self.assertEqual(f._port_web_execution(self.plane,sid)["result"],result)
@@ -2716,6 +2796,7 @@ class HsiServiceHostnames(unittest.TestCase):
         with mock.patch.object(frp_frontend,"_managed_relay_selected",return_value=True):
             response=mgmt.server_report_agent_lifecycle(self.plane,auth,{"state":"connected"})
             self.assertIs(response["web_relay_review_v3"],True)
+            self.assertNotIn("web_relay_port_finalization_v6",response)
             for identity,state in ((other,"connected"),(legacy,"connected"),(auth,"disconnected")):
                 response=mgmt.server_report_agent_lifecycle(self.plane,identity,{"state":state})
                 self.assertNotIn("web_relay_review_v3",response)

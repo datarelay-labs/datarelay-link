@@ -360,6 +360,43 @@ class SharedPrivateRelaySession:
         self._certificate_pending=False
         self._certificate_selection=None
         self._next_certificate_review=0
+        self.port_finalization_supported=False
+        self._port_finalization_attempts={}
+        self._next_port_finalization_review=0
+
+    def observe_port_finalization(self):
+        """Live managed owner consents once per exact detached review.
+
+        A lost response consumes the attempt; only a new reviewed candidate
+        can receive another consent. This protocol never adopts a plan.
+        """
+        import drlink_mgmt_sync as mgmt
+        from frp_frontend import _web_ingress_digest
+        if (not self.port_finalization_supported or not self.managed or not self.renewable
+                or self.finished or self.lease is None or self.promotion_requested
+                or self.successor_agent is not None
+                or os.path.lexists(self.agent.workspace/"relay-replacement-intent.json")
+                or self._certificate_pending or time.monotonic()<self._next_port_finalization_review):
+            return
+        self._next_port_finalization_review=time.monotonic()+30
+        try:
+            status=mgmt.request_private_port_finalization(root=str(self.agent.root),lease=self.lease)
+        except mgmt.MgmtSyncError:
+            return
+        if (status["original_plan_digest"]!=self.digest
+                or status["effective_plan_digest"]!=self.effective_plan_digest):
+            raise ValueError("Port finalization status changed the live plan without adoption")
+        candidate=status["candidate"]
+        if candidate is None:
+            return
+        key=_web_ingress_digest(candidate)
+        if key in self._port_finalization_attempts or len(self._port_finalization_attempts)>=16:
+            return
+        self._port_finalization_attempts[key]=dict(candidate)
+        try:
+            mgmt.request_private_port_finalization(root=str(self.agent.root),lease=self.lease,candidate=candidate)
+        except mgmt.MgmtSyncError:
+            return
 
     def observe_certificate_successor(self):
         """One consent per exact candidate, including ambiguous delivery.
@@ -605,6 +642,8 @@ class SharedPrivateRelaySession:
         self.digest=successor_intent['plan_digest']
         self._certificate_selection=None
         self._certificate_attempts.clear()
+        self._port_finalization_attempts.clear()
+        self._next_port_finalization_review=0
         self._certificate_pending=False
         self._next_certificate_review=0
         self.agent=candidate
@@ -774,6 +813,7 @@ class SharedPrivateRelaySession:
                     self.retire()
                     return
                 self.observe_certificate_successor()
+                self.observe_port_finalization()
                 if self.successor_agent is not None and not self.successor_local_stopped:
                     try:
                         self.reconcile_successor()
@@ -819,6 +859,7 @@ class ManagedPrivateRelayLifecycle:
         self.renewable=False
         self.promotion_supported=False
         self.certificate_supported=False
+        self.port_finalization_supported=False
         self.successor_factory=successor_factory
         self.retry_seconds=retry_seconds
         self.session=None
@@ -970,6 +1011,7 @@ class ManagedPrivateRelayLifecycle:
                 return
         try:
             self.session.certificate_supported=self.certificate_supported
+            self.session.port_finalization_supported=self.port_finalization_supported
             self.session.tick(stopping=stopping)
         except Exception:
             # Only the exact completed local stop and confirmed revocation
@@ -1666,6 +1708,7 @@ def _worker_loop(root: Optional[str] = None, *, relay=None) -> int:
                         relay.renewable=(result or {}).get("web_relay_renew_v1") is True
                         relay.promotion_supported=(result or {}).get("web_relay_promotion_v4") is True
                         relay.certificate_supported=(result or {}).get("web_relay_certificate_v5") is True
+                        relay.port_finalization_supported=(result or {}).get("web_relay_port_finalization_v6") is True
                         relay.resume()
                 elif relay is not None and (failed or status == "PAUSED"):
                     # Never catch a failed teardown as a heartbeat failure.

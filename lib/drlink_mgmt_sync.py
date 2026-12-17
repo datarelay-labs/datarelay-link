@@ -1476,6 +1476,50 @@ def request_private_web_certificate_successor(*,root,lease,candidate=None):
     return reply
 
 
+def request_private_port_finalization(*,root,lease,candidate=None):
+    """Protocol v6: exact signed read or consent, not a release operation."""
+    import re
+    from frp_frontend import valid_port_finalization_candidate,_web_ingress_digest
+    base=resolve_mgmt_base_url(root)
+    parsed=urlparse(base or "")
+    owner=_agent_identity(root).get("machine_id")
+    if (parsed.scheme!="https" or not parsed.hostname or parsed.path not in ("","/")
+            or parsed.username is not None or parsed.password is not None
+            or parsed.params or parsed.query or parsed.fragment or mgmt_insecure_tls_enabled()
+            or not isinstance(lease,dict) or lease.get("owner_id")!=owner
+            or not isinstance(owner,str) or not re.fullmatch(r"[0-9a-f]{32}",owner)
+            or not isinstance(lease.get("lease_id"),str) or not re.fullmatch(r"[0-9a-f]{32}",lease["lease_id"])
+            or not isinstance(lease.get("scope_digest"),str) or not re.fullmatch(r"[0-9a-f]{64}",lease["scope_digest"])
+            or not isinstance(lease.get("server_epoch"),str) or not lease["server_epoch"]
+            or type(lease.get("expires_at")) is not int or lease["expires_at"]<=int(time.time())
+            or candidate is not None and not valid_port_finalization_candidate(candidate)):
+        raise MgmtSyncError("Private Port finalization scope invalid.")
+    body={"protocol_version":6,**{k:lease[k] for k in ("lease_id","server_epoch","scope_digest")}}
+    path="/v1/web-relay/status" if candidate is None else "/v1/web-relay/promote"
+    if candidate is not None:
+        body.update(candidate)
+    reply=_request_json("POST",base.rstrip("/")+path,body,root=root)
+    expected={**body,"owner_id":owner,"activation":"NOT_ACTIVE"}
+    if candidate is None:
+        expected["expires_at"]=lease["expires_at"]
+        if (not isinstance(reply,dict) or set(reply)!=set(expected)|{"original_plan_digest","effective_plan_digest","candidate"}
+                or any(reply[k]!=v for k,v in expected.items()) or type(reply["protocol_version"]) is not int
+                or any(not isinstance(reply[k],str) or not re.fullmatch(r"[0-9a-f]{64}",reply[k])
+                    for k in ("original_plan_digest","effective_plan_digest"))
+                or reply["candidate"] is not None and (not valid_port_finalization_candidate(reply["candidate"])
+                    or reply["candidate"]["prior_plan_digest"]!=reply["effective_plan_digest"])):
+            raise MgmtSyncError("Private Port finalization status receipt invalid.")
+    else:
+        expected["state"]="AUTHORIZED_NOT_ACTIVE"
+        if (not isinstance(reply,dict) or set(reply)!=set(expected)|{"lease_digest","claim_id","digest"}
+                or any(reply[k]!=v for k,v in expected.items()) or type(reply["protocol_version"]) is not int
+                or not isinstance(reply["lease_digest"],str) or not re.fullmatch(r"[0-9a-f]{64}",reply["lease_digest"])
+                or not isinstance(reply["claim_id"],str) or not re.fullmatch(r"[0-9a-f]{32}",reply["claim_id"])
+                or reply["digest"]!=_web_ingress_digest({k:v for k,v in reply.items() if k!="digest"})):
+            raise MgmtAmbiguousWriteError("Private Port finalization consent receipt invalid.")
+    return reply
+
+
 def request_private_web_relay_promotion(*,root,lease,promote=False):
     """One signed mutation, or a distinct read-only exact successor status."""
     import re
@@ -3773,6 +3817,14 @@ def server_report_agent_lifecycle(plane, auth: MgmtAuthContext, body: dict) -> d
                 # Agents ignore the additive hint, no default activation.
                 result["web_relay_promotion_v4"]=True
                 result["web_relay_certificate_v5"]=True
+                # Do not add periodic v6 polling to normal Relay sessions.
+                # This is only a discovery hint; the native owner validates
+                # the complete candidate and the enrolled caller separately.
+                from frp_frontend import _PORT_WEB_SERVER_ABSENCE_PREFIX
+                if any(plane.conn.execute("SELECT 1 FROM system_meta WHERE key=?",
+                        (_PORT_WEB_SERVER_ABSENCE_PREFIX+sid,)).fetchone()
+                        for sid in _port_web_migrations(plane)):
+                    result["web_relay_port_finalization_v6"]=True
         except (OSError,ValueError,TypeError,KeyError) as exc:
             # Optional discovery must not suppress ordinary presence.
             _LOG.debug('Managed Relay discovery hint withheld: %s',type(exc).__name__)
