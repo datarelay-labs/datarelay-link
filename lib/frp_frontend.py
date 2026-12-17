@@ -786,6 +786,183 @@ def prepare_port_web_migration(plane,review,*,origin_fields=None):
         return plane._mutate("prepare Port to FQDN migration","Prepare exact parallel replacement",writer)["migration"]
 
 
+_PORT_WEB_CUTOVER_PREFIX="port_web_cutover:"
+
+
+def _port_web_cutover(plane,publication_id):
+    """Separate operation state: never change the immutable parallel Plan."""
+    row=plane.conn.execute("SELECT value FROM system_meta WHERE key=?",
+        (_PORT_WEB_CUTOVER_PREFIX+publication_id,)).fetchone()
+    if row is None:
+        return None
+    record=json.loads(row[0],object_pairs_hook=_unique_json)
+    if (not isinstance(record,dict)
+            or set(record)!={"schema_version","state","review","expires_at","digest"}
+            or type(record["schema_version"]) is not int or record["schema_version"]!=1
+            or record["state"] not in ("REQUESTED","LEGACY_FENCED")
+            or type(record["expires_at"]) is not int
+            or record["digest"]!=_web_ingress_digest({k:v for k,v in record.items() if k!="digest"})):
+        raise ValueError("invalid Port cutover operation")
+    review=record["review"]
+    if (not isinstance(review,dict) or review.get("publication_id")!=publication_id
+            or review.get("digest")!=_web_ingress_digest({k:v for k,v in review.items() if k!="digest"})):
+        raise ValueError("invalid Port cutover review")
+    preparation=_port_web_migrations(plane).get(publication_id)
+    if preparation is None or preparation["digest"]!=review.get("preparation_digest"):
+        raise ValueError("Port cutover preparation unavailable")
+    return record
+
+
+def port_web_legacy_fenced(plane,publication_id):
+    """Sticky even after native lease loss; no implicit raw Port fallback."""
+    record=_port_web_cutover(plane,publication_id)
+    return record is not None and record["state"]=="LEGACY_FENCED"
+
+
+def _review_port_web_cutover_locked(plane,publication_id):
+    """Exact durable candidate identity, NOT a live Scheduler receipt."""
+    import drlink_mcp_tls as tls
+    from frp_server_config import load_config
+    if not plane.conn.in_transaction:
+        raise ValueError("Port cutover requires coherent policy snapshot")
+    root=Path(plane.root or "/").resolve()
+    cfg=load_config(root/"etc/drlink/config.json")
+    if not _managed_relay_selected(plane,cfg):
+        raise ValueError("installed public Web selection unavailable")
+    preparation=_port_web_migrations(plane).get(publication_id)
+    if preparation is None:
+        raise ValueError("Port migration preparation unavailable")
+    plan=plan_pending_web_ingress(plane)
+    routes=[r for r in plan["routes"] if r["id"]==publication_id]
+    if (len(routes)!=1 or routes[0]["state"]!="REVIEWED_INTENT"
+            or routes[0].get("migration_digest")!=preparation["digest"]):
+        raise ValueError("prepared FQDN authority unavailable")
+    route=routes[0]
+    journal=tls._read_private_relay_frontend_journal(root)
+    try:
+        frontend_sha=tls._issuance_digest(root/"etc/drlink/frontend.conf")
+    except tls.McpTlsError as exc:
+        raise ValueError("active native Web frontend identity unavailable") from exc
+    if (journal is None or journal.get("schema_version")!=3
+            or journal.get("resource_phase")!="ACTIVE"
+            or journal["resource_record"].get("boot_id")!=tls._native_boot_id()
+            or tls._read_web_resource_inventory(root)!=tls._web_active_resource_inventory(journal)
+            or frontend_sha!=journal["candidate_sha256"]):
+        raise ValueError("active native Web generation unavailable")
+    web=journal["current_web_review"]
+    tls._web_frontend_review_digest(web)
+    if (web.get("public_http") is not True or web["plan_digest"]!=plan["digest"]
+            or web["server_epoch"]!=plan["server_epoch"]):
+        raise ValueError("active Web plan changed")
+    serving=[r for r in web["routes"] if r["publication_id"]==publication_id]
+    if len(serving)!=1:
+        raise ValueError("exact active FQDN route unavailable")
+    selected=serving[0]
+    if any(selected.get(k)!=route.get(k) for k in
+            ("hostname","owner_id","proxy_name","generation","selector_digest","application",
+             "public_scheme","tls_mode","certificate","origin_tls_name","origin_trust_sha256")):
+        raise ValueError("active FQDN route changed")
+    leases,_=_web_relay_leases_locked(plane)
+    lease=leases.get(selected["lease_id"])
+    if lease is None:
+        raise ValueError("active FQDN lease unavailable")
+    binding=lease["scope"]["routes"].get(route["proxy_name"])
+    if (binding is None or binding["relay_port"]!=selected["relay_port"]
+            or not assert_current_public_web_admission(plane,binding,lease)):
+        raise ValueError("active FQDN lease binding changed")
+    if ("direct_ingress" in lease or "replacement" in lease and "promotion_anchor" not in lease
+            or set(leases)!={r["lease_id"] for r in web["routes"]}):
+        raise ValueError("settled Web serving cohort required")
+    result={"schema_version":1,"state":"REVIEW_ONLY","activation":"NOT_ACTIVE",
+        "publication_id":publication_id,"preparation_digest":preparation["digest"],
+        "owner_id":route["owner_id"],"source_port":preparation["review"]["source"]["port"],
+        "hostname":route["hostname"],"server_epoch":plan["server_epoch"],
+        "plan_digest":plan["digest"],"lease_id":lease["lease_id"],
+        "scope_digest":lease["scope"]["digest"],"claim_id":lease["runtime_claim"]["claim_id"],
+        "resource_digest":journal["resource_record"]["digest"],"frontend_sha256":journal["candidate_sha256"],
+        "boot_id":tls._native_boot_id()}
+    result["digest"]=_web_ingress_digest(result)
+    return result
+
+
+def review_port_web_cutover(plane,publication_id):
+    if plane.conn.in_transaction:
+        raise ValueError("Port cutover review requires independent snapshot")
+    plane.conn.execute("BEGIN")
+    try:
+        return _review_port_web_cutover_locked(plane,publication_id)
+    finally:
+        plane._rollback_open_transaction()
+
+
+def request_port_web_cutover(plane,publication_id,digest):
+    """Confirmed operator intent; only the native owner may fence admissions."""
+    import time
+    from frp_control_locks import acquire_lifecycle_lock,ExclusiveFileLock,registry_lock_path
+    from frp_server_config import load_config
+    root=Path(plane.root or "/").resolve()
+    cfg=load_config(root/"etc/drlink/config.json")
+    registry=_port_web_migration_registry(plane,cfg)
+    if plane.conn.in_transaction:
+        raise ValueError("Port cutover request requires independent transaction")
+    with acquire_lifecycle_lock(root),ExclusiveFileLock(registry_lock_path(root,registry)):
+        def write():
+            current=_review_port_web_cutover_locked(plane,publication_id)
+            if current["digest"]!=digest:
+                raise ValueError("Port cutover review changed")
+            old=_port_web_cutover(plane,publication_id)
+            if old is not None:
+                raise ValueError("Port cutover request retained; resolve it explicitly")
+            record={"schema_version":1,"state":"REQUESTED","review":current,
+                    "expires_at":int(time.time())+600}
+            record["digest"]=_web_ingress_digest(record)
+            plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?)",
+                (_PORT_WEB_CUTOVER_PREFIX+publication_id,json.dumps(record,sort_keys=True,separators=(",",":"))))
+            return {"entity":{"type":"published-service","id":publication_id},
+                    "operation":"request-port-cutover","cutover":record}
+        return plane.operate("request Port cutover","Request reviewed legacy admission fence",write)["cutover"]
+
+
+def cancel_requested_port_web_cutover(plane,publication_id,digest):
+    """Cancel only unexecuted intent; never automatically reopen a fenced Port."""
+    def write():
+        current=_port_web_cutover(plane,publication_id)
+        if current is None or current["digest"]!=digest or current["state"]!="REQUESTED":
+            raise ValueError("unexecuted Port cutover request unavailable")
+        plane.conn.execute("DELETE FROM system_meta WHERE key=?",(_PORT_WEB_CUTOVER_PREFIX+publication_id,))
+        return {"state":"CANCELLED","activation":"NOT_ACTIVE"}
+    return plane.operate("cancel Port cutover","Cancel unexecuted legacy fence request",write)
+
+
+def fence_reviewed_port_web_cutover(plane,allocator,request,*,native_current):
+    """Internal native owner CAS. No release, conversion, or connection drain claim.
+
+    The callback only rechecks the exact local Scheduler/generation observation;
+    it performs no registry I/O or network operation under the write lock.
+    """
+    import time
+    from frp_control_locks import acquire_lifecycle_lock
+    root=Path(plane.root or "/").resolve()
+    sid=request["review"]["publication_id"]
+    if plane.conn.in_transaction or not callable(native_current):
+        raise ValueError("Port cutover requires independent native owner transaction")
+    with acquire_lifecycle_lock(root),allocator.registry_lock():
+        def write():
+            current=_port_web_cutover(plane,sid)
+            if (current!=request or current["state"]!="REQUESTED"
+                    or int(time.time())>=current["expires_at"]
+                    or _review_port_web_cutover_locked(plane,sid)!=current["review"]
+                    or native_current() is not True):
+                raise ValueError("Port cutover native authority changed")
+            fenced={**current,"state":"LEGACY_FENCED"}
+            fenced["digest"]=_web_ingress_digest({k:v for k,v in fenced.items() if k!="digest"})
+            plane.conn.execute("UPDATE system_meta SET value=? WHERE key=?",
+                (json.dumps(fenced,sort_keys=True,separators=(",",":")),_PORT_WEB_CUTOVER_PREFIX+sid))
+            return {"entity":{"type":"published-service","id":sid},
+                    "operation":"fence-legacy-port","cutover":fenced}
+        return plane.operate("fence legacy Port admission","Fence new legacy connections; retain source reservation",write)["cutover"]
+
+
 def cancel_prepared_port_web_migration(plane,*,publication_id,digest):
     """Withdraw a preparation only after every private runtime is absent."""
     from frp_control_locks import ExclusiveFileLock,registry_lock_path,acquire_lifecycle_lock
@@ -802,6 +979,8 @@ def cancel_prepared_port_web_migration(plane,*,publication_id,digest):
             record=_port_web_migrations(plane).get(publication_id)
             if record is None or record["digest"]!=digest:
                 raise ControlPlaneError("Port migration preparation changed; review again")
+            if _port_web_cutover(plane,publication_id) is not None:
+                raise ControlPlaneError("Port cutover request or fence retained; resolve it before cancellation")
             plane.conn.execute("DELETE FROM system_meta WHERE key=?",(_PORT_WEB_MIGRATION_PREFIX+publication_id,))
             return {"entity":{"type":"published-service","id":publication_id},
                     "operation":"cancel-port-web-migration","after":"Withdrew unexposed FQDN; retained Port unchanged",

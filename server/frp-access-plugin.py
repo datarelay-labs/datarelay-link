@@ -3091,6 +3091,9 @@ class SharedRelayFrontendOwner:
                 try:
                     if scheduler is not None:
                         result=self.recheck_web_ingress()
+                        cutover=self.reconcile_port_web_cutover()
+                        if cutover is not None:
+                            result["port_cutover"]=cutover
                         self._release_unpublished_web_replacements()
                         certificate=self.reconcile_live_certificate_selection()
                         if certificate is not None:
@@ -4043,6 +4046,77 @@ class SharedRelayFrontendOwner:
                 raise ValueError("shared Web predecessor paths remain")
             self._retained_web_stages=[]
             return True
+
+    def reconcile_port_web_cutover(self):
+        """Consume only an exact confirmed operator request on the live owner.
+
+        Failure to qualify a request does not retire an otherwise healthy
+        serving generation. Once committed, the legacy admission fence is
+        sticky; the old Agent proxy and reservation are still owned.
+        """
+        import frp_frontend as frontend
+        import drlink_mcp_tls as tls
+        supervisor=self.supervisor
+        with supervisor._lock:
+            plane=supervisor._plane
+            try:
+                migrations=frontend._port_web_migrations(plane)
+                if not migrations:
+                    return None
+                sid=next(iter(migrations))
+                request=frontend._port_web_cutover(plane,sid)
+                if request is None or request["state"]!="REQUESTED":
+                    return None
+                stage=self._web_stage
+                scheduler=supervisor._ingress
+                if (self.blocked or stage is None or scheduler is None
+                        or stage["peer"] is not scheduler.peer or scheduler.direct
+                        or getattr(self,"_web_successor",None) is not None
+                        or getattr(self,"_web_predecessor",None) is not None
+                        or getattr(self,"_retained_web_stages",[])
+                        or getattr(supervisor,"_draining_ingress",None) is not None):
+                    return "NOT_QUALIFIED"
+                review=frontend.review_port_web_cutover(plane,sid)
+                if review!=request["review"]:
+                    return "STALE_REQUEST"
+                lid=review["lease_id"]
+                lane=supervisor._lanes.get(lid)
+                if (lane is None or not supervisor._authority_current(lane)
+                        or not scheduler.current() or not scheduler.lease_admission_current(lid)):
+                    return "NOT_QUALIFIED"
+                # Recheck actual installed routes, workers and scheduler before
+                # entering the registry/SQLite transaction.
+                self.recheck_web_ingress()
+                record=tls._read_private_relay_frontend_journal(self.generation.base)
+                receipt=self.generation.verified_generation
+                if (record is None or receipt is None
+                        or record["candidate_sha256"]!=review["frontend_sha256"]
+                        or record["resource_record"]["digest"]!=review["resource_digest"]
+                        or stage["resources"].record_digest!=review["resource_digest"]
+                        or record["current_reviews"]!=self.reviews
+                        or self.generation.verified_web_review!=record["current_web_review"]):
+                    return "NOT_QUALIFIED"
+                expected=tls._expected_relay_generation(record["candidate"],self.reviews,record["current_web_review"])
+                def current():
+                    return (not self.blocked and self._web_stage is stage
+                            and supervisor._ingress is scheduler
+                            and scheduler.lease_admission_current(lid) and scheduler._thread.is_alive()
+                            and supervisor._lanes.get(lid) is lane
+                            and not lane["stopping"].is_set() and not lane["fence"].retired
+                            and lane["process"].poll() is None
+                            and lane["lease"]["scope"]["digest"]==review["scope_digest"]
+                            and lane["lease"]["runtime_claim"]["claim_id"]==review["claim_id"]
+                            and self.generation.verified_generation==receipt
+                            and not self.generation.reload_pending
+                            and frozenset(self.generation._admission_workers())==receipt[1]
+                            and self.generation._source_boundary_current(receipt[1],expected)
+                            and self.generation.path.read_bytes()==record["candidate"]
+                            and tls._read_private_relay_frontend_journal(self.generation.base)==record)
+                fenced=frontend.fence_reviewed_port_web_cutover(plane,supervisor._allocator,request,
+                    native_current=current)
+                return fenced["state"]
+            except (ValueError,OSError,KeyError,TypeError,tls.McpTlsError):
+                return "NOT_QUALIFIED"
 
     def recheck_web_ingress(self):
         """Recheck authority without accepting on scheduler-owned listeners."""

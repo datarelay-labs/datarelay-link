@@ -822,7 +822,7 @@ def find(tokens, role=None, include_aliases=False):
                                  "publication": ["fqdn","port"], "application": ["http","https"],
                                  "public-scheme": ["http","https"], "tls": ["server","passthrough"],
                                  "origin-host":None,"origin-tls-name":None,"origin-trust":None,
-                                 "migration":["prepare","cancel"],"migration-review":None,
+                                 "migration":["prepare","cancel","cutover","cancel-cutover"],"migration-review":None,
                                  "enabled": False, "disabled": False}
                     if setting else {}, destructive=True, risk="outage" if setting else "irreversible",
                     confirmation="none" if setting else "y_n",
@@ -1514,7 +1514,7 @@ def domain_help(topic, role):
             "  show managed-services\n"
             "  show managed-host <HOST>\n"
             "  show managed-host <HOST> remote-services\n"
-                "  show managed-host <HOST> remote-services migration <NAME> [FQDN|auto]\n"
+                "  show managed-host <HOST> remote-services migration <NAME> [FQDN|auto|prepared|cutover-review|cutover-status]\n"
             "  set managed-host <HOST> remote-service <NAME>\n"
             "  unset managed-host <HOST> remote-service <NAME>\n"
             "  show managed-host <HOST> agent\n"
@@ -1607,7 +1607,7 @@ def domain_help(topic, role):
                 "On the Server:\n"
                 "  show managed-services\n"
                 "  show managed-host <HOST> remote-services\n"
-                "  show managed-host <HOST> remote-services migration <NAME> [FQDN|auto]\n"
+                "  show managed-host <HOST> remote-services migration <NAME> [FQDN|auto|prepared|cutover-review|cutover-status]\n"
                 "  set managed-host <HOST> remote-service <NAME>\n"
                 "  unset managed-host <HOST> remote-service <NAME>\n"
                 "  set managed-host <HOST> remote-service <NAME> service <SERVICE> enabled|disabled\n"

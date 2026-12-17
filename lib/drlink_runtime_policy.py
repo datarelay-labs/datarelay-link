@@ -462,6 +462,16 @@ def authorize_remote(
     result["public_port"] = mapped.get("public_port")
     result["client_label"] = mapped.get("client_label") or None
 
+    if not public_web_admitted:
+        try:
+            from frp_frontend import port_web_legacy_fenced
+            if port_web_legacy_fenced(plane,mapped["published_id"]):
+                result["reason"]="PORT_MIGRATION_LEGACY_FENCED"
+                return result
+        except (ValueError,TypeError,KeyError):
+            result["reason"]=REASON_AUTHORIZATION_ERROR
+            return result
+
     if not mapped.get("enabled", True) and not public_web_admitted:
         result["reason"] = REASON_SERVICE_DISABLED
         return result

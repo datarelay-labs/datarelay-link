@@ -2197,7 +2197,7 @@ class HsiServiceHostnames(unittest.TestCase):
             for lid in list(supervisor._lanes):
                 supervisor.stop(lid)
 
-    def test_verified_public_web_lease_uses_existing_remote_policy(self,migration=False):
+    def test_verified_public_web_lease_uses_existing_remote_policy(self,migration=False,cutover=False):
         import frp_mgmt_auth as mgmt
         import drlink_mgmt_sync as sync
         import drlink_runtime_policy as policy
@@ -2365,6 +2365,122 @@ class HsiServiceHostnames(unittest.TestCase):
                 self.assertEqual(decide(proof=claimed)["decision"],"DENY")
                 state["clients"][OWNER_A]["services"]["rs-portal"]["local_port"]-=1
                 registry.write_bytes(snapshot)
+                if cutover:
+                    import hashlib,runpy,threading,time
+                    f=frp_frontend;tls=drlink_mcp_tls
+                    sid=publication["id"]
+                    route=plan["routes"][0]
+                    config_path=Path(self.tmp,"etc/drlink/frontend.conf")
+                    config_path.write_bytes(b"fixture exact active frontend")
+                    sha=hashlib.sha256(config_path.read_bytes()).hexdigest()
+                    resource={"transaction_id":"fixture","digest":"a"*64,"boot_id":tls._native_boot_id()}
+                    web={"schema_version":1,"plan_digest":plan["digest"],"server_epoch":plan["server_epoch"],
+                         "http_port":80,"ipv6":False,"public_http":True,
+                         "routes":[{"publication_id":sid,"lease_id":claimed["lease_id"],
+                             "relay_port":binding["relay_port"],**{k:route.get(k) for k in (
+                                 "hostname","owner_id","proxy_name","generation","selector_digest","public_scheme",
+                                 "application","tls_mode","certificate","origin_tls_name","origin_trust_sha256")}}]}
+                    journal={"schema_version":3,"resource_phase":"ACTIVE","resource_record":resource,
+                             "candidate":config_path.read_bytes(),"candidate_sha256":sha,
+                             "current_reviews":[control],"current_web_review":web}
+                    plugin=runpy.run_path(str(ROOT/"server/frp-access-plugin.py"))
+                    owner=object.__new__(plugin["SharedRelayFrontendOwner"])
+                    supervisor=mock.Mock(_plane=self.plane,_allocator=allocator,_lock=threading.RLock())
+                    supervisor._draining_ingress=None
+                    scheduler=mock.Mock(direct={})
+                    scheduler.current.return_value=True
+                    scheduler.lease_admission_current.return_value=True
+                    scheduler._thread.is_alive.return_value=True
+                    supervisor._ingress=scheduler
+                    process=mock.Mock();process.poll.return_value=None
+                    lane={"lease":claimed,"process":process,"stopping":threading.Event(),"fence":mock.Mock(retired=False)}
+                    supervisor._lanes={claimed["lease_id"]:lane}
+                    supervisor._authority_current.side_effect=lambda item:f.web_relay_lease_current(self.plane,allocator,item["lease"])
+                    owner.supervisor=supervisor;owner.blocked=False;owner.reviews=[control]
+                    owner._web_stage={"peer":scheduler.peer,"resources":mock.Mock(record_digest=resource["digest"])}
+                    owner._web_successor=None;owner._web_predecessor=None;owner._retained_web_stages=[]
+                    workers=frozenset({(123,"1")})
+                    owner.generation=mock.Mock(base=Path(self.tmp),path=config_path,
+                        verified_generation=(sha,workers),verified_web_review=web,reload_pending=False)
+                    owner.generation._admission_workers.return_value=workers
+                    owner.generation._source_boundary_current.return_value=True
+                    owner.recheck_web_ingress=mock.Mock(return_value={"state":"VERIFIED"})
+                    def legacy():
+                        with mock.patch.object(policy,"generation_status",return_value={
+                                "healthy":True,"generation":rev,"revision":rev,"mismatch":False}):
+                            return policy.authorize_remote(self.plane,proxy_name=proxy,source_ip="198.51.100.9")
+                    with mock.patch.object(tls,"_read_private_relay_frontend_journal",return_value=journal), \
+                            mock.patch.object(tls,"_read_web_resource_inventory",return_value={"fixture":resource}):
+                        cut=f.review_port_web_cutover(self.plane,sid)
+                        self.assertEqual(cut["lease_id"],claimed["lease_id"])
+                        with contextlib.redirect_stdout(io.StringIO()) as output:
+                            self.assertEqual(dispatch(["show","managed-host",OWNER_A,"remote-services","migration","portal","cutover-review"],plane=self.plane),0)
+                        self.assertEqual(json.loads(output.getvalue()),cut)
+                        config_path.write_bytes(b"changed fixture frontend")
+                        with self.assertRaisesRegex(ValueError,"active native Web generation"):
+                            f.request_port_web_cutover(self.plane,sid,cut["digest"])
+                        config_path.write_bytes(journal["candidate"])
+                        with self.assertRaisesRegex(ValueError,"review changed"):
+                            f.request_port_web_cutover(self.plane,sid,"0"*64)
+                        cmd=["set","managed-host",OWNER_A,"remote-service","portal","migration","cutover","migration-review",cut["digest"]]
+                        self.assertEqual(grammar.match(cmd,"server")["action"],"control_plane")
+                        with mock.patch("sys.stdin",io.StringIO("n\n")),contextlib.redirect_stdout(io.StringIO()):
+                            self.assertEqual(dispatch(cmd,plane=self.plane),1)
+                        self.assertIsNone(f._port_web_cutover(self.plane,sid))
+                        with mock.patch("sys.stdin",io.StringIO("y\n")),contextlib.redirect_stdout(io.StringIO()):
+                            self.assertEqual(dispatch(cmd,plane=self.plane),0)
+                        request=f._port_web_cutover(self.plane,sid)
+                        self.assertEqual(request["state"],"REQUESTED")
+                        self.assertEqual(legacy()["decision"],"ALLOW")
+                        with self.assertRaisesRegex(ValueError,"native authority"):
+                            f.fence_reviewed_port_web_cutover(self.plane,allocator,request,native_current=lambda:False)
+                        with mock.patch("time.time",return_value=request["expires_at"]):
+                            self.assertEqual(owner.reconcile_port_web_cutover(),"NOT_QUALIFIED")
+                        self.assertEqual(f._port_web_cutover(self.plane,sid),request)
+                        f.cancel_requested_port_web_cutover(self.plane,sid,request["digest"])
+                        self.assertEqual(legacy()["decision"],"ALLOW")
+                        request=f.request_port_web_cutover(self.plane,sid,cut["digest"])
+                        scheduler.lease_admission_current.return_value=False
+                        self.assertEqual(owner.reconcile_port_web_cutover(),"NOT_QUALIFIED")
+                        self.assertEqual(legacy()["decision"],"ALLOW")
+                        scheduler.lease_admission_current.return_value=True
+                        owner.generation._source_boundary_current.return_value=False
+                        self.assertEqual(owner.reconcile_port_web_cutover(),"NOT_QUALIFIED")
+                        owner.generation._source_boundary_current.return_value=True
+                        self.assertEqual(owner.reconcile_port_web_cutover(),"LEGACY_FENCED")
+                        fenced=f._port_web_cutover(self.plane,sid)
+                        self.assertEqual(fenced["state"],"LEGACY_FENCED")
+                        with contextlib.redirect_stdout(io.StringIO()) as output:
+                            self.assertEqual(dispatch(["show","managed-host",OWNER_A,"remote-services","migration","portal","cutover-status"],plane=self.plane),0)
+                        self.assertEqual(json.loads(output.getvalue()),fenced)
+                        reopened=ControlPlane(self.tmp,read_only=True)
+                        try:
+                            self.assertTrue(f.port_web_legacy_fenced(reopened,sid))
+                        finally:
+                            reopened.close()
+                        aliases=[k for k,v in policy.build_proxy_map(self.plane).items() if v["published_id"]==sid]
+                        self.assertGreaterEqual(len(aliases),2)
+                        with mock.patch.object(policy,"generation_status",return_value={
+                                "healthy":True,"generation":rev,"revision":rev,"mismatch":False}):
+                            for alias in aliases:
+                                self.assertEqual(policy.authorize_remote(self.plane,proxy_name=alias,source_ip="198.51.100.9")["reason"],
+                                    "PORT_MIGRATION_LEGACY_FENCED")
+                        self.assertEqual(legacy()["reason"],"PORT_MIGRATION_LEGACY_FENCED")
+                        self.assertEqual(decide(proof=claimed)["decision"],"ALLOW")
+                        self.assertEqual(decide(source="203.0.113.9",proof=claimed)["decision"],"DENY")
+                        self.assertEqual(f.plan_pending_web_ingress(self.plane),plan)
+                        with self.assertRaisesRegex(ValueError,"unexecuted"):
+                            f.cancel_requested_port_web_cutover(self.plane,sid,fenced["digest"])
+                        with mock.patch("time.time",return_value=fenced["expires_at"]+1):
+                            self.assertEqual(legacy()["reason"],"PORT_MIGRATION_LEGACY_FENCED")
+                        self.plane.operate("fixture-retire","Retire exact test lease",
+                            lambda:f._web_relay_store_lease(self.plane,{**claimed,"phase":"RETIRING"}))
+                        self.assertEqual(decide(proof=claimed)["decision"],"DENY")
+                        self.assertEqual(legacy()["reason"],"PORT_MIGRATION_LEGACY_FENCED")
+                        self.assertEqual(registry.read_bytes(),snapshot)
+                        self.assertEqual(dict(self.plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone()),row_before)
+                        self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM port_reservations WHERE released=0 AND service_id=?",(sid,)).fetchone()[0],1)
+                        return
             self.plane.operate("fixture-retire","Retire exact test lease",
                 lambda:frp_frontend._web_relay_store_lease(self.plane,{**claimed,"phase":"RETIRING"}))
             self.assertEqual(decide(proof=claimed)["decision"],"DENY")
@@ -2393,6 +2509,9 @@ class HsiServiceHostnames(unittest.TestCase):
 
     def test_parallel_port_web_preparation_uses_exact_native_lease_and_preserves_legacy(self):
         self.test_verified_public_web_lease_uses_existing_remote_policy(migration=True)
+
+    def test_port_web_cutover_fences_only_after_native_owner_confirmation(self):
+        self.test_verified_public_web_lease_uses_existing_remote_policy(migration=True,cutover=True)
 
     def test_managed_relay_discovery_hint_is_owner_and_selection_scoped(self):
         import drlink_mgmt_sync as mgmt

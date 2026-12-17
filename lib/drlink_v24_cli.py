@@ -867,8 +867,21 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             )
         if len(rest) in (5,6) and rest[2:4]==["remote-services","migration"]:
             import json
-            from frp_frontend import review_port_web_migration,_port_web_migrations
+            from frp_frontend import review_port_web_migration,_port_web_migrations,review_port_web_cutover,_port_web_cutover
             owner=plane.require_client(rest[1])["id"]
+            if len(rest)==6 and rest[5] in ("cutover-review","cutover-status"):
+                record=next((m for m in _port_web_migrations(plane).values()
+                    if m["review"]["owner_id"]==owner and m["review"]["source"]["name"].casefold()==rest[4].casefold()),None)
+                if record is None:
+                    raise ControlPlaneError("Port migration preparation unavailable")
+                sid=record["review"]["source"]["id"]
+                try:
+                    result=(review_port_web_cutover(plane,sid) if rest[5]=="cutover-review"
+                            else _port_web_cutover(plane,sid) or {"state":"NOT_REQUESTED"})
+                except (ValueError,OSError) as exc:
+                    raise ControlPlaneError(str(exc)) from exc
+                sys.stdout.write(json.dumps(result,indent=2)+"\n")
+                return 0
             if len(rest)==6 and rest[5]=="prepared":
                 record=next((m for m in _port_web_migrations(plane).values()
                     if m["review"]["owner_id"]==owner and m["review"]["source"]["name"].casefold()==rest[4].casefold()),None)
@@ -1605,15 +1618,16 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             import json,re
             from drlink_control_cli import _confirm_from_stdin
             from frp_frontend import (review_port_web_migration,prepare_port_web_migration,
-                cancel_prepared_port_web_migration,_port_web_migrations)
+                cancel_prepared_port_web_migration,_port_web_migrations,request_port_web_cutover,
+                cancel_requested_port_web_cutover)
             from frp_hostname import WEB_ORIGIN_CLI_FIELDS
             owner=plane.require_client(host)["id"]
             fields=v24.parse_kv_tokens(rest[4:],allowed={"migration","migration-review","hostname",
                 "origin-host","origin-tls-name","origin-trust"},resource="Port migration",
-                allowed_hint="migration prepare|cancel migration-review <DIGEST> [hostname FQDN|auto] [origin-host ... origin-tls-name ... origin-trust ...]")
+                allowed_hint="migration prepare|cancel|cutover|cancel-cutover migration-review <DIGEST> [hostname FQDN|auto] [origin-host ... origin-tls-name ... origin-trust ...]")
             operation=fields.get("migration");digest=fields.get("migration-review")
-            if operation not in ("prepare","cancel") or not isinstance(digest,str) or not re.fullmatch(r"[0-9a-f]{64}",digest):
-                raise ControlPlaneError("Migration requires prepare|cancel and exact migration-review digest")
+            if operation not in ("prepare","cancel","cutover","cancel-cutover") or not isinstance(digest,str) or not re.fullmatch(r"[0-9a-f]{64}",digest):
+                raise ControlPlaneError("Migration requires prepare|cancel|cutover|cancel-cutover and exact migration-review digest")
             try:
                 if operation=="prepare":
                     review=review_port_web_migration(plane,owner,name,hostname=fields.get("hostname","auto"))
@@ -1624,6 +1638,19 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                     if not _confirm_from_stdin("Prepare exact parallel FQDN while retaining the original Port? No cutover. [y/N]:"):
                         return 1
                     result=prepare_port_web_migration(plane,review,origin_fields=origin)
+                elif operation in ("cutover","cancel-cutover"):
+                    if set(fields)!={"migration","migration-review"}:
+                        raise ControlPlaneError("Cutover requires only the exact review or request digest")
+                    record=next((m for m in _port_web_migrations(plane).values()
+                        if m["review"]["owner_id"]==owner and m["review"]["source"]["name"].casefold()==name.casefold()),None)
+                    if record is None:
+                        raise ControlPlaneError("Port migration preparation unavailable")
+                    sid=record["review"]["source"]["id"]
+                    if not _confirm_from_stdin("Confirm reviewed legacy admission fence request? [y/N]:" if operation=="cutover"
+                            else "Cancel unexecuted cutover request? [y/N]:"):
+                        return 1
+                    result=(request_port_web_cutover(plane,sid,digest) if operation=="cutover"
+                            else cancel_requested_port_web_cutover(plane,sid,digest))
                 else:
                     if set(fields)!={"migration","migration-review"}:
                         raise ControlPlaneError("Cancel requires only the exact preparation digest")

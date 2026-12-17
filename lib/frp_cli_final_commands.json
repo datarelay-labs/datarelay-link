@@ -3467,7 +3467,9 @@
       "set managed-host ubuntu-prod remote-service https",
       "set managed-host ubuntu-prod remote-service portal service https publication fqdn enabled",
       "set managed-host <HOST> remote-service <NAME> migration prepare migration-review <DIGEST>",
-      "set managed-host <HOST> remote-service <NAME> migration cancel migration-review <PREPARATION-DIGEST>"
+      "set managed-host <HOST> remote-service <NAME> migration cancel migration-review <PREPARATION-DIGEST>",
+      "set managed-host <HOST> remote-service <NAME> migration cutover migration-review <CUTOVER-REVIEW-DIGEST>",
+      "set managed-host <HOST> remote-service <NAME> migration cancel-cutover migration-review <REQUEST-DIGEST>"
     ],
     "args": [
       {
@@ -3559,6 +3561,8 @@
       "show managed-host <HOST> remote-services",
       "show managed-host <HOST> remote-services migration <NAME> [FQDN|auto]",
       "show managed-host <HOST> remote-services migration <NAME> prepared",
+      "show managed-host <HOST> remote-services migration <NAME> cutover-review",
+      "show managed-host <HOST> remote-services migration <NAME> cutover-status",
       "show managed-host <HOST> agent",
       "show managed-host <HOST> addresses"
     ],
