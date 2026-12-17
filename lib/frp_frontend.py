@@ -6801,10 +6801,26 @@ def _rollback_candidate_registration_event(stream,record):
     return matches[0]
 
 
-def _main_frps_candidate_listener(identity,port,*,expected_uid=0):
-    """Read exact native listener inode ownership without connecting to it."""
+def _main_frps_candidate_listener(identity,port,*,expected_bind,expected_uid=0):
+    """Read exact native listener ownership and selected bind without connecting.
+
+    "*" means a wildcard socket in the actual observed address family,
+    not proof of dual-stack or external reachability. Linux procfs encodes
+    each address word in host byte order.
+    """
     if type(port) is not int or not 1<=port<=65535 or not identity.current():
         raise ValueError("rollback native listener identity unavailable")
+    if not isinstance(expected_bind,str):
+        raise ValueError("invalid selected rollback native bind address")
+    expected=None if expected_bind=="*" else ipaddress.ip_address(expected_bind)
+    def bind_matches(listener):
+        raw=listener["address"]
+        width=8 if listener["family"]=="tcp" else 32
+        if not re.fullmatch(r"[0-9A-Fa-f]{%d}"%width,raw):
+            raise ValueError("invalid rollback native bind address")
+        address=ipaddress.ip_address(b"".join(
+            int(raw[i:i+8],16).to_bytes(4,sys.byteorder) for i in range(0,width,8)))
+        return address.is_unspecified if expected is None else address==expected
     def snapshot():
         found=[]
         for table in ("/proc/net/tcp","/proc/net/tcp6","/proc/net/udp","/proc/net/udp6"):
@@ -6826,6 +6842,8 @@ def _main_frps_candidate_listener(identity,port,*,expected_uid=0):
             raise ValueError("rollback candidate listener not uniquely observed")
         return found[0]
     before=snapshot()
+    if not bind_matches(before):
+        raise ValueError("rollback candidate listener bind address changed")
     target="socket:[%d]"%before["inode"]
     with os.scandir("/proc/%d/fd"%identity.pid) as entries:
         if not any(readlink_if_present(entry.path)==target for entry in entries):
@@ -6894,7 +6912,11 @@ def observe_port_rollback_candidate_registration(plane,sid,grant_digest,*,adopti
                         raise ValueError("rollback candidate native permit cohort changed")
                     stream.seek(offset)
                     event=_rollback_candidate_registration_event(stream,record)
-                    listener=_main_frps_candidate_listener(identity,intent["candidate_port"])
+                    # The installed public Port candidate uses the canonical
+                    # wildcard proxy listener. A loopback-only or wrong-address
+                    # socket owned by the same FRPS is not the public endpoint.
+                    listener=_main_frps_candidate_listener(identity,intent["candidate_port"],
+                        expected_bind="*")
                     if (not identity.current() or _main_frps_journal_identity(stream)!=journal
                             or header["config"]!=_main_frps_config_identity()
                             or header["binary"]["file"]!=_main_frps_binary_identity()["file"]

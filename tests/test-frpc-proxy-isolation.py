@@ -203,9 +203,13 @@ class Isolation(unittest.TestCase):
         self.assertEqual(event["port"],remote)
         self.assertEqual(child.observation()["run_id"],event["run_id"])
         start=process_start(server.pid)
-        identity=SimpleNamespace(pid=server.pid,current=lambda:server.poll() is None and process_start(server.pid)==start)
-        listener=_main_frps_candidate_listener(identity,remote,expected_uid=os.getuid())
+        original_server=server
+        identity=SimpleNamespace(pid=original_server.pid,current=lambda:
+            original_server.poll() is None and process_start(original_server.pid)==start)
+        listener=_main_frps_candidate_listener(identity,remote,expected_uid=os.getuid(),expected_bind="127.0.0.1")
         self.assertGreater(listener["inode"],0)
+        with self.assertRaisesRegex(ValueError,"bind address"):
+            _main_frps_candidate_listener(identity,remote,expected_uid=os.getuid(),expected_bind="*")
         # Keep the actual pinned FRPC/FRPS pair running; exercise an adopted
         # deadline using the same PID, RunID, listener inode and native session.
         from unittest import mock
@@ -221,7 +225,7 @@ class Isolation(unittest.TestCase):
             self.assertTrue(child.current())
             self.assertEqual(child.observation()["pid"],obs["pid"])
             self.assertEqual(child.observation()["run_id"],event["run_id"])
-            self.assertEqual(_main_frps_candidate_listener(identity,remote,expected_uid=os.getuid()),listener)
+            self.assertEqual(_main_frps_candidate_listener(identity,remote,expected_uid=os.getuid(),expected_bind="127.0.0.1"),listener)
             self.assertEqual(len([r for r,_ in events if r["op"]=="NewProxy"]),1)
         self.s._stop_rollback_child()
         deadline=time.monotonic()+5
@@ -229,7 +233,70 @@ class Isolation(unittest.TestCase):
             time.sleep(.05)
         self.assertTrue(any(r["op"]=="CloseProxy" for r,_ in events))
         with self.assertRaises(ValueError):
-            _main_frps_candidate_listener(identity,remote,expected_uid=os.getuid())
+            _main_frps_candidate_listener(identity,remote,expected_uid=os.getuid(),expected_bind="127.0.0.1")
+
+        # Restart the stock native server itself, retaining the numeric Port
+        # but never the old child, RunID, or registration attempt. This is
+        # isolated transport evidence, not the installed restart dispatcher.
+        prior_event=event
+        prior_identity=identity
+        prior_pid=server.pid
+        close_server()
+        self.assertIsNotNone(server.poll())
+        server=subprocess.Popen([str(self.root/"frps"),"-c",str(cfg)],
+            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        deadline=time.monotonic()+5
+        while time.monotonic()<deadline:
+            try:
+                with socket.create_connection(("127.0.0.1",control),timeout=.1):
+                    break
+            except OSError:
+                time.sleep(.05)
+        self.assertIsNone(server.poll())
+        fresh_launch={**launch,"grant_digest":"f"*64,"stage_digest":"d"*64,
+            "invocation":"e"*32,"expires_at":time.time()+20}
+        fresh_wire=wire.replace("fixture-stage","fresh-fixture-stage").replace(
+            "fixture-proof","fresh-fixture-proof")
+        fresh_child=OneShotRollbackChild(fresh_launch,
+            {"proxy_name":candidate_name,"wire":fresh_wire},self.s.directory,str(self.root/"frpc"))
+        self.s._rollback_child=fresh_child
+        self.s.selector.register(fresh_child.child.process.stdout,selectors.EVENT_READ,fresh_child)
+        deadline=time.monotonic()+8
+        while time.monotonic()<deadline and fresh_child.current() and not fresh_child.child.ready:
+            for key,_ in self.s.selector.select(.1):
+                if key.data is fresh_child:
+                    data=os.read(key.fileobj.fileno(),65536)
+                    if data:
+                        fresh_child.consume(data)
+                    else:
+                        fresh_child.failed=True
+        self.assertTrue(fresh_child.current())
+        self.assertTrue(fresh_child.observation()["local_ready"])
+        permits=[(request,rid) for request,rid in events if request["op"]=="NewProxy"]
+        self.assertEqual(len(permits),2)
+        request,rid=permits[-1]
+        self.assertEqual(request["content"]["user"]["metas"],
+            {"drlinkRollbackStage":"fresh-fixture-stage",
+             "drlinkRollbackExecution":"fresh-fixture-proof"})
+        fresh_event=_main_frps_registration_event("NewProxy",request["content"],rid)
+        self.assertEqual((fresh_event["name"],fresh_event["port"]),(candidate_name,remote))
+        self.assertEqual(fresh_event["run_id"],fresh_child.observation()["run_id"])
+        self.assertNotEqual(fresh_event["run_id"],prior_event["run_id"])
+        self.assertNotEqual(server.pid,prior_pid)
+        fresh_start=process_start(server.pid)
+        fresh_identity=SimpleNamespace(pid=server.pid,current=lambda:
+            server.poll() is None and process_start(server.pid)==fresh_start)
+        # Do not allow the old process observation to vouch for the new
+        # endpoint. The retained numeric Port alone proves no continuity.
+        with self.assertRaises((ValueError,OSError)):
+            _main_frps_candidate_listener(prior_identity,remote,
+                expected_uid=os.getuid(),expected_bind="127.0.0.1")
+        self.assertGreater(_main_frps_candidate_listener(fresh_identity,remote,
+            expected_uid=os.getuid(),expected_bind="127.0.0.1")["inode"],0)
+        with self.assertRaisesRegex(ValueError,"bind address"):
+            _main_frps_candidate_listener(fresh_identity,remote,
+                expected_uid=os.getuid(),expected_bind="*")
+        self.s._stop_rollback_child()
 
     def test_detached_rollback_child_stops_at_monotonic_deadline(self):
         from drlink_frpc_supervisor import OneShotRollbackChild

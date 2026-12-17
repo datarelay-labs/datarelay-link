@@ -2278,14 +2278,72 @@ class HsiServiceHostnames(unittest.TestCase):
             listener.listen(1)
             port=listener.getsockname()[1]
             identity=SimpleNamespace(pid=os.getpid(),current=lambda:True)
-            proof=f._main_frps_candidate_listener(identity,port,expected_uid=os.getuid())
+            proof=f._main_frps_candidate_listener(identity,port,expected_uid=os.getuid(),expected_bind="127.0.0.1")
             self.assertEqual(proof["family"],"tcp")
             self.assertGreater(proof["inode"],0)
             foreign=SimpleNamespace(pid=os.getppid(),current=lambda:True)
             with self.assertRaises((ValueError,OSError)):
-                f._main_frps_candidate_listener(foreign,port,expected_uid=os.getuid())
+                f._main_frps_candidate_listener(foreign,port,expected_uid=os.getuid(),expected_bind="127.0.0.1")
         with self.assertRaisesRegex(ValueError,"not uniquely observed"):
-            f._main_frps_candidate_listener(identity,port,expected_uid=os.getuid())
+            f._main_frps_candidate_listener(identity,port,expected_uid=os.getuid(),expected_bind="127.0.0.1")
+
+    def test_rollback_native_listener_requires_selected_bind_address(self):
+        import socket
+        from types import SimpleNamespace
+        f=frp_frontend
+        identity=SimpleNamespace(pid=os.getpid(),current=lambda:True)
+        with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as listener:
+            listener.bind(("127.0.0.1",0));listener.listen(1)
+            port=listener.getsockname()[1]
+            proof=f._main_frps_candidate_listener(identity,port,expected_uid=os.getuid(),
+                expected_bind="127.0.0.1")
+            self.assertEqual(proof["family"],"tcp")
+            with self.assertRaisesRegex(ValueError,"bind address"):
+                f._main_frps_candidate_listener(identity,port,expected_uid=os.getuid(),
+                    expected_bind="*")
+        with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as listener:
+            listener.bind(("0.0.0.0",0));listener.listen(1)
+            port=listener.getsockname()[1]
+            self.assertEqual(f._main_frps_candidate_listener(identity,port,expected_uid=os.getuid(),
+                expected_bind="*")["address"],"00000000")
+            with self.assertRaisesRegex(ValueError,"bind address"):
+                f._main_frps_candidate_listener(identity,port,expected_uid=os.getuid(),
+                    expected_bind="127.0.0.1")
+
+    @unittest.skipUnless(sys.platform=="linux","native Linux listener proof")
+    def test_rollback_native_ipv6_listener_requires_selected_bind_address(self):
+        import socket
+        from types import SimpleNamespace
+        identity=SimpleNamespace(pid=os.getpid(),current=lambda:True)
+        try:
+            listener=socket.socket(socket.AF_INET6,socket.SOCK_STREAM)
+        except OSError as exc:
+            self.skipTest("IPv6 socket unavailable: "+str(exc))
+        with listener:
+            listener.setsockopt(socket.IPPROTO_IPV6,socket.IPV6_V6ONLY,1)
+            try:
+                listener.bind(("::1",0))
+            except OSError as exc:
+                self.skipTest("IPv6 loopback unavailable: "+str(exc))
+            listener.listen(1)
+            port=listener.getsockname()[1]
+            proof=frp_frontend._main_frps_candidate_listener(identity,port,
+                expected_bind="::1",expected_uid=os.getuid())
+            self.assertEqual(proof["family"],"tcp6")
+            with self.assertRaisesRegex(ValueError,"bind address"):
+                frp_frontend._main_frps_candidate_listener(identity,port,
+                    expected_bind="*",expected_uid=os.getuid())
+        with socket.socket(socket.AF_INET6,socket.SOCK_STREAM) as listener:
+            listener.setsockopt(socket.IPPROTO_IPV6,socket.IPV6_V6ONLY,1)
+            listener.bind(("::",0));listener.listen(1)
+            port=listener.getsockname()[1]
+            proof=frp_frontend._main_frps_candidate_listener(identity,port,
+                expected_bind="*",expected_uid=os.getuid())
+            self.assertEqual(proof["family"],"tcp6")
+            self.assertEqual(proof["address"],"0"*32)
+            with self.assertRaisesRegex(ValueError,"bind address"):
+                frp_frontend._main_frps_candidate_listener(identity,port,
+                    expected_bind="0.0.0.0",expected_uid=os.getuid())
 
     def test_rollback_frontend_cohort_preserves_unrelated_routes_and_wire_ports(self):
         import time
