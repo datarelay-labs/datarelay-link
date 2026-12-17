@@ -1114,7 +1114,8 @@ def _request_json(
                                         or (path=="/v1/agent-lifecycle" and (
                                             any(k in data for k in ("port_web_retirement_intent","port_web_retirement_ack",
                                                 "port_web_retirement_execute","port_web_retirement_result",
-                                                "port_web_release_receipts"))))
+                                                "port_web_release_receipts","port_web_rollback_intent",
+                                                "port_web_rollback_ack"))))
                                         else {}))
     except MgmtSyncError as exc:
         if relay_write:
@@ -1816,7 +1817,7 @@ def report_remote_service_status_on_server(
 def report_agent_lifecycle_on_server(
     *, root: Optional[str] = None, state: str = "connected",
     remote_service_results: Optional[list] = None, port_retirement_ack: Optional[dict] = None,
-    port_retirement_result: Optional[dict] = None
+    port_retirement_result: Optional[dict] = None, port_rollback_ack: Optional[dict] = None
 ) -> dict:
     """Report signed Agent presence independently from AI job polling."""
     base = resolve_mgmt_base_url(root)
@@ -1837,6 +1838,7 @@ def report_agent_lifecycle_on_server(
     release_intents=[]
     if retirement_capable:
         body["port_web_retirement_v1"]=True
+        body["port_web_rollback_observation_v1"]=True
         from frp_frontend import requested_agent_port_releases
         release_intents=requested_agent_port_releases(root)
         if release_intents:
@@ -1854,10 +1856,29 @@ def report_agent_lifecycle_on_server(
         if not retirement_capable:
             raise MgmtSyncError("Port retirement result requires authenticated HTTPS lifecycle")
         body["port_web_retirement_result"]=port_retirement_result
+    if port_rollback_ack is not None:
+        if not retirement_capable:
+            raise MgmtSyncError("Port rollback observation requires authenticated HTTPS lifecycle")
+        body["port_web_rollback_ack"]=port_rollback_ack
     response = _request_json("POST", base + "/v1/agent-lifecycle", body, root=root)
     if any(k in response for k in ("port_web_retirement_intent","port_web_retirement_ack",
             "port_web_retirement_execute","port_web_retirement_result")) and not retirement_capable:
         raise MgmtSyncError("Unexpected Port retirement directive")
+    if any(k in response for k in ("port_web_rollback_intent","port_web_rollback_ack")):
+        from frp_frontend import _validate_port_rollback_intent,_validate_port_rollback_ack
+        try:
+            if (not retirement_capable or "epoch_v1" not in response.get("remote_service_negotiated",[])
+                    or not isinstance(response.get("server_epoch"),str)):
+                raise ValueError("rollback requires negotiated authenticated epoch")
+            intent=_validate_port_rollback_intent(response.get("port_web_rollback_intent"))
+            if intent["server_epoch"]!=response["server_epoch"]:
+                raise ValueError("rollback intent epoch changed")
+            if "port_web_rollback_ack" in response:
+                _validate_port_rollback_ack(response["port_web_rollback_ack"],intent)
+            if port_rollback_ack is not None and response.get("port_web_rollback_ack")!=port_rollback_ack:
+                raise ValueError("rollback acknowledgement changed")
+        except (ValueError,TypeError,KeyError) as exc:
+            raise MgmtSyncError("Unexpected Port rollback observation") from exc
     if "port_web_release_receipts" in response:
         receipts=response["port_web_release_receipts"]
         if (not retirement_capable or not release_intents or not isinstance(receipts,list)
@@ -3839,6 +3860,20 @@ def server_report_agent_lifecycle(plane, auth: MgmtAuthContext, body: dict) -> d
                 body["port_web_release_intents"],rebind_epoch=rebind_epoch)
         except (ValueError,OSError,KeyError,TypeError) as exc:
             raise MgmtSyncError("Port release observation unavailable") from exc
+    rollback_capable=(state=="connected" and auth.client.get("mgmt_mac_key")
+        and body.get("port_web_rollback_observation_v1") is True and "epoch_v1" in negotiated)
+    if "port_web_rollback_ack" in body and (not rollback_capable or not isinstance(body["port_web_rollback_ack"],dict)):
+        raise MgmtAuthError("Port rollback observation requires enrolled capability")
+    if rollback_capable:
+        from frp_frontend import port_rollback_delivery,_PORT_WEB_ROLLBACK_PREFIX
+        try:
+            if ("port_web_rollback_ack" in body or plane.conn.execute("SELECT 1 FROM system_meta "
+                    "WHERE key GLOB ? LIMIT 1",(_PORT_WEB_ROLLBACK_PREFIX+"*",)).fetchone()):
+                result.update(port_rollback_delivery(plane,auth,result["server_epoch"],body.get("port_web_rollback_ack")))
+        except (ValueError,OSError,KeyError,TypeError,ControlPlaneError) as exc:
+            if "port_web_rollback_ack" in body:
+                raise MgmtSyncError("Port rollback observation not accepted") from exc
+            _LOG.debug("Port rollback observation withheld: %s",type(exc).__name__)
     if state=="connected" and auth.client.get("mgmt_mac_key"):
         from frp_frontend import _managed_relay_selected,_port_web_migrations
         from frp_server_config import load_config

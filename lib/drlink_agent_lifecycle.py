@@ -181,6 +181,22 @@ def _reconcile_once(root: Optional[str] = None) -> dict:
                     observed_epoch=(heartbeat or {}).get("server_epoch")))
             except (ValueError,OSError,ControlPlaneError,MgmtSyncError,LockTimeout):
                 logging.getLogger(__name__).warning("Port release adoption pending; local restrictions unchanged")
+        rollback=(heartbeat or {}).get("port_web_rollback_intent")
+        rollback_status=None
+        if rollback is not None:
+            from frp_frontend import store_agent_port_rollback_observation
+            from drlink_mgmt_sync import report_agent_lifecycle_on_server
+            try:
+                ack=store_agent_port_rollback_observation(plane,rollback,root=root,
+                    observed_epoch=heartbeat.get("server_epoch"))
+                if heartbeat.get("port_web_rollback_ack")!=ack:
+                    response=report_agent_lifecycle_on_server(root=root,state="connected",port_rollback_ack=ack)
+                    if response.get("port_web_rollback_ack")!=ack:
+                        raise ValueError("Port rollback observation unconfirmed")
+                rollback_status="OBSERVED_NOT_ACTIVE"
+            except (ValueError,OSError,ControlPlaneError,MgmtSyncError,LockTimeout):
+                rollback_status="OBSERVATION_PENDING"
+                logging.getLogger(__name__).warning("Port rollback observation pending; local restrictions unchanged")
         retirement=(heartbeat or {}).get("port_web_retirement_intent")
         retirement_status=None
         if retirement is not None:
@@ -228,6 +244,8 @@ def _reconcile_once(root: Optional[str] = None) -> dict:
                 result={**result,"port_web_release_adopted":released}
             if retirement_status is not None and isinstance(result,dict):
                 result={**result,"port_web_retirement_state":retirement_status}
+            if rollback_status is not None and isinstance(result,dict):
+                result={**result,"port_web_rollback_state":rollback_status}
             if ((heartbeat or {}).get("web_relay_review_v3") is True
                     and isinstance(result,dict)):
                 hint={**result,"web_relay_review_v3":True}

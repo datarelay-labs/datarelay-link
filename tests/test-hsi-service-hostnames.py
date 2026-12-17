@@ -2535,6 +2535,46 @@ class HsiServiceHostnames(unittest.TestCase):
                                 ("portal","this-host","web-origin",1,"HEALTHY",intent["port"],0,"fixture"))
                             ap.conn.commit()
                             prior=dict(ap.conn.execute("SELECT * FROM agent_remote_services WHERE name='portal'").fetchone())
+                            if not finalization_commit:
+                                # An unarmed local proxy cannot become executable
+                                # merely because an operator has reviewed rollback.
+                                caps={**body,"port_web_rollback_observation_v1":True,
+                                    "remote_service_capabilities":list(v24.MANAGED_REQUEST_CAPABILITIES)}
+                                with self.assertRaisesRegex(ValueError,"review changed"):
+                                    f.request_port_web_rollback(self.plane,OWNER_A,"portal","0"*64)
+                                request_rb=f.request_port_web_rollback(self.plane,OWNER_A,"portal",rollback["digest"])
+                                rb_intent=request_rb["intent"]
+                                self.assertEqual(rb_intent["next_generation"],rb_intent["generation"]+1)
+                                self.assertEqual(len(rb_intent["candidate_proxy_id"]),32)
+                                self.assertNotIn(rb_intent["candidate_proxy_name"],rollback["retired_names"])
+                                self.assertEqual(f.request_port_web_rollback(self.plane,OWNER_A,"portal",rollback["digest"]),request_rb)
+                                self.assertNotIn("port_web_rollback_intent",sync.server_report_agent_lifecycle(self.plane,auth,body))
+                                rb_reply=sync.server_report_agent_lifecycle(self.plane,auth,caps)
+                                self.assertEqual(rb_reply["port_web_rollback_intent"],rb_intent)
+                                with self.assertRaisesRegex(ValueError,"identity or epoch"):
+                                    f.store_agent_port_rollback_observation(ap,rb_intent,root=str(agent_root),observed_epoch="other")
+                                rb_ack=f.store_agent_port_rollback_observation(ap,rb_intent,root=str(agent_root),
+                                    observed_epoch=rb_intent["server_epoch"])
+                                self.assertEqual(rb_ack["local_state"],"PORT_NOT_ARMED")
+                                self.assertEqual(f.store_agent_port_rollback_observation(ap,rb_intent,root=str(agent_root),
+                                    observed_epoch=rb_intent["server_epoch"]),rb_ack)
+                                self.assertEqual(sync.server_report_agent_lifecycle(self.plane,auth,
+                                    {**caps,"port_web_rollback_ack":rb_ack})["port_web_rollback_ack"],rb_ack)
+                                native=mock.Mock(return_value=True)
+                                self.assertEqual(f.review_port_rollback_readiness(self.plane,sid,native_current=native)["state"],
+                                    "AGENT_RETIREMENT_PENDING")
+                                native.assert_not_called()
+                                with mock.patch.object(owner.generation,"base",Path("/")), \
+                                     mock.patch.object(supervisor,"_qualification_http_port",80), \
+                                     mock.patch("frp_server_config.load_config",return_value=cfg):
+                                    self.assertEqual(owner.reconcile_port_rollback_readiness()["state"],"AGENT_RETIREMENT_PENDING")
+                                with mock.patch("time.time",return_value=rb_intent["expires_at"]):
+                                    self.assertEqual(f.port_rollback_delivery(self.plane,auth,rb_intent["server_epoch"]),{})
+                                    with self.assertRaisesRegex(ValueError,"expired"):
+                                        f.review_port_rollback_readiness(self.plane,sid,native_current=native)
+                                self.assertEqual(f.cancel_port_web_rollback(self.plane,sid,rb_intent["digest"])["state"],"CANCELLED")
+                                self.assertTrue(f.port_web_legacy_fenced(self.plane,sid))
+                                self.assertEqual(dict(ap.conn.execute("SELECT * FROM agent_remote_services WHERE name='portal'").fetchone()),prior)
                             ack=f.store_agent_port_web_retirement_intent(ap,intent,root=str(agent_root))
                             self.assertEqual(ack["state"],"INTENT_STORED")
                             self.assertEqual(f.store_agent_port_web_retirement_intent(ap,intent,root=str(agent_root)),ack)
@@ -2631,6 +2671,17 @@ class HsiServiceHostnames(unittest.TestCase):
                             armed_rollback=f.review_port_web_rollback(self.plane,OWNER_A,"portal")
                             self.assertTrue(armed_rollback["agent_execution_retained"])
                             self.assertNotEqual(armed_rollback["digest"],rollback["digest"])
+                            if finalization_commit and not registry_release:
+                                rb=f.request_port_web_rollback(self.plane,OWNER_A,"portal",armed_rollback["digest"])
+                                ri=rb["intent"]
+                                self.assertEqual(ri["retirement_intent_digest"],intent["digest"])
+                                ra=f.store_agent_port_rollback_observation(ap,ri,root=str(agent_root),observed_epoch=ri["server_epoch"])
+                                self.assertEqual(ra["local_state"],"PORT_ARMED")
+                                self.assertEqual(f.port_rollback_delivery(self.plane,auth,ri["server_epoch"],ra)["port_web_rollback_ack"],ra)
+                                self.assertEqual(f.review_port_rollback_readiness(self.plane,sid,native_current=lambda _:True)["state"],
+                                    "PRIOR_GRANT_DRAIN_PENDING")
+                                self.assertEqual(f.cancel_port_web_rollback(self.plane,sid,ri["digest"])["state"],"CANCELLED")
+                                self.assertEqual(f.agent_port_web_executions(ap.conn)["portal"]["intent"],intent)
                             self.assertEqual(f.plan_pending_web_ingress(self.plane),plan)
                             self.assertEqual(decide(proof=claimed)["decision"],"ALLOW")
                             # Detached finalization review cannot rely on the
@@ -3173,6 +3224,73 @@ class HsiServiceHostnames(unittest.TestCase):
                                     guard=f.agent_port_web_executions(ap.conn)
                                     self.assertEqual(guard["portal"]["release"],handoff)
                                     self.assertEqual(f.requested_agent_port_releases(str(agent_root)),[])
+                                    # RELEASED: independently reallocated historical number
+                                    # is never taken back; propose only the reviewed candidate.
+                                    current_rb=f.review_port_web_rollback(self.plane,OWNER_A,"portal",
+                                        candidate_port=intent["port"]+1)
+                                    rb=f.request_port_web_rollback(self.plane,OWNER_A,"portal",current_rb["digest"],
+                                        candidate_port=intent["port"]+1)
+                                    ri=rb["intent"]
+                                    self.assertEqual(ri["release_digest"],released["digest"])
+                                    self.assertEqual(ri["server_epoch"],handoff["publication"]["server_epoch"])
+                                    self.assertEqual(f.review_port_web_rollback(self.plane,OWNER_A,"portal",
+                                        candidate_port=intent["port"]+1),current_rb)
+                                    with self.assertRaisesRegex(ValueError,"requires reviewed recovery"):
+                                        f.port_transition_restore_inventory(self.plane.conn)
+                                    self.assertEqual(f.review_port_rollback_readiness(self.plane,sid,native_current=lambda _:True)["state"],
+                                        "AGENT_OBSERVATION_PENDING")
+                                    ra=f.store_agent_port_rollback_observation(ap,ri,root=str(agent_root),observed_epoch=ri["server_epoch"])
+                                    self.assertEqual(ra["local_state"],"FQDN_ADOPTED")
+                                    actual_auth=sync.MgmtAuthContext(OWNER_A,real.load_registry()["clients"][OWNER_A],
+                                        "fixture",1,allocator=real)
+                                    caps={**body,"port_web_rollback_observation_v1":True,
+                                        "remote_service_capabilities":list(v24.MANAGED_REQUEST_CAPABILITIES)}
+                                    rb_response=sync.server_report_agent_lifecycle(self.plane,actual_auth,{**caps,"port_web_rollback_ack":ra})
+                                    self.assertEqual(rb_response["port_web_rollback_ack"],ra)
+                                    signed=sync._with_response_mac(rb_response,actual_auth)
+                                    with mock.patch.object(sync,"_load_response_mac",return_value=actual_auth.client["mgmt_mac_key"]):
+                                        self.assertEqual(sync._verify_response_mac(dict(signed),request_nonce=actual_auth.nonce,
+                                            require_key=True)["port_web_rollback_ack"],ra)
+                                        with self.assertRaises(sync.MgmtSyncError):
+                                            sync._verify_response_mac({**signed,"port_web_rollback_ack":None},
+                                                request_nonce=actual_auth.nonce,require_key=True)
+                                    drift=real.load_registry()
+                                    drift["clients"][OWNER_B]["note"]="rollback fixture drift"
+                                    with real.remote_service_transaction():
+                                        real.save_registry(drift)
+                                    self.assertEqual(f.port_rollback_delivery(self.plane,actual_auth,ri["server_epoch"]),{})
+                                    with self.assertRaisesRegex(ValueError,"not owned or stale"):
+                                        f.port_rollback_delivery(self.plane,actual_auth,ri["server_epoch"],ra)
+                                    with real.remote_service_transaction():
+                                        real.save_registry(reuse)
+                                    # Readback after opening independent SQLite connections.
+                                    reopened=ControlPlane(self.tmp,read_only=True)
+                                    try:
+                                        self.assertEqual(f._port_rollback_record(reopened,sid)["ack"],ra)
+                                    finally:
+                                        reopened.close()
+                                    self.assertEqual(f.agent_port_web_executions(ap.conn),guard)
+                                    proof={k:fresh[k] for k in ("version","boot_id","invocation","pid",
+                                        "process_start","config_sha256","binary_sha256","journal_identity")}
+                                    proof.update(state="CANDIDATE_ABSENT_NOT_RESERVED",intent_digest=ri["digest"],
+                                        target_digest=f._web_ingress_digest({"names":sorted(set(current_rb["retired_names"])|
+                                            {ri["candidate_proxy_name"]}),"port":ri["candidate_port"]}),
+                                        observed_at=int(time.time()))
+                                    proof["digest"]=f._web_ingress_digest(proof)
+                                    with self.assertRaisesRegex(ValueError,"native frontend authority"):
+                                        f.review_port_rollback_readiness(self.plane,sid,native_current=lambda _:False,
+                                            native_observe=lambda *_:proof)
+                                    self.assertEqual(f.review_port_rollback_readiness(self.plane,sid,native_current=lambda _:True,
+                                        native_observe=lambda *_:proof)["state"],"CANDIDATE_OBSERVED_NOT_ACTIVE")
+                                    current=mock.Mock(side_effect=[True,False])
+                                    with self.assertRaisesRegex(ValueError,"authority changed"):
+                                        f.review_port_rollback_readiness(self.plane,sid,native_current=current,native_observe=lambda *_:proof)
+                                    self.assertEqual(f.cancel_port_web_rollback(self.plane,sid,ri["digest"])["state"],"CANCELLED")
+                                    self.assertEqual(f._port_finalization_records(self.plane)[sid],released)
+                                    self.assertEqual(f.port_transition_restore_inventory(self.plane.conn)[sid]["hold"],released)
+                                    self.assertEqual(real.load_registry(),reuse)
+                                    self.assertFalse(f.main_frps_registration_allowed(self.plane,
+                                        {"proxy_name":proxy,"proxy_type":"tcp","remote_port":ri["candidate_port"]}))
                                     with self.assertRaisesRegex(ControlPlaneError,"retirement retained"):
                                         v24.set_remote_service_agent(ap,"portal",enabled=False,
                                             root=str(agent_root),server_reachable=False)

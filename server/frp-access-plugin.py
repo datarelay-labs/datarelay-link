@@ -3132,6 +3132,9 @@ class SharedRelayFrontendOwner:
                         cutover=self.reconcile_port_web_cutover()
                         if cutover is not None:
                             result["port_cutover"]=cutover
+                        rollback=self.reconcile_port_rollback_readiness()
+                        if rollback is not None:
+                            result["port_rollback"]=rollback
                         self._release_unpublished_web_replacements()
                         if (getattr(self,"_web_predecessor",None) is not None
                                 or getattr(self,"_retained_web_stages",[])):
@@ -3185,12 +3188,18 @@ class SharedRelayFrontendOwner:
                 return {"state":"RECONCILED","activation":"NOT_ACTIVE","retired":len(stale),
                     "released_unissued":released,"released_issued":released_issued,
                     "port_finalization":finalization}
+            rollback=self.reconcile_port_rollback_readiness()
             if self.generation.base==Path('/') and getattr(self.supervisor,'_qualification_http_port',None) is not None:
                 result=self._reconcile_installed_qualification_stage()
                 if result is not None:
+                    if rollback is not None:
+                        result["port_rollback"]=rollback
                     return result
-            return {"state":"RECONCILED","activation":"NOT_ACTIVE","retired":len(stale),
+            result={"state":"RECONCILED","activation":"NOT_ACTIVE","retired":len(stale),
                     "released_unissued":released,"released_issued":released_issued}
+            if rollback is not None:
+                result["port_rollback"]=rollback
+            return result
 
     def _reconcile_installed_qualification_stage(self):
         # Called only under the existing owner lock, after control reconcile.
@@ -4465,6 +4474,99 @@ class SharedRelayFrontendOwner:
             if retained is None or retained["review_digest"]!=review["digest"]:
                 raise ValueError("Port finalization consent cohort unavailable")
             return frontend.assert_port_finalization_consents(review,retained["consents"])
+
+    def reconcile_port_rollback_readiness(self):
+        """Read-only readiness on the selected native owner; no admission grant."""
+        import frp_frontend as frontend
+        import drlink_mcp_tls as tls
+        from drlink_control_db import ControlPlaneError
+        from frp_server_config import load_config
+        supervisor=self.supervisor
+        with supervisor._lock:
+            if self.generation.base!=Path("/") or getattr(supervisor,"_qualification_http_port",None)!=80:
+                return None
+            plane=supervisor._plane
+            try:
+                active=[]
+                for key,value in plane.conn.execute("SELECT key,value FROM system_meta WHERE key GLOB ?",
+                        (frontend._PORT_WEB_ROLLBACK_PREFIX+"*",)):
+                    sid=key[len(frontend._PORT_WEB_ROLLBACK_PREFIX):]
+                    record=frontend._validate_port_rollback_record(json.loads(value,
+                        object_pairs_hook=frontend._unique_json),sid)
+                    if record["intent"]["issued_at"]<=int(time.time())<record["intent"]["expires_at"]:
+                        active.append(record)
+                if not active:
+                    return None
+                if len(active)!=1:
+                    return {"state":"ROLLBACK_DEFERRED","activation":"NOT_ACTIVE"}
+                record=active[0]
+                supervisor._installed_qualification_owner(self)
+                if (self.blocked or not frontend._managed_relay_selected(plane,load_config(
+                        self.generation.base/"etc/drlink/config.json"))
+                        or getattr(self,"_web_successor",None) is not None
+                        or getattr(self,"_web_predecessor",None) is not None
+                        or getattr(self,"_retained_web_stages",[])
+                        or getattr(supervisor,"_draining_ingress",None) is not None):
+                    raise ValueError("Port rollback native owner unsettled")
+                stage=self._web_stage
+                scheduler=supervisor._ingress
+                if stage is None:
+                    if (record["intent"]["phase"]!="RELEASED" or scheduler is not None
+                            or supervisor._lanes or self.reviews
+                            or tls._read_private_relay_frontend_journal(self.generation.base) is not None
+                            or tls._read_web_resource_inventory(self.generation.base)
+                            or frontend._web_relay_leases_locked(plane)[0]):
+                        raise ValueError("Port rollback cold authority unavailable")
+                    raw=self.generation.render_candidate([])[0]
+                    identity=frontend._port_cold_frontend_identity(self.generation,raw)
+                    def current(item):
+                        return (item==record and not self.blocked and self._web_stage is None
+                            and supervisor._ingress is None and not supervisor._lanes and not self.reviews
+                            and tls._read_private_relay_frontend_journal(self.generation.base) is None
+                            and not tls._read_web_resource_inventory(self.generation.base)
+                            and not frontend._web_relay_leases_locked(plane)[0]
+                            and frontend._port_cold_frontend_identity(self.generation,raw)==identity)
+                else:
+                    if scheduler is None or scheduler.direct or stage["peer"] is not scheduler.peer:
+                        raise ValueError("Port rollback serving owner unavailable")
+                    journal=tls._read_private_relay_frontend_journal(self.generation.base)
+                    receipt=self.generation.verified_generation
+                    if (journal is None or receipt is None or journal.get("resource_phase")!="ACTIVE"
+                            or journal["current_web_review"]["plan_digest"]!=record["review"]["plan_digest"]
+                            or journal["resource_record"]["digest"]!=stage["resources"].record_digest
+                            or journal["candidate_sha256"]!=receipt[0]
+                            or set(supervisor._lanes)!={r["lease_id"] for r in journal["current_web_review"]["routes"]}):
+                        raise ValueError("Port rollback serving plan changed")
+                    expected=tls._expected_relay_generation(journal["candidate"],self.reviews,
+                        journal["current_web_review"])
+                    lanes=dict(supervisor._lanes)
+                    def current(item):
+                        records,_=frontend._web_relay_leases_locked(plane)
+                        return (item==record and not self.blocked and self._web_stage is stage
+                            and supervisor._ingress is scheduler and scheduler.current()
+                            and scheduler._thread.is_alive() and supervisor._lanes==lanes
+                            and set(records)==set(lanes)
+                            and all(records[lid]==lane["lease"]
+                                and frontend.web_relay_effective_plan_digest(records[lid])==record["review"]["plan_digest"]
+                                and scheduler.lease_admission_current(lid)
+                                and not lane["stopping"].is_set() and not lane["fence"].retired
+                                and lane["process"].poll() is None for lid,lane in lanes.items())
+                            and self.generation.verified_generation==receipt
+                            and self.generation.verified_web_review==journal["current_web_review"]
+                            and self.reviews==journal["current_reviews"]
+                            and journal["resource_record"]["boot_id"]==tls._native_boot_id()
+                            and tls._read_web_resource_inventory(self.generation.base)==tls._web_active_resource_inventory(journal)
+                            and not self.generation.reload_pending
+                            and frozenset(self.generation._admission_workers())==receipt[1]
+                            and self.generation._source_boundary_current(receipt[1],expected)
+                            and self.generation.path.read_bytes()==journal["candidate"]
+                            and tls._read_private_relay_frontend_journal(self.generation.base)==journal)
+                return frontend.review_port_rollback_readiness(plane,record["intent"]["publication_id"],
+                    native_current=current)
+            except (ValueError,OSError,ControlPlaneError,KeyError,TypeError,tls.McpTlsError):
+                # This observation is never a reason to retire healthy Web or
+                # resume legacy admission; normal lifecycle remains authoritative.
+                return {"state":"ROLLBACK_DEFERRED","activation":"NOT_ACTIVE"}
 
     def reconcile_port_web_cutover(self):
         """Consume only an exact confirmed operator request on the live owner.
