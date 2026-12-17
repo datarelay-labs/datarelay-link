@@ -2523,6 +2523,88 @@ class HsiServiceHostnames(unittest.TestCase):
                             self.assertEqual(sync.server_report_agent_lifecycle(self.plane,auth,
                                 {**body,"port_web_retirement_ack":ack})["port_web_retirement_ack"],ack)
                             self.assertEqual(sync.server_report_agent_lifecycle(self.plane,auth,body)["port_web_retirement_ack"],ack)
+                            # A preparation ACK alone has no runtime authority.
+                            execution_body={**body,"port_web_retirement_execution_v1":True}
+                            self.assertNotIn("port_web_retirement_execute",sync.server_report_agent_lifecycle(
+                                self.plane,auth,execution_body))
+                            owner.generation._source_boundary_current.return_value=False
+                            self.assertEqual(owner.reconcile_port_web_cutover(),"NOT_QUALIFIED")
+                            self.assertIsNone(f._port_web_execution(self.plane,sid))
+                            owner.generation._source_boundary_current.return_value=True
+                            self.assertEqual(owner.reconcile_port_web_cutover(),"EXECUTION_AUTHORIZED")
+                            grant=sync.server_report_agent_lifecycle(self.plane,auth,execution_body)["port_web_retirement_execute"]
+                            self.assertEqual(grant["state"],"EXECUTE_RETIREMENT")
+                            self.assertNotIn("port_web_retirement_execute",sync.server_report_agent_lifecycle(
+                                self.plane,auth,body))
+                            self.assertNotIn("port_web_retirement_execute",sync.server_report_agent_lifecycle(
+                                self.plane,other,execution_body))
+                            self.assertEqual(f.plan_pending_web_ingress(self.plane),plan)
+                            self.assertEqual(decide(proof=claimed)["decision"],"ALLOW")
+                            self.assertEqual(legacy()["reason"],"PORT_MIGRATION_LEGACY_FENCED")
+                            import drlink_v24_runtime as runtime
+                            import drlink_frpc_supervisor as agent_supervisor
+                            from drlink_upgrade_reconcile import _release_stale_port
+                            with self.assertRaisesRegex(ControlPlaneError,"retained"):
+                                self.plane.operate("test stale release","Test retained endpoint guard",
+                                    lambda:_release_stale_port(self.plane,intent["port"]))
+                            with self.assertRaisesRegex(sync.MgmtSyncError,"retirement is active"):
+                                sync.server_upsert_remote_service(self.plane,auth,{"name":"portal",
+                                    "destination":"this-host","service":"web-origin","enabled":True})
+                            status=sync.server_report_remote_service_status(self.plane,auth,{"services":[
+                                {"name":"portal","status":"HEALTHY","runtime_verified":True}]})
+                            self.assertFalse(status["services"][0]["runtime_verified"])
+                            # Isolated fixture of the installed supervisor proof.
+                            # Actual file/SQLite state is changed; no live host
+                            # service or real FRPS is modified by this fixture.
+                            state=json.loads(agent_state.read_text())
+                            proxy_id=runtime.remote_service_proxy_id(intent["name"])
+                            state["host_id"]="one-"+OWNER_A[:8]
+                            state["services"]=runtime.build_desired_runtime_services(ap,state,root=str(agent_root))
+                            sibling={"id":"other","name":"other","local_ip":"127.0.0.1",
+                                "local_port":22,"remote_port":intent["port"]+1,"enabled":True}
+                            state["services"]["other"]=sibling
+                            agent_state.write_text(json.dumps(state))
+                            config=agent_root/"etc/frp/frpc.toml"
+                            config.write_text(runtime.render_frpc_toml_text(server="fixture.example.com",
+                                server_port=7000,token="fixture-only",host_id=state["host_id"],services=state["services"]))
+                            original=config.read_text()
+                            sibling_name=state["host_id"]+"-other"
+                            child={"pid":111,"start":"10","ready":True}
+                            before={"children":{intent["proxy_name"]:{"pid":112,"start":"11","ready":True},
+                                sibling_name:child}}
+                            after={"children":{sibling_name:child}}
+                            with mock.patch.object(runtime,"runtime_should_apply",return_value=True), \
+                                 mock.patch.object(runtime,"_supervised_invocation",return_value="a"*32), \
+                                 mock.patch.object(agent_supervisor,"live_status",return_value=before), \
+                                 mock.patch.object(runtime,"_atomic_write_text",side_effect=OSError("fixture write fault")):
+                                with self.assertRaises(OSError):
+                                    runtime.execute_agent_port_web_retirement(ap,intent,grant,root=str(agent_root))
+                            self.assertEqual(config.read_text(),original)
+                            self.assertIn("portal",f.agent_port_web_executions(ap.conn))
+                            self.assertNotIn(proxy_id,runtime.build_desired_runtime_services(ap,state,root=str(agent_root)))
+                            reopened_agent=ControlPlane(str(agent_root),read_only=True)
+                            try:
+                                self.assertIn("portal",f.agent_port_web_executions(reopened_agent.conn))
+                            finally:
+                                reopened_agent.close()
+                            with mock.patch.object(runtime,"runtime_should_apply",return_value=True), \
+                                 mock.patch.object(runtime,"_supervised_invocation",return_value="a"*32), \
+                                 mock.patch.object(agent_supervisor,"live_status",side_effect=[None,after]):
+                                result=runtime.execute_agent_port_web_retirement(ap,intent,grant,root=str(agent_root))
+                            self.assertEqual(result["state"],"AGENT_PROXY_ABSENT")
+                            self.assertEqual(set(agent_supervisor.split_config(config.read_text())),{sibling_name})
+                            self.assertEqual(agent_supervisor.split_config(original)[sibling_name],
+                                             agent_supervisor.split_config(config.read_text())[sibling_name])
+                            self.assertNotIn(proxy_id,json.loads(agent_state.read_text())["services"])
+                            self.assertEqual(ap.conn.execute("SELECT endpoint_port,runtime_verified FROM agent_remote_services WHERE name='portal'").fetchone()[0],intent["port"])
+                            self.assertEqual(runtime.verified_remote_service_status(ap,"portal",root=str(agent_root))[0],"DEGRADED")
+                            with self.assertRaises(ValueError):
+                                f.acknowledge_port_web_agent_absence(self.plane,other,result)
+                            self.assertEqual(sync.server_report_agent_lifecycle(self.plane,auth,
+                                {**execution_body,"port_web_retirement_result":result})["port_web_retirement_result"],result)
+                            self.assertEqual(f._port_web_execution(self.plane,sid)["result"],result)
+                            self.assertEqual(f.plan_pending_web_ingress(self.plane),plan)
+                            self.assertEqual(decide(proof=claimed)["decision"],"ALLOW")
                         finally:
                             ap.close()
                         with self.assertRaisesRegex(ValueError,"unexecuted"):

@@ -33,6 +33,43 @@ class Isolation(unittest.TestCase):
             self.apply(text)
             self.assertEqual(self.s.children['original'].process.pid,pid)
             self.assertIsNone(self.s.children['original'].process.poll())
+    def test_retirement_guard_stops_exact_child_and_blocks_stale_config_replay(self):
+        import drlink_frpc_supervisor as supervisor
+        name="one-aaaaaaaa-rs-portal"
+        sibling="one-aaaaaaaa-rs-other"
+        base=HEADER+proxy(name,6000).replace("localPort = 1",'localIP = "127.0.0.1"\nlocalPort = 1')
+        base+=proxy(sibling,6001).replace("localPort = 1",'localIP = "127.0.0.1"\nlocalPort = 1')
+        self.apply(base)
+        old=self.s.children[name].process
+        keep=self.s.children[sibling].process
+        intent={"name":"portal","proxy_name":name,"target_host":"127.0.0.1","target_port":1,"port":6000}
+        records={"portal":{"intent":intent}}
+        with patch.object(supervisor,"installed_port_retirement_records",return_value=records):
+            # DB guard is observed even when the old TOML remains on disk.
+            self.s.reconcile()
+            self.assertIsNotNone(old.poll())
+            self.assertEqual(set(self.s.children),{sibling})
+            self.assertIs(self.s.children[sibling].process,keep)
+            self.assertFalse(self.s.config_hash)
+            # Stale configuration replay cannot start the retired child.
+            self.apply(base)
+            self.assertEqual(set(self.s.children),{sibling})
+            self.assertIs(self.s.children[sibling].process,keep)
+            clean=supervisor.suppress_retired_proxy_config(base,records)
+            self.apply(clean)
+            self.assertTrue(self.s.config_hash)
+            self.assertIs(self.s.children[sibling].process,keep)
+            with self.assertRaisesRegex(ValueError,"conflicts"):
+                supervisor.suppress_retired_proxy_config(base.replace(name,"foreign"),records)
+            with self.assertRaisesRegex(ValueError,"conflicts"):
+                supervisor.suppress_retired_proxy_config(base.replace("localPort = 1","localPort = 2",1),records)
+            # A fresh supervisor process cannot resurrect the old child either.
+            self.s.close()
+            self.s=Supervisor(self.config,self.root/"fresh-runtime",str(self.binary))
+            self.addCleanup(self.s.close)
+            self.apply(base)
+            self.assertEqual(set(self.s.children),{sibling})
+
     def test_edit_restarts_only_edited_proxy_and_rollback_preserves_other(self):
         base=HEADER+proxy('a',6000)+proxy('b',6001);self.apply(base)
         a=self.s.children['a'].process.pid;b=self.s.children['b'].process.pid

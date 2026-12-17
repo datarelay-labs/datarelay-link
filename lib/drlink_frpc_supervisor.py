@@ -55,6 +55,64 @@ def split_config(text):
     return result
 
 
+def suppress_retired_proxy_config(text,records):
+    """Filter only the explicitly retired legacy proxy and its historical alias."""
+    if not records:
+        return text
+    sections=text.split("[[proxies]]")
+    # Validate the original flat canonical generation first.
+    split_config(text)
+    kept=[sections[0]]
+    for section in sections[1:]:
+        # The stock renderer emits flat scalar fields; use the same grammar
+        # on supported Python versions (no Python 3.11-only tomllib).
+        proxy={}
+        for key in ("name","type","localIP","localPort","remotePort"):
+            matches=re.findall(r"^"+key+r"\s*=\s*(.+?)\s*$",section,re.M)
+            if len(matches)!=1:
+                raise ValueError("invalid canonical proxy endpoint")
+            proxy[key]=json.loads(matches[0])
+        name=proxy["name"]
+        remove=False
+        for record in records.values():
+            intent=record["intent"]
+            from drlink_v24_runtime import remote_service_proxy_id
+            suffix="-"+remote_service_proxy_id(intent["name"])
+            canonical=intent["proxy_name"]
+            if not canonical.endswith(suffix):
+                raise ValueError("invalid retirement proxy identity")
+            alias=canonical[:-len(suffix)]+"-"+intent["name"].lower()
+            if name in (canonical,alias):
+                if (proxy.get("type"),proxy.get("localIP"),proxy.get("localPort"),proxy.get("remotePort"))!=(
+                        "tcp",intent["target_host"],intent["target_port"],intent["port"]):
+                    raise ValueError("retired proxy identity conflicts with rendered endpoint")
+                remove=True
+            elif proxy.get("remotePort")==intent["port"]:
+                raise ValueError("retained retirement Port conflicts with another proxy")
+        if not remove:
+            kept.append(section)
+    return "[[proxies]]".join(kept)
+
+
+def installed_port_retirement_records(config):
+    # Only the actual native Linux Agent reads its canonical control DB.
+    # Isolated supervisor fixtures and other callers never touch host state.
+    if Path(config)!=Path("/etc/frp/frpc.toml"):
+        return {}
+    from drlink_control_db import open_control_db_readonly
+    from frp_frontend import agent_port_web_executions
+    from drlink_control_db import ControlPlaneError
+    import sqlite3
+    try:
+        conn=open_control_db_readonly("/")
+        try:
+            return agent_port_web_executions(conn)
+        finally:
+            conn.close()
+    except (ControlPlaneError,sqlite3.Error) as exc:
+        raise ValueError("Agent retirement authority unavailable") from exc
+
+
 def private_write(path, text):
     tmp=path.with_name(path.name+'.tmp')
     fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_TRUNC|os.O_NOFOLLOW,0o600)
@@ -464,6 +522,7 @@ class Supervisor:
         if self._watch.fd is not None:
             self.selector.register(self._watch.fd, selectors.EVENT_READ, self._watch)
         self._fingerprint = None
+        self._retirement_records = None
         self._reconcile_needed = True
         self._last_status = None
         self._next_status = 0.0
@@ -486,7 +545,10 @@ class Supervisor:
     def reconcile(self):
         # Save the pre-read fingerprint so a racing replacement is detected.
         fingerprint = self._stat_config()
-        text=self.config.read_text();desired=split_config(text)
+        text=self.config.read_text()
+        records=installed_port_retirement_records(self.config)
+        effective=suppress_retired_proxy_config(text,records)
+        desired=split_config(effective)
         # Parse the entire generation before changing any live child.
         for name in set(self.retry_after) - set(desired):
             self.retry_after.pop(name)
@@ -506,8 +568,9 @@ class Supervisor:
                     raise
                 self.children[name]=c
                 self.retry_after.pop(name, None)
-        self.config_hash=digest(text) if set(self.children)==set(desired) else ''
+        self.config_hash=digest(text) if effective==text and set(self.children)==set(desired) else ''
         self._fingerprint = fingerprint
+        self._retirement_records = records
         self._reconcile_needed = False
 
     def snapshot(self):
@@ -531,6 +594,13 @@ class Supervisor:
             self._next_check = now + self.HEARTBEAT
             if self._stat_config() != self._fingerprint:
                 self._reconcile_needed = True
+            try:
+                if installed_port_retirement_records(self.config)!=self._retirement_records:
+                    self._reconcile_needed = True
+            except (OSError,ValueError):
+                # No new child may be created from an unknown retirement floor.
+                self.config_hash=''
+                self._reconcile_needed=True
             if any(c.process.poll() is not None for c in self.children.values()):
                 self._reconcile_needed = True
         if self._reconcile_needed or any(t <= now for t in self.retry_after.values()):
@@ -630,5 +700,7 @@ if __name__=='__main__':
     config=Path('/etc/frp/frpc.toml')
     # Preserve explicitly provisioned legacy authenticated Admin API settings.
     if re.search(r'^\s*webServer\.',config.read_text(),re.M):
+        if installed_port_retirement_records(config):
+            raise ValueError("Retained Port retirement requires native supervised runtime")
         os.execv('/usr/local/bin/frpc',['frpc','-c',str(config)])
     Supervisor(config,config.parent/'runtime-proxies').run()

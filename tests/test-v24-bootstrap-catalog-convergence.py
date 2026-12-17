@@ -799,7 +799,7 @@ class BootstrapCatalogConvergenceTests(unittest.TestCase):
         self.assertEqual(reported["services"][0]["endpoint_port"], 6000)
         healthy = self._show(self.server_tmp, "show", "managed-host", "real-e2e-ubuntu24", "remote-services")
         self.assertIn("ssh", healthy)
-        self.assertIn(":6000", healthy)
+        self.assertIn("ssh -p 6000 <username>@203.0.113.10", healthy)
         self.assertIn("HEALTHY", healthy)
 
         server.set_published_service_enabled(MACHINE, "ssh", False)
@@ -1121,7 +1121,7 @@ class BootstrapCatalogConvergenceTests(unittest.TestCase):
         self.assertNotEqual(reported["services"][0]["status"], "HEALTHY")
         shown = self._show(self.server_tmp, "show", "managed-host", "real-e2e-ubuntu24", "remote-services")
         self.assertIn("ssh", shown)
-        self.assertIn(":6000", shown)
+        self.assertIn("ssh -p 6000 <username>@203.0.113.10", shown)
         self.assertIn("DEGRADED", shown)
         self.assertNotIn("HEALTHY", shown)
         server.close()

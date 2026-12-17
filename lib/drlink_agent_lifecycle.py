@@ -61,27 +61,31 @@ def reconciliation_needed(plane) -> bool:
     # local_verification_retry_needed() handles that case through the signed
     # server_verification_only path so one pending verification cannot demote
     # already working proxies on every lifecycle-worker cycle.
-    row = plane.conn.execute(
-        "SELECT COUNT(*) AS n FROM agent_remote_services "
+    from frp_frontend import agent_port_web_executions
+    retired=agent_port_web_executions(plane.conn)
+    rows = plane.conn.execute(
+        "SELECT name FROM agent_remote_services "
         "WHERE delete_pending = 1 OR pending_allocation = 1 "
         "OR (enabled = 1 AND (endpoint_port IS NULL "
         "OR (upper(status) = 'HEALTHY' AND runtime_verified = 0) "
         "OR upper(status) NOT IN ('HEALTHY', 'DEGRADED') "
         "OR (upper(status) = 'DEGRADED' AND "
         "reason LIKE '%Server unreachable%')))"
-    ).fetchone()
-    return bool(row and int(row["n"] or 0) > 0)
+    )
+    return any(row["name"].casefold() not in retired for row in rows)
 
 
 def local_verification_retry_needed(plane) -> bool:
     """Retry a stable DEGRADED claim even when Server heartbeat asks for no replay."""
-    row = plane.conn.execute(
-        "SELECT 1 FROM agent_remote_services "
+    from frp_frontend import agent_port_web_executions
+    retired=agent_port_web_executions(plane.conn)
+    rows=plane.conn.execute(
+        "SELECT name FROM agent_remote_services "
         "WHERE enabled = 1 AND delete_pending = 0 AND pending_allocation = 0 "
         "AND endpoint_port IS NOT NULL AND upper(status) = 'DEGRADED' "
-        "AND runtime_verified = 0 LIMIT 1"
-    ).fetchone()
-    return row is not None
+        "AND runtime_verified = 0"
+    )
+    return any(row["name"].casefold() not in retired for row in rows)
 
 
 def current_runtime_verification_lost(plane, root: Optional[str] = None) -> bool:
@@ -174,16 +178,37 @@ def _reconcile_once(root: Optional[str] = None) -> dict:
             from drlink_control_db import ControlPlaneError
             try:
                 ack=store_agent_port_web_retirement_intent(plane,retirement,root=root)
+                authority=heartbeat
                 if (heartbeat or {}).get("port_web_retirement_ack")!=ack:
-                    response=report_agent_lifecycle_on_server(root=root,state="connected",port_retirement_ack=ack)
-                    if response.get("port_web_retirement_ack")!=ack:
+                    authority=report_agent_lifecycle_on_server(root=root,state="connected",port_retirement_ack=ack)
+                    if authority.get("port_web_retirement_ack")!=ack:
                         raise ValueError("Port retirement delivery receipt unconfirmed")
                 retirement_status="INTENT_STORED"
+                grant=authority.get("port_web_retirement_execute")
+                prior_result=authority.get("port_web_retirement_result")
+                if grant is None and prior_result is not None:
+                    from frp_frontend import agent_port_web_executions,_validate_port_web_agent_absence
+                    armed=agent_port_web_executions(plane.conn).get(retirement["name"].casefold())
+                    if armed is not None and armed["intent"]==retirement:
+                        _validate_port_web_agent_absence(prior_result,retirement)
+                        retirement_status="AGENT_ABSENCE_REPORTED"
+                if grant is not None:
+                    if authority.get("port_web_retirement_intent")!=retirement:
+                        raise ValueError("Port retirement execution response changed")
+                    from drlink_v24_runtime import execute_agent_port_web_retirement
+                    retirement_status="EXECUTION_PENDING"
+                    receipt=execute_agent_port_web_retirement(plane,retirement,grant,root=root)
+                    response=report_agent_lifecycle_on_server(root=root,state="connected",
+                                                              port_retirement_result=receipt)
+                    if response.get("port_web_retirement_result")!=receipt:
+                        raise ValueError("Agent Port absence receipt unconfirmed")
+                    retirement_status="AGENT_PROXY_ABSENT"
             except (ValueError,OSError,ControlPlaneError,MgmtSyncError):
                 # Optional delivery uncertainty must not tear down healthy Web
                 # transport or imply that the old proxy is already absent.
-                retirement_status="DELIVERY_PENDING"
-                logging.getLogger(__name__).warning("Port retirement intent not confirmed; no proxy effects")
+                if retirement_status!="EXECUTION_PENDING":
+                    retirement_status="DELIVERY_PENDING"
+                logging.getLogger(__name__).warning("Port retirement pending; retained restrictions unchanged")
         # An additive hint avoids probing legacy Servers on every heartbeat.
         # It is not reservation authority: a fresh signed v3 review is still
         # required before any local private material or remote write.

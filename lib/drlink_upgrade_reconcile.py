@@ -976,6 +976,9 @@ def effective_remote_service_status(
         return "DEGRADED", "Shared web ingress not qualified.", False
     if not pub["enabled"]:
         return "DISABLED", "", False
+    from frp_frontend import _port_web_execution
+    if _port_web_execution(plane,pub["id"]) is not None:
+        return "DEGRADED","Legacy Port retirement retained.",False
     dest = str(meta["destination_name"] if meta else "") or ""
     dest_cid = None
     if meta is not None:
@@ -1260,6 +1263,14 @@ def _import_legacy_service(plane: ControlPlane, client_id: str, sid: str, rec: d
 
 def _release_stale_port(plane: ControlPlane, port: int, pub=None, meta=None, reason: str = "") -> None:
     with plane.batch():
+        from frp_frontend import assert_port_web_migration_release_unfenced
+        for reservation in plane.conn.execute(
+                "SELECT client_id,service_id,service_name FROM port_reservations WHERE public_port=? AND released=0",
+                (port,)):
+            assert_port_web_migration_release_unfenced(plane,owner_id=reservation["client_id"],
+                publication_id=reservation["service_id"],name=reservation["service_name"])
+        if pub is not None:
+            assert_port_web_migration_release_unfenced(plane,owner_id=pub["client_id"],publication_id=pub["id"])
         plane.conn.execute(
             "UPDATE port_reservations SET released = 1 WHERE public_port = ?",
             (port,),

@@ -4065,8 +4065,18 @@ class SharedRelayFrontendOwner:
                     return None
                 sid=next(iter(migrations))
                 request=frontend._port_web_cutover(plane,sid)
-                if request is None or request["state"]!="REQUESTED":
+                if request is None:
                     return None
+                retiring=request["state"]=="LEGACY_FENCED"
+                if retiring:
+                    if frontend._read_port_web_operation(plane,frontend._PORT_WEB_RETIRE_PREFIX,sid) is None:
+                        return None
+                    execution=frontend._port_web_execution(plane,sid)
+                    if execution is not None:
+                        if execution["result"] is not None:
+                            return "AGENT_ABSENCE_REPORTED"
+                        if execution["grant"]["expires_at"]>int(time.time())+45:
+                            return "EXECUTION_AUTHORIZED"
                 stage=self._web_stage
                 scheduler=supervisor._ingress
                 if (self.blocked or stage is None or scheduler is None
@@ -4112,6 +4122,10 @@ class SharedRelayFrontendOwner:
                             and self.generation._source_boundary_current(receipt[1],expected)
                             and self.generation.path.read_bytes()==record["candidate"]
                             and tls._read_private_relay_frontend_journal(self.generation.base)==record)
+                if retiring:
+                    execution=frontend.authorize_port_web_execution(plane,supervisor._allocator,
+                        request,native_current=current)
+                    return "AGENT_ABSENCE_REPORTED" if execution["result"] else "EXECUTION_AUTHORIZED"
                 fenced=frontend.fence_reviewed_port_web_cutover(plane,supervisor._allocator,request,
                     native_current=current)
                 return fenced["state"]
