@@ -1114,8 +1114,7 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         return _show_ai_log(plane, rest[1:])
     if res in ("remote-services",):
         _require_agent(plane)
-        from drlink_mgmt_sync import cached_pending_web_publications
-        pending = cached_pending_web_publications(plane)
+        pending = v24.observe_pending_web_agent_records(plane)
         from drlink_agent_lifecycle import observe_installed_managed_ingress
         observed=observe_installed_managed_ingress(plane.root) if pending else None
         for record in pending:
@@ -1155,7 +1154,8 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         _require_agent(plane)
         if len(rest) < 2:
             raise ControlPlaneError("Usage: show remote-service <NAME>\nFind an identifier: show remote-services")
-        pending = v24.pending_web_agent_record(plane,rest[1])
+        pending = next((r for r in v24.observe_pending_web_agent_records(plane)
+                        if r["name"].casefold()==rest[1].casefold()),None)
         if pending:
             from drlink_agent_lifecycle import observe_installed_managed_ingress
             _print_pending_web(pending,observed=observe_installed_managed_ingress(plane.root))
@@ -2034,7 +2034,6 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         if len(rest) < 2:
             raise ControlPlaneError("Usage: set remote-service <NAME> ...")
         name = rest[1]
-        pending = v24.pending_web_agent_record(plane,name)
         if not rest[2:]:
             from drlink_v24_wizard import run_wizard
 
@@ -2047,10 +2046,12 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         )
         if kv.get("publication","port") not in ("port","fqdn"):
             raise ControlPlaneError("Publication must be fqdn or port")
+        pending = v24.resolve_agent_pending_web_for_edit(plane,name)
         if pending or kv.get("publication") == "fqdn":
             if kv.get("publication","fqdn") != "fqdn":
                 raise ControlPlaneError("FQDN to port migration is not implemented")
-            result = v24.change_pending_web_agent(plane,name,kv)
+            reviewed=(pending["server_epoch"],pending["id"],pending["generation"]) if pending else None
+            result = v24.change_pending_web_agent(plane,name,kv,reviewed=reviewed)
             _print_pending_web(result)
             return 0
         if set(kv) & {"application","public-scheme","tls","origin-host","origin-tls-name","origin-trust"} or kv.get("hostname") == "auto":
@@ -2264,7 +2265,7 @@ def handle_unset(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         from drlink_control_cli import _confirm_from_stdin, _stdin_is_interactive
 
         name = v24.validate_public_name(rest[1], "Remote Service name")
-        pending = v24.pending_web_agent_record(plane,name)
+        pending = v24.resolve_agent_pending_web_for_edit(plane,name)
         if pending:
             if not _stdin_is_interactive():
                 raise ControlPlaneError("Cancel pending FQDN requires interactive y/N confirmation")

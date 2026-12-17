@@ -1525,7 +1525,7 @@ switch ($Command) {
     'v24-set' {
         $rc = Invoke-FrpWithClientLock {
             try {
-                $observedWeb = Get-FrpV24PendingWebRecord -Name $Id -Catalog (Read-FrpV24ReviewCatalog) -AllowRetained
+                $observedWeb = Resolve-FrpV24PendingWebForEdit -Name $Id
                 if ($observedWeb -and $script:V24Publication -eq 'port') {
                     throw 'ERROR: pending FQDN to port migration requires separate review'
                 }
@@ -1534,7 +1534,11 @@ switch ($Command) {
                     if ($script:V24Destination) { $fields['destination'] = $script:V24Destination }
                     if ($script:V24Service) { $fields['service'] = $script:V24Service }
                     if ($null -ne $script:V24Enabled) { $fields['enabled'] = $script:V24Enabled }
-                    return (Invoke-FrpV24PendingWebChange -Name $Id -Fields $fields)
+                    $reviewed=$null
+                    if ($observedWeb) {
+                        $reviewed=@{epoch=$observedWeb.server_epoch;version=(Get-FrpV24PendingWebVersion -Record $observedWeb)}
+                    }
+                    return (Invoke-FrpV24PendingWebChange -Name $Id -Fields $fields -Reviewed $reviewed)
                 }
                 if ($script:V24WebFields.Count -gt 0) {
                     throw 'ERROR: web publication fields require publication fqdn or an observed pending FQDN'
@@ -1554,8 +1558,10 @@ switch ($Command) {
     'v24-unset' {
         $rc = Invoke-FrpWithClientLock {
             try {
-                if (Get-FrpV24PendingWebRecord -Name $Id -Catalog (Read-FrpV24ReviewCatalog) -AllowRetained) {
-                    return (Invoke-FrpV24PendingWebChange -Name $Id -Cancel)
+                $observedWeb=Resolve-FrpV24PendingWebForEdit -Name $Id
+                if ($observedWeb) {
+                    $reviewed=@{epoch=$observedWeb.server_epoch;version=(Get-FrpV24PendingWebVersion -Record $observedWeb)}
+                    return (Invoke-FrpV24PendingWebChange -Name $Id -Cancel -Reviewed $reviewed)
                 }
                 return (Invoke-FrpV24UnsetRemoteService -Name $Id)
             }

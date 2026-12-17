@@ -1819,6 +1819,114 @@ class MgmtApiAuthTests(unittest.TestCase):
         self.assertEqual(mgmt.cached_pending_web_publications(agent),[])
         self.assertEqual(self._snapshot()["ports"],0)
 
+    def test_agent_public_surfaces_discover_server_created_fqdn_without_sync(self):
+        import io
+        from contextlib import redirect_stdout
+        from unittest import mock
+        import drlink_v24_cli as cli
+        import drlink_v24_bundle as bundle
+        from drlink_v24_wizard import ScriptedIO,set_wizard_io
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        agent=ControlPlane(self.agent_tmp)
+        self.addCleanup(agent.close)
+        def reserve():
+            return self.server.reserve_pending_web_publication(MACHINE_A,"portal",
+                destination="this-host",service="https",enabled=True)
+        def clear_cache():
+            with agent.batch():
+                agent.conn.execute("DELETE FROM agent_object_catalog WHERE kind='pending-web-publication'")
+            agent.commit_if_autonomous()
+        first=reserve()
+        self.assertFalse(mgmt.cached_pending_web_publications(agent))
+        before=agent.current_revision()
+        out=io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(cli.handle_show(agent,["remote-service","PORTAL"]),0)
+            self.assertEqual(cli.handle_show(agent,["remote-services"]),0)
+        self.assertEqual(out.getvalue().count("portal.web.example.com"),4)
+        self.assertNotIn("INGRESS_READY",out.getvalue())
+        self.assertEqual(agent.current_revision(),before)
+        self.assertFalse(mgmt.cached_pending_web_publications(agent))
+        # A legacy Port request cannot reinterpret the newly discovered FQDN.
+        with self.assertRaisesRegex(ControlPlaneError,"migration"):
+            cli.handle_set(agent,["remote-service","portal","publication","port"])
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.handle_set(agent,["remote-service","portal","disabled"]),0)
+        current=mgmt.pending_web_catalog_records(mgmt.fetch_server_catalog(root=self.agent_tmp))[1][0]
+        self.assertEqual(current["id"],first["id"])
+        self.assertFalse(current["desired_enabled"])
+        clear_cache()
+        wizard_out=[]
+        set_wizard_io(ScriptedIO(["2","1","y","1"],out=wizard_out))
+        try:
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.handle_set(agent,["remote-service","portal"]),0)
+        finally:
+            set_wizard_io(None)
+        self.assertIn("Publication : FQDN","".join(wizard_out))
+        current=mgmt.pending_web_catalog_records(mgmt.fetch_server_catalog(root=self.agent_tmp))[1][0]
+        self.assertTrue(current["desired_enabled"])
+        clear_cache()
+        exported=bundle.export_configuration_v24(agent,live_pending=True)
+        self.assertIn("publication: fqdn",exported)
+        self.assertIn("portal.web.example.com",exported)
+        clear_cache()
+        # Reject a deletion/recreation between discovery and the confirmed edit.
+        original=v24.change_pending_web_agent
+        raced=False
+        def race(plane,name,fields,**kwargs):
+            nonlocal raced
+            if not raced:
+                raced=True
+                self.server.cancel_pending_web_publication(MACHINE_A,name,
+                    expected_version={"id":current["id"],"generation":current["generation"]},
+                    expected_epoch=current["server_epoch"])
+                reserve()
+            return original(plane,name,fields,**kwargs)
+        with mock.patch.object(v24,"change_pending_web_agent",side_effect=race):
+            with self.assertRaisesRegex(ControlPlaneError,"changed after review"):
+                cli.handle_set(agent,["remote-service","portal","disabled"])
+        clear_cache()
+        with mock.patch("drlink_control_cli._stdin_is_interactive",return_value=True), \
+             mock.patch("drlink_control_cli._confirm_from_stdin",return_value=False),redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.handle_unset(agent,["remote-service","portal"]),1)
+        self.assertTrue(mgmt.pending_web_catalog_records(mgmt.fetch_server_catalog(root=self.agent_tmp))[1])
+        with mock.patch("drlink_control_cli._stdin_is_interactive",return_value=True), \
+             mock.patch("drlink_control_cli._confirm_from_stdin",return_value=True),redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.handle_unset(agent,["remote-service","portal"]),0)
+        self.assertFalse(mgmt.cached_pending_web_publications(agent))
+        self.assertEqual(agent.conn.execute("SELECT COUNT(*) FROM agent_remote_services").fetchone()[0],0)
+        self.assertEqual(self._snapshot()["ports"],0)
+
+    def test_pending_web_discovery_preserves_offline_and_rejects_invalid_authority(self):
+        from unittest import mock
+        import drlink_v24_cli as cli
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        agent=ControlPlane(self.agent_tmp)
+        self.addCleanup(agent.close)
+        self.server.reserve_pending_web_publication(MACHINE_A,"portal",
+            destination="this-host",service="https",enabled=True)
+        catalog=mgmt.fetch_server_catalog(root=self.agent_tmp)
+        mgmt.refresh_pending_web_projection(agent,catalog)
+        with mock.patch.object(mgmt,"fetch_server_catalog",side_effect=mgmt.MgmtUnavailableError("offline")):
+            self.assertEqual(v24.observe_pending_web_agent_records(agent),mgmt.cached_pending_web_publications(agent))
+        with mock.patch.object(mgmt,"fetch_server_catalog",return_value={"serviceObjects":[]}):
+            self.assertEqual(v24.observe_pending_web_agent_records(agent),mgmt.cached_pending_web_publications(agent))
+        with mock.patch.object(mgmt,"fetch_server_catalog",return_value={**catalog,"ownedPendingWebPublications":[{}]}):
+            with self.assertRaises(mgmt.MgmtSyncError):
+                v24.observe_pending_web_agent_records(agent)
+        with agent.batch():
+            agent.conn.execute("DELETE FROM agent_object_catalog WHERE kind='pending-web-publication'")
+        agent.commit_if_autonomous()
+        with mock.patch.object(mgmt,"fetch_server_catalog",side_effect=mgmt.MgmtAuthError("denied")), \
+             mock.patch.object(v24,"set_remote_service_agent") as port:
+            with self.assertRaises(mgmt.MgmtAuthError):
+                cli.handle_set(agent,["remote-service","portal","service","https","enabled"])
+            port.assert_not_called()
+        self.assertEqual(self._snapshot()["ports"],0)
+
     def test_pending_web_bundle_plan_apply_export_rollback(self):
         from unittest import mock
         from drlink_v24_bundle import (prepare_v24_plan, apply_v24_plan,

@@ -1281,6 +1281,31 @@ function Read-FrpV24DisplayCatalog {
     return $null
 }
 
+function Get-FrpV24ObservedWebCatalog {
+    # Authenticated read only. Never rewrite the cache from show or interpret
+    # a legacy/unavailable catalog as deletion of a retained FQDN.
+    $cached=Read-FrpV24ReviewCatalog
+    if (-not (Test-FrpIsEnrolled)) { return $cached }
+    try {
+        $live=Get-FrpV24Catalog -ReadOnly -RequireLive
+        if (Test-FrpV24PendingWebCatalogMarker -Catalog $live) {
+            @(Get-FrpV24PendingWebRecords -Catalog $live) | Out-Null
+            return $live
+        }
+    } catch {
+        if (-not (Test-FrpV24OfflineEligibleError -Message $_.Exception.Message)) { throw }
+    }
+    return $cached
+}
+
+function Resolve-FrpV24PendingWebForEdit {
+    param([Parameter(Mandatory=$true)][string]$Name)
+    $cached=Get-FrpV24PendingWebRecord -Name $Name -Catalog (Read-FrpV24ReviewCatalog) -AllowRetained
+    if ($cached) { return $cached }
+    if (Get-FrpV24RemoteRecord -Name $Name) { return $null }
+    return (Get-FrpV24PendingWebRecord -Name $Name -Catalog (Get-FrpV24ObservedWebCatalog) -AllowRetained)
+}
+
 function Format-FrpV24RemoteRecord {
     param($Item, $Catalog)
     if ($null -eq $Item) { return '' }
@@ -1331,7 +1356,7 @@ function Show-FrpV24RemoteServices {
     }
     $map = ConvertTo-FrpV24RemoteMap
     $catalog = Read-FrpV24DisplayCatalog
-    $pending = @(Get-FrpV24PendingWebRecords -Catalog $catalog -AllowRetained)
+    $pending = @(Get-FrpV24PendingWebRecords -Catalog (Get-FrpV24ObservedWebCatalog) -AllowRetained)
     if ($map.Count -eq 0 -and $pending.Count -eq 0) {
         Write-Host 'No Remote Services configured.'
     }
@@ -1361,7 +1386,7 @@ function Show-FrpV24RemoteService {
     }
     $item = Get-FrpV24RemoteRecord -Name $Name
     $catalog = Read-FrpV24DisplayCatalog
-    $pending = Get-FrpV24PendingWebRecord -Name $Name -Catalog $catalog -AllowRetained
+    $pending = Get-FrpV24PendingWebRecord -Name $Name -Catalog (Get-FrpV24ObservedWebCatalog) -AllowRetained
     if ($pending) {
         Write-Host (Format-FrpV24PendingWebRecord -Row $pending)
         if ($item) { Write-Host 'WARNING: conflicting legacy local state; review before changing publication.' }

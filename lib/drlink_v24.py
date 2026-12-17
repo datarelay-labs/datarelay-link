@@ -9148,6 +9148,44 @@ def pending_web_agent_record(plane_db, name):
                  if row["name"].casefold() == name.casefold()),None)
 
 
+def observe_pending_web_agent_records(plane_db):
+    """Read current authenticated reservations without modifying the local catalog.
+
+    Older/unavailable Servers are not evidence that cached reservations were
+    removed. Authentication, TLS and malformed responses are not offline
+    fallbacks. Preserve the ordinary offline catalog when no live path exists.
+    """
+    import drlink_mgmt_sync as mgmt
+    cached = mgmt.cached_pending_web_publications(plane_db)
+    if not mgmt.use_live_mgmt_path(plane_db.root):
+        return cached
+    try:
+        catalog = mgmt.fetch_server_catalog(root=plane_db.root)
+    except mgmt.MgmtUnavailableError:
+        return cached
+    if "pendingWebPublicationCAS" not in catalog:
+        return cached
+    _,records = mgmt.pending_web_catalog_records(catalog)
+    return records
+
+
+def resolve_agent_pending_web_for_edit(plane_db,name):
+    """Route an unseen Server-side FQDN to its reviewed lifecycle, not Port CRUD.
+
+    A cached reservation remains an observed identity even if the Server has
+    changed it; the write path owns CAS and stale-cache rejection. A local
+    legacy row remains Port intent; its normal management path handles conflicts.
+    """
+    cached=pending_web_agent_record(plane_db,name)
+    if cached is not None:
+        return cached
+    if plane_db.conn.execute(
+            "SELECT 1 FROM agent_remote_services WHERE name=? COLLATE NOCASE",(name,)).fetchone():
+        return None
+    return next((row for row in observe_pending_web_agent_records(plane_db)
+                 if row["name"].casefold()==name.casefold()),None)
+
+
 def change_pending_web_agent(plane_db, name, fields, *, cancel=False, observed=None, reviewed=None, selector_review=None,
                              prior_selector_review=None, _bundle_effect=False):
     """Online-only reservation changes, isolated from legacy Agent runtime."""
@@ -10719,11 +10757,15 @@ def ensure_enrolled_service_object(plane_db, preset: str, port: int) -> dict:
         return dict(existing)
     assert_service_public_name_available(plane_db, name, creating='object')
     now = utc_now_iso()
+    # Only the explicit enrollment preset classifies a newly generated
+    # object. Never infer an application from a TCP port or rewrite a
+    # pre-existing operator/legacy object. The allocated Port is unchanged.
+    application = preset if preset in ("http","https") else "tcp"
     with plane_db.batch():
         plane_db.conn.execute(
-            "INSERT INTO service_objects(id, name, type, port, description, row_version, created_at, updated_at) "
-            "VALUES (?, ?, 'tcp', ?, 'Enrolled target', 1, ?, ?)",
-            (_new_id('sobj'), name, port, now, now))
+            "INSERT INTO service_objects(id, name, type, port, application, description, row_version, created_at, updated_at) "
+            "VALUES (?, ?, 'tcp', ?, ?, 'Enrolled target', 1, ?, ?)",
+            (_new_id('sobj'), name, port, application, now, now))
     return dict(get_service_object(plane_db, name))
 
 
@@ -10835,7 +10877,9 @@ def project_enrolled_services_into_agent_catalog(
             name = validate_public_name(sid_s.lower(), "Remote Service name")
         except ControlPlaneError:
             continue
-        if name.casefold() in retired:
+        if name.casefold() in retired or pending_web_agent_record(plane_db,name):
+            # A synchronized FQDN identity or retained retirement takes
+            # precedence over historical enrollment Port seed material.
             continue
         preset = str(rec.get("preset") or "tcp").strip().lower()
         service_obj = preset if preset in ("ssh", "http", "https", "tcp") else "tcp"

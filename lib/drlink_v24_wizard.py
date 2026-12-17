@@ -2109,7 +2109,7 @@ def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None):
 
 def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
     io = _io()
-    if v24.pending_web_agent_record(plane,name):
+    if v24.resolve_agent_pending_web_for_edit(plane,name):
         try:
             return _reviewed_web_wizard(plane,io,name)
         except (WizardCancelled,KeyboardInterrupt,EOFError):

@@ -500,6 +500,9 @@ def build_desired_runtime_services(
     retired=agent_port_web_executions(plane_db.conn)
     retired_ports={r["intent"]["port"] for r in retired.values() if "release" not in r}
     retired_proxy_ids=set(retired)|{remote_service_proxy_id(name).casefold() for name in retired}
+    pending_web_names={row["name"].casefold() for row in plane_db.conn.execute(
+        "SELECT name FROM agent_object_catalog WHERE kind='pending-web-publication'")}
+    pending_web_proxy_ids=pending_web_names|{remote_service_proxy_id(name).casefold() for name in pending_web_names}
     services = {}
     rows = list(
         plane_db.conn.execute(
@@ -519,7 +522,10 @@ def build_desired_runtime_services(
         # Once an enrolled/bootstrap service has been projected into the
         # canonical Agent Remote Service catalog, the DB row owns runtime
         # generation. Emitting both forms would bind the same public port twice.
-        if sid_s.strip().lower() in canonical_names or sid_s.strip().lower() in retired_proxy_ids:
+        if (sid_s.strip().lower() in canonical_names
+                or sid_s.strip().lower() in retired_proxy_ids
+                or sid_s.strip().casefold() in pending_web_proxy_ids
+                or str(rec.get("id") or sid_s).strip().casefold() in pending_web_proxy_ids):
             continue
         if rec.get("remote_port") in retired_ports:
             raise ControlPlaneError("Retained Port retirement conflicts with legacy projection")
@@ -535,6 +541,8 @@ def build_desired_runtime_services(
         name = str(row["name"])
         if name.casefold() in retired:
             continue
+        if name.casefold() in pending_web_names:
+            raise ControlPlaneError("Conflicting Port and FQDN Remote Service identities; synchronize before runtime apply")
         if row["endpoint_port"] in retired_ports:
             raise ControlPlaneError("Retained Port retirement conflicts with another service")
         if only_name is not None and name.lower() != only_name.lower():

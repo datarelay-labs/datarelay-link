@@ -658,6 +658,50 @@ class BootstrapCatalogConvergenceTests(unittest.TestCase):
         self.assertNotIn("Unknown show resource", agent_view)
         return status, listed, agent_view
 
+    def test_enrollment_web_presets_keep_application_without_reinterpreting_ports(self):
+        agent=ControlPlane(self.agent_tmp)
+        server=ControlPlane(self.server_tmp)
+        self.addCleanup(agent.close)
+        self.addCleanup(server.close)
+        for plane in (agent,server):
+            for preset,port,application in (("http",18080,"http"),("https",18443,"https"),("tcp",18443,"tcp")):
+                obj=v24.ensure_enrolled_service_object(plane,preset,port)
+                self.assertEqual((obj["type"],obj["port"],obj["application"]),("tcp",port,application))
+            # Existing unclassified/custom definitions are not rewritten.
+            v24.set_service_object(plane,"enrolled-https-18444",type="tcp",port=18444,oneshot=True)
+            old=v24.get_service_object(plane,"enrolled-https-18444")
+            new=v24.ensure_enrolled_service_object(plane,"https",18444)
+            self.assertEqual(new["id"],old["id"])
+            self.assertEqual(new["application"],old["application"])
+        state={"services":{"portal":{"id":"portal","preset":"https","local_ip":"127.0.0.1",
+                    "local_port":18443,"remote_port":6091,"enabled":True}},
+               "frp_server":"fixture.example.com"}
+        result=v24.project_enrolled_services_into_agent_catalog(agent,root=self.agent_tmp,state=state)
+        self.assertEqual(result[0]["view"]["endpoint_port"],6091)
+        desired=V24R.build_desired_runtime_services(agent,state,root=self.agent_tmp)
+        self.assertEqual(desired["rs-portal"]["remote_port"],6091)
+        self.assertNotIn("portal",desired)
+        self.assertEqual(v24.get_service_object(agent,"enrolled-https-18443")["application"],"https")
+
+    def test_pending_fqdn_suppresses_historical_enrollment_seed_and_wire_proxy(self):
+        agent=ControlPlane(self.agent_tmp)
+        self.addCleanup(agent.close)
+        state={"services":{"portal":{"id":"portal","preset":"https","local_ip":"127.0.0.1",
+                   "local_port":18443,"remote_port":6091,"enabled":True},
+                 "unrelated":{"id":"unrelated","preset":"tcp","local_ip":"127.0.0.1",
+                   "local_port":19000,"remote_port":6092,"enabled":True}},
+               "frp_server":"fixture.example.com"}
+        with agent.batch():
+            agent.conn.execute("INSERT INTO agent_object_catalog(kind,name,payload,synced_at) VALUES(?,?,?,?)",
+                ("pending-web-publication","portal",json.dumps({"name":"portal"}),"fixture"))
+        agent.commit_if_autonomous()
+        results=v24.project_enrolled_services_into_agent_catalog(agent,root=self.agent_tmp,state=state)
+        self.assertEqual([item["view"]["name"] for item in results],["unrelated"])
+        desired=V24R.build_desired_runtime_services(agent,state,root=self.agent_tmp)
+        self.assertNotIn("portal",desired)
+        self.assertNotIn("rs-portal",desired)
+        self.assertEqual(desired["rs-unrelated"]["remote_port"],6092)
+
     def test_bootstrap_ssh_catalog_and_server_liveness(self):
         cli_src = (ROOT / "lib" / "drlink_v24_cli.py").read_text(encoding="utf-8")
         plane_src = (ROOT / "lib" / "drlink_control_plane.py").read_text(encoding="utf-8")

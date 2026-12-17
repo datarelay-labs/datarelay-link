@@ -100,9 +100,20 @@ try {
     $observed=Get-FrpV24PendingWebRecord -Name portal -Catalog (Read-FrpV24ReviewCatalog)
     Assert-FrpEqual 'this-host' $observed.destination 'new destination defaults to this-host'
     Assert-FrpEqual 'portal.example.com' $observed.public_hostname 'assigned FQDN persisted only in catalog'
+    $savedPending=$script:pending
+    $script:pending=$null
+    Save-FrpV24CatalogCache -Catalog (Get-CatalogFixture)
+    $script:pending=$savedPending
+    $cacheBefore=Get-Content -Raw -LiteralPath (Get-FrpV24CatalogCachePath)
+    $writesBefore=$script:writes
+    $found=Resolve-FrpV24PendingWebForEdit -Name PORTAL
+    Assert-FrpEqual $observed.id $found.id 'discover server-created FQDN before local sync'
+    Assert-FrpEqual $cacheBefore (Get-Content -Raw -LiteralPath (Get-FrpV24CatalogCachePath)) 'discovery does not write cache'
+    Assert-FrpEqual $writesBefore $script:writes 'discovery is read-only'
+    $reviewed=@{epoch=$found.server_epoch;version=(Get-FrpV24PendingWebVersion -Record $found)}
     $display=Format-FrpV24PendingWebRecord -Row $observed
     Assert-FrpTrue ($display -match 'PENDING_INGRESS' -and $display -match 'not active' -and $display -notmatch 'HEALTHY') 'pending display never claims route availability'
-    Assert-FrpEqual 0 (Invoke-FrpV24PendingWebChange -Name portal -Fields @{enabled=$false} -Quiet) 'patch pending desired state'
+    Assert-FrpEqual 0 (Invoke-FrpV24PendingWebChange -Name portal -Fields @{enabled=$false} -Reviewed $reviewed -Quiet) 'patch pending desired state'
     Assert-FrpTrue (-not $script:pending.desired_enabled) 'disabled intent persisted'
     Assert-FrpEqual 'passthrough' $script:pending.tls_mode 'unrelated edit preserves TLS'
     $script:pending.generation++
