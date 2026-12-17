@@ -288,6 +288,66 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
             self.assertEqual(lifecycle.reconcile_once(self.root)["port_web_rollback_state"],"OBSERVED_NOT_ACTIVE")
             self.assertEqual(report.call_count,2)
 
+    def test_rollback_generation_delivery_retries_lost_signed_receipt_without_runtime(self):
+        import time,base64
+        import drlink_mgmt_sync as mgmt
+        import frp_frontend as frontend
+        from drlink_runtime_policy import expected_proxy_name
+        owner="a"*32
+        candidate=frontend._port_rollback_proxy_id(owner,"pub","epoch",2)
+        review={"owner_id":owner,"publication_id":"pub","name":"portal","generation":1,
+            "server_epoch":"epoch","phase":"LEGACY_FENCED","original_port":6000,"candidate_port":6000,
+            "candidate_proxy_id":candidate,"candidate_proxy_name":expected_proxy_name("one",owner,candidate),
+            "retirement":{"intent_digest":"a"*64,"result_digest":"d"*64},"history":{},"digest":"b"*64}
+        now=int(time.time())
+        intent=frontend._port_rollback_intent(review,now,"c"*32)
+        selector={"service":{"id":"service","generation":1,"type":"tcp","port":8080,"application":"http"},
+            "destination":{"object_id":None,"object_generation":None,"object_type":None,
+                "target_host":"127.0.0.1","target_mode":"self","destination_client_id":owner}}
+        stage={"version":1,"state":"STAGE_GENERATION","activation":"NOT_ACTIVE","intent":intent,
+            "reservation_digest":"e"*64,"selector":selector,"candidate":frontend._rollback_generation_candidate(intent,selector),
+            "challenge":"f"*64,"issued_at":now,"expires_at":now+120,"native_proof_digest":"1"*64}
+        stage["digest"]=frontend._web_ingress_digest(stage)
+        receipt={"version":1,"state":"GENERATION_STAGED","activation":"NOT_ACTIVE",
+            "stage_digest":stage["digest"],"owner_id":owner,"publication_id":"pub","server_epoch":"epoch",
+            "generation":2,"candidate_digest":frontend._web_ingress_digest(stage["candidate"]),
+            "configuration_digest":"2"*64,"observed_at":now,"signature":base64.b64encode(b"fixture-signature").decode()}
+        heartbeat={"state":"connected","server_epoch":"epoch","remote_service_negotiated":["epoch_v1"],
+            "remote_service_requests":[],"web_relay_review_v3":True,"port_web_rollback_generation":stage}
+        with mock.patch.object(mgmt,"resolve_mgmt_base_url",return_value="https://control.example.com"), \
+             mock.patch.object(mgmt,"mgmt_insecure_tls_enabled",return_value=False), \
+             mock.patch.object(mgmt,"_load_response_mac",return_value="d"*64), \
+             mock.patch.object(frontend,"requested_agent_port_releases",return_value=[]), \
+             mock.patch.object(mgmt,"_request_json",return_value=heartbeat) as request:
+            self.assertEqual(mgmt.report_agent_lifecycle_on_server(root=self.root),heartbeat)
+            self.assertIs(request.call_args.args[2]["port_web_rollback_generation_v1"],True)
+            request.return_value={**heartbeat,"server_epoch":"foreign"}
+            with self.assertRaisesRegex(mgmt.MgmtSyncError,"Unexpected Port rollback generation"):
+                mgmt.report_agent_lifecycle_on_server(root=self.root)
+            request.return_value={**heartbeat,"port_web_rollback_generation_ack":receipt}
+            self.assertEqual(mgmt.report_agent_lifecycle_on_server(root=self.root,port_rollback_generation_ack=receipt),
+                request.return_value)
+            self.assertEqual(request.call_args.args[2]["port_web_rollback_generation_ack"],receipt)
+            with mock.patch.object(mgmt,"mgmt_insecure_tls_enabled",return_value=True):
+                with self.assertRaisesRegex(mgmt.MgmtSyncError,"requires authenticated HTTPS"):
+                    mgmt.report_agent_lifecycle_on_server(root=self.root,port_rollback_generation_ack=receipt)
+        with mock.patch.object(lifecycle,"heartbeat_once",side_effect=[heartbeat,heartbeat,
+                    {**heartbeat,"port_web_rollback_generation_ack":receipt}]), \
+             mock.patch.object(lifecycle,"load_lifecycle_intent",return_value="running"), \
+             mock.patch.object(lifecycle,"reconciliation_needed",return_value=False), \
+             mock.patch.object(lifecycle,"local_verification_retry_needed",return_value=False), \
+             mock.patch.object(lifecycle,"current_runtime_verification_lost",return_value=False), \
+             mock.patch.object(cp,"ControlPlane"),mock.patch.object(v24,"ensure_v2_schema"), \
+             mock.patch.object(frontend,"store_agent_port_rollback_generation",return_value=receipt), \
+             mock.patch.object(mgmt,"report_agent_lifecycle_on_server",side_effect=[
+                    mgmt.MgmtSyncError("lost receipt"),{"port_web_rollback_generation_ack":receipt}]) as report:
+            first=lifecycle.reconcile_once(self.root)
+            self.assertEqual(first["port_web_rollback_generation_state"],"GENERATION_PENDING")
+            self.assertTrue(first["web_relay_review_v3"])
+            self.assertEqual(lifecycle.reconcile_once(self.root)["port_web_rollback_generation_state"],"GENERATION_STAGED")
+            self.assertEqual(lifecycle.reconcile_once(self.root)["port_web_rollback_generation_state"],"GENERATION_STAGED")
+            self.assertEqual(report.call_count,2)
+
     def test_port_retirement_delivery_retry_preserves_existing_relay_hint(self):
         import drlink_mgmt_sync as mgmt
         import frp_frontend as frontend

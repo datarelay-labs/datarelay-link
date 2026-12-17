@@ -197,6 +197,23 @@ def _reconcile_once(root: Optional[str] = None) -> dict:
             except (ValueError,OSError,ControlPlaneError,MgmtSyncError,LockTimeout):
                 rollback_status="OBSERVATION_PENDING"
                 logging.getLogger(__name__).warning("Port rollback observation pending; local restrictions unchanged")
+        generation=(heartbeat or {}).get("port_web_rollback_generation")
+        generation_status=None
+        if generation is not None:
+            from frp_frontend import store_agent_port_rollback_generation
+            from drlink_mgmt_sync import report_agent_lifecycle_on_server
+            try:
+                receipt=store_agent_port_rollback_generation(plane,generation,root=root,
+                    observed_epoch=heartbeat.get("server_epoch"))
+                if heartbeat.get("port_web_rollback_generation_ack")!=receipt:
+                    response=report_agent_lifecycle_on_server(root=root,state="connected",
+                        port_rollback_generation_ack=receipt)
+                    if response.get("port_web_rollback_generation_ack")!=receipt:
+                        raise ValueError("Port rollback generation observation unconfirmed")
+                generation_status="GENERATION_STAGED"
+            except (ValueError,OSError,RuntimeError,ControlPlaneError,MgmtSyncError,LockTimeout):
+                generation_status="GENERATION_PENDING"
+                logging.getLogger(__name__).warning("Port rollback generation staging pending; runtime unchanged")
         retirement=(heartbeat or {}).get("port_web_retirement_intent")
         retirement_status=None
         if retirement is not None:
@@ -246,6 +263,8 @@ def _reconcile_once(root: Optional[str] = None) -> dict:
                 result={**result,"port_web_retirement_state":retirement_status}
             if rollback_status is not None and isinstance(result,dict):
                 result={**result,"port_web_rollback_state":rollback_status}
+            if generation_status is not None and isinstance(result,dict):
+                result={**result,"port_web_rollback_generation_state":generation_status}
             if ((heartbeat or {}).get("web_relay_review_v3") is True
                     and isinstance(result,dict)):
                 hint={**result,"web_relay_review_v3":True}

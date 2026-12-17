@@ -395,6 +395,46 @@ def render_frpc_toml_text(
     return "\n".join(lines) + "\n"
 
 
+def render_port_rollback_candidate(canonical,state,stage):
+    """Detached single-proxy draft; no config write or start authority.
+
+    Reuse the exact installed common transport. Never copy other proxies or
+    admin listeners, interpolate shell text, or add unreviewed metadata.
+    """
+    from frp_frontend import _validate_port_rollback_generation
+    from drlink_frpc_supervisor import split_config
+    _validate_port_rollback_generation(stage)
+    intent=stage["intent"]
+    candidate=stage["candidate"]["registry_service"]
+    name=intent["candidate_proxy_name"]
+    # Flat canonical TOML only; ordinary supervisor has the same boundary.
+    children=split_config(canonical)
+    common=canonical.split("[[proxies]]",1)[0].strip()
+    if (name in children or intent["candidate_proxy_id"] in state.get("services",{})
+            or re.search(r"^\s*(?:metadatas|user|includes)\b",common,re.M)
+            or state.get("host_id")!=name.rsplit("-"+intent["candidate_proxy_id"],1)[0]):
+        raise ValueError("Port rollback candidate collides with canonical Agent runtime")
+    # Do not permit numeric collision with any surviving native proxy.
+    for child_name,text in children.items():
+        if not child_name:
+            continue
+        ports=re.findall(r"^remotePort\s*=\s*(\d+)\s*$",text,re.M)
+        if len(ports)!=1 or int(ports[0])==intent["candidate_port"]:
+            raise ValueError("Port rollback candidate conflicts with Agent runtime Port")
+    if any(isinstance(item,dict) and item.get("remote_port")==intent["candidate_port"]
+            for item in state.get("services",{}).values()):
+        raise ValueError("Port rollback candidate conflicts with Agent state Port")
+    # Only a digest/challenge marker goes in this inert draft. The enrolled
+    # signature is returned separately over the signed management lifecycle.
+    draft=common+"\n\n"+'metadatas.drlinkRollbackStage = '+json.dumps(stage["digest"])+"\n"
+    draft+='[[proxies]]\nname = '+json.dumps(name)+"\n"
+    draft+='type = "tcp"\nlocalIP = '+json.dumps(candidate["local_ip"])+"\n"
+    draft+="localPort = %d\nremotePort = %d\n"%(candidate["local_port"],candidate["remote_port"])
+    if set(split_config(draft))!={name}:
+        raise ValueError("Port rollback draft identity changed")
+    return draft
+
+
 def _load_customer_proxy(root):
     """Return (saved Agent customer proxy or None, error text).
 

@@ -1604,7 +1604,7 @@ def _port_finalization_records(plane):
 
 
 # Installed payload capability for the existing verified-update/restore gates.
-PORT_TRANSITION_RESTORE_FLOOR = 5
+PORT_TRANSITION_RESTORE_FLOOR = 6
 
 
 def has_port_transition_state(conn):
@@ -4017,6 +4017,13 @@ def _port_rollback_holds(plane):
         result[sid]=hold
         ports.add(intent["candidate_port"])
         names.add(intent["candidate_proxy_name"])
+    # A generation is subordinate to the exact existing hold, never a
+    # separate authority. Validate linkage even on allocator/FRPS reads.
+    for key, in plane.conn.execute("SELECT key FROM system_meta WHERE key GLOB ?",
+            (_PORT_WEB_ROLLBACK_GENERATION_PREFIX+"*",)):
+        sid=key[len(_PORT_WEB_ROLLBACK_GENERATION_PREFIX):]
+        if sid not in result or _port_rollback_generation(plane,sid,result[sid]) is None:
+            raise ValueError("orphan Port rollback generation")
     return result
 
 
@@ -4248,6 +4255,313 @@ def _commit_port_rollback_reservation(plane,hold,state):
     return result
 
 
+_PORT_WEB_ROLLBACK_GENERATION_PREFIX="port_web_rollback_generation:"
+_PORT_WEB_AGENT_ROLLBACK_GENERATION_PREFIX="port_web_agent_rollback_generation:"
+
+
+def _rollback_generation_candidate(intent,selector):
+    """Exact non-serving successor projection, not a generic Registry service."""
+    from drlink_mgmt_sync import validate_pending_web_selector_review,MgmtSyncError
+    try:
+        validate_pending_web_selector_review(selector)
+    except MgmtSyncError as exc:
+        raise ValueError("invalid Port rollback generation selector") from exc
+    destination=selector["destination"]
+    service=selector["service"]
+    if service["type"]!="tcp" or service["application"] not in ("http","https"):
+        raise ValueError("rollback generation requires reviewed Web Service Object")
+    # Keep the canonical publication name and ID. The distinct runtime ID is
+    # deliberately not an ordinary legacy alias or an enrollment seed.
+    return {"publication_id":intent["publication_id"],"owner_id":intent["owner_id"],
+        "name":intent["name"],"generation":intent["next_generation"],
+        "proxy_id":intent["candidate_proxy_id"],"proxy_name":intent["candidate_proxy_name"],
+        "registry_service":{"name":intent["name"],"protocol":"tcp",
+            "local_ip":destination["target_host"],"local_port":service["port"],
+            "remote_port":intent["candidate_port"],"preset":"custom","enabled":False,
+            "v24_remote_service":True,"pool_class":"normal"},
+        "publication":{"id":intent["publication_id"],"client_id":intent["owner_id"],
+            "name":intent["name"],"row_version":intent["next_generation"],"publication_mode":"port",
+            "service_type":"tcp","target_mode":destination["target_mode"],
+            "target_host":destination["target_host"],"target_port":service["port"],
+            "public_port":intent["candidate_port"],"public_hostname":None,"enabled":0,"released":0},
+        "selector_digest":_web_ingress_digest(selector)}
+
+
+def _validate_port_rollback_generation(stage):
+    fields={"version","state","activation","intent","reservation_digest","selector",
+        "candidate","challenge","issued_at","expires_at","native_proof_digest","digest"}
+    if (not isinstance(stage,dict) or set(stage)!=fields or type(stage["version"]) is not int
+            or stage["version"]!=1 or stage["state"]!="STAGE_GENERATION"
+            or stage["activation"]!="NOT_ACTIVE"
+            or any(not isinstance(stage[k],str) or not re.fullmatch(r"[0-9a-f]{64}",stage[k])
+                for k in ("reservation_digest","native_proof_digest","challenge","digest"))
+            or type(stage["issued_at"]) is not int or type(stage["expires_at"]) is not int
+            or not 0<stage["expires_at"]-stage["issued_at"]<=120
+            or stage["digest"]!=_web_ingress_digest({k:v for k,v in stage.items() if k!="digest"})):
+        raise ValueError("invalid Port rollback generation stage")
+    intent=_validate_port_rollback_intent(stage["intent"])
+    if (not intent["issued_at"]<=stage["issued_at"]<stage["expires_at"]<=intent["expires_at"]
+            or stage["candidate"]!=_rollback_generation_candidate(intent,stage["selector"])):
+        raise ValueError("Port rollback generation projection changed")
+    return stage
+
+
+def _rollback_generation_signature_message(receipt):
+    import frp_mgmt_auth as mgmt
+    # Domain separation from management HTTP requests, retirement and release.
+    return mgmt.canonical_json({"domain":"drlink.port-rollback.generation-observation.v1",
+        "observation":{k:v for k,v in receipt.items() if k!="signature"}})
+
+
+def _validate_port_rollback_generation_ack(ack,stage,*,public_key=None):
+    import base64
+    import frp_mgmt_auth as mgmt
+    _validate_port_rollback_generation(stage)
+    intent=stage["intent"]
+    fields={"version","state","activation","stage_digest","owner_id","publication_id",
+        "server_epoch","generation","candidate_digest","configuration_digest",
+        "observed_at","signature"}
+    if (not isinstance(ack,dict) or set(ack)!=fields or type(ack["version"]) is not int
+            or ack["version"]!=1 or ack["state"]!="GENERATION_STAGED"
+            or ack["activation"]!="NOT_ACTIVE"
+            or any(ack[k]!=intent[k] for k in ("owner_id","publication_id","server_epoch"))
+            or type(ack["generation"]) is not int or ack["generation"]!=intent["next_generation"]
+            or ack["stage_digest"]!=stage["digest"]
+            or ack["candidate_digest"]!=_web_ingress_digest(stage["candidate"])
+            or not isinstance(ack["configuration_digest"],str)
+            or not re.fullmatch(r"[0-9a-f]{64}",ack["configuration_digest"])
+            or type(ack["observed_at"]) is not int
+            or not stage["issued_at"]<=ack["observed_at"]<stage["expires_at"]
+            or not isinstance(ack["signature"],str) or not 1<=len(ack["signature"])<=160):
+        raise ValueError("invalid Port rollback generation observation")
+    try:
+        signature=base64.b64decode(ack["signature"],validate=True)
+        if not 8<=len(signature)<=80 or base64.b64encode(signature).decode("ascii")!=ack["signature"]:
+            raise ValueError("invalid signature encoding")
+    except (ValueError,TypeError) as exc:
+        raise ValueError("invalid Port rollback generation signature") from exc
+    if public_key is not None and not mgmt.verify_signature(public_key,
+            _rollback_generation_signature_message(ack),ack["signature"]):
+        raise ValueError("Port rollback generation signature rejected")
+    return ack
+
+
+def _port_rollback_generation(plane,sid,hold=None):
+    record=_read_port_web_operation(plane,_PORT_WEB_ROLLBACK_GENERATION_PREFIX,sid)
+    if record is None:
+        return None
+    if not isinstance(record,dict) or set(record)!={"stage","ack"}:
+        raise ValueError("invalid retained rollback generation")
+    stage=_validate_port_rollback_generation(record["stage"])
+    if hold is None:
+        hold=_port_rollback_holds(plane).get(sid)
+    if (hold is None or hold["state"] not in ("RESERVED","ABORTING")
+            or stage["intent"]["publication_id"]!=sid
+            or stage["intent"]!=hold["request"]["intent"]
+            or stage["selector"]!=hold["request"]["review"]["selector"]):
+        raise ValueError("Port rollback generation has no exact reservation")
+    # ABORTING retains the prior RESERVED digest; no effect has been granted.
+    reserved={k:v for k,v in hold.items() if k not in ("abort_proof","digest")}
+    reserved["state"]="RESERVED"
+    if stage["reservation_digest"]!=_web_ingress_digest(reserved):
+        raise ValueError("Port rollback generation reservation changed")
+    if record["ack"] is not None:
+        _validate_port_rollback_generation_ack(record["ack"],stage)
+    return record
+
+
+def _store_port_rollback_generation(plane,sid,record):
+    plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (_PORT_WEB_ROLLBACK_GENERATION_PREFIX+sid,json.dumps(record,sort_keys=True,separators=(",",":"))))
+
+
+def _assert_port_rollback_generation_current(plane,hold,cfg,state):
+    """Recheck the existing reserved predecessor, not an arbitrary candidate."""
+    if hold["state"]!="RESERVED":
+        raise ValueError("Port rollback generation requires RESERVED claim")
+    _assert_port_rollback_hold_sqlite(plane,hold)
+    if (_web_ingress_digest(cfg)!=hold["request"]["review"]["config_digest"]
+            or _port_rollback_registry_successor(hold,state)!=state
+            or plan_pending_web_ingress(plane)["digest"]!=hold["request"]["review"]["plan_digest"]):
+        raise ValueError("Port rollback generation predecessor changed")
+    intent=hold["request"]["intent"]
+    from drlink_runtime_policy import build_proxy_map
+    if intent["candidate_proxy_name"] in build_proxy_map(plane):
+        raise ValueError("Port rollback candidate already mapped by ordinary policy")
+
+
+def _stage_port_rollback_generation(plane,hold,cfg,state,proof):
+    """Persist a detached exact successor under the existing native owner."""
+    import time,secrets
+    sid=hold["request"]["intent"]["publication_id"]
+    if not plane.conn.in_transaction or _port_rollback_holds(plane).get(sid)!=hold:
+        raise ValueError("Port rollback generation reservation changed")
+    _assert_port_rollback_generation_current(plane,hold,cfg,state)
+    intent=hold["request"]["intent"]
+    now=int(time.time())
+    if not intent["issued_at"]<=now<intent["expires_at"]:
+        raise ValueError("Port rollback generation requires unexpired review")
+    _validate_port_rollback_native_proof(hold["request"],proof)
+    if proof["observed_at"]<hold["proof"]["observed_at"]:
+        raise ValueError("Port rollback generation observation predates reservation")
+    prior=_port_rollback_generation(plane,sid,hold)
+    if prior is not None and now<prior["stage"]["expires_at"]:
+        return prior
+    # Renew only this non-executable stage, after fresh native proof.
+    # A later actual execution grant must never use this renewal path.
+    selector=hold["request"]["review"]["selector"]
+    stage={"version":1,"state":"STAGE_GENERATION","activation":"NOT_ACTIVE",
+        "intent":intent,"reservation_digest":hold["digest"],"selector":selector,
+        "candidate":_rollback_generation_candidate(intent,selector),
+        "challenge":secrets.token_hex(32),"issued_at":now,"expires_at":min(now+120,intent["expires_at"]),
+        "native_proof_digest":proof["digest"]}
+    stage["digest"]=_web_ingress_digest(stage)
+    _validate_port_rollback_generation(stage)
+    result={"stage":stage,"ack":None}
+    _store_port_rollback_generation(plane,sid,result)
+    return result
+
+
+def port_rollback_generation_delivery(plane,auth,epoch,ack=None):
+    """Existing signed HTTPS lifecycle only, with separate portable proof."""
+    import time
+    if auth.allocator is None or not epoch:
+        raise ValueError("Port rollback generation requires enrolled epoch")
+    def writer(cfg,state):
+        client=state["clients"].get(auth.machine_id)
+        if (auth.allocator.load_registry()!=state or
+                _relay_management_identity(client)!=_relay_management_identity(auth.client)
+                or any(mid!=auth.machine_id and isinstance(other,dict)
+                    and other.get("mgmt_status")=="enrolled"
+                    and other.get("mgmt_fingerprint")==client.get("mgmt_fingerprint")
+                    for mid,other in state["clients"].items())):
+            raise ValueError("Port rollback generation enrollment changed")
+        current=[]
+        for sid,hold in _port_rollback_holds(plane).items():
+            intent=hold["request"]["intent"]
+            if (hold["state"]!="RESERVED" or intent["owner_id"]!=auth.machine_id
+                    or intent["server_epoch"]!=epoch
+                    or hold["request"]["review"]["enrollment_binding"]!=_relay_management_identity(client)):
+                continue
+            record=_port_rollback_generation(plane,sid,hold)
+            if record is None or not record["stage"]["issued_at"]<=int(time.time())<record["stage"]["expires_at"]:
+                continue
+            try:
+                _assert_port_rollback_generation_current(plane,hold,cfg,state)
+            except ValueError:
+                continue
+            current.append(record)
+        if len(current)!=1:
+            if ack is not None:
+                raise ValueError("Port rollback generation observation not owned or stale")
+            return {}
+        record=current[0]
+        stage=record["stage"]
+        if ack is not None:
+            _validate_port_rollback_generation_ack(ack,stage,public_key=client["mgmt_pubkey"])
+            if record["ack"] is not None and record["ack"]!=ack:
+                raise ValueError("Port rollback generation observation changed")
+            if record["ack"] is None:
+                record={**record,"ack":ack}
+                _store_port_rollback_generation(plane,stage["intent"]["publication_id"],record)
+        result={"port_web_rollback_generation":stage}
+        if record["ack"] is not None:
+            # Recheck retained signature against current enrollment before
+            # every readback; an ordinary digest is not authentication.
+            _validate_port_rollback_generation_ack(record["ack"],stage,public_key=client["mgmt_pubkey"])
+            result["port_web_rollback_generation_ack"]=record["ack"]
+        return result
+    return _port_rollback_snapshot(plane,writer,write=ack is not None)
+
+
+def store_agent_port_rollback_generation(plane,stage,*,root=None,observed_epoch):
+    """Stage one signed native child configuration; never start or edit FRPC."""
+    import time
+    import drlink_v24 as v24
+    import drlink_v24_runtime as runtime
+    import frp_mgmt_auth as mgmt
+    from drlink_mgmt_sync import _identity_key_path
+    from frp_control_locks import ExclusiveFileLock
+    from drlink_runtime_policy import expected_proxy_name
+    _validate_port_rollback_generation(stage)
+    intent=stage["intent"]
+    sid=intent["publication_id"]
+    identity=v24.load_agent_identity(root)
+    if (observed_epoch!=intent["server_epoch"] or identity.get("machine_id")!=intent["owner_id"]
+            or expected_proxy_name(identity.get("hostname") or "",intent["owner_id"],
+                intent["candidate_proxy_id"])!=intent["candidate_proxy_name"]
+            or plane.conn.in_transaction):
+        raise ValueError("Port rollback generation Agent identity or epoch changed")
+    path=runtime._client_state_path(root)
+    with ExclusiveFileLock(path.with_name("client-synchronize.lock"),timeout=0), \
+         ExclusiveFileLock(path.with_name("client-runtime-apply.lock"),timeout=0):
+        def writer():
+            now=int(time.time())
+            if not stage["issued_at"]<=now<stage["expires_at"]:
+                raise ValueError("Port rollback generation stage expired")
+            observation=_read_port_web_operation(plane,_PORT_WEB_AGENT_ROLLBACK_PREFIX,sid)
+            if (not isinstance(observation,dict) or set(observation)!={"intent","ack"}
+                    or observation["intent"]!=intent):
+                raise ValueError("Port rollback generation local observation unavailable")
+            ack=_validate_port_rollback_ack(observation["ack"],intent)
+            guard=agent_port_web_executions(plane.conn).get(intent["name"].casefold())
+            if (guard is None or guard["intent"]["digest"]!=intent["retirement_intent_digest"]
+                    or guard["intent"]["publication_id"]!=sid
+                    or ack["local_state"] not in ("PORT_ARMED","FQDN_ADOPTED")
+                    or ("release" in guard)!=(intent["phase"]=="RELEASED")):
+                raise ValueError("Port rollback generation local retirement guard changed")
+            # Recheck current local row/catalog, not merely the previous ACK.
+            row=plane.conn.execute("SELECT name,endpoint_port,pending_allocation,delete_pending,pool_class "
+                "FROM agent_remote_services WHERE name=? COLLATE NOCASE",(intent["name"],)).fetchone()
+            if intent["phase"]=="LEGACY_FENCED":
+                if row is None or tuple(row)!=(intent["name"],intent["original_port"],0,0,"normal"):
+                    raise ValueError("Port rollback generation local endpoint changed")
+            else:
+                pub=v24.pending_web_agent_record(plane,intent["name"])
+                if (row is not None or pub is None or pub["id"]!=sid or pub["generation"]!=intent["generation"]
+                        or pub["server_epoch"]!=observed_epoch
+                        or guard["release"]["release_digest"]!=intent["release_digest"]):
+                    raise ValueError("Port rollback generation local FQDN changed")
+            # For compensation, retain exact original target. A changed
+            # destination requires a separately reviewed Agent target contract.
+            candidate=stage["candidate"]["registry_service"]
+            if (candidate["local_ip"],candidate["local_port"])!=(guard["intent"]["target_host"],guard["intent"]["target_port"]):
+                raise ValueError("Port rollback generation target differs from retired Agent endpoint")
+            state=runtime.load_client_state(root,strict=True)
+            config=runtime._frpc_toml_path(root).read_text(encoding="utf-8")
+            draft=runtime.render_port_rollback_candidate(config,state,stage)
+            draft_digest=hashlib.sha256(draft.encode("utf-8")).hexdigest()
+            key_path=_identity_key_path(root)
+            public_key=mgmt.canonicalize_pubkey_from_private(key_path)
+            prior=_read_port_web_operation(plane,_PORT_WEB_AGENT_ROLLBACK_GENERATION_PREFIX,sid)
+            if prior is not None:
+                if not isinstance(prior,dict) or set(prior)!={"stage","ack"}:
+                    raise ValueError("invalid local Port rollback generation")
+                old=_validate_port_rollback_generation(prior["stage"])
+                _validate_port_rollback_generation_ack(prior["ack"],old,public_key=public_key)
+                if old["intent"]["publication_id"]!=sid:
+                    raise ValueError("local Port rollback generation identity changed")
+                if old==stage:
+                    if prior["ack"]["configuration_digest"]!=draft_digest:
+                        raise ValueError("Port rollback generation local configuration changed")
+                    return prior["ack"]
+                if now<old["expires_at"]:
+                    raise ValueError("different local rollback generation retained")
+            receipt={"version":1,"state":"GENERATION_STAGED","activation":"NOT_ACTIVE",
+                "stage_digest":stage["digest"],"owner_id":intent["owner_id"],"publication_id":sid,
+                "server_epoch":observed_epoch,"generation":intent["next_generation"],
+                "candidate_digest":_web_ingress_digest(stage["candidate"]),
+                "configuration_digest":draft_digest,"observed_at":now}
+            receipt["signature"]=mgmt.management_request_signer(key_path)(
+                _rollback_generation_signature_message(receipt))
+            _validate_port_rollback_generation_ack(receipt,stage,public_key=public_key)
+            plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (_PORT_WEB_AGENT_ROLLBACK_GENERATION_PREFIX+sid,json.dumps({"stage":stage,"ack":receipt},
+                    sort_keys=True,separators=(",",":"))))
+            return receipt
+        return plane.operate("stage Port rollback generation","Signed detached native candidate; no runtime change",writer)
+
+
 def _prepare_port_rollback_abort(plane,hold,proof):
     """Mark an exact non-executable hold for withdrawal before registry writes."""
     sid=hold["request"]["intent"]["publication_id"]
@@ -4277,6 +4591,10 @@ def _commit_port_rollback_abort(plane,hold,state):
                 "AND client_id=? AND service_id=? AND service_name=? AND released=0",
                 (intent["candidate_port"],intent["owner_id"],sid,intent["name"])).rowcount!=1:
             raise ValueError("Port rollback abort SQLite reservation changed")
+    if _port_rollback_generation(plane,sid,hold) is not None:
+        if plane.conn.execute("DELETE FROM system_meta WHERE key=?",
+                (_PORT_WEB_ROLLBACK_GENERATION_PREFIX+sid,)).rowcount!=1:
+            raise ValueError("Port rollback generation withdrawal changed")
     for prefix in (_PORT_WEB_ROLLBACK_HOLD_PREFIX,_PORT_WEB_ROLLBACK_PREFIX):
         if plane.conn.execute("DELETE FROM system_meta WHERE key=?",(prefix+sid,)).rowcount!=1:
             raise ValueError("Port rollback abort request changed")
@@ -4364,6 +4682,40 @@ class NativePortRollbackReservation:
                     return _prepare_port_rollback_reservation(plane,record,cfg,state,proof)
                 hold=plane.operate("prepare Port rollback reservation","Retain numeric candidate quarantine",prepare)
             return self._reconcile_registry(hold)
+
+    def stage_generation(self,sid,digest):
+        """Exact reserved candidate staging, no runtime or publication effect."""
+        from frp_control_locks import acquire_lifecycle_lock
+        from frp_server_config import load_config
+        plane=self.plane
+        if plane.conn.in_transaction:
+            raise ValueError("Port rollback generation requires independent transaction")
+        path=self.generation.base/"etc/drlink/config.json"
+        with acquire_lifecycle_lock(self.generation.base,timeout=30),self.allocator.remote_service_transaction():
+            cfg=load_config(path)
+            registry=_port_web_migration_registry(plane,cfg)
+            if (Path(self.allocator.registry_file).resolve()!=registry.resolve()
+                    or registry.is_symlink() or not registry.is_file()):
+                raise ValueError("Port rollback generation registry identity changed")
+            hold=_port_rollback_holds(plane).get(sid)
+            if hold is None or hold["state"]!="RESERVED" or hold["request"]["intent"]["digest"]!=digest:
+                raise ValueError("Port rollback generation reservation unavailable")
+            self.assert_current(hold)
+            state=self.allocator.load_registry()
+            mirror=registry.resolve().parent.parent/"registry.json"
+            if mirror!=registry.resolve() and os.path.lexists(mirror):
+                if mirror.is_symlink() or not mirror.is_file():
+                    raise ValueError("Port rollback generation legacy registry unavailable")
+                legacy=_read_port_web_migration_registry(mirror)
+                if _port_rollback_registry_successor(hold,legacy)!=legacy:
+                    raise ValueError("Port rollback generation legacy reservation changed")
+            proof=observe_port_rollback_candidate_absence(plane,hold["request"])
+            def writer():
+                self.assert_current(hold)
+                if load_config(path)!=cfg or self.allocator.load_registry()!=state:
+                    raise ValueError("Port rollback generation authority changed")
+                return _stage_port_rollback_generation(plane,hold,cfg,state,proof)
+            return plane.operate("stage Port rollback generation","Retain exact detached successor",writer)
 
     def abort(self,sid,digest):
         """Explicit withdrawal only; expiry alone never releases a claim."""

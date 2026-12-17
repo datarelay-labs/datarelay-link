@@ -4477,15 +4477,16 @@ class SharedRelayFrontendOwner:
                 raise ValueError("Port finalization consent cohort unavailable")
             return frontend.assert_port_finalization_consents(review,retained["consents"])
 
-    def reconcile_port_rollback_readiness(self,*,reserve_digest=None,abort_digest=None):
+    def reconcile_port_rollback_readiness(self,*,reserve_digest=None,abort_digest=None,stage_digest=None):
         """Selected native owner; reserve/abort only on exact internal dispatch.
 
         Ordinary reconciliation never reserves from a review or observation.
         The compensating transaction coordinator supplies the exact digest.
         """
-        if reserve_digest is not None and abort_digest is not None:
-            raise ValueError("Port rollback reservation and abort are exclusive")
-        dispatch_digest=abort_digest if abort_digest is not None else reserve_digest
+        choices=[d for d in (reserve_digest,abort_digest,stage_digest) if d is not None]
+        if len(choices)>1:
+            raise ValueError("Port rollback reservation, abort and staging are exclusive")
+        dispatch_digest=choices[0] if choices else None
         import frp_frontend as frontend
         import drlink_mcp_tls as tls
         from drlink_control_db import ControlPlaneError
@@ -4498,8 +4499,14 @@ class SharedRelayFrontendOwner:
             try:
                 holds=frontend._port_rollback_holds(plane)
                 if holds and dispatch_digest is None:
-                    return {"state":"ROLLBACK_RESERVATION_"+next(iter(holds.values()))["state"],
-                        "activation":"NOT_ACTIVE"}
+                    sid,hold=next(iter(holds.items()))
+                    generation=frontend._port_rollback_generation(plane,sid,hold)
+                    if generation is not None and hold["state"]=="RESERVED":
+                        stage_record=generation["stage"]
+                        status=("EXPIRED" if not stage_record["issued_at"]<=int(time.time())<stage_record["expires_at"]
+                            else "STAGED" if generation["ack"] is not None else "PENDING")
+                        return {"state":"ROLLBACK_GENERATION_"+status,"activation":"NOT_ACTIVE"}
+                    return {"state":"ROLLBACK_RESERVATION_"+hold["state"],"activation":"NOT_ACTIVE"}
                 active=[]
                 for key,value in plane.conn.execute("SELECT key,value FROM system_meta WHERE key GLOB ?",
                         (frontend._PORT_WEB_ROLLBACK_PREFIX+"*",)):
@@ -4585,6 +4592,10 @@ class SharedRelayFrontendOwner:
                         self.generation,current=current)
                     if abort_digest is not None:
                         return owner.abort(record["intent"]["publication_id"],abort_digest)
+                    if stage_digest is not None:
+                        staged=owner.stage_generation(record["intent"]["publication_id"],stage_digest)
+                        return {"state":"ROLLBACK_GENERATION_"+("STAGED" if staged["ack"] is not None else "PENDING"),
+                            "activation":"NOT_ACTIVE","stage_digest":staged["stage"]["digest"]}
                     hold=owner.run(record["intent"]["publication_id"],reserve_digest)
                     return {"state":"ROLLBACK_RESERVATION_"+hold["state"],"activation":"NOT_ACTIVE",
                         "reservation_digest":hold["digest"]}

@@ -54,18 +54,18 @@ class PortTransitionUpdateFloor(unittest.TestCase):
         self.assert_payload()
     def test_retained_server_history(self):
         self.retain("port_web_finalization_hold:example")
-        for version in (0,1,2,3,4):
+        for version in (0,1,2,3,4,5):
             self.write_modules(version)
             with self.assertRaisesRegex(ValueError,"PORT_TRANSITION_FLOOR"):
                 assert_server_execution_candidate_compatible(self.root,self.source)
             with self.assertRaisesRegex(ValueError,"PORT_TRANSITION_FLOOR"):
                 assert_server_execution_payload_compatible(self.root,self.payload)
-        self.write_modules(5)
+        self.write_modules(6)
         assert_server_execution_candidate_compatible(self.root,self.source)
         assert_server_execution_payload_compatible(self.root,self.payload)
     def test_retained_agent_guard(self):
         self.retain("port_web_agent_execution:example")
-        for version in (0,1,2,3,4):
+        for version in (0,1,2,3,4,5):
             self.write_modules(version)
             with self.assertRaisesRegex(ValueError,"PORT_TRANSITION_FLOOR"):
                 assert_agent_execution_candidate_compatible(self.state,self.source,
@@ -73,20 +73,20 @@ class PortTransitionUpdateFloor(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"PORT_TRANSITION_FLOOR"):
                 assert_agent_execution_payload_compatible(self.state,self.payload,
                     port_db=self.db,installed_module=self.installed)
-        self.write_modules(5)
+        self.write_modules(6)
         self.assert_candidate(self.source);self.assert_payload()
     def test_bundle_inspection_is_data_only(self):
         self.retain("port_web_cutover:example")
         bundle=self.root/"candidate.sh"
-        for version in (4,5):
+        for version in (5,6):
             data=base64.b64encode(("PORT_TRANSITION_RESTORE_FLOOR = %d\n"%version).encode()).decode()
             bundle.write_text("#!/bin/bash\nexit 97\nbase64 -d >\"$TMP/lib/frp_frontend.py\" <<'B64'\n"+data+"\nB64\n")
-            if version==4:
+            if version==5:
                 with self.assertRaisesRegex(ValueError,"PORT_TRANSITION_FLOOR"):
                     self.assert_candidate(bundle,bundle=True)
             else:self.assert_candidate(bundle,bundle=True)
     def test_lost_history_fails_closed(self):
-        self.installed.write_text("PORT_TRANSITION_RESTORE_FLOOR = 5\n")
+        self.installed.write_text("PORT_TRANSITION_RESTORE_FLOOR = 6\n")
         self.db.unlink()
         for stage in ("missing","empty","corrupt"):
             if stage=="empty":self.db.touch()

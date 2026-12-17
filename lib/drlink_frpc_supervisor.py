@@ -55,6 +55,13 @@ def split_config(text):
     return result
 
 
+def reject_detached_rollback_candidate(text):
+    """A detached candidate draft is never ordinary auto-restart authority."""
+    common=text.split("[[proxies]]",1)[0]
+    if re.search(r"^\s*metadatas\.drlinkRollbackStage\s*=",common,re.M):
+        raise ValueError("detached Port rollback candidate requires dedicated execution owner")
+
+
 def suppress_retired_proxy_config(text,records):
     """Filter only the explicitly retired legacy proxy and its historical alias."""
     if not records:
@@ -546,6 +553,7 @@ class Supervisor:
         # Save the pre-read fingerprint so a racing replacement is detected.
         fingerprint = self._stat_config()
         text=self.config.read_text()
+        reject_detached_rollback_candidate(text)
         records=installed_port_retirement_records(self.config)
         effective=suppress_retired_proxy_config(text,records)
         desired=split_config(effective)
@@ -699,7 +707,9 @@ if __name__=='__main__':
     os.umask(0o077)
     config=Path('/etc/frp/frpc.toml')
     # Preserve explicitly provisioned legacy authenticated Admin API settings.
-    if re.search(r'^\s*webServer\.',config.read_text(),re.M):
+    text=config.read_text()
+    reject_detached_rollback_candidate(text)
+    if re.search(r'^\s*webServer\.',text,re.M):
         if installed_port_retirement_records(config):
             raise ValueError("Retained Port retirement requires native supervised runtime")
         os.execv('/usr/local/bin/frpc',['frpc','-c',str(config)])

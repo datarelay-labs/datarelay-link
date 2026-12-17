@@ -2197,7 +2197,7 @@ class HsiServiceHostnames(unittest.TestCase):
             for lid in list(supervisor._lanes):
                 supervisor.stop(lid)
 
-    def _exercise_port_rollback_reservation(self,rb,proof,real,mod,registry):
+    def _exercise_port_rollback_reservation(self,rb,proof,real,mod,registry,ap,agent_root,owner_key):
         """Actual SQLite and allocator mirror/live CAS, synthetic native proof."""
         import time
         import frp_frontend as f
@@ -2308,6 +2308,126 @@ class HsiServiceHostnames(unittest.TestCase):
             self.assertEqual(f.port_rollback_delivery(self.plane,
                 __import__("drlink_mgmt_sync").MgmtAuthContext(OWNER_A,durable["clients"][OWNER_A],"fixture",1,allocator=real),
                 ri["server_epoch"]),{})
+            # Stage an exact successor while the reviewed request is current.
+            # Recovered numeric claims alone cannot stage after expiry.
+            with mock.patch("time.time",return_value=ri["expires_at"]+1):
+                with self.assertRaisesRegex(ValueError,"unexpired review"):
+                    owner.stage_generation(sid,ri["digest"])
+            staged=owner.stage_generation(sid,ri["digest"])
+            stage=staged["stage"]
+            self.assertEqual(owner.stage_generation(sid,ri["digest"]),staged)
+            self.assertEqual(stage["candidate"]["publication"]["row_version"],ri["next_generation"])
+            self.assertEqual(stage["candidate"]["registry_service"]["remote_port"],port)
+            self.assertIs(stage["candidate"]["registry_service"]["enabled"],False)
+            self.assertEqual(f.plan_pending_web_ingress(self.plane),before_plan)
+            self.assertEqual(real.load_registry(),durable)
+            import drlink_mgmt_sync as sync
+            import drlink_v24_runtime as runtime
+            import drlink_frpc_supervisor as supervisor
+            from cryptography.hazmat.primitives import serialization
+            key=agent_root/"etc/frp/client-identity.key"
+            key.write_bytes(owner_key.private_bytes(serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,serialization.NoEncryption()))
+            key.chmod(0o600)
+            auth=sync.MgmtAuthContext(OWNER_A,durable["clients"][OWNER_A],"fixture",1,allocator=real)
+            caps={"state":"connected","port_web_rollback_observation_v1":True,
+                "port_web_rollback_generation_v1":True,
+                "remote_service_capabilities":list(v24.MANAGED_REQUEST_CAPABILITIES)}
+            self.assertNotIn("port_web_rollback_generation",sync.server_report_agent_lifecycle(
+                self.plane,auth,{**caps,"port_web_rollback_generation_v1":False}))
+            response=sync.server_report_agent_lifecycle(self.plane,auth,caps)
+            self.assertEqual(response["port_web_rollback_generation"],stage)
+            self.assertEqual(f.port_rollback_generation_delivery(self.plane,auth,"foreign"),{})
+            config=runtime._frpc_toml_path(str(agent_root))
+            state_path=runtime._client_state_path(str(agent_root))
+            original_config=config.read_text()
+            original_state=state_path.read_text()
+            local_guard=f.agent_port_web_executions(ap.conn)
+            with self.assertRaisesRegex(ValueError,"identity or epoch"):
+                f.store_agent_port_rollback_generation(ap,stage,root=str(agent_root),observed_epoch="foreign")
+            if ri["phase"]=="RELEASED":
+                # Existing sibling owns the proposed number locally. Reject
+                # until fixture projects an unrelated, non-conflicting Port.
+                with self.assertRaisesRegex(ValueError,"conflicts with Agent runtime Port"):
+                    f.store_agent_port_rollback_generation(ap,stage,root=str(agent_root),observed_epoch=ri["server_epoch"])
+                state=json.loads(original_state)
+                state["services"]["other"]["remote_port"]=port+3
+                state_path.write_text(json.dumps(state))
+                config.write_text(original_config.replace("remotePort = "+str(port),"remotePort = "+str(port+3)))
+            untouched_config=config.read_bytes()
+            untouched_state=state_path.read_bytes()
+            receipt=f.store_agent_port_rollback_generation(ap,stage,root=str(agent_root),observed_epoch=ri["server_epoch"])
+            self.assertEqual(f.store_agent_port_rollback_generation(ap,stage,root=str(agent_root),observed_epoch=ri["server_epoch"]),receipt)
+            draft=runtime.render_port_rollback_candidate(config.read_text(),json.loads(state_path.read_text()),stage)
+            self.assertEqual(set(supervisor.split_config(draft)),{ri["candidate_proxy_name"]})
+            self.assertEqual(receipt["configuration_digest"],supervisor.digest(draft))
+            with self.assertRaisesRegex(ValueError,"dedicated execution owner"):
+                supervisor.reject_detached_rollback_candidate(draft)
+            # Validate the actual detached TOML against the pinned native
+            # FRP binary (verify only, no client/server network process).
+            import platform,tarfile,hashlib,subprocess
+            arch={"x86_64":"amd64","aarch64":"arm64"}.get(platform.machine())
+            if platform.system()=="Linux" and arch:
+                package=ROOT/"third_party/frp/v0.71.0"
+                archive=package/("binaries/frp_0.71.0_linux_"+arch+".tar.gz")
+                qualification=json.loads((package/"QUALIFICATION.json").read_text())
+                approved=next(v["sha256"] for v in qualification["supported_platforms"] if v["filename"]==archive.name)
+                self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(),approved)
+                binary=agent_root/"fixture-frpc"
+                with tarfile.open(archive) as tar:
+                    member=next(m for m in tar.getmembers() if m.name.endswith("/frpc") and m.isfile())
+                    binary.write_bytes(tar.extractfile(member).read())
+                binary.chmod(0o700)
+                detached=agent_root/"fixture-detached.toml"
+                detached.write_text(draft);detached.chmod(0o600)
+                checked=subprocess.run([str(binary),"verify","-c",str(detached)],stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,timeout=10)
+                self.assertEqual(checked.returncode,0,"pinned native FRPC rejected detached candidate")
+                detached.unlink();binary.unlink()
+            self.assertEqual(config.read_bytes(),untouched_config)
+            self.assertEqual(state_path.read_bytes(),untouched_state)
+            self.assertEqual(f.agent_port_web_executions(ap.conn),local_guard)
+            self.assertEqual(f._port_rollback_generation(self.plane,sid)["ack"],None)
+            tampered={**receipt,"configuration_digest":"0"*64}
+            with self.assertRaisesRegex(ValueError,"signature rejected"):
+                f.port_rollback_generation_delivery(self.plane,auth,ri["server_epoch"],tampered)
+            reply=sync.server_report_agent_lifecycle(self.plane,auth,{**caps,"port_web_rollback_generation_ack":receipt})
+            self.assertEqual(reply["port_web_rollback_generation_ack"],receipt)
+            self.assertEqual(f.port_rollback_generation_delivery(self.plane,auth,ri["server_epoch"],receipt),{
+                "port_web_rollback_generation":stage,"port_web_rollback_generation_ack":receipt})
+            signed=sync._with_response_mac(reply,auth)
+            with mock.patch.object(sync,"_load_response_mac",return_value=auth.client["mgmt_mac_key"]):
+                self.assertEqual(sync._verify_response_mac(dict(signed),request_nonce=auth.nonce,require_key=True)
+                    ["port_web_rollback_generation_ack"],receipt)
+                with self.assertRaises(sync.MgmtSyncError):
+                    sync._verify_response_mac({**signed,"port_web_rollback_generation_ack":tampered},
+                        request_nonce=auth.nonce,require_key=True)
+            reopened=ControlPlane(self.tmp,read_only=True)
+            try:
+                self.assertEqual(f._port_rollback_generation(reopened,sid),{"stage":stage,"ack":receipt})
+            finally:
+                reopened.close()
+            self.assertFalse(f.main_frps_registration_allowed(self.plane,
+                {"proxy_name":ri["candidate_proxy_name"],"proxy_type":"tcp","remote_port":port,
+                 "user":{"run_id":"fixture","metas":{"drlinkRollbackStage":stage["digest"]}}}))
+            self.assertEqual(f.plan_pending_web_ingress(self.plane),before_plan)
+            self.assertEqual(real.load_registry(),durable)
+            import drlink_runtime_policy as policy
+            self.assertEqual(policy.authorize_remote(self.plane,proxy_name=ri["candidate_proxy_name"],
+                source_ip="198.51.100.9")["decision"],"DENY")
+            # Renew the non-executable challenge only after expiry and fresh
+            # proof, never accept the old signed receipt for the new challenge.
+            if stage["expires_at"]<ri["expires_at"]:
+                with mock.patch("time.time",return_value=stage["expires_at"]):
+                    renewed=owner.stage_generation(sid,ri["digest"])
+                    self.assertNotEqual(renewed["stage"]["digest"],stage["digest"])
+                    self.assertIsNone(renewed["ack"])
+                    with self.assertRaisesRegex(ValueError,"invalid Port rollback generation observation"):
+                        f.port_rollback_generation_delivery(self.plane,auth,ri["server_epoch"],receipt)
+                    updated=f.store_agent_port_rollback_generation(ap,renewed["stage"],root=str(agent_root),
+                        observed_epoch=ri["server_epoch"])
+                    self.assertEqual(f.port_rollback_generation_delivery(self.plane,auth,ri["server_epoch"],updated)
+                        ["port_web_rollback_generation_ack"],updated)
             # An unrelated configuration revision invalidates compensation,
             # but must not prevent a freshly proven reserve-only withdrawal.
             if ri["phase"]=="RELEASED":
@@ -2344,6 +2464,7 @@ class HsiServiceHostnames(unittest.TestCase):
             self.assertEqual(f.read_port_rollback_holds(self.tmp),{})
             self.assertEqual(f.plan_pending_web_ingress(self.plane),before_plan)
             self.assertIsNone(f._port_rollback_record(self.plane,sid))
+            self.assertIsNone(f._port_rollback_generation(self.plane,sid))
             self.assertEqual(self.plane.conn.execute("SELECT released FROM port_reservations WHERE public_port=?",(port,)).fetchone()[0],
                 1 if ri["phase"]=="RELEASED" else 0)
             self.assertEqual(dict(self.plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone()),before_row)
@@ -2854,7 +2975,7 @@ class HsiServiceHostnames(unittest.TestCase):
                                     proof["digest"]=f._web_ingress_digest(proof)
                                     with mock.patch("time.time",return_value=grant["expires_at"]+1):
                                         held=self._exercise_port_rollback_reservation(f._port_rollback_record(self.plane,sid),
-                                            proof,real,mod,registry)
+                                            proof,real,mod,registry,ap,agent_root,owner_key)
                                     self.assertEqual(held["registry_before"]["state"],"RETAINED")
                                     self.assertEqual(f.agent_port_web_executions(ap.conn)["portal"]["intent"],intent)
                                     self.assertEqual(legacy()["reason"],"PORT_MIGRATION_LEGACY_FENCED")
@@ -3466,7 +3587,7 @@ class HsiServiceHostnames(unittest.TestCase):
                                         f.review_port_rollback_readiness(self.plane,sid,native_current=current,native_observe=lambda *_:proof)
                                     if rollback_reserve:
                                         held=self._exercise_port_rollback_reservation(f._port_rollback_record(self.plane,sid),
-                                            proof,real,mod,registry)
+                                            proof,real,mod,registry,ap,agent_root,owner_key)
                                         self.assertEqual(held["registry_before"]["state"],"ABSENT")
                                         self.assertEqual(f._port_finalization_records(self.plane)[sid],released)
                                         self.assertEqual(f.agent_port_web_executions(ap.conn),guard)
