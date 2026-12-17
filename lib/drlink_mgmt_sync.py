@@ -4018,12 +4018,14 @@ def server_report_agent_lifecycle(plane, auth: MgmtAuthContext, body: dict) -> d
                             for l in _web_relay_leases_locked(plane)[0].values())):
                     result["web_relay_port_finalization_v6"]=True
                 from frp_frontend import (_PORT_WEB_ROLLBACK_ADOPTION_PREFIX,
-                    _port_rollback_holds,_rollback_effect,_rollback_adoption)
+                    _port_rollback_holds,_rollback_effect,_rollback_adoption,_rollback_publication_preparation)
                 if (plane.conn.execute("SELECT 1 FROM system_meta WHERE key GLOB ? LIMIT 1",
                         (_PORT_WEB_ROLLBACK_ADOPTION_PREFIX+"*",)).fetchone()
                         and any(l["scope"]["owner_id"]==machine_id and l["phase"]=="RESERVED"
                             for l in _web_relay_leases_locked(plane)[0].values())):
                     for sid,hold in _port_rollback_holds(plane).items():
+                        if _rollback_publication_preparation(plane,sid,hold) is not None:
+                            continue
                         effect=_rollback_effect(plane,sid,hold)
                         if effect is not None and effect["state"]=="REGISTRY_COMMITTED":
                             adoption=_rollback_adoption(plane,sid,hold,effect)

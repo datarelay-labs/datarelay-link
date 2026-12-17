@@ -4555,16 +4555,20 @@ class SharedRelayFrontendOwner:
 
     def reconcile_port_rollback_readiness(self,*,reserve_digest=None,abort_digest=None,stage_digest=None,
             registration_stage=None,observe_grant=None,apply_grant=None,reverse_grant=None,adopt_grant=None,
-            recover_digest=None,recover_epoch=None,publication_grant=None):
+            recover_digest=None,recover_epoch=None,publication_grant=None,publication_commit=None,
+            publication_recover=None,publication_epoch=None):
         """Selected native owner; reserve/abort only on exact internal dispatch.
 
         Ordinary reconciliation never reserves from a review or observation.
         The compensating transaction coordinator supplies the exact digest.
         """
         choices=[d for d in (reserve_digest,abort_digest,stage_digest,recover_digest) if d is not None]
-        operations=[d for d in (registration_stage,observe_grant,apply_grant,reverse_grant,adopt_grant,publication_grant) if d is not None]
+        operations=[d for d in (registration_stage,observe_grant,apply_grant,reverse_grant,adopt_grant,
+            publication_grant,publication_recover) if d is not None]
         if (len(choices)>1 or len(operations)>1 or (operations and stage_digest is None)
-                or (recover_digest is None)!=(recover_epoch is None)):
+                or (recover_digest is None)!=(recover_epoch is None)
+                or publication_commit is not None and publication_grant is None
+                or (publication_recover is None)!=(publication_epoch is None)):
             raise ValueError("Port rollback reservation, abort and staging are exclusive")
         dispatch_digest=choices[0] if choices else None
         import frp_frontend as frontend
@@ -4580,6 +4584,10 @@ class SharedRelayFrontendOwner:
                 holds=frontend._port_rollback_holds(plane)
                 if holds and dispatch_digest is None:
                     sid,hold=next(iter(holds.items()))
+                    prepared=frontend._rollback_publication_preparation(plane,sid,hold)
+                    if prepared is not None:
+                        return {"state":"ROLLBACK_PUBLICATION_"+prepared["state"],"activation":"NOT_ACTIVE",
+                            "preparation_digest":prepared["digest"]}
                     generation=frontend._port_rollback_generation(plane,sid,hold)
                     effect=frontend._rollback_effect(plane,sid,hold)
                     if effect is not None:
@@ -4688,7 +4696,17 @@ class SharedRelayFrontendOwner:
                         return owner.recover_stale_epoch(record["intent"]["publication_id"],recover_digest,recover_epoch)
                     if abort_digest is not None:
                         return owner.abort(record["intent"]["publication_id"],abort_digest)
+                    if publication_recover is not None:
+                        if stage is not None:
+                            raise ValueError("rollback committed recovery requires cold native owner")
+                        return owner.review_committed_cold_recovery(record["intent"]["publication_id"],
+                            publication_recover,publication_epoch)
                     if publication_grant is not None:
+                        if publication_commit is not None:
+                            if stage is not None:
+                                raise ValueError("rollback cold commit cannot replace live Web cohort")
+                            return owner.commit_cold_publication(record["intent"]["publication_id"],stage_digest,
+                                publication_grant,publication_commit)
                         return owner.review_publication_successor(record["intent"]["publication_id"],stage_digest,publication_grant)
                     if adopt_grant is not None:
                         return owner.adopt_existing_child(record["intent"]["publication_id"],stage_digest,adopt_grant)

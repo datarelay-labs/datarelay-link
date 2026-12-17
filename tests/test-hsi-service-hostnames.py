@@ -2302,7 +2302,7 @@ class HsiServiceHostnames(unittest.TestCase):
         self.assertEqual(reviewed["lanes"]["b"]["action"],"RETAIN")
         self.assertEqual(reviewed["lanes"]["b"]["successor_scope"]["plan_digest"],solo_after["digest"])
 
-    def _exercise_port_rollback_reservation(self,rb,proof,real,mod,registry,ap,agent_root,owner_key,*,recover_epoch=False):
+    def _exercise_port_rollback_reservation(self,rb,proof,real,mod,registry,ap,agent_root,owner_key,*,recover_epoch=False,commit_cold=False):
         """Actual SQLite and allocator mirror/live CAS, synthetic native proof."""
         import time
         import frp_frontend as f
@@ -2909,6 +2909,98 @@ class HsiServiceHostnames(unittest.TestCase):
                             self.assertEqual(dict(self.plane.conn.execute("SELECT * FROM remote_service_meta WHERE service_id=?",(sid,)).fetchone()),before_meta)
                             self.assertEqual(dict(self.plane.conn.execute("SELECT key,value FROM system_meta WHERE key GLOB 'port_web_*'").fetchall()),before_history)
                             self.assertEqual(f.plan_pending_web_ingress(self.plane),before_plan)
+                            if commit_cold:
+                                self.assertEqual(review["mode"],"COLD")
+                                revision=self.plane.current_revision()
+                                cold={"frontend_sha256":"e"*64,"boot_id":native_proof["boot_id"],
+                                    "invocation":"f"*32,"master_pid":125,"master_start":"44","workers":[[126,"45"]]}
+                                owner.generation.render_candidate=mock.Mock(return_value=(b"cold",{}))
+                                with mock.patch.object(f,"_port_cold_frontend_identity",return_value=cold):
+                                    with self.assertRaisesRegex(ControlPlaneError,"selected review changed"):
+                                        owner.commit_cold_publication(sid,ri["digest"],grant["digest"],"0"*64)
+                                    with mock.patch.object(f,"_port_cold_frontend_identity",
+                                            side_effect=[cold,{**cold,"workers":[[127,"46"]]}]):
+                                        with self.assertRaisesRegex(ControlPlaneError,"native authority changed"):
+                                            owner.commit_cold_publication(sid,ri["digest"],grant["digest"],review["digest"])
+                                    with mock.patch.object(self.plane,"_commit_open_transaction",
+                                            side_effect=OSError("injected cold SQL commit failure")):
+                                        with self.assertRaisesRegex(ControlPlaneError,"injected cold SQL commit failure"):
+                                            owner.commit_cold_publication(sid,ri["digest"],grant["digest"],review["digest"])
+                                    self.assertEqual(self.plane.current_revision(),revision)
+                                    self.assertEqual(f.plan_pending_web_ingress(self.plane),before_plan)
+                                    self.assertEqual(dict(self.plane.conn.execute("SELECT key,value FROM system_meta WHERE key GLOB 'port_web_*'")),before_history)
+                                    self.assertEqual(real.load_registry(),successor)
+                                    result=owner.commit_cold_publication(sid,ri["digest"],grant["digest"],review["digest"])
+                                prepared=result["preparation"]
+                                self.assertEqual(result["state"],"SQL_COMMITTED_COLD")
+                                self.assertEqual(result["activation"],"NOT_ACTIVE")
+                                self.assertEqual(self.plane.current_revision(),revision+1)
+                                self.assertEqual(f.plan_pending_web_ingress(self.plane),review["successor_plan"])
+                                self.assertEqual(dict(self.plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone()),review["successor_publication"])
+                                self.assertEqual(dict(self.plane.conn.execute("SELECT * FROM remote_service_meta WHERE service_id=?",(sid,)).fetchone()),review["successor_metadata"])
+                                self.assertEqual(real.load_registry(),successor)
+                                self.assertEqual(f._port_rollback_holds(self.plane)[sid],hold)
+                                self.assertIn(port,real.protected_ports())
+                                self.assertTrue(f.port_rollback_candidate_fenced(self.plane,ri["candidate_proxy_name"]))
+                                self.assertFalse(f.main_frps_registration_allowed(self.plane,
+                                    {"proxy_name":ri["candidate_proxy_name"],"proxy_type":"tcp","remote_port":port}))
+                                self.assertFalse(gate(content))
+                                self.assertEqual(f.port_rollback_adoption_delivery(self.plane,auth,ri["server_epoch"]),{})
+                                with self.assertRaisesRegex(ValueError,"dedicated serving recovery"):
+                                    owner.abort(sid,ri["digest"])
+                                with self.assertRaisesRegex(ValueError,"dedicated serving recovery"):
+                                    owner.reconcile_generation_registry(sid,ri["digest"],grant["digest"],reverse=True)
+                                with self.assertRaisesRegex(ValueError,"requires reviewed recovery"):
+                                    f.port_transition_restore_inventory(self.plane.conn)
+                                with mock.patch("time.time",return_value=lease["expires_at"]+1):
+                                    self.assertEqual(owner.commit_cold_publication(sid,ri["digest"],grant["digest"],
+                                        review["digest"])["preparation"],prepared)
+                                    reopened=ControlPlane(self.tmp,read_only=True)
+                                    try:
+                                        self.assertEqual(f._rollback_publication_preparation(reopened,sid,
+                                            f._port_rollback_holds(reopened)[sid]),prepared)
+                                        self.assertTrue(f.port_rollback_candidate_fenced(reopened,ri["candidate_proxy_name"]))
+                                    finally:
+                                        reopened.close()
+                                with self.assertRaisesRegex(ValueError,"prior grant drain pending"):
+                                    owner.review_committed_cold_recovery(sid,prepared["digest"],ri["server_epoch"])
+                                epoch=v24.rotate_server_epoch(self.plane)
+                                self.assertNotEqual(epoch,ri["server_epoch"])
+                                # New boot and epoch must use a fresh independent
+                                # absence receipt, never the old RunID proof.
+                                new_cold={**cold,"boot_id":"22222222-2222-4222-8222-222222222222",
+                                    "invocation":"9"*32,"master_pid":225,"master_start":"144","workers":[[226,"145"]]}
+                                with mock.patch("time.time",return_value=lease["expires_at"]+1):
+                                    new_absence={**fresh(),"boot_id":new_cold["boot_id"],"invocation":"8"*32,
+                                        "pid":223,"process_start":"142","journal_identity":[7,8,9,10,11]}
+                                    new_absence["digest"]=f._web_ingress_digest({k:v for k,v in new_absence.items() if k!="digest"})
+                                    with mock.patch.object(f,"_port_cold_frontend_identity",return_value=new_cold), \
+                                         mock.patch.object(f,"observe_port_rollback_candidate_absence",return_value=new_absence):
+                                        with self.assertRaisesRegex(ValueError,"successor or epoch changed"):
+                                            owner.review_committed_cold_recovery(sid,prepared["digest"],ri["server_epoch"])
+                                        with self.assertRaisesRegex(ValueError,"preparation changed"):
+                                            owner.review_committed_cold_recovery(sid,"0"*64,epoch)
+                                        recovered=owner.review_committed_cold_recovery(sid,prepared["digest"],epoch)
+                                        self.assertEqual(recovered["state"],"COLD_RECOVERY_OBSERVED")
+                                        self.assertEqual(recovered["activation"],"NOT_ACTIVE")
+                                        self.assertEqual(recovered["retained_epoch"],ri["server_epoch"])
+                                        self.assertEqual(recovered["current_epoch"],epoch)
+                                        self.assertEqual(recovered["absence"],new_absence)
+                                        self.assertEqual(recovered["cold_frontend"],new_cold)
+                                        self.assertEqual(f._rollback_publication_preparation(self.plane,sid,hold),prepared)
+                                        with self.assertRaisesRegex(ValueError,"dedicated serving recovery"):
+                                            owner.recover_stale_epoch(sid,ri["digest"],epoch)
+                                        self.assertEqual(real.load_registry(),successor)
+                                self.plane.conn.execute("BEGIN IMMEDIATE")
+                                try:
+                                    self.plane.conn.execute("DELETE FROM system_meta WHERE key=?",
+                                        (f._PORT_WEB_ROLLBACK_PUBLICATION_PREFIX+sid,))
+                                    # Restoring the historical record is not necessary to
+                                    # retain the original hold's candidate fence.
+                                    self.assertTrue(f.port_rollback_candidate_fenced(self.plane,ri["candidate_proxy_name"]))
+                                finally:
+                                    self.plane._rollback_open_transaction()
+                                return reserved
                             renewed=owner.adopt_existing_child(sid,ri["digest"],grant["digest"])
                             self.assertEqual(owner.adopt_existing_child(sid,ri["digest"],grant["digest"]),renewed)
                         bad_native={**native_proof,"listener":{**native_proof["listener"],"inode":native_proof["listener"]["inode"]+1}}
@@ -4172,7 +4264,8 @@ class HsiServiceHostnames(unittest.TestCase):
                                         f.review_port_rollback_readiness(self.plane,sid,native_current=current,native_observe=lambda *_:proof)
                                     if rollback_reserve:
                                         held=self._exercise_port_rollback_reservation(f._port_rollback_record(self.plane,sid),
-                                            proof,real,mod,registry,ap,agent_root,owner_key,recover_epoch=registry_release=="cold")
+                                            proof,real,mod,registry,ap,agent_root,owner_key,
+                                            recover_epoch=registry_release=="cold",commit_cold=rollback_reserve=="commit-cold")
                                         self.assertEqual(held["registry_before"]["state"],"ABSENT")
                                         self.assertEqual(f._port_finalization_records(self.plane)[sid],released)
                                         self.assertEqual(f.agent_port_web_executions(ap.conn),guard)
@@ -4317,6 +4410,10 @@ class HsiServiceHostnames(unittest.TestCase):
     def test_port_rollback_released_reservation_recovers_partial_registry_write(self):
         self.test_verified_public_web_lease_uses_existing_remote_policy(migration=True,cutover=True,
             finalization_commit=True,registry_release=True,rollback_reserve=True)
+
+    def test_port_rollback_cold_publication_commit_keeps_candidate_fenced(self):
+        self.test_verified_public_web_lease_uses_existing_remote_policy(migration=True,cutover=True,
+            finalization_commit=True,registry_release=True,rollback_reserve="commit-cold")
 
     def test_port_rollback_cold_reservation_recovers_after_epoch_rotation(self):
         self.test_verified_public_web_lease_uses_existing_remote_policy(migration=True,cutover=True,
