@@ -9442,12 +9442,14 @@ class ControlPlane:
                     % (meta_revision, db_revision)
                 )
             from drlink_control_db import has_uei_execution_state
+            from frp_frontend import has_port_transition_state
             return {
                 "ok": True,
                 "format": BACKUP_FORMAT,
                 "schema_version": found_schema,
                 "revision": db_revision,
                 "uei_execution_state":has_uei_execution_state(conn),
+                "port_transition_state":has_port_transition_state(conn),
             }
         finally:
             conn.close()
@@ -9500,6 +9502,9 @@ class ControlPlane:
             raise ControlPlaneError("Unable to verify local execution floor") from exc
         if local or info["uei_execution_state"] or has_uei_execution_state(self.conn):
             raise ControlPlaneError("UEI_SECURITY_FLOOR: database-only restore cannot replace account-bound execution authority; reviewed recovery required")
+        from frp_frontend import has_port_transition_state
+        if info["port_transition_state"] or has_port_transition_state(self.conn):
+            raise ControlPlaneError("PORT_TRANSITION_FLOOR: database-only restore cannot replace Port migration authority; reviewed recovery required")
         previous_revision = self.current_revision()
         checkpoint = self._pre_activation_checkpoint()
         try:

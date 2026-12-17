@@ -3016,6 +3016,52 @@ class HsiServiceHostnames(unittest.TestCase):
                                     self.assertEqual(real.load_registry(),reuse)
                                     self.assertNotIn(intent["port"],real.protected_ports())
                                     self.assertEqual(f._port_finalization_records(self.plane)[sid],released)
+                                    # Actual released tombstone and reused numeric endpoint:
+                                    # a stale archive must never erase name suppression.
+                                    from contextlib import closing
+                                    with tempfile.TemporaryDirectory() as backup_root:
+                                        from importlib.machinery import SourceFileLoader
+                                        from importlib.util import spec_from_loader,module_from_spec
+                                        loader=SourceFileLoader("hsi_restore_floor",str(ROOT/"tools/frp-restore"))
+                                        spec=spec_from_loader(loader.name,loader)
+                                        restore=module_from_spec(spec)
+                                        loader.exec_module(restore)
+                                        extracted=Path(backup_root)
+                                        candidate=extracted/"payload"/restore.CONTROL_DB_REL
+                                        candidate.parent.mkdir(parents=True)
+                                        with closing(sqlite3.connect(candidate)) as archived:
+                                            self.plane.conn.backup(archived)
+                                            self.assertEqual(f.assert_port_transition_restore_floor(
+                                                self.plane.conn,archived)[sid]["hold"],released)
+                                            restore.assert_port_restore_floor(Path(self.tmp),extracted)
+                                            initial=archived.execute("SELECT value FROM system_meta WHERE key=?",
+                                                (f._PORT_WEB_SERVER_ABSENCE_PREFIX+sid,)).fetchone()[0]
+                                            archived.execute("DELETE FROM system_meta WHERE key IN (?,?)",
+                                                (f._PORT_FINALIZATION_HOLD_PREFIX+sid,f._PORT_WEB_SERVER_ABSENCE_PREFIX+sid))
+                                            archived.commit()
+                                            with self.assertRaisesRegex(restore.RestoreError,"PORT_TRANSITION_FLOOR.*history differs"):
+                                                restore.assert_port_restore_floor(Path(self.tmp),extracted)
+                                            with self.assertRaisesRegex(ValueError,"history differs"):
+                                                f.assert_port_transition_restore_floor(archived,self.plane.conn)
+                                            archived.execute("INSERT INTO system_meta(key,value) VALUES (?,?)",
+                                                (f._PORT_FINALIZATION_HOLD_PREFIX+sid,json.dumps(released)))
+                                            archived.execute("INSERT INTO system_meta(key,value) VALUES (?,?)",
+                                                (f._PORT_WEB_SERVER_ABSENCE_PREFIX+sid,initial))
+                                            archived.execute("INSERT INTO system_meta(key,value) VALUES (?,?)",
+                                                (f._PORT_WEB_CUTOVER_PREFIX+sid,"{}"))
+                                            archived.commit()
+                                            with self.assertRaisesRegex(restore.RestoreError,"requires reviewed recovery"):
+                                                restore.assert_port_restore_floor(Path(self.tmp),extracted)
+                                            archived.execute("DELETE FROM system_meta WHERE key=?",
+                                                (f._PORT_WEB_CUTOVER_PREFIX+sid,))
+                                            archived.execute("INSERT INTO port_reservations(public_port,client_id,service_id,service_name,released,created_at) "
+                                                "VALUES(?,?,?,?,0,'fixture') ON CONFLICT(public_port) DO UPDATE SET "
+                                                "client_id=excluded.client_id,service_id=excluded.service_id,"
+                                                "service_name=excluded.service_name,released=0",
+                                                (intent["port"],OWNER_A,sid,"portal"))
+                                            archived.commit()
+                                            with self.assertRaisesRegex(restore.RestoreError,"legacy Port reservation"):
+                                                restore.assert_port_restore_floor(Path(self.tmp),extracted)
                                     self.assertEqual(f.requested_agent_port_releases(str(agent_root)),[intent["digest"]])
                                     delivery=sync.server_report_agent_lifecycle(self.plane,auth,release_request)
                                     receipts=delivery["port_web_release_receipts"]

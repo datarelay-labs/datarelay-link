@@ -435,6 +435,46 @@ def replace_tree(source: Path | None, target: Path, rel: str) -> None:
             shutil.rmtree(old)
 
 
+def assert_port_restore_floor(root: Path, extracted: Path) -> None:
+    """Preserve settled Port tombstones across full Server restore.
+
+    Legacy corrupt-current recovery remains available only for an installed
+    payload predating the floor and without configured private Relay state.
+    """
+    import sqlite3
+    lib_dir=str(Path(__file__).resolve().parent.parent/"lib")
+    if lib_dir not in sys.path:sys.path.insert(0,lib_dir)
+    from drlink_control_db import payload_floor_constant
+    from frp_frontend import assert_port_transition_restore_floor,port_transition_restore_inventory
+    from frp_control_locks import lstat_if_present
+    current=root/CONTROL_DB_REL
+    candidate=extracted/"payload"/CONTROL_DB_REL
+    installed=payload_floor_constant(root/"usr/local/lib/drlink/frp_frontend.py",
+        name="PORT_TRANSITION_RESTORE_FLOOR")
+    try:
+        if candidate.is_symlink() or not candidate.is_file():
+            raise ValueError("backup Port transition inventory unavailable")
+        with contextlib.closing(_open_sqlite_readonly(candidate)) as incoming:
+            if lstat_if_present(current) is None:
+                if installed:
+                    raise ValueError("current Port transition history missing")
+                assert_port_transition_restore_floor(None,incoming)
+                return
+            if current.is_symlink() or not current.is_file():
+                raise ValueError("current Port transition inventory unavailable")
+            try:
+                with contextlib.closing(_open_sqlite_readonly(current)) as retained:
+                    assert_port_transition_restore_floor(retained,incoming)
+            except sqlite3.DatabaseError:
+                cfg=json.loads((root/"etc/drlink/config.json").read_text(encoding="utf-8"))
+                if (installed or not isinstance(cfg,dict)
+                        or any(k in cfg for k in ("web_relay_port_start","web_relay_port_end"))
+                        or port_transition_restore_inventory(incoming)):
+                    raise
+    except (OSError,ValueError,TypeError,KeyError,sqlite3.Error) as exc:
+        raise RestoreError("PORT_TRANSITION_FLOOR: "+str(exc)) from exc
+
+
 def assert_execution_restore_floor(root: Path, extracted: Path, *, withdraw=False) -> bool:
     """A UEI backup is evidence, never a source of restored execution authority."""
     lib_dir=str(Path(__file__).resolve().parent.parent/"lib")
@@ -621,6 +661,8 @@ def _stop_recovery_mcp(root):
 
 def apply_payload(root: Path, extracted: Path, allow_hook: bool = True, *, preserve_local_extension: bool = True,
                   execution_recovery=None) -> None:
+    if preserve_local_extension:
+        assert_port_restore_floor(root,extracted)
     if execution_recovery is None:
         assert_execution_restore_floor(root,extracted)
     else:
@@ -1819,6 +1861,7 @@ def main() -> int:
             manifest = json.loads((candidate / "manifest.json").read_text(encoding="utf-8"))
             assert_same_version_restore(root, manifest)
             assert_restore_relay_quiescent(root,legacy_current=True)
+            assert_port_restore_floor(root,candidate)
             needs_withdrawal=assert_execution_restore_floor(root,candidate,withdraw=True)
             if needs_withdrawal:
                 print("UEI recovery: local execution withdrawn; AI identities and Rules disabled, AI credentials revoked.")
@@ -1880,6 +1923,7 @@ def main() -> int:
         lock_cm.__enter__()
         try:
             assert_restore_relay_quiescent(root,legacy_current=True)
+            assert_port_restore_floor(root,candidate)
             needs_withdrawal=assert_execution_restore_floor(root,candidate,withdraw=withdraw_execution)
             if needs_withdrawal:
                 from drlink_control_db import execution_maintenance_pending

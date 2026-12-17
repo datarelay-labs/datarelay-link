@@ -3649,6 +3649,7 @@ if restore_mod is not None:
     try:
         tmp, extracted = restore_mod.validate_to_temp(archive, require_semantic=True)
         withdraw=sys.argv[4]=="1"
+        restore_mod.assert_port_restore_floor(root,extracted)
         if restore_mod.assert_execution_restore_floor(root,extracted,withdraw=withdraw):
             restore_mod._assert_execution_quiescent(root)
             print("Execution recovery: local approval will be withdrawn; restored AI identities and Rules disabled; AI credentials revoked. Reapproval and new credentials required.")

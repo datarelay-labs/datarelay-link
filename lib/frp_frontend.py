@@ -1594,6 +1594,76 @@ def _port_finalization_records(plane):
     return holds
 
 
+# Installed payload capability for the existing verified-update/restore gates.
+PORT_TRANSITION_RESTORE_FLOOR = 1
+
+
+def has_port_transition_state(conn):
+    """Any migration authority, including retired names and Agent guards."""
+    if conn is None:
+        return False
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='system_meta'").fetchone():
+        return False
+    return conn.execute("SELECT 1 FROM system_meta WHERE key GLOB 'port_web_*' LIMIT 1").fetchone() is not None
+
+
+def port_transition_restore_inventory(conn):
+    """Only settled, validated Server tombstones are ordinary restore evidence.
+
+    Unfinished cutovers or local Agent guards are not reusable activation
+    authority. An exact RELEASED history must survive even when the old
+    numeric endpoint has since been assigned to a different service.
+    """
+    from types import SimpleNamespace
+    if not has_port_transition_state(conn):
+        return {}
+    if conn.execute("SELECT 1 FROM system_meta WHERE key GLOB 'port_web_*' "
+            "AND key NOT GLOB ? AND key NOT GLOB ? LIMIT 1",
+            (_PORT_FINALIZATION_HOLD_PREFIX+"*",_PORT_WEB_SERVER_ABSENCE_PREFIX+"*")).fetchone():
+        raise ValueError("Port migration or Agent retirement guard requires reviewed recovery")
+    history=_port_finalization_records(SimpleNamespace(conn=conn))
+    initial={}
+    for key,value in conn.execute("SELECT key,value FROM system_meta WHERE key GLOB ?",
+            (_PORT_WEB_SERVER_ABSENCE_PREFIX+"*",)):
+        sid=key[len(_PORT_WEB_SERVER_ABSENCE_PREFIX):]
+        observation=_validate_main_frps_absence(json.loads(value,object_pairs_hook=_unique_json),sid)
+        hold=history.get(sid)
+        if (hold is None or observation["observed_at"]>hold["absence"]["observed_at"]
+                or any(observation[k]!=hold["absence"][k] for k in
+                    ("intent_digest","agent_result_digest","target_digest"))):
+            raise ValueError("Port absence history requires reviewed recovery")
+        initial[sid]=observation
+    if set(initial)!=set(history):
+        raise ValueError("Port absence history incomplete; reviewed recovery required")
+    for sid,record in history.items():
+        if record["state"]!="RELEASED":
+            raise ValueError("Port finalization quarantine requires reviewed recovery")
+        owner,name=record["owner_id"],record["name"]
+        if conn.execute("SELECT 1 FROM published_services WHERE released=0 "
+                "AND (id=? OR (client_id=? AND name=? COLLATE NOCASE)) "
+                "AND (publication_mode!='fqdn' OR public_port IS NOT NULL OR enabled!=0) LIMIT 1",
+                (sid,owner,name)).fetchone():
+            raise ValueError("Retired legacy Port publication cannot be restored")
+        if conn.execute("SELECT 1 FROM port_reservations WHERE released=0 "
+                "AND (service_id=? OR (client_id=? AND service_name=? COLLATE NOCASE)) LIMIT 1",
+                (sid,owner,name)).fetchone():
+            raise ValueError("Retired legacy Port reservation cannot be restored")
+    return {sid:{"hold":record,"initial_absence":initial[sid]} for sid,record in history.items()}
+
+
+def assert_port_transition_restore_floor(current_conn,candidate_conn):
+    """No ordinary restore may erase, introduce or regress transition history.
+
+    Introducing history from a different installation and compensating a
+    retained migration require a separately reviewed cross-authority path.
+    """
+    current=port_transition_restore_inventory(current_conn)
+    candidate=port_transition_restore_inventory(candidate_conn)
+    if current!=candidate:
+        raise ValueError("Port transition history differs; reviewed recovery required")
+    return current
+
+
 def _port_finalization_holds(plane):
     return {sid:r for sid,r in _port_finalization_records(plane).items() if r["state"]!="RELEASED"}
 
