@@ -1633,7 +1633,7 @@ def _port_finalization_records(plane):
 
 
 # Installed payload capability for the existing verified-update/restore gates.
-PORT_TRANSITION_RESTORE_FLOOR = 14
+PORT_TRANSITION_RESTORE_FLOOR = 15
 
 
 def has_port_transition_state(conn):
@@ -4650,6 +4650,8 @@ def _rollback_publication_preparation(plane,sid,hold):
     fields={"version","state","activation","publication_id","hold_digest","review","native_proof","consent","digest"}
     fields|=({"native_intent","native_commit","predecessor_workers","history_archive","lane_receipts"}
              if live else {"cold_frontend"})
+    if live and "released_lanes" in value:
+        fields.add("released_lanes")
     if (not isinstance(value,dict) or set(value)!=fields or type(value["version"]) is not int
             or value["version"]!=1 or not live and value["state"]!="SQL_COMMITTED_COLD"
             or value["activation"]!="NOT_ACTIVE" or value["publication_id"]!=sid
@@ -4686,6 +4688,8 @@ def _rollback_publication_preparation(plane,sid,hold):
                 or any(not isinstance(d,str) or not re.fullmatch(r"[0-9a-f]{64}",d)
                        for d in value["lane_receipts"].values())):
             raise ValueError("rollback publication live journal or cohort identity changed")
+        if "released_lanes" in value:
+            _validate_rollback_released_lanes(value)
     else:
         _validate_rollback_cold_frontend_receipt(value["cold_frontend"])
         if value["cold_frontend"]["boot_id"]!=value["native_proof"]["boot_id"]:
@@ -4712,6 +4716,52 @@ def _rollback_publication_preparation(plane,sid,hold):
                    !=hold["request"]["review"]["history"]):
             raise ValueError("rollback publication immutable fenced history changed")
     return value
+
+
+def _validate_rollback_released_lanes(value):
+    """Historical exact private lease teardown, not a reusable grant."""
+    released=value["released_lanes"]
+    review=value["review"]
+    if (value["state"]!="JOURNAL_CONFIRMED_LIVE" or value["native_intent"]["version"]!=2
+            or not isinstance(released,dict) or not released
+            or not set(released)<=set(review["cohort"])):
+        raise ValueError("invalid rollback released lane inventory")
+    for lid,lease in released.items():
+        lane=_validate_rollback_publication_lease_authority(lease)
+        authority=lease["rollback_publication_authority"]
+        receipt=lease.get("retirement_receipt")
+        if (lease["lease_id"]!=lid or lease["phase"]!="RETIRING"
+                or lane["action"]!="RETIRE" or lane!=review["lanes"][lid]
+                or authority["state"]!="COMMITTED" or authority["publication_id"]!=value["publication_id"]
+                or authority["digest"]!=value["lane_receipts"][lid]
+                or authority["native_intent_digest"]!=value["native_intent"]["digest"]
+                or authority["native_commit"]!=value["native_commit"]
+                or not isinstance(receipt,dict) or set(receipt)!={"claim_id","scope_digest","material_digest","direct_digest","retired_at"}
+                or receipt["claim_id"]!=lease["runtime_claim"]["claim_id"]
+                or receipt["scope_digest"]!=lease["scope"]["digest"]
+                or receipt["material_digest"]!=_web_ingress_digest(lease["material_receipt"])
+                or receipt["direct_digest"]!=_web_ingress_digest(lease.get("direct_ingress",{}))
+                or type(receipt["retired_at"]) is not int or receipt["retired_at"]<lease["runtime_claim"]["claimed_at"]):
+            raise ValueError("rollback released lane identity changed")
+    return released
+
+
+def _archive_rollback_empty_lane(plane,hold,publication,lease):
+    """Archive exact independently retired lane in the same release transaction."""
+    from copy import deepcopy
+    sid=publication["publication_id"];lid=lease["lease_id"]
+    if (not plane.conn.in_transaction or _rollback_publication_preparation(plane,sid,hold)!=publication
+            or _rollback_publication_recovery(plane,sid,hold) is not None
+            or _web_relay_leases_locked(plane)[0].get(lid)!=lease
+            or lid in publication.get("released_lanes",{})):
+        raise ValueError("rollback empty lane release authority changed")
+    updated={**publication,"released_lanes":{**publication.get("released_lanes",{}),lid:deepcopy(lease)}}
+    updated["digest"]=_web_ingress_digest({k:v for k,v in updated.items() if k!="digest"})
+    _validate_rollback_released_lanes(updated)
+    _store_live_rollback_publication(plane,sid,updated,previous=publication)
+    if _rollback_publication_preparation(plane,sid,hold)!=updated:
+        raise ValueError("rollback empty lane retirement archive readback changed")
+    return updated
 
 
 def _assert_committed_cold_publication_sqlite(plane,hold,prepared,epoch):
@@ -5099,7 +5149,8 @@ def _write_rollback_frontend_quarantine(plane,journal,*,boot_id,running_workers=
     value["digest"]=_web_ingress_digest(value)
     _assert_rollback_recovery_data(plane,hold,value)
     records,_=_web_relay_leases_locked(plane)
-    if set(records)!=set(review["cohort"]):
+    released=set(prepared.get("released_lanes",{})) if prepared else set()
+    if set(records)!=set(review["cohort"])-released:
         raise ValueError("rollback recovery serving cohort changed")
     for lid,lease in records.items():
         identity=_port_finalization_lease_identity(lease)
@@ -8479,8 +8530,42 @@ def _validate_rollback_publication_lease_authority(lease):
     return lane
 
 
+def rollback_publication_control_projection(review,controls,anchors):
+    """Exact SNI subtraction; never remove an unrelated serving owner."""
+    import drlink_mcp_tls as tls
+    rollback_publication_candidate(review)
+    if review["mode"]!="LIVE" or {r["lease_id"] for r in controls}!=set(review["cohort"]) or len(controls)!=len(review["cohort"]):
+        raise ValueError("rollback publication native control cohort changed")
+    tls._relay_frontend_review_digest(controls)
+    if anchors is not None:
+        tls._relay_anchor_digest(controls,anchors)
+    retired={lid for lid,lane in review["lanes"].items() if lane["action"]=="RETIRE"}
+    if len(retired)>1 or any(review["lanes"][lid]["removed_publications"]!=[review["publication_id"]] for lid in retired):
+        raise ValueError("rollback publication control subtraction changed")
+    current=[r for r in controls if r["lease_id"] not in retired]
+    next_anchors=[a for a in anchors or [] if a["material_receipt"]["control_review"]["lease_id"] not in retired] or None
+    if not current:
+        raise ValueError("rollback publication last control requires clean retirement")
+    owners=web_relay_serving_control_reviews(current,serving_anchors=next_anchors)
+    if ({r["lease_id"] for r in owners.values()}!=set(review["cohort"])-retired
+            or set(owners)!={b["owner_id"] for b in review["successor_bindings"].values()}
+            or any(r["owner_id"]!=review["cohort"][r["lease_id"]]["owner_id"]
+                or r["scope_digest"]!=review["cohort"][r["lease_id"]]["scope_digest"] for r in controls)):
+        raise ValueError("rollback publication successor control owner changed")
+    return current,next_anchors
+
+
+def rollback_publication_native_controls(intent):
+    """Version 1 historical receipts retained all controls; v2 subtracts."""
+    if intent["version"]==1:
+        return intent["control_reviews"],intent["serving_anchors"]
+    if intent["version"]!=2:
+        raise ValueError("invalid rollback native control version")
+    return rollback_publication_control_projection(intent["review"],intent["control_reviews"],intent["serving_anchors"])
+
+
 def build_rollback_publication_native_intent(review,consents,*,before,after,predecessor,snapshot,
-        native_proof,control_reviews,serving_anchors=None):
+        native_proof,control_reviews,serving_anchors=None,remove_empty_control=False):
     """Bind exact route-subtraction resources, prior controls, and adopted child.
 
     LIVE_LAST_ROUTE uses a separate clean frontend retirement transaction.
@@ -8492,7 +8577,7 @@ def build_rollback_publication_native_intent(review,consents,*,before,after,pred
     if (not isinstance(native_proof,dict) or type(native_proof.get("observed_at")) is not int
             or not 0<=int(time.time())-native_proof["observed_at"]<5):
         raise ValueError("fresh rollback adopted child proof required")
-    result={"version":1,"state":"PREPARED_NOT_ACTIVE","review":deepcopy(review),
+    result={"version":2 if remove_empty_control else 1,"state":"PREPARED_NOT_ACTIVE","review":deepcopy(review),
         "consents":deepcopy(consents),"authorization":assert_rollback_publication_consents(review,consents),
         "before":deepcopy(before),"after":deepcopy(after),
         "predecessor_resource_digest":predecessor["digest"],"resource_digest":snapshot["digest"],
@@ -8512,7 +8597,7 @@ def _validate_rollback_publication_native_intent(intent,review,consents,*,predec
     def digest(v):
         return isinstance(v,str) and re.fullmatch(r"[0-9a-f]{64}",v) is not None
     if (not isinstance(intent,dict) or set(intent)!=fields
-            or type(intent["version"]) is not int or intent["version"]!=1
+            or type(intent["version"]) is not int or intent["version"] not in (1,2)
             or intent["state"]!="PREPARED_NOT_ACTIVE" or review["mode"]!="LIVE"
             or intent["review"]!=review or intent["consents"]!=consents
             or intent["authorization"]!=assert_rollback_publication_consents(review,consents)
@@ -8543,6 +8628,9 @@ def _validate_rollback_publication_native_intent(intent,review,consents,*,predec
         tls._relay_anchor_digest(controls,intent["serving_anchors"])
     validate_web_relay_control_routes(controls,public_host=controls[0]["control_host"],
         frontend_port=controls[0]["control_port"],serving_anchors=intent["serving_anchors"])
+    current,_=rollback_publication_native_controls(intent)
+    if intent["version"]==2 and current==controls:
+        raise ValueError("rollback publication control subtraction requires empty lane")
     before,after=intent["before"],intent["after"]
     if tls._web_frontend_review_digest(before) is None or tls._web_frontend_review_digest(after) is None:
         raise ValueError("rollback publication requires live native reviews")
@@ -8643,9 +8731,9 @@ def confirm_rollback_publication_lease_authorities(review,consents,prepared,*,na
             or journal.get("candidate_sha256")!=native_intent["candidate_sha256"]
             or journal.get("previous_sha256")!=native_intent["prior_sha256"]
             or journal.get("previous_reviews")!=native_intent["control_reviews"]
-            or journal.get("current_reviews")!=native_intent["control_reviews"]
+            or journal.get("current_reviews")!=rollback_publication_native_controls(native_intent)[0]
             or journal.get("previous_serving_anchors")!=native_intent["serving_anchors"]
-            or journal.get("current_serving_anchors")!=native_intent["serving_anchors"]
+            or journal.get("current_serving_anchors")!=rollback_publication_native_controls(native_intent)[1]
             or native_commit["boot_id"]!=native_intent["native_proof"]["boot_id"]
             or workers["boot_id"]!=native_commit["boot_id"]
             or {tuple(w) for w in workers["workers"]}&{tuple(w) for w in native_commit["workers"]}):
@@ -9219,12 +9307,15 @@ def _web_relay_leases_locked(plane):
         for sid,publication in retained.items():
             lids=set(publication["lane_receipts"])
             cold=recoveries.get(sid,{}).get("state")=="COLD_RETIRED"
-            if (publication["state"]=="SQL_PREPARED_LIVE" and not cold and not lids<=set(records)
+            released=set(publication.get("released_lanes",{}))
+            if (released&set(records)
+                    or (publication["state"]=="SQL_PREPARED_LIVE" or publication["native_intent"]["version"]==2)
+                        and not cold and not lids-released<=set(records)
                     or any(lid not in authorities or authorities[lid]["publication_id"]!=sid
                            for lid in lids&set(records))):
                 raise ValueError("rollback publication shared durable cohort incomplete")
-        for recovery in recoveries.values():
-            lids=set(recovery["native_intent"]["review"]["cohort"])
+        for sid,recovery in recoveries.items():
+            lids=set(recovery["native_intent"]["review"]["cohort"])-set(retained.get(sid,{}).get("released_lanes",{}))
             if (recovery["state"]=="QUARANTINED" and not lids<=set(records)
                     or any(records[lid]["phase"]!="RETIRING" for lid in lids&set(records))):
                 raise ValueError("rollback frontend recovery cohort not quarantined")
@@ -10513,7 +10604,6 @@ class NativeRollbackPublicationTransition:
                 or resources.transferred or not predecessor.transferred
                 or resources.predecessor_digest!=predecessor.record_digest
                 or review["mode"]!="LIVE"
-                or any(lane["action"]!="RETAIN" for lane in review["lanes"].values())
                 or resources.rollback_publication_review!=review
                 or resources.rollback_publication_consents!=consents
                 or predecessor.plan!=review["prior_plan"] or resources.plan!=review["successor_plan"]
@@ -10528,6 +10618,7 @@ class NativeRollbackPublicationTransition:
         self.predecessor=predecessor
         self.review,self.consents,self.staged_intent=deepcopy((review,consents,staged_intent))
         self.leases,self.control_reviews,self.serving_anchors=deepcopy((leases,control_reviews,serving_anchors))
+        self.current_controls,self.current_anchors=rollback_publication_control_projection(review,self.control_reviews,self.serving_anchors)
         self.intent=None
         self.hold=None
         self.preparation=None
@@ -10570,7 +10661,7 @@ class NativeRollbackPublicationTransition:
 
     def build_intent(self,before,after,snapshot,controls,anchors):
         import drlink_mcp_tls as tls
-        if (self.intent is not None or controls!=self.control_reviews or anchors!=self.serving_anchors
+        if (self.intent is not None or controls!=self.current_controls or anchors!=self.current_anchors
                 or snapshot["digest"]!=self.resources.record_digest):
             raise ValueError("rollback publication native intent owner changed")
         self.assert_current()
@@ -10579,12 +10670,14 @@ class NativeRollbackPublicationTransition:
         _validate_rollback_publication_native_intent(staged,self.review,self.consents,
             predecessor=predecessor,snapshot=snapshot)
         if (staged["before"]!=before or staged["after"]!=after
-                or staged["control_reviews"]!=controls or staged["serving_anchors"]!=anchors):
+                or staged["control_reviews"]!=self.control_reviews or staged["serving_anchors"]!=self.serving_anchors
+                or rollback_publication_native_controls(staged)!=(controls,anchors)):
             raise ValueError("rollback publication staged native intent changed")
         self.intent=build_rollback_publication_native_intent(self.review,self.consents,
             before=before,after=after,predecessor=predecessor,snapshot=snapshot,
             native_proof=observe_rollback_publication_child(self.plane,self.review),
-            control_reviews=controls,serving_anchors=anchors)
+            control_reviews=self.control_reviews,serving_anchors=self.serving_anchors,
+            remove_empty_control=self.current_controls!=self.control_reviews)
         return self.intent
 
     def _native_proof(self,*,confirmed):
@@ -10606,7 +10699,7 @@ class NativeRollbackPublicationTransition:
                 or generation.verified_web_peer is not resources.peer
                 or not generation._master_current() or not resources.peer.current()
                 or not generation._source_boundary_current(workers,tls._expected_relay_generation(
-                    record["candidate"],self.control_reviews,record["current_web_review"]))
+                    record["candidate"],self.current_controls,record["current_web_review"]))
                 or {tuple(w) for w in record["worker_predecessor"]["workers"]}&workers):
             raise ValueError("rollback publication exact native ACTIVE proof unavailable")
         resources.assert_record_current()
@@ -10670,6 +10763,10 @@ class NativeRollbackPublicationTransition:
                 result=_write_live_rollback_journal_confirmation(plane,self.hold,self.preparation,
                     self.prepared_leases,journal=observed[0])
                 for lease in result["committed_leases"].values():
+                    if lease["phase"]=="RETIRING":
+                        if self.review["lanes"][lease["lease_id"]]["action"]!="RETIRE":
+                            raise ValueError("rollback publication unrelated lane retired")
+                        continue
                     owner=lease["scope"]["owner_id"]
                     auth=mgmt.MgmtAuthContext(owner,state["clients"][owner],"",0,allocator=self.allocator)
                     _review_current_web_relay_scope_locked(plane,auth,lease,state)
@@ -11160,6 +11257,7 @@ def release_retired_web_relay_lease(plane,allocator,lease,*,supervisor_absence):
             current=records.get(lease['lease_id'])
             if current!=lease or current['phase']!='RETIRING':
                 raise ValueError('relay lease release conflict')
+            reverse_archive=None
             for sid,hold in _port_rollback_holds(plane).items():
                 recovery=_rollback_publication_recovery(plane,sid,hold)
                 publication=_rollback_publication_preparation(plane,sid,hold)
@@ -11169,6 +11267,13 @@ def release_retired_web_relay_lease(plane,allocator,lease,*,supervisor_absence):
                         and current["lease_id"] in publication["lane_receipts"]
                         and (recovery is None or recovery["state"]!="COLD_RETIRED")):
                     raise ValueError("rollback frontend recovery must prove cold retirement before release")
+                if (publication is not None and publication.get("native_intent",{}).get("version")==2
+                        and current["lease_id"] in publication["lane_receipts"] and recovery is None):
+                    if (publication["state"]!="JOURNAL_CONFIRMED_LIVE"
+                            or publication["review"]["lanes"][current["lease_id"]]["action"]!="RETIRE"
+                            or "retirement_receipt" not in current):
+                        raise ValueError("rollback live release requires exact empty lane retirement")
+                    reverse_archive=(hold,publication)
             if any(r.get('replacement',{}).get('predecessor_lease_id')==current['lease_id']
                    for r in records.values()):
                 raise ValueError('relay replacement must retire before predecessor release')
@@ -11179,6 +11284,8 @@ def release_retired_web_relay_lease(plane,allocator,lease,*,supervisor_absence):
                 raise ValueError('retired direct ingress kernel listener remains')
             if not all(_web_relay_port_unoccupied(p) for p in _web_relay_lease_ports(current)):
                 raise ValueError('retired relay ports remain occupied')
+            if reverse_archive is not None:
+                _archive_rollback_empty_lane(plane,*reverse_archive,current)
             if 'replacement' in current:
                 if 'promotion_commit' in current and 'promotion_anchor' not in current:
                     # Whole-pair quarantine cannot restore prior admission.
@@ -11200,6 +11307,10 @@ def release_retired_web_relay_lease(plane,allocator,lease,*,supervisor_absence):
                     raise ValueError('relay replacement release head changed')
             plane.conn.execute("DELETE FROM system_meta WHERE key=?",
                                (_WEB_RELAY_LEASE_PREFIX+current['lease_id'],))
+            if reverse_archive is not None:
+                remaining,_=_web_relay_leases_locked(plane)
+                if current["lease_id"] in remaining:
+                    raise ValueError("rollback empty lane release readback changed")
             return {'lease_id':current['lease_id'],'state':'RELEASED'}
         return plane.operate('web-relay-release','Released retired private relay ports',writer)
 
@@ -12544,7 +12655,6 @@ class NativeWebIngressResources:
             if (certificate_successor is not None or certificate_lease_set_digest is not None
                     or port_finalization_review is not None or port_finalization_consents is not None
                     or predecessor is None or not public_http or review["mode"]!="LIVE"
-                    or any(lane["action"]!="RETAIN" for lane in review["lanes"].values())
                     or predecessor.plan!=review["prior_plan"] or predecessor.bindings!=review["prior_bindings"]
                     or plan!=review["successor_plan"] or relay_bindings!=review["successor_bindings"]):
                 raise ValueError("rollback publication requires exact retained-lane predecessor")

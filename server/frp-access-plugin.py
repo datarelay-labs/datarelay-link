@@ -1557,9 +1557,15 @@ class PrivateWebRelaySupervisor:
         with self._lock:
             with self._allocator.registry_lock():
                 records,_=frontend._web_relay_leases_locked(self._plane)
-                return {r["material_receipt"]["control_review"]["control_tls_name"]
-                        for r in records.values() if r["phase"]=="RETIRING"
-                        and "control_review" in r.get("material_receipt",{})}
+                names={r["material_receipt"]["control_review"]["control_tls_name"]
+                       for r in records.values() if r["phase"]=="RETIRING"
+                       and "control_review" in r.get("material_receipt",{})}
+                for sid,hold in frontend._port_rollback_holds(self._plane).items():
+                    publication=frontend._rollback_publication_preparation(self._plane,sid,hold)
+                    if publication is not None:
+                        names.update(r["material_receipt"]["control_review"]["control_tls_name"]
+                                     for r in publication.get("released_lanes",{}).values())
+                return names
 
     def transition_shared_control_frontend(self,*,expected_sha256,previous_reviews,
                                            reload_exact,verify_exact):
@@ -3115,7 +3121,13 @@ class SharedRelayFrontendOwner:
                         return {"state":state,"activation":"NOT_ACTIVE"}
                     self.blocked=True
             stale=[]
+            reverse_retiring=set((self._web_stage or {}).get("rollback_retiring_lanes",[]))
             for lease_id,lane in list(self.supervisor._lanes.items()):
+                if lease_id in reverse_retiring:
+                    if lane["lease"]["phase"]=="RETIRING":
+                        continue
+                    stale.append(lease_id)
+                    continue
                 if lane.get("preparation_only",False):
                     if (lease_id!=self._published_preparation_id()
                             and lease_id!=(self._web_stage or {}).get("cancelled_preparation_id")
@@ -3148,6 +3160,8 @@ class SharedRelayFrontendOwner:
                         if (getattr(self,"_web_predecessor",None) is not None
                                 or getattr(self,"_retained_web_stages",[])):
                             result["predecessor"]="REAPED" if self.reap_web_predecessor() else "DRAINING"
+                        if reverse_retiring:
+                            result["rollback_retirement"]=self._reap_rollback_empty_lanes()
                         finalization=self.reconcile_live_port_finalization()
                         if finalization is not None:
                             result["port_finalization"]=finalization
@@ -3382,8 +3396,7 @@ class SharedRelayFrontendOwner:
         with self.supervisor._lock:
             review=self._current_rollback_publication_consent_review()
             retained=getattr(self,"_rollback_publication_consents",None)
-            if (review is None or retained is None or review["mode"]!="LIVE"
-                    or any(lane["action"]!="RETAIN" for lane in review["lanes"].values())):
+            if (review is None or retained is None or review["mode"]!="LIVE"):
                 raise ValueError("rollback publication requires exact retained-lane consent")
             consents=deepcopy(retained["consents"])
             frontend.assert_rollback_publication_consents(review,consents)
@@ -3614,13 +3627,13 @@ class SharedRelayFrontendOwner:
                         or retained is None or retained["selection"]["review_digest"]!=review["digest"]
                         or retained["consents"]!=consents
                         or review["mode"]!="LIVE"
-                        or any(lane["action"]!="RETAIN" for lane in review["lanes"].values())
                         or plan!=review["prior_plan"] or bindings!=review["prior_bindings"]):
                     raise ValueError("rollback publication stage authority changed")
                 frontend.assert_rollback_publication_data_current(plane,review,consents)
                 plan=review["successor_plan"]
                 bindings=review["successor_bindings"]
                 resource_options.update(rollback_publication_review=review,rollback_publication_consents=consents)
+                reviews,anchors=frontend.rollback_publication_control_projection(review,current,prior_anchors)
             if promotion_pair is not None:
                 bindings=frontend.project_web_relay_promotion_bindings(bindings,*promotion_pair)
             stage=None
@@ -3636,7 +3649,9 @@ class SharedRelayFrontendOwner:
                 if port_finalization is not None:
                     stage.update(port_finalization_review=review,port_finalization_consents=consents)
                 if rollback_publication is not None:
-                    stage.update(rollback_publication_review=review,rollback_publication_consents=consents)
+                    stage.update(rollback_publication_review=review,rollback_publication_consents=consents,
+                        control_reviews=reviews,rollback_prior_anchors=prior_anchors,
+                        rollback_retiring_lanes=sorted(lid for lid,lane in review["lanes"].items() if lane["action"]=="RETIRE"))
                 if certificate_review is not None:
                     stage["certificate_successor"]=certificate_review
                     stage["certificate_lease_set"]=certificate_leases
@@ -3712,7 +3727,8 @@ class SharedRelayFrontendOwner:
                         predecessor=journal["resource_record"],
                         snapshot=tls._read_web_resource_record(self.generation.base,resources.transaction_id),
                         native_proof=frontend.observe_rollback_publication_child(plane,review),
-                        control_reviews=reviews,serving_anchors=anchors)
+                        control_reviews=current,serving_anchors=prior_anchors,
+                        remove_empty_control=reviews!=current)
                 if promotion_pair is not None:
                     # Record the exact staged resource generation and hashes
                     # only after the predecessor and candidate are reobserved.
@@ -4068,7 +4084,10 @@ class SharedRelayFrontendOwner:
             import frp_frontend as frontend
             anchors=stage.get("serving_anchors")
             removing=stage.get("committed_removal")
-            if removing is not None:
+            if rollback_publication:
+                valid=(candidate,anchors)==frontend.rollback_publication_control_projection(
+                    stage["rollback_publication_review"],previous,stage["rollback_prior_anchors"])
+            elif removing is not None:
                 valid=frontend.web_relay_committed_removal_reviews(previous,candidate,
                     previous_anchors=stage.get("prior_serving_anchors"),current_anchors=anchors,
                     selection=removing)
@@ -4092,7 +4111,7 @@ class SharedRelayFrontendOwner:
                         review=stage["rollback_publication_review"],consents=stage["rollback_publication_consents"],
                         staged_intent=stage["rollback_publication_native_intent"],
                         leases=[lane["lease"] for lane in supervisor._lanes.values()],
-                        control_reviews=candidate,serving_anchors=anchors)
+                        control_reviews=previous,serving_anchors=stage["rollback_prior_anchors"])
                 promotion_options["rollback_publication_owner"]=reverse_owner
             if port_finalization:
                 from frp_control_locks import acquire_lifecycle_lock
@@ -4156,6 +4175,16 @@ class SharedRelayFrontendOwner:
                 retired=self._cancelled_web_preparation(stage["cancelled_preparation_id"])
                 retiring_options["retiring_control_review"]=retired["material_receipt"]["control_review"]
             def control_review():
+                if rollback_publication:
+                    observed=supervisor.shared_control_reviews()
+                    if observed!=previous:
+                        raise ValueError("rollback publication prior controls changed")
+                    self._review_serving_anchors(stage["rollback_prior_anchors"])
+                    projected,projected_anchors=frontend.rollback_publication_control_projection(
+                        stage["rollback_publication_review"],observed,stage["rollback_prior_anchors"])
+                    if projected_anchors!=anchors:
+                        raise ValueError("rollback publication control anchors changed")
+                    return projected
                 if removing is not None:
                     if self._committed_web_selection(removing["material_receipt"]["control_review"]["lease_id"])!=removing:
                         raise ValueError("promoted Web selection changed")
@@ -4316,6 +4345,84 @@ class SharedRelayFrontendOwner:
                 raise ValueError("shared Web predecessor paths remain")
             self._retained_web_stages=[]
             return True
+
+    def _reap_rollback_empty_lanes(self):
+        """Retire only the selected empty lane, never the surviving scheduler."""
+        import frp_frontend as frontend
+        import drlink_mcp_tls as tls
+        supervisor=self.supervisor
+        stage=self._web_stage
+        lids=stage.get("rollback_retiring_lanes",[])
+        if not lids:
+            return "RETIRED"
+        record=tls._read_private_relay_frontend_journal(self.generation.base)
+        scheduler=supervisor._ingress
+        if (self.blocked or record is None or record["resource_phase"]!="ACTIVE"
+                or record.get("rollback_publication_transition",{}).get("version")!=2
+                or record["rollback_publication_commit"]!=stage["resources"].rollback_publication_commit
+                or record["candidate"]!=self.generation.path.read_bytes()
+                or record["current_reviews"]!=self.reviews or scheduler is None
+                or scheduler.peer is not stage["peer"] or not scheduler.current()
+                or any(scheduler.owns_lease(lid) for lid in lids)
+                or any(r["lease_id"] in lids for r in self.reviews+record["current_web_review"]["routes"])):
+            raise ValueError("rollback empty lane successor proof unavailable")
+        from drlink_frpc_supervisor import process_start
+        predecessors=tls._retained_web_snapshots(record)
+        receipts=tls._web_worker_receipts(record)
+        boot=tls._native_boot_id()
+        def predecessor_absent():
+            return (all(p["reaped"] and tls._web_resource_paths_absent(p["resource_record"]) for p in predecessors)
+                    and all(r["boot_id"]==boot and not any(process_start(pid)==start for pid,start in r["workers"])
+                            for r in receipts)
+                    and tls._read_web_resource_inventory(self.generation.base)=={
+                        stage["resources"].transaction_id:record["resource_record"]})
+        if (getattr(supervisor,"_draining_ingress",None) is not None
+                or getattr(self,"_retained_web_stages",[]) or not predecessor_absent()):
+            return "DRAINING"
+        expected=tls._expected_relay_generation(record["candidate"],self.reviews,record["current_web_review"])
+        if not self.generation.verify_exact(expected):
+            raise ValueError("rollback empty lane negative SNI proof unavailable")
+        for lid in list(lids):
+            lane=supervisor._lanes.get(lid)
+            if lane is None or lane["lease"]["phase"]!="RETIRING" or lane["lease"]["rollback_publication_authority"]["lane"]["action"]!="RETIRE":
+                raise ValueError("rollback empty lane exact local owner missing")
+            if "retirement_receipt" not in lane["lease"]:
+                if supervisor.stop(lid)["state"]=="DRAINING":
+                    return "DRAINING"
+                if not supervisor._local_retirement_complete(lane["lease"]):
+                    return "DRAINING"
+                supervisor.persist_local_retirement(lane["lease"])
+            retired=lane["lease"]
+            if not self.generation.verify_exact(expected):
+                raise ValueError("rollback empty lane final SNI proof unavailable")
+            receipt=self.generation.verified_generation
+            def absent(value):
+                return (value==retired and supervisor._local_retirement_complete(value)
+                        and self._web_stage is stage and supervisor._ingress is scheduler
+                        and scheduler.current() and not scheduler.owns_lease(lid)
+                        and receipt is not None and self.generation.verified_generation==receipt
+                        and not self.generation.reload_pending
+                        and self.generation.path.read_bytes()==record["candidate"]
+                        and tls._read_private_relay_frontend_journal(self.generation.base)==record
+                        and predecessor_absent()
+                        and frozenset(self.generation._admission_workers())==receipt[1]
+                        and self.generation._source_boundary_current(receipt[1],expected))
+            if not absent(retired) or not all(frontend._web_relay_port_unoccupied(p)
+                                            for p in frontend._web_relay_lease_ports(retired)):
+                return "DRAINING"
+            try:
+                frontend.release_retired_web_relay_lease(supervisor._plane,supervisor._allocator,
+                    retired,supervisor_absence=absent)
+            except ValueError:
+                with supervisor._allocator.registry_lock():
+                    records,_=frontend._web_relay_leases_locked(supervisor._plane)
+                    unchanged=records.get(lid)==retired
+                if unchanged and absent(retired):
+                    return "DRAINING"
+                raise
+            del supervisor._lanes[lid]
+            lids.remove(lid)
+        return "RETIRED"
 
     def _port_finalization_blocks_successor(self):
         """Preserve a fenced live predecessor or any unreleased numeric hold.

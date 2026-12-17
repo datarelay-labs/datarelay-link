@@ -2360,6 +2360,11 @@ class HsiServiceHostnames(unittest.TestCase):
                     **review["cohort"][lid],**candidate,"state":"AUTHORIZED_NOT_ACTIVE","activation":"NOT_ACTIVE"})
                     for lid in records}
                 controls=[l["material_receipt"]["control_review"] for l in records.values()]
+                current_controls,current_anchors=f.rollback_publication_control_projection(review,controls,None)
+                self.assertEqual(current_controls,controls if shared else controls[1:])
+                self.assertIsNone(current_anchors)
+                with self.assertRaisesRegex(ValueError,"control cohort"):
+                    f.rollback_publication_control_projection(review,controls[:1],None)
                 def web(p,bindings,socket_generation):
                     return {"schema_version":1,"plan_digest":p["digest"],"server_epoch":"epoch",
                         "http_port":80,"ipv6":False,"public_http":True,"socket_generation":socket_generation,
@@ -2382,8 +2387,13 @@ class HsiServiceHostnames(unittest.TestCase):
                 def intent(**kwargs):
                     return f.build_rollback_publication_native_intent(review,consents,**{
                         "before":before,"after":successor,"predecessor":old,"snapshot":new,
-                        "native_proof":proof,"control_reviews":controls,**kwargs})
+                        "native_proof":proof,"control_reviews":controls,"remove_empty_control":not shared,**kwargs})
                 native=intent()
+                self.assertEqual(native["version"],1 if shared else 2)
+                self.assertEqual(f.rollback_publication_native_controls(native),(current_controls,None))
+                if not shared:
+                    historical=intent(remove_empty_control=False)
+                    self.assertEqual(f.rollback_publication_native_controls(historical),(controls,None))
                 # Serialize a real two-generation resource inventory and
                 # frontend journal in an isolated root, with no reload.
                 # Both retained-sibling and empty-owner lanes are covered.
@@ -2396,10 +2406,10 @@ class HsiServiceHostnames(unittest.TestCase):
                     def isolated(w):
                         return {**{k:v for k,v in w.items() if k!="public_http"},"http_port":18480}
                     first,second=isolated(before),isolated(successor)
-                    def raw(w):
+                    def raw(w,mappings):
                         return (tls._PRIVATE_WEB_FRONTEND_MARKER+tls._web_frontend_review_digest(w).encode()+b"\n"
-                            +tls._PRIVATE_RELAY_FRONTEND_MARKER+tls._relay_frontend_review_digest(controls).encode()+b"\n")
-                    first_raw,second_raw=raw(first),raw(second)
+                            +tls._PRIVATE_RELAY_FRONTEND_MARKER+tls._relay_frontend_review_digest(mappings).encode()+b"\n")
+                    first_raw,second_raw=raw(first,controls),raw(second,current_controls)
                     clean=b"clean frontend"
                     sha=lambda data:hashlib.sha256(data).hexdigest()
                     enc=lambda data:base64.b64encode(data).decode()
@@ -2442,7 +2452,7 @@ class HsiServiceHostnames(unittest.TestCase):
                     nc={"schema_version":1,"intent_digest":ni["digest"],"boot_id":boot,"workers":[[200,"20"]]}
                     j={"schema_version":3,"previous":enc(first_raw),"candidate":enc(second_raw),
                         "previous_sha256":sha(first_raw),"candidate_sha256":sha(second_raw),
-                        "previous_reviews":controls,"current_reviews":controls,"previous_web_review":first,
+                        "previous_reviews":controls,"current_reviews":current_controls,"previous_web_review":first,
                         "current_web_review":second,"retired_web_reviews":[],"resource_record":second_record,
                         "resource_phase":"APPLYING","termination_identity":None,
                         "web_predecessor":{"resource_record":first_record,"review":first,
@@ -2453,6 +2463,12 @@ class HsiServiceHostnames(unittest.TestCase):
                         "rollback_publication_transition":ni}
                     tls._store_private_relay_frontend_journal(base,j)
                     self.assertEqual(tls._read_private_relay_frontend_journal(base)["resource_phase"],"APPLYING")
+                    if not shared:
+                        for invalid in (controls,controls[:1]):
+                            tls._store_private_relay_frontend_journal(base,{**j,"current_reviews":invalid})
+                            with self.assertRaises(ValueError):
+                                tls._read_private_relay_frontend_journal(base)
+                        tls._store_private_relay_frontend_journal(base,j)
                     with self.assertRaisesRegex(ValueError,"commit before ACTIVE"):
                         tls._store_private_relay_frontend_journal(base,{**j,"rollback_publication_commit":nc})
                         tls._read_private_relay_frontend_journal(base)
@@ -2508,7 +2524,7 @@ class HsiServiceHostnames(unittest.TestCase):
                 journal={"resource_phase":"ACTIVE","resource_record":new,"web_predecessor":{"resource_record":old},
                     "current_web_review":successor,"previous_web_review":before,
                     "candidate_sha256":new["candidate_sha256"],"previous_sha256":old["candidate_sha256"],
-                    "previous_reviews":controls,"current_reviews":controls,
+                    "previous_reviews":controls,"current_reviews":current_controls,
                     "worker_predecessor":{"boot_id":boot,"workers":[[199,"19"]]},
                     "rollback_publication_transition":native,"rollback_publication_commit":commit}
                 def confirm(**kwargs):
@@ -2588,7 +2604,8 @@ class HsiServiceHostnames(unittest.TestCase):
                         for lid in records}
                     new2=seal({**new,"rollback_publication_successor":candidate2})
                     native2=f.build_rollback_publication_native_intent(review2,consent2,before=before,after=successor,
-                        predecessor=old,snapshot=new2,native_proof=proof,control_reviews=controls)
+                        predecessor=old,snapshot=new2,native_proof=proof,control_reviews=controls,
+                        remove_empty_control=not shared)
                     commit2={**commit,"intent_digest":native2["digest"]}
                     journal2={**journal,"resource_record":new2,"rollback_publication_transition":native2,
                         "rollback_publication_commit":commit2}
@@ -2710,6 +2727,46 @@ class HsiServiceHostnames(unittest.TestCase):
                         self.assertEqual(confirmed["preparation"]["state"],"JOURNAL_CONFIRMED_LIVE")
                         items=confirmed["committed_leases"]
                         exercise_recovery(journal2,confirmed["preparation"]["digest"])
+                        if not shared:
+                            plane.conn.execute("SAVEPOINT empty_lane")
+                            try:
+                                publication=confirmed["preparation"]
+                                retired=items[a]
+                                # Missing lane without a receipt is corruption,
+                                # not a license to silently discard authority.
+                                plane.conn.execute("SAVEPOINT missing_empty")
+                                plane.conn.execute("DELETE FROM system_meta WHERE key=?",(f._WEB_RELAY_LEASE_PREFIX+a,))
+                                with self.assertRaisesRegex(ValueError,"cohort incomplete"):
+                                    f._web_relay_leases_locked(plane)
+                                plane.conn.execute("ROLLBACK TO missing_empty")
+                                plane.conn.execute("RELEASE missing_empty")
+                                with self.assertRaisesRegex(ValueError,"released lane identity"):
+                                    f._archive_rollback_empty_lane(plane,hold,publication,retired)
+                                retired={**retired,"retirement_receipt":{
+                                    "claim_id":retired["runtime_claim"]["claim_id"],
+                                    "scope_digest":retired["scope"]["digest"],
+                                    "material_digest":f._web_ingress_digest(retired["material_receipt"]),
+                                    "direct_digest":f._web_ingress_digest({}),"retired_at":now}}
+                                f._web_relay_store_lease(plane,retired)
+                                archived=f._archive_rollback_empty_lane(plane,hold,publication,retired)
+                                plane.conn.execute("DELETE FROM system_meta WHERE key=?",(f._WEB_RELAY_LEASE_PREFIX+a,))
+                                remaining,remaining_ports=f._web_relay_leases_locked(plane)
+                                self.assertEqual(remaining,{b:items[b]})
+                                self.assertEqual(remaining_ports,set(f._web_relay_lease_ports(items[b])))
+                                self.assertEqual(archived["released_lanes"],{a:retired})
+                                self.assertEqual(f._rollback_publication_preparation(plane,"target",hold),archived)
+                                self.assertEqual(f.web_relay_effective_plan_digest(remaining[b]),after["digest"])
+                                # Partial reclaim cannot invalidate a later
+                                # crash recovery of the retained cohort.
+                                recovered=f._write_rollback_frontend_quarantine(plane,journal2,boot_id=boot,
+                                    running_workers=[(200,"20")])
+                                self.assertEqual(recovered["sql_preparation_digest"],archived["digest"])
+                                self.assertEqual(set(f._web_relay_leases_locked(plane)[0]),{b})
+                                self.assertEqual(f._web_relay_leases_locked(plane)[0][b]["phase"],"RETIRING")
+                                self.assertEqual(dict(plane.conn.execute("SELECT * FROM port_reservations WHERE public_port=25001").fetchone()),claim)
+                            finally:
+                                plane.conn.execute("ROLLBACK TO empty_lane")
+                                plane.conn.execute("RELEASE empty_lane")
                         actual,ports=f._web_relay_leases_locked(plane)
                         self.assertEqual(actual,items)
                         self.assertEqual(ports,{p for item in records.values() for p in f._web_relay_lease_ports(item)})
@@ -2724,6 +2781,91 @@ class HsiServiceHostnames(unittest.TestCase):
                             f._web_relay_leases_locked(plane)
                 finally:
                     plane._rollback_open_transaction()
+
+    def test_rollback_empty_lane_reaper_keeps_unrelated_scheduler(self):
+        """Execute actual supervisor selection/teardown seam with native observations mocked."""
+        import importlib.util
+        from types import SimpleNamespace
+        import drlink_frpc_supervisor as proc
+        f=frp_frontend;tls=drlink_mcp_tls
+        spec=importlib.util.spec_from_file_location("reverse_lane_access",ROOT/"server/frp-access-plugin.py")
+        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        owner=object.__new__(module.SharedRelayFrontendOwner)
+        lid,other="1"*32,"2"*32
+        retired={"lease_id":lid,"phase":"RETIRING",
+            "rollback_publication_authority":{"lane":{"action":"RETIRE"}}}
+        remaining={"lease_id":other,"phase":"RESERVED"}
+        lane={"lease":retired}
+        survivor={"lease":remaining}
+        record={"resource_phase":"ACTIVE","rollback_publication_transition":{"version":2},
+            "rollback_publication_commit":{"proof":"fixture"},"candidate":b"current",
+            "current_reviews":[{"lease_id":other}],"current_web_review":{"routes":[{"lease_id":other}]},
+            "resource_record":{"digest":"current"}}
+        old={"reaped":True,"resource_record":{"digest":"prior"}}
+        boot="11111111-1111-4111-8111-111111111111"
+        workers=[{"boot_id":boot,"workers":[[199,"19"]]}]
+        resources=SimpleNamespace(transaction_id="current",rollback_publication_commit=record["rollback_publication_commit"])
+        scheduler=mock.Mock()
+        scheduler.current.return_value=True;scheduler.owns_lease.side_effect=lambda x:x==other
+        owner._web_stage={"rollback_retiring_lanes":[lid],"resources":resources,"peer":scheduler.peer}
+        owner._retained_web_stages=[];owner.reviews=record["current_reviews"];owner.blocked=False
+        generation=mock.Mock()
+        generation.base=Path(self.tmp);generation.path.read_bytes.return_value=record["candidate"]
+        generation.verify_exact.return_value=True;generation.reload_pending=False
+        generation.verified_generation=("current",frozenset({(200,"20")}))
+        generation._admission_workers.return_value={(200,"20")}
+        generation._source_boundary_current.return_value=True
+        owner.generation=generation
+        supervisor=mock.Mock()
+        supervisor._lanes={lid:lane,other:survivor};supervisor._ingress=scheduler
+        supervisor._draining_ingress=None
+        supervisor.stop.return_value={"state":"RETIRING"}
+        supervisor._local_retirement_complete.return_value=True
+        def persist(lease):
+            lane["lease"]={**lease,"retirement_receipt":{"fixture":True}}
+            return lane["lease"]
+        supervisor.persist_local_retirement.side_effect=persist
+        owner.supervisor=supervisor
+        def release(plane,allocator,lease,*,supervisor_absence):
+            self.assertEqual(lease,lane["lease"])
+            self.assertTrue(supervisor_absence(lease))
+            return {"state":"RELEASED"}
+        with contextlib.ExitStack() as stack:
+            for name,value in (("_read_private_relay_frontend_journal",record),
+                    ("_retained_web_snapshots",[old]),("_web_worker_receipts",workers),
+                    ("_native_boot_id",boot),("_read_web_resource_inventory",{"current":record["resource_record"]}),
+                    ("_expected_relay_generation",{"fixture":True})):
+                stack.enter_context(mock.patch.object(tls,name,return_value=value))
+            paths=stack.enter_context(mock.patch.object(tls,"_web_resource_paths_absent",return_value=True))
+            starts=stack.enter_context(mock.patch.object(proc,"process_start",return_value="19"))
+            stack.enter_context(mock.patch.object(f,"_web_relay_lease_ports",return_value=[18000]))
+            available=stack.enter_context(mock.patch.object(f,"_web_relay_port_unoccupied",return_value=False))
+            reclaim=stack.enter_context(mock.patch.object(f,"release_retired_web_relay_lease",side_effect=release))
+            self.assertEqual(owner._reap_rollback_empty_lanes(),"DRAINING")
+            supervisor.stop.assert_not_called();reclaim.assert_not_called()
+            starts.return_value=None
+            paths.return_value=False
+            self.assertEqual(owner._reap_rollback_empty_lanes(),"DRAINING")
+            supervisor.stop.assert_not_called()
+            paths.return_value=True
+            generation.verify_exact.return_value=False
+            with self.assertRaisesRegex(ValueError,"negative SNI"):
+                owner._reap_rollback_empty_lanes()
+            supervisor.stop.assert_not_called()
+            generation.verify_exact.return_value=True
+            self.assertEqual(owner._reap_rollback_empty_lanes(),"DRAINING")
+            supervisor.stop.assert_called_once_with(lid)
+            reclaim.assert_not_called()
+            available.return_value=True
+            self.assertEqual(owner._reap_rollback_empty_lanes(),"RETIRED")
+            reclaim.assert_called_once()
+            supervisor.stop.assert_called_once_with(lid)
+            self.assertEqual(supervisor._lanes,{other:survivor})
+            self.assertEqual(owner._web_stage["rollback_retiring_lanes"],[])
+            self.assertIs(supervisor._ingress,scheduler)
+            scheduler.retire.assert_not_called()
+            self.assertEqual(owner._reap_rollback_empty_lanes(),"RETIRED")
+            reclaim.assert_called_once()
 
     def _exercise_port_rollback_reservation(self,rb,proof,real,mod,registry,ap,agent_root,owner_key,*,recover_epoch=False,commit_cold=False):
         """Actual SQLite and allocator mirror/live CAS, synthetic native proof."""

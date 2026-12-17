@@ -3610,6 +3610,12 @@ def _journal_same_serving_controls(record):
     if 'committed_removal' in record:
         _validate_committed_removal_journal(record)
         return True
+    if "rollback_publication_transition" in record:
+        from frp_frontend import rollback_publication_native_controls
+        intent=record["rollback_publication_transition"]
+        return (record["previous_reviews"]==intent["control_reviews"]
+            and _journal_serving_anchors(record,"previous")==intent["serving_anchors"]
+            and (record["current_reviews"],_journal_serving_anchors(record,"current"))==rollback_publication_native_controls(intent))
     from frp_frontend import web_relay_control_successor_reviews
     prior=_journal_serving_anchors(record,'previous')
     current=_journal_serving_anchors(record,'current')
@@ -5020,14 +5026,16 @@ def _read_private_relay_frontend_journal(base):
                 if record["resource_phase"] in ("APPLYING","ACTIVE"):
                     if ("worker_predecessor" not in record
                             or record["previous_reviews"]!=rollback["control_reviews"]
-                            or record["current_reviews"]!=rollback["control_reviews"]
                             or _journal_serving_anchors(record,"previous")!=rollback["serving_anchors"]
-                            or _journal_serving_anchors(record,"current")!=rollback["serving_anchors"]):
+                            or (record["current_reviews"],_journal_serving_anchors(record,"current"))!=
+                                frontend.rollback_publication_native_controls(rollback)):
                         raise ValueError("rollback publication native control or worker authority changed")
-                elif record["previous_reviews"] and (
-                        record["previous_reviews"]!=rollback["control_reviews"]
-                        or _journal_serving_anchors(record,"previous")!=rollback["serving_anchors"]):
-                    raise ValueError("rollback publication retirement control authority changed")
+                elif record["previous_reviews"]:
+                    prior_control=(rollback["control_reviews"],rollback["serving_anchors"])
+                    if record["previous_web_review"]==rollback["after"]:
+                        prior_control=frontend.rollback_publication_native_controls(rollback)
+                    if (record["previous_reviews"],_journal_serving_anchors(record,"previous"))!=prior_control:
+                        raise ValueError("rollback publication retirement control authority changed")
                 if "rollback_publication_commit" in record:
                     if record["resource_phase"]=="APPLYING":
                         raise ValueError("rollback publication commit before ACTIVE proof")
@@ -5117,7 +5125,8 @@ def _read_private_relay_frontend_journal(base):
                         for p in _retained_web_snapshots(record) if p['review']==web),None)
                 if reverse is not None and web==reverse['after']:
                     retiring={lid for lid,lane in reverse['review']['lanes'].items() if lane['action']=='RETIRE'}
-                    if record[reviews]!=reverse['control_reviews'] or _journal_serving_anchors(record,side)!=reverse['serving_anchors']:
+                    from frp_frontend import rollback_publication_native_controls
+                    if (record[reviews],_journal_serving_anchors(record,side))!=rollback_publication_native_controls(reverse):
                         raise ValueError('rollback publication retained control authority changed')
                     owners={owner for owner in owners if owner[1] not in retiring}
             if (any(r['server_epoch']!=web['server_epoch'] for r in record[reviews])
@@ -7922,7 +7931,8 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                 or rollback_publication_owner.predecessor is not predecessor_resources
                 or rollback_publication_owner.generation is not installed
                 or certifying or finalizing or promotion_pair is not None or commit_promotion is not None
-                or retiring_control_review is not None or committed_removal is not None or previous!=current):
+                or retiring_control_review is not None or committed_removal is not None
+                or previous!=rollback_publication_owner.control_reviews or current!=rollback_publication_owner.current_controls):
             raise McpTlsError("detached rollback publication requires dedicated native transaction owner",
                 failure_class="PROXY_CONFIG_INVALID")
     port_detached=web_resources is not None and getattr(web_resources,"port_finalization_review",None) is not None
@@ -7963,13 +7973,21 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
         render_options['serving_anchors']=serving_anchors
     removing=committed_removal is not None
     committed_removal=deepcopy(committed_removal)
-    prior_anchors=deepcopy(previous_serving_anchors) if removing else serving_anchors
+    prior_anchors=(deepcopy(rollback_publication_owner.serving_anchors) if reversing
+                   else deepcopy(previous_serving_anchors) if removing else serving_anchors)
+    if reversing and serving_anchors!=rollback_publication_owner.current_anchors:
+        raise ValueError("rollback publication successor anchors changed")
     if (removing!=callable(observe_committed_selection)
             or removing and (promoting or retiring_control_review is not None
                 or predecessor_resources is None or web_input is None)
             or not removing and previous_serving_anchors is not None):
         raise ValueError('committed relay removal requires exact separate owner')
     def same_controls():
+        if reversing:
+            return (previous==rollback_publication_owner.control_reviews
+                    and prior_anchors==rollback_publication_owner.serving_anchors
+                    and current==rollback_publication_owner.current_controls
+                    and serving_anchors==rollback_publication_owner.current_anchors)
         if removing:
             return web_relay_committed_removal_reviews(previous,current,
                 previous_anchors=prior_anchors,current_anchors=serving_anchors,
