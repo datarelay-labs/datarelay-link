@@ -7517,9 +7517,10 @@ def prepare_installed_reboot_web_frontend():
         path=NativeSystemdFrontendIdentity.CONFIG
         observed=path.read_bytes()
         record=_read_private_relay_frontend_journal(base)
-        if record is not None and ("rollback_publication_transition" in record or any(
-                "rollback_publication_transition" in p for p in _retained_web_snapshots(record))):
-            raise ValueError("rollback publication prestart requires dedicated durable data owner")
+        reversing=record is not None and ("rollback_publication_transition" in record or any(
+            "rollback_publication_transition" in p for p in _retained_web_snapshots(record)))
+        if reversing:
+            frontend._rollback_recovery_snapshots(record)
         inventory=_read_web_resource_inventory(base)
         resources,successor=_recovery_web_resource_pair(base,record,inventory,observed)
         if record is None and resources is None and _relay_frontend_marker(observed) is None and _web_frontend_marker(observed) is None:
@@ -7553,7 +7554,10 @@ def prepare_installed_reboot_web_frontend():
                     reviews=[lease['material_receipt']['control_review'] for lease in retained.values()
                              if 'control_review' in lease.get('material_receipt',{})]
                 journal=_plan_installed_control_prestart(observed,target,record,resources,reviews)
-            frontend._recover_web_relay_leases_locked(plane)
+            if reversing:
+                frontend.quarantine_rollback_frontend(plane,record,boot_id=identity[3],prestart=True)
+            else:
+                frontend._recover_web_relay_leases_locked(plane)
         finally:
             plane.close()
         if not current() or _read_private_relay_frontend_journal(base)!=record:
@@ -7581,7 +7585,7 @@ def prepare_installed_reboot_web_frontend():
 
 
 def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
-                                   retained_reviews=None,port_recovery=None):
+                                   retained_reviews=None,port_recovery=None,local_retirement=None):
     """Remove interrupted private control mappings without resuming leases.
 
     A cold supervisor must retire all leases first. If prior routes exist,
@@ -7594,7 +7598,8 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
     from frp_control_locks import lifecycle_lock_path
     base=_root(root).resolve(strict=True)
     if (not all(callable(fn) for fn in (quarantine,reload_exact,verify_exact))
-            or retained_reviews is not None and not callable(retained_reviews)):
+            or retained_reviews is not None and not callable(retained_reviews)
+            or local_retirement is not None and not callable(local_retirement)):
         raise McpTlsError('private relay recovery requires native authority',
                           failure_class='PROXY_CONFIG_INVALID')
     installed = _installed_control_transaction_owner(base,reload_exact,verify_exact)
@@ -7602,7 +7607,10 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
         record=_read_private_relay_frontend_journal(base)
         if record is not None and ("rollback_publication_transition" in record or any(
                 "rollback_publication_transition" in p for p in _retained_web_snapshots(record))):
-            raise ValueError("rollback publication recovery requires dedicated durable data owner")
+            import frp_frontend as frontend
+            if port_recovery is None:
+                raise ValueError("rollback publication recovery requires dedicated durable data owner")
+            frontend._rollback_recovery_snapshots(record)
         resources,_=_recovery_web_resource_pair(base,record,_read_web_resource_inventory(base),
                                                 installed.path.read_bytes())
         _require_installed_web_transaction(installed,record,resources)
@@ -7610,10 +7618,14 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
         raise McpTlsError('private relay quarantine unconfirmed',failure_class='PROXY_CONFIG_INVALID')
     with ExclusiveFileLock(lifecycle_lock_path(base),timeout=30):
         record=_read_private_relay_frontend_journal(base)
-        if installed is not None and record is not None and (
-                "rollback_publication_transition" in record or any(
-                    "rollback_publication_transition" in p for p in _retained_web_snapshots(record))):
-            raise ValueError("rollback publication recovery requires dedicated durable data owner")
+        reversing=installed is not None and record is not None and (
+            "rollback_publication_transition" in record or any(
+                "rollback_publication_transition" in p for p in _retained_web_snapshots(record)))
+        if reversing:
+            import frp_frontend as frontend
+            if port_recovery is None:
+                raise ValueError("rollback publication recovery requires dedicated durable data owner")
+            frontend._rollback_recovery_snapshots(record)
         inventory=_read_web_resource_inventory(base)
         path=base/'etc/drlink/frontend.conf'
         if not path.is_file() or path.is_symlink() or path.resolve()!=path:
@@ -7723,6 +7735,15 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
             if _relay_anchor_marker(target) is not None:
                 raise ValueError('private relay recovery target retains serving anchors')
         _require_installed_web_transaction(installed,record,resources)
+        if reversing:
+            plane,allocator=port_recovery
+            with allocator.registry_lock():
+                workers=installed._workers()
+                if not workers or installed.path.read_bytes()!=observed or _read_private_relay_frontend_journal(base)!=record:
+                    raise ValueError("rollback recovery native cohort changed before quarantine")
+                frontend.quarantine_rollback_frontend(plane,record,boot_id=_native_boot_id(),running_workers=workers)
+                if installed._workers()!=workers or installed.path.read_bytes()!=observed or _read_private_relay_frontend_journal(base)!=record:
+                    raise ValueError("rollback recovery native cohort changed after quarantine")
         _store_private_relay_frontend_journal(base,journal)
         if installed is not None:
             _require_installed_web_transaction(installed,_read_private_relay_frontend_journal(base),resources)
@@ -7760,6 +7781,13 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
             import frp_frontend as frontend
             plane,allocator=port_recovery
             frontend.record_port_finalization_cold_retirement(plane,allocator,installed)
+        if reversing:
+            plane,allocator=port_recovery
+            # Keep the journal until any still-owned private runtime teardown
+            # has its durable local receipt. A cold owner has no such proof.
+            if local_retirement is not None and local_retirement() is not True:
+                raise ValueError("rollback local runtime retirement unconfirmed")
+            frontend.record_rollback_frontend_retirement(plane,allocator,installed)
         _clear_private_relay_frontend_journal(base)
         return {'state':state,'config_sha256':digest,'activation':'NOT_ACTIVE'}
 

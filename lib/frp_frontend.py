@@ -1633,7 +1633,7 @@ def _port_finalization_records(plane):
 
 
 # Installed payload capability for the existing verified-update/restore gates.
-PORT_TRANSITION_RESTORE_FLOOR = 13
+PORT_TRANSITION_RESTORE_FLOOR = 14
 
 
 def has_port_transition_state(conn):
@@ -4618,6 +4618,7 @@ def assert_rollback_publication_consents(review,consents):
 
 
 _PORT_WEB_ROLLBACK_PUBLICATION_PREFIX="port_web_rollback_publication:"
+_PORT_WEB_ROLLBACK_RECOVERY_PREFIX="port_web_rollback_recovery:"
 
 
 def _validate_rollback_cold_frontend_receipt(value):
@@ -4721,7 +4722,12 @@ def _assert_committed_cold_publication_sqlite(plane,hold,prepared,epoch):
     meta=plane.conn.execute("SELECT * FROM remote_service_meta WHERE service_id=?",(sid,)).fetchone()
     claim=plane.conn.execute("SELECT * FROM port_reservations WHERE public_port=?",
         (hold["claim"]["public_port"],)).fetchone()
-    if (prepared.get("state")!="SQL_COMMITTED_COLD" or not plane.conn.in_transaction
+    recovery=_rollback_publication_recovery(plane,sid,hold)
+    if (prepared.get("state")!="SQL_COMMITTED_COLD" and (
+                prepared.get("state") not in ("SQL_PREPARED_LIVE","JOURNAL_CONFIRMED_LIVE")
+                or recovery is None or recovery["state"]!="COLD_RETIRED"
+                or recovery["sql_preparation_digest"]!=prepared["digest"])
+            or not plane.conn.in_transaction
             or not isinstance(epoch,str) or not epoch
             or actual_epoch is None or actual_epoch[0]!=epoch
             or _port_rollback_holds(plane).get(sid)!=hold
@@ -4912,8 +4918,9 @@ def _assert_live_rollback_publication_sqlite(plane,hold,value,leases,*,predict_r
 
 def _write_live_rollback_journal_confirmation(plane,hold,value,prepared,*,journal):
     """Distinct transaction: only exact durable native receipt can commit lanes."""
-    if value["state"]!="SQL_PREPARED_LIVE":
-        raise ValueError("rollback live publication is not prepared")
+    if (value["state"]!="SQL_PREPARED_LIVE"
+            or _rollback_publication_recovery(plane,value["publication_id"],hold) is not None):
+        raise ValueError("rollback live publication is not prepared or is quarantined")
     _assert_live_rollback_publication_sqlite(plane,hold,value,prepared)
     native=value["native_intent"]
     committed=confirm_rollback_publication_lease_authorities(value["review"],native["consents"],prepared,
@@ -4930,6 +4937,253 @@ def _write_live_rollback_journal_confirmation(plane,hold,value,prepared,*,journa
     _assert_live_rollback_publication_sqlite(plane,hold,confirmed,committed)
     return {"entity":{"type":"published-service","id":value["publication_id"]},
         "operation":"confirm-live-rollback-publication","preparation":confirmed,"committed_leases":committed}
+
+
+def _rollback_recovery_workers(value):
+    """Historical boot/PID/start identities; never a signal target."""
+    if not isinstance(value,dict) or not 1<=len(value)<=8:
+        raise ValueError("invalid rollback recovery worker inventory")
+    for boot,workers in value.items():
+        if (not isinstance(boot,str) or not re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}",boot)
+                or boot=="00000000-0000-0000-0000-000000000000"
+                or not isinstance(workers,list) or not 1<=len(workers)<=4096
+                or any(not isinstance(w,list) or len(w)!=2 or type(w[0]) is not int or w[0]<=1
+                    or not isinstance(w[1],str) or not re.fullmatch(r"[0-9]+",w[1]) for w in workers)
+                or workers!=sorted(workers) or len({tuple(w) for w in workers})!=len(workers)):
+            raise ValueError("invalid rollback recovery worker inventory")
+    return value
+
+
+def _rollback_publication_recovery(plane,sid,hold):
+    value=_read_port_web_operation(plane,_PORT_WEB_ROLLBACK_RECOVERY_PREFIX,sid)
+    if value is None:
+        return None
+    fields={"version","state","activation","publication_id","hold_digest","native_intent",
+        "sql_preparation_digest","journal_commit","resource_digests","workers","cold_frontend","digest"}
+    if (not isinstance(value,dict) or set(value)!=fields or type(value["version"]) is not int
+            or value["version"]!=1 or value["state"] not in ("QUARANTINED","COLD_RETIRED")
+            or value["activation"]!="NOT_ACTIVE" or value["publication_id"]!=sid
+            or hold is None or hold["state"]!="RESERVED" or value["hold_digest"]!=hold["digest"]
+            or value["digest"]!=_web_ingress_digest({k:v for k,v in value.items() if k!="digest"})):
+        raise ValueError("invalid rollback frontend recovery record")
+    native=value["native_intent"];review=native["review"]
+    _validate_rollback_publication_native_intent(native,review,native["consents"])
+    record=_port_rollback_generation(plane,sid,hold)
+    effect=_rollback_effect(plane,sid,hold)
+    adoption=_rollback_adoption(plane,sid,hold,effect)
+    if (review["publication_id"]!=sid or review["hold_digest"]!=hold["digest"]
+            or record is None or effect is None or adoption is None or adoption["receipt"] is None
+            or review["stage_digest"]!=record["stage"]["digest"] or review["effect_digest"]!=effect["digest"]
+            or review["native_identity"]!=adoption["lease"]["native_identity"]
+            or review["child_identity"]!=adoption["lease"]["child_identity"]):
+        raise ValueError("rollback frontend recovery hold changed")
+    _validate_rollback_adopted_native_proof(native["native_proof"],record,effect,adoption,
+        public_key=None,fresh=False)
+    prepared=_rollback_publication_preparation(plane,sid,hold)
+    if (value["sql_preparation_digest"]!=(prepared["digest"] if prepared else None)
+            or prepared is not None and (prepared["state"] not in ("SQL_PREPARED_LIVE","JOURNAL_CONFIRMED_LIVE")
+                or prepared["native_intent"]!=native)
+            or value["journal_commit"] is not None and (prepared is None
+                or value["journal_commit"]!=prepared["native_commit"])
+            or prepared is not None and prepared["state"]=="JOURNAL_CONFIRMED_LIVE"
+                and value["journal_commit"]!=prepared["native_commit"]):
+        raise ValueError("rollback frontend recovery SQL or journal authority changed")
+    resources=value["resource_digests"]
+    if (not isinstance(resources,list) or not 2<=len(resources)<=16
+            or any(not isinstance(d,str) or not re.fullmatch(r"[0-9a-f]{64}",d) for d in resources)
+            or resources!=sorted(set(resources))
+            or not {native["resource_digest"],native["predecessor_resource_digest"]}<=set(resources)):
+        raise ValueError("rollback frontend recovery resource identity changed")
+    workers=_rollback_recovery_workers(value["workers"])
+    boot=native["native_proof"]["boot_id"]
+    if boot not in workers:
+        raise ValueError("rollback frontend recovery predecessor workers missing")
+    if prepared is not None:
+        required={tuple(w) for r in (prepared["native_commit"],prepared["predecessor_workers"]) for w in r["workers"]}
+        if not required<={tuple(w) for w in workers[boot]}:
+            raise ValueError("rollback frontend recovery SQL worker evidence missing")
+    if value["state"]=="QUARANTINED":
+        if value["cold_frontend"] is not None:
+            raise ValueError("rollback recovery retirement proof premature")
+    else:
+        cold=_validate_rollback_cold_frontend_receipt(value["cold_frontend"])
+        if {tuple(w) for w in cold["workers"]}&{tuple(w) for w in workers.get(cold["boot_id"],[])}:
+            raise ValueError("rollback recovery reused a retired worker")
+    return value
+
+
+def _rollback_recovery_snapshots(journal):
+    import drlink_mcp_tls as tls
+    if (journal is None or journal.get("schema_version")!=3
+            or journal.get("rollback_publication_transition") is None
+            or any("rollback_publication_transition" in p for p in tls._retained_web_snapshots(journal))):
+        raise ValueError("rollback recovery requires exact current reverse journal")
+    return [journal["resource_record"],*(p["resource_record"] for p in tls._retained_web_snapshots(journal))]
+
+
+def _assert_rollback_recovery_data(plane,hold,value):
+    """Same disabled successor or unchanged predecessor and numeric claim."""
+    sid=value["publication_id"];review=value["native_intent"]["review"]
+    pub=plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone()
+    meta=plane.conn.execute("SELECT * FROM remote_service_meta WHERE service_id=?",(sid,)).fetchone()
+    claim=plane.conn.execute("SELECT * FROM port_reservations WHERE public_port=?",
+        (hold["claim"]["public_port"],)).fetchone()
+    if pub is None or meta is None or claim is None or dict(claim)!=hold["claim"]:
+        raise ValueError("rollback recovery publication or numeric claim changed")
+    if value["sql_preparation_digest"] is None:
+        if (_web_ingress_digest(dict(pub))!=review["prior_publication_digest"]
+                or _web_ingress_digest(dict(meta))!=review["prior_metadata_digest"]):
+            raise ValueError("rollback recovery predecessor publication changed")
+    elif dict(pub)!=review["successor_publication"] or dict(meta)!=review["successor_metadata"]:
+        raise ValueError("rollback recovery disabled successor changed")
+
+
+def _assert_rollback_recovery_journal(value,journal):
+    snapshots=_rollback_recovery_snapshots(journal)
+    if (journal["rollback_publication_transition"]!=value["native_intent"]
+            or journal.get("rollback_publication_commit")!=value["journal_commit"]
+            or sorted(p["digest"] for p in snapshots)!=value["resource_digests"]):
+        raise ValueError("rollback recovery retained journal changed")
+    return snapshots
+
+
+def _write_rollback_frontend_quarantine(plane,journal,*,boot_id,running_workers=(),prestart=False):
+    """Atomic evidence and RETIRING cohort before rewriting native journal.
+
+    Called under the installed lifecycle/registry lock. A prior-boot receipt
+    is history only, and an uncommitted same-boot prestart cannot guess the
+    unknown candidate worker cohort.
+    """
+    import drlink_mcp_tls as tls
+    if not plane.conn.in_transaction:
+        raise ValueError("rollback frontend quarantine requires owned SQLite transaction")
+    snapshots=_rollback_recovery_snapshots(journal)
+    native=journal["rollback_publication_transition"];review=native["review"];sid=review["publication_id"]
+    _validate_rollback_publication_native_intent(native,review,native["consents"],
+        predecessor=journal["web_predecessor"]["resource_record"],snapshot=journal["resource_record"])
+    hold=_port_rollback_holds(plane).get(sid)
+    if hold is None or hold["digest"]!=review["hold_digest"]:
+        raise ValueError("rollback frontend quarantine hold unavailable")
+    prior=_rollback_publication_recovery(plane,sid,hold)
+    if prior is not None:
+        _assert_rollback_recovery_journal(prior,journal)
+        _assert_rollback_recovery_data(plane,hold,prior)
+        if any(l["phase"]!="RETIRING" for l in _web_relay_leases_locked(plane)[0].values()):
+            raise ValueError("rollback recovery cohort no longer quarantined")
+        return prior
+    if journal["resource_phase"] not in ("APPLYING","ACTIVE"):
+        raise ValueError("rollback retirement journal lacks prior durable quarantine")
+    prepared=_rollback_publication_preparation(plane,sid,hold)
+    commit=journal.get("rollback_publication_commit")
+    if prepared is not None and prepared["native_intent"]!=native:
+        raise ValueError("rollback recovery native SQL intent changed")
+    if commit is not None and (prepared is None or commit!=prepared["native_commit"]):
+        raise ValueError("rollback recovery journal commit without exact SQL preparation")
+    if prestart and boot_id==native["native_proof"]["boot_id"] and prepared is None:
+        raise ValueError("same-boot uncertain rollback requires live native worker observation")
+    workers={}
+    def add(boot,items):
+        if items:
+            workers.setdefault(boot,set()).update(tuple(w) for w in items)
+    for receipt in tls._web_worker_receipts(journal):
+        add(receipt["boot_id"],receipt["workers"])
+    if prepared is not None:
+        for receipt in (prepared["native_commit"],prepared["predecessor_workers"]):
+            add(receipt["boot_id"],receipt["workers"])
+    add(boot_id,running_workers)
+    value={"version":1,"state":"QUARANTINED","activation":"NOT_ACTIVE","publication_id":sid,
+        "hold_digest":hold["digest"],"native_intent":native,
+        "sql_preparation_digest":prepared["digest"] if prepared else None,"journal_commit":commit,
+        "resource_digests":sorted(p["digest"] for p in snapshots),
+        "workers":{b:[list(w) for w in sorted(items)] for b,items in workers.items()},"cold_frontend":None}
+    value["digest"]=_web_ingress_digest(value)
+    _assert_rollback_recovery_data(plane,hold,value)
+    records,_=_web_relay_leases_locked(plane)
+    if set(records)!=set(review["cohort"]):
+        raise ValueError("rollback recovery serving cohort changed")
+    for lid,lease in records.items():
+        identity=_port_finalization_lease_identity(lease)
+        if any(identity[k]!=review["cohort"][lid][k] for k in ("owner_id","scope_digest","claim_id")):
+            raise ValueError("rollback recovery lease identity changed")
+        _web_relay_store_lease(plane,{**lease,"phase":"RETIRING"})
+    plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?)",
+        (_PORT_WEB_ROLLBACK_RECOVERY_PREFIX+sid,json.dumps(value,sort_keys=True,separators=(",",":"))))
+    if _rollback_publication_recovery(plane,sid,hold)!=value or any(
+            l["phase"]!="RETIRING" for l in _web_relay_leases_locked(plane)[0].values()):
+        raise ValueError("rollback recovery quarantine readback changed")
+    return value
+
+
+def quarantine_rollback_frontend(plane,journal,*,boot_id,running_workers=(),prestart=False):
+    return plane.operate("quarantine reverse frontend",
+        "Preserve native reverse evidence and retire entire private cohort without serving",
+        lambda:_write_rollback_frontend_quarantine(plane,journal,boot_id=boot_id,
+            running_workers=running_workers,prestart=prestart))
+
+
+def _write_rollback_frontend_retired(plane,hold,value,journal,identity):
+    """Persist independently proved cold retirement, never commit or replay lanes."""
+    if not plane.conn.in_transaction or _rollback_publication_recovery(plane,value["publication_id"],hold)!=value:
+        raise ValueError("rollback recovery retirement requires exact durable quarantine")
+    _assert_rollback_recovery_journal(value,journal)
+    _assert_rollback_recovery_data(plane,hold,value)
+    if journal["resource_phase"]!="RETIRING" or journal["current_reviews"] or journal["current_web_review"] is not None:
+        raise ValueError("rollback recovery frontend is not retiring")
+    _validate_rollback_cold_frontend_receipt(identity)
+    if identity["frontend_sha256"]!=journal["candidate_sha256"]:
+        raise ValueError("rollback recovery cold frontend digest changed")
+    if any(l["phase"]!="RETIRING" for l in _web_relay_leases_locked(plane)[0].values()):
+        raise ValueError("rollback recovery private cohort not quarantined")
+    if value["state"]=="COLD_RETIRED":
+        return value
+    retired={**value,"state":"COLD_RETIRED","cold_frontend":identity}
+    retired["digest"]=_web_ingress_digest({k:v for k,v in retired.items() if k!="digest"})
+    if plane.conn.execute("UPDATE system_meta SET value=? WHERE key=? AND value=?",
+        (json.dumps(retired,sort_keys=True,separators=(",",":")),
+         _PORT_WEB_ROLLBACK_RECOVERY_PREFIX+value["publication_id"],
+         json.dumps(value,sort_keys=True,separators=(",",":")))).rowcount!=1:
+        raise ValueError("rollback recovery retirement CAS changed")
+    if _rollback_publication_recovery(plane,value["publication_id"],hold)!=retired:
+        raise ValueError("rollback recovery retirement readback changed")
+    return retired
+
+
+def record_rollback_frontend_retirement(plane,allocator,generation):
+    """Installed-only independent worker, path and clean frontend evidence."""
+    import drlink_mcp_tls as tls
+    from drlink_frpc_supervisor import process_start
+    tls._installed_control_transaction_owner(generation.base,generation.reload_exact,generation.verify_exact)
+    if generation.base!=Path("/") or Path(plane.root or "/").resolve()!=Path("/") or plane.conn.in_transaction:
+        raise ValueError("rollback frontend retirement requires installed recovery owner")
+    with allocator.registry_lock():
+        journal=tls._read_private_relay_frontend_journal(generation.base)
+        snapshots=_rollback_recovery_snapshots(journal)
+        sid=journal["rollback_publication_transition"]["review"]["publication_id"]
+        hold=_port_rollback_holds(plane).get(sid)
+        value=_rollback_publication_recovery(plane,sid,hold)
+        if value is None:
+            raise ValueError("rollback frontend retirement lacks durable quarantine")
+        _assert_rollback_recovery_journal(value,journal)
+        raw=journal["candidate"]
+        def observe():
+            identity=_port_cold_frontend_identity(generation,raw)
+            if (generation.render_candidate([])[0]!=raw
+                    or any(process_start(pid)==start for pid,start in value["workers"].get(identity["boot_id"],[]))
+                    or not all(tls._web_resource_paths_absent(p) for p in snapshots)
+                    or tls._read_web_resource_inventory(generation.base)
+                    or tls._read_private_relay_frontend_journal(generation.base)!=journal):
+                raise ValueError("rollback frontend retirement absence unavailable")
+            return identity
+        identity=observe()
+        def writer():
+            if observe()!=identity:
+                raise ValueError("rollback frontend retirement proof changed")
+            result=_write_rollback_frontend_retired(plane,hold,value,journal,identity)
+            if observe()!=identity:
+                raise ValueError("rollback frontend retirement proof changed during commit")
+            return result
+        return plane.operate("confirm reverse frontend retirement",
+            "Retain cold retirement without Port admission or numeric release",writer)
 
 
 def _rollback_effect_predecessor(plane,hold,state):
@@ -4979,6 +5233,11 @@ def _port_rollback_holds(plane):
         sid=key[len(_PORT_WEB_ROLLBACK_PUBLICATION_PREFIX):]
         if sid not in result or _rollback_publication_preparation(plane,sid,result[sid]) is None:
             raise ValueError("orphan rollback publication preparation")
+    for key, in plane.conn.execute("SELECT key FROM system_meta WHERE key GLOB ?",
+            (_PORT_WEB_ROLLBACK_RECOVERY_PREFIX+"*",)):
+        sid=key[len(_PORT_WEB_ROLLBACK_RECOVERY_PREFIX):]
+        if sid not in result or _rollback_publication_recovery(plane,sid,result[sid]) is None:
+            raise ValueError("orphan rollback frontend recovery")
     return result
 
 
@@ -5162,8 +5421,9 @@ def _assert_port_rollback_hold_sqlite(plane,hold,*,release_only=False,recovery_e
     record=hold["request"]
     intent=record["intent"]
     sid=intent["publication_id"]
-    if _rollback_publication_preparation(plane,sid,hold) is not None:
-        raise ValueError("rollback publication committed; dedicated serving recovery required")
+    if (_rollback_publication_preparation(plane,sid,hold) is not None
+            or _rollback_publication_recovery(plane,sid,hold) is not None):
+        raise ValueError("rollback publication committed or quarantined; dedicated serving recovery required")
     row=_port_rollback_source_row(plane,intent["owner_id"],intent["name"])
     if recovery_epoch is not None:
         if not release_only:
@@ -5901,7 +6161,8 @@ def port_rollback_adoption_delivery(plane,auth,epoch,receipt=None):
             if (intent["owner_id"]!=auth.machine_id or intent["server_epoch"]!=epoch
                     or hold["request"]["review"]["enrollment_binding"]!=_relay_management_identity(client)):
                 continue
-            if _rollback_publication_preparation(plane,sid,hold) is not None:
+            if (_rollback_publication_preparation(plane,sid,hold) is not None
+                    or _rollback_publication_recovery(plane,sid,hold) is not None):
                 continue
             adoption=_rollback_adoption(plane,sid,hold)
             if adoption is None or not adoption["lease"]["issued_at"]<=int(time.time())<adoption["lease"]["expires_at"]:
@@ -6833,7 +7094,8 @@ class NativePortRollbackReservation:
             retained=_rollback_publication_preparation(plane,sid,hold)
             if retained is not None:
                 record=_port_rollback_generation(plane,sid,hold)
-                if retained["review"]["digest"]!=review_digest or record["grant"]["digest"]!=grant_digest:
+                if (retained["state"]!="SQL_COMMITTED_COLD" or retained["review"]["digest"]!=review_digest
+                        or record["grant"]["digest"]!=grant_digest):
                     raise ValueError("rollback publication committed selection changed")
                 # Historical readback, not current serving authority. Never
                 # replay the commit or reuse the expired registration grant.
@@ -6969,6 +7231,9 @@ class NativePortRollbackReservation:
                 "publication_id":sid,"preparation_digest":prepared["digest"],
                 "retained_epoch":intent["server_epoch"],"current_epoch":current_epoch,
                 "plan_digest":prior["digest"],"cold_frontend":cold,"absence":proof}
+            recovery=_rollback_publication_recovery(plane,sid,hold)
+            if recovery is not None:
+                result["retirement_digest"]=recovery["digest"]
             result["digest"]=_web_ingress_digest(result)
             return result
 
@@ -8933,10 +9198,14 @@ def _web_relay_leases_locked(plane):
         records[lease['lease_id']]=lease
     authorities={lid:l["rollback_publication_authority"] for lid,l in records.items()
                  if "rollback_publication_authority" in l}
-    if authorities or plane.conn.execute("SELECT 1 FROM system_meta WHERE key GLOB ? LIMIT 1",
-            (_PORT_WEB_ROLLBACK_PUBLICATION_PREFIX+"*",)).fetchone():
+    if authorities or plane.conn.execute("SELECT 1 FROM system_meta WHERE key GLOB ? OR key GLOB ? LIMIT 1",
+            (_PORT_WEB_ROLLBACK_PUBLICATION_PREFIX+"*",_PORT_WEB_ROLLBACK_RECOVERY_PREFIX+"*")).fetchone():
         retained={}
+        recoveries={}
         for sid,hold in _port_rollback_holds(plane).items():
+            recovery=_rollback_publication_recovery(plane,sid,hold)
+            if recovery is not None:
+                recoveries[sid]=recovery
             publication=_rollback_publication_preparation(plane,sid,hold)
             if publication is not None and publication["state"] in ("SQL_PREPARED_LIVE","JOURNAL_CONFIRMED_LIVE"):
                 retained[sid]=publication
@@ -8949,10 +9218,16 @@ def _web_relay_leases_locked(plane):
                 raise ValueError("rollback publication lane lacks exact shared durable receipt")
         for sid,publication in retained.items():
             lids=set(publication["lane_receipts"])
-            if (publication["state"]=="SQL_PREPARED_LIVE" and not lids<=set(records)
+            cold=recoveries.get(sid,{}).get("state")=="COLD_RETIRED"
+            if (publication["state"]=="SQL_PREPARED_LIVE" and not cold and not lids<=set(records)
                     or any(lid not in authorities or authorities[lid]["publication_id"]!=sid
                            for lid in lids&set(records))):
                 raise ValueError("rollback publication shared durable cohort incomplete")
+        for recovery in recoveries.values():
+            lids=set(recovery["native_intent"]["review"]["cohort"])
+            if (recovery["state"]=="QUARANTINED" and not lids<=set(records)
+                    or any(records[lid]["phase"]!="RETIRING" for lid in lids&set(records))):
+                raise ValueError("rollback frontend recovery cohort not quarantined")
     for owner,owned in owners.items():
         candidates=[r for r in owned if 'replacement' in r and 'promotion_anchor' not in r]
         if any(r['replacement']['predecessor_lease_id'] in records for r in owned
@@ -10885,6 +11160,15 @@ def release_retired_web_relay_lease(plane,allocator,lease,*,supervisor_absence):
             current=records.get(lease['lease_id'])
             if current!=lease or current['phase']!='RETIRING':
                 raise ValueError('relay lease release conflict')
+            for sid,hold in _port_rollback_holds(plane).items():
+                recovery=_rollback_publication_recovery(plane,sid,hold)
+                publication=_rollback_publication_preparation(plane,sid,hold)
+                if (recovery is not None and current["lease_id"] in recovery["native_intent"]["review"]["cohort"]
+                        and recovery["state"]!="COLD_RETIRED"
+                        or publication is not None and publication["state"]=="SQL_PREPARED_LIVE"
+                        and current["lease_id"] in publication["lane_receipts"]
+                        and (recovery is None or recovery["state"]!="COLD_RETIRED")):
+                    raise ValueError("rollback frontend recovery must prove cold retirement before release")
             if any(r.get('replacement',{}).get('predecessor_lease_id')==current['lease_id']
                    for r in records.values()):
                 raise ValueError('relay replacement must retire before predecessor release')

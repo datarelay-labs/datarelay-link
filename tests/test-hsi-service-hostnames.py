@@ -2592,6 +2592,7 @@ class HsiServiceHostnames(unittest.TestCase):
                     commit2={**commit,"intent_digest":native2["digest"]}
                     journal2={**journal,"resource_record":new2,"rollback_publication_transition":native2,
                         "rollback_publication_commit":commit2}
+                    journal2["schema_version"]=3
                     uncommitted={k:v for k,v in journal2.items() if k!="rollback_publication_commit"}
                     stage={"stage":{"digest":"e"*64,"candidate":{"publication":next_pub}}}
                     effect={"digest":"c"*64}
@@ -2622,8 +2623,81 @@ class HsiServiceHostnames(unittest.TestCase):
                         self.assertEqual(f._web_relay_leases_locked(plane)[0],records)
                         for prefix,value in archive.items():
                             self.assertEqual(f._read_port_web_operation(plane,prefix,"target"),value)
+                        def exercise_recovery(j,expected_preparation):
+                            # Simulate each crash boundary inside a real SQLite
+                            # savepoint, including prestart and live retries.
+                            clean_sha="9"*64
+                            retiring={**j,"resource_phase":"RETIRING","candidate_sha256":clean_sha,
+                                "current_reviews":[],"current_web_review":None}
+                            retiring.pop("worker_predecessor",None)
+                            plane.conn.execute("SAVEPOINT reverse_recovery")
+                            try:
+                                if expected_preparation is None:
+                                    with self.assertRaisesRegex(ValueError,"same-boot uncertain"):
+                                        f._write_rollback_frontend_quarantine(plane,j,boot_id=boot,prestart=True)
+                                    plane.conn.execute("SAVEPOINT prior_boot")
+                                    rebooted=f._write_rollback_frontend_quarantine(plane,j,
+                                        boot_id="22222222-2222-4222-8222-222222222222",prestart=True)
+                                    self.assertEqual(rebooted["workers"],{boot:[[199,"19"]]})
+                                    plane.conn.execute("ROLLBACK TO prior_boot")
+                                    plane.conn.execute("RELEASE prior_boot")
+                                before_records=f._web_relay_leases_locked(plane)[0]
+                                with mock.patch.object(f,"_web_relay_store_lease",side_effect=ValueError("recovery write failure")):
+                                    with self.assertRaisesRegex(ValueError,"recovery write failure"):
+                                        f._write_rollback_frontend_quarantine(plane,j,boot_id=boot,running_workers=[(200,"20")])
+                                self.assertIsNone(f._rollback_publication_recovery(plane,"target",hold))
+                                self.assertEqual(f._web_relay_leases_locked(plane)[0],before_records)
+                                recovery=f._write_rollback_frontend_quarantine(plane,j,boot_id=boot,running_workers=[(200,"20")])
+                                self.assertEqual(recovery["state"],"QUARANTINED")
+                                self.assertEqual(recovery["sql_preparation_digest"],expected_preparation)
+                                self.assertEqual(recovery["workers"][boot],[[199,"19"],[200,"20"]])
+                                self.assertEqual(recovery["resource_digests"],sorted([old["digest"],new2["digest"]]))
+                                self.assertTrue(all(l["phase"]=="RETIRING" for l in f._web_relay_leases_locked(plane)[0].values()))
+                                self.assertEqual(f._write_rollback_frontend_quarantine(plane,retiring,boot_id=boot,
+                                    running_workers=[(300,"30")]),recovery)
+                                with self.assertRaisesRegex(ValueError,"retained journal changed"):
+                                    f._write_rollback_frontend_quarantine(plane,{**retiring,"rollback_publication_commit":{"foreign":True}},
+                                        boot_id=boot,running_workers=[(300,"30")])
+                                plane.conn.execute("SAVEPOINT missing_lane")
+                                plane.conn.execute("DELETE FROM system_meta WHERE key=?",(f._WEB_RELAY_LEASE_PREFIX+a,))
+                                with self.assertRaisesRegex(ValueError,"cohort incomplete|cohort not quarantined"):
+                                    f._web_relay_leases_locked(plane)
+                                plane.conn.execute("ROLLBACK TO missing_lane")
+                                plane.conn.execute("RELEASE missing_lane")
+                                identity={"frontend_sha256":clean_sha,"boot_id":boot,"invocation":"8"*32,
+                                    "master_pid":300,"master_start":"30","workers":[[301,"31"]]}
+                                plane.conn.execute("SAVEPOINT bad_retirement")
+                                with self.assertRaisesRegex(ValueError,"reused a retired worker"):
+                                    f._write_rollback_frontend_retired(plane,hold,recovery,retiring,{**identity,"workers":[[200,"20"]]})
+                                plane.conn.execute("ROLLBACK TO bad_retirement")
+                                plane.conn.execute("RELEASE bad_retirement")
+                                with self.assertRaisesRegex(ValueError,"cold frontend digest changed"):
+                                    f._write_rollback_frontend_retired(plane,hold,recovery,retiring,{**identity,"frontend_sha256":"0"*64})
+                                done=f._write_rollback_frontend_retired(plane,hold,recovery,retiring,identity)
+                                self.assertEqual(done["state"],"COLD_RETIRED")
+                                self.assertEqual(f._rollback_publication_recovery(plane,"target",hold),done)
+                                self.assertEqual(f._write_rollback_frontend_retired(plane,hold,done,retiring,identity),done)
+                                # The independent local teardown gate still owns
+                                # actual release; the reader now permits a reaped
+                                # PREPARED lane to be removed without deadlocking
+                                # the rest of the historical cohort.
+                                plane.conn.execute("DELETE FROM system_meta WHERE key=?",(f._WEB_RELAY_LEASE_PREFIX+a,))
+                                self.assertEqual(set(f._web_relay_leases_locked(plane)[0]),{b})
+                                if expected_preparation is not None:
+                                    prep=f._rollback_publication_preparation(plane,"target",hold)
+                                    epoch=plane.conn.execute("SELECT epoch FROM server_epoch WHERE id=1").fetchone()[0]
+                                    with self.assertRaisesRegex(ValueError,"successor or epoch changed"):
+                                        f._assert_committed_cold_publication_sqlite(plane,hold,prep,epoch)
+                                    plane.conn.execute("DELETE FROM system_meta WHERE key=?",(f._WEB_RELAY_LEASE_PREFIX+b,))
+                                    self.assertTrue(f._assert_committed_cold_publication_sqlite(plane,hold,prep,epoch))
+                                self.assertEqual(dict(plane.conn.execute("SELECT * FROM port_reservations WHERE public_port=25001").fetchone()),claim)
+                            finally:
+                                plane.conn.execute("ROLLBACK TO reverse_recovery")
+                                plane.conn.execute("RELEASE reverse_recovery")
+                        exercise_recovery({**uncommitted,"resource_phase":"APPLYING"},None)
                         result=f._write_live_rollback_publication(*args,**opts)
                         value=result["preparation"];saved=result["prepared_leases"]
+                        exercise_recovery(uncommitted,value["digest"])
                         self.assertEqual(value["state"],"SQL_PREPARED_LIVE")
                         self.assertEqual(value["history_archive"],archive)
                         self.assertEqual(f._web_relay_leases_locked(plane)[0],saved)
@@ -2635,6 +2709,7 @@ class HsiServiceHostnames(unittest.TestCase):
                         confirmed=f._write_live_rollback_journal_confirmation(plane,hold,value,saved,journal=journal2)
                         self.assertEqual(confirmed["preparation"]["state"],"JOURNAL_CONFIRMED_LIVE")
                         items=confirmed["committed_leases"]
+                        exercise_recovery(journal2,confirmed["preparation"]["digest"])
                         actual,ports=f._web_relay_leases_locked(plane)
                         self.assertEqual(actual,items)
                         self.assertEqual(ports,{p for item in records.values() for p in f._web_relay_lease_ports(item)})

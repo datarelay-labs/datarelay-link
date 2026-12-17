@@ -4668,6 +4668,11 @@ class SharedRelayFrontendOwner:
                 if holds and dispatch_digest is None:
                     sid,hold=next(iter(holds.items()))
                     prepared=frontend._rollback_publication_preparation(plane,sid,hold)
+                    recovery=frontend._rollback_publication_recovery(plane,sid,hold)
+                    if recovery is not None:
+                        return {"state":"ROLLBACK_FRONTEND_"+recovery["state"],"activation":"NOT_ACTIVE",
+                            "retirement_digest":recovery["digest"],
+                            "preparation_digest":prepared["digest"] if prepared else None}
                     if prepared is not None:
                         return {"state":"ROLLBACK_PUBLICATION_"+prepared["state"],"activation":"NOT_ACTIVE",
                             "preparation_digest":prepared["digest"]}
@@ -4720,7 +4725,8 @@ class SharedRelayFrontendOwner:
                 if recover_digest is not None and stage is not None:
                     raise ValueError("Port rollback epoch recovery requires cold native authority")
                 if stage is None:
-                    if ((record["intent"]["phase"]!="RELEASED" and abort_digest is None and recover_digest is None)
+                    if ((record["intent"]["phase"]!="RELEASED" and abort_digest is None and recover_digest is None
+                            and publication_recover is None)
                             or scheduler is not None or supervisor._lanes or self.reviews
                             or tls._read_private_relay_frontend_journal(self.generation.base) is not None
                             or tls._read_web_resource_inventory(self.generation.base)
@@ -4986,11 +4992,24 @@ class SharedRelayFrontendOwner:
             def reviews():
                 return [lease["material_receipt"]["control_review"] for lease in retained
                         if "control_review" in lease.get("material_receipt",{})]
+            def local_retirement():
+                # The native frontend retirement has already removed its
+                # exact paths. Preserve only receipts for lanes we actually
+                # stopped and reaped; never infer an unowned child's absence.
+                for lane in self.supervisor._lanes.values():
+                    lease=lane["lease"]
+                    if ("runtime_claim" in lease and
+                            not self.supervisor._local_retirement_complete(lease)):
+                        return False
+                    if "runtime_claim" in lease:
+                        self.supervisor.persist_local_retirement(lease)
+                return True
             result=tls.recover_private_relay_frontend(self.generation.base,
                 quarantine=quarantine,reload_exact=self.generation.reload_exact,
                 verify_exact=self.generation.verify_exact,retained_reviews=reviews,
                 port_recovery=(self.supervisor._plane,self.supervisor._allocator)
-                    if self.generation.base==Path("/") else None)
+                    if self.generation.base==Path("/") else None,
+                local_retirement=local_retirement)
             if (tls._read_web_resource_record(self.generation.base) is not None
                     or tls._read_private_relay_frontend_journal(self.generation.base) is not None
                     or any(item is not None and not item.paths_absent() for item in (scheduler,predecessor))):
