@@ -3899,8 +3899,12 @@ class HsiServiceHostnames(unittest.TestCase):
                                 new_cold={**cold,"boot_id":"22222222-2222-4222-8222-222222222222",
                                     "invocation":"9"*32,"master_pid":225,"master_start":"144","workers":[[226,"145"]]}
                                 with mock.patch("time.time",return_value=lease["expires_at"]+1):
+                                    # Synthetic new boot; use actual file offsets for the new journal.
+                                    journal.seek(0);journal.truncate()
+                                    journal.write(b"fresh fixture header\n");journal.flush()
+                                    restart_offset=journal.tell()
                                     new_absence={**fresh(),"boot_id":new_cold["boot_id"],"invocation":"8"*32,
-                                        "pid":223,"process_start":"142","journal_identity":[7,8,9,10,11]}
+                                        "pid":223,"process_start":"142","journal_identity":f._main_frps_journal_identity(journal)}
                                     new_absence["digest"]=f._web_ingress_digest({k:v for k,v in new_absence.items() if k!="digest"})
                                     with mock.patch.object(f,"_port_cold_frontend_identity",return_value=new_cold), \
                                          mock.patch.object(f,"observe_port_rollback_candidate_absence",return_value=new_absence):
@@ -3927,6 +3931,9 @@ class HsiServiceHostnames(unittest.TestCase):
                                             selected=owner.select_committed_cold_restart(sid,prepared["digest"],epoch)
                                             self.assertEqual(owner.select_committed_cold_restart(sid,prepared["digest"],epoch),selected)
                                             req=selected["request"]
+                                            with self.assertRaisesRegex(ValueError,"exact signed restart observation"):
+                                                owner.select_committed_cold_restart(sid,prepared["digest"],epoch,
+                                                    registration_request=req["digest"])
                                             self.assertEqual(req["server_epoch"],epoch)
                                             self.assertEqual(req["retained_epoch"],ri["server_epoch"])
                                             self.assertNotIn("grant",req)
@@ -3953,6 +3960,137 @@ class HsiServiceHostnames(unittest.TestCase):
                                             self.assertEqual(response["port_web_rollback_restart_ack"],ack)
                                             saved=f._rollback_restart_record(self.plane,sid,hold,prepared)
                                             self.assertEqual(saved["ack"],ack)
+                                            self.assertNotIn("port_web_rollback_restart_grant",response)
+                                            with self.assertRaisesRegex(ValueError,"exact signed restart observation"):
+                                                owner.select_committed_cold_restart(sid,prepared["digest"],epoch,
+                                                    registration_request="0"*64)
+                                            issued=owner.select_committed_cold_restart(sid,prepared["digest"],epoch,
+                                                registration_request=req["digest"])
+                                            self.assertEqual(issued["state"],"RESTART_REGISTRATION_SELECTED")
+                                            new_grant=issued["registration"]["grant"]
+                                            self.assertNotEqual(new_grant["digest"],grant["digest"])
+                                            self.assertEqual(new_grant["native"],new_absence)
+                                            self.assertEqual(new_grant["remote_port"],port)
+                                            self.assertEqual(owner.select_committed_cold_restart(sid,prepared["digest"],epoch,
+                                                registration_request=req["digest"]),issued)
+                                            self.assertNotIn("port_web_rollback_restart_grant",
+                                                sync.server_report_agent_lifecycle(self.plane,auth,restart_caps))
+                                            registration_caps={**restart_caps,"port_web_rollback_restart_registration_v1":True}
+                                            response=sync.server_report_agent_lifecycle(self.plane,auth,registration_caps)
+                                            self.assertEqual(response["port_web_rollback_restart_grant"],new_grant)
+                                            self.assertNotIn("port_web_rollback_registration_grant",response)
+                                            proof=f.store_agent_restart_registration(ap,req,ack,new_grant,root=str(agent_root),
+                                                observed_epoch=epoch)
+                                            self.assertEqual(f.store_agent_restart_registration(ap,req,ack,new_grant,
+                                                root=str(agent_root),observed_epoch=epoch),proof)
+                                            self.assertEqual(proof["server_epoch"],epoch)
+                                            self.assertEqual(proof["grant_digest"],new_grant["digest"])
+                                            with self.assertRaises(ValueError):
+                                                f.store_agent_restart_registration(ap,req,ack,grant,root=str(agent_root),
+                                                    observed_epoch=epoch)
+                                            with self.assertRaises(sync.MgmtSyncError):
+                                                sync.server_report_agent_lifecycle(self.plane,auth,
+                                                    {**registration_caps,"port_web_rollback_restart_proof":{**proof,"remote_port":port+1}})
+                                            response=sync.server_report_agent_lifecycle(self.plane,auth,
+                                                {**registration_caps,"port_web_rollback_restart_proof":proof})
+                                            self.assertEqual(response["port_web_rollback_restart_proof"],proof)
+                                            self.assertEqual(sync.server_report_agent_lifecycle(self.plane,auth,
+                                                registration_caps)["port_web_rollback_restart_proof"],proof)
+                                            self.assertEqual(f._rollback_restart_record(self.plane,sid,hold,prepared)["registration"],
+                                                {"grant":new_grant,"proof":proof})
+                                            # The new registration proof consumes exactly one launch and
+                                            # one native permit. No old grant or public data admission.
+                                            restart_launch=f.retain_agent_restart_launch(ap,req,new_grant,proof,
+                                                invocation="b"*32,boot_id="12345678-1234-1234-1234-123456789abc",
+                                                root=str(agent_root))
+                                            self.assertEqual(restart_launch["version"],2)
+                                            self.assertEqual(restart_launch["state"],"PENDING")
+                                            with self.assertRaisesRegex(ValueError,"invocation changed"):
+                                                f.retain_agent_restart_launch(ap,req,new_grant,proof,
+                                                    invocation="c"*32,boot_id=restart_launch["boot_id"],root=str(agent_root))
+                                            with self.assertRaisesRegex(ValueError,"unavailable or consumed"):
+                                                f.consume_agent_rollback_launch(ap,restart_launch,invocation="c"*32,
+                                                    boot_id=restart_launch["boot_id"],root=str(agent_root))
+                                            restart_context=f.consume_agent_rollback_launch(ap,restart_launch,
+                                                invocation=restart_launch["invocation"],boot_id=restart_launch["boot_id"],
+                                                root=str(agent_root))
+                                            self.assertEqual(set(supervisor.split_config(restart_context["wire"])),
+                                                {ri["candidate_proxy_name"]})
+                                            with self.assertRaisesRegex(ValueError,"unavailable or consumed"):
+                                                f.consume_agent_rollback_launch(ap,restart_launch,
+                                                    invocation=restart_launch["invocation"],boot_id=restart_launch["boot_id"],
+                                                    root=str(agent_root))
+                                            self.assertEqual(f.store_agent_restart_registration(ap,req,ack,new_grant,
+                                                root=str(agent_root),observed_epoch=epoch),proof)
+                                            self.assertEqual(f.retain_agent_restart_launch(ap,req,new_grant,proof,
+                                                invocation=restart_launch["invocation"],boot_id=restart_launch["boot_id"],
+                                                root=str(agent_root))["state"],"CONSUMED")
+                                            self.assertFalse(gate(content))
+                                            new_content={**content,"user":{"user":"","run_id":"restart-run",
+                                                "metas":{"drlinkRollbackStage":req["stage_digest"],
+                                                    "drlinkRollbackExecution":json.dumps(proof)}}}
+                                            new_header={"tracking":True,"boot_id":new_absence["boot_id"],
+                                                "invocation":new_absence["invocation"],
+                                                "config":{"sha256":new_absence["config_sha256"]},
+                                                "binary":{"sha256":new_absence["binary_sha256"]}}
+                                            new_proc=SimpleNamespace(pid=new_absence["pid"],start=new_absence["process_start"],
+                                                current=lambda:True)
+                                            def restart_gate(body,h=new_header,proc=new_proc):
+                                                journal.seek(restart_offset)
+                                                event=f._main_frps_registration_event("NewProxy",body,"restart-permit")
+                                                return f._main_frps_rollback_registration_allowed(self.plane,body,h,proc,journal,event)
+                                            self.assertFalse(restart_gate({**new_content,"remote_port":port+1}))
+                                            self.assertFalse(restart_gate(new_content,h={**new_header,"invocation":"0"*32}))
+                                            self.assertFalse(restart_gate(new_content,proc=SimpleNamespace(pid=new_proc.pid+1,
+                                                start=new_proc.start,current=lambda:True)))
+                                            self.assertTrue(restart_gate(new_content))
+                                            new_event=f._main_frps_registration_event("NewProxy",new_content,"restart-permit")
+                                            journal.seek(0,2);journal.write((json.dumps(new_event)+"\n").encode());journal.flush()
+                                            self.assertFalse(restart_gate(new_content))
+                                            restart_obs={**{k:v for k,v in observation.items()
+                                                if k not in ("adoption_digest","adoption_expires_at")},
+                                                "grant_digest":new_grant["digest"],
+                                                "stage_digest":req["stage_digest"],"invocation":restart_launch["invocation"],
+                                                "boot_id":restart_launch["boot_id"],"pid":201,"parent_pid":200,
+                                                "process_start":"21","parent_start":"20","run_id":"restart-run",
+                                                "configuration_digest":supervisor.digest(restart_context["wire"]),
+                                                "expires_at":new_grant["expires_at"],"observed_at":int(time.time())}
+                                            child=f.sign_agent_restart_child(ap,req,new_grant,restart_obs,root=str(agent_root))
+                                            with self.assertRaises(sync.MgmtSyncError):
+                                                sync.server_report_agent_lifecycle(self.plane,auth,{**registration_caps,
+                                                    "port_web_rollback_restart_child":{**child,"observation":{**restart_obs,"run_id":"foreign"}}})
+                                            response=sync.server_report_agent_lifecycle(self.plane,auth,{**registration_caps,
+                                                "port_web_rollback_restart_child":child})
+                                            self.assertEqual(response["port_web_rollback_restart_child"],child)
+                                            self.assertEqual(f._rollback_restart_record(self.plane,sid,hold,prepared)["registration"]["child"],child)
+                                            with self.assertRaises(sync.MgmtSyncError):
+                                                sync.server_report_agent_lifecycle(self.plane,auth,{**registration_caps,
+                                                    "port_web_rollback_restart_child":f.sign_agent_restart_child(ap,req,new_grant,
+                                                        {**restart_obs,"run_id":"foreign"},root=str(agent_root))})
+                                            def observe_restart_fixture():
+                                                journal.seek(restart_offset)
+                                                self.plane.conn.execute("BEGIN")
+                                                try:
+                                                    return f._restart_registration_native_snapshot(self.plane,hold,proof,req["stage_digest"],
+                                                        new_header,new_proc,journal,{"name":ri["candidate_proxy_name"],"port":port},observe=True)
+                                                finally:
+                                                    self.plane._rollback_open_transaction()
+                                            listener={"family":"tcp","address":"00000000","inode":222}
+                                            with mock.patch.object(f,"_main_frps_candidate_listener",return_value=listener) as listener_check:
+                                                correlated=observe_restart_fixture()
+                                                self.assertEqual(correlated["state"],"RESTART_NATIVE_CORRELATED")
+                                                self.assertEqual(correlated["activation"],"NOT_ACTIVE")
+                                                self.assertEqual(correlated["run_id"],restart_obs["run_id"])
+                                                self.assertEqual(correlated["listener"],listener)
+                                                listener_check.assert_called_once_with(new_proc,port,expected_bind="*")
+                                            close=f._main_frps_registration_event("CloseProxy",new_content,"restart-close")
+                                            journal.seek(0,2);journal.write((json.dumps(close)+"\n").encode());journal.flush()
+                                            self.assertFalse(restart_gate(new_content))
+                                            self.assertFalse(observe_restart_fixture())
+                                            f.withdraw_agent_rollback_launches(ap)
+                                            self.assertEqual(f.retain_agent_restart_launch(ap,req,new_grant,proof,
+                                                invocation=restart_launch["invocation"],boot_id=restart_launch["boot_id"],
+                                                root=str(agent_root))["state"],"WITHDRAWN")
                                             self.plane.conn.execute("BEGIN IMMEDIATE")
                                             try:
                                                 changed={**recovered,"cold_frontend":{**new_cold,"workers":[[227,"146"]]}}
@@ -3969,6 +4107,9 @@ class HsiServiceHostnames(unittest.TestCase):
                                             self.assertTrue(all(l["state"]=="WITHDRAWN" for l in f.agent_rollback_launches(ap.conn).values()))
                                         with mock.patch("time.time",return_value=req["expires_at"]):
                                             self.assertNotIn("port_web_rollback_restart",sync.server_report_agent_lifecycle(self.plane,auth,restart_caps))
+                                            with self.assertRaisesRegex(ValueError,"expired"):
+                                                f.store_agent_restart_registration(ap,req,ack,new_grant,
+                                                    root=str(agent_root),observed_epoch=epoch)
                                             with self.assertRaisesRegex(ValueError,"expired"):
                                                 f.store_agent_rollback_restart_observation(ap,req,root=str(agent_root),observed_epoch=epoch)
                                 self.plane.conn.execute("BEGIN IMMEDIATE")

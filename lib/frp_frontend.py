@@ -1633,7 +1633,7 @@ def _port_finalization_records(plane):
 
 
 # Installed payload capability for the existing verified-update/restore gates.
-PORT_TRANSITION_RESTORE_FLOOR = 19
+PORT_TRANSITION_RESTORE_FLOOR = 20
 
 
 def has_port_transition_state(conn):
@@ -5179,11 +5179,127 @@ def validate_rollback_restart_ack(ack,request,*,public_key=None):
     return ack
 
 
+def validate_rollback_restart_registration(grant,request,ack,*,hold=None,fresh=False):
+    """A new bounded registration context, never the historical stage grant."""
+    import time
+    validate_rollback_restart_ack(ack,request)
+    fields={"version","state","activation","request_digest","ack_digest","challenge",
+        "proxy_name","remote_port","native","issued_at","expires_at","digest"}
+    if (not isinstance(grant,dict) or set(grant)!=fields or type(grant["version"]) is not int
+            or grant["version"]!=1 or grant["state"]!="REGISTER_RESTART_CANDIDATE"
+            or grant["activation"]!="NOT_ACTIVE" or grant["request_digest"]!=request["digest"]
+            or grant["ack_digest"]!=_web_ingress_digest(ack)
+            or not isinstance(grant["challenge"],str) or not re.fullmatch(r"[0-9a-f]{64}",grant["challenge"])
+            or not isinstance(grant["proxy_name"],str) or not 1<=len(grant["proxy_name"])<=256
+            or type(grant["remote_port"]) is not int or not 1<=grant["remote_port"]<=65535
+            or type(grant["issued_at"]) is not int or type(grant["expires_at"]) is not int
+            or not ack["observed_at"]<=grant["issued_at"]<grant["expires_at"]<=request["expires_at"]
+            or grant["expires_at"]-grant["issued_at"]>60
+            or grant["digest"]!=_web_ingress_digest({k:v for k,v in grant.items() if k!="digest"})
+            or fresh and not grant["issued_at"]<=int(time.time())<grant["expires_at"]):
+        raise ValueError("invalid or expired rollback restart registration")
+    native=grant["native"]
+    fields={"version","state","intent_digest","target_digest","boot_id","invocation","pid",
+        "process_start","config_sha256","binary_sha256","journal_identity","observed_at","digest"}
+    if (not isinstance(native,dict) or set(native)!=fields
+            or native["state"]!="CANDIDATE_ABSENT_NOT_RESERVED"
+            or native["intent_digest"]!=request["intent_digest"]
+            or native["digest"]!=_web_ingress_digest({k:v for k,v in native.items() if k!="digest"})):
+        raise ValueError("invalid restart registration native receipt")
+    compatible={**{k:native[k] for k in fields-{"digest","state"}},
+        "state":"SERVER_ABSENCE_OBSERVED","publication_id":request["publication_id"],
+        "agent_result_digest":request["intent_digest"]}
+    compatible["digest"]=_web_ingress_digest(compatible)
+    _validate_main_frps_absence(compatible,request["publication_id"])
+    if not ack["observed_at"]<=native["observed_at"]<=grant["issued_at"] or grant["issued_at"]-native["observed_at"]>10:
+        raise ValueError("restart registration native observation changed")
+    if hold is not None:
+        intent=hold["request"]["intent"]
+        _validate_port_rollback_native_proof(hold["request"],native,fresh=False)
+        if (grant["proxy_name"],grant["remote_port"])!=(intent["candidate_proxy_name"],intent["candidate_port"]):
+            raise ValueError("restart registration candidate changed")
+    return grant
+
+
+def _rollback_restart_registration_message(proof):
+    import frp_mgmt_auth as mgmt
+    return mgmt.canonical_json({"domain":"drlink.port-rollback.restart-registration.v1",
+        "proof":{k:v for k,v in proof.items() if k!="signature"}})
+
+
+def validate_rollback_restart_registration_proof(proof,request,ack,grant,*,public_key=None,fresh=False):
+    import base64
+    import frp_mgmt_auth as mgmt
+    validate_rollback_restart_registration(grant,request,ack,fresh=fresh)
+    fields={"version","state","activation","request_digest","grant_digest","owner_id",
+        "publication_id","server_epoch","generation","proxy_name","remote_port",
+        "configuration_digest","observed_at","signature"}
+    if (not isinstance(proof,dict) or set(proof)!=fields or type(proof["version"]) is not int
+            or proof["version"]!=1 or proof["state"]!="RESTART_REGISTRATION_PREPARED"
+            or proof["activation"]!="NOT_ACTIVE" or proof["request_digest"]!=request["digest"]
+            or proof["grant_digest"]!=grant["digest"]
+            or any(proof[k]!=request[k] for k in ("owner_id","publication_id","server_epoch","generation"))
+            or type(proof["generation"]) is not int or type(proof["remote_port"]) is not int
+            or any(proof[k]!=grant[k] for k in ("proxy_name","remote_port"))
+            or proof["configuration_digest"]!=ack["configuration_digest"]
+            or type(proof["observed_at"]) is not int
+            or not grant["issued_at"]<=proof["observed_at"]<grant["expires_at"]
+            or not isinstance(proof["signature"],str) or not 1<=len(proof["signature"])<=160):
+        raise ValueError("invalid restart registration proof")
+    try:
+        raw=base64.b64decode(proof["signature"],validate=True)
+        if not 8<=len(raw)<=80 or base64.b64encode(raw).decode("ascii")!=proof["signature"]:
+            raise ValueError("invalid signature encoding")
+    except (ValueError,TypeError) as exc:
+        raise ValueError("invalid restart registration signature") from exc
+    if public_key is not None and not mgmt.verify_signature(public_key,
+            _rollback_restart_registration_message(proof),proof["signature"]):
+        raise ValueError("restart registration signature rejected")
+    return proof
+
+
+def _rollback_restart_child_message(receipt):
+    import frp_mgmt_auth as mgmt
+    return mgmt.canonical_json({"domain":"drlink.port-rollback.restart-child.v1",
+        "receipt":{k:v for k,v in receipt.items() if k!="signature"}})
+
+
+def validate_rollback_restart_child(receipt,request,ack,grant,proof,*,public_key=None,fresh=False):
+    import base64
+    import frp_mgmt_auth as mgmt
+    validate_rollback_restart_registration_proof(proof,request,ack,grant,
+        public_key=public_key,fresh=fresh)
+    if (not isinstance(receipt,dict) or set(receipt)!={"observation","request_digest","proof_digest",
+            "owner_id","publication_id","server_epoch","generation","signature"}
+            or receipt["request_digest"]!=request["digest"]
+            or receipt["proof_digest"]!=_web_ingress_digest(proof)
+            or any(receipt[k]!=request[k] for k in ("owner_id","publication_id","server_epoch","generation"))
+            or type(receipt["generation"]) is not int):
+        raise ValueError("invalid restart child receipt")
+    _validate_rollback_child_observation(receipt["observation"],grant,request["stage_digest"],
+        grant["proxy_name"],fresh=fresh)
+    if receipt["observation"]["observed_at"]<proof["observed_at"]:
+        raise ValueError("restart child observation predates registration proof")
+    sig=receipt["signature"]
+    if not isinstance(sig,str) or not 1<=len(sig)<=160:
+        raise ValueError("invalid restart child signature")
+    try:
+        raw=base64.b64decode(sig,validate=True)
+        if not 8<=len(raw)<=80 or base64.b64encode(raw).decode("ascii")!=sig:
+            raise ValueError("invalid signature encoding")
+    except (ValueError,TypeError) as exc:
+        raise ValueError("invalid restart child signature") from exc
+    if public_key is not None and not mgmt.verify_signature(public_key,_rollback_restart_child_message(receipt),sig):
+        raise ValueError("restart child signature rejected")
+    return receipt
+
+
 def _rollback_restart_record(plane,sid,hold,prepared):
     value=_read_port_web_operation(plane,_PORT_WEB_ROLLBACK_RESTART_PREFIX,sid)
     if value is None:
         return None
-    if not isinstance(value,dict) or set(value)!={"request","review","ack"} or hold is None or prepared is None:
+    if (not isinstance(value,dict) or set(value) not in ({"request","review","ack"},
+            {"request","review","ack","registration"}) or hold is None or prepared is None):
         raise ValueError("orphan rollback restart selection")
     req=validate_rollback_restart_request(value["request"])
     review=value["review"]
@@ -5219,7 +5335,26 @@ def _rollback_restart_record(plane,sid,hold,prepared):
         validate_rollback_restart_ack(value["ack"],req)
         if value["ack"]["configuration_digest"]!=record["ack"]["configuration_digest"]:
             raise ValueError("rollback restart configuration observation changed")
+    if "registration" in value:
+        registration=value["registration"]
+        if (value["ack"] is None or not isinstance(registration,dict)
+                or set(registration) not in ({"grant","proof"},{"grant","proof","child"})):
+            raise ValueError("invalid retained restart registration")
+        grant=validate_rollback_restart_registration(registration["grant"],req,value["ack"],hold=hold)
+        if not _restart_same_native_generation(review["absence"],grant["native"]):
+            raise ValueError("restart registration native generation changed")
+        if registration["proof"] is not None:
+            validate_rollback_restart_registration_proof(registration["proof"],req,value["ack"],grant)
+        if "child" in registration:
+            validate_rollback_restart_child(registration["child"],req,value["ack"],grant,registration["proof"])
     return value
+
+
+def _restart_same_native_generation(prior,current):
+    return (all(prior[k]==current[k] for k in ("boot_id","invocation","pid","process_start",
+                "config_sha256","binary_sha256"))
+        and prior["journal_identity"][:2]==current["journal_identity"][:2]
+        and prior["journal_identity"][2]<=current["journal_identity"][2])
 
 
 def _store_rollback_restart_record(plane,sid,value):
@@ -5239,9 +5374,14 @@ def _write_rollback_restart_selection(plane,hold,prepared,review):
         # Idempotent only for the same selected native generation. A new
         # boot or worker cohort cannot inherit the in-flight challenge.
         if any(prior["review"].get(k)!=review.get(k) for k in
-                ("plan_digest","cold_frontend","retirement_digest")):
+                ("plan_digest","cold_frontend","retirement_digest")) or not _restart_same_native_generation(
+                    prior["review"]["absence"],review["absence"]):
             raise ValueError("rollback restart in-flight native generation changed")
         return prior
+    if prior is not None and "registration" in prior:
+        # An issued attempt is immutable until the dedicated native owner
+        # has reconciled its exact process and journal outcome.
+        raise ValueError("retained restart registration requires dedicated recovery")
     req={"version":1,"state":"RESTART_REVIEW_SELECTED","activation":"NOT_ACTIVE",
         "publication_id":sid,"owner_id":intent["owner_id"],"server_epoch":review["current_epoch"],
         "retained_epoch":intent["server_epoch"],"generation":intent["next_generation"],
@@ -5257,7 +5397,44 @@ def _write_rollback_restart_selection(plane,hold,prepared,review):
     return value
 
 
-def port_rollback_restart_delivery(plane,auth,epoch,ack=None):
+def _write_rollback_restart_registration(plane,hold,prepared,review,request_digest,public_key):
+    """Selected current native owner issues a new non-serving attempt."""
+    import time,secrets
+    sid=hold["request"]["intent"]["publication_id"];intent=hold["request"]["intent"]
+    _assert_committed_cold_publication_sqlite(plane,hold,prepared,review["current_epoch"])
+    value=_rollback_restart_record(plane,sid,hold,prepared)
+    if value is None or value["request"]["digest"]!=request_digest or value["ack"] is None:
+        raise ValueError("restart registration requires exact signed restart observation")
+    req=value["request"];ack=value["ack"]
+    validate_rollback_restart_request(req,fresh=True)
+    validate_rollback_restart_ack(ack,req,public_key=public_key)
+    if (any(value["review"].get(k)!=review.get(k) for k in ("plan_digest","cold_frontend","retirement_digest"))
+            or not _restart_same_native_generation(value["review"]["absence"],review["absence"])):
+        raise ValueError("restart registration selected native generation changed")
+    native=_validate_port_rollback_native_proof(hold["request"],review["absence"])
+    now=int(time.time())
+    if "registration" in value:
+        old=value["registration"]["grant"]
+        validate_rollback_restart_registration(old,req,ack,hold=hold,fresh=True)
+        if not _restart_same_native_generation(old["native"],native):
+            raise ValueError("restart registration native generation changed; no reissue")
+        return value
+    grant={"version":1,"state":"REGISTER_RESTART_CANDIDATE","activation":"NOT_ACTIVE",
+        "request_digest":req["digest"],"ack_digest":_web_ingress_digest(ack),
+        "challenge":secrets.token_hex(32),"proxy_name":intent["candidate_proxy_name"],
+        "remote_port":intent["candidate_port"],"native":native,
+        "issued_at":now,"expires_at":min(now+60,req["expires_at"])}
+    grant["digest"]=_web_ingress_digest(grant)
+    validate_rollback_restart_registration(grant,req,ack,hold=hold,fresh=True)
+    value={**value,"registration":{"grant":grant,"proof":None}}
+    _store_rollback_restart_record(plane,sid,value)
+    if _rollback_restart_record(plane,sid,hold,prepared)!=value:
+        raise ValueError("restart registration readback changed")
+    return value
+
+
+def port_rollback_restart_delivery(plane,auth,epoch,ack=None,*,registration_capable=False,
+        registration_proof=None,child_receipt=None):
     """Existing enrolled MAC lifecycle; never return the old registration grant."""
     import time
     if auth.allocator is None or not epoch:
@@ -5289,10 +5466,12 @@ def port_rollback_restart_delivery(plane,auth,epoch,ack=None):
                 raise ValueError("rollback restart successor changed")
             current.append((sid,value))
         if len(current)!=1:
-            if ack is not None:
+            if ack is not None or registration_proof is not None or child_receipt is not None:
                 raise ValueError("rollback restart observation not owned or stale")
             return {}
         sid,value=current[0];req=value["request"]
+        hold=_port_rollback_holds(plane)[sid]
+        prepared=_rollback_publication_preparation(plane,sid,hold)
         validate_rollback_restart_request(req,fresh=True)
         if ack is not None:
             validate_rollback_restart_ack(ack,req,public_key=client["mgmt_pubkey"])
@@ -5307,8 +5486,101 @@ def port_rollback_restart_delivery(plane,auth,epoch,ack=None):
         if value["ack"] is not None:
             validate_rollback_restart_ack(value["ack"],req,public_key=client["mgmt_pubkey"])
             result["port_web_rollback_restart_ack"]=value["ack"]
+        registration=value.get("registration")
+        if (registration_proof is not None or child_receipt is not None) and (not registration_capable or registration is None
+                or time.time()>=registration["grant"]["expires_at"]):
+            raise ValueError("restart registration proof not owned or expired")
+        if registration_capable and registration is not None and time.time()<registration["grant"]["expires_at"]:
+            grant=registration["grant"]
+            validate_rollback_restart_registration(grant,req,value["ack"],fresh=True)
+            if registration_proof is not None:
+                validate_rollback_restart_registration_proof(registration_proof,req,value["ack"],grant,
+                    public_key=client["mgmt_pubkey"],fresh=True)
+                if registration["proof"] not in (None,registration_proof):
+                    raise ValueError("restart registration proof changed")
+                registration={**registration,"proof":registration_proof}
+                value={**value,"registration":registration}
+                _store_rollback_restart_record(plane,sid,value)
+                if _rollback_restart_record(plane,sid,hold,prepared)!=value:
+                    raise ValueError("restart registration proof readback changed")
+            result["port_web_rollback_restart_grant"]=grant
+            if registration["proof"] is not None:
+                validate_rollback_restart_registration_proof(registration["proof"],req,value["ack"],grant,
+                    public_key=client["mgmt_pubkey"],fresh=True)
+                result["port_web_rollback_restart_proof"]=registration["proof"]
+            if child_receipt is not None:
+                child=validate_rollback_restart_child(child_receipt,req,value["ack"],grant,registration["proof"],
+                    public_key=client["mgmt_pubkey"],fresh=True)
+                prior=registration.get("child")
+                if prior is not None and (
+                        {k:v for k,v in prior["observation"].items() if k!="observed_at"}!=
+                        {k:v for k,v in child["observation"].items() if k!="observed_at"}
+                        or prior["observation"]["observed_at"]>child["observation"]["observed_at"]):
+                    raise ValueError("restart child identity or observation changed")
+                registration={**registration,"child":child}
+                value={**value,"registration":registration}
+                _store_rollback_restart_record(plane,sid,value)
+                if _rollback_restart_record(plane,sid,hold,prepared)!=value:
+                    raise ValueError("restart child receipt readback changed")
+                result["port_web_rollback_restart_child"]=child
         return result
-    return _port_rollback_snapshot(plane,writer,write=ack is not None)
+    return _port_rollback_snapshot(plane,writer,write=ack is not None or registration_proof is not None or child_receipt is not None)
+
+
+def _agent_restart_configuration(plane,request,*,root=None):
+    """Revalidate the exact retired predecessor and detached configuration, read only."""
+    import time
+    import drlink_v24 as v24
+    import drlink_v24_runtime as runtime
+    import frp_mgmt_auth as mgmt
+    from drlink_mgmt_sync import _identity_key_path
+    validate_rollback_restart_request(request,fresh=True)
+    sid=request["publication_id"]
+    if v24.load_agent_identity(root).get("machine_id")!=request["owner_id"]:
+        raise ValueError("restart local enrolled identity changed")
+    prior=_read_port_web_operation(plane,_PORT_WEB_AGENT_ROLLBACK_GENERATION_PREFIX,sid)
+    if not isinstance(prior,dict) or set(prior)!={"stage","ack","registration"}:
+        raise ValueError("rollback restart requires retained local generation")
+    stage=_validate_port_rollback_generation(prior["stage"]);intent=stage["intent"]
+    key_path=_identity_key_path(root);key=mgmt.canonicalize_pubkey_from_private(key_path)
+    _validate_port_rollback_generation_ack(prior["ack"],stage,public_key=key)
+    registration=prior["registration"]
+    _validate_port_rollback_registration_proof(registration["proof"],
+        {"stage":stage,"ack":prior["ack"],"grant":registration["grant"]},public_key=key)
+    guard=agent_port_web_executions(plane.conn).get(intent["name"].casefold())
+    if (stage["digest"]!=request["stage_digest"] or intent["digest"]!=request["intent_digest"]
+            or intent["publication_id"]!=sid or intent["owner_id"]!=request["owner_id"]
+            or intent["server_epoch"]!=request["retained_epoch"] or intent["next_generation"]!=request["generation"]
+            or _web_ingress_digest(stage["candidate"])!=request["candidate_digest"]
+            or guard is None or guard["intent"]["digest"]!=intent["retirement_intent_digest"]
+            or guard["intent"]["publication_id"]!=sid
+            or ("release" in guard)!=(intent["phase"]=="RELEASED")
+            or ("release" in guard and guard["release"]["release_digest"]!=intent["release_digest"])
+            or time.time()<registration["grant"]["expires_at"]):
+        raise ValueError("rollback restart local generation or retirement changed")
+    candidate=stage["candidate"]["registry_service"]
+    if (candidate["local_ip"],candidate["local_port"])!=(guard["intent"]["target_host"],guard["intent"]["target_port"]):
+        raise ValueError("rollback restart local target changed")
+    state=runtime.load_client_state(root,strict=True)
+    config=runtime._frpc_toml_path(root).read_text(encoding="utf-8")
+    draft=runtime.render_port_rollback_candidate(config,state,stage)
+    digest=hashlib.sha256(draft.encode()).hexdigest()
+    if digest!=prior["ack"]["configuration_digest"]:
+        raise ValueError("rollback restart local configuration changed")
+    return stage,config,state,key_path,key,digest
+
+
+def _assert_restart_launch_cohort(plane,request,local):
+    retained=local.get("registration") if isinstance(local,dict) and local.get("request")==request else None
+    for launch in agent_rollback_launches(plane.conn).values():
+        if launch["state"]=="WITHDRAWN":
+            continue
+        if (retained is None or launch["version"]!=2
+                or launch["request_digest"]!=request["digest"]
+                or launch["publication_id"]!=request["publication_id"]
+                or launch["stage_digest"]!=request["stage_digest"]
+                or launch["grant_digest"]!=retained["grant"]["digest"]):
+            raise ValueError("unrelated rollback launch retained during restart")
 
 
 def store_agent_rollback_restart_observation(plane,request,*,root=None,observed_epoch):
@@ -5330,43 +5602,23 @@ def store_agent_rollback_restart_observation(plane,request,*,root=None,observed_
          ExclusiveFileLock(path.with_name("client-runtime-apply.lock"),timeout=0):
         def writer():
             validate_rollback_restart_request(request,fresh=True)
-            prior=_read_port_web_operation(plane,_PORT_WEB_AGENT_ROLLBACK_GENERATION_PREFIX,sid)
-            if not isinstance(prior,dict) or set(prior)!={"stage","ack","registration"}:
-                raise ValueError("rollback restart requires retained local generation")
-            stage=_validate_port_rollback_generation(prior["stage"]);intent=stage["intent"]
-            key_path=_identity_key_path(root);key=mgmt.canonicalize_pubkey_from_private(key_path)
-            _validate_port_rollback_generation_ack(prior["ack"],stage,public_key=key)
-            registration=prior["registration"]
-            _validate_port_rollback_registration_proof(registration["proof"],
-                {"stage":stage,"ack":prior["ack"],"grant":registration["grant"]},public_key=key)
-            guard=agent_port_web_executions(plane.conn).get(intent["name"].casefold())
-            if (stage["digest"]!=request["stage_digest"] or intent["digest"]!=request["intent_digest"]
-                    or intent["publication_id"]!=sid or intent["owner_id"]!=request["owner_id"]
-                    or intent["server_epoch"]!=request["retained_epoch"] or intent["next_generation"]!=request["generation"]
-                    or _web_ingress_digest(stage["candidate"])!=request["candidate_digest"]
-                    or guard is None or guard["intent"]["digest"]!=intent["retirement_intent_digest"]
-                    or guard["intent"]["publication_id"]!=sid
-                    or ("release" in guard)!=(intent["phase"]=="RELEASED")
-                    or ("release" in guard and guard["release"]["release_digest"]!=intent["release_digest"])
-                    or time.time()<registration["grant"]["expires_at"]
-                    or any(l["state"]!="WITHDRAWN" for l in agent_rollback_launches(plane.conn).values())):
-                raise ValueError("rollback restart local generation or retirement changed")
-            candidate=stage["candidate"]["registry_service"]
-            if (candidate["local_ip"],candidate["local_port"])!=(guard["intent"]["target_host"],guard["intent"]["target_port"]):
-                raise ValueError("rollback restart local target changed")
-            state=runtime.load_client_state(root,strict=True)
-            config=runtime._frpc_toml_path(root).read_text(encoding="utf-8")
-            draft=runtime.render_port_rollback_candidate(config,state,stage)
-            digest=hashlib.sha256(draft.encode()).hexdigest()
-            if digest!=prior["ack"]["configuration_digest"]:
-                raise ValueError("rollback restart local configuration changed")
+            stage,config,state,key_path,key,digest=_agent_restart_configuration(plane,request,root=root)
             old=_read_port_web_operation(plane,_PORT_WEB_AGENT_ROLLBACK_RESTART_PREFIX,sid)
+            _assert_restart_launch_cohort(plane,request,old)
             if old is not None:
-                if not isinstance(old,dict) or set(old)!={"request","ack"}:
+                if not isinstance(old,dict) or set(old) not in ({"request","ack"},{"request","ack","registration"}):
                     raise ValueError("invalid local rollback restart observation")
                 validate_rollback_restart_ack(old["ack"],old["request"],public_key=key)
+                if "registration" in old:
+                    registration=old["registration"]
+                    if not isinstance(registration,dict) or set(registration)!={"grant","proof"}:
+                        raise ValueError("invalid local restart registration")
+                    validate_rollback_restart_registration_proof(registration["proof"],old["request"],
+                        old["ack"],registration["grant"],public_key=key)
                 if old["request"]==request:
                     return old["ack"]
+                if "registration" in old:
+                    raise ValueError("retained local restart registration requires dedicated recovery")
                 if old["request"]["server_epoch"]==observed_epoch and time.time()<old["request"]["expires_at"]:
                     raise ValueError("different rollback restart selection retained")
             ack={"version":1,"state":"RESTART_REVIEW_OBSERVED","activation":"NOT_ACTIVE",
@@ -5379,6 +5631,57 @@ def store_agent_rollback_restart_observation(plane,request,*,root=None,observed_
                 (_PORT_WEB_AGENT_ROLLBACK_RESTART_PREFIX+sid,json.dumps({"request":request,"ack":ack},sort_keys=True,separators=(",",":"))))
             return ack
         return plane.operate("observe rollback restart","Signed detached disabled successor; no launch",writer)
+
+
+def store_agent_restart_registration(plane,request,ack,grant,*,root=None,observed_epoch):
+    """Prepare and retain the new signed registration, not a process launch."""
+    import time
+    import drlink_v24_runtime as runtime
+    import frp_mgmt_auth as mgmt
+    from drlink_mgmt_sync import _identity_key_path
+    from frp_control_locks import ExclusiveFileLock
+    validate_rollback_restart_registration(grant,request,ack,fresh=True)
+    if store_agent_rollback_restart_observation(plane,request,root=root,observed_epoch=observed_epoch)!=ack:
+        raise ValueError("restart registration observation differs from local receipt")
+    sid=request["publication_id"];path=runtime._client_state_path(root)
+    with ExclusiveFileLock(path.with_name("client-synchronize.lock"),timeout=0), \
+         ExclusiveFileLock(path.with_name("client-runtime-apply.lock"),timeout=0):
+        def writer():
+            validate_rollback_restart_registration(grant,request,ack,fresh=True)
+            local=_read_port_web_operation(plane,_PORT_WEB_AGENT_ROLLBACK_RESTART_PREFIX,sid)
+            if local is None or local["request"]!=request or local["ack"]!=ack:
+                raise ValueError("restart registration local authority changed")
+            stage,canonical,state,key,public,draft_digest=_agent_restart_configuration(plane,request,root=root)
+            intent=stage["intent"]
+            _assert_restart_launch_cohort(plane,request,local)
+            validate_rollback_restart_ack(ack,request,public_key=public)
+            if ((grant["proxy_name"],grant["remote_port"])!=(intent["candidate_proxy_name"],intent["candidate_port"])
+                    or draft_digest!=ack["configuration_digest"]):
+                raise ValueError("restart registration local candidate changed")
+            existing=local.get("registration")
+            if existing is not None:
+                if existing["grant"]!=grant:
+                    raise ValueError("different local restart registration retained")
+                proof=validate_rollback_restart_registration_proof(existing["proof"],request,ack,grant,
+                    public_key=public,fresh=True)
+            else:
+                proof={"version":1,"state":"RESTART_REGISTRATION_PREPARED","activation":"NOT_ACTIVE",
+                    "request_digest":request["digest"],"grant_digest":grant["digest"],
+                    **{k:request[k] for k in ("owner_id","publication_id","server_epoch","generation")},
+                    **{k:grant[k] for k in ("proxy_name","remote_port")},
+                    "configuration_digest":ack["configuration_digest"],"observed_at":int(time.time())}
+                proof["signature"]=mgmt.management_request_signer(key)(_rollback_restart_registration_message(proof))
+                validate_rollback_restart_registration_proof(proof,request,ack,grant,public_key=public,fresh=True)
+            # Verify a TLS-bound detached wire projection without writing it.
+            runtime.render_port_rollback_restart_registration_candidate(canonical,state,stage,request,ack,grant,proof,
+                public_key=public)
+            updated={**local,"registration":{"grant":grant,"proof":proof}}
+            plane.conn.execute("UPDATE system_meta SET value=? WHERE key=?",
+                (json.dumps(updated,sort_keys=True,separators=(",",":")),_PORT_WEB_AGENT_ROLLBACK_RESTART_PREFIX+sid))
+            if _read_port_web_operation(plane,_PORT_WEB_AGENT_ROLLBACK_RESTART_PREFIX,sid)!=updated:
+                raise ValueError("local restart registration readback changed")
+            return proof
+        return plane.operate("prepare restart registration","Retain fresh signed detached registration; no launch",writer)
 
 
 def _write_cold_rollback_publication(plane,hold,cfg,state,review,proof,cold_frontend):
@@ -6625,6 +6928,108 @@ def _main_frps_rollback_registration_marker(content):
         ("drlinkRollbackStage","drlinkRollbackExecution"))
 
 
+def _restart_native_journal_current(native,header,identity,stream):
+    journal=_main_frps_journal_identity(stream)
+    return (native["boot_id"]==header["boot_id"] and native["invocation"]==header["invocation"]
+        and native["pid"]==identity.pid and native["process_start"]==identity.start
+        and native["config_sha256"]==header["config"]["sha256"]
+        and native["binary_sha256"]==header["binary"]["sha256"]
+        and native["journal_identity"][:2]==journal[:2]
+        and native["journal_identity"][2]<=journal[2]<_MAIN_FRPS_MAX_JOURNAL
+        and identity.current())
+
+
+def _restart_native_attempt_events(stream,native,target):
+    """Inspect only complete native permits since the fresh absence snapshot.
+
+    The caller first validates the entire journal and holds its native lock.
+    Even a closed permit after the snapshot consumes this attempt.
+    """
+    header_end=stream.tell()
+    offset=native["journal_identity"][2]
+    if offset<header_end or offset>os.fstat(stream.fileno()).st_size:
+        raise ValueError("restart native journal snapshot offset changed")
+    if offset:
+        stream.seek(offset-1)
+        if stream.read(1)!=b"\n":
+            raise ValueError("restart native journal snapshot is not a record boundary")
+    stream.seek(offset)
+    return [event for raw in stream
+        for event in (json.loads(raw,object_pairs_hook=_unique_json),)
+        if event["op"]=="NewProxy" and (event["name"] in target["names"]
+            or event["port"]==target["port"]
+            or event["proxy_type"] in ("tcp","udp") and event["port"]==0)]
+
+
+def _restart_registration_native_snapshot(plane,hold,proof,stage_marker,header,identity,stream,event,*,observe=False):
+    """Under the native lock and SQLite snapshot, authorize or observe only this bounded bind."""
+    import time
+    from frp_server_config import load_config
+    intent=hold["request"]["intent"];sid=intent["publication_id"]
+    prepared=_rollback_publication_preparation(plane,sid,hold)
+    value=_rollback_restart_record(plane,sid,hold,prepared)
+    if value is None or value.get("registration",{}).get("proof")!=proof:
+        return False
+    req=value["request"];ack=value["ack"];grant=value["registration"]["grant"]
+    _assert_committed_cold_publication_sqlite(plane,hold,prepared,req["server_epoch"])
+    cfg_path=Path(plane.root or "/")/"etc/drlink/config.json"
+    cfg=load_config(cfg_path);registry=_port_web_migration_registry(plane,cfg)
+    state=_read_port_web_migration_registry(registry)
+    client=state["clients"][intent["owner_id"]]
+    if (stage_marker!=req["stage_digest"]
+            or (event["name"],event["port"])!=(grant["proxy_name"],grant["remote_port"])
+            or _relay_management_identity(client)!=hold["request"]["review"]["enrollment_binding"]
+            or any(mid!=intent["owner_id"] and isinstance(other,dict)
+                and other.get("mgmt_status")=="enrolled"
+                and other.get("mgmt_fingerprint")==client.get("mgmt_fingerprint") for mid,other in state["clients"].items())
+            or _web_ingress_digest(cfg)!=hold["request"]["review"]["config_digest"]
+            or _rollback_effect_registry_views(hold,_rollback_effect(plane,sid,hold),state)[2]!="CANDIDATE"
+            or plan_pending_web_ingress(plane)["digest"]!=value["review"]["plan_digest"]):
+        return False
+    validate_rollback_restart_ack(ack,req,public_key=client["mgmt_pubkey"])
+    validate_rollback_restart_registration_proof(proof,req,ack,grant,
+        public_key=client["mgmt_pubkey"],fresh=True)
+    native=grant["native"]
+    if not _restart_native_journal_current(native,header,identity,stream):
+        return False
+    target={"names":sorted(set(hold["request"]["review"]["retired_names"])|{event["name"]}),
+        "port":event["port"]}
+    offset=stream.tell()
+    journal=_main_frps_journal_identity(stream)
+    if _main_frps_registration_pending(stream,target)!=(1 if observe else 0):
+        return False
+    stream.seek(offset)
+    attempts=_restart_native_attempt_events(stream,native,target)
+    def current():
+        return (identity.current() and _main_frps_journal_identity(stream)==journal
+            and load_config(cfg_path)==cfg and _read_port_web_migration_registry(registry)==state
+            and int(time.time())<grant["expires_at"])
+    if not observe:
+        return not attempts and current()
+    if len(attempts)!=1 or (attempts[0]["name"],attempts[0]["port"],attempts[0]["proxy_type"])!=(
+            grant["proxy_name"],grant["remote_port"],"tcp"):
+        return False
+    child=value["registration"].get("child")
+    if child is None:
+        return False
+    validate_rollback_restart_child(child,req,ack,grant,proof,public_key=client["mgmt_pubkey"],fresh=True)
+    actual=attempts[0]
+    if actual["run_id"]!=child["observation"]["run_id"]:
+        raise ValueError("restart Agent and native FRPS RunID mismatch")
+    listener=_main_frps_candidate_listener(identity,grant["remote_port"],expected_bind="*")
+    if not current() or not port_rollback_candidate_fenced(plane,grant["proxy_name"]):
+        return False
+    result={"version":1,"state":"RESTART_NATIVE_CORRELATED","activation":"NOT_ACTIVE",
+        "publication_id":sid,"server_epoch":req["server_epoch"],"generation":req["generation"],
+        "request_digest":req["digest"],"grant_digest":grant["digest"],
+        "child_digest":_web_ingress_digest(child),"run_id":actual["run_id"],"request_id":actual["request_id"],
+        "proxy_name":actual["name"],"port":actual["port"],"listener":listener,
+        "boot_id":native["boot_id"],"invocation":native["invocation"],"pid":identity.pid,
+        "process_start":identity.start,"journal_identity":journal,"observed_at":int(time.time())}
+    result["digest"]=_web_ingress_digest(result)
+    return result
+
+
 def _main_frps_rollback_registration_allowed(plane,content,header,identity,stream,event):
     """Narrow native candidate bind; never a NewUserConn policy grant.
 
@@ -6659,6 +7064,9 @@ def _main_frps_rollback_registration_allowed(plane,content,header,identity,strea
         if len(matches)!=1:
             return False
         sid,hold=matches[0]
+        if proof.get("state")=="RESTART_REGISTRATION_PREPARED":
+            return _restart_registration_native_snapshot(plane,hold,proof,
+                metas["drlinkRollbackStage"],header,identity,stream,event)
         record=_port_rollback_generation(plane,sid,hold)
         if hold["state"]!="RESERVED" or record is None or "grant" not in record:
             return False
@@ -6716,24 +7124,15 @@ def _rollback_child_signature_message(receipt):
         "receipt":{k:v for k,v in receipt.items() if k!="signature"}})
 
 
-def _validate_port_rollback_child_receipt(receipt,record,*,public_key=None,fresh=False):
-    import base64,time
-    import frp_mgmt_auth as mgmt
-    grant=_validate_port_rollback_registration_grant(record["grant"],record)
-    stage=record["stage"];intent=stage["intent"]
-    if (not isinstance(receipt,dict) or set(receipt)!={"observation","owner_id","publication_id",
-            "server_epoch","generation","signature"}
-            or any(receipt[k]!=intent[k] for k in ("owner_id","publication_id","server_epoch"))
-            or type(receipt["generation"]) is not int or receipt["generation"]!=intent["next_generation"]):
-        raise ValueError("invalid rollback child receipt")
-    obs=receipt["observation"]
+def _validate_rollback_child_observation(obs,grant,stage_digest,proxy_name,*,fresh=False):
+    import time
     fields={"version","state","activation","grant_digest","stage_digest","boot_id","invocation",
         "parent_pid","parent_start","pid","process_start","proxy_name","configuration_digest",
         "local_ready","run_id","expires_at","observed_at"}
     if (not isinstance(obs,dict) or set(obs)!=fields or type(obs["version"]) is not int or obs["version"]!=1
             or obs["state"]!="CANDIDATE_CHILD_OBSERVED" or obs["activation"]!="NOT_ACTIVE"
             or obs["local_ready"] is not True or obs["grant_digest"]!=grant["digest"]
-            or obs["stage_digest"]!=stage["digest"] or obs["proxy_name"]!=intent["candidate_proxy_name"]
+            or obs["stage_digest"]!=stage_digest or obs["proxy_name"]!=proxy_name
             or obs["expires_at"]!=grant["expires_at"] or type(obs["observed_at"]) is not int
             or not grant["issued_at"]<=obs["observed_at"]<grant["expires_at"]
             or not isinstance(obs["boot_id"],str) or not re.fullmatch(r"[0-9a-f-]{36}",obs["boot_id"])
@@ -6746,6 +7145,21 @@ def _validate_port_rollback_child_receipt(receipt,record,*,public_key=None,fresh
         raise ValueError("invalid rollback child observation")
     if fresh and (not 0<=int(time.time())-obs["observed_at"]<5 or time.time()>=grant["expires_at"]):
         raise ValueError("rollback child observation expired")
+    return obs
+
+
+def _validate_port_rollback_child_receipt(receipt,record,*,public_key=None,fresh=False):
+    import base64,time
+    import frp_mgmt_auth as mgmt
+    grant=_validate_port_rollback_registration_grant(record["grant"],record)
+    stage=record["stage"];intent=stage["intent"]
+    if (not isinstance(receipt,dict) or set(receipt)!={"observation","owner_id","publication_id",
+            "server_epoch","generation","signature"}
+            or any(receipt[k]!=intent[k] for k in ("owner_id","publication_id","server_epoch"))
+            or type(receipt["generation"]) is not int or receipt["generation"]!=intent["next_generation"]):
+        raise ValueError("invalid rollback child receipt")
+    _validate_rollback_child_observation(receipt["observation"],grant,stage["digest"],
+        intent["candidate_proxy_name"],fresh=fresh)
     sig=receipt["signature"]
     if not isinstance(sig,str) or not 1<=len(sig)<=160:
         raise ValueError("invalid rollback child signature")
@@ -6779,6 +7193,31 @@ def sign_agent_rollback_child_observation(plane,stage,grant,observation,*,root=N
     key=_identity_key_path(root)
     receipt["signature"]=mgmt.management_request_signer(key)(_rollback_child_signature_message(receipt))
     return _validate_port_rollback_child_receipt(receipt,record,
+        public_key=mgmt.canonicalize_pubkey_from_private(key),fresh=True)
+
+
+def sign_agent_restart_child(plane,request,grant,observation,*,root=None):
+    """Sign only the fresh locally observed child of this consumed restart attempt."""
+    import frp_mgmt_auth as mgmt
+    from drlink_mgmt_sync import _identity_key_path
+    launch=agent_rollback_launches(plane.conn).get(grant["digest"])
+    if (launch is None or launch["version"]!=2 or launch["state"]!="CONSUMED"
+            or launch["request_digest"]!=request["digest"]
+            or any(launch[k]!=observation[k] for k in ("boot_id","invocation","grant_digest","stage_digest","expires_at"))):
+        raise ValueError("restart child does not own consumed launch")
+    context=agent_rollback_launch_context(plane,launch,root=root)
+    if hashlib.sha256(context["wire"].encode()).hexdigest()!=observation["configuration_digest"]:
+        raise ValueError("restart child wire configuration changed")
+    local=_read_port_web_operation(plane,_PORT_WEB_AGENT_ROLLBACK_RESTART_PREFIX,request["publication_id"])
+    if local["request"]!=request or local["registration"]["grant"]!=grant:
+        raise ValueError("restart child local registration changed")
+    proof=local["registration"]["proof"]
+    receipt={"observation":observation,"request_digest":request["digest"],
+        "proof_digest":_web_ingress_digest(proof),
+        **{k:request[k] for k in ("owner_id","publication_id","server_epoch","generation")}}
+    key=_identity_key_path(root)
+    receipt["signature"]=mgmt.management_request_signer(key)(_rollback_restart_child_message(receipt))
+    return validate_rollback_restart_child(receipt,request,local["ack"],grant,proof,
         public_key=mgmt.canonicalize_pubkey_from_private(key),fresh=True)
 
 
@@ -6949,6 +7388,39 @@ def observe_port_rollback_candidate_registration(plane,sid,grant_digest,*,adopti
                         receipt["agent_child_digest"]=_web_ingress_digest(child)
                     receipt["digest"]=_web_ingress_digest(receipt)
                     return receipt
+                finally:
+                    plane._rollback_open_transaction()
+            finally:
+                identity.close()
+
+
+def observe_committed_restart_registration(plane,sid,grant_digest):
+    """Read-only installed native correlation; no permanent authority or serving."""
+    from frp_control_locks import ExclusiveFileLock
+    if Path(plane.root or "/").resolve()!=Path("/") or plane.conn.in_transaction:
+        raise ValueError("restart registration observation requires installed independent owner")
+    with ExclusiveFileLock(_MAIN_FRPS_JOURNAL.with_suffix(".lock"),timeout=2):
+        with _open_main_frps_journal() as stream:
+            header=_read_main_frps_header(stream)
+            identity=_main_frps_native_identity(header)
+            try:
+                plane.conn.execute("BEGIN")
+                try:
+                    hold=_port_rollback_holds(plane).get(sid)
+                    prepared=_rollback_publication_preparation(plane,sid,hold)
+                    value=_rollback_restart_record(plane,sid,hold,prepared)
+                    registration=value.get("registration") if value is not None else None
+                    if registration is None or registration["grant"]["digest"]!=grant_digest or registration["proof"] is None:
+                        raise ValueError("restart registration exact attempt unavailable")
+                    grant=registration["grant"]
+                    result=_restart_registration_native_snapshot(plane,hold,registration["proof"],
+                        value["request"]["stage_digest"],header,identity,stream,
+                        {"name":grant["proxy_name"],"port":grant["remote_port"]},observe=True)
+                    if (not isinstance(result,dict) or header["config"]!=_main_frps_config_identity()
+                            or header["binary"]["file"]!=_main_frps_binary_identity()["file"]
+                            or not identity.current()):
+                        raise ValueError("restart native correlation unavailable")
+                    return result
                 finally:
                     plane._rollback_open_transaction()
             finally:
@@ -7236,8 +7708,12 @@ _PORT_WEB_AGENT_ROLLBACK_LAUNCH_PREFIX="port_web_agent_rollback_launch:"
 def _validate_agent_rollback_launch(value,key):
     fields={"version","state","publication_id","grant_digest","stage_digest","boot_id",
         "invocation","observed_at","expires_at"}
-    if (not isinstance(value,dict) or set(value)!=fields or type(value["version"]) is not int
-            or value["version"]!=1 or value["state"] not in ("PENDING","CONSUMED","WITHDRAWN")
+    if (not isinstance(value,dict) or type(value.get("version")) is not int
+            or value["version"] not in (1,2)
+            or set(value)!=(fields if value["version"]==1 else fields|{"request_digest"})
+            or value["version"]==2 and (not isinstance(value["request_digest"],str)
+                or not re.fullmatch(r"[0-9a-f]{64}",value["request_digest"]))
+            or value["state"] not in ("PENDING","CONSUMED","WITHDRAWN")
             or not isinstance(value["publication_id"],str) or not value["publication_id"]
             or any(not isinstance(value[k],str) or not re.fullmatch(r"[0-9a-f]{64}",value[k])
                 for k in ("grant_digest","stage_digest"))
@@ -7291,6 +7767,53 @@ def retain_agent_rollback_launch(plane,stage,grant,*,invocation,boot_id):
         _write_agent_rollback_launch(plane,value)
         return value
     return plane.operate("retain rollback launch","Retain fresh native candidate delivery",writer)
+
+
+def retain_agent_restart_launch(plane,request,grant,proof,*,invocation,boot_id,root=None):
+    """Arm only the confirmed fresh signed attempt; reuse the existing native supervisor."""
+    import time
+    sid=request["publication_id"]
+    def writer():
+        local=_read_port_web_operation(plane,_PORT_WEB_AGENT_ROLLBACK_RESTART_PREFIX,sid)
+        if (local is None or local["request"]!=request
+                or local.get("registration")!={"grant":grant,"proof":proof}):
+            raise ValueError("restart launch lacks exact local registration")
+        _assert_restart_launch_cohort(plane,request,local)
+        prior=agent_rollback_launches(plane.conn).get(grant["digest"])
+        if prior is not None:
+            if (prior["version"]!=2 or prior["request_digest"]!=request["digest"]
+                    or prior["boot_id"]!=boot_id or prior["invocation"]!=invocation):
+                raise ValueError("restart launch native invocation changed; no replay")
+            return prior
+        now=int(time.time())
+        value={"version":2,"state":"PENDING","publication_id":sid,"grant_digest":grant["digest"],
+            "stage_digest":request["stage_digest"],"request_digest":request["digest"],
+            "boot_id":boot_id,"invocation":invocation,"observed_at":now,"expires_at":grant["expires_at"]}
+        _agent_restart_launch_context(plane,value,root=root)
+        _write_agent_rollback_launch(plane,value)
+        return value
+    return plane.operate("retain restart launch","Retain exact confirmed fresh registration attempt",writer)
+
+
+def _agent_restart_launch_context(plane,launch,*,root=None):
+    local=_read_port_web_operation(plane,_PORT_WEB_AGENT_ROLLBACK_RESTART_PREFIX,launch["publication_id"])
+    if not isinstance(local,dict) or set(local)!={"request","ack","registration"}:
+        raise ValueError("restart launch registration unavailable")
+    request=local["request"];ack=local["ack"];registration=local["registration"]
+    grant=registration["grant"];proof=registration["proof"]
+    if (launch["version"]!=2 or launch["state"] not in ("PENDING","CONSUMED")
+            or launch["request_digest"]!=request["digest"] or launch["stage_digest"]!=request["stage_digest"]
+            or launch["grant_digest"]!=grant["digest"] or launch["expires_at"]!=grant["expires_at"]):
+        raise ValueError("restart launch selected attempt changed")
+    _assert_restart_launch_cohort(plane,request,local)
+    stage,canonical,state,key,public,draft_digest=_agent_restart_configuration(plane,request,root=root)
+    validate_rollback_restart_ack(ack,request,public_key=public)
+    if draft_digest!=ack["configuration_digest"]:
+        raise ValueError("restart launch configuration changed")
+    import drlink_v24_runtime as runtime
+    wire=runtime.render_port_rollback_restart_registration_candidate(canonical,state,stage,request,ack,grant,proof,
+        public_key=public)
+    return {"wire":wire,"proxy_name":grant["proxy_name"],"expires_at":grant["expires_at"]}
 
 
 def withdraw_agent_rollback_launches(plane,*,keep=None):
@@ -7403,6 +7926,10 @@ def sign_agent_rollback_adoption_receipt(plane,lease,observation,*,root=None):
 
 def agent_rollback_launch_context(plane,launch,*,root=None,adoption=None):
     """Reconstruct the exact wire config under the caller's local runtime locks."""
+    if launch["version"]==2:
+        if adoption is not None:
+            raise ValueError("restart candidate cannot inherit historical adoption")
+        return _agent_restart_launch_context(plane,launch,root=root)
     import time
     import drlink_v24 as v24
     import drlink_v24_runtime as runtime
@@ -8069,7 +8596,7 @@ class NativePortRollbackReservation:
             result["digest"]=_web_ingress_digest(result)
             return result
 
-    def select_committed_cold_restart(self,sid,preparation_digest,current_epoch):
+    def select_committed_cold_restart(self,sid,preparation_digest,current_epoch,*,registration_request=None):
         """Explicit internal request; a review alone remains read-only."""
         from frp_control_locks import acquire_lifecycle_lock
         from frp_server_config import load_config
@@ -8107,12 +8634,47 @@ class NativePortRollbackReservation:
             def writer():
                 if not current() or plan_pending_web_ingress(plane)["digest"]!=review["plan_digest"]:
                     raise ValueError("rollback restart selected authority changed")
-                value=_write_rollback_restart_selection(plane,hold,prepared,review)
+                if registration_request is None:
+                    value=_write_rollback_restart_selection(plane,hold,prepared,review)
+                else:
+                    client=state["clients"][intent["owner_id"]]
+                    value=_write_rollback_restart_registration(plane,hold,prepared,review,
+                        registration_request,client["mgmt_pubkey"])
                 if not current():
                     raise ValueError("rollback restart native authority changed during selection")
                 return value
-            value=plane.operate("select committed Port restart","Fresh signed review; no registration authority",writer)
-            return {"state":"RESTART_REVIEW_SELECTED","activation":"NOT_ACTIVE",**value}
+            value=plane.operate("select committed Port restart",
+                "Fresh signed review; no registration authority" if registration_request is None else
+                "Fresh bounded native registration; no data admission",writer)
+            return {"state":"RESTART_REVIEW_SELECTED" if registration_request is None else
+                "RESTART_REGISTRATION_SELECTED","activation":"NOT_ACTIVE",**value}
+
+    def observe_committed_restart(self,sid,preparation_digest,current_epoch,grant_digest):
+        from frp_control_locks import acquire_lifecycle_lock
+        import drlink_mcp_tls as tls
+        plane=self.plane
+        if plane.conn.in_transaction:
+            raise ValueError("restart observation requires independent owner")
+        with acquire_lifecycle_lock(self.generation.base,timeout=30),self.allocator.remote_service_transaction():
+            hold=_port_rollback_holds(plane).get(sid)
+            prepared=_rollback_publication_preparation(plane,sid,hold)
+            if prepared is None or prepared["digest"]!=preparation_digest:
+                raise ValueError("restart observation preparation changed")
+            value=_rollback_restart_record(plane,sid,hold,prepared)
+            if value is None or value["request"]["server_epoch"]!=current_epoch:
+                raise ValueError("restart observation epoch changed")
+            raw=self.generation.render_candidate([])[0]
+            def current():
+                return (self.current(hold["request"]) is True
+                    and tls._read_private_relay_frontend_journal(self.generation.base) is None
+                    and not tls._read_web_resource_inventory(self.generation.base)
+                    and _port_cold_frontend_identity(self.generation,raw)==value["review"]["cold_frontend"])
+            if not current():
+                raise ValueError("restart observation cold frontend changed")
+            receipt=observe_committed_restart_registration(plane,sid,grant_digest)
+            if not current():
+                raise ValueError("restart observation cold frontend changed")
+            return receipt
 
     def observe_registration(self,sid,digest,grant_digest):
         """Read-only exact selected-owner observation; never switch frontend."""

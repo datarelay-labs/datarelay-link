@@ -11,6 +11,7 @@ import argparse
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -4947,7 +4948,8 @@ class SharedRelayFrontendOwner:
     def reconcile_port_rollback_readiness(self,*,reserve_digest=None,abort_digest=None,stage_digest=None,
             registration_stage=None,observe_grant=None,apply_grant=None,reverse_grant=None,adopt_grant=None,
             recover_digest=None,recover_epoch=None,publication_grant=None,publication_commit=None,
-            publication_recover=None,publication_epoch=None,select_restart=False):
+            publication_recover=None,publication_epoch=None,select_restart=False,restart_registration=None,
+            observe_restart=None):
         """Selected native owner; reserve/abort only on exact internal dispatch.
 
         Ordinary reconciliation never reserves from a review or observation.
@@ -4960,7 +4962,11 @@ class SharedRelayFrontendOwner:
                 or (recover_digest is None)!=(recover_epoch is None)
                 or publication_commit is not None and publication_grant is None
                 or (publication_recover is None)!=(publication_epoch is None)
-                or type(select_restart) is not bool or select_restart and publication_recover is None):
+                or type(select_restart) is not bool or select_restart and publication_recover is None
+                or restart_registration is not None and (not select_restart or not isinstance(restart_registration,str)
+                    or not re.fullmatch(r"[0-9a-f]{64}",restart_registration))
+                or observe_restart is not None and (select_restart or publication_recover is None
+                    or not isinstance(observe_restart,str) or not re.fullmatch(r"[0-9a-f]{64}",observe_restart))):
             raise ValueError("Port rollback reservation, abort and staging are exclusive")
         dispatch_digest=choices[0] if choices else None
         import frp_frontend as frontend
@@ -5168,9 +5174,12 @@ class SharedRelayFrontendOwner:
                     if publication_recover is not None:
                         if stage is not None:
                             raise ValueError("rollback committed recovery requires cold native owner")
+                        if observe_restart is not None:
+                            return owner.observe_committed_restart(record["intent"]["publication_id"],
+                                publication_recover,publication_epoch,observe_restart)
                         if select_restart:
                             return owner.select_committed_cold_restart(record["intent"]["publication_id"],
-                                publication_recover,publication_epoch)
+                                publication_recover,publication_epoch,registration_request=restart_registration)
                         return owner.review_committed_cold_recovery(record["intent"]["publication_id"],
                             publication_recover,publication_epoch)
                     if publication_grant is not None:

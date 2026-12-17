@@ -54,7 +54,10 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
         return mock.call(self.plane.return_value, root=self.root, force_runtime=False)
 
     def test_rollback_generation_only_accelerates_current_heartbeat(self):
-        for state in ("GENERATION_STAGED","REGISTRATION_PROOF_RETAINED","NATIVE_LAUNCH_RETAINED","NATIVE_CHILD_OBSERVED","ADOPTION_RETAINED","ADOPTED_CHILD_OBSERVED"):
+        for state in ("GENERATION_STAGED","REGISTRATION_PROOF_RETAINED","NATIVE_LAUNCH_RETAINED","NATIVE_CHILD_OBSERVED",
+                "ADOPTION_RETAINED","ADOPTED_CHILD_OBSERVED","RESTART_REVIEW_OBSERVED_NOT_ACTIVE",
+                "RESTART_REGISTRATION_PREPARED_NOT_ACTIVE","RESTART_REGISTRATION_PENDING_NOT_ACTIVE",
+                "RESTART_NATIVE_LAUNCH_RETAINED_NOT_ACTIVE","RESTART_NATIVE_CHILD_OBSERVED_NOT_ACTIVE"):
             self.assertEqual(lifecycle.rollback_generation_heartbeat_delay({"port_web_rollback_generation_state":state},30),2)
         for result in ({},{"status":"HEARTBEAT"},{"port_web_rollback_generation_state":"GENERATION_PENDING"},None):
             self.assertEqual(lifecycle.rollback_generation_heartbeat_delay(result,30),30)
@@ -344,6 +347,37 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
             self.assertEqual(lifecycle.reconcile_once(self.root)["port_web_rollback_generation_state"],"GENERATION_PENDING")
             self.assertEqual(lifecycle.reconcile_once(self.root)["port_web_rollback_generation_state"],"RESTART_REVIEW_OBSERVED_NOT_ACTIVE")
             self.assertEqual(lifecycle.reconcile_once(self.root)["port_web_rollback_generation_state"],"RESTART_REVIEW_OBSERVED_NOT_ACTIVE")
+            self.assertEqual(report.call_count,2)
+            launch.assert_not_called()
+
+    def test_restart_registration_lifecycle_retries_proof_without_isolated_runtime_launch(self):
+        import frp_frontend as f
+        import drlink_mgmt_sync as mgmt
+        req={"digest":"a"*64}
+        ack={"signature":"ack"}
+        grant={"digest":"b"*64}
+        proof={"signature":"proof"}
+        heartbeat={"state":"connected","server_epoch":"new","remote_service_negotiated":["epoch_v1"],
+            "remote_service_requests":[],"port_web_rollback_restart":req,"port_web_rollback_restart_ack":ack,
+            "port_web_rollback_restart_grant":grant}
+        accepted={**heartbeat,"port_web_rollback_restart_proof":proof}
+        with mock.patch.object(lifecycle,"heartbeat_once",side_effect=[heartbeat,heartbeat,accepted]), \
+             mock.patch.object(lifecycle,"load_lifecycle_intent",return_value="running"), \
+             mock.patch.object(lifecycle,"reconciliation_needed",return_value=False), \
+             mock.patch.object(lifecycle,"local_verification_retry_needed",return_value=False), \
+             mock.patch.object(lifecycle,"current_runtime_verification_lost",return_value=False), \
+             mock.patch.object(cp,"ControlPlane"),mock.patch.object(v24,"ensure_v2_schema"), \
+             mock.patch.object(f,"store_agent_rollback_restart_observation",return_value=ack), \
+             mock.patch.object(f,"store_agent_restart_registration",return_value=proof) as prepare, \
+             mock.patch.object(mgmt,"report_agent_lifecycle_on_server",side_effect=[
+                mgmt.MgmtSyncError("lost proof receipt"),accepted]) as report, \
+             mock.patch.object(f,"retain_agent_restart_launch") as launch:
+            self.assertEqual(lifecycle.reconcile_once(self.root)["port_web_rollback_generation_state"],
+                "RESTART_REGISTRATION_PENDING_NOT_ACTIVE")
+            for _ in range(2):
+                self.assertEqual(lifecycle.reconcile_once(self.root)["port_web_rollback_generation_state"],
+                    "RESTART_REGISTRATION_PREPARED_NOT_ACTIVE")
+            self.assertEqual(prepare.call_count,3)
             self.assertEqual(report.call_count,2)
             launch.assert_not_called()
 

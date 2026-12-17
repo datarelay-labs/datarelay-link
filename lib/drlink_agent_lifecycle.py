@@ -289,11 +289,9 @@ def _reconcile_once(root: Optional[str] = None) -> dict:
                 launch_keep=None
                 generation_status="GENERATION_PENDING"
                 logging.getLogger(__name__).warning("Port rollback generation staging pending; runtime unchanged")
-        if (not root or str(root)=="/") and platform.system()=="Linux":
-            from frp_frontend import withdraw_agent_rollback_launches
-            withdraw_agent_rollback_launches(plane,keep=launch_keep)
         restart=(heartbeat or {}).get("port_web_rollback_restart")
         if restart is not None:
+            restart_grant=(heartbeat or {}).get("port_web_rollback_restart_grant")
             try:
                 from frp_frontend import store_agent_rollback_restart_observation
                 from drlink_mgmt_sync import report_agent_lifecycle_on_server
@@ -304,9 +302,49 @@ def _reconcile_once(root: Optional[str] = None) -> dict:
                     if confirmed.get("port_web_rollback_restart_ack")!=ack:
                         raise ValueError("rollback restart observation not confirmed")
                 generation_status="RESTART_REVIEW_OBSERVED_NOT_ACTIVE"
+                authority=confirmed if heartbeat.get("port_web_rollback_restart_ack")!=ack else heartbeat
+                grant=authority.get("port_web_rollback_restart_grant")
+                restart_grant=grant
+                if grant is not None:
+                    from frp_frontend import store_agent_restart_registration
+                    proof=store_agent_restart_registration(plane,restart,ack,grant,root=root,
+                        observed_epoch=heartbeat.get("server_epoch"))
+                    if authority.get("port_web_rollback_restart_proof")!=proof:
+                        receipt=report_agent_lifecycle_on_server(root=root,state="connected",
+                            port_rollback_restart_proof=proof)
+                        if receipt.get("port_web_rollback_restart_proof")!=proof:
+                            raise ValueError("restart registration proof not confirmed")
+                    generation_status="RESTART_REGISTRATION_PREPARED_NOT_ACTIVE"
+                    if (not root or str(root)=="/") and platform.system()=="Linux":
+                        from drlink_v24_runtime import _supervised_invocation
+                        from drlink_mcp_tls import _native_boot_id
+                        from frp_frontend import retain_agent_restart_launch
+                        invocation=_supervised_invocation(root)
+                        if invocation:
+                            launch=retain_agent_restart_launch(plane,restart,grant,proof,
+                                invocation=invocation,boot_id=_native_boot_id(),root=root)
+                            if launch["state"]!="WITHDRAWN":
+                                launch_keep=grant["digest"]
+                                generation_status="RESTART_NATIVE_LAUNCH_RETAINED_NOT_ACTIVE"
+                                if launch["state"]=="CONSUMED":
+                                    from drlink_frpc_supervisor import read_installed_rollback_child_observation
+                                    from frp_frontend import sign_agent_restart_child
+                                    observation=read_installed_rollback_child_observation(invocation)
+                                    if observation is not None and observation["grant_digest"]==grant["digest"]:
+                                        child=sign_agent_restart_child(plane,restart,grant,observation,root=root)
+                                        receipt=report_agent_lifecycle_on_server(root=root,state="connected",
+                                            port_rollback_restart_child=child)
+                                        if receipt.get("port_web_rollback_restart_child")!=child:
+                                            raise ValueError("restart child receipt not confirmed")
+                                        generation_status="RESTART_NATIVE_CHILD_OBSERVED_NOT_ACTIVE"
             except (ValueError,OSError,RuntimeError,ControlPlaneError,MgmtSyncError,LockTimeout,KeyError,TypeError):
-                generation_status="GENERATION_PENDING"
+                generation_status=("RESTART_REGISTRATION_PENDING_NOT_ACTIVE" if restart_grant is not None
+                    else "GENERATION_PENDING")
+                launch_keep=None
                 logging.getLogger(__name__).warning("Port rollback restart review pending; candidate fenced")
+        if (not root or str(root)=="/") and platform.system()=="Linux":
+            from frp_frontend import withdraw_agent_rollback_launches
+            withdraw_agent_rollback_launches(plane,keep=launch_keep)
         retirement=(heartbeat or {}).get("port_web_retirement_intent")
         retirement_status=None
         if retirement is not None:
@@ -1919,7 +1957,9 @@ def installed_private_relay_start(attempt_id, *, epoch, digest):
 def rollback_generation_heartbeat_delay(result,idle):
     if isinstance(result,dict) and result.get("port_web_rollback_generation_state") in (
             "GENERATION_STAGED","REGISTRATION_PROOF_RETAINED","NATIVE_LAUNCH_RETAINED","NATIVE_CHILD_OBSERVED",
-            "ADOPTION_RETAINED","ADOPTED_CHILD_OBSERVED"):
+            "ADOPTION_RETAINED","ADOPTED_CHILD_OBSERVED","RESTART_REVIEW_OBSERVED_NOT_ACTIVE",
+            "RESTART_REGISTRATION_PREPARED_NOT_ACTIVE","RESTART_REGISTRATION_PENDING_NOT_ACTIVE",
+            "RESTART_NATIVE_LAUNCH_RETAINED_NOT_ACTIVE","RESTART_NATIVE_CHILD_OBSERVED_NOT_ACTIVE"):
         return min(idle,2)
     return idle
 

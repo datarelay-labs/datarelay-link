@@ -457,6 +457,32 @@ def render_port_rollback_registration_candidate(canonical,state,record,proof,*,p
     return wire
 
 
+def render_port_rollback_restart_registration_candidate(canonical,state,stage,request,ack,grant,proof,*,public_key):
+    """Detached fresh restart wire; old registration proof is not reused."""
+    import hashlib
+    from frp_frontend import validate_rollback_restart_registration_proof
+    from drlink_frpc_supervisor import split_config
+    validate_rollback_restart_registration_proof(proof,request,ack,grant,public_key=public_key,fresh=True)
+    intent=stage["intent"]
+    if (stage["digest"]!=request["stage_digest"] or intent["digest"]!=request["intent_digest"]
+            or (proof["proxy_name"],proof["remote_port"])!=(intent["candidate_proxy_name"],intent["candidate_port"])):
+        raise ValueError("restart wire candidate changed")
+    draft=render_port_rollback_candidate(canonical,state,stage)
+    if hashlib.sha256(draft.encode()).hexdigest()!=ack["configuration_digest"]:
+        raise ValueError("restart wire configuration changed")
+    common,section=draft.split("[[proxies]]",1)
+    if (len(re.findall(r"^transport\.tls\.enable\s*=\s*true\s*$",common,re.M))!=1
+            or len(re.findall(r'^transport\.tls\.trustedCaFile\s*=\s*"[^"\n]+"\s*$',common,re.M))!=1):
+        raise ValueError("restart registration requires verified native TLS")
+    # Reuse the authenticated native marker with a distinct proof domain.
+    # Only the new bounded restart gate accepts this shape; no data admission.
+    wire=common+'metadatas.drlinkRollbackExecution = '+json.dumps(json.dumps(proof,
+        sort_keys=True,separators=(",",":")))+"\n[[proxies]]"+section
+    if set(split_config(wire))!={proof["proxy_name"]}:
+        raise ValueError("restart registration wire identity changed")
+    return wire
+
+
 def _load_customer_proxy(root):
     """Return (saved Agent customer proxy or None, error text).
 
