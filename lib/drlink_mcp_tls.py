@@ -7420,6 +7420,25 @@ def _plan_installed_reboot_web_retirement(observed,target,record,resources):
     return result
 
 
+def _last_route_retirement_journal(value,record,observed,target,planned):
+    """Preserve the selected ACTIVE predecessor even after a clean-byte retry."""
+    import base64
+    import frp_frontend as frontend
+    if record is None:
+        raise ValueError("last-route rollback missing retirement journal")
+    if record["resource_phase"]=="RETIRING":
+        frontend._assert_last_route_retirement_journal(value,record)
+        if observed not in (record["previous"],record["candidate"]) or target!=record["candidate"]:
+            raise ValueError("last-route rollback retirement target changed")
+        return {**record,"previous":base64.b64encode(record["previous"]).decode("ascii"),
+                "candidate":base64.b64encode(record["candidate"]).decode("ascii")}
+    frontend.assert_last_route_active_journal(value,record)
+    if observed!=record["candidate"]:
+        raise ValueError("last-route rollback selected frontend bytes changed")
+    frontend._assert_last_route_retirement_journal(value,planned)
+    return planned
+
+
 def _plan_installed_control_prestart(observed,target,record,resources,retained_reviews):
     """Remove only an exactly reviewed control mapping; never clear leases."""
     import base64
@@ -7563,6 +7582,9 @@ def prepare_installed_reboot_web_frontend():
                     reviews=[lease['material_receipt']['control_review'] for lease in retained.values()
                              if 'control_review' in lease.get('material_receipt',{})]
                 journal=_plan_installed_control_prestart(observed,target,record,resources,reviews)
+            last=frontend.pending_last_route_publication(plane)
+            if last is not None:
+                journal=_last_route_retirement_journal(last[1],record,observed,target,journal)
             if reversing:
                 frontend.quarantine_rollback_frontend(plane,record,boot_id=identity[3],prestart=True)
             else:
@@ -7614,6 +7636,20 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
     installed = _installed_control_transaction_owner(base,reload_exact,verify_exact)
     if installed is not None:
         record=_read_private_relay_frontend_journal(base)
+        if port_recovery is not None:
+            import frp_frontend as frontend
+            plane,allocator=port_recovery
+            with allocator.registry_lock():
+                selected=frontend.pending_last_route_publication(plane)
+                if selected is not None:
+                    value=selected[1]
+                    if record is None:
+                        if value["state"]!="LAST_ROUTE_COLD_RETIRED":
+                            raise ValueError("last-route rollback missing retirement journal")
+                    elif record["resource_phase"]=="RETIRING":
+                        frontend._assert_last_route_retirement_journal(value,record)
+                    else:
+                        frontend.assert_last_route_active_journal(value,record)
         if record is not None and ("rollback_publication_transition" in record or any(
                 "rollback_publication_transition" in p for p in _retained_web_snapshots(record))):
             import frp_frontend as frontend
@@ -7744,6 +7780,14 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
             if _relay_anchor_marker(target) is not None:
                 raise ValueError('private relay recovery target retains serving anchors')
         _require_installed_web_transaction(installed,record,resources)
+        last=None
+        if installed is not None and port_recovery is not None:
+            import frp_frontend as frontend
+            plane,allocator=port_recovery
+            with allocator.registry_lock():
+                last=frontend.pending_last_route_publication(plane)
+                if last is not None:
+                    journal=_last_route_retirement_journal(last[1],record,observed,target,journal)
         if reversing:
             plane,allocator=port_recovery
             with allocator.registry_lock():
@@ -7797,6 +7841,11 @@ def recover_private_relay_frontend(root,*,quarantine,reload_exact,verify_exact,
             if local_retirement is not None and local_retirement() is not True:
                 raise ValueError("rollback local runtime retirement unconfirmed")
             frontend.record_rollback_frontend_retirement(plane,allocator,installed)
+        if last is not None:
+            plane,allocator=port_recovery
+            if local_retirement is not None and local_retirement() is not True:
+                raise ValueError("last-route rollback local runtime retirement unconfirmed")
+            frontend.record_last_route_cold_retirement(plane,allocator,installed)
         _clear_private_relay_frontend_journal(base)
         return {'state':state,'config_sha256':digest,'activation':'NOT_ACTIVE'}
 

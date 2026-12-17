@@ -1633,7 +1633,7 @@ def _port_finalization_records(plane):
 
 
 # Installed payload capability for the existing verified-update/restore gates.
-PORT_TRANSITION_RESTORE_FLOOR = 15
+PORT_TRANSITION_RESTORE_FLOOR = 16
 
 
 def has_port_transition_state(conn):
@@ -4646,6 +4646,8 @@ def _rollback_publication_preparation(plane,sid,hold):
     value=_read_port_web_operation(plane,_PORT_WEB_ROLLBACK_PUBLICATION_PREFIX,sid)
     if value is None:
         return None
+    if isinstance(value,dict) and value.get("state") in _LAST_ROUTE_STATES:
+        return _validate_last_route_publication(plane,sid,hold,value)
     live=isinstance(value,dict) and value.get("state") in ("SQL_PREPARED_LIVE","JOURNAL_CONFIRMED_LIVE")
     fields={"version","state","activation","publication_id","hold_digest","review","native_proof","consent","digest"}
     fields|=({"native_intent","native_commit","predecessor_workers","history_archive","lane_receipts"}
@@ -4718,6 +4720,326 @@ def _rollback_publication_preparation(plane,sid,hold):
     return value
 
 
+_LAST_ROUTE_STATES=("LAST_ROUTE_DRAINING","LAST_ROUTE_COLD_RETIRED","SQL_COMMITTED_LAST_ROUTE")
+
+
+def _last_route_lease_identity(lease):
+    prior={k:v for k,v in lease.items() if k!="retirement_receipt"}
+    return _port_finalization_lease_identity({**prior,"phase":"RESERVED"})
+
+
+def _validate_last_route_publication(plane,sid,hold,value):
+    """Historical all-owner last-route selection; never executable credentials."""
+    import drlink_mcp_tls as tls
+    fields={"version","state","activation","publication_id","hold_digest","review","native_proof",
+        "consent","consents","frontend","cold_frontend","history_archive","retired_leases","digest"}
+    if (set(value)!=fields or type(value["version"]) is not int or value["version"]!=2
+            or value["state"] not in _LAST_ROUTE_STATES or value["activation"]!="NOT_ACTIVE"
+            or value["publication_id"]!=sid or hold is None or hold["state"]!="RESERVED"
+            or value["hold_digest"]!=hold["digest"]
+            or value["digest"]!=_web_ingress_digest({k:v for k,v in value.items() if k!="digest"})):
+        raise ValueError("invalid last-route rollback publication")
+    review=value["review"]
+    if (review["mode"]!="LIVE_LAST_ROUTE" or review["publication_id"]!=sid or review["hold_digest"]!=hold["digest"]
+            or len(review["cohort"])!=1 or review["successor_bindings"]
+            or any(l["action"]!="RETIRE" for l in review["lanes"].values())
+            or value["consent"]!=assert_rollback_publication_consents(review,value["consents"])):
+        raise ValueError("last-route rollback consent changed")
+    record=_port_rollback_generation(plane,sid,hold)
+    effect=_rollback_effect(plane,sid,hold)
+    adoption=_rollback_adoption(plane,sid,hold,effect)
+    if (record is None or effect is None or adoption is None or adoption["receipt"] is None
+            or review["effect_digest"]!=effect["digest"] or review["stage_digest"]!=record["stage"]["digest"]
+            or review["child_identity"]!=adoption["lease"]["child_identity"]
+            or review["native_identity"]!=adoption["lease"]["native_identity"]
+            or any(review["successor_publication"].get(k)!=v for k,v in record["stage"]["candidate"]["publication"].items())):
+        raise ValueError("last-route rollback adopted identity changed")
+    _validate_rollback_adopted_native_proof(value["native_proof"],record,effect,adoption,public_key=None,fresh=False)
+    front=value["frontend"];web=front["web"]
+    if (set(front)!={"sha256","web","controls","anchors","resources","workers"}
+            or not re.fullmatch(r"[0-9a-f]{64}",front["sha256"])
+            or tls._web_frontend_review_digest(web) is None or web["plan_digest"]!=review["prior_plan"]["digest"]
+            or web["server_epoch"]!=review["prior_plan"]["server_epoch"]
+            or {r["publication_id"] for r in web["routes"]}!=set(review["prior_bindings"])
+            or len(web["routes"])!=1 or web["routes"][0]["publication_id"]!=sid
+            or {r["lease_id"] for r in front["controls"]}!=set(review["cohort"])):
+        raise ValueError("last-route rollback native frontend changed")
+    controls=front["controls"]
+    tls._relay_frontend_review_digest(controls)
+    if front["anchors"] is not None:
+        tls._relay_anchor_digest(controls,front["anchors"])
+    validate_web_relay_control_routes(controls,public_host=controls[0]["control_host"],
+        frontend_port=controls[0]["control_port"],serving_anchors=front["anchors"])
+    binding=review["prior_bindings"][sid];route=web["routes"][0]
+    lid=route["lease_id"]
+    if (lid not in review["cohort"] or route["relay_port"]!=binding["port"]
+            or any(route[k]!=binding[k] for k in ("owner_id","generation","proxy_name","selector_digest"))
+            or controls[0]["lease_id"]!=lid or controls[0]["owner_id"]!=review["cohort"][lid]["owner_id"]
+            or controls[0]["scope_digest"]!=review["cohort"][lid]["scope_digest"]
+            or controls[0]["server_epoch"]!=web["server_epoch"]):
+        raise ValueError("last-route rollback route/control binding changed")
+    resources=front["resources"]
+    if (not isinstance(resources,list) or not 1<=len(resources)<=16
+            or resources!=sorted(set(resources))
+            or any(not re.fullmatch(r"[0-9a-f]{64}",d) for d in resources)):
+        raise ValueError("last-route rollback resource inventory changed")
+    workers=_rollback_recovery_workers(front["workers"])
+    if value["native_proof"]["boot_id"] not in workers:
+        raise ValueError("last-route rollback worker inventory changed")
+    if value["state"]=="LAST_ROUTE_DRAINING":
+        if value["cold_frontend"] is not None:
+            raise ValueError("last-route rollback cold proof premature")
+    else:
+        cold=_validate_rollback_cold_frontend_receipt(value["cold_frontend"])
+        if {tuple(w) for w in cold["workers"]}&{tuple(w) for w in workers.get(cold["boot_id"],[])}:
+            raise ValueError("last-route rollback reused old worker")
+    archive=value["history_archive"]
+    if value["state"]!="SQL_COMMITTED_LAST_ROUTE":
+        if archive or value["retired_leases"]:
+            raise ValueError("last-route rollback commit evidence premature")
+    else:
+        if hold["request"]["intent"]["phase"]=="LEGACY_FENCED":
+            prefixes=(_PORT_WEB_MIGRATION_PREFIX,_PORT_WEB_CUTOVER_PREFIX,_PORT_WEB_RETIRE_PREFIX,_PORT_WEB_EXECUTION_PREFIX)
+            if (set(archive)!=set(prefixes)
+                    or {k:_web_ingress_digest(v) for k,v in archive.items()}!=review["historical_records"]
+                    or any(_read_port_web_operation(plane,k,sid) is not None for k in prefixes)
+                    or {"preparation_digest":archive[_PORT_WEB_MIGRATION_PREFIX]["digest"],
+                        "cutover_digest":archive[_PORT_WEB_CUTOVER_PREFIX]["digest"],
+                        "execution_digest":_web_ingress_digest(archive[_PORT_WEB_EXECUTION_PREFIX])}
+                        !=hold["request"]["review"]["history"]):
+                raise ValueError("last-route rollback historical archive changed")
+        else:
+            prior=_port_finalization_records(plane).get(sid)
+            if (archive or prior is None or prior["state"]!="RELEASED"
+                    or prior["digest"]!=hold["request"]["intent"]["release_digest"]
+                    or review["historical_records"]!={_PORT_FINALIZATION_HOLD_PREFIX:prior["digest"]}):
+                raise ValueError("last-route rollback RELEASED history changed")
+        retired=value["retired_leases"]
+        if set(retired)!=set(review["cohort"]):
+            raise ValueError("last-route rollback retired cohort changed")
+        for lid,lease in retired.items():
+            _assert_last_route_retired_lease(review,lid,lease,require_receipt=True)
+    return value
+
+
+def _assert_last_route_retired_lease(review,lid,lease,*,require_receipt=False):
+    if (lease["lease_id"]!=lid or lease["phase"]!="RETIRING"
+            or _last_route_lease_identity(lease)!=review["cohort"][lid]):
+        raise ValueError("last-route rollback retained lease changed")
+    if require_receipt:
+        receipt=lease.get("retirement_receipt")
+        if (not isinstance(receipt,dict) or set(receipt)!={"claim_id","scope_digest","material_digest","direct_digest","retired_at"}
+                or receipt["claim_id"]!=lease["runtime_claim"]["claim_id"]
+                or receipt["scope_digest"]!=lease["scope"]["digest"]
+                or receipt["material_digest"]!=_web_ingress_digest(lease["material_receipt"])
+                or receipt["direct_digest"]!=_web_ingress_digest(lease.get("direct_ingress",{}))
+                or type(receipt["retired_at"]) is not int or receipt["retired_at"]<lease["runtime_claim"]["claimed_at"]):
+            raise ValueError("last-route rollback local retirement receipt missing")
+
+
+def _last_route_frontend_inventory(journal):
+    import drlink_mcp_tls as tls
+    if (journal is None or journal["schema_version"]!=3
+            or any("rollback_publication_transition" in p for p in tls._retained_web_snapshots(journal))
+            or "rollback_publication_transition" in journal):
+        raise ValueError("last-route rollback requires exact native Web journal")
+    return [journal["resource_record"],*(p["resource_record"] for p in tls._retained_web_snapshots(journal))]
+
+
+def _write_last_route_selection(plane,hold,cfg,state,review,consents,proof,journal,workers):
+    """Fence exact single serving cohort and preserve selection before retirement."""
+    import drlink_mcp_tls as tls
+    from copy import deepcopy
+    if not plane.conn.in_transaction or review["mode"]!="LIVE_LAST_ROUTE":
+        raise ValueError("last-route rollback requires owned selected transaction")
+    sid=review["publication_id"]
+    if (_port_rollback_holds(plane).get(sid)!=hold
+            or _rollback_publication_preparation(plane,sid,hold) is not None
+            or _review_rollback_publication_locked(plane,hold,cfg,state)!=review
+            or journal["resource_phase"]!="ACTIVE" or journal["current_web_review"]["plan_digest"]!=review["prior_plan"]["digest"]):
+        raise ValueError("last-route rollback selected predecessor changed")
+    records,_=_web_relay_leases_locked(plane)
+    assert_rollback_publication_cohort(plane,review,records)
+    consent=assert_rollback_publication_consents(review,consents)
+    record=_port_rollback_generation(plane,sid,hold);effect=_rollback_effect(plane,sid,hold)
+    adoption=_rollback_adoption(plane,sid,hold,effect)
+    _validate_rollback_adopted_native_proof(proof,record,effect,adoption,
+        public_key=state["clients"][hold["request"]["intent"]["owner_id"]]["mgmt_pubkey"])
+    snapshots=_last_route_frontend_inventory(journal)
+    if (journal["current_reviews"]!=[l["material_receipt"]["control_review"] for l in records.values()]
+            or not workers or journal["resource_record"]["boot_id"]!=proof["boot_id"]):
+        raise ValueError("last-route rollback current native owner changed")
+    historical={}
+    for receipt in tls._web_worker_receipts(journal):
+        historical.setdefault(receipt["boot_id"],set()).update(tuple(w) for w in receipt["workers"])
+    historical.setdefault(proof["boot_id"],set()).update(tuple(w) for w in workers)
+    front={"sha256":journal["candidate_sha256"],"web":deepcopy(journal["current_web_review"]),
+        "controls":deepcopy(journal["current_reviews"]),"anchors":deepcopy(journal.get("current_serving_anchors")),
+        "resources":sorted(p["digest"] for p in snapshots),
+        "workers":{b:[list(w) for w in sorted(items)] for b,items in historical.items()}}
+    value={"version":2,"state":"LAST_ROUTE_DRAINING","activation":"NOT_ACTIVE","publication_id":sid,
+        "hold_digest":hold["digest"],"review":deepcopy(review),"native_proof":deepcopy(proof),
+        "consent":consent,"consents":deepcopy(consents),"frontend":front,"cold_frontend":None,
+        "history_archive":{},"retired_leases":{}}
+    value["digest"]=_web_ingress_digest(value)
+    _validate_last_route_publication(plane,sid,hold,value)
+    for lease in records.values():
+        _web_relay_store_lease(plane,{**lease,"phase":"RETIRING"})
+    _store_live_rollback_publication(plane,sid,value)
+    if _rollback_publication_preparation(plane,sid,hold)!=value:
+        raise ValueError("last-route rollback selection readback changed")
+    _web_relay_leases_locked(plane)
+    return value
+
+
+def pending_last_route_publication(plane):
+    """At most one existing hold owns an unfinished last-route retirement."""
+    matches=[]
+    for sid,hold in _port_rollback_holds(plane).items():
+        value=_rollback_publication_preparation(plane,sid,hold)
+        if value is not None and value["state"] in _LAST_ROUTE_STATES[:2]:
+            matches.append((hold,value))
+    if len(matches)>1:
+        raise ValueError("ambiguous last-route rollback selection")
+    return matches[0] if matches else None
+
+
+def assert_last_route_active_journal(value,journal):
+    front=value["frontend"]
+    snapshots=_last_route_frontend_inventory(journal)
+    if (journal["resource_phase"]!="ACTIVE" or journal["candidate_sha256"]!=front["sha256"]
+            or journal["current_web_review"]!=front["web"] or journal["current_reviews"]!=front["controls"]
+            or journal.get("current_serving_anchors")!=front["anchors"]
+            or sorted(p["digest"] for p in snapshots)!=front["resources"]):
+        raise ValueError("last-route rollback selected active journal changed")
+    return snapshots
+
+
+def _assert_last_route_retirement_journal(value,journal):
+    front=value["frontend"]
+    snapshots=_last_route_frontend_inventory(journal)
+    if (journal["resource_phase"]!="RETIRING" or journal["current_reviews"]
+            or journal["current_web_review"] is not None
+            or journal["previous_sha256"]!=front["sha256"]
+            or journal["previous_web_review"]!=front["web"]
+            or journal["previous_reviews"]!=front["controls"]
+            or journal.get("previous_serving_anchors")!=front["anchors"]
+            or sorted(p["digest"] for p in snapshots)!=front["resources"]):
+        raise ValueError("last-route rollback retirement journal changed")
+    return snapshots
+
+
+def _write_last_route_cold_retirement(plane,hold,value,journal,identity):
+    if not plane.conn.in_transaction or _rollback_publication_preparation(plane,value["publication_id"],hold)!=value:
+        raise ValueError("last-route rollback retirement ownership changed")
+    _assert_last_route_retirement_journal(value,journal)
+    _validate_rollback_cold_frontend_receipt(identity)
+    if identity["frontend_sha256"]!=journal["candidate_sha256"]:
+        raise ValueError("last-route rollback cold frontend digest changed")
+    records,_=_web_relay_leases_locked(plane)
+    if set(records)!=set(value["review"]["cohort"]):
+        raise ValueError("last-route rollback retirement cohort missing")
+    if value["state"]=="LAST_ROUTE_COLD_RETIRED":
+        return value
+    retired={**value,"state":"LAST_ROUTE_COLD_RETIRED","cold_frontend":identity}
+    retired["digest"]=_web_ingress_digest({k:v for k,v in retired.items() if k!="digest"})
+    _validate_last_route_publication(plane,value["publication_id"],hold,retired)
+    _store_live_rollback_publication(plane,value["publication_id"],retired,previous=value)
+    return retired
+
+
+def record_last_route_cold_retirement(plane,allocator,generation):
+    """Called only after actual clean native proof and path retirement, before journal deletion."""
+    import drlink_mcp_tls as tls
+    from drlink_frpc_supervisor import process_start
+    tls._installed_control_transaction_owner(generation.base,generation.reload_exact,generation.verify_exact)
+    if generation.base!=Path("/") or Path(plane.root or "/").resolve()!=Path("/") or plane.conn.in_transaction:
+        raise ValueError("last-route rollback requires installed retirement owner")
+    with allocator.registry_lock():
+        selected=pending_last_route_publication(plane)
+        if selected is None:
+            return None
+        hold,value=selected
+        journal=tls._read_private_relay_frontend_journal(generation.base)
+        snapshots=_assert_last_route_retirement_journal(value,journal)
+        def observe():
+            identity=_port_cold_frontend_identity(generation,journal["candidate"])
+            if (generation.render_candidate([])[0]!=journal["candidate"]
+                    or any(process_start(pid)==start for pid,start in value["frontend"]["workers"].get(identity["boot_id"],[]))
+                    or not all(tls._web_resource_paths_absent(p) for p in snapshots)
+                    or tls._read_web_resource_inventory(generation.base)
+                    or tls._read_private_relay_frontend_journal(generation.base)!=journal):
+                raise ValueError("last-route rollback cold resource absence unavailable")
+            return identity
+        identity=observe()
+        def writer():
+            if observe()!=identity:
+                raise ValueError("last-route rollback cold proof changed")
+            result=_write_last_route_cold_retirement(plane,hold,value,journal,identity)
+            if observe()!=identity or _rollback_publication_preparation(plane,value["publication_id"],hold)!=result:
+                raise ValueError("last-route rollback cold proof readback changed")
+            return result
+        return plane.operate("confirm last Web route retirement","Preserve independent cold proof",writer)
+
+
+def _write_last_route_publication(plane,hold,value,cfg,state):
+    """Only a disabled same-ID Port commit; no historical Grant replay or admission."""
+    from copy import deepcopy
+    sid=value["publication_id"];review=value["review"]
+    if (not plane.conn.in_transaction or value["state"]!="LAST_ROUTE_COLD_RETIRED"
+            or _port_rollback_holds(plane).get(sid)!=hold
+            or _rollback_publication_preparation(plane,sid,hold)!=value
+            or _web_ingress_digest(cfg)!=hold["request"]["review"]["config_digest"]
+            or plan_pending_web_ingress(plane)!=review["prior_plan"]):
+        raise ValueError("last-route rollback cold selection or plan changed")
+    record=_port_rollback_generation(plane,sid,hold);effect=_rollback_effect(plane,sid,hold)
+    adoption=_rollback_adoption(plane,sid,hold,effect)
+    client=state["clients"][hold["request"]["intent"]["owner_id"]]
+    if (_rollback_effect_registry_views(hold,effect,state)[2]!="CANDIDATE"
+            or _relay_management_identity(client)!=hold["request"]["review"]["enrollment_binding"]):
+        raise ValueError("last-route rollback registry or enrollment changed")
+    _validate_rollback_adopted_native_proof(value["native_proof"],record,effect,adoption,
+        public_key=client["mgmt_pubkey"],fresh=False)
+    records,_=_web_relay_leases_locked(plane)
+    if set(records)!=set(review["cohort"]):
+        raise ValueError("last-route rollback private cohort missing")
+    for lid,lease in records.items():
+        _assert_last_route_retired_lease(review,lid,lease,require_receipt=True)
+    pub=plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone()
+    meta=plane.conn.execute("SELECT * FROM remote_service_meta WHERE service_id=?",(sid,)).fetchone()
+    claim=plane.conn.execute("SELECT * FROM port_reservations WHERE public_port=?",(hold["claim"]["public_port"],)).fetchone()
+    if (pub is None or meta is None or claim is None or dict(claim)!=hold["claim"]
+            or _web_ingress_digest(dict(pub))!=review["prior_publication_digest"]
+            or _web_ingress_digest(dict(meta))!=review["prior_metadata_digest"]):
+        raise ValueError("last-route rollback canonical predecessor changed")
+    archive={}
+    if hold["request"]["intent"]["phase"]=="LEGACY_FENCED":
+        for prefix in (_PORT_WEB_MIGRATION_PREFIX,_PORT_WEB_CUTOVER_PREFIX,_PORT_WEB_RETIRE_PREFIX,_PORT_WEB_EXECUTION_PREFIX):
+            old=_read_port_web_operation(plane,prefix,sid)
+            if old is None or _web_ingress_digest(old)!=review["historical_records"].get(prefix):
+                raise ValueError("last-route rollback fenced history changed")
+            archive[prefix]=old
+            if plane.conn.execute("DELETE FROM system_meta WHERE key=?",(prefix+sid,)).rowcount!=1:
+                raise ValueError("last-route rollback archive CAS changed")
+    desired=review["successor_publication"];metadata=review["successor_metadata"]
+    if plane.conn.execute("UPDATE published_services SET service_type=?,publication_mode='port',public_port=?,"
+            "public_hostname=NULL,publication_intent_json=NULL,enabled=0,row_version=? WHERE id=? AND client_id=? "
+            "AND name=? AND row_version=? AND released=0",
+            (desired["service_type"],desired["public_port"],desired["row_version"],sid,desired["client_id"],
+             desired["name"],desired["row_version"]-1)).rowcount!=1:
+        raise ValueError("last-route rollback publication CAS changed")
+    if plane.conn.execute("UPDATE remote_service_meta SET status=?,pending_allocation=?,runtime_verified=?,reason=? "
+            "WHERE service_id=? AND delete_pending=0",(metadata["status"],metadata["pending_allocation"],
+             metadata["runtime_verified"],metadata["reason"],sid)).rowcount!=1:
+        raise ValueError("last-route rollback metadata CAS changed")
+    committed={**value,"state":"SQL_COMMITTED_LAST_ROUTE","history_archive":archive,"retired_leases":deepcopy(records)}
+    committed["digest"]=_web_ingress_digest({k:v for k,v in committed.items() if k!="digest"})
+    _store_live_rollback_publication(plane,sid,committed,previous=value)
+    _assert_live_rollback_publication_sqlite(plane,hold,committed,records,predict_revision=True)
+    return {"entity":{"type":"published-service","id":sid},"state":committed["state"],
+        "activation":"NOT_ACTIVE","preparation":committed}
+
+
 def _validate_rollback_released_lanes(value):
     """Historical exact private lease teardown, not a reusable grant."""
     released=value["released_lanes"]
@@ -4773,7 +5095,7 @@ def _assert_committed_cold_publication_sqlite(plane,hold,prepared,epoch):
     claim=plane.conn.execute("SELECT * FROM port_reservations WHERE public_port=?",
         (hold["claim"]["public_port"],)).fetchone()
     recovery=_rollback_publication_recovery(plane,sid,hold)
-    if (prepared.get("state")!="SQL_COMMITTED_COLD" and (
+    if (prepared.get("state") not in ("SQL_COMMITTED_COLD","SQL_COMMITTED_LAST_ROUTE") and (
                 prepared.get("state") not in ("SQL_PREPARED_LIVE","JOURNAL_CONFIRMED_LIVE")
                 or recovery is None or recovery["state"]!="COLD_RETIRED"
                 or recovery["sql_preparation_digest"]!=prepared["digest"])
@@ -9295,6 +9617,14 @@ def _web_relay_leases_locked(plane):
             if recovery is not None:
                 recoveries[sid]=recovery
             publication=_rollback_publication_preparation(plane,sid,hold)
+            if publication is not None and publication["state"] in _LAST_ROUTE_STATES:
+                cohort=publication["review"]["cohort"]
+                if publication["state"]!="SQL_COMMITTED_LAST_ROUTE" and set(records)!=set(cohort):
+                    raise ValueError("last-route rollback retirement cohort incomplete")
+                for lid in set(records)&set(cohort):
+                    _assert_last_route_retired_lease(publication["review"],lid,records[lid])
+                    if publication["state"]=="SQL_COMMITTED_LAST_ROUTE" and records[lid]!=publication["retired_leases"][lid]:
+                        raise ValueError("last-route rollback archived lease changed")
             if publication is not None and publication["state"] in ("SQL_PREPARED_LIVE","JOURNAL_CONFIRMED_LIVE"):
                 retained[sid]=publication
         for lid,authority in authorities.items():
@@ -9637,6 +9967,8 @@ def _allocate_web_relay_lease(plane,auth,plan,*,private_ports,lease_seconds,shar
             if os.path.lexists(_issuance_receipt_path(plane.root)):
                 raise ValueError('TLS issuance owns temporary frontend; relay admission unavailable')
             records,used=_web_relay_leases_locked(plane)
+            if pending_last_route_publication(plane) is not None:
+                raise ValueError("last-route rollback retirement owns private cohort")
             owned=_web_relay_owner_records(records,auth.machine_id)
             if predecessor_lease is None and owned:
                 raise ValueError('owner already holds relay lease; retire it before reprovisioning')
@@ -11261,6 +11593,9 @@ def release_retired_web_relay_lease(plane,allocator,lease,*,supervisor_absence):
             for sid,hold in _port_rollback_holds(plane).items():
                 recovery=_rollback_publication_recovery(plane,sid,hold)
                 publication=_rollback_publication_preparation(plane,sid,hold)
+                if (publication is not None and publication["state"] in _LAST_ROUTE_STATES[:2]
+                        and current["lease_id"] in publication["review"]["cohort"]):
+                    raise ValueError("last-route rollback must commit disabled successor before lease release")
                 if (recovery is not None and current["lease_id"] in recovery["native_intent"]["review"]["cohort"]
                         and recovery["state"]!="COLD_RETIRED"
                         or publication is not None and publication["state"]=="SQL_PREPARED_LIVE"

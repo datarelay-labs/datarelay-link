@@ -1565,6 +1565,8 @@ class PrivateWebRelaySupervisor:
                     if publication is not None:
                         names.update(r["material_receipt"]["control_review"]["control_tls_name"]
                                      for r in publication.get("released_lanes",{}).values())
+                        names.update(r["material_receipt"]["control_review"]["control_tls_name"]
+                                     for r in publication.get("retired_leases",{}).values())
                 return names
 
     def transition_shared_control_frontend(self,*,expected_sha256,previous_reviews,
@@ -4051,6 +4053,155 @@ class SharedRelayFrontendOwner:
         """Internal retained-lane native transaction, no permanent Port admission."""
         return self._apply_staged_web_successor(promotion=False,rollback_publication=True)
 
+    def apply_selected_last_route_rollback(self,review_digest):
+        """Explicit selected LIVE_LAST_ROUTE owner; never enable the Port.
+
+        Persist exact consent/worker scope before fencing. Reuse the ordinary
+        native retirement path, then perform a distinct disabled-row commit.
+        A lost reply can resume only the same durable selection; no new grant.
+        """
+        import frp_frontend as frontend
+        import drlink_mcp_tls as tls
+        from frp_control_locks import acquire_lifecycle_lock
+        from frp_server_config import load_config
+        from drlink_frpc_supervisor import process_start
+        from copy import deepcopy
+        supervisor=self.supervisor;plane=supervisor._plane;allocator=supervisor._allocator
+        with supervisor._lock:
+            supervisor._installed_qualification_owner(self)
+            if supervisor._qualification_http_port!=80 or plane.conn.in_transaction:
+                raise ValueError("last-route rollback requires installed public owner")
+            selected=frontend.pending_last_route_publication(plane)
+            if selected is None:
+                # An exact committed readback is historical, not a second write.
+                for sid,hold in frontend._port_rollback_holds(plane).items():
+                    old=frontend._rollback_publication_preparation(plane,sid,hold)
+                    if old is not None and old["state"]=="SQL_COMMITTED_LAST_ROUTE":
+                        if old["review"]["digest"]!=review_digest:
+                            raise ValueError("last-route rollback committed selection changed")
+                        return {"state":old["state"],"activation":"NOT_ACTIVE","preparation_digest":old["digest"]}
+                review=self._current_rollback_publication_consent_review()
+                retained=getattr(self,"_rollback_publication_consents",None)
+                if (review is None or review["mode"]!="LIVE_LAST_ROUTE" or review["digest"]!=review_digest
+                        or retained is None or retained["selection"]["review_digest"]!=review_digest):
+                    raise ValueError("last-route rollback exact selection unavailable")
+                consents=deepcopy(retained["consents"])
+                frontend.assert_rollback_publication_consents(review,consents)
+                stage=self._web_stage;scheduler=supervisor._ingress
+                if (self.blocked or stage is None or scheduler is None or scheduler.direct
+                        or scheduler.peer is not stage["peer"] or not scheduler.current()
+                        or self._web_successor is not None or self._web_predecessor is not None
+                        or getattr(self,"_retained_web_stages",[]) or supervisor._draining_ingress is not None):
+                    raise ValueError("last-route rollback settled serving owner unavailable")
+                self.recheck_web_ingress()
+                with acquire_lifecycle_lock(self.generation.base,timeout=30),allocator.remote_service_transaction():
+                    cfg_path=self.generation.base/"etc/drlink/config.json";cfg=load_config(cfg_path)
+                    state=allocator.load_registry()
+                    journal=tls._read_private_relay_frontend_journal(self.generation.base)
+                    receipt=self.generation.verified_generation
+                    hold=frontend._port_rollback_holds(plane).get(review["publication_id"])
+                    if hold is None or journal is None or receipt is None:
+                        raise ValueError("last-route rollback native selection unavailable")
+                    expected=tls._expected_relay_generation(journal["candidate"],self.reviews,journal["current_web_review"])
+                    workers=frozenset(self.generation._admission_workers())
+                    def current():
+                        return (frontend._managed_relay_selected(plane,cfg)
+                            and not self.blocked and self._web_stage is stage and supervisor._ingress is scheduler
+                            and scheduler.current() and self.generation.verified_generation==receipt
+                            and receipt==(journal["candidate_sha256"],workers)
+                            and frozenset(self.generation._admission_workers())==workers
+                            and self.generation._source_boundary_current(workers,expected)
+                            and self.generation.path.read_bytes()==journal["candidate"]
+                            and tls._read_private_relay_frontend_journal(self.generation.base)==journal
+                            and tls._read_web_resource_inventory(self.generation.base)==tls._web_active_resource_inventory(journal)
+                            and journal["resource_record"]["digest"]==stage["resources"].record_digest
+                            and load_config(cfg_path)==cfg and allocator.load_registry()==state)
+                    if not current():
+                        raise ValueError("last-route rollback native selection changed")
+                    proof=frontend.observe_rollback_publication_child(plane,review)
+                    def writer():
+                        if not current():
+                            raise ValueError("last-route rollback native selection changed before fence")
+                        records,_=frontend._web_relay_leases_locked(plane)
+                        if records!={lid:l["lease"] for lid,l in supervisor._lanes.items()}:
+                            raise ValueError("last-route rollback local cohort changed")
+                        result=frontend._write_last_route_selection(plane,hold,cfg,state,review,consents,proof,journal,workers)
+                        # The SQLite fence may invalidate scheduler authority;
+                        # independently compare the native identity, not a
+                        # now-retired serving check, before commit.
+                        if (self.generation.verified_generation!=receipt
+                                or frozenset(self.generation._admission_workers())!=workers
+                                or self.generation.path.read_bytes()!=journal["candidate"]
+                                or tls._read_private_relay_frontend_journal(self.generation.base)!=journal
+                                or load_config(cfg_path)!=cfg or allocator.load_registry()!=state):
+                            raise ValueError("last-route rollback native identity changed during fence")
+                        return result
+                    value=plane.operate("select last Web route rollback","Fence selected exact cohort before native retirement",writer)
+                    records,_=frontend._web_relay_leases_locked(plane)
+                    for lid,lease in records.items():
+                        supervisor._lanes[lid]["lease"]=lease
+                selected=(hold,value)
+            hold,value=selected
+            if value["review"]["digest"]!=review_digest:
+                raise ValueError("last-route rollback retained selection changed")
+            if self._web_stage is not None:
+                result=self.retire_web_generation()
+                if self._web_stage is not None:
+                    return {"state":"LAST_ROUTE_DRAINING","activation":"NOT_ACTIVE",
+                            "preparation_digest":value["digest"]}
+            # Cold restart may already have independently retired the frontend.
+            # Never infer private child teardown from that proof alone.
+            with acquire_lifecycle_lock(self.generation.base,timeout=30),allocator.remote_service_transaction():
+                selected=frontend.pending_last_route_publication(plane)
+                if selected is None or selected[1]["review"]["digest"]!=review_digest:
+                    raise ValueError("last-route rollback retained retirement changed")
+                hold,value=selected
+                if value["state"]!="LAST_ROUTE_COLD_RETIRED":
+                    return {"state":value["state"],"activation":"NOT_ACTIVE","preparation_digest":value["digest"]}
+                cfg_path=self.generation.base/"etc/drlink/config.json";cfg=load_config(cfg_path)
+                state=allocator.load_registry()
+                registry=frontend._port_web_migration_registry(plane,cfg)
+                mirror=registry.resolve().parent.parent/"registry.json"
+                effect=frontend._rollback_effect(plane,value["publication_id"],hold)
+                raw=self.generation.render_candidate([])[0]
+                identity=frontend._port_cold_frontend_identity(self.generation,raw)
+                def current_cold():
+                    return (frontend._managed_relay_selected(plane,cfg)
+                        and not self.blocked and self._web_stage is None and supervisor._ingress is None
+                        and supervisor._draining_ingress is None and not self.reviews
+                        and tls._read_private_relay_frontend_journal(self.generation.base) is None
+                        and not tls._read_web_resource_inventory(self.generation.base)
+                        and self.generation.render_candidate([])[0]==raw
+                        and frontend._port_cold_frontend_identity(self.generation,raw)==identity
+                        and not any(process_start(pid)==start for pid,start in value["frontend"]["workers"].get(identity["boot_id"],[]))
+                        and load_config(cfg_path)==cfg and allocator.load_registry()==state
+                        and Path(allocator.registry_file).resolve()==registry.resolve()
+                        and not registry.is_symlink() and frontend._read_port_web_migration_registry(registry)==state
+                        and (mirror==registry.resolve() or not os.path.lexists(mirror)
+                            or not mirror.is_symlink() and mirror.is_file() and frontend._rollback_effect_registry_views(
+                                hold,effect,frontend._read_port_web_migration_registry(mirror))[2]=="CANDIDATE"))
+                if not current_cold():
+                    raise ValueError("last-route rollback current cold proof changed")
+                records,_=frontend._web_relay_leases_locked(plane)
+                if any("retirement_receipt" not in l or not all(frontend._web_relay_port_unoccupied(p)
+                        for p in frontend._web_relay_lease_ports(l)) for l in records.values()):
+                    return {"state":"LAST_ROUTE_PRIVATE_RETIREMENT_PENDING","activation":"NOT_ACTIVE",
+                            "preparation_digest":value["digest"]}
+                def commit():
+                    if not current_cold():
+                        raise ValueError("last-route rollback cold proof changed before commit")
+                    result=frontend._write_last_route_publication(plane,hold,value,cfg,state)
+                    if not current_cold():
+                        raise ValueError("last-route rollback cold proof changed during commit")
+                    return result
+                result=plane._mutate("commit last-route rollback","Preserve disabled Port successor and retirement history",commit)
+                prepared=result["preparation"]
+                if (frontend._rollback_publication_preparation(plane,value["publication_id"],hold)!=prepared
+                        or frontend.plan_pending_web_ingress(plane)!=prepared["review"]["successor_plan"]
+                        or not current_cold()):
+                    raise ValueError("last-route rollback commit readback changed")
+                return {"state":prepared["state"],"activation":"NOT_ACTIVE","preparation_digest":prepared["digest"]}
+
     def _apply_staged_web_successor(self,*,promotion,certificate=False,port_finalization=False,rollback_publication=False):
         import drlink_mcp_tls as tls
         from drlink_control_db import ControlPlaneError
@@ -4772,6 +4923,54 @@ class SharedRelayFrontendOwner:
             plane=supervisor._plane
             try:
                 holds=frontend._port_rollback_holds(plane)
+                if publication_commit is not None:
+                    supervisor._installed_qualification_owner(self)
+                    # Existing explicit selection path: the stage/registration
+                    # and review digests are correlation, not new credentials.
+                    selected=[(sid,h) for sid,h in holds.items()
+                        if h["request"]["intent"]["digest"]==stage_digest]
+                    if len(selected)!=1:
+                        raise ValueError("rollback publication exact retained hold unavailable")
+                    sid,hold=selected[0]
+                    record=frontend._port_rollback_generation(plane,sid,hold)
+                    if record is None or record.get("grant",{}).get("digest")!=publication_grant:
+                        raise ValueError("rollback publication selected grant changed")
+                    prepared=frontend._rollback_publication_preparation(plane,sid,hold)
+                    if prepared is not None:
+                        if prepared["review"]["digest"]!=publication_commit:
+                            raise ValueError("rollback publication retained selection changed")
+                        if prepared["state"] in frontend._LAST_ROUTE_STATES:
+                            return self.apply_selected_last_route_rollback(publication_commit)
+                        if prepared["state"] in ("SQL_PREPARED_LIVE","JOURNAL_CONFIRMED_LIVE"):
+                            # No repeat of a native or SQL effect on lost reply.
+                            return {"state":prepared["state"],"activation":"NOT_ACTIVE",
+                                "preparation_digest":prepared["digest"]}
+                    elif self._web_stage is not None:
+                        retained=getattr(self,"_rollback_publication_consents",None)
+                        if (retained is None or retained["selection"]!={"stage_digest":stage_digest,
+                                "grant_digest":publication_grant,"review_digest":publication_commit}):
+                            raise ValueError("rollback publication exact native selection unavailable")
+                        staged=getattr(self,"_web_successor",None)
+                        if staged is not None:
+                            review=staged.get("rollback_publication_review")
+                            if (review is None or review["digest"]!=publication_commit
+                                    or staged["rollback_publication_consents"]!=retained["consents"]):
+                                raise ValueError("rollback publication detached owner changed")
+                        else:
+                            review=self._current_rollback_publication_consent_review()
+                        if review is None or review["digest"]!=publication_commit:
+                            raise ValueError("rollback publication exact review changed")
+                        frontend.assert_rollback_publication_consents(review,retained["consents"])
+                        if review["mode"]=="LIVE_LAST_ROUTE":
+                            if staged is not None:
+                                raise ValueError("last-route rollback cannot reuse detached successor")
+                            return self.apply_selected_last_route_rollback(publication_commit)
+                        if review["mode"]!="LIVE":
+                            raise ValueError("rollback publication selected mode changed")
+                        if staged is None:
+                            self.stage_rollback_publication_successor()
+                        result=self.apply_staged_rollback_publication_successor()
+                        return {**result,"state":"JOURNAL_CONFIRMED_LIVE","activation":"NOT_ACTIVE"}
                 if holds and dispatch_digest is None:
                     sid,hold=next(iter(holds.items()))
                     prepared=frontend._rollback_publication_preparation(plane,sid,hold)

@@ -2782,6 +2782,55 @@ class HsiServiceHostnames(unittest.TestCase):
                 finally:
                     plane._rollback_open_transaction()
 
+    def test_explicit_rollback_dispatch_selects_only_exact_retained_owner(self):
+        """Exercise the existing installed dispatch seam; no host mutation."""
+        import importlib.util
+        import threading
+        from types import SimpleNamespace
+        f=frp_frontend
+        spec=importlib.util.spec_from_file_location("reverse_dispatch_access",ROOT/"server/frp-access-plugin.py")
+        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        native=object.__new__(module.SharedRelayFrontendOwner)
+        native.supervisor=SimpleNamespace(_lock=threading.RLock(),_plane=self.plane,
+            _qualification_http_port=80,_installed_qualification_owner=mock.Mock())
+        native.generation=SimpleNamespace(base=Path("/"))
+        native._web_stage={"fixture":True};native._web_successor=None
+        stage,grant,review_digest="a"*64,"b"*64,"c"*64
+        hold={"request":{"intent":{"digest":stage}}}
+        review={"mode":"LIVE","digest":review_digest}
+        selection={"stage_digest":stage,"grant_digest":grant,"review_digest":review_digest}
+        native._rollback_publication_consents={"selection":selection,"consents":{"fixture":True}}
+        native._current_rollback_publication_consent_review=mock.Mock(return_value=review)
+        native.stage_rollback_publication_successor=mock.Mock()
+        native.apply_staged_rollback_publication_successor=mock.Mock(return_value={"routes":1})
+        native.apply_selected_last_route_rollback=mock.Mock(return_value={"state":"LAST_ROUTE_DRAINING"})
+        def dispatch(**kwargs):
+            return native.reconcile_port_rollback_readiness(**{
+                "stage_digest":stage,"publication_grant":grant,"publication_commit":review_digest,**kwargs})
+        with mock.patch.object(f,"_port_rollback_holds",return_value={"target":hold}), \
+             mock.patch.object(f,"_port_rollback_generation",return_value={"grant":{"digest":grant}}), \
+             mock.patch.object(f,"_rollback_publication_recovery",return_value=None), \
+             mock.patch.object(f,"_rollback_publication_preparation",return_value=None) as prepared, \
+             mock.patch.object(f,"assert_rollback_publication_consents",return_value={}):
+            self.assertEqual(dispatch(publication_grant="0"*64)["state"],"ROLLBACK_DEFERRED")
+            self.assertEqual(dispatch(publication_commit="0"*64)["state"],"ROLLBACK_DEFERRED")
+            native.stage_rollback_publication_successor.assert_not_called()
+            self.assertEqual(dispatch()["state"],"JOURNAL_CONFIRMED_LIVE")
+            native.stage_rollback_publication_successor.assert_called_once()
+            native.apply_staged_rollback_publication_successor.assert_called_once()
+            prepared.return_value={"state":"JOURNAL_CONFIRMED_LIVE","review":review,"digest":"d"*64}
+            self.assertEqual(dispatch()["preparation_digest"],"d"*64)
+            native.apply_staged_rollback_publication_successor.assert_called_once()
+            prepared.return_value=None
+            native._current_rollback_publication_consent_review.return_value={**review,"mode":"LIVE_LAST_ROUTE"}
+            self.assertEqual(dispatch()["state"],"LAST_ROUTE_DRAINING")
+            native.apply_selected_last_route_rollback.assert_called_once_with(review_digest)
+            prepared.return_value={"state":"LAST_ROUTE_DRAINING","review":review,"digest":"e"*64}
+            self.assertEqual(native.reconcile_port_rollback_readiness()["state"],"ROLLBACK_PUBLICATION_LAST_ROUTE_DRAINING")
+            native.apply_selected_last_route_rollback.assert_called_once()
+            self.assertEqual(dispatch()["state"],"LAST_ROUTE_DRAINING")
+            self.assertEqual(native.apply_selected_last_route_rollback.call_count,2)
+
     def test_rollback_empty_lane_reaper_keeps_unrelated_scheduler(self):
         """Execute actual supervisor selection/teardown seam with native observations mocked."""
         import importlib.util
@@ -3464,6 +3513,98 @@ class HsiServiceHostnames(unittest.TestCase):
                                 with self.assertRaisesRegex(ValueError,"invalid Port finalization request"):
                                     f.authenticated_port_finalization(self.plane,verifier,headers,raw,
                                         authorize=True,observe=lambda *_:(serving,review))
+                                def exercise_last_route():
+                                    # Actual signed last-route selection and SQLite
+                                    # transaction, with native frontend/worker proof
+                                    # supplied by the existing isolated fixture.
+                                    tls=drlink_mcp_tls
+                                    controls=[serving["material_receipt"]["control_review"]]
+                                    route=next(r for r in review["prior_plan"]["routes"] if r["id"]==sid)
+                                    binding=review["prior_bindings"][sid]
+                                    web={"schema_version":1,"plan_digest":review["prior_plan"]["digest"],
+                                        "server_epoch":ri["server_epoch"],"http_port":80,"ipv6":False,"public_http":True,
+                                        "socket_generation":"4"*32,
+                                        "routes":[{"publication_id":sid,"lease_id":lid,"relay_port":binding["port"],
+                                            **{k:route.get(k) for k in ("hostname","owner_id","proxy_name","generation",
+                                                "selector_digest","public_scheme","application","tls_mode","certificate",
+                                                "origin_tls_name","origin_trust_sha256")}}]}
+                                    # Use real journal projection inputs but no live
+                                    # reload or host process observation.
+                                    resource={"digest":"6"*64,"boot_id":native_proof["boot_id"]}
+                                    active={"schema_version":3,"resource_phase":"ACTIVE","candidate_sha256":"7"*64,
+                                        "candidate":b"active","current_reviews":controls,"current_web_review":web,
+                                        "resource_record":resource}
+                                    clean={"schema_version":3,"resource_phase":"RETIRING","candidate_sha256":"8"*64,
+                                        "previous_sha256":active["candidate_sha256"],"previous":b"active",
+                                        "candidate":b"clean","previous_reviews":controls,"previous_web_review":web,
+                                        "current_reviews":[],"current_web_review":None,"resource_record":resource}
+                                    cold={"frontend_sha256":clean["candidate_sha256"],"boot_id":native_proof["boot_id"],
+                                        "invocation":"f"*32,"master_pid":125,"master_start":"44","workers":[[126,"45"]]}
+                                    self.plane.conn.execute("BEGIN IMMEDIATE")
+                                    try:
+                                        from frp_server_config import load_config
+                                        cfg=load_config(Path(self.tmp)/"etc/drlink/config.json")
+                                        state=real.load_registry()
+                                        def choose():
+                                            return f._write_last_route_selection(self.plane,hold,cfg,state,review,
+                                                {lid:receipt},native_proof,active,[(124,"43")])
+                                        with self.assertRaisesRegex(ValueError,"every serving owner"):
+                                            f._write_last_route_selection(self.plane,hold,cfg,state,review,
+                                                {},native_proof,active,[(124,"43")])
+                                        selected=choose()
+                                        self.assertEqual(selected["state"],"LAST_ROUTE_DRAINING")
+                                        self.assertEqual(f.pending_last_route_publication(self.plane),(hold,selected))
+                                        self.assertEqual(f._web_relay_leases_locked(self.plane)[0][lid]["phase"],"RETIRING")
+                                        with self.assertRaisesRegex(ValueError,"dedicated serving recovery"):
+                                            f._assert_port_rollback_hold_sqlite(self.plane,hold)
+                                        with self.assertRaisesRegex(ValueError,"cold selection"):
+                                            f._write_last_route_publication(self.plane,hold,selected,cfg,state)
+                                        with self.assertRaisesRegex(ValueError,"journal changed"):
+                                            f._write_last_route_cold_retirement(self.plane,hold,selected,
+                                                {**clean,"previous_sha256":"0"*64},cold)
+                                        # Preserve original predecessor when a retry
+                                        # sees the already-clean configuration.
+                                        retry=tls._last_route_retirement_journal(selected,clean,b"clean",b"clean",{})
+                                        self.assertEqual(base64.b64decode(retry["previous"]),b"active")
+                                        self.assertEqual(retry["previous_web_review"],web)
+                                        retired=f._write_last_route_cold_retirement(self.plane,hold,selected,clean,cold)
+                                        self.assertEqual(retired["state"],"LAST_ROUTE_COLD_RETIRED")
+                                        self.assertEqual(f._write_last_route_cold_retirement(self.plane,hold,retired,clean,cold),retired)
+                                        with self.assertRaisesRegex(ValueError,"local retirement receipt missing"):
+                                            f._write_last_route_publication(self.plane,hold,retired,cfg,state)
+                                        lane=f._web_relay_leases_locked(self.plane)[0][lid]
+                                        lane={**lane,"retirement_receipt":{"claim_id":lane["runtime_claim"]["claim_id"],
+                                            "scope_digest":lane["scope"]["digest"],
+                                            "material_digest":f._web_ingress_digest(lane["material_receipt"]),
+                                            "direct_digest":f._web_ingress_digest({}),"retired_at":int(time.time())}}
+                                        f._web_relay_store_lease(self.plane,lane)
+                                        self.plane.conn.execute("SAVEPOINT last_commit_fault")
+                                        with mock.patch.object(f,"_store_live_rollback_publication",
+                                                side_effect=ValueError("injected last commit fault")):
+                                            with self.assertRaisesRegex(ValueError,"injected last commit fault"):
+                                                f._write_last_route_publication(self.plane,hold,retired,cfg,state)
+                                        self.plane.conn.execute("ROLLBACK TO last_commit_fault")
+                                        self.plane.conn.execute("RELEASE last_commit_fault")
+                                        self.assertEqual(f._rollback_publication_preparation(self.plane,sid,hold),retired)
+                                        # Historical consent is not registration
+                                        # authority; commit remains disabled even
+                                        # after the bounded adoption lease expires.
+                                        with mock.patch("time.time",return_value=lease["expires_at"]+1):
+                                            result=f._write_last_route_publication(self.plane,hold,retired,cfg,state)
+                                        committed=result["preparation"]
+                                        self.assertEqual(committed["state"],"SQL_COMMITTED_LAST_ROUTE")
+                                        self.assertEqual(committed["retired_leases"],{lid:lane})
+                                        self.assertIsNone(f.pending_last_route_publication(self.plane))
+                                        self.assertEqual(dict(self.plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone()),
+                                            review["successor_publication"])
+                                        self.assertEqual(dict(self.plane.conn.execute("SELECT * FROM port_reservations WHERE public_port=?",(port,)).fetchone()),hold["claim"])
+                                        self.assertTrue(f.port_rollback_candidate_fenced(self.plane,ri["candidate_proxy_name"]))
+                                        self.assertTrue(f.port_web_legacy_fenced(self.plane,sid))
+                                        self.plane.conn.execute("DELETE FROM system_meta WHERE key=?",(f._WEB_RELAY_LEASE_PREFIX+lid,))
+                                        self.assertTrue(f._assert_committed_cold_publication_sqlite(self.plane,hold,committed,ri["server_epoch"]))
+                                    finally:
+                                        self.plane._rollback_open_transaction()
+                                exercise_last_route()
                             else:
                                 self.assertEqual(f.assert_rollback_publication_consents(review,{})["state"],
                                     "COLD_NO_SERVING_COHORT")
