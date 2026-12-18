@@ -4949,7 +4949,7 @@ class SharedRelayFrontendOwner:
             registration_stage=None,observe_grant=None,apply_grant=None,reverse_grant=None,adopt_grant=None,
             recover_digest=None,recover_epoch=None,publication_grant=None,publication_commit=None,
             publication_recover=None,publication_epoch=None,select_restart=False,restart_registration=None,
-            observe_restart=None,retire_restart=None):
+            observe_restart=None,retire_restart=None,continue_restart=None,previous_restart_lease=None):
         """Selected native owner; reserve/abort only on exact internal dispatch.
 
         Ordinary reconciliation never reserves from a review or observation.
@@ -4967,6 +4967,10 @@ class SharedRelayFrontendOwner:
                     or not re.fullmatch(r"[0-9a-f]{64}",restart_registration))
                 or retire_restart is not None and (not select_restart or restart_registration is not None
                     or not isinstance(retire_restart,str) or not re.fullmatch(r"[0-9a-f]{64}",retire_restart))
+                or continue_restart is not None and (select_restart or observe_restart is not None or publication_recover is None
+                    or not isinstance(continue_restart,str) or not re.fullmatch(r"[0-9a-f]{64}",continue_restart))
+                or previous_restart_lease is not None and (continue_restart is None
+                    or not isinstance(previous_restart_lease,str) or not re.fullmatch(r"[0-9a-f]{64}",previous_restart_lease))
                 or observe_restart is not None and (select_restart or publication_recover is None
                     or not isinstance(observe_restart,str) or not re.fullmatch(r"[0-9a-f]{64}",observe_restart))):
             raise ValueError("Port rollback reservation, abort and staging are exclusive")
@@ -5176,6 +5180,10 @@ class SharedRelayFrontendOwner:
                     if publication_recover is not None:
                         if stage is not None:
                             raise ValueError("rollback committed recovery requires cold native owner")
+                        if continue_restart is not None:
+                            return owner.observe_committed_restart(record["intent"]["publication_id"],
+                                publication_recover,publication_epoch,continue_restart,retain_child=True,
+                                previous_lease=previous_restart_lease)
                         if observe_restart is not None:
                             return owner.observe_committed_restart(record["intent"]["publication_id"],
                                 publication_recover,publication_epoch,observe_restart)

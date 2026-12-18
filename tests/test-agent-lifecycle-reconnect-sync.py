@@ -57,7 +57,9 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
         for state in ("GENERATION_STAGED","REGISTRATION_PROOF_RETAINED","NATIVE_LAUNCH_RETAINED","NATIVE_CHILD_OBSERVED",
                 "ADOPTION_RETAINED","ADOPTED_CHILD_OBSERVED","RESTART_REVIEW_OBSERVED_NOT_ACTIVE",
                 "RESTART_REGISTRATION_PREPARED_NOT_ACTIVE","RESTART_REGISTRATION_PENDING_NOT_ACTIVE",
-                "RESTART_NATIVE_LAUNCH_RETAINED_NOT_ACTIVE","RESTART_NATIVE_CHILD_OBSERVED_NOT_ACTIVE"):
+                "RESTART_NATIVE_LAUNCH_RETAINED_NOT_ACTIVE","RESTART_NATIVE_CHILD_OBSERVED_NOT_ACTIVE",
+                "RESTART_CONTINUATION_RETAINED_NOT_ACTIVE","RESTART_CONTINUED_CHILD_OBSERVED_NOT_ACTIVE",
+                "RESTART_CONTINUATION_PENDING_NOT_ACTIVE"):
             self.assertEqual(lifecycle.rollback_generation_heartbeat_delay({"port_web_rollback_generation_state":state},30),2)
         for result in ({},{"status":"HEARTBEAT"},{"port_web_rollback_generation_state":"GENERATION_PENDING"},None):
             self.assertEqual(lifecycle.rollback_generation_heartbeat_delay(result,30),30)

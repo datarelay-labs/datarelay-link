@@ -342,6 +342,35 @@ def _reconcile_once(root: Optional[str] = None) -> dict:
                     else "GENERATION_PENDING")
                 launch_keep=None
                 logging.getLogger(__name__).warning("Port rollback restart review pending; candidate fenced")
+        continuation=(heartbeat or {}).get("port_web_rollback_restart_continuation")
+        if continuation is not None:
+            try:
+                if restart is not None or not (not root or str(root)=="/") or platform.system()!="Linux":
+                    raise ValueError("restart continuation requires exclusive installed owner")
+                from drlink_v24_runtime import _supervised_invocation
+                from drlink_frpc_supervisor import read_installed_rollback_child_observation
+                from frp_frontend import retain_agent_restart_continuation,sign_agent_restart_continuation
+                from drlink_mgmt_sync import report_agent_lifecycle_on_server
+                request=continuation["request"];lease=continuation["lease"]
+                invocation=_supervised_invocation(root)
+                observation=read_installed_rollback_child_observation(invocation) if invocation else None
+                if observation is None:
+                    raise ValueError("restart continuation child unavailable")
+                retain_agent_restart_continuation(plane,request,lease,observation,root=root,
+                    observed_epoch=heartbeat.get("server_epoch"))
+                launch_keep=lease["grant_digest"]
+                generation_status="RESTART_CONTINUATION_RETAINED_NOT_ACTIVE"
+                if observation.get("adoption_digest")==lease["digest"]:
+                    receipt=sign_agent_restart_continuation(plane,lease,observation,root=root)
+                    result=report_agent_lifecycle_on_server(root=root,state="connected",
+                        port_rollback_restart_continuation_receipt=receipt)
+                    if result.get("port_web_rollback_restart_continuation_receipt")!=receipt:
+                        raise ValueError("restart continuation receipt not confirmed")
+                    generation_status="RESTART_CONTINUED_CHILD_OBSERVED_NOT_ACTIVE"
+            except (ValueError,OSError,RuntimeError,ControlPlaneError,MgmtSyncError,LockTimeout,KeyError,TypeError):
+                generation_status="RESTART_CONTINUATION_PENDING_NOT_ACTIVE"
+                launch_keep=None
+                logging.getLogger(__name__).warning("Port restart continuation unavailable; candidate fenced")
         if (not root or str(root)=="/") and platform.system()=="Linux":
             from frp_frontend import withdraw_agent_rollback_launches
             withdraw_agent_rollback_launches(plane,keep=launch_keep)
@@ -1959,7 +1988,9 @@ def rollback_generation_heartbeat_delay(result,idle):
             "GENERATION_STAGED","REGISTRATION_PROOF_RETAINED","NATIVE_LAUNCH_RETAINED","NATIVE_CHILD_OBSERVED",
             "ADOPTION_RETAINED","ADOPTED_CHILD_OBSERVED","RESTART_REVIEW_OBSERVED_NOT_ACTIVE",
             "RESTART_REGISTRATION_PREPARED_NOT_ACTIVE","RESTART_REGISTRATION_PENDING_NOT_ACTIVE",
-            "RESTART_NATIVE_LAUNCH_RETAINED_NOT_ACTIVE","RESTART_NATIVE_CHILD_OBSERVED_NOT_ACTIVE"):
+            "RESTART_NATIVE_LAUNCH_RETAINED_NOT_ACTIVE","RESTART_NATIVE_CHILD_OBSERVED_NOT_ACTIVE",
+            "RESTART_CONTINUATION_RETAINED_NOT_ACTIVE","RESTART_CONTINUED_CHILD_OBSERVED_NOT_ACTIVE",
+            "RESTART_CONTINUATION_PENDING_NOT_ACTIVE"):
         return min(idle,2)
     return idle
 

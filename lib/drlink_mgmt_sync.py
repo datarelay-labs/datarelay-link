@@ -1119,7 +1119,8 @@ def _request_json(
                                                 "port_web_rollback_generation_ack","port_web_rollback_registration_grant",
                                                 "port_web_rollback_child_receipt","port_web_rollback_adoption",
                                                 "port_web_rollback_adoption_receipt","port_web_rollback_restart","port_web_rollback_restart_ack",
-                                                "port_web_rollback_restart_grant","port_web_rollback_restart_proof","port_web_rollback_restart_child"))))
+                                                "port_web_rollback_restart_grant","port_web_rollback_restart_proof","port_web_rollback_restart_child",
+                                                "port_web_rollback_restart_continuation","port_web_rollback_restart_continuation_receipt"))))
                                         else {}))
     except MgmtSyncError as exc:
         if relay_write:
@@ -1834,7 +1835,8 @@ def report_agent_lifecycle_on_server(
     port_retirement_result: Optional[dict] = None, port_rollback_ack: Optional[dict] = None,
     port_rollback_generation_ack: Optional[dict] = None, port_rollback_child_receipt: Optional[dict] = None,
     port_rollback_adoption_receipt: Optional[dict] = None, port_rollback_restart_ack: Optional[dict] = None,
-    port_rollback_restart_proof: Optional[dict] = None, port_rollback_restart_child: Optional[dict] = None
+    port_rollback_restart_proof: Optional[dict] = None, port_rollback_restart_child: Optional[dict] = None,
+    port_rollback_restart_continuation_receipt: Optional[dict] = None
 ) -> dict:
     """Report signed Agent presence independently from AI job polling."""
     base = resolve_mgmt_base_url(root)
@@ -1861,6 +1863,7 @@ def report_agent_lifecycle_on_server(
         body["port_web_rollback_adoption_v1"]=True
         body["port_web_rollback_restart_v1"]=True
         body["port_web_rollback_restart_registration_v1"]=True
+        body["port_web_rollback_restart_continuation_v1"]=True
         from frp_frontend import requested_agent_port_releases
         release_intents=requested_agent_port_releases(root)
         if release_intents:
@@ -1906,6 +1909,10 @@ def report_agent_lifecycle_on_server(
         if not retirement_capable:
             raise MgmtSyncError("Port restart child receipt requires authenticated HTTPS lifecycle")
         body["port_web_rollback_restart_child"]=port_rollback_restart_child
+    if port_rollback_restart_continuation_receipt is not None:
+        if not retirement_capable:
+            raise MgmtSyncError("Port restart continuation requires authenticated HTTPS lifecycle")
+        body["port_web_rollback_restart_continuation_receipt"]=port_rollback_restart_continuation_receipt
     response = _request_json("POST", base + "/v1/agent-lifecycle", body, root=root)
     if any(k in response for k in ("port_web_retirement_intent","port_web_retirement_ack",
             "port_web_retirement_execute","port_web_retirement_result")) and not retirement_capable:
@@ -2004,6 +2011,29 @@ def report_agent_lifecycle_on_server(
         raise MgmtSyncError("Port restart registration proof not confirmed")
     if port_rollback_restart_child is not None and response.get("port_web_rollback_restart_child")!=port_rollback_restart_child:
         raise MgmtSyncError("Port restart child receipt not confirmed")
+    if any(k in response for k in ("port_web_rollback_restart_continuation","port_web_rollback_restart_continuation_receipt")):
+        from frp_frontend import validate_rollback_restart_request,validate_restart_continuation_receipt
+        try:
+            continuation=response["port_web_rollback_restart_continuation"]
+            if (not retirement_capable or body.get("port_web_rollback_restart_continuation_v1") is not True
+                    or "epoch_v1" not in response.get("remote_service_negotiated",[])
+                    or not isinstance(continuation,dict) or set(continuation)!={"request","lease"}
+                    or any(k in response for k in ("port_web_rollback_restart","port_web_rollback_restart_grant",
+                        "port_web_rollback_registration_grant","port_web_rollback_adoption","port_web_rollback_generation"))):
+                raise ValueError("conflicting restart continuation authority")
+            req=validate_rollback_restart_request(continuation["request"])
+            lease=continuation["lease"]
+            if (req["server_epoch"]!=response.get("server_epoch") or not isinstance(lease,dict)
+                    or lease.get("server_epoch")!=req["server_epoch"] or lease.get("activation")!="NOT_ACTIVE"):
+                raise ValueError("restart continuation epoch changed")
+            if "port_web_rollback_restart_continuation_receipt" in response:
+                echoed=validate_restart_continuation_receipt(response["port_web_rollback_restart_continuation_receipt"],lease)
+                if port_rollback_restart_continuation_receipt is None or echoed!=port_rollback_restart_continuation_receipt:
+                    raise ValueError("restart continuation receipt changed")
+        except (ValueError,TypeError,KeyError) as exc:
+            raise MgmtSyncError("Unexpected Port restart continuation") from exc
+    if port_rollback_restart_continuation_receipt is not None and response.get("port_web_rollback_restart_continuation_receipt")!=port_rollback_restart_continuation_receipt:
+        raise MgmtSyncError("Port restart continuation receipt not confirmed")
     if "port_web_release_receipts" in response:
         receipts=response["port_web_release_receipts"]
         if (not retirement_capable or not release_intents or not isinstance(receipts,list)
@@ -4051,22 +4081,30 @@ def server_report_agent_lifecycle(plane, auth: MgmtAuthContext, body: dict) -> d
     if "port_web_rollback_restart_child" in body and (not restart_registration_capable
             or not isinstance(body["port_web_rollback_restart_child"],dict)):
         raise MgmtAuthError("Port restart child receipt requires enrolled capability")
+    restart_continuation_capable=restart_registration_capable and body.get("port_web_rollback_restart_continuation_v1") is True
+    if "port_web_rollback_restart_continuation_receipt" in body and (not restart_continuation_capable
+            or not isinstance(body["port_web_rollback_restart_continuation_receipt"],dict)):
+        raise MgmtAuthError("Port restart continuation requires enrolled capability")
     if restart_capable:
         from frp_frontend import port_rollback_restart_delivery,_PORT_WEB_ROLLBACK_RESTART_PREFIX
         try:
             if ("port_web_rollback_restart_ack" in body or "port_web_rollback_restart_proof" in body
-                    or "port_web_rollback_restart_child" in body or plane.conn.execute("SELECT 1 FROM system_meta "
+                    or "port_web_rollback_restart_child" in body or "port_web_rollback_restart_continuation_receipt" in body
+                    or plane.conn.execute("SELECT 1 FROM system_meta "
                     "WHERE key GLOB ? LIMIT 1",(_PORT_WEB_ROLLBACK_RESTART_PREFIX+"*",)).fetchone()):
                 restart=port_rollback_restart_delivery(plane,auth,result["server_epoch"],
                     body.get("port_web_rollback_restart_ack"),registration_capable=restart_registration_capable,
                     registration_proof=body.get("port_web_rollback_restart_proof"),
-                    child_receipt=body.get("port_web_rollback_restart_child"))
+                    child_receipt=body.get("port_web_rollback_restart_child"),
+                    continuation_capable=restart_continuation_capable,
+                    continuation_receipt=body.get("port_web_rollback_restart_continuation_receipt"))
                 if restart:
                     if any(k in result for k in ("port_web_rollback_registration_grant","port_web_rollback_adoption","port_web_rollback_generation")):
                         raise ValueError("conflicting rollback lifecycle authority")
                     result.update(restart)
         except (ValueError,OSError,KeyError,TypeError,RuntimeError,ControlPlaneError) as exc:
-            if any(k in body for k in ("port_web_rollback_restart_ack","port_web_rollback_restart_proof","port_web_rollback_restart_child")):
+            if any(k in body for k in ("port_web_rollback_restart_ack","port_web_rollback_restart_proof","port_web_rollback_restart_child",
+                    "port_web_rollback_restart_continuation_receipt")):
                 raise MgmtSyncError("Port rollback restart observation not accepted") from exc
             _LOG.debug("Port rollback restart withheld: %s",type(exc).__name__)
     if state=="connected" and auth.client.get("mgmt_mac_key"):

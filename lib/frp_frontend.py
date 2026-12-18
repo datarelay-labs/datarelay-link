@@ -1633,7 +1633,7 @@ def _port_finalization_records(plane):
 
 
 # Installed payload capability for the existing verified-update/restore gates.
-PORT_TRANSITION_RESTORE_FLOOR = 21
+PORT_TRANSITION_RESTORE_FLOOR = 22
 
 
 def has_port_transition_state(conn):
@@ -5296,6 +5296,166 @@ def validate_rollback_restart_child(receipt,request,ack,grant,proof,*,public_key
     return receipt
 
 
+_RESTART_CONTINUATION_TTL=90
+
+
+def _validate_restart_correlation(anchor,request,registration,*,receipt=None,fresh=False):
+    """Exact native/Agent correlation is evidence, never a registration grant."""
+    import time
+    grant=registration["grant"];native=grant["native"]
+    child=registration["child"] if receipt is None else receipt
+    obs=child["observation"]
+    fields={"version","state","activation","publication_id","server_epoch","generation",
+        "request_digest","grant_digest","child_digest","run_id","request_id","proxy_name","port",
+        "listener","boot_id","invocation","pid","process_start","journal_identity","observed_at","digest"}
+    if (not isinstance(anchor,dict) or set(anchor)!=fields
+            or type(anchor["version"]) is not int or anchor["version"]!=1
+            or anchor["state"]!=("RESTART_NATIVE_CORRELATED" if receipt is None else "RESTART_CONTINUED_CORRELATED")
+            or anchor["activation"]!="NOT_ACTIVE"
+            or any(anchor[k]!=request[k] for k in ("publication_id","server_epoch","generation"))
+            or type(anchor["generation"]) is not int
+            or anchor["request_digest"]!=request["digest"] or anchor["grant_digest"]!=grant["digest"]
+            or anchor["child_digest"]!=_web_ingress_digest(child) or anchor["run_id"]!=obs["run_id"]
+            or anchor["proxy_name"]!=grant["proxy_name"] or anchor["port"]!=grant["remote_port"]
+            or type(anchor["port"]) is not int or type(anchor["pid"]) is not int
+            or any(anchor[k]!=native[k] for k in ("boot_id","invocation","pid","process_start"))
+            or not isinstance(anchor["request_id"],str) or not 1<=len(anchor["request_id"])<=256
+            or not isinstance(anchor["journal_identity"],list) or len(anchor["journal_identity"])!=5
+            or any(type(v) is not int or v<0 for v in anchor["journal_identity"])
+            or anchor["journal_identity"][:2]!=native["journal_identity"][:2]
+            or anchor["journal_identity"][2]<=native["journal_identity"][2]
+            or type(anchor["observed_at"]) is not int
+            or not obs["observed_at"]<=anchor["observed_at"]<obs.get("adoption_expires_at",grant["expires_at"])
+            or fresh and not 0<=int(time.time())-anchor["observed_at"]<5
+            or anchor["digest"]!=_web_ingress_digest({k:v for k,v in anchor.items() if k!="digest"})):
+        raise ValueError("restart native correlation changed")
+    listener=anchor["listener"]
+    if (not isinstance(listener,dict) or set(listener)!={"family","address","inode"}
+            or listener["family"] not in ("tcp","tcp6")
+            or listener["address"]!=("0"*(8 if listener["family"]=="tcp" else 32))
+            or type(listener["inode"]) is not int or listener["inode"]<=0):
+        raise ValueError("restart native wildcard listener changed")
+    return anchor
+
+
+def validate_restart_continuation_lease(lease,request,grant,*,anchor=None,child=None,fresh=False):
+    """Renew only a consumed, correlated child, never a process start."""
+    import time
+    fields={"version","state","activation","owner_id","publication_id","server_epoch","generation",
+        "stage_digest","grant_digest","effect_digest","child_identity","native_identity",
+        "sequence","previous_digest","issued_at","expires_at","digest"}
+    if (not isinstance(lease,dict) or set(lease)!=fields
+            or type(lease["version"]) is not int or lease["version"]!=1
+            or lease["state"]!="RETAIN_RESTART_CHILD" or lease["activation"]!="NOT_ACTIVE"
+            or any(lease[k]!=request[k] for k in ("owner_id","publication_id","server_epoch","generation","stage_digest"))
+            or type(lease["generation"]) is not int or lease["grant_digest"]!=grant["digest"]
+            or lease["effect_digest"]!=request["preparation_digest"]
+            or any(not isinstance(lease[k],str) or not re.fullmatch(r"[0-9a-f]{64}",lease[k])
+                for k in ("child_identity","native_identity"))
+            or type(lease["sequence"]) is not int or lease["sequence"]<1
+            or (lease["sequence"]==1)!=(lease["previous_digest"] is None)
+            or lease["previous_digest"] is not None and (not isinstance(lease["previous_digest"],str)
+                or not re.fullmatch(r"[0-9a-f]{64}",lease["previous_digest"]))
+            or type(lease["issued_at"]) is not int or type(lease["expires_at"]) is not int
+            or not grant["issued_at"]<=lease["issued_at"]<lease["expires_at"]
+            or not grant["expires_at"]<lease["expires_at"]
+            or lease["expires_at"]-lease["issued_at"]>_RESTART_CONTINUATION_TTL
+            or lease["sequence"]==1 and lease["issued_at"]>=grant["expires_at"]
+            or fresh and not lease["issued_at"]<=int(time.time())<lease["expires_at"]
+            or lease["digest"]!=_web_ingress_digest({k:v for k,v in lease.items() if k!="digest"})):
+        raise ValueError("invalid or expired restart continuation lease")
+    if (anchor is not None and lease["native_identity"]!=_rollback_adoption_native_identity(anchor)
+            or child is not None and lease["child_identity"]!=_web_ingress_digest(_rollback_child_identity(child["observation"]))):
+        raise ValueError("restart continuation child/native identity changed")
+    return lease
+
+
+def _restart_continuation_message(receipt):
+    import frp_mgmt_auth as mgmt
+    return mgmt.canonical_json({"domain":"drlink.port-rollback.restart-continuation.v1",
+        "receipt":{k:v for k,v in receipt.items() if k!="signature"}})
+
+
+def validate_restart_continuation_receipt(receipt,lease,*,public_key=None,fresh=False):
+    import base64,time
+    import frp_mgmt_auth as mgmt
+    if (not isinstance(receipt,dict) or set(receipt)!={"lease_digest","observation","signature"}
+            or receipt["lease_digest"]!=lease["digest"]):
+        raise ValueError("invalid restart continuation receipt")
+    obs=receipt["observation"]
+    if (not isinstance(obs,dict) or obs.get("adoption_digest")!=lease["digest"]
+            or obs.get("adoption_expires_at")!=lease["expires_at"]
+            or _web_ingress_digest(_rollback_child_identity(obs))!=lease["child_identity"]
+            or type(obs.get("observed_at")) is not int
+            or not lease["issued_at"]<=obs["observed_at"]<lease["expires_at"]
+            or fresh and not (0<=int(time.time())-obs["observed_at"]<5 and time.time()<lease["expires_at"])):
+        raise ValueError("restart continuation observation changed or expired")
+    sig=receipt["signature"]
+    try:
+        if not isinstance(sig,str) or not 1<=len(sig)<=160:
+            raise ValueError("signature length")
+        raw=base64.b64decode(sig,validate=True)
+        if not 8<=len(raw)<=80 or base64.b64encode(raw).decode("ascii")!=sig:
+            raise ValueError("signature encoding")
+    except (ValueError,TypeError) as exc:
+        raise ValueError("invalid restart continuation signature") from exc
+    if public_key is not None and not mgmt.verify_signature(public_key,_restart_continuation_message(receipt),sig):
+        raise ValueError("restart continuation signature rejected")
+    return receipt
+
+
+def _validate_restart_continuation(value,request,registration):
+    if not isinstance(value,dict) or set(value)!={"anchor","lease","receipt"}:
+        raise ValueError("invalid restart continuation record")
+    anchor=_validate_restart_correlation(value["anchor"],request,registration)
+    lease=validate_restart_continuation_lease(value["lease"],request,registration["grant"],
+        anchor=anchor,child=registration["child"])
+    if value["receipt"] is not None:
+        validate_restart_continuation_receipt(value["receipt"],lease)
+    return value
+
+
+def _restart_attempt_deadline(value):
+    continuation=value.get("registration",{}).get("continuation")
+    return max(value["request"]["expires_at"],continuation["lease"]["expires_at"] if continuation else 0)
+
+
+def _new_restart_continuation(value,correlation,public_key):
+    import time
+    request=value["request"];registration=value["registration"];grant=registration["grant"]
+    validate_rollback_restart_child(registration["child"],request,value["ack"],grant,registration["proof"],
+        public_key=public_key)
+    prior=registration.get("continuation")
+    now=int(time.time())
+    if prior is None:
+        validate_rollback_restart_child(registration["child"],request,value["ack"],grant,registration["proof"],
+            public_key=public_key,fresh=True)
+        anchor=_validate_restart_correlation(correlation,request,registration,fresh=True)
+        deadline=grant["expires_at"]
+    else:
+        anchor=prior["anchor"]
+        if prior["receipt"] is None:
+            raise ValueError("restart continuation previous lease not acknowledged")
+        validate_restart_continuation_receipt(prior["receipt"],prior["lease"],public_key=public_key,fresh=True)
+        _validate_restart_correlation(correlation,request,registration,receipt=prior["receipt"],fresh=True)
+        if _rollback_adoption_native_identity(anchor)!=_rollback_adoption_native_identity(correlation):
+            raise ValueError("restart continuation native identity changed")
+        deadline=prior["lease"]["expires_at"]
+    if now>=deadline or now+_RESTART_CONTINUATION_TTL<=deadline:
+        raise ValueError("restart continuation cannot extend current deadline")
+    previous=prior["lease"] if prior else None
+    lease={"version":1,"state":"RETAIN_RESTART_CHILD","activation":"NOT_ACTIVE",
+        **{k:request[k] for k in ("owner_id","publication_id","server_epoch","generation","stage_digest")},
+        "grant_digest":grant["digest"],"effect_digest":request["preparation_digest"],
+        "child_identity":_web_ingress_digest(_rollback_child_identity(registration["child"]["observation"])),
+        "native_identity":_rollback_adoption_native_identity(anchor),
+        "sequence":previous["sequence"]+1 if previous else 1,
+        "previous_digest":previous["digest"] if previous else None,
+        "issued_at":now,"expires_at":now+_RESTART_CONTINUATION_TTL}
+    lease["digest"]=_web_ingress_digest(lease)
+    return _validate_restart_continuation({"anchor":anchor,"lease":lease,"receipt":None},request,registration)
+
+
 def _rollback_restart_record(plane,sid,hold,prepared):
     value=_read_port_web_operation(plane,_PORT_WEB_ROLLBACK_RESTART_PREFIX,sid)
     if value is None:
@@ -5344,7 +5504,8 @@ def _validate_rollback_restart_record(plane,sid,hold,prepared,value):
     if "registration" in value:
         registration=value["registration"]
         if (value["ack"] is None or not isinstance(registration,dict)
-                or set(registration) not in ({"grant","proof"},{"grant","proof","child"})):
+                or set(registration) not in ({"grant","proof"},{"grant","proof","child"},
+                    {"grant","proof","child","continuation"})):
             raise ValueError("invalid retained restart registration")
         grant=validate_rollback_restart_registration(registration["grant"],req,value["ack"],hold=hold)
         if not _restart_same_native_generation(review["absence"],grant["native"]):
@@ -5353,6 +5514,8 @@ def _validate_rollback_restart_record(plane,sid,hold,prepared,value):
             validate_rollback_restart_registration_proof(registration["proof"],req,value["ack"],grant)
         if "child" in registration:
             validate_rollback_restart_child(registration["child"],req,value["ack"],grant,registration["proof"])
+        if "continuation" in registration:
+            _validate_restart_continuation(registration["continuation"],req,registration)
     return value
 
 
@@ -5376,8 +5539,8 @@ def _validate_restart_history_entry(plane,sid,hold,prepared,entry,key):
     if ("registration" not in attempt or set(successor)!={"request","review","ack"}
             or successor["ack"] is not None or old["digest"]==new["digest"]
             or key!=_PORT_WEB_ROLLBACK_RESTART_HISTORY_PREFIX+sid+":"+old["digest"]
-            or successor["review"]["absence"]["observed_at"]<old["expires_at"]
-            or new["issued_at"]<old["expires_at"]):
+            or successor["review"]["absence"]["observed_at"]<_restart_attempt_deadline(attempt)
+            or new["issued_at"]<_restart_attempt_deadline(attempt)):
         raise ValueError("retained restart attempt retirement changed")
     return entry
 
@@ -5438,7 +5601,7 @@ def _write_rollback_restart_selection(plane,hold,prepared,review,*,retire_reques
                 or public_key is None):
             raise ValueError("restart retirement requires exact retained attempt")
         old=prior["request"];registration=prior["registration"]
-        if now<old["expires_at"] or review["absence"]["observed_at"]<old["expires_at"]:
+        if now<_restart_attempt_deadline(prior) or review["absence"]["observed_at"]<_restart_attempt_deadline(prior):
             raise ValueError("restart retirement requires expired challenge and fresh native absence")
         validate_rollback_restart_ack(prior["ack"],old,public_key=public_key)
         if registration["proof"] is not None:
@@ -5447,6 +5610,9 @@ def _write_rollback_restart_selection(plane,hold,prepared,review,*,retire_reques
         if "child" in registration:
             validate_rollback_restart_child(registration["child"],old,prior["ack"],
                 registration["grant"],registration["proof"],public_key=public_key)
+        continuation=registration.get("continuation")
+        if continuation is not None and continuation["receipt"] is not None:
+            validate_restart_continuation_receipt(continuation["receipt"],continuation["lease"],public_key=public_key)
     elif prior is not None and prior["request"]["server_epoch"]==review["current_epoch"] and now<prior["request"]["expires_at"]:
         # Idempotent only for the same selected native generation. A new
         # boot or worker cohort cannot inherit the in-flight challenge.
@@ -5511,8 +5677,8 @@ def _write_rollback_restart_registration(plane,hold,prepared,review,request_dige
 
 
 def port_rollback_restart_delivery(plane,auth,epoch,ack=None,*,registration_capable=False,
-        registration_proof=None,child_receipt=None):
-    """Existing enrolled MAC lifecycle; never return the old registration grant."""
+        registration_proof=None,child_receipt=None,continuation_capable=False,continuation_receipt=None):
+    """Existing enrolled MAC lifecycle; never return expired registration authority."""
     import time
     if auth.allocator is None or not epoch:
         raise ValueError("rollback restart requires enrolled epoch")
@@ -5530,7 +5696,13 @@ def port_rollback_restart_delivery(plane,auth,epoch,ack=None,*,registration_capa
                 continue
             prepared=_rollback_publication_preparation(plane,sid,hold)
             value=_rollback_restart_record(plane,sid,hold,prepared)
-            if value is None or value["request"]["server_epoch"]!=epoch or time.time()>=value["request"]["expires_at"]:
+            if value is None or value["request"]["server_epoch"]!=epoch:
+                continue
+            continuation=value.get("registration",{}).get("continuation")
+            if continuation is not None:
+                if not continuation_capable or time.time()>=continuation["lease"]["expires_at"]:
+                    continue
+            elif time.time()>=value["request"]["expires_at"]:
                 continue
             _assert_committed_cold_publication_sqlite(plane,hold,prepared,epoch)
             if Path(plane.root or "/").resolve()==Path("/"):
@@ -5543,12 +5715,40 @@ def port_rollback_restart_delivery(plane,auth,epoch,ack=None,*,registration_capa
                 raise ValueError("rollback restart successor changed")
             current.append((sid,value))
         if len(current)!=1:
-            if ack is not None or registration_proof is not None or child_receipt is not None:
+            if ack is not None or registration_proof is not None or child_receipt is not None or continuation_receipt is not None:
                 raise ValueError("rollback restart observation not owned or stale")
             return {}
         sid,value=current[0];req=value["request"]
         hold=_port_rollback_holds(plane)[sid]
         prepared=_rollback_publication_preparation(plane,sid,hold)
+        registration=value.get("registration")
+        continuation=registration.get("continuation") if registration else None
+        if continuation is not None:
+            grant=registration["grant"];lease=continuation["lease"]
+            validate_rollback_restart_ack(value["ack"],req,public_key=client["mgmt_pubkey"])
+            validate_rollback_restart_child(registration["child"],req,value["ack"],grant,
+                registration["proof"],public_key=client["mgmt_pubkey"])
+            validate_restart_continuation_lease(lease,req,grant,anchor=continuation["anchor"],
+                child=registration["child"],fresh=True)
+            # Continuation carries historical evidence, not a launch directive.
+            if ack is not None or registration_proof is not None or child_receipt is not None:
+                raise ValueError("restart registration superseded by continuation")
+            result={"port_web_rollback_restart_continuation":{"request":req,"lease":lease}}
+            if continuation_receipt is not None:
+                receipt=validate_restart_continuation_receipt(continuation_receipt,lease,
+                    public_key=client["mgmt_pubkey"],fresh=True)
+                old=continuation["receipt"]
+                if old is not None and old["observation"]["observed_at"]>receipt["observation"]["observed_at"]:
+                    raise ValueError("restart continuation receipt regressed")
+                continuation={**continuation,"receipt":receipt}
+                value={**value,"registration":{**registration,"continuation":continuation}}
+                _store_rollback_restart_record(plane,sid,value)
+                if _rollback_restart_record(plane,sid,hold,prepared)!=value:
+                    raise ValueError("restart continuation receipt readback changed")
+                result["port_web_rollback_restart_continuation_receipt"]=receipt
+            return result
+        if continuation_receipt is not None:
+            raise ValueError("restart continuation not selected")
         validate_rollback_restart_request(req,fresh=True)
         if ack is not None:
             validate_rollback_restart_ack(ack,req,public_key=client["mgmt_pubkey"])
@@ -5601,17 +5801,18 @@ def port_rollback_restart_delivery(plane,auth,epoch,ack=None,*,registration_capa
                     raise ValueError("restart child receipt readback changed")
                 result["port_web_rollback_restart_child"]=child
         return result
-    return _port_rollback_snapshot(plane,writer,write=ack is not None or registration_proof is not None or child_receipt is not None)
+    return _port_rollback_snapshot(plane,writer,write=ack is not None or registration_proof is not None
+        or child_receipt is not None or continuation_receipt is not None)
 
 
-def _agent_restart_configuration(plane,request,*,root=None):
+def _agent_restart_configuration(plane,request,*,root=None,fresh=True):
     """Revalidate the exact retired predecessor and detached configuration, read only."""
     import time
     import drlink_v24 as v24
     import drlink_v24_runtime as runtime
     import frp_mgmt_auth as mgmt
     from drlink_mgmt_sync import _identity_key_path
-    validate_rollback_restart_request(request,fresh=True)
+    validate_rollback_restart_request(request,fresh=fresh)
     sid=request["publication_id"]
     if v24.load_agent_identity(root).get("machine_id")!=request["owner_id"]:
         raise ValueError("restart local enrolled identity changed")
@@ -5735,7 +5936,15 @@ def store_agent_rollback_restart_observation(plane,request,*,root=None,observed_
                 if old["request"]==request:
                     return old["ack"]
                 if "registration" in old:
-                    if time.time()<old["request"]["expires_at"] or request["issued_at"]<old["request"]["expires_at"]:
+                    old_deadline=old["request"]["expires_at"]
+                    previous_launch=agent_rollback_launches(plane.conn).get(old["registration"]["grant"]["digest"])
+                    if previous_launch is not None:
+                        retained=_read_port_web_operation(plane,_PORT_WEB_AGENT_ROLLBACK_ADOPTION_PREFIX,
+                            previous_launch["grant_digest"])
+                        if retained is not None:
+                            lease=validate_restart_continuation_lease(retained["lease"],old["request"],old["registration"]["grant"])
+                            old_deadline=max(old_deadline,lease["expires_at"])
+                    if time.time()<old_deadline or request["issued_at"]<old_deadline:
                         raise ValueError("retained local restart registration requires dedicated recovery")
                     _archive_agent_restart_attempt(plane,old,request,key)
                 if old["request"]["server_epoch"]==observed_epoch and time.time()<old["request"]["expires_at"]:
@@ -7116,9 +7325,13 @@ def _restart_registration_native_snapshot(plane,hold,proof,stage_marker,header,i
             or _rollback_effect_registry_views(hold,_rollback_effect(plane,sid,hold),state)[2]!="CANDIDATE"
             or plan_pending_web_ingress(plane)["digest"]!=value["review"]["plan_digest"]):
         return False
+    continuation=value["registration"].get("continuation")
+    if continuation is not None and not observe:
+        return False
     validate_rollback_restart_ack(ack,req,public_key=client["mgmt_pubkey"])
     validate_rollback_restart_registration_proof(proof,req,ack,grant,
-        public_key=client["mgmt_pubkey"],fresh=True)
+        public_key=client["mgmt_pubkey"],fresh=continuation is None)
+    deadline=grant["expires_at"] if continuation is None else continuation["lease"]["expires_at"]
     native=grant["native"]
     if not _restart_native_journal_current(native,header,identity,stream):
         return False
@@ -7133,7 +7346,7 @@ def _restart_registration_native_snapshot(plane,hold,proof,stage_marker,header,i
     def current():
         return (identity.current() and _main_frps_journal_identity(stream)==journal
             and load_config(cfg_path)==cfg and _read_port_web_migration_registry(registry)==state
-            and int(time.time())<grant["expires_at"])
+            and int(time.time())<deadline)
     if not observe:
         return not attempts and current()
     if len(attempts)!=1 or (attempts[0]["name"],attempts[0]["port"],attempts[0]["proxy_type"])!=(
@@ -7142,14 +7355,20 @@ def _restart_registration_native_snapshot(plane,hold,proof,stage_marker,header,i
     child=value["registration"].get("child")
     if child is None:
         return False
-    validate_rollback_restart_child(child,req,ack,grant,proof,public_key=client["mgmt_pubkey"],fresh=True)
+    validate_rollback_restart_child(child,req,ack,grant,proof,public_key=client["mgmt_pubkey"],fresh=continuation is None)
+    if continuation is not None:
+        if continuation["receipt"] is None:
+            return False
+        child=validate_restart_continuation_receipt(continuation["receipt"],continuation["lease"],
+            public_key=client["mgmt_pubkey"],fresh=True)
     actual=attempts[0]
     if actual["run_id"]!=child["observation"]["run_id"]:
         raise ValueError("restart Agent and native FRPS RunID mismatch")
     listener=_main_frps_candidate_listener(identity,grant["remote_port"],expected_bind="*")
     if not current() or not port_rollback_candidate_fenced(plane,grant["proxy_name"]):
         return False
-    result={"version":1,"state":"RESTART_NATIVE_CORRELATED","activation":"NOT_ACTIVE",
+    result={"version":1,"state":"RESTART_NATIVE_CORRELATED" if continuation is None else
+        "RESTART_CONTINUED_CORRELATED","activation":"NOT_ACTIVE",
         "publication_id":sid,"server_epoch":req["server_epoch"],"generation":req["generation"],
         "request_digest":req["digest"],"grant_digest":grant["digest"],
         "child_digest":_web_ingress_digest(child),"run_id":actual["run_id"],"request_id":actual["request_id"],
@@ -7157,6 +7376,10 @@ def _restart_registration_native_snapshot(plane,hold,proof,stage_marker,header,i
         "boot_id":native["boot_id"],"invocation":native["invocation"],"pid":identity.pid,
         "process_start":identity.start,"journal_identity":journal,"observed_at":int(time.time())}
     result["digest"]=_web_ingress_digest(result)
+    _validate_restart_correlation(result,req,value["registration"],
+        receipt=child if continuation is not None else None,fresh=True)
+    if continuation is not None and _rollback_adoption_native_identity(result)!=continuation["lease"]["native_identity"]:
+        raise ValueError("restart continuation native identity changed")
     return result
 
 
@@ -7925,7 +8148,7 @@ def retain_agent_restart_launch(plane,request,grant,proof,*,invocation,boot_id,r
     return plane.operate("retain restart launch","Retain exact confirmed fresh registration attempt",writer)
 
 
-def _agent_restart_launch_context(plane,launch,*,root=None):
+def _agent_restart_launch_context(plane,launch,*,root=None,adoption=None):
     local=_read_port_web_operation(plane,_PORT_WEB_AGENT_ROLLBACK_RESTART_PREFIX,launch["publication_id"])
     if not isinstance(local,dict) or set(local)!={"request","ack","registration"}:
         raise ValueError("restart launch registration unavailable")
@@ -7936,13 +8159,19 @@ def _agent_restart_launch_context(plane,launch,*,root=None):
             or launch["grant_digest"]!=grant["digest"] or launch["expires_at"]!=grant["expires_at"]):
         raise ValueError("restart launch selected attempt changed")
     _assert_restart_launch_cohort(plane,request,local)
-    stage,canonical,state,key,public,draft_digest=_agent_restart_configuration(plane,request,root=root)
+    if adoption is not None:
+        retained=agent_rollback_adoption(plane,launch)
+        if launch["state"]!="CONSUMED" or retained is None or retained["lease"]!=adoption:
+            raise ValueError("restart continuation local authority changed")
+        validate_restart_continuation_lease(adoption,request,grant,fresh=True)
+    stage,canonical,state,key,public,draft_digest=_agent_restart_configuration(plane,request,root=root,
+        fresh=adoption is None)
     validate_rollback_restart_ack(ack,request,public_key=public)
     if draft_digest!=ack["configuration_digest"]:
         raise ValueError("restart launch configuration changed")
     import drlink_v24_runtime as runtime
     wire=runtime.render_port_rollback_restart_registration_candidate(canonical,state,stage,request,ack,grant,proof,
-        public_key=public)
+        public_key=public,fresh=adoption is None)
     return {"wire":wire,"proxy_name":grant["proxy_name"],"expires_at":grant["expires_at"]}
 
 
@@ -7965,6 +8194,19 @@ def agent_rollback_adoption(plane,launch):
     if value is None:
         return None
     sid=launch["publication_id"]
+    if launch["version"]==2:
+        local=_read_port_web_operation(plane,_PORT_WEB_AGENT_ROLLBACK_RESTART_PREFIX,sid)
+        if (not isinstance(local,dict) or set(local)!={"request","ack","registration"}
+                or not isinstance(value,dict) or set(value)!={"lease","observation"} or launch["state"]!="CONSUMED"):
+            raise ValueError("restart continuation requires consumed local launch")
+        lease=validate_restart_continuation_lease(value["lease"],local["request"],local["registration"]["grant"])
+        if (lease["grant_digest"]!=launch["grant_digest"] or lease["stage_digest"]!=launch["stage_digest"]
+                or local["request"]["digest"]!=launch["request_digest"]
+                or value["observation"]["boot_id"]!=launch["boot_id"]
+                or value["observation"]["invocation"]!=launch["invocation"]
+                or _web_ingress_digest(_rollback_child_identity(value["observation"]))!=lease["child_identity"]):
+            raise ValueError("restart continuation local identity changed")
+        return value
     local=_read_port_web_operation(plane,_PORT_WEB_AGENT_ROLLBACK_GENERATION_PREFIX,sid)
     if not isinstance(local,dict) or set(local)!={"stage","ack","registration"}:
         raise ValueError("rollback local adoption generation unavailable")
@@ -7979,6 +8221,74 @@ def agent_rollback_adoption(plane,launch):
             or _web_ingress_digest(_rollback_child_identity(value["observation"]))!=lease["child_identity"]):
         raise ValueError("rollback local adoption identity changed")
     return value
+
+
+def retain_agent_restart_continuation(plane,request,lease,observation,*,root=None,observed_epoch):
+    """Authenticated current lease extends an existing child only."""
+    import time
+    import drlink_v24 as v24
+    import frp_mgmt_auth as mgmt
+    from drlink_mgmt_sync import _identity_key_path
+    def writer():
+        sid=request["publication_id"]
+        local=_read_port_web_operation(plane,_PORT_WEB_AGENT_ROLLBACK_RESTART_PREFIX,sid)
+        if (not isinstance(local,dict) or set(local)!={"request","ack","registration"}
+                or local["request"]!=request or lease["server_epoch"]!=observed_epoch
+                or v24.load_agent_identity(root).get("machine_id")!=request["owner_id"]):
+            raise ValueError("restart continuation local owner or epoch changed")
+        grant=local["registration"]["grant"];proof=local["registration"]["proof"]
+        key=mgmt.canonicalize_pubkey_from_private(_identity_key_path(root))
+        validate_rollback_restart_registration_proof(proof,request,local["ack"],grant,public_key=key)
+        validate_restart_continuation_lease(lease,request,grant,fresh=True)
+        launch=agent_rollback_launches(plane.conn).get(grant["digest"])
+        if (launch is None or launch["version"]!=2 or launch["state"]!="CONSUMED"
+                or not isinstance(observation,dict) or observation.get("local_ready") is not True
+                or not 0<=int(time.time())-observation["observed_at"]<3
+                or any(observation[k]!=launch[k] for k in ("boot_id","invocation","grant_digest","stage_digest","expires_at"))
+                or _web_ingress_digest(_rollback_child_identity(observation))!=lease["child_identity"]):
+            raise ValueError("restart continuation local live child changed")
+        prior=agent_rollback_adoption(plane,launch)
+        if prior is not None and prior["lease"]==lease:
+            if observation.get("adoption_digest") not in (lease["digest"],lease["previous_digest"]):
+                raise ValueError("restart continuation local observation changed")
+            return prior
+        if prior is None:
+            if lease["sequence"]!=1 or "adoption_digest" in observation or time.time()>=launch["expires_at"]:
+                raise ValueError("restart continuation original child expired")
+        else:
+            old=prior["lease"]
+            if (lease["sequence"]!=old["sequence"]+1 or lease["previous_digest"]!=old["digest"]
+                    or observation.get("adoption_digest")!=old["digest"]
+                    or observation.get("adoption_expires_at")!=old["expires_at"]
+                    or time.time()>=old["expires_at"] or lease["issued_at"]<old["issued_at"]
+                    or lease["expires_at"]<=old["expires_at"]
+                    or any(lease[k]!=old[k] for k in ("effect_digest","child_identity","native_identity"))):
+                raise ValueError("restart continuation renewal is stale or changed")
+        value={"lease":lease,"observation":observation}
+        plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (_PORT_WEB_AGENT_ROLLBACK_ADOPTION_PREFIX+grant["digest"],json.dumps(value,sort_keys=True,separators=(",",":"))))
+        if agent_rollback_adoption(plane,launch)!=value:
+            raise ValueError("restart continuation readback changed")
+        return value
+    return plane.operate("retain restart continuation","Continue exact existing child; no spawn or data admission",writer)
+
+
+def sign_agent_restart_continuation(plane,lease,observation,*,root=None):
+    import frp_mgmt_auth as mgmt
+    from drlink_mgmt_sync import _identity_key_path
+    launch=agent_rollback_launches(plane.conn).get(lease["grant_digest"])
+    if launch is None or launch["version"]!=2 or launch["state"]!="CONSUMED":
+        raise ValueError("restart continuation requires consumed launch")
+    prior=agent_rollback_adoption(plane,launch)
+    if prior is None or prior["lease"]!=lease:
+        raise ValueError("restart continuation lease not retained")
+    context=agent_rollback_launch_context(plane,launch,root=root,adoption=lease)
+    if hashlib.sha256(context["wire"].encode()).hexdigest()!=observation["configuration_digest"]:
+        raise ValueError("restart continuation wire changed")
+    receipt={"lease_digest":lease["digest"],"observation":observation}
+    key=_identity_key_path(root)
+    receipt["signature"]=mgmt.management_request_signer(key)(_restart_continuation_message(receipt))
+    return validate_restart_continuation_receipt(receipt,lease,public_key=mgmt.canonicalize_pubkey_from_private(key),fresh=True)
 
 
 def retain_agent_rollback_adoption(plane,lease,observation,*,root=None,observed_epoch):
@@ -8057,9 +8367,7 @@ def sign_agent_rollback_adoption_receipt(plane,lease,observation,*,root=None):
 def agent_rollback_launch_context(plane,launch,*,root=None,adoption=None):
     """Reconstruct the exact wire config under the caller's local runtime locks."""
     if launch["version"]==2:
-        if adoption is not None:
-            raise ValueError("restart candidate cannot inherit historical adoption")
-        return _agent_restart_launch_context(plane,launch,root=root)
+        return _agent_restart_launch_context(plane,launch,root=root,adoption=adoption)
     import time
     import drlink_v24 as v24
     import drlink_v24_runtime as runtime
@@ -8786,7 +9094,8 @@ class NativePortRollbackReservation:
             return {"state":"RESTART_REVIEW_SELECTED" if registration_request is None else
                 "RESTART_REGISTRATION_SELECTED","activation":"NOT_ACTIVE",**value}
 
-    def observe_committed_restart(self,sid,preparation_digest,current_epoch,grant_digest):
+    def observe_committed_restart(self,sid,preparation_digest,current_epoch,grant_digest,*,retain_child=False,
+            previous_lease=None):
         from frp_control_locks import acquire_lifecycle_lock
         import drlink_mcp_tls as tls
         plane=self.plane
@@ -8808,10 +9117,45 @@ class NativePortRollbackReservation:
                     and _port_cold_frontend_identity(self.generation,raw)==value["review"]["cold_frontend"])
             if not current():
                 raise ValueError("restart observation cold frontend changed")
+            if not retain_child and previous_lease is not None:
+                raise ValueError("restart observation cannot renew child")
+            registration=value.get("registration")
+            if registration is None or registration["grant"]["digest"]!=grant_digest:
+                raise ValueError("restart observation registration changed")
+            prior=registration.get("continuation")
+            if retain_child and prior is not None and prior["lease"]["previous_digest"]==previous_lease:
+                validate_restart_continuation_lease(prior["lease"],value["request"],registration["grant"],fresh=True)
+                return prior
+            if retain_child and previous_lease!=(prior["lease"]["digest"] if prior else None):
+                raise ValueError("restart continuation predecessor changed")
             receipt=observe_committed_restart_registration(plane,sid,grant_digest)
             if not current():
                 raise ValueError("restart observation cold frontend changed")
-            return receipt
+            if not retain_child:
+                return receipt
+            state=self.allocator.load_registry()
+            intent=hold["request"]["intent"]
+            client=state["clients"][intent["owner_id"]]
+            from frp_server_config import load_config
+            cfg_path=self.generation.base/"etc/drlink/config.json"
+            cfg=load_config(cfg_path)
+            registry=_port_web_migration_registry(plane,cfg)
+            def writer():
+                _assert_committed_cold_publication_sqlite(plane,hold,prepared,current_epoch)
+                if (_rollback_restart_record(plane,sid,hold,prepared)!=value or not current()
+                        or self.allocator.load_registry()!=state or _read_port_web_migration_registry(registry)!=state
+                        or load_config(cfg_path)!=cfg or _web_ingress_digest(cfg)!=hold["request"]["review"]["config_digest"]
+                        or _relay_management_identity(client)!=hold["request"]["review"]["enrollment_binding"]
+                        or plan_pending_web_ingress(plane)["digest"]!=value["review"]["plan_digest"]
+                        or _rollback_effect_registry_views(hold,_rollback_effect(plane,sid,hold),state)[2]!="CANDIDATE"):
+                    raise ValueError("restart continuation authority changed")
+                continuation=_new_restart_continuation(value,receipt,client["mgmt_pubkey"])
+                updated={**value,"registration":{**registration,"continuation":continuation}}
+                _store_rollback_restart_record(plane,sid,updated)
+                if _rollback_restart_record(plane,sid,hold,prepared)!=updated or not current():
+                    raise ValueError("restart continuation commit changed")
+                return continuation
+            return plane.operate("continue committed Port child","Retain native correlated child without data admission",writer)
 
     def observe_registration(self,sid,digest,grant_digest):
         """Read-only exact selected-owner observation; never switch frontend."""

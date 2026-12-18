@@ -457,12 +457,12 @@ def render_port_rollback_registration_candidate(canonical,state,record,proof,*,p
     return wire
 
 
-def render_port_rollback_restart_registration_candidate(canonical,state,stage,request,ack,grant,proof,*,public_key):
+def render_port_rollback_restart_registration_candidate(canonical,state,stage,request,ack,grant,proof,*,public_key,fresh=True):
     """Detached fresh restart wire; old registration proof is not reused."""
     import hashlib
     from frp_frontend import validate_rollback_restart_registration_proof
     from drlink_frpc_supervisor import split_config
-    validate_rollback_restart_registration_proof(proof,request,ack,grant,public_key=public_key,fresh=True)
+    validate_rollback_restart_registration_proof(proof,request,ack,grant,public_key=public_key,fresh=fresh)
     intent=stage["intent"]
     if (stage["digest"]!=request["stage_digest"] or intent["digest"]!=request["intent_digest"]
             or (proof["proxy_name"],proof["remote_port"])!=(intent["candidate_proxy_name"],intent["candidate_port"])):
