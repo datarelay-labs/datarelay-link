@@ -1633,7 +1633,7 @@ def _port_finalization_records(plane):
 
 
 # Installed payload capability for the existing verified-update/restore gates.
-PORT_TRANSITION_RESTORE_FLOOR = 20
+PORT_TRANSITION_RESTORE_FLOOR = 21
 
 
 def has_port_transition_state(conn):
@@ -5123,6 +5123,8 @@ def _assert_committed_cold_publication_sqlite(plane,hold,prepared,epoch):
 
 _PORT_WEB_ROLLBACK_RESTART_PREFIX="port_web_rollback_restart:"
 _PORT_WEB_AGENT_ROLLBACK_RESTART_PREFIX="port_web_agent_rollback_restart:"
+_PORT_WEB_ROLLBACK_RESTART_HISTORY_PREFIX="port_web_rollback_restart_history:"
+_PORT_WEB_AGENT_ROLLBACK_RESTART_HISTORY_PREFIX="port_web_agent_rollback_restart_history:"
 
 
 def validate_rollback_restart_request(request,*,fresh=False):
@@ -5298,6 +5300,10 @@ def _rollback_restart_record(plane,sid,hold,prepared):
     value=_read_port_web_operation(plane,_PORT_WEB_ROLLBACK_RESTART_PREFIX,sid)
     if value is None:
         return None
+    return _validate_rollback_restart_record(plane,sid,hold,prepared,value)
+
+
+def _validate_rollback_restart_record(plane,sid,hold,prepared,value):
     if (not isinstance(value,dict) or set(value) not in ({"request","review","ack"},
             {"request","review","ack","registration"}) or hold is None or prepared is None):
         raise ValueError("orphan rollback restart selection")
@@ -5357,12 +5363,56 @@ def _restart_same_native_generation(prior,current):
         and prior["journal_identity"][2]<=current["journal_identity"][2])
 
 
+def _validate_restart_history_entry(plane,sid,hold,prepared,entry,key):
+    """Retired registration evidence is immutable, not execution authority."""
+    if (not isinstance(entry,dict) or set(entry)!={"version","state","activation","attempt","successor","digest"}
+            or type(entry["version"]) is not int or entry["version"]!=1
+            or entry["state"]!="RESTART_ATTEMPT_RETIRED" or entry["activation"]!="NOT_ACTIVE"
+            or entry["digest"]!=_web_ingress_digest({k:v for k,v in entry.items() if k!="digest"})):
+        raise ValueError("invalid retained restart attempt history")
+    attempt=_validate_rollback_restart_record(plane,sid,hold,prepared,entry["attempt"])
+    successor=_validate_rollback_restart_record(plane,sid,hold,prepared,entry["successor"])
+    old=attempt["request"];new=successor["request"]
+    if ("registration" not in attempt or set(successor)!={"request","review","ack"}
+            or successor["ack"] is not None or old["digest"]==new["digest"]
+            or key!=_PORT_WEB_ROLLBACK_RESTART_HISTORY_PREFIX+sid+":"+old["digest"]
+            or successor["review"]["absence"]["observed_at"]<old["expires_at"]
+            or new["issued_at"]<old["expires_at"]):
+        raise ValueError("retained restart attempt retirement changed")
+    return entry
+
+
+def _restart_history_for_publication(plane,sid,hold,prepared):
+    entries={}
+    for key,raw in plane.conn.execute("SELECT key,value FROM system_meta WHERE key GLOB ?",
+            (_PORT_WEB_ROLLBACK_RESTART_HISTORY_PREFIX+sid+":*",)):
+        entry=_validate_restart_history_entry(plane,sid,hold,prepared,
+            json.loads(raw,object_pairs_hook=_unique_json),key)
+        entries[entry["attempt"]["request"]["digest"]]=entry
+    return entries
+
+
+def _archive_restart_attempt(plane,sid,hold,prepared,prior,successor):
+    if not plane.conn.in_transaction:
+        raise ValueError("restart attempt retirement requires transaction")
+    key=_PORT_WEB_ROLLBACK_RESTART_HISTORY_PREFIX+sid+":"+prior["request"]["digest"]
+    entry={"version":1,"state":"RESTART_ATTEMPT_RETIRED","activation":"NOT_ACTIVE",
+        "attempt":prior,"successor":successor}
+    entry["digest"]=_web_ingress_digest(entry)
+    _validate_restart_history_entry(plane,sid,hold,prepared,entry,key)
+    plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?)",
+        (key,json.dumps(entry,sort_keys=True,separators=(",",":"))))
+    if _read_port_web_operation(plane,_PORT_WEB_ROLLBACK_RESTART_HISTORY_PREFIX,
+            sid+":"+prior["request"]["digest"])!=entry:
+        raise ValueError("restart attempt history readback changed")
+
+
 def _store_rollback_restart_record(plane,sid,value):
     plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         (_PORT_WEB_ROLLBACK_RESTART_PREFIX+sid,json.dumps(value,sort_keys=True,separators=(",",":"))))
 
 
-def _write_rollback_restart_selection(plane,hold,prepared,review):
+def _write_rollback_restart_selection(plane,hold,prepared,review,*,retire_request=None,public_key=None):
     import time,secrets
     sid=hold["request"]["intent"]["publication_id"];intent=hold["request"]["intent"]
     _assert_committed_cold_publication_sqlite(plane,hold,prepared,review["current_epoch"])
@@ -5370,7 +5420,34 @@ def _write_rollback_restart_selection(plane,hold,prepared,review):
     record=_port_rollback_generation(plane,sid,hold)
     prior=_rollback_restart_record(plane,sid,hold,prepared)
     now=int(time.time())
-    if prior is not None and prior["request"]["server_epoch"]==review["current_epoch"] and now<prior["request"]["expires_at"]:
+    if retire_request is not None:
+        history=_restart_history_for_publication(plane,sid,hold,prepared)
+        retired=history.get(retire_request)
+        if retired is not None:
+            # Exact lost-reply retry only; never replace a later selection.
+            if prior is None or prior["request"]!=retired["successor"]["request"]:
+                raise ValueError("restart retirement already superseded")
+            validate_rollback_restart_request(prior["request"],fresh=True)
+            if (prior["request"]["server_epoch"]!=review["current_epoch"]
+                    or not _restart_same_native_generation(prior["review"]["absence"],review["absence"])
+                    or any(prior["review"].get(k)!=review.get(k) for k in
+                        ("plan_digest","cold_frontend","retirement_digest"))):
+                raise ValueError("restart retirement successor changed")
+            return prior
+        if (prior is None or "registration" not in prior or prior["request"]["digest"]!=retire_request
+                or public_key is None):
+            raise ValueError("restart retirement requires exact retained attempt")
+        old=prior["request"];registration=prior["registration"]
+        if now<old["expires_at"] or review["absence"]["observed_at"]<old["expires_at"]:
+            raise ValueError("restart retirement requires expired challenge and fresh native absence")
+        validate_rollback_restart_ack(prior["ack"],old,public_key=public_key)
+        if registration["proof"] is not None:
+            validate_rollback_restart_registration_proof(registration["proof"],old,prior["ack"],
+                registration["grant"],public_key=public_key)
+        if "child" in registration:
+            validate_rollback_restart_child(registration["child"],old,prior["ack"],
+                registration["grant"],registration["proof"],public_key=public_key)
+    elif prior is not None and prior["request"]["server_epoch"]==review["current_epoch"] and now<prior["request"]["expires_at"]:
         # Idempotent only for the same selected native generation. A new
         # boot or worker cohort cannot inherit the in-flight challenge.
         if any(prior["review"].get(k)!=review.get(k) for k in
@@ -5378,9 +5455,7 @@ def _write_rollback_restart_selection(plane,hold,prepared,review):
                     prior["review"]["absence"],review["absence"]):
             raise ValueError("rollback restart in-flight native generation changed")
         return prior
-    if prior is not None and "registration" in prior:
-        # An issued attempt is immutable until the dedicated native owner
-        # has reconciled its exact process and journal outcome.
+    if retire_request is None and prior is not None and "registration" in prior:
         raise ValueError("retained restart registration requires dedicated recovery")
     req={"version":1,"state":"RESTART_REVIEW_SELECTED","activation":"NOT_ACTIVE",
         "publication_id":sid,"owner_id":intent["owner_id"],"server_epoch":review["current_epoch"],
@@ -5391,6 +5466,8 @@ def _write_rollback_restart_selection(plane,hold,prepared,review):
         "challenge":secrets.token_hex(32),"issued_at":now,"expires_at":now+120}
     req["digest"]=_web_ingress_digest(req)
     value={"request":req,"review":review,"ack":None}
+    if retire_request is not None:
+        _archive_restart_attempt(plane,sid,hold,prepared,prior,value)
     _store_rollback_restart_record(plane,sid,value)
     if _rollback_restart_record(plane,sid,hold,prepared)!=value:
         raise ValueError("rollback restart selection readback changed")
@@ -5583,6 +5660,39 @@ def _assert_restart_launch_cohort(plane,request,local):
             raise ValueError("unrelated rollback launch retained during restart")
 
 
+def _validate_agent_restart_history(entry,key,public_key):
+    if (not isinstance(entry,dict) or set(entry)!={"version","state","attempt","successor","digest"}
+            or type(entry["version"]) is not int or entry["version"]!=1
+            or entry["state"]!="RESTART_LOCAL_ATTEMPT_RETIRED"
+            or entry["digest"]!=_web_ingress_digest({k:v for k,v in entry.items() if k!="digest"})):
+        raise ValueError("invalid local restart attempt history")
+    old=entry["attempt"];new=validate_rollback_restart_request(entry["successor"])
+    if not isinstance(old,dict) or set(old)!={"request","ack","registration"}:
+        raise ValueError("invalid local retired restart attempt")
+    request=validate_rollback_restart_request(old["request"])
+    validate_rollback_restart_ack(old["ack"],request,public_key=public_key)
+    registration=old["registration"]
+    if not isinstance(registration,dict) or set(registration)!={"grant","proof"}:
+        raise ValueError("invalid local retired restart registration")
+    validate_rollback_restart_registration_proof(registration["proof"],request,old["ack"],
+        registration["grant"],public_key=public_key)
+    if (key!=_PORT_WEB_AGENT_ROLLBACK_RESTART_HISTORY_PREFIX+request["publication_id"]+":"+request["digest"]
+            or any(new[k]!=request[k] for k in ("publication_id","owner_id","intent_digest","stage_digest",
+                "candidate_digest","generation","preparation_digest","retained_epoch"))
+            or new["issued_at"]<request["expires_at"] or new["digest"]==request["digest"]):
+        raise ValueError("local restart retirement successor changed")
+    return entry
+
+
+def _archive_agent_restart_attempt(plane,old,request,public_key):
+    key=_PORT_WEB_AGENT_ROLLBACK_RESTART_HISTORY_PREFIX+request["publication_id"]+":"+old["request"]["digest"]
+    entry={"version":1,"state":"RESTART_LOCAL_ATTEMPT_RETIRED","attempt":old,"successor":request}
+    entry["digest"]=_web_ingress_digest(entry)
+    _validate_agent_restart_history(entry,key,public_key)
+    plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?)",
+        (key,json.dumps(entry,sort_keys=True,separators=(",",":"))))
+
+
 def store_agent_rollback_restart_observation(plane,request,*,root=None,observed_epoch):
     """Sign current detached local configuration, without launch or policy change."""
     import time
@@ -5604,6 +5714,13 @@ def store_agent_rollback_restart_observation(plane,request,*,root=None,observed_
             validate_rollback_restart_request(request,fresh=True)
             stage,config,state,key_path,key,digest=_agent_restart_configuration(plane,request,root=root)
             old=_read_port_web_operation(plane,_PORT_WEB_AGENT_ROLLBACK_RESTART_PREFIX,sid)
+            for history_key,raw in plane.conn.execute("SELECT key,value FROM system_meta WHERE key GLOB ?",
+                    (_PORT_WEB_AGENT_ROLLBACK_RESTART_HISTORY_PREFIX+sid+":*",)):
+                entry=_validate_agent_restart_history(json.loads(raw,object_pairs_hook=_unique_json),history_key,key)
+                if (old is None or old["request"]["issued_at"]<entry["successor"]["issued_at"]
+                        or request["issued_at"]<entry["successor"]["issued_at"]
+                        or request["digest"]==entry["attempt"]["request"]["digest"]):
+                    raise ValueError("local restart history pointer changed or replayed")
             _assert_restart_launch_cohort(plane,request,old)
             if old is not None:
                 if not isinstance(old,dict) or set(old) not in ({"request","ack"},{"request","ack","registration"}):
@@ -5618,7 +5735,9 @@ def store_agent_rollback_restart_observation(plane,request,*,root=None,observed_
                 if old["request"]==request:
                     return old["ack"]
                 if "registration" in old:
-                    raise ValueError("retained local restart registration requires dedicated recovery")
+                    if time.time()<old["request"]["expires_at"] or request["issued_at"]<old["request"]["expires_at"]:
+                        raise ValueError("retained local restart registration requires dedicated recovery")
+                    _archive_agent_restart_attempt(plane,old,request,key)
                 if old["request"]["server_epoch"]==observed_epoch and time.time()<old["request"]["expires_at"]:
                     raise ValueError("different rollback restart selection retained")
             ack={"version":1,"state":"RESTART_REVIEW_OBSERVED","activation":"NOT_ACTIVE",
@@ -6327,6 +6446,17 @@ def _port_rollback_holds(plane):
         if sid not in result or _rollback_restart_record(plane,sid,result[sid],
                 _rollback_publication_preparation(plane,sid,result[sid])) is None:
             raise ValueError("orphan rollback restart selection")
+    for key,raw in plane.conn.execute("SELECT key,value FROM system_meta WHERE key GLOB ?",
+            (_PORT_WEB_ROLLBACK_RESTART_HISTORY_PREFIX+"*",)):
+        entry=json.loads(raw,object_pairs_hook=_unique_json)
+        sid=entry.get("attempt",{}).get("request",{}).get("publication_id") if isinstance(entry,dict) else None
+        if sid not in result:
+            raise ValueError("orphan rollback restart history")
+        prepared=_rollback_publication_preparation(plane,sid,result[sid])
+        _validate_restart_history_entry(plane,sid,result[sid],prepared,entry,key)
+        active=_rollback_restart_record(plane,sid,result[sid],prepared)
+        if active is None or active["request"]["issued_at"]<entry["successor"]["request"]["issued_at"] or active["request"]==entry["attempt"]["request"]:
+            raise ValueError("rollback restart history active pointer changed")
     return result
 
 
@@ -8596,12 +8726,14 @@ class NativePortRollbackReservation:
             result["digest"]=_web_ingress_digest(result)
             return result
 
-    def select_committed_cold_restart(self,sid,preparation_digest,current_epoch,*,registration_request=None):
+    def select_committed_cold_restart(self,sid,preparation_digest,current_epoch,*,registration_request=None,retire_request=None):
         """Explicit internal request; a review alone remains read-only."""
         from frp_control_locks import acquire_lifecycle_lock
         from frp_server_config import load_config
         import drlink_mcp_tls as tls
         plane=self.plane
+        if registration_request is not None and retire_request is not None:
+            raise ValueError("restart selection operations are exclusive")
         review=self.review_committed_cold_recovery(sid,preparation_digest,current_epoch)
         with acquire_lifecycle_lock(self.generation.base,timeout=30),self.allocator.remote_service_transaction():
             hold=_port_rollback_holds(plane).get(sid)
@@ -8635,7 +8767,11 @@ class NativePortRollbackReservation:
                 if not current() or plan_pending_web_ingress(plane)["digest"]!=review["plan_digest"]:
                     raise ValueError("rollback restart selected authority changed")
                 if registration_request is None:
-                    value=_write_rollback_restart_selection(plane,hold,prepared,review)
+                    if retire_request is None:
+                        value=_write_rollback_restart_selection(plane,hold,prepared,review)
+                    else:
+                        value=_write_rollback_restart_selection(plane,hold,prepared,review,
+                            retire_request=retire_request,public_key=state["clients"][intent["owner_id"]]["mgmt_pubkey"])
                 else:
                     client=state["clients"][intent["owner_id"]]
                     value=_write_rollback_restart_registration(plane,hold,prepared,review,
@@ -8644,6 +8780,7 @@ class NativePortRollbackReservation:
                     raise ValueError("rollback restart native authority changed during selection")
                 return value
             value=plane.operate("select committed Port restart",
+                "Retire expired attempt with fresh native absence; no data admission" if retire_request is not None else
                 "Fresh signed review; no registration authority" if registration_request is None else
                 "Fresh bounded native registration; no data admission",writer)
             return {"state":"RESTART_REVIEW_SELECTED" if registration_request is None else

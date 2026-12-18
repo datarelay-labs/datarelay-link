@@ -4063,6 +4063,10 @@ class HsiServiceHostnames(unittest.TestCase):
                                                 "port_web_rollback_restart_child":child})
                                             self.assertEqual(response["port_web_rollback_restart_child"],child)
                                             self.assertEqual(f._rollback_restart_record(self.plane,sid,hold,prepared)["registration"]["child"],child)
+                                            with self.assertRaisesRegex(ValueError,"expired challenge"):
+                                                owner.select_committed_cold_restart(sid,prepared["digest"],epoch,
+                                                    retire_request=req["digest"])
+
                                             with self.assertRaises(sync.MgmtSyncError):
                                                 sync.server_report_agent_lifecycle(self.plane,auth,{**registration_caps,
                                                     "port_web_rollback_restart_child":f.sign_agent_restart_child(ap,req,new_grant,
@@ -4112,6 +4116,70 @@ class HsiServiceHostnames(unittest.TestCase):
                                                     root=str(agent_root),observed_epoch=epoch)
                                             with self.assertRaisesRegex(ValueError,"expired"):
                                                 f.store_agent_rollback_restart_observation(ap,req,root=str(agent_root),observed_epoch=epoch)
+                                            old_server=f._rollback_restart_record(self.plane,sid,hold,prepared)
+                                            old_agent=f._read_port_web_operation(ap,f._PORT_WEB_AGENT_ROLLBACK_RESTART_PREFIX,sid)
+                                            # Expiry is not an absence receipt; failed observation cannot rotate.
+                                            with mock.patch.object(f,"_port_cold_frontend_identity",return_value=new_cold), \
+                                                 mock.patch.object(f,"observe_port_rollback_candidate_absence",
+                                                    side_effect=ValueError("native absence unavailable")):
+                                                with self.assertRaisesRegex(ValueError,"native absence unavailable"):
+                                                    owner.select_committed_cold_restart(sid,prepared["digest"],epoch,
+                                                        retire_request=req["digest"])
+                                            self.assertEqual(f._rollback_restart_record(self.plane,sid,hold,prepared),old_server)
+                                            retired_absence={**new_absence,"observed_at":req["expires_at"],
+                                                "journal_identity":f._main_frps_journal_identity(journal)}
+                                            retired_absence["digest"]=f._web_ingress_digest({k:v for k,v in retired_absence.items() if k!="digest"})
+                                            with mock.patch.object(f,"_port_cold_frontend_identity",return_value=new_cold), \
+                                                 mock.patch.object(f,"observe_port_rollback_candidate_absence",return_value=retired_absence), \
+                                                 mock.patch.object(drlink_mcp_tls,"_read_private_relay_frontend_journal",return_value=None), \
+                                                 mock.patch.object(drlink_mcp_tls,"_read_web_resource_inventory",return_value={}):
+                                                with self.assertRaisesRegex(ValueError,"dedicated recovery"):
+                                                    owner.select_committed_cold_restart(sid,prepared["digest"],epoch)
+                                                with self.assertRaisesRegex(ValueError,"exact retained attempt"):
+                                                    owner.select_committed_cold_restart(sid,prepared["digest"],epoch,retire_request="0"*64)
+                                                replacement=owner.select_committed_cold_restart(sid,prepared["digest"],epoch,
+                                                    retire_request=req["digest"])
+                                                self.assertEqual(owner.select_committed_cold_restart(sid,prepared["digest"],epoch,
+                                                    retire_request=req["digest"]),replacement)
+                                                successor_req=replacement["request"]
+                                                self.assertNotEqual(successor_req["digest"],req["digest"])
+                                                self.assertIsNone(replacement["ack"])
+                                                self.assertNotIn("registration",replacement)
+                                                history=f._restart_history_for_publication(self.plane,sid,hold,prepared)
+                                                self.assertEqual(history[req["digest"]]["attempt"],old_server)
+                                                self.assertEqual(history[req["digest"]]["successor"],{k:replacement[k] for k in ("request","review","ack")})
+                                                response=sync.server_report_agent_lifecycle(self.plane,auth,registration_caps)
+                                                self.assertEqual(response["port_web_rollback_restart"],successor_req)
+                                                self.assertNotIn("port_web_rollback_restart_grant",response)
+                                                # A retained unwithdrawn launch cannot authorize local retirement.
+                                                ap.conn.execute("BEGIN IMMEDIATE")
+                                                try:
+                                                    f._write_agent_rollback_launch(ap,{**restart_launch,"state":"CONSUMED"})
+                                                    with self.assertRaisesRegex(ValueError,"unrelated rollback launch"):
+                                                        f._assert_restart_launch_cohort(ap,successor_req,old_agent)
+                                                finally:
+                                                    ap._rollback_open_transaction()
+                                                next_ack=f.store_agent_rollback_restart_observation(ap,successor_req,
+                                                    root=str(agent_root),observed_epoch=epoch)
+                                                local_history=f._read_port_web_operation(ap,f._PORT_WEB_AGENT_ROLLBACK_RESTART_HISTORY_PREFIX,
+                                                    sid+":"+req["digest"])
+                                                self.assertEqual(local_history["attempt"],old_agent)
+                                                self.assertEqual(local_history["successor"],successor_req)
+                                                sync.server_report_agent_lifecycle(self.plane,auth,{**registration_caps,
+                                                    "port_web_rollback_restart_ack":next_ack})
+                                                next_issued=owner.select_committed_cold_restart(sid,prepared["digest"],epoch,
+                                                    registration_request=successor_req["digest"])
+                                                next_grant=next_issued["registration"]["grant"]
+                                                self.assertNotEqual(next_grant["digest"],new_grant["digest"])
+                                                next_proof=f.store_agent_restart_registration(ap,successor_req,next_ack,next_grant,
+                                                    root=str(agent_root),observed_epoch=epoch)
+                                                sync.server_report_agent_lifecycle(self.plane,auth,{**registration_caps,
+                                                    "port_web_rollback_restart_proof":next_proof})
+                                                self.assertFalse(restart_gate(new_content))
+                                                self.assertTrue(f.port_rollback_candidate_fenced(self.plane,ri["candidate_proxy_name"]))
+                                                self.assertEqual(dict(self.plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone()),
+                                                    review["successor_publication"])
+                                                self.assertEqual(real.load_registry(),successor)
                                 self.plane.conn.execute("BEGIN IMMEDIATE")
                                 try:
                                     self.plane.conn.execute("DELETE FROM system_meta WHERE key=?",
