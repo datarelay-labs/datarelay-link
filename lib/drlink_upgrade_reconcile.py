@@ -943,10 +943,27 @@ def rematerialize_published_targets_for_managed_host(
     return changed
 
 
-def retained_detached_port_status(pub) -> tuple[str, str, bool]:
-    """Project desired status without asserting detached native health."""
+def retained_detached_port_status(pub, plane=None) -> tuple[str, str, bool]:
+    """Project desired status without asserting detached native health.
+
+    With ``plane`` the already-recorded native restart evidence refines the
+    reason only. It never raises a service to HEALTHY: traffic verification is
+    separate, and nothing here probes or schedules work.
+    """
     if not pub["enabled"]:
         return "DISABLED", "", False
+    if plane is not None:
+        from frp_frontend import retained_restart_serving_view
+        view = retained_restart_serving_view(plane, pub["id"])
+        if view is not None:
+            state = view["state"]
+            if state == "OPERATOR_STOPPED":
+                return "DISABLED", "운영자 중지됨 · 재개 전까지 serving 하지 않음", False
+            if state == "FAILED":
+                return "DEGRADED", "복구 실패 · serving 철회됨 (원인: %s)" % view["cause"], False
+            if state == "TRAFFIC_PENDING":
+                observed = datetime.fromtimestamp(view["observed_at"], timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                return "DEGRADED", "복구 확인됨 · 트래픽 검증 대기 (Agent 관측 %s)" % observed, False
     return "DEGRADED", "Retained detached Port generation; use native verification.", False
 
 
@@ -988,7 +1005,7 @@ def effective_remote_service_status(
         # Detached runtime ownership is intentionally not an enabled legacy
         # Registry proxy. Never free it or claim native health from generic
         # status evidence.
-        return retained_detached_port_status(pub)
+        return retained_detached_port_status(pub, plane)
     if _port_web_execution(plane,pub["id"]) is not None:
         return "DEGRADED","Legacy Port retirement retained.",False
     dest = str(meta["destination_name"] if meta else "") or ""

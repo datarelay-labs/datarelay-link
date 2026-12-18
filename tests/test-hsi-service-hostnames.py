@@ -10277,5 +10277,62 @@ class HsiServiceHostnames(unittest.TestCase):
         self.assertIsNone(f.restart_serving_reselection_selection(selected, history((a0, selected)), "e1", now=now))
 
 
+    def test_retained_detached_status_distinguishes_failure_pending_traffic_and_operator_stop(self):
+        """Status reads only the recorded native evidence and never reports HEALTHY."""
+        import time
+        import drlink_upgrade_reconcile as ur
+        f = frp_frontend
+        now = int(time.time())
+        pub = {"id": "svc", "enabled": 1}
+
+        def record(serving=None, continuation=None):
+            registration = {}
+            if serving is not None:
+                registration["serving"] = serving
+            if continuation is not None:
+                registration["continuation"] = continuation
+            return {"request": {"digest": "r" * 64}, "registration": registration}
+
+        def status(value, enabled=1):
+            with mock.patch.object(f, "_port_rollback_holds", return_value={"svc": {"h": 1}}), \
+                 mock.patch.object(f, "_rollback_publication_preparation", return_value={"digest": "p" * 64}), \
+                 mock.patch.object(f, "_rollback_restart_record", return_value=value):
+                return ur.retained_detached_port_status({"id": "svc", "enabled": enabled}, self.plane)
+
+        acked = {"lease": {"issued_at": now - 5, "expires_at": now + 60},
+                 "receipt": {"observation": {"observed_at": now - 2}}}
+        state, reason, stale = status(record(continuation=acked))
+        self.assertEqual((state, stale), ("DEGRADED", False))
+        self.assertIn("복구 확인됨 · 트래픽 검증 대기", reason)
+        # A selected (desired serving) child with a current ack is still only pending traffic.
+        state, reason, _ = status(record(serving={"state": "RESTART_SERVING_SELECTED"}, continuation=acked))
+        self.assertEqual(state, "DEGRADED")
+        self.assertIn("트래픽 검증 대기", reason)
+        # Expired continuation, safety withdrawal: actual failure, never pending.
+        expired = {"lease": {"issued_at": now - 90, "expires_at": now - 1},
+                   "receipt": {"observation": {"observed_at": now - 30}}}
+        state, reason, _ = status(record(continuation=expired))
+        self.assertEqual(state, "DEGRADED")
+        self.assertIn("복구 실패", reason)
+        state, reason, _ = status(record(serving={"withdrawal": {"cause": "safety_suspend"}}, continuation=acked))
+        self.assertIn("복구 실패", reason)
+        self.assertIn("safety_suspend", reason)
+        # Operator stop is distinct and wins over any acknowledgement.
+        state, reason, _ = status(record(serving={"operator_stop": {}, "withdrawal": {"cause": "safety_suspend"}},
+                                         continuation=acked))
+        self.assertEqual(state, "DISABLED")
+        self.assertIn("운영자 중지됨", reason)
+        # Unacknowledged, revoked, or absent evidence keeps the original conservative reason.
+        for value in (record(continuation={"lease": acked["lease"], "receipt": None}),
+                      record(continuation={**acked, "revocation": {}}), None):
+            state, reason, _ = status(value)
+            self.assertEqual(state, "DEGRADED")
+            self.assertIn("use native verification", reason)
+        # Disabled publication stays DISABLED without reading any record.
+        self.assertEqual(ur.retained_detached_port_status({"id": "svc", "enabled": 0}, self.plane)[0], "DISABLED")
+        # Without a plane the legacy behavior is unchanged.
+        self.assertIn("use native verification", ur.retained_detached_port_status(pub)[1])
+
+
 if __name__ == "__main__":
     unittest.main()

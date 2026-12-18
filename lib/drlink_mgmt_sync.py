@@ -4409,7 +4409,7 @@ def server_report_remote_service_status(plane, auth: MgmtAuthContext, body: dict
                     # Legacy status reports cannot rewrite a held detached
                     # publication or release its reserved endpoint. Native
                     # continuation is the separate evidence path.
-                    status, reason, _ = retained_detached_port_status(pub)
+                    status, reason, _ = retained_detached_port_status(pub, plane)
                     projection = _canonical_status_projection(name, pub, None, status, reason)
                     projection.update(runtime_verified=False,publication_id=pub["id"],
                         publication_generation=int(pub["row_version"]))

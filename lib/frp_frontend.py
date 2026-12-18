@@ -5775,6 +5775,36 @@ def retained_detached_port_publication(plane,sid):
     return _rollback_publication_preparation(plane,sid,hold) is not None
 
 
+def retained_restart_serving_view(plane,sid):
+    """Read-only status view of the durable restart record.
+
+    Never probes, schedules, refreshes or admits traffic: it only reads what
+    the native owner already recorded. Agent acknowledgement is not traffic
+    verification, so a confirmed child is reported as pending, never healthy.
+    """
+    import time
+    try:
+        hold=_port_rollback_holds(plane).get(sid)
+        prepared=_rollback_publication_preparation(plane,sid,hold) if hold is not None else None
+        value=_rollback_restart_record(plane,sid,hold,prepared) if prepared is not None else None
+    except Exception:
+        return None
+    if value is None:
+        return None
+    registration=value.get("registration",{})
+    serving=registration.get("serving")
+    continuation=registration.get("continuation")
+    if serving is not None and "operator_stop" in serving:
+        return {"state":"OPERATOR_STOPPED"}
+    if serving is not None and "withdrawal" in serving:
+        return {"state":"FAILED","cause":str(serving["withdrawal"].get("cause","withdrawn"))}
+    if continuation is None or "revocation" in continuation or continuation.get("receipt") is None:
+        return None
+    if int(time.time())>=continuation["lease"]["expires_at"]:
+        return {"state":"FAILED","cause":"continuation_expired"}
+    return {"state":"TRAFFIC_PENDING","observed_at":int(continuation["receipt"]["observation"]["observed_at"])}
+
+
 def _restart_serving_scope_digest(plan,sid):
     """Bind selected serving to this publication's own Web plan scope.
 
