@@ -2825,6 +2825,14 @@ def build_catalog_payload(plane, *, machine_id: Optional[str] = None) -> dict:
         payload["pendingWebSelectorCAS"] = 1
         payload["pendingWebPriorSelectorCAS"] = 1
         payload["pendingWebOriginIntent"] = 1
+        # FQDN-first for new Web services is advertised only when this Server can
+        # actually allocate (an explicit publication domain). Clients never guess.
+        try:
+            from frp_server_config import load_config as _load_cfg, publication_domain as _pub_domain
+            if _pub_domain(_load_cfg(Path(plane.root or "/") / "etc/drlink/config.json")):
+                payload["pendingWebFqdnFirst"] = 1
+        except Exception:
+            pass
         # The same resolver used by the write transaction supplies the exact
         # effective binding; clients never infer it from display-only addresses.
         # This helper also serves internal owner-filtered projections for

@@ -2231,6 +2231,12 @@ def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
             hostname_review = "Public Hostname: %s" % (hostname or "-")
             if not hostname_prompted:
                 hostname_review += " (optional; select Edit to set)"
+            if (not existing and not session.inline
+                    and v24.agent_new_web_fqdn_first(plane, name, service)
+                    and _ask_choice(io, "Publication (new Web service)",
+                                    ["FQDN (default; reserved, not exposed)",
+                                     "Port (legacy, explicit)"]).startswith("FQDN")):
+                return _reviewed_web_wizard(plane,io,name,initial=session.draft)
             action = _review_menu(
                 io,
                 session,
@@ -2357,6 +2363,12 @@ def run_managed_remote_service_wizard(plane: ControlPlane, host: str, name: str)
                 hostname = normalize_public_hostname_change(stored_hostname, hostname) or ""
             session.draft = {"destination": destination, "service": service, "enabled": enabled,
                              "public_hostname": hostname}
+            if (not existing and not session.inline
+                    and v24.managed_new_web_fqdn_first(plane, client["id"], name, service)
+                    and _ask_choice(io, "Publication (new Web service)",
+                                    ["FQDN (default; reserved, not exposed)",
+                                     "Port (legacy, explicit)"]).startswith("FQDN")):
+                return _reviewed_web_wizard(plane,io,name,client=client,initial=session.draft)
             action = _review_menu(io, session, [
                 "Managed Host : %s" % (client["label"] or client["id"]),
                 "Name         : %s" % name,

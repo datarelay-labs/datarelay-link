@@ -1762,10 +1762,12 @@ class MgmtApiAuthTests(unittest.TestCase):
             finally:
                 set_wizard_io(None)
             return "".join(out)
-        text=run(["","https","","4","3"])
+        # Explicit Port-first review still offers the reviewed FQDN alternative.
+        text=run(["","https","","2","4","3"])
         self.assertIn("Publication : FQDN",text)
         self.assertEqual(self._snapshot()["services"],0)
-        text=run(["","https","","4","1"])
+        # New classified Web service on a confirmed Server: FQDN is the first choice.
+        text=run(["","https","","1","1"])
         self.assertIn("TLS Mode    : server",text)
         row=mgmt.cached_pending_web_publications(agent)[0]
         self.assertEqual(row["destination"],"this-host")

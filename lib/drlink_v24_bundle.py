@@ -484,6 +484,18 @@ def _pending_web_bundle_catalog(plane, entries):
     return catalog, {r["name"].casefold(): r for r in rows}, cached
 
 
+def _new_web_fqdn_first_item(plane, item, catalog):
+    """A new bare (name/destination/service/enabled) item on an Agent whose Server confirms support."""
+    if catalog is None or not isinstance(item.get("name"), str):
+        return False
+    fields = {k: v for k, v in item.items() if k != "name"}
+    if str(fields.get("state") or "").strip().lower() == "present":
+        fields.pop("state")
+    if not v24.fqdn_first_fields_eligible(fields):
+        return False
+    return v24.agent_new_web_fqdn_first(plane, item["name"].strip(), fields["service"], catalog=catalog)
+
+
 def _prepare_pending_web_change(plane, item, current, catalog):
     """Create a reviewed, pending-only change; no live mutation during planning."""
     from frp_hostname import normalize_public_hostname
@@ -1944,6 +1956,8 @@ def prepare_v24_plan(
             key = str(raw_item.get("name") or "").strip().casefold()
             current = pending.get(key)
             explicit = raw_item.get("publication") == "fqdn" or bool(set(raw_item) & (WEB_SERVICE_KEYS - REMOTE_SERVICE_KEYS))
+            if not current and not explicit and key not in cached and _new_web_fqdn_first_item(plane, raw_item, catalog):
+                explicit = True  # FQDN-first for a new Web service; an explicit publication keeps its meaning
             if current or explicit:
                 if current and not explicit and key not in cached and str(raw_item.get("state") or "").lower() != "absent":
                     _bundle_error("Remote Service '%s' has a pending FQDN not previously observed; explicitly select publication: fqdn or synchronize and review" % raw_item.get("name"))

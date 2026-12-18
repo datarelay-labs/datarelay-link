@@ -1764,6 +1764,10 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             resource="Remote Service", allowed_hint="service, destination, publication fqdn|port, hostname, application, public-scheme, tls, origin-host, origin-tls-name, origin-trust, enabled|disabled")
         if kv.get("publication","port") not in ("port","fqdn"):
             raise ControlPlaneError("Publication must be fqdn or port")
+        if (not pending and v24.fqdn_first_fields_eligible(kv)
+                and v24.managed_new_web_fqdn_first(plane,plane.require_client(host)["id"],name,kv.get("service"))):
+            kv["publication"] = "fqdn"
+            sys.stdout.write("Publication: FQDN (default for a new Web service; use publication port for legacy Port)\n")
         if pending or kv.get("publication") == "fqdn":
             result = v24.change_pending_web_managed(plane,host,name,kv)
             _print_pending_web(result)
@@ -2137,6 +2141,10 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         if kv.get("publication","port") not in ("port","fqdn"):
             raise ControlPlaneError("Publication must be fqdn or port")
         pending = v24.resolve_agent_pending_web_for_edit(plane,name)
+        if (not pending and v24.fqdn_first_fields_eligible(kv)
+                and v24.agent_new_web_fqdn_first(plane,name,kv.get("service"))):
+            kv["publication"] = "fqdn"
+            sys.stdout.write("Publication: FQDN (default for a new Web service; use publication port for legacy Port)\n")
         if pending or kv.get("publication") == "fqdn":
             if kv.get("publication","fqdn") != "fqdn":
                 raise ControlPlaneError("FQDN to port migration is not implemented")

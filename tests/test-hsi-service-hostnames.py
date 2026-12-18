@@ -9779,10 +9779,10 @@ class HsiServiceHostnames(unittest.TestCase):
                 set_wizard_io(None)
             return "".join(out)
         before=self.plane.current_revision()
-        text=run(["","https","","none","4","3"])
+        text=run(["","https","","none","2","4","3"])
         self.assertIn("Publication : FQDN (PENDING_INGRESS",text)
         self.assertEqual(self.plane.current_revision(),before)
-        text=run(["","https","","none","4","1"])
+        text=run(["","https","","none","2","4","1"])
         self.assertIn("TLS Mode    : server",text)
         row=v24.pending_web_managed_record(self.plane,OWNER_A,"portal")
         self.assertEqual(row["destination"],"this-host")
@@ -9852,6 +9852,89 @@ class HsiServiceHostnames(unittest.TestCase):
             self.assertEqual(plan.raw["remoteServices"][0]["publication"],"port")
         with self.assertRaisesRegex(BundleError,"unsupported port publication"):
             _validate_remote_service_item({"name":"x","destination":"this-host","service":"https","publication":"invalid"})
+
+    def _fqdn_first_environment(self, *, domain=True):
+        cfg=Path(self.tmp,"etc/drlink/config.json")
+        registry=Path(self.tmp,"var/lib/drlink/runtime/client-inventory.json")
+        registry.parent.mkdir(parents=True,exist_ok=True)
+        registry.write_text(json.dumps({"schema_version":2,"clients":{OWNER_A:{"services":{}}}}))
+        body={"role":"server","registry_file":str(registry)}
+        if domain:
+            body["publication_domain"]="web.example.com"
+        cfg.write_text(json.dumps(body))
+
+    def test_fqdn_first_default_applies_only_to_new_classified_web_services(self):
+        self._fqdn_first_environment()
+        row=self.plane.conn.execute("SELECT name,type,application FROM service_objects WHERE name='https'").fetchone()
+        self.assertEqual((row["type"],row["application"]),("tcp","https"))
+        # Unclassified/ordinary objects keep the legacy Port request path.
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.handle_set(self.plane,["managed-host",OWNER_A,
+                "remote-service","ssh-access","service","ssh","enabled"]),0)
+        self.assertIsNone(v24.pending_web_managed_record(self.plane,OWNER_A,"ssh-access"))
+        self.assertIsNotNone(self.plane.conn.execute(
+            "SELECT 1 FROM managed_remote_service_requests WHERE name='ssh-access'").fetchone())
+        # Explicit Port always means the legacy request, even for a Web-classified object.
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.handle_set(self.plane,["managed-host",OWNER_A,
+                "remote-service","legacy-web","service","http","enabled","publication","port"]),0)
+        self.assertIsNone(v24.pending_web_managed_record(self.plane,OWNER_A,"legacy-web"))
+        self.assertIsNotNone(self.plane.conn.execute(
+            "SELECT 1 FROM managed_remote_service_requests WHERE name='legacy-web'").fetchone())
+        # A new classified Web service takes FQDN without any publication token.
+        out=io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cli.handle_set(self.plane,["managed-host",OWNER_A,
+                "remote-service","portal","service","https","enabled"]),0)
+        record=v24.pending_web_managed_record(self.plane,OWNER_A,"portal")
+        self.assertEqual(record["public_hostname"],"portal.web.example.com")
+        self.assertIn("default for a new Web service",out.getvalue())
+        self.assertIsNone(self.plane.conn.execute(
+            "SELECT 1 FROM managed_remote_service_requests WHERE name='portal'").fetchone())
+        self.assertIsNone(self.plane.conn.execute(
+            "SELECT public_port FROM published_services WHERE name='portal'").fetchone()[0])
+        # Without a Server publication domain support is not confirmed: legacy Port path.
+        self._fqdn_first_environment(domain=False)
+        self.assertFalse(v24.managed_new_web_fqdn_first(self.plane,OWNER_A,"nodomain","https"))
+        self._fqdn_first_environment()
+        self.assertTrue(v24.managed_new_web_fqdn_first(self.plane,OWNER_A,"nodomain","http"))
+        # An existing pending FQDN record or queued Port request is never re-defaulted.
+        self.assertFalse(v24.managed_new_web_fqdn_first(self.plane,OWNER_A,"portal","https"))
+        self.assertFalse(v24.managed_new_web_fqdn_first(self.plane,OWNER_A,"legacy-web","http"))
+        self.assertFalse(v24.managed_new_web_fqdn_first(self.plane,OWNER_A,"ssh-access","ssh"))
+
+    def test_fqdn_first_catalog_and_agent_decision_fail_closed(self):
+        import drlink_mgmt_sync as mgmt
+        self._fqdn_first_environment()
+        catalog=mgmt.build_catalog_payload(self.plane,machine_id=OWNER_A)
+        self.assertEqual(catalog["pendingWebFqdnFirst"],1)
+        self.assertTrue(v24.catalog_new_web_fqdn_first(catalog,"https"))
+        self.assertTrue(v24.catalog_new_web_fqdn_first(catalog,"HTTPS"))
+        self.assertFalse(v24.catalog_new_web_fqdn_first(catalog,"ssh"))
+        self.assertFalse(v24.catalog_new_web_fqdn_first(catalog,"missing"))
+        self.assertFalse(v24.catalog_new_web_fqdn_first({**catalog,"pendingWebFqdnFirst":0},"https"))
+        self.assertFalse(v24.catalog_new_web_fqdn_first({k:v for k,v in catalog.items() if k!="pendingWebFqdnFirst"},"https"))
+        self.assertFalse(v24.catalog_new_web_fqdn_first({**catalog,"pendingWebPublicationCAS":2},"https"))
+        self.assertFalse(v24.catalog_new_web_fqdn_first(None,"https"))
+        self._fqdn_first_environment(domain=False)
+        self.assertNotIn("pendingWebFqdnFirst",mgmt.build_catalog_payload(self.plane,machine_id=OWNER_A))
+        # Bare new-service requests only; any explicit field keeps legacy semantics.
+        eligible=v24.fqdn_first_fields_eligible
+        self.assertTrue(eligible({"service":"https","enabled":"yes"}))
+        self.assertTrue(eligible({"service":"https","enabled":"yes","destination":"this-host"}))
+        self.assertFalse(eligible({"service":"https"}))
+        self.assertFalse(eligible({"service":"https","enabled":"yes","publication":"port"}))
+        self.assertFalse(eligible({"service":"https","enabled":"yes","hostname":"a.example.com"}))
+        self.assertFalse(eligible({"service":"https","enabled":"yes","tls":"server"}))
+        # Agent: an existing Port definition or a Server-owned name never takes the default.
+        self.assertTrue(v24.agent_new_web_fqdn_first(self.plane,"fresh","https",catalog=catalog_domain(self,mgmt)))
+        self.plane.conn.execute("INSERT INTO agent_remote_services(name,destination,service_object,enabled,updated_at)"
+            " VALUES('old-port','this-host','https',0,'now')")
+        self.assertFalse(v24.agent_new_web_fqdn_first(self.plane,"OLD-PORT","https",catalog=catalog_domain(self,mgmt)))
+        owned={**catalog_domain(self,mgmt),"ownedRemoteServices":[{"name":"served"}]}
+        self.assertFalse(v24.agent_new_web_fqdn_first(self.plane,"Served","https",catalog=owned))
+        with mock.patch.object(mgmt,"fetch_server_catalog",side_effect=mgmt.MgmtUnavailableError("offline")):
+            self.assertFalse(v24.agent_new_web_fqdn_first(self.plane,"fresh","https"))
 
     def test_agent_pending_web_wizard_cancel_is_read_only(self):
         from drlink_v24_wizard import ScriptedIO,_reviewed_web_wizard
@@ -10333,6 +10416,11 @@ class HsiServiceHostnames(unittest.TestCase):
         # Without a plane the legacy behavior is unchanged.
         self.assertIn("use native verification", ur.retained_detached_port_status(pub)[1])
 
+
+
+def catalog_domain(test, mgmt):
+    test._fqdn_first_environment()
+    return mgmt.build_catalog_payload(test.plane,machine_id=OWNER_A)
 
 if __name__ == "__main__":
     unittest.main()

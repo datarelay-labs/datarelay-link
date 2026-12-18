@@ -7812,6 +7812,75 @@ def pending_web_managed_record(plane, client_id, name):
             **json.loads(row["publication_intent_json"])}
 
 
+_FQDN_FIRST_KEYS = frozenset({"destination", "service", "enabled"})
+
+
+def fqdn_first_fields_eligible(fields) -> bool:
+    """Only a bare new-service request may take the FQDN default.
+
+    Any explicit publication, hostname or Web field keeps the caller's stated
+    (legacy) semantics, and a request that cannot name service+enabled keeps
+    the legacy error path.
+    """
+    keys = set(fields)
+    return "publication" not in keys and {"service", "enabled"} <= keys and keys <= _FQDN_FIRST_KEYS
+
+
+def catalog_new_web_fqdn_first(catalog, service) -> bool:
+    """Server-confirmed support plus an explicit http/https Service Object.
+
+    Web intent is never inferred from a port, a name or an unclassified TCP object.
+    """
+    if (not isinstance(catalog, dict) or not isinstance(service, str)
+            or type(catalog.get("pendingWebPublicationCAS")) is not int or catalog["pendingWebPublicationCAS"] != 1
+            or type(catalog.get("pendingWebFqdnFirst")) is not int or catalog["pendingWebFqdnFirst"] != 1):
+        return False
+    objects = [r for r in catalog.get("serviceObjects", []) if isinstance(r, dict)
+               and str(r.get("name", "")).casefold() == service.casefold()]
+    return len(objects) == 1 and objects[0].get("type") == "tcp" and objects[0].get("application") in ("http", "https")
+
+
+def managed_new_web_fqdn_first(plane, client_id, name, service) -> bool:
+    """Server-side: new, explicitly Web-classified service on a publication-domain Server."""
+    from frp_server_config import load_config, publication_domain
+    if not isinstance(service, str):
+        return False
+    try:
+        if not publication_domain(load_config(Path(plane.root or "/") / "etc/drlink/config.json")):
+            return False
+    except Exception:
+        return False
+    obj = get_service_object(plane, service)
+    if not obj or obj["type"] != "tcp" or obj["application"] not in ("http", "https"):
+        return False
+    if pending_web_managed_record(plane, client_id, name) or _managed_remote_service_definition(plane, client_id, name):
+        return False
+    return plane.conn.execute(
+        "SELECT 1 FROM managed_remote_service_requests "
+        "WHERE client_id=? AND name=? COLLATE NOCASE AND status='PENDING'", (client_id, name)).fetchone() is None
+
+
+def agent_new_web_fqdn_first(plane, name, service, *, catalog=None) -> bool:
+    """Agent-side: only when the authenticated Server catalog confirms support.
+
+    An unreachable or legacy Server leaves the legacy Port behaviour; support is
+    never assumed.
+    """
+    import drlink_mgmt_sync as mgmt
+    try:
+        if plane.conn.execute("SELECT 1 FROM agent_remote_services WHERE name=? COLLATE NOCASE", (name,)).fetchone():
+            return False
+        if catalog is None:
+            catalog = mgmt.fetch_server_catalog(root=plane.root)
+        mgmt.pending_web_catalog_records(catalog)
+    except Exception:
+        return False
+    if any(isinstance(r, dict) and str(r.get("name", "")).casefold() == name.casefold()
+           for r in catalog.get("ownedRemoteServices", [])):
+        return False
+    return catalog_new_web_fqdn_first(catalog, service)
+
+
 def change_pending_web_managed(plane, host, name, fields, *, cancel=False, observed=None, reviewed=None, selector_review=None):
     """Server-owned reservation, not an Agent application or port request."""
     from frp_control_locks import ExclusiveFileLock, LockTimeout, registry_lock_path
