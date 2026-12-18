@@ -9048,6 +9048,84 @@ class HsiServiceHostnames(unittest.TestCase):
                 # The probe only sent its ClientHello; no application origin
                 # response or policy decision is fabricated.
 
+    def test_frontend_retirement_retries_exact_final_verification_without_recovery_replay(self):
+        import hashlib
+        import runpy
+        import threading
+        from types import SimpleNamespace
+        plugin=runpy.run_path(str(ROOT/"server/frp-access-plugin.py"))
+        owner=object.__new__(plugin["SharedRelayFrontendOwner"])
+        root=Path(self.tmp)
+        path=root/"etc/drlink/frontend.conf"
+        clean=b"stream { }\n"
+        digest=hashlib.sha256(clean).hexdigest()
+        path.write_bytes(b"old frontend\n")
+        scheduler=mock.Mock()
+        scheduler.reaped.return_value=True
+        scheduler.paths_absent.return_value=True
+        predecessor=mock.Mock()
+        predecessor.reaped.return_value=True
+        predecessor.paths_absent.return_value=True
+        resources=mock.Mock(transferred=True)
+        stage={"resources":resources}
+        owner._web_stage=stage
+        owner._web_successor=None
+        owner._web_predecessor={"previous":True}
+        owner._retained_web_stages=[]
+        owner.blocked=False
+        owner.sha256="0"*64
+        owner.reviews=[{"lease_id":"retiring-lease"}]
+        owner.generation=mock.Mock(base=root,path=path)
+        owner.generation.verify_exact.return_value=False
+        supervisor=SimpleNamespace(_lock=threading.RLock(),_ingress=scheduler,
+            _draining_ingress=predecessor,_web_resources=resources,_plane=self.plane,
+            _allocator=mock.Mock(),_lanes={},stop=mock.Mock())
+        owner.supervisor=supervisor
+        result={"state":"RECOVERED","config_sha256":digest,"activation":"NOT_ACTIVE"}
+        def native_retired(*args,**kwargs):
+            path.write_bytes(clean)
+            return result
+        tls=drlink_mcp_tls
+        with mock.patch.object(tls,"recover_private_relay_frontend",side_effect=native_retired) as retire:
+            with self.assertRaisesRegex(ValueError,"generation verification failed"):
+                owner.retire_web_generation()
+            self.assertIs(owner._web_stage,stage)
+            self.assertIs(supervisor._ingress,scheduler)
+            self.assertIs(supervisor._draining_ingress,predecessor)
+            self.assertTrue(owner.blocked)
+            self.assertEqual(owner.sha256,"0"*64)
+            path.write_bytes(b"foreign frontend\n")
+            with self.assertRaisesRegex(ValueError,"retirement remains unconfirmed"):
+                owner.reconcile_lifecycle()
+            path.write_bytes(clean)
+            predecessor.paths_absent.return_value=False
+            with self.assertRaisesRegex(ValueError,"retirement remains unconfirmed"):
+                owner.reconcile_lifecycle()
+            predecessor.paths_absent.return_value=True
+            # A native check that observes a concurrent write cannot publish a receipt.
+            def unstable(expected):
+                path.write_bytes(b"changed during proof\n")
+                return True
+            owner.generation.verify_exact.side_effect=unstable
+            with self.assertRaisesRegex(ValueError,"retirement remains unconfirmed"):
+                owner.reconcile_lifecycle()
+            self.assertIs(owner._web_stage,stage)
+            path.write_bytes(clean)
+            owner.generation.verify_exact.side_effect=None
+            owner.generation.verify_exact.return_value=True
+            self.assertEqual(owner.reconcile_lifecycle(),result)
+            retire.assert_called_once()
+        self.assertEqual(owner.generation.verify_exact.call_args.args[0],
+                         tls._expected_relay_generation(clean,[]))
+        self.assertEqual(owner.sha256,digest)
+        self.assertFalse(owner.blocked)
+        self.assertIsNone(owner._web_stage)
+        self.assertIsNone(supervisor._ingress)
+        self.assertIsNone(supervisor._draining_ingress)
+        self.assertIsNone(supervisor._web_resources)
+        self.assertIsNone(owner._pending_web_retirement_verification)
+        supervisor.stop.assert_not_called()
+
     def test_ingress_scheduler_startup_fences_partial_listener_registration(self):
         import runpy
         import selectors

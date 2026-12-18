@@ -3174,6 +3174,9 @@ class SharedRelayFrontendOwner:
         """
         import drlink_mcp_tls as tls
         with self.supervisor._lock:
+            pending=getattr(self,"_pending_web_retirement_verification",None)
+            if pending is not None:
+                return self._finish_web_retirement_verification(pending)
             # A published candidate cannot be stopped by the ordinary
             # unpublished cleanup loop. Remove its exact SNI first.
             if (self._web_stage is not None and not self.blocked
@@ -5454,6 +5457,48 @@ class SharedRelayFrontendOwner:
                 self.retire_ingress()
                 raise
 
+    def _finish_web_retirement_verification(self,pending):
+        """Read back an already completed native retirement before forgetting it."""
+        import hashlib
+        import drlink_mcp_tls as tls
+        from frp_control_locks import ExclusiveFileLock,lifecycle_lock_path
+        supervisor=self.supervisor
+        stage,scheduler,predecessor,result,digest=pending
+
+        def read_clean():
+            raw=self.generation.path.read_bytes()
+            if (getattr(self,"_pending_web_retirement_verification",None) is not pending
+                    or self._web_stage is not stage or supervisor._ingress is not scheduler
+                    or getattr(supervisor,"_draining_ingress",None) is not predecessor
+                    or hashlib.sha256(raw).hexdigest()!=digest
+                    or tls._relay_frontend_marker(raw) is not None
+                    or tls._web_frontend_marker(raw) is not None
+                    or tls._read_web_resource_inventory(self.generation.base)
+                    or tls._read_private_relay_frontend_journal(self.generation.base) is not None
+                    or any(item is not None and (not item.reaped() or not item.paths_absent())
+                           for item in (scheduler,predecessor))):
+                raise ValueError("shared web retirement remains unconfirmed")
+            return raw
+
+        with ExclusiveFileLock(lifecycle_lock_path(self.generation.base),timeout=30):
+            target=read_clean()
+            if self.generation.verify_exact(tls._expected_relay_generation(target,[])) is not True:
+                raise ValueError("clean relay generation verification failed")
+            if read_clean()!=target:
+                raise ValueError("clean relay generation changed during retirement verification")
+            supervisor._ingress=None
+            supervisor._draining_ingress=None
+            supervisor._web_resources=None
+            self._web_stage=None
+            self._web_successor=None
+            self._web_predecessor=None
+            self._retained_web_stages=[]
+            self.sha256=digest
+            self.reviews=[]
+            self._pending_web_retirement_verification=None
+            self.blocked=False
+        return result
+
     def retire_web_generation(self):
         """Fence entire Web generation, retire leases, then recover clean.
 
@@ -5464,6 +5509,9 @@ class SharedRelayFrontendOwner:
         import frp_frontend as frontend
         with self.supervisor._lock:
             self.blocked=True
+            pending=getattr(self,"_pending_web_retirement_verification",None)
+            if pending is not None:
+                return self._finish_web_retirement_verification(pending)
             stage=self._web_stage
             if stage is None:
                 raise ValueError("shared web generation owner missing")
@@ -5506,25 +5554,12 @@ class SharedRelayFrontendOwner:
                 port_recovery=(self.supervisor._plane,self.supervisor._allocator)
                     if self.generation.base==Path("/") else None,
                 local_retirement=local_retirement)
-            if (tls._read_web_resource_record(self.generation.base) is not None
-                    or tls._read_private_relay_frontend_journal(self.generation.base) is not None
-                    or any(item is not None and not item.paths_absent() for item in (scheduler,predecessor))):
-                raise ValueError("shared web retirement remains unconfirmed")
-            self.supervisor._ingress=None
-            self.supervisor._draining_ingress=None
-            self.supervisor._web_resources=None
-            self._web_stage=None
-            self._web_successor=None
-            self._web_predecessor=None
-            self._retained_web_stages=[]
-            self.sha256=result.get("config_sha256",self.sha256)
-            self.reviews=[]
-            # A verified empty frontend can serve future reviewed reservations.
-            # No cold, unowned issued lane is reclaimed by this owner.
-            if not self.generation.verify_exact(self._expected()):
-                raise ValueError("clean relay generation verification failed")
-            self.blocked=False
-            return result
+            # NO_JOURNAL can only finish against the exact already owned
+            # baseline, not whatever bytes happen to be present on retry.
+            digest=result.get("config_sha256",self.sha256)
+            pending=(stage,scheduler,predecessor,result,digest)
+            self._pending_web_retirement_verification=pending
+            return self._finish_web_retirement_verification(pending)
 
     def retire_web_resources(self):
         """Close unpublished listeners or remove reaped scheduler paths.
