@@ -4362,6 +4362,7 @@ def server_report_remote_service_status(plane, auth: MgmtAuthContext, body: dict
     """Authenticated Agent runtime/dependency status. Does not allocate ports."""
     from drlink_upgrade_reconcile import (
         effective_remote_service_status,
+        retained_detached_port_status,
         _release_stale_port,
     )
 
@@ -4408,8 +4409,8 @@ def server_report_remote_service_status(plane, auth: MgmtAuthContext, body: dict
                     # Legacy status reports cannot rewrite a held detached
                     # publication or release its reserved endpoint. Native
                     # continuation is the separate evidence path.
-                    projection=_canonical_status_projection(name,pub,None,
-                        "DEGRADED","Retained detached Port generation; use native verification.")
+                    status, reason, _ = retained_detached_port_status(pub)
+                    projection = _canonical_status_projection(name, pub, None, status, reason)
                     projection.update(runtime_verified=False,publication_id=pub["id"],
                         publication_generation=int(pub["row_version"]))
                     updated.append(projection)

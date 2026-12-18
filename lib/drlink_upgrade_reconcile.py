@@ -943,6 +943,13 @@ def rematerialize_published_targets_for_managed_host(
     return changed
 
 
+def retained_detached_port_status(pub) -> tuple[str, str, bool]:
+    """Project desired status without asserting detached native health."""
+    if not pub["enabled"]:
+        return "DISABLED", "", False
+    return "DEGRADED", "Retained detached Port generation; use native verification.", False
+
+
 def effective_remote_service_status(
     plane: ControlPlane,
     pub,
@@ -981,7 +988,7 @@ def effective_remote_service_status(
         # Detached runtime ownership is intentionally not an enabled legacy
         # Registry proxy. Never free it or claim native health from generic
         # status evidence.
-        return "DEGRADED","Retained detached Port generation; use native verification.",False
+        return retained_detached_port_status(pub)
     if _port_web_execution(plane,pub["id"]) is not None:
         return "DEGRADED","Legacy Port retirement retained.",False
     dest = str(meta["destination_name"] if meta else "") or ""

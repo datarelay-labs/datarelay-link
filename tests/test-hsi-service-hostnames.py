@@ -4202,6 +4202,7 @@ class HsiServiceHostnames(unittest.TestCase):
                                                     status=sync.server_report_remote_service_status(self.plane,auth,{"services":[{
                                                         "name":ri["name"],"status":"HEALTHY","runtime_verified":True,
                                                         "publication_id":sid,"publication_generation":req["generation"]}]})
+                                                    self.assertEqual(status["services"][0]["status"],"DEGRADED")
                                                     self.assertEqual(status["services"][0]["endpoint_port"],port)
                                                     self.assertFalse(status["services"][0]["runtime_verified"])
                                                     self.assertEqual(dict(self.plane.conn.execute("SELECT * FROM remote_service_meta WHERE service_id=?",(sid,)).fetchone()),
@@ -4331,6 +4332,14 @@ class HsiServiceHostnames(unittest.TestCase):
                                                             sid,prepared["digest"],epoch,selection["digest"])["withdrawal"],withdrawn["withdrawal"])
                                                         self.assertEqual(dict(self.plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone()),
                                                             review["successor_publication"])
+                                                        status_revision=self.plane.current_revision()
+                                                        reported=sync.server_report_remote_service_status(self.plane,auth,{"services":[{
+                                                            "name":ri["name"],"status":"HEALTHY","runtime_verified":True,
+                                                            "publication_id":sid,"publication_generation":req["generation"]}]})
+                                                        self.assertEqual(reported["services"][0]["status"],"DISABLED")
+                                                        self.assertFalse(reported["services"][0]["runtime_verified"])
+                                                        self.assertEqual(reported["services"][0]["endpoint_port"],port)
+                                                        self.assertEqual(self.plane.current_revision(),status_revision)
                                                         revoked=owner.revoke_committed_restart_continuation(sid,prepared["digest"],epoch,third_lease["digest"])
                                                         self.assertEqual(revoked["state"],"RESTART_CONTINUATION_REVOKED")
                                                         self.assertEqual(owner.revoke_committed_restart_continuation(
