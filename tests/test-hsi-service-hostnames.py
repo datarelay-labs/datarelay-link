@@ -5422,6 +5422,26 @@ class HsiServiceHostnames(unittest.TestCase):
                                 self.assertEqual(f.read_port_finalization_quarantined_ports(self.tmp),{intent["port"]})
                                 self.assertIn(intent["port"],f.web_relay_protected_ports(self.plane))
                                 self.assertEqual(f._port_web_migrations(self.plane),{})
+                                def assert_cutover_status(state):
+                                    before=(self.plane.current_revision(),registry.read_bytes())
+                                    reader=ControlPlane(self.tmp,read_only=True)
+                                    try:
+                                        with contextlib.redirect_stdout(io.StringIO()) as output:
+                                            self.assertEqual(dispatch(["show","managed-host",OWNER_A,"remote-services",
+                                                "migration","PORTAL","cutover-status"],plane=reader),0)
+                                        self.assertFalse(reader.conn.in_transaction)
+                                        with self.assertRaisesRegex(ValueError,"preparation unavailable"):
+                                            f.port_web_cutover_status(reader,OWNER_B,"portal")
+                                        self.assertFalse(reader.conn.in_transaction)
+                                    finally:
+                                        reader.close()
+                                    self.assertEqual(json.loads(output.getvalue()),{
+                                        "state":state,"publication_id":sid,"source_port":intent["port"],
+                                        "legacy_port_disposition":"RELEASE_RECORDED" if state=="RELEASED" else "QUARANTINED",
+                                        "current_publication_mode":"fqdn","current_fqdn":cut["hostname"],
+                                        "serving_verified":False})
+                                    self.assertEqual((self.plane.current_revision(),registry.read_bytes()),before)
+                                assert_cutover_status("PREPARED")
                                 self.assertEqual(f._port_finalization_holds(self.plane),{sid:hold})
                                 self.assertEqual(registry.read_bytes(),snapshot)
                                 f.assert_port_finalization_registry_preserved(self.tmp,json.loads(snapshot))
@@ -5467,6 +5487,7 @@ class HsiServiceHostnames(unittest.TestCase):
                                         self.plane.operate("fixture-cold","fixture",lambda:cold_write(invalid))
                                     cold_hold=self.plane.operate("fixture-cold","fixture",lambda:cold_write(cold_receipt))
                                     self.assertEqual(cold_hold["state"],"COLD_CONFIRMED")
+                                    assert_cutover_status("COLD_CONFIRMED")
                                     self.assertEqual(f._port_finalization_holds(self.plane),{sid:cold_hold})
                                     self.assertEqual(decide(proof=committed)["decision"],"DENY")
                                     self.assertEqual(f.read_port_finalization_quarantined_ports(self.tmp),{intent["port"]})
@@ -5476,6 +5497,7 @@ class HsiServiceHostnames(unittest.TestCase):
                                     confirmed=self.plane.operate("fixture-confirm","fixture",lambda:confirm_write(native_journal))
                                 if registry_release!="cold":
                                     self.assertEqual(confirmed["hold"]["state"],"JOURNAL_CONFIRMED")
+                                    assert_cutover_status("JOURNAL_CONFIRMED")
                                     self.assertEqual(confirmed["committed_leases"],{claimed["lease_id"]:committed})
                                     self.assertEqual(decide(proof=committed)["decision"],"ALLOW")
                                     self.assertTrue(f.web_relay_lease_current(self.plane,allocator,committed))
@@ -5539,6 +5561,7 @@ class HsiServiceHostnames(unittest.TestCase):
                                                 release_owner.run(sid)
                                         retiring=f._port_finalization_holds(self.plane)[sid]
                                         self.assertEqual(retiring["state"],"REGISTRY_RETIRING")
+                                        assert_cutover_status("REGISTRY_RETIRING")
                                         self.assertEqual(f.read_port_finalization_quarantined_ports(self.tmp),{intent["port"]})
                                         self.assertEqual(f._port_release_registry_projection(retiring,real.load_registry())["state"],"ABSENT")
                                         self.assertEqual(f._port_release_registry_projection(retiring,json.loads(mirror.read_text()))["state"],"ABSENT")
@@ -5560,6 +5583,7 @@ class HsiServiceHostnames(unittest.TestCase):
                                             released=release_owner.run(sid)
                                             writer.assert_called_once()
                                     self.assertEqual(released["state"],"RELEASED")
+                                    assert_cutover_status("RELEASED")
                                     if registry_release!="cold":
                                         self.assertTrue(f.web_relay_lease_current(self.plane,allocator,committed))
                                         self.assertEqual(decide(proof=committed)["decision"],"ALLOW")

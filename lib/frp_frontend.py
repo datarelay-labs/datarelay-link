@@ -2857,6 +2857,36 @@ def review_port_web_cutover(plane,publication_id):
         plane._rollback_open_transaction()
 
 
+def port_web_cutover_status(plane,owner_id,name):
+    """Read one coherent operator view, including after intent is consumed."""
+    if plane.conn.in_transaction:
+        raise ValueError("Port cutover status requires independent snapshot")
+    plane.conn.execute("BEGIN")
+    try:
+        preparations=[(sid,r) for sid,r in _port_web_migrations(plane).items()
+            if r["review"]["owner_id"]==owner_id and r["review"]["source"]["name"].casefold()==name.casefold()]
+        history=[r for r in _port_finalization_records(plane).values()
+            if r["owner_id"]==owner_id and r["name"].casefold()==name.casefold()]
+        if len(preparations)+len(history)>1:
+            raise ValueError("ambiguous Port migration status")
+        if preparations:
+            return _port_web_cutover(plane,preparations[0][0]) or {"state":"NOT_REQUESTED"}
+        if not history:
+            raise ValueError("Port migration preparation unavailable")
+        hold=history[0]
+        row=plane.conn.execute("SELECT publication_mode,public_hostname FROM published_services "
+            "WHERE id=? AND client_id=? AND released=0 AND name=? COLLATE NOCASE",
+            (hold["publication_id"],owner_id,hold["name"])).fetchone()
+        return {"state":hold["state"],"publication_id":hold["publication_id"],
+            "source_port":hold["port"],"legacy_port_disposition":
+                "RELEASE_RECORDED" if hold["state"]=="RELEASED" else "QUARANTINED",
+            "current_publication_mode":row["publication_mode"] if row else None,
+            "current_fqdn":row["public_hostname"] if row and row["publication_mode"]=="fqdn" else None,
+            "serving_verified":False}
+    finally:
+        plane._rollback_open_transaction()
+
+
 def request_port_web_cutover(plane,publication_id,digest):
     """Confirmed operator intent; only the native owner may fence admissions."""
     import time

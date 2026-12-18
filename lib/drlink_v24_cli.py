@@ -906,17 +906,18 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             )
         if len(rest) in (5,6) and rest[2:4]==["remote-services","migration"]:
             import json
-            from frp_frontend import review_port_web_migration,_port_web_migrations,review_port_web_cutover,_port_web_cutover
+            from frp_frontend import review_port_web_migration,_port_web_migrations,review_port_web_cutover,port_web_cutover_status
             owner=plane.require_client(rest[1])["id"]
             if len(rest)==6 and rest[5] in ("cutover-review","cutover-status"):
-                record=next((m for m in _port_web_migrations(plane).values()
-                    if m["review"]["owner_id"]==owner and m["review"]["source"]["name"].casefold()==rest[4].casefold()),None)
-                if record is None:
-                    raise ControlPlaneError("Port migration preparation unavailable")
-                sid=record["review"]["source"]["id"]
                 try:
-                    result=(review_port_web_cutover(plane,sid) if rest[5]=="cutover-review"
-                            else _port_web_cutover(plane,sid) or {"state":"NOT_REQUESTED"})
+                    if rest[5]=="cutover-status":
+                        result=port_web_cutover_status(plane,owner,rest[4])
+                    else:
+                        record=next((m for m in _port_web_migrations(plane).values()
+                            if m["review"]["owner_id"]==owner and m["review"]["source"]["name"].casefold()==rest[4].casefold()),None)
+                        if record is None:
+                            raise ControlPlaneError("Port migration preparation unavailable")
+                        result=review_port_web_cutover(plane,record["review"]["source"]["id"])
                 except (ValueError,OSError) as exc:
                     raise ControlPlaneError(str(exc)) from exc
                 sys.stdout.write(json.dumps(result,indent=2)+"\n")
