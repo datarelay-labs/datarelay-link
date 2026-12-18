@@ -4135,12 +4135,13 @@ class HsiServiceHostnames(unittest.TestCase):
                                                 sync.server_report_agent_lifecycle(self.plane,auth,{**registration_caps,
                                                     "port_web_rollback_restart_child":f.sign_agent_restart_child(ap,req,new_grant,
                                                         {**restart_obs,"run_id":"foreign"},root=str(agent_root))})
-                                            def observe_restart_fixture():
+                                            def observe_restart_fixture(*,serving_admission=False):
                                                 journal.seek(restart_offset)
                                                 self.plane.conn.execute("BEGIN")
                                                 try:
                                                     return f._restart_registration_native_snapshot(self.plane,hold,proof,req["stage_digest"],
-                                                        new_header,new_proc,journal,{"name":ri["candidate_proxy_name"],"port":port},observe=True)
+                                                        new_header,new_proc,journal,{"name":ri["candidate_proxy_name"],"port":port},observe=True,
+                                                        serving_admission=serving_admission)
                                                 finally:
                                                     self.plane._rollback_open_transaction()
                                             listener={"family":"tcp","address":"00000000","inode":222}
@@ -4205,6 +4206,20 @@ class HsiServiceHostnames(unittest.TestCase):
                                                     serving=owner.select_committed_restart_serving(sid,prepared["digest"],epoch,first_lease["digest"])
                                                     selection=serving["selection"]
                                                     self.assertEqual(serving["state"],"RESTART_SERVING_SELECTED")
+                                                    serving_native=observe_restart_fixture(serving_admission=True)
+                                                    projected=f._restart_serving_status_projection(sid,selection,serving_native)
+                                                    self.assertEqual(projected,{"state":"RESTART_SERVING_NATIVE_OBSERVED",
+                                                        "activation":"NOT_TESTED","publication_id":sid,"selection_digest":selection["digest"],
+                                                        "port":port,"observed_at":serving_native["observed_at"],"traffic_verified":False})
+                                                    with self.assertRaisesRegex(ValueError,"current native correlation unavailable"):
+                                                        f._restart_serving_status_projection(sid,selection,{**serving_native,"run_id":"changed"})
+                                                    with mock.patch.object(f,"observe_committed_restart_registration",return_value=projected) as status:
+                                                        self.assertEqual(owner.observe_committed_restart(sid,prepared["digest"],epoch,
+                                                            new_grant["digest"],serving_status=True),projected)
+                                                        status.assert_called_once_with(self.plane,sid,new_grant["digest"],serving_status=True)
+                                                    with self.assertRaisesRegex(ValueError,"cannot renew"):
+                                                        owner.observe_committed_restart(sid,prepared["digest"],epoch,new_grant["digest"],
+                                                            retain_child=True,serving_status=True)
                                                     self.assertEqual(self.plane.current_revision(),before_revision+1)
                                                     self.assertEqual(f.plan_pending_web_ingress(self.plane)["digest"],selection["plan_digest"])
                                                     self.assertEqual(dict(self.plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone()),

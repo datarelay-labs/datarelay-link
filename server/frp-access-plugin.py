@@ -4954,7 +4954,8 @@ class SharedRelayFrontendOwner:
             recover_digest=None,recover_epoch=None,publication_grant=None,publication_commit=None,
             publication_recover=None,publication_epoch=None,select_restart=False,restart_registration=None,
             observe_restart=None,retire_restart=None,continue_restart=None,previous_restart_lease=None,
-            revoke_restart=None,serve_restart=None,withdraw_restart_serving=None,automatic_withdrawal=False,recovery_withdrawal=None):
+            revoke_restart=None,serve_restart=None,withdraw_restart_serving=None,automatic_withdrawal=False,recovery_withdrawal=None,
+            observe_restart_serving=None):
         """Selected native owner; reserve/abort only on exact internal dispatch.
 
         Ordinary reconciliation never reserves from a review or observation.
@@ -4973,10 +4974,10 @@ class SharedRelayFrontendOwner:
                 or retire_restart is not None and (not select_restart or restart_registration is not None
                     or not isinstance(retire_restart,str) or not re.fullmatch(r"[0-9a-f]{64}",retire_restart))
                 or len([x for x in (revoke_restart,continue_restart,observe_restart,
-                    serve_restart,withdraw_restart_serving) if x is not None])>1
+                    serve_restart,withdraw_restart_serving,observe_restart_serving) if x is not None])>1
                 or any(x is not None and (select_restart or publication_recover is None
                     or not isinstance(x,str) or not re.fullmatch(r"[0-9a-f]{64}",x))
-                    for x in (serve_restart,withdraw_restart_serving))
+                    for x in (serve_restart,withdraw_restart_serving,observe_restart_serving))
                 or revoke_restart is not None and (select_restart or observe_restart is not None
                     or continue_restart is not None or publication_recover is None
                     or not isinstance(revoke_restart,str) or not re.fullmatch(r"[0-9a-f]{64}",revoke_restart))
@@ -5251,6 +5252,9 @@ class SharedRelayFrontendOwner:
                             return owner.observe_committed_restart(record["intent"]["publication_id"],
                                 publication_recover,publication_epoch,continue_restart,retain_child=True,
                                 previous_lease=previous_restart_lease)
+                        if observe_restart_serving is not None:
+                            return owner.observe_committed_restart(record["intent"]["publication_id"],
+                                publication_recover,publication_epoch,observe_restart_serving,serving_status=True)
                         if observe_restart is not None:
                             return owner.observe_committed_restart(record["intent"]["publication_id"],
                                 publication_recover,publication_epoch,observe_restart)

@@ -8136,7 +8136,16 @@ def observe_port_rollback_candidate_registration(plane,sid,grant_digest,*,adopti
                 identity.close()
 
 
-def observe_committed_restart_registration(plane,sid,grant_digest):
+def _restart_serving_status_projection(sid,selection,result):
+    if (result["run_id"]!=selection["correlation"]["run_id"]
+            or _rollback_adoption_native_identity(result)!=selection["lease"]["native_identity"]):
+        raise ValueError("restart serving current native correlation unavailable")
+    return {"state":"RESTART_SERVING_NATIVE_OBSERVED","activation":"NOT_TESTED",
+        "publication_id":sid,"selection_digest":selection["digest"],"port":result["port"],
+        "observed_at":result["observed_at"],"traffic_verified":False}
+
+
+def observe_committed_restart_registration(plane,sid,grant_digest,*,serving_status=False):
     """Read-only installed native correlation; no permanent authority or serving."""
     from frp_control_locks import ExclusiveFileLock
     if Path(plane.root or "/").resolve()!=Path("/") or plane.conn.in_transaction:
@@ -8155,13 +8164,19 @@ def observe_committed_restart_registration(plane,sid,grant_digest):
                     if registration is None or registration["grant"]["digest"]!=grant_digest or registration["proof"] is None:
                         raise ValueError("restart registration exact attempt unavailable")
                     grant=registration["grant"]
+                    selection=registration.get("serving") if serving_status else None
+                    if serving_status and (selection is None or "withdrawal" in selection):
+                        raise ValueError("restart serving selection unavailable")
                     result=_restart_registration_native_snapshot(plane,hold,registration["proof"],
                         value["request"]["stage_digest"],header,identity,stream,
-                        {"name":grant["proxy_name"],"port":grant["remote_port"]},observe=True)
+                        {"name":grant["proxy_name"],"port":grant["remote_port"]},observe=True,
+                        **({"serving_admission":True} if serving_status else {}))
                     if (not isinstance(result,dict) or header["config"]!=_main_frps_config_identity()
                             or header["binary"]["file"]!=_main_frps_binary_identity()["file"]
                             or not identity.current()):
                         raise ValueError("restart native correlation unavailable")
+                    if serving_status:
+                        return _restart_serving_status_projection(sid,selection,result)
                     return result
                 finally:
                     plane._rollback_open_transaction()
@@ -9554,7 +9569,7 @@ class NativePortRollbackReservation:
                 "RESTART_REGISTRATION_SELECTED","activation":"NOT_ACTIVE",**value}
 
     def observe_committed_restart(self,sid,preparation_digest,current_epoch,grant_digest,*,retain_child=False,
-            previous_lease=None):
+            previous_lease=None,serving_status=False):
         from frp_control_locks import acquire_lifecycle_lock
         import drlink_mcp_tls as tls
         plane=self.plane
@@ -9576,7 +9591,8 @@ class NativePortRollbackReservation:
                     and _port_cold_frontend_identity(self.generation,raw)==value["review"]["cold_frontend"])
             if not current():
                 raise ValueError("restart observation cold frontend changed")
-            if not retain_child and previous_lease is not None:
+            if (not retain_child and previous_lease is not None
+                    or serving_status and (retain_child or previous_lease is not None)):
                 raise ValueError("restart observation cannot renew child")
             registration=value.get("registration")
             if registration is None or registration["grant"]["digest"]!=grant_digest:
@@ -9589,7 +9605,8 @@ class NativePortRollbackReservation:
                 return prior
             if retain_child and previous_lease!=(prior["lease"]["digest"] if prior else None):
                 raise ValueError("restart continuation predecessor changed")
-            receipt=observe_committed_restart_registration(plane,sid,grant_digest)
+            receipt=observe_committed_restart_registration(plane,sid,grant_digest,
+                **({"serving_status":True} if serving_status else {}))
             if not current():
                 raise ValueError("restart observation cold frontend changed")
             if not retain_child:
