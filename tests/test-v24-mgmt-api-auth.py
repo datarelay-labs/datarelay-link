@@ -1967,8 +1967,21 @@ class MgmtApiAuthTests(unittest.TestCase):
             apply_v24_plan(agent,stale,confirm=True)
         self.assertTrue(mgmt.cached_pending_web_publications(agent)[0]["desired_enabled"])
         rollback=build_v24_rollback_bundle(agent,empty)
+        delete=parse_v24_bundle(rollback)["body"]["remoteServices"][0]
+        self.assertEqual(delete,{"name":"portal","state":"absent","publication":"fqdn"})
+        unchanged=self._snapshot()
+        for rejected in (rollback.replace("publication: fqdn","publication: port"),
+                         rollback.replace("state: absent","state: absent\n      service: https")):
+            with self.assertRaises(ControlPlaneError):
+                prepare_v24_plan(agent,rejected)
+            self.assertEqual(self._snapshot(),unchanged)
         self.assertEqual(apply_v24_plan(agent,prepare_v24_plan(agent,rollback),confirm=True)["status"],"APPLIED")
         self.assertEqual(mgmt.cached_pending_web_publications(agent),[])
+        explicit=rollback.replace("  sourceRevision: %d\n" % parse_v24_bundle(rollback)["body"]["sourceRevision"],"")
+        self.assertTrue(prepare_v24_plan(agent,explicit).no_change)
+        with mock.patch.object(mgmt,"fetch_server_catalog",side_effect=mgmt.MgmtUnavailableError("offline")):
+            with self.assertRaisesRegex(ControlPlaneError,"pending FQDN"):
+                prepare_v24_plan(agent,explicit)
         Path(self.server_tmp,"etc/drlink/config.json").write_text(
             '{"role":"server","publication_domain":"new.example.com"}')
         rollback=build_v24_rollback_bundle(agent,snapshot)
@@ -2102,6 +2115,29 @@ class MgmtApiAuthTests(unittest.TestCase):
         self.assertEqual(mgmt.cached_pending_web_publications(agent),[])
         self.assertEqual(mgmt.fetch_server_catalog(root=self.agent_tmp)["ownedPendingWebPublications"],[])
         self.assertEqual(self._snapshot()["ports"],0)
+
+    def test_pending_web_bundle_absence_never_retargets_existing_port(self):
+        from unittest import mock
+        from drlink_v24_bundle import (prepare_v24_plan,apply_v24_plan,parse_v24_bundle,
+                                      build_v24_rollback_bundle,export_configuration_v24)
+        agent=ControlPlane(self.agent_tmp)
+        self.addCleanup(agent.close)
+        empty=export_configuration_v24(agent)
+        prefix="configurationBundle:\n  context: agent\n  remoteServices:\n    - name: portal\n"
+        create=prefix+"      publication: port\n      destination: this-host\n      service: ssh\n"
+        with mock.patch("drlink_v24_runtime.apply_agent_runtime",return_value={"ok":True}):
+            self.assertEqual(apply_v24_plan(agent,prepare_v24_plan(agent,create),confirm=True)["status"],"APPLIED")
+        original=self._snapshot()
+        self.assertEqual(original["ports"],1)
+        with self.assertRaisesRegex(ControlPlaneError,"existing port publication"):
+            prepare_v24_plan(agent,prefix+"      publication: fqdn\n      state: absent\n")
+        self.assertEqual(self._snapshot(),original)
+        rollback=build_v24_rollback_bundle(agent,empty)
+        self.assertEqual(parse_v24_bundle(rollback)["body"]["remoteServices"],
+                         [{"name":"portal","state":"absent","publication":"port"}])
+        reviewed=prepare_v24_plan(agent,rollback)
+        self.assertEqual([(c["kind"],c["op"]) for c in reviewed.changes],[("remote-service","DELETE")])
+        self.assertEqual(self._snapshot(),original)
 
     def test_pending_web_bundle_invalid_and_offline_never_falls_back(self):
         from unittest import mock

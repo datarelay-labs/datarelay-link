@@ -177,6 +177,15 @@ Duplicate-key errors report a line number without echoing supplied values.
 
 A resource with `state: absent` cannot also describe desired present-state fields.
 
+For Agent Remote Services, an optional `publication: fqdn` or `publication: port`
+identifies the kind to remove; it does not request a migration. For example,
+`name: portal`, `state: absent`, and `publication: fqdn` cancel only the exact
+reviewed pending hostname, never a Port publication with the same name. FQDN
+absence requires a fresh authenticated catalog, including when it is already
+absent. Generated Linux Agent rollback Bundles pin the original kind of each
+extra service they remove. Historical Bundles without the mode are still valid.
+
+
 Invalid example:
 
 ```yaml

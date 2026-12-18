@@ -2587,7 +2587,10 @@ function ConvertTo-FrpV24ValidatedAgentBundle {
         $item.name = $item.name.Trim()
         if ('state' -cin $fields) {
             if ($item.state -isnot [string] -or $item.state.Trim().ToLowerInvariant() -ne 'absent') { throw 'ERROR: Remote Service state must be absent when supplied' }
-            if (@($fields | Where-Object { $_ -cnotin @('name','state') }).Count) { throw 'ERROR: absent Remote Service cannot contain present-state fields' }
+            if (@($fields | Where-Object { $_ -cnotin @('name','state','publication') }).Count) { throw 'ERROR: absent Remote Service cannot contain present-state fields' }
+            if ('publication' -cin $fields -and ($item.publication -isnot [string] -or $item.publication -cnotin @('port','fqdn'))) {
+                throw 'ERROR: invalid Remote Service publication'
+            }
             $item.state = 'absent'
             continue
         }
@@ -2851,7 +2854,8 @@ function New-FrpV24PendingWebBundleChange {
         $review | Add-Member -NotePropertyName priorSelector -NotePropertyValue (Get-FrpV24PendingWebSelectorReview -Body $Current -Catalog $Catalog)
     }
     if ($Item.state -ceq 'absent') {
-        return [pscustomobject]@{kind='pending-web';name=$name;item=$Item;before=$Current;review=$review;fields=@{};
+        $absence=[pscustomobject]@{name=$name;state='absent';publication='fqdn'}
+        return [pscustomobject]@{kind='pending-web';name=$name;item=$absence;before=$Current;review=$review;fields=@{};
             op=$(if ($Current) {'DELETE'} else {'NO_CHANGE'})}
     }
     $fields=@{}

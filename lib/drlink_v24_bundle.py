@@ -427,12 +427,12 @@ def _materialize_existing_remote_service_patch(
 def _validate_remote_service_item(item: dict) -> dict:
     item = _require_mapping(item, "remoteServices entry")
     _reject_unknown_keys(item, REMOTE_SERVICE_KEYS, "Remote Service '%s'" % item.get("name", "?"))
-    _absent_and_present_fields(item)
+    _absent_and_present_fields(item, identity_fields=("publication",))
     name = _require_name(item, "Remote Service")
-    if str(item.get("state") or "").lower() == "absent":
-        return {"name": name, "state": "absent"}
     if "publication" in item and item["publication"] != "port":
         _bundle_error("Remote Service '%s': unsupported port publication mode" % name)
+    if str(item.get("state") or "").lower() == "absent":
+        return {"name":name,"state":"absent", **({"publication":"port"} if "publication" in item else {})}
     dest = item.get("destination")
     svc = item.get("service")
     if not isinstance(dest, str) or not dest.strip():
@@ -490,7 +490,7 @@ def _prepare_pending_web_change(plane, item, current, catalog):
     item = _require_mapping(item, "remoteServices entry")
     name = v24.validate_public_name(_require_name(item, "Remote Service"), "Remote Service name")
     _reject_unknown_keys(item, WEB_SERVICE_KEYS, "Remote Service '%s'" % name)
-    _absent_and_present_fields(item)
+    _absent_and_present_fields(item, identity_fields=("publication",))
     epoch = catalog["pendingWebPublicationEpoch"]
     version = v24._pending_web_version(current)
     change = {"kind":"pending-web-publication", "name":name,
@@ -511,11 +511,12 @@ def _prepare_pending_web_change(plane, item, current, catalog):
         if current["hostname_intent"] == "auto" and (type(catalog.get("pendingWebAssignedHostname")) is not int
                                                       or catalog["pendingWebAssignedHostname"] != 1):
             _bundle_error("Server cannot restore existing automatic pending FQDN")
-    if str(item.get("state") or "").lower() == "absent":
-        change.update(op="DELETE" if current else "NO_CHANGE", item={"name":name,"state":"absent"})
-        return change
     if item.get("publication", "fqdn") != "fqdn":
         _bundle_error("Remote Service '%s': FQDN to port migration requires separate review" % name)
+    if str(item.get("state") or "").lower() == "absent":
+        change.update(op="DELETE" if current else "NO_CHANGE",
+                      item={"name":name,"state":"absent","publication":"fqdn"})
+        return change
     prior = current or {}
     dest = item.get("destination", prior.get("destination", "this-host"))
     service = item.get("service", prior.get("service"))
@@ -1454,11 +1455,11 @@ def parse_v24_bundle(raw_text: str) -> dict:
     )
 
 
-def _absent_and_present_fields(item: dict) -> None:
+def _absent_and_present_fields(item: dict, *, identity_fields=()) -> None:
     _check_state_value(item, "Resource '%s'" % item.get("name", "?"))
     if str(item.get("state") or "").strip().lower() != "absent":
         return
-    extras = {k for k in item.keys() if k not in ("name", "state")}
+    extras = set(item) - {"name", "state", *identity_fields}
     if extras:
         raise BundleError(
             "ERROR:\nResource '%s' declares state: absent and present-state fields.\n\n"
@@ -2755,7 +2756,10 @@ def build_v24_rollback_bundle(plane: ControlPlane, target_text: str) -> str:
                 continue
             name = str(item.get("name") or "").strip()
             if name and name.lower() not in target_names:
-                extras.append({"name": name, "state": "absent"})
+                absent={"name":name,"state":"absent"}
+                if context=="agent" and key=="remoteServices":
+                    absent["publication"]=item.get("publication","port")
+                extras.append(absent)
         if target_items or extras or key in body:
             body[key] = target_items + extras
 

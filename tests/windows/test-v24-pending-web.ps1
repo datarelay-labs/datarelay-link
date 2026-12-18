@@ -181,8 +181,21 @@ configurationBundle:
   remoteServices:
     - name: portal
       state: absent
+      publication: fqdn
 '@ | Set-Content -LiteralPath $delete
     $deleteReview=Get-FrpV24BundlePlan -Bundle (Read-FrpV24AgentBundle -Path $delete)
+    Assert-FrpEqual 'fqdn' $deleteReview[0].item.publication 'absence preserves reviewed FQDN mode'
+    $wrong=Join-Path $env:FRP_WINDOWS_ROOT 'wrong-mode.yaml'
+    (Get-Content -Raw $delete).Replace('publication: fqdn','publication: port') | Set-Content -LiteralPath $wrong
+    $rejected=$false
+    try { Get-FrpV24BundlePlan -Bundle (Read-FrpV24AgentBundle -Path $wrong) | Out-Null }
+    catch {$rejected=$_.Exception.Message -match 'requires separate review'}
+    Assert-FrpTrue $rejected 'explicit Port absence cannot cancel an FQDN'
+    (Get-Content -Raw $delete).Replace('publication: fqdn','publication: fqdn' + [Environment]::NewLine + '      service: https') | Set-Content -LiteralPath $wrong
+    $rejected=$false
+    try { Read-FrpV24AgentBundle -Path $wrong | Out-Null }
+    catch {$rejected=$_.Exception.Message -match 'present-state'}
+    Assert-FrpTrue $rejected 'typed absence still forbids present-state fields'
     $script:selectorGeneration++
     $before=$script:writes
     $rejected=$false
@@ -191,6 +204,7 @@ configurationBundle:
     Assert-FrpEqual $before $script:writes 'stale cancellation sends no write'
     Assert-FrpEqual 0 (Invoke-FrpV24AgentBundleApply -Path $delete) 'Bundle cancels pending FQDN'
     Assert-FrpTrue ($null -eq $script:pending) 'cancel removed reservation'
+    Assert-FrpEqual 'NO_CHANGE' (Get-FrpV24BundlePlan -Bundle (Read-FrpV24AgentBundle -Path $delete))[0].op 'typed FQDN absence is idempotent'
     $script:domain='new.example.com'
     Assert-FrpEqual 0 (Invoke-FrpV24AgentBundleApply -Path $export) 'reapplying prior snapshot restores exact auto hostname'
     Assert-FrpEqual 'portal.example.com' $script:pending.public_hostname 'domain change does not replace assigned name'
