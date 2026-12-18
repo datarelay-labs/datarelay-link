@@ -1047,7 +1047,8 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
                     'predecessor_attempt':prior_attempt,'attempt':next_attempt}
                 intent={'state':'REPLACEMENT_ATTEMPT','owner_id':relay.lease['owner_id'],
                         'server_epoch':relay.epoch,'plan_digest':relay.digest,'replacement':link}
-                lease={**relay.lease,'lease_id':'1'*32,'scope_digest':'2'*64,'replacement':link}
+                lease={**relay.lease,'lease_id':'1'*32,'scope_digest':'2'*64,'replacement':link,
+                    'state':'NOT_ACTIVE','renew_until':int(time.time())+300}
                 lifecycle._store_relay_receipt(old,intent,marker='relay-replacement-intent.json')
                 lifecycle._store_relay_receipt(old,lease,marker='relay-replacement-receipt.json')
                 candidate=object.__new__(PrivateWebRelayAgent)
@@ -1101,6 +1102,92 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
                     cancel.assert_not_called()
                     self.assertEqual(lifecycle.reconcile_stopped_managed_relay(str(root),base)['state'],
                                      'RECOVERY_REQUIRED')
+
+    def test_managed_rollover_continues_acknowledged_reservation_before_material(self):
+        import time
+        import drlink_mgmt_sync as mgmt
+        from drlink_frpc_supervisor import PrivateWebRelayAgent
+        root=Path(self.root)
+        state=root/"etc/frp"
+        state.mkdir(parents=True)
+        base=root/"attempts"
+        base.mkdir(mode=0o700)
+        old=base/("attempt-"+"a"*32)
+        old.mkdir(mode=0o700)
+        new=base/("attempt-"+"b"*32)
+        prior={"attempt_id":"a"*32,"sequence":1}
+        following={"attempt_id":"b"*32,"sequence":2}
+        agent=mock.Mock(root=root,workspace=old,installed=False,binary=Path("/fixture/frpc"))
+        agent.reconcile.return_value={"state":"CHILD_STARTED"}
+        session=lifecycle.SharedPrivateRelaySession(agent,epoch="epoch",digest="c"*64,
+                managed=True,renewable=True,managed_attempt=prior)
+        session.reserve_started=True
+        now=int(time.time())
+        session.lease={"lease_id":"d"*32,"owner_id":"e"*32,"scope_digest":"f"*64,
+                       "server_epoch":"epoch","expires_at":now+500}
+        link={"predecessor_lease_id":session.lease["lease_id"],"predecessor_scope_digest":session.lease["scope_digest"],
+              "predecessor_attempt":prior,"attempt":following}
+        intent={"state":"REPLACEMENT_ATTEMPT","owner_id":session.lease["owner_id"],
+                "server_epoch":"epoch","plan_digest":"c"*64,"replacement":link}
+        receipt={**session.lease,"lease_id":"1"*32,"scope_digest":"2"*64,"replacement":link,
+                 "state":"NOT_ACTIVE","renew_until":now+200}
+        lifecycle._store_relay_receipt(old,intent,marker="relay-replacement-intent.json")
+        candidate=object.__new__(PrivateWebRelayAgent)
+        candidate.root=root
+        candidate.binary=agent.binary
+        candidate.installed=False
+        candidate.workspace=new
+        candidate._attempted=candidate._retired=False
+        candidate._directory=candidate._process=None
+        def start(lease):
+            self.assertEqual(lease,receipt)
+            self.assertTrue((old/"relay-replacement-started.json").exists())
+            return {"lease_id":lease["lease_id"],"state":"CHILD_STARTED","activation":"NOT_ACTIVE"}
+        candidate.start=mock.Mock(side_effect=start)
+        def provision(attempt):
+            self.assertEqual(attempt,following["attempt_id"])
+            if factory.call_count==1:
+                raise OSError("transient provisioning failure before create")
+            new.mkdir(mode=0o700)
+            return candidate
+        factory=mock.Mock(side_effect=provision)
+        managed=lifecycle.ManagedPrivateRelayLifecycle(self.root,mock.Mock(),successor_factory=factory,retry_seconds=1)
+        managed.session=session
+        managed.promotion_supported=managed.renewable=True
+        next_check=100.0
+        with mock.patch.object(lifecycle.time,"monotonic",side_effect=lambda:next_check), \
+                mock.patch.object(lifecycle,"load_lifecycle_intent",return_value="running"), \
+                mock.patch.object(mgmt,"request_private_web_relay_reservation") as reserve, \
+                mock.patch.object(session,"promote_reserved_successor"):
+            managed._advance_replacement()  # ambiguous remote reservation; no local work
+            reserve.assert_not_called()
+            factory.assert_not_called()
+            lifecycle._store_relay_receipt(old,receipt,marker="relay-replacement-receipt.json")
+            next_check+=1
+            managed._advance_replacement()  # safe local failure, before workspace exists
+            factory.assert_called_once()
+            self.assertFalse(new.exists())
+            managed._advance_replacement()  # bounded local retry
+            self.assertEqual(factory.call_count,1)
+            next_check+=1
+            with mock.patch.object(lifecycle.time,"time",return_value=receipt["renew_until"]):
+                managed._advance_replacement()
+            self.assertEqual(factory.call_count,1)
+            next_check+=1
+            new.mkdir(mode=0o700)  # previously observed by another local lifecycle
+            managed._advance_replacement()
+            self.assertEqual(factory.call_count,1)
+            self.assertTrue(new.is_dir())
+            new.rmdir()  # isolated scenario reset only; production never removes or reuses
+            next_check+=1
+            managed._advance_replacement()
+            self.assertEqual(factory.call_count,2)
+            self.assertIs(session.successor_agent,candidate)
+            candidate.start.assert_called_once_with(receipt)
+            managed._advance_replacement()
+            candidate.start.assert_called_once()
+            reserve.assert_not_called()
+            agent.stop.assert_not_called()
 
     def test_managed_successor_durable_intent_survives_lost_reservation(self):
         import drlink_mgmt_sync as mgmt
@@ -1484,6 +1571,7 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
             (base/'relay-replacement-intent.json').write_text('{}')
             return lease
         session.reserve_successor.side_effect=reserve
+        session._unstarted_successor_receipt.return_value=({},lease,lease["replacement"])
         def start(candidate):
             session.successor_agent=candidate
         session.start_reserved_successor.side_effect=start
