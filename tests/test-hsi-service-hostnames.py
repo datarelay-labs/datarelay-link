@@ -3024,6 +3024,17 @@ class HsiServiceHostnames(unittest.TestCase):
                     publication_recover=prep,publication_epoch=epoch,withdraw_restart_serving="f"*64,automatic_withdrawal=True)
                 native.reconcile_port_rollback_readiness.reset_mock()
 
+            suspended={"request":{"server_epoch":"old","digest":"1"*64,"expires_at":now},
+                "registration":{"serving":{"withdrawal":{"version":2,"cause":"safety_suspend","digest":"2"*64}},
+                    "continuation":{"lease":{"expires_at":now},"revocation":{}}}}
+            retained.return_value=suspended
+            self.assertEqual(invoke(native),{"state":"ROLLBACK_RESTART_SUSPENSION_RECOVERY_REVIEW_REQUIRED",
+                "activation":"NOT_ACTIVE","publication_id":"target","preparation_digest":prep,
+                "request_digest":"1"*64,"withdrawal_digest":"2"*64,"current_epoch":epoch})
+            suspended["registration"]["serving"]["operator_stop"]={}
+            self.assertEqual(invoke(native)["state"],"ROLLBACK_PUBLICATION_SQL_COMMITTED_COLD")
+            native.reconcile_port_rollback_readiness.assert_not_called()
+
     def test_rollback_empty_lane_reaper_keeps_unrelated_scheduler(self):
         """Execute actual supervisor selection/teardown seam with native observations mocked."""
         import importlib.util
@@ -4334,12 +4345,20 @@ class HsiServiceHostnames(unittest.TestCase):
                                                                 selection["digest"],automatic=True)
                                                         self.assertEqual(withdrawn["state"],"RESTART_SERVING_WITHDRAWN")
                                                         self.assertEqual(withdrawn["withdrawal"]["cause"],"safety_suspend")
+                                                        suspended=f._rollback_restart_record(self.plane,sid,hold,prepared)
+                                                        due=f._restart_attempt_deadline(suspended)
+                                                        self.assertIsNone(f.restart_suspended_recovery_selection(suspended,epoch,now=due-1))
+                                                        candidate=f.restart_suspended_recovery_selection(suspended,epoch,now=due)
+                                                        self.assertEqual(candidate,{"request_digest":req["digest"],"current_epoch":epoch,
+                                                            "withdrawal_digest":withdrawn["withdrawal"]["digest"]})
                                                         stopped=self.plane.set_published_service_enabled(ri["owner_id"],ri["name"],False)
                                                         self.assertEqual(stopped["state"],"RESTART_SERVING_NOT_ACTIVE")
                                                         retained_serving=f._rollback_restart_record(self.plane,sid,hold,prepared)["registration"]["serving"]
                                                         self.assertEqual(retained_serving["withdrawal"],withdrawn["withdrawal"])
                                                         self.assertEqual(retained_serving["operator_stop"]["withdrawal_digest"],withdrawn["withdrawal"]["digest"])
                                                         self.assertEqual(retained_serving["operator_stop"]["cause"],"operator_disable")
+                                                        self.assertIsNone(f.restart_suspended_recovery_selection(
+                                                            f._rollback_restart_record(self.plane,sid,hold,prepared),epoch,now=due))
                                                         self.plane.set_published_service_enabled(ri["owner_id"],ri["name"],False)
                                                         self.assertEqual(f._rollback_restart_record(self.plane,sid,hold,prepared)["registration"]["serving"],retained_serving)
                                                         self.assertEqual(owner.withdraw_committed_restart_serving(

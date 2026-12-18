@@ -4954,7 +4954,7 @@ class SharedRelayFrontendOwner:
             recover_digest=None,recover_epoch=None,publication_grant=None,publication_commit=None,
             publication_recover=None,publication_epoch=None,select_restart=False,restart_registration=None,
             observe_restart=None,retire_restart=None,continue_restart=None,previous_restart_lease=None,
-            revoke_restart=None,serve_restart=None,withdraw_restart_serving=None,automatic_withdrawal=False):
+            revoke_restart=None,serve_restart=None,withdraw_restart_serving=None,automatic_withdrawal=False,recovery_withdrawal=None):
         """Selected native owner; reserve/abort only on exact internal dispatch.
 
         Ordinary reconciliation never reserves from a review or observation.
@@ -5062,7 +5062,7 @@ class SharedRelayFrontendOwner:
                     # and acknowledged continuation. Re-enter the exact
                     # native-owner dispatch, never select a new registration.
                     epoch=plane.conn.execute("SELECT epoch FROM server_epoch WHERE id=1").fetchone()
-                    renewals=[];withdrawals=[]
+                    renewals=[];withdrawals=[];recoveries=[]
                     if epoch is not None and self._web_stage is None:
                         for sid,hold in holds.items():
                             prepared=frontend._rollback_publication_preparation(plane,sid,hold)
@@ -5076,6 +5076,9 @@ class SharedRelayFrontendOwner:
                             selection=frontend.restart_continuation_reconcile_selection(value,epoch[0])
                             if selection is not None:
                                 renewals.append((hold,prepared,selection))
+                            recovery_selection=frontend.restart_suspended_recovery_selection(value,epoch[0])
+                            if recovery_selection is not None:
+                                recoveries.append((sid,prepared["digest"],recovery_selection))
                     if len(withdrawals)==1:
                         selected,prepared,withdrawal=withdrawals[0]
                         result=self.reconcile_port_rollback_readiness(
@@ -5096,6 +5099,10 @@ class SharedRelayFrontendOwner:
                             return {"state":"ROLLBACK_RESTART_CONTINUATION_RENEWED","activation":"NOT_ACTIVE",
                                 "lease_digest":result["lease"]["digest"]}
                         return {"state":"ROLLBACK_RESTART_CONTINUATION_DEFERRED","activation":"NOT_ACTIVE"}
+                    if len(recoveries)==1 and not withdrawals and not renewals:
+                        sid,preparation,selection=recoveries[0]
+                        return {"state":"ROLLBACK_RESTART_SUSPENSION_RECOVERY_REVIEW_REQUIRED","activation":"NOT_ACTIVE",
+                            "publication_id":sid,"preparation_digest":preparation,**selection}
                     sid,hold=next(iter(holds.items()))
                     prepared=frontend._rollback_publication_preparation(plane,sid,hold)
                     recovery=frontend._rollback_publication_recovery(plane,sid,hold)
@@ -5250,7 +5257,8 @@ class SharedRelayFrontendOwner:
                         if select_restart:
                             return owner.select_committed_cold_restart(record["intent"]["publication_id"],
                                 publication_recover,publication_epoch,registration_request=restart_registration,
-                                retire_request=retire_restart)
+                                retire_request=retire_restart,**({"recovery_withdrawal":recovery_withdrawal}
+                                    if recovery_withdrawal is not None else {}))
                         return owner.review_committed_cold_recovery(record["intent"]["publication_id"],
                             publication_recover,publication_epoch)
                     if publication_grant is not None:

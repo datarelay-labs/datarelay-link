@@ -5560,6 +5560,25 @@ def restart_serving_withdrawal_selection(value,epoch,*,now=None):
     return None
 
 
+def restart_suspended_recovery_selection(value,epoch,*,now=None):
+    """Project a recovery candidate; never schedule, register, or admit traffic."""
+    import time
+    if not value or not epoch:
+        return None
+    registration=value.get("registration",{})
+    serving=registration.get("serving",{})
+    withdrawal=serving.get("withdrawal",{})
+    continuation=registration.get("continuation",{})
+    if (withdrawal.get("version")!=2 or withdrawal.get("cause")!="safety_suspend"
+            or "operator_stop" in serving or "revocation" not in continuation):
+        return None
+    now=int(time.time()) if now is None else now
+    if now<_restart_attempt_deadline(value):
+        return None
+    return {"request_digest":value["request"]["digest"],"withdrawal_digest":withdrawal["digest"],
+        "current_epoch":epoch}
+
+
 def _restart_serving_effective_continuation(continuation,request,grant,public_key,*,fresh=True):
     """Current acknowledgement or exact still-live immediate predecessor.
 
@@ -9457,7 +9476,8 @@ class NativePortRollbackReservation:
             result["digest"]=_web_ingress_digest(result)
             return result
 
-    def select_committed_cold_restart(self,sid,preparation_digest,current_epoch,*,registration_request=None,retire_request=None):
+    def select_committed_cold_restart(self,sid,preparation_digest,current_epoch,*,registration_request=None,
+            retire_request=None,recovery_withdrawal=None):
         """Explicit internal request; a review alone remains read-only."""
         from frp_control_locks import acquire_lifecycle_lock
         from frp_server_config import load_config
@@ -9465,6 +9485,8 @@ class NativePortRollbackReservation:
         plane=self.plane
         if registration_request is not None and retire_request is not None:
             raise ValueError("restart selection operations are exclusive")
+        if recovery_withdrawal is not None and retire_request is None:
+            raise ValueError("suspended restart recovery requires an exact retired attempt")
         review=self.review_committed_cold_recovery(sid,preparation_digest,current_epoch)
         with acquire_lifecycle_lock(self.generation.base,timeout=30),self.allocator.remote_service_transaction():
             hold=_port_rollback_holds(plane).get(sid)
@@ -9497,6 +9519,12 @@ class NativePortRollbackReservation:
             def writer():
                 if not current() or plan_pending_web_ingress(plane)["digest"]!=review["plan_digest"]:
                     raise ValueError("rollback restart selected authority changed")
+                if recovery_withdrawal is not None:
+                    previous=_rollback_restart_record(plane,sid,hold,prepared)
+                    candidate=restart_suspended_recovery_selection(previous,current_epoch)
+                    if candidate!={"request_digest":retire_request,"withdrawal_digest":recovery_withdrawal,
+                            "current_epoch":current_epoch}:
+                        raise ValueError("suspended restart recovery intent or authority changed")
                 if registration_request is None:
                     if retire_request is None:
                         value=_write_rollback_restart_selection(plane,hold,prepared,review)
