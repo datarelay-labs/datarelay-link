@@ -93,8 +93,11 @@ def is_doc_or_nonpublic(ip: str) -> bool:
         return True
     return False
 
+# A dotted-decimal token with more than four components (X.509/ASN.1 OIDs such as
+# 1.3.6.1.5.5.7.3.2) is not an IPv4 address, so a four-component window inside it
+# is not matched: no adjacent "digit." before or ".digit" after the candidate.
 ipv4_re = re.compile(
-    r"\b(?:(?:25[0-5]|2[0-4]\d|[01]?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d?\d)\b"
+    r"(?<![\d.])\b(?:(?:25[0-5]|2[0-4]\d|[01]?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d?\d)\b(?!\.\d)"
 )
 # IPv6 literals (compressed or full). Exclude pure hex without colons.
 ipv6_re = re.compile(

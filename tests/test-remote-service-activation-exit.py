@@ -22,6 +22,7 @@ class ActivationExitSemantics(unittest.TestCase):
             "reason": "RECOVERY_REQUIRED: runtime restart failed",
         }}
         with mock.patch.object(cli, "_require_agent"), \
+                 mock.patch.object(cli.v24, "resolve_agent_pending_web_for_edit", return_value=None), \
              mock.patch.object(cli.v24, "detect_server_reachable", return_value=True), \
              mock.patch.object(cli.v24, "set_remote_service_agent", return_value=result), \
              mock.patch.object(cli.sys, "stdout", io.StringIO()) as out:
@@ -38,6 +39,7 @@ class ActivationExitSemantics(unittest.TestCase):
                 "status": "DEGRADED", "endpoint": "Pending allocation", "reason": reason,
             }}
             with self.subTest(reason=reason), mock.patch.object(cli, "_require_agent"), \
+                 mock.patch.object(cli.v24, "resolve_agent_pending_web_for_edit", return_value=None), \
                  mock.patch.object(cli.v24, "detect_server_reachable", return_value=False), \
                  mock.patch.object(cli.v24, "set_remote_service_agent", return_value=result), \
                  mock.patch.object(cli.sys, "stdout", io.StringIO()):

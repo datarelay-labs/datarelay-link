@@ -4,7 +4,7 @@
 > **Source:** `docs/FULL_USER_E2E_SCENARIOS.md` (all 116 original IDs and headings preserved in its canonical document).
 > **Product baseline:** v2.4.0 **includes** AI Access and MCP Bridge; they are excluded **only from this test profile**, not removed from the product.
 > **Executor:** current owner-selected runtime (default `CHATGPT_CHAT`); current explicit instruction overrides historical Codex-only text.
-> **Canonical Full User E2E SHA256:** `b2f84793bf7f94dde3997e0ed092c317228d1740bc925fe07ef6e3eab0d35b49`
+> **Canonical Full User E2E SHA256:** `6617bce54dd479382253bdff4fcfc305c59a187d6634520e13510eba78e05ffd`
 > **Generation:** `python3 tools/generate_cli_only_e2e_contract.py --write`; `--check` verifies no source drift.
 > **Safety:** preserve current authorization, exact live platform/tool refusals, other actors, host ownership and management access; never reroute a denied effect.
 > **Candidate:** do not infer installed Source HEAD from a Git checkout; record each installed Server/Agent's provenance.
@@ -2470,7 +2470,3 @@ Full User E2E PASS, AI/MCP acceptance or v2.4.0 release authority.
 
 Refer to docs/CLI_ONLY_E2E_BLOCKER_AUDIT.md for a per-contract assessment of
 real prerequisites versus artificial test-start restrictions.
-
-## UEI CLI surface scope (target)
-
-Preserve the original 102 non-AI/MCP scenario IDs and exclusions. When UEI is implemented, reconcile role-aware existing host setup, configuration export/test/diff/apply, diagnostics and upgrade/backup/restore CLI for default-account readiness and security-floor state. Actual AI execution, identity and revocation evidence belongs to Full User/native tests; this CLI-only run does not substitute for it.

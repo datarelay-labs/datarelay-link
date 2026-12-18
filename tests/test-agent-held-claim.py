@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import itertools
 import sys
 import tempfile
 import unittest
@@ -104,7 +105,8 @@ class AgentHeldClaimTests(unittest.TestCase):
     def test_run_asks_again_at_once_after_a_full_hold(self):
         stop = _Stop(rounds=2)
         loop = agent.AgentLoop("http://x", "tok", stop_event=stop, wait_ms=25000)
-        clock = iter([0.0, 25.0, 25.0, 50.0, 50.0, 75.0])
+        # Later monotonic() reads (shutdown join deadline) must not exhaust the script.
+        clock = itertools.chain([0.0, 25.0, 25.0, 50.0, 50.0, 75.0], itertools.repeat(75.0))
         with mock.patch.object(agent, "_agent_post", return_value={"jobs": []}), \
                 mock.patch.object(agent.time, "monotonic", side_effect=lambda: next(clock)):
             # Two full holds: no waiting between claims, so the stop stub is

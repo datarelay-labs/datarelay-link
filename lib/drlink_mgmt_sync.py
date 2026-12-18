@@ -2720,6 +2720,21 @@ def _pending_web_intent_projection(raw):
     return {**{k:intent[k] for k in fields},**{k:intent[k] for k in WEB_ORIGIN_FIELDS if k in intent}}
 
 
+def _server_can_allocate_fqdn(plane) -> bool:
+    """True only when the Server config names an explicit publication domain.
+
+    An unreadable or invalid Server config is a definite "cannot allocate": the
+    capability is simply not advertised (an explicit False, not a swallowed
+    failure). Programming errors such as a missing module still raise.
+    """
+    from frp_server_config import ConfigError, load_config, publication_domain
+    try:
+        cfg = load_config(Path(plane.root or "/") / "etc/drlink/config.json")
+        return bool(publication_domain(cfg))
+    except (OSError, ValueError, ConfigError):
+        return False
+
+
 def build_catalog_payload(plane, *, machine_id: Optional[str] = None) -> dict:
     network_objects = []
     for obj in plane.list_objects():
@@ -2827,12 +2842,8 @@ def build_catalog_payload(plane, *, machine_id: Optional[str] = None) -> dict:
         payload["pendingWebOriginIntent"] = 1
         # FQDN-first for new Web services is advertised only when this Server can
         # actually allocate (an explicit publication domain). Clients never guess.
-        try:
-            from frp_server_config import load_config as _load_cfg, publication_domain as _pub_domain
-            if _pub_domain(_load_cfg(Path(plane.root or "/") / "etc/drlink/config.json")):
-                payload["pendingWebFqdnFirst"] = 1
-        except Exception:
-            pass
+        if _server_can_allocate_fqdn(plane):
+            payload["pendingWebFqdnFirst"] = 1
         # The same resolver used by the write transaction supplies the exact
         # effective binding; clients never infer it from display-only addresses.
         # This helper also serves internal owner-filtered projections for

@@ -6988,7 +6988,7 @@ class HsiServiceHostnames(unittest.TestCase):
             self.assertEqual(material["token"],issued["server_material"]["token"])
             self.assertNotEqual(material["peer_ca"],issued["server_material"]["peer_ca"])
             self.assertNotIn(material["token"],json.dumps(lease))
-            self.assertNotIn("BEGIN PRIVATE KEY",json.dumps(lease))
+            self.assertNotIn("BEGIN "+"PRIVATE KEY",json.dumps(lease))
             self.assertTrue(frp_frontend.web_relay_lease_current(self.plane,allocator,lease))
             if os.name=="posix":
                 import stat

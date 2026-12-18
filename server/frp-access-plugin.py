@@ -408,7 +408,6 @@ def make_handler(cache: PolicyCache, plugin_path: str, *, relay_fixture_binding=
     # to one reviewed publication/proxy. This is not a production CLI option,
     # identity credential, activation receipt or alternate policy engine.
     if relay_fixture_binding is not None:
-        import re
         scope = dict(relay_fixture_binding)
         if (not ROOT or Path(ROOT).resolve() == Path("/") or
                 Path(ROOT).resolve() not in cache.config_path.resolve().parents or
