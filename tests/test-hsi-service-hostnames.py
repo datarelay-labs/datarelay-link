@@ -1037,6 +1037,27 @@ class HsiServiceHostnames(unittest.TestCase):
                               else 'Live selection requested; NOT ACTIVE',output.getvalue())
                 self.assertNotIn('PRIVATE KEY',output.getvalue())
             candidate=tls.remote_service_certificate_status(root)[0]['pending_replacement']
+            if operator_approval!='acme':
+                scope=first['scope_id']
+                record_path=tls._remote_service_store(root)/(scope+'.json')
+                retained=record_path.read_bytes()
+                with mock.patch('sys.stdin',io.StringIO('y\n')),contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(dispatch(cmd,plane=self.plane),0)
+                self.assertEqual(record_path.read_bytes(),retained)
+                self.assertEqual(tls.remote_service_certificate_status(root)[0]['pending_replacement'],candidate)
+                new_material=material.material(('portal.web.example.com',))
+                with self.assertRaisesRegex(tls.McpTlsError,'discard the pending live certificate selection'):
+                    tls._stage_remote_service_material(root,*new_material)
+                transition=dict(scope_id=scope,base_revision=first['revision'],
+                    candidate_revision=candidate['revision'])
+                with mock.patch.object(tls,'_read_private_relay_frontend_journal',
+                        return_value={'schema_version':3,'resource_phase':'APPLYING','certificate_transition':transition}):
+                    with self.assertRaisesRegex(tls.McpTlsError,'owns this candidate'):
+                        tls.resolve_remote_service_certificate_candidate(root,scope=scope,revision=first['revision'],
+                            candidate_revision=candidate['revision'],operation='discard')
+                    with self.assertRaisesRegex(tls.McpTlsError,'owns this candidate'):
+                        tls._stage_remote_service_material(root,*new_material)
+                self.assertEqual(record_path.read_bytes(),retained)
             if operator_approval=='rollback':
                 self.assertEqual(candidate['fingerprint_sha256'],prior_certificate['fingerprint_sha256'])
                 self.assertNotEqual(candidate['revision'],prior_certificate['revision'])

@@ -1078,9 +1078,35 @@ def _live_certificate_selection_current(root,scope,pending,*,allow_transition=Fa
     return selection
 
 
+def _guard_live_certificate_candidate_resolution(root,scope,pending):
+    """Pending key material still belongs to its journaled transition."""
+    if "live_selection" not in pending:
+        return
+    try:
+        journal=_read_private_relay_frontend_journal(_root(root))
+    except (OSError,ValueError,McpTlsError) as exc:
+        raise McpTlsError("certificate transition recovery evidence unavailable",
+                          failure_class="CERT_SCOPE_CONFLICT") from exc
+    intent=(journal or {}).get("certificate_transition")
+    if intent and (intent["scope_id"],intent["base_revision"],intent["candidate_revision"])==(
+            scope,pending["base_revision"],pending["revision"]):
+        raise McpTlsError("certificate transition owns this candidate; resolve native recovery first",
+                          failure_class="CERT_SCOPE_CONFLICT")
+
+
 def _request_live_certificate_selection(root,scope,record,pending,operation):
     """Called only by the confirmed local operator, under lifecycle/registry locks."""
     base=_root(root)
+    if "live_selection" in pending:
+        try:
+            selection=_live_certificate_selection_current(base,scope,pending,allow_transition=True)
+        except (OSError,ValueError,McpTlsError):
+            _guard_live_certificate_candidate_resolution(base,scope,pending)
+        else:
+            if selection["operation"]!=operation:
+                raise ValueError("live certificate selection operation changed")
+            _confirm_remote_service_record(_remote_service_store(base)/(scope+".json"),record,sync_directory=True)
+            return _pending_remote_service_view(scope,pending)
     journal=_read_private_relay_frontend_journal(base)
     if journal is None or journal.get("schema_version")!=3 or journal.get("resource_phase")!="ACTIVE":
         raise ValueError("verified Relay retirement or active native generation required")
@@ -1212,8 +1238,10 @@ def resolve_remote_service_certificate_candidate(root, *, scope, revision, candi
                     except (ValueError,OSError) as unavailable:
                         raise McpTlsError("certificate promotion requires verified Relay retirement or exact active native generation",
                                           failure_class="CERT_SCOPE_CONFLICT") from unavailable
+                _guard_live_certificate_candidate_resolution(base,scope,pending)
                 updated=_selected_retained_certificate_record(base,scope,record,pending)
             else:
+                _guard_live_certificate_candidate_resolution(base,scope,pending)
                 updated={k:v for k,v in record.items() if k!="pending_replacement"}
                 updated["version"]=2
             view=_remote_service_record_view(scope,updated)
@@ -1258,7 +1286,10 @@ def change_remote_service_certificate(root, *, scope, revision, operation):
                     live=False
                 except ValueError:
                     live=True
-                if record.get("pending_replacement") is not None:
+                pending=record.get("pending_replacement")
+                if pending is not None:
+                    if live and pending.get("live_selection",{}).get("operation")=="rollback":
+                        return _request_live_certificate_selection(root,scope,record,pending,"rollback")
                     raise McpTlsError("resolve retained certificate candidate before rollback; live rollback requires verified Relay retirement or exact active native generation",failure_class="CERT_SCOPE_CONFLICT")
                 if os.path.lexists(_issuance_receipt_path(_root(root))):
                     raise McpTlsError("TLS issuance recovery required before certificate rollback",
@@ -1753,6 +1784,15 @@ def _stage_remote_service_material_owned(root,cert,key,chain=None,*,expected_rev
                 if old["current"]==current_material:
                     _confirm_remote_service_record(path,old,sync_directory=True)
                     return _remote_service_record_view(scope,old)
+                _guard_live_certificate_candidate_resolution(root,scope,pending)
+                if "live_selection" in pending:
+                    try:
+                        _live_certificate_selection_current(root,scope,pending,allow_transition=True)
+                    except ValueError:
+                        pass
+                    else:
+                        raise McpTlsError("discard the pending live certificate selection before importing replacement material",
+                                          failure_class="CERT_SCOPE_CONFLICT")
                 pending={"base_revision":old["revision"],"revision":secrets.token_hex(32),"current":current_material}
                 updated={**old,"version":3,"pending_replacement":pending}
                 view=_pending_remote_service_view(scope,pending)

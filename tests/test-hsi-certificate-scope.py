@@ -824,6 +824,50 @@ class ScopeTests(unittest.TestCase):
                 finally:
                     plane.close()
 
+    def test_live_certificate_candidate_retry_and_journal_ownership(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/"etc/drlink").mkdir(parents=True)
+            (root/"etc/drlink/config.json").write_text('{"role":"server"}')
+            host="portal.example.com"
+            tls._stage_remote_service_material(root,*self.material((host,)))
+            first=tls._stage_remote_service_material(root,*self.material((host,)))
+            raw_journal=root/"etc/drlink/private-relay-frontend-transition.json"
+            raw_journal.write_text("retained generation evidence")
+            second_material=self.material((host,))
+            replacement_material=self.material((host,))
+            candidate=tls._stage_remote_service_material(root,*second_material)
+            scope=first["scope_id"]
+            revisions={"scope":scope,"revision":first["revision"],"candidate_revision":candidate["revision"]}
+            native={"schema_version":3,"resource_phase":"ACTIVE","candidate_sha256":"1"*64,
+                "resource_record":{"digest":"2"*64},"current_web_review":{"plan_digest":"3"*64}}
+            with patch.object(tls,"_read_private_relay_frontend_journal",return_value=native), \
+                    patch.object(tls,"_live_certificate_selection_current",side_effect=lambda _, _id, p, **kw:p["live_selection"]):
+                promote=lambda:tls.resolve_remote_service_certificate_candidate(root,**revisions,operation="promote")
+                selected=promote()
+                stored=tls._read_remote_service_record(tls._remote_service_store(root)/(scope+".json"))
+                self.assertEqual(promote(),selected)
+                self.assertEqual(tls._read_remote_service_record(tls._remote_service_store(root)/(scope+".json")),stored)
+                # Before native APPLYING the operator can explicitly cancel
+                # without consuming the original selected revision.
+                with self.assertRaisesRegex(tls.McpTlsError,"discard the pending live"):
+                    tls._stage_remote_service_material(root,*replacement_material)
+                transitioned={**native,"resource_phase":"APPLYING","certificate_transition":{
+                    "scope_id":scope,"base_revision":first["revision"],"candidate_revision":candidate["revision"]}}
+                with patch.object(tls,"_read_private_relay_frontend_journal",return_value=transitioned):
+                    with self.assertRaisesRegex(tls.McpTlsError,"owns this candidate"):
+                        tls.resolve_remote_service_certificate_candidate(root,**revisions,operation="discard")
+                    with self.assertRaisesRegex(tls.McpTlsError,"owns this candidate"):
+                        tls._stage_remote_service_material(root,*replacement_material)
+                self.assertEqual(tls.resolve_remote_service_certificate_candidate(root,**revisions,operation="discard"),first)
+                self.assertEqual(tls.remote_service_certificate_status(root),[first])
+                rollback=lambda:tls.change_remote_service_certificate(
+                    root,scope=scope,revision=first["revision"],operation="rollback")
+                selected=rollback()
+                self.assertEqual(rollback(),selected)
+                self.assertEqual(tls.remote_service_certificate_status(root)[0]["revision"],first["revision"])
+                self.assertEqual(selected["live_selection"]["operation"],"rollback")
+
     def test_retained_candidate_does_not_grant_rollback_or_revocation_authority(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
