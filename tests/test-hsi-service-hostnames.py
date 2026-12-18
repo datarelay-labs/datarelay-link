@@ -10208,5 +10208,74 @@ class HsiServiceHostnames(unittest.TestCase):
             self.assertFalse(f._restart_plan_current(None, review_only, plan(revision=9, routes=[mine, other])))
 
 
+    def test_restart_auto_recovery_bound_and_serving_reselection_only_after_safety_suspend(self):
+        """Unattended recovery is bounded; desired serving returns only from a safety suspend."""
+        f = frp_frontend
+        now = 1_800_000_000
+
+        def attempt(tag, *, issued, serving=None):
+            registration = {} if serving is None else {"serving": serving}
+            return {"request": {"digest": tag * 64, "issued_at": issued, "server_epoch": "e1"},
+                    "registration": registration}
+
+        suspended = {"withdrawal": {"version": 2, "cause": "safety_suspend"}}
+        stopped = {"withdrawal": {"version": 2, "cause": "safety_suspend"}, "operator_stop": {}}
+        manual = {"withdrawal": {"version": 2, "cause": "operator_disable"}}
+
+        def history(*pairs):
+            return {old["request"]["digest"]: {"attempt": old, "successor": new} for old, new in pairs}
+
+        def ack(value, lease_digest="l" * 64):
+            value["registration"]["continuation"] = {
+                "lease": {"issued_at": now - 5, "expires_at": now + 100, "digest": lease_digest},
+                "receipt": {"observation": {"observed_at": now}}}
+            return value
+
+        a0 = attempt("a", issued=now - 300, serving=suspended)
+        a1 = attempt("b", issued=now - 200)
+        a2 = attempt("c", issued=now - 100)
+        current = attempt("d", issued=now - 10)
+
+        # Chain a0 -> a1 -> a2 -> current: three automatic restarts inside the window.
+        chain = history((a0, a1), (a1, a2), (a2, current))
+        self.assertEqual([x["request"]["digest"] for x in f._restart_attempt_predecessors(current, chain)],
+                         ["c" * 64, "b" * 64, "a" * 64])
+        self.assertFalse(f.restart_auto_recovery_allowed(current, chain, now=now))
+        # Older attempts fall out of the 24h window; fewer than three leave room for one more.
+        self.assertTrue(f.restart_auto_recovery_allowed(current, chain, now=now + 86400 - 150))
+        self.assertTrue(f.restart_auto_recovery_allowed(current, history((a2, current)), now=now))
+        self.assertTrue(f.restart_auto_recovery_allowed(current, {}, now=now))
+        # A history cycle fails closed instead of looping.
+        cyc = history((a1, a2), (a2, a1))
+        with self.assertRaises(ValueError):
+            f._restart_attempt_predecessors(a1, cyc)
+
+        # Reselection: only an acknowledged fresh child whose predecessor holding desired
+        # serving was safety-suspended and never operator-stopped.
+        fresh = ack(attempt("e", issued=now - 10))
+        h = history((a0, fresh))
+        self.assertEqual(f.restart_serving_reselection_selection(fresh, h, "e1", now=now),
+                         {"lease_digest": "l" * 64})
+        self.assertIsNone(f.restart_serving_reselection_selection(fresh, h, "e2", now=now))
+        for bad in (stopped, manual):
+            bad_prior = attempt("a", issued=now - 300, serving=bad)
+            self.assertIsNone(f.restart_serving_reselection_selection(
+                fresh, history((bad_prior, fresh)), "e1", now=now))
+        never_served = attempt("a", issued=now - 300)
+        self.assertIsNone(f.restart_serving_reselection_selection(
+            fresh, history((never_served, fresh)), "e1", now=now))
+        # Unacknowledged, revoked, expired, or already-selected children are never reselected.
+        unacked = attempt("e", issued=now - 10)
+        unacked["registration"]["continuation"] = {
+            "lease": {"issued_at": now - 5, "expires_at": now + 100, "digest": "l" * 64}, "receipt": None}
+        self.assertIsNone(f.restart_serving_reselection_selection(unacked, history((a0, unacked)), "e1", now=now))
+        revoked = ack(attempt("e", issued=now - 10))
+        revoked["registration"]["continuation"]["revocation"] = {}
+        self.assertIsNone(f.restart_serving_reselection_selection(revoked, history((a0, revoked)), "e1", now=now))
+        self.assertIsNone(f.restart_serving_reselection_selection(fresh, h, "e1", now=now + 1000))
+        selected = ack(attempt("e", issued=now - 10, serving={"state": "RESTART_SERVING_SELECTED"}))
+        self.assertIsNone(f.restart_serving_reselection_selection(selected, history((a0, selected)), "e1", now=now))
+
+
 if __name__ == "__main__":
     unittest.main()

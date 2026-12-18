@@ -5842,6 +5842,70 @@ def restart_suspended_recovery_selection(value,epoch,*,now=None):
         "current_epoch":epoch}
 
 
+_RESTART_AUTO_RECOVERY_LIMIT=3
+_RESTART_AUTO_RECOVERY_WINDOW=86400
+
+
+def _restart_attempt_predecessors(value,history):
+    """Retired attempts leading to the active one, newest first; never cyclic."""
+    if not history:
+        return []
+    chain=[];digest=value["request"]["digest"];seen={digest}
+    while True:
+        entry=next((e for e in history.values() if e["successor"]["request"]["digest"]==digest),None)
+        if entry is None:
+            return chain
+        prior=entry["attempt"];prior_digest=prior["request"]["digest"]
+        if prior_digest in seen:
+            raise ValueError("restart attempt history is cyclic")
+        seen.add(prior_digest);chain.append(prior)
+        digest=prior_digest
+
+
+def _restart_attempt_safety_suspended(attempt):
+    serving=attempt.get("registration",{}).get("serving")
+    if not serving or "withdrawal" not in serving or "operator_stop" in serving:
+        return False
+    withdrawal=serving["withdrawal"]
+    return withdrawal.get("version")==2 and withdrawal.get("cause")=="safety_suspend"
+
+
+def restart_auto_recovery_allowed(value,history,*,now=None):
+    """Bound unattended fresh restarts; explicit operator recovery is not limited."""
+    import time
+    now=int(time.time()) if now is None else now
+    recent=[a for a in _restart_attempt_predecessors(value,history)
+        if a["request"]["issued_at"]>=now-_RESTART_AUTO_RECOVERY_WINDOW]
+    return len(recent)<_RESTART_AUTO_RECOVERY_LIMIT
+
+
+def restart_serving_reselection_selection(value,history,epoch,*,now=None):
+    """Pure scheduler: restore desired serving on an acknowledged fresh child.
+
+    Desired serving persists only from a predecessor that was safety-suspended
+    and never operator-stopped. It selects no registration, Grant or lease;
+    the selected native owner still correlates the exact live child.
+    """
+    import time
+    if value is None or value["request"]["server_epoch"]!=epoch:
+        return None
+    registration=value.get("registration",{})
+    continuation=registration.get("continuation")
+    if ("serving" in registration or continuation is None or "revocation" in continuation
+            or continuation["receipt"] is None):
+        return None
+    lease=continuation["lease"]
+    now=int(time.time()) if now is None else now
+    if not lease["issued_at"]<=now<lease["expires_at"]:
+        return None
+    for attempt in _restart_attempt_predecessors(value,history):
+        if "serving" in attempt.get("registration",{}):
+            if not _restart_attempt_safety_suspended(attempt):
+                return None
+            return {"lease_digest":lease["digest"]}
+    return None
+
+
 def _restart_serving_effective_continuation(continuation,request,grant,public_key,*,fresh=True):
     """Current acknowledgement or exact still-live immediate predecessor.
 

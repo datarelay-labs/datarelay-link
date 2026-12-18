@@ -5087,7 +5087,7 @@ class SharedRelayFrontendOwner:
                     # and acknowledged continuation. Re-enter the exact
                     # native-owner dispatch, never select a new registration.
                     epoch=plane.conn.execute("SELECT epoch FROM server_epoch WHERE id=1").fetchone()
-                    renewals=[];withdrawals=[];recoveries=[]
+                    renewals=[];withdrawals=[];recoveries=[];reselections=[];exhausted=[]
                     if epoch is not None and self._web_stage is None:
                         for sid,hold in holds.items():
                             prepared=frontend._rollback_publication_preparation(plane,sid,hold)
@@ -5101,9 +5101,22 @@ class SharedRelayFrontendOwner:
                             selection=frontend.restart_continuation_reconcile_selection(value,epoch[0])
                             if selection is not None:
                                 renewals.append((hold,prepared,selection))
+                            try:
+                                attempts=frontend._restart_history_for_publication(plane,sid,hold,prepared)
+                            except Exception:
+                                # Unreadable history never blocks withdrawals or renewals; it only
+                                # disables the unattended recovery and reselection below.
+                                attempts=None
                             recovery_selection=frontend.restart_suspended_recovery_selection(value,epoch[0])
-                            if recovery_selection is not None:
-                                recoveries.append((sid,prepared["digest"],recovery_selection))
+                            if recovery_selection is not None and attempts is not None:
+                                if frontend.restart_auto_recovery_allowed(value,attempts):
+                                    recoveries.append((sid,prepared["digest"],recovery_selection))
+                                else:
+                                    exhausted.append(sid)
+                            reselection=(frontend.restart_serving_reselection_selection(value,attempts,epoch[0])
+                                if attempts is not None else None)
+                            if reselection is not None:
+                                reselections.append((sid,prepared["digest"],reselection))
                     if len(withdrawals)==1:
                         selected,prepared,withdrawal=withdrawals[0]
                         result=self.reconcile_port_rollback_readiness(
@@ -5147,6 +5160,23 @@ class SharedRelayFrontendOwner:
                         return {"state":"ROLLBACK_RESTART_FRESH_REVIEW_DEFERRED",
                             "activation":"NOT_ACTIVE","publication_id":sid,
                             "preparation_digest":preparation}
+                    if len(reselections)==1 and not withdrawals and not renewals and not recoveries:
+                        # Desired serving survived a safety suspension. Once the fresh
+                        # child is acknowledged, restore it through the same exact
+                        # native-owner selection an operator would use.
+                        sid,preparation,reselection=reselections[0]
+                        result=self.reconcile_port_rollback_readiness(
+                            stage_digest=holds[sid]["request"]["intent"]["digest"],
+                            publication_recover=preparation,publication_epoch=epoch[0],
+                            serve_restart=reselection["lease_digest"])
+                        if isinstance(result,dict) and result.get("state")=="RESTART_SERVING_SELECTED":
+                            return {"state":"ROLLBACK_RESTART_SERVING_RESELECTED","activation":"NOT_ACTIVE",
+                                "publication_id":sid,"selection_digest":result["selection"]["digest"]}
+                        return {"state":"ROLLBACK_RESTART_SERVING_RESELECTION_DEFERRED",
+                            "activation":"NOT_ACTIVE","publication_id":sid}
+                    if len(exhausted)==1 and not withdrawals and not renewals and not recoveries:
+                        return {"state":"ROLLBACK_RESTART_AUTO_RECOVERY_EXHAUSTED","activation":"NOT_ACTIVE",
+                            "publication_id":exhausted[0]}
                     sid,hold=next(iter(holds.items()))
                     prepared=frontend._rollback_publication_preparation(plane,sid,hold)
                     recovery=frontend._rollback_publication_recovery(plane,sid,hold)
