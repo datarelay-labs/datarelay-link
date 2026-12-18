@@ -5642,8 +5642,18 @@ class HsiServiceHostnames(unittest.TestCase):
                                                 env=dict(os.environ,FRP_DEPLOY_TEST_ROOT=directory,
                                                          PYTHONDONTWRITEBYTECODE="1")
                                                 saved=config_file.read_bytes()
-                                                result=subprocess.run([sys.executable,str(ROOT/"tools/frp-server-set"),
-                                                    "web-relay-pool",str(start),str(start+3)],env=env,
+                                                command=[sys.executable,str(ROOT/"tools/frp-server-set"),
+                                                    "web-relay-pool",str(start),str(start+3)]
+                                                reviewed=subprocess.run(command+["--review"],env=env,
+                                                    capture_output=True,text=True,timeout=15)
+                                                self.assertEqual(config_file.read_bytes(),saved)
+                                                if blocked:
+                                                    self.assertNotEqual(reviewed.returncode,0)
+                                                    self.assertIn("retained Port transition quarantine",reviewed.stderr)
+                                                else:
+                                                    self.assertEqual(reviewed.returncode,0,reviewed.stderr)
+                                                    self.assertEqual(json.loads(reviewed.stdout)["state"],"REVIEWED_ONLY")
+                                                result=subprocess.run(command,env=env,
                                                     capture_output=True,text=True,timeout=15)
                                                 if blocked:
                                                     self.assertNotEqual(result.returncode,0)

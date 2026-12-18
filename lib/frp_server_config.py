@@ -878,7 +878,8 @@ def assert_private_web_relay_config_change(path,cfg):
                     raise ConfigError("private relay reservation overlaps existing SQLite public port")
 
 
-def atomic_write_config(path, cfg, *, _execution_transition=None):
+def atomic_write_config(path, cfg, *, _execution_transition=None, review_only=False):
+    """Check and optionally commit under the same canonical ownership locks."""
     path=Path(path)
     old=load_config(path) if path.name=="config.json" and path.parent.name=="drlink" and path.is_file() else {}
     marker="server_execution_identity"
@@ -888,6 +889,8 @@ def atomic_write_config(path, cfg, *, _execution_transition=None):
             raise ConfigError("Server execution approval requires its local generation transaction")
     fields=("web_relay_port_start","web_relay_port_end","web_relay_qualification_http_port","web_relay_public_ingress")
     if path.name!="config.json" or path.parent.name!="drlink" or not any(k in old or k in cfg for k in fields):
+        if review_only:
+            return None
         return _atomic_write_config_unlocked(path,cfg)
     # The existing caller owns the lifecycle lock. Serialize the check and
     # rename against lease admission and the legacy public-port writers.
@@ -913,6 +916,8 @@ def atomic_write_config(path, cfg, *, _execution_transition=None):
             conn.execute("BEGIN IMMEDIATE")
             stack.callback(conn.rollback)
         assert_private_web_relay_config_change(path,cfg)
+        if review_only:
+            return None
         return _atomic_write_config_unlocked(path,cfg)
 
 

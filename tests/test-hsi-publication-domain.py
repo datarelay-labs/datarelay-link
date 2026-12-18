@@ -66,6 +66,51 @@ class PublicationDomainTests(unittest.TestCase):
             self.assertEqual(call("--unset").returncode,0)
             self.assertEqual(json.loads(path.read_text()),original)
 
+    def test_public_pool_review_is_read_only_and_apply_rechecks_current_ownership(self):
+        set_cmd=["set","server","web-relay-pool","18000","18009"]
+        unset_cmd=["unset","server","web-relay-pool"]
+        self.assertEqual(grammar.match(set_cmd+["review"],"server")["action"],"review_server_web_relay_pool")
+        self.assertEqual(grammar.match(unset_cmd+["review"],"server")["action"],"review_unset_server_web_relay_pool")
+        self.assertNotEqual(grammar.match(set_cmd+["review"],"agent")["status"],"ok")
+        self.assertNotEqual(grammar.match(["unset","server","publication-domain","review"],"server")["status"],"ok")
+        self.assertIn("review",grammar.completion_candidates(" ".join(set_cmd)+" ","server",[],[],[]))
+        self.assertIn("review",grammar.completion_candidates(" ".join(unset_cmd)+" ","server",[],[],[]))
+        with tempfile.TemporaryDirectory(prefix="drlink-relay-review-") as directory:
+            root=Path(directory)
+            config_file=root/"etc/drlink/config.json"
+            config_file.parent.mkdir(parents=True)
+            config_file.write_text('{"role":"server","public_ip":"192.0.2.8"}')
+            registry=root/"var/lib/drlink/runtime/client-inventory.json"
+            registry.parent.mkdir(parents=True)
+            registry.write_text('{"clients":{},"reserved":[]}')
+            env=dict(os.environ,FRP_CTL_TEST_ROOT=directory,FRP_DEPLOY_TEST_ROOT=directory,
+                     FRP_CTL_BIN_DIR=str(ROOT/"tools"),PYTHONDONTWRITEBYTECODE="1")
+            def call(command):
+                return subprocess.run(["bash",str(ROOT/"tools/drlink"),*command],env=env,
+                    text=True,capture_output=True,timeout=15)
+            before=(config_file.read_bytes(),config_file.stat().st_ino,config_file.stat().st_mtime_ns)
+            reviewed=call(set_cmd+["review"])
+            self.assertEqual(reviewed.returncode,0,reviewed.stderr)
+            self.assertEqual(json.loads(reviewed.stdout),{"state":"REVIEWED_ONLY","applied":False,
+                "live_listener_proof":"NOT_TESTED","current_pool":None,"proposed_pool":[18000,18009]})
+            self.assertEqual((config_file.read_bytes(),config_file.stat().st_ino,config_file.stat().st_mtime_ns),before)
+            self.assertEqual(list(root.rglob("*.db")),[])
+            registry.write_text('{"clients":{},"reserved":[18005]}')
+            for args in (set_cmd+["review"],set_cmd):
+                rejected=call(args)
+                self.assertNotEqual(rejected.returncode,0)
+                self.assertIn("existing public reservation",rejected.stdout+rejected.stderr)
+                self.assertEqual(config_file.read_bytes(),before[0])
+            registry.write_text('{"clients":{},"reserved":[]}')
+            applied=call(set_cmd)
+            self.assertEqual(applied.returncode,0,applied.stdout+applied.stderr)
+            configured=config_file.read_bytes()
+            pending_remove=call(unset_cmd+["review"])
+            self.assertEqual(pending_remove.returncode,0,pending_remove.stderr)
+            self.assertEqual(json.loads(pending_remove.stdout),{"state":"REVIEWED_ONLY","applied":False,
+                "live_listener_proof":"NOT_TESTED","current_pool":[18000,18009],"proposed_pool":None})
+            self.assertEqual(config_file.read_bytes(),configured)
+
     def test_internal_qualification_respects_public_inventory_outside_explicit_pool(self):
         from drlink_control_plane import ControlPlane
         from frp_control_locks import ExclusiveFileLock, lifecycle_lock_path

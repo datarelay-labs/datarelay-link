@@ -1683,8 +1683,9 @@ def context_help(tokens, role, names=None, clients=None):
                     ]
                 )
             if tokens[2] == "web-relay-pool":
-                return ("Usage:\n  set server web-relay-pool <start> <end>\n"
-                        "  unset server web-relay-pool\n"
+                return ("Usage:\n  set server web-relay-pool <start> <end> [review]\n"
+                        "  unset server web-relay-pool [review]\n"
+                        "Review checks configured ownership without applying changes or testing live listeners.\n"
                         "Explicit private reservation only; no ingress activation. Retained leases prevent conflicting changes.\n")
             if tokens[2] == "publication-domain":
                 return ("Usage:\n  set server publication-domain <fqdn>\n"
@@ -3254,13 +3255,16 @@ def _match_set(tokens, role, names=None):
                 server_settings,
             )
         if setting == "web-relay-pool":
-            if len(tokens)!=5 or not all(re.fullmatch(r"[0-9]{1,5}",v) for v in tokens[3:]):
+            review=len(tokens)==6 and tokens[-1]=="review"
+            bounds=tokens[3:5] if review else tokens[3:]
+            if len(bounds)!=2 or not all(re.fullmatch(r"[0-9]{1,5}",v) for v in bounds):
                 return incomplete("Expected two decimal port bounds.",
                                   ["set server web-relay-pool <start> <end>"])
-            start,end=map(int,tokens[3:])
+            start,end=map(int,bounds)
             if not 1024<start<=end<=65535 or end-start+1<4:
                 return {"status":"error","message":"Invalid private Relay pool bounds (at least four ports)."}
-            return {"status":"ok","action":"set_server_web_relay_pool","start":start,"end":end}
+            action="review_server_web_relay_pool" if review else "set_server_web_relay_pool"
+            return {"status":"ok","action":action,"start":start,"end":end}
         if len(tokens) < 4:
             return incomplete(
                 "Missing hostname.",
@@ -3354,6 +3358,8 @@ def _match_unset(tokens, role, names=None):
                 ],
                 settings,
             )
+        if setting=="web-relay-pool" and tokens[3:]==["review"]:
+            return {"status":"ok","action":"review_unset_server_web_relay_pool"}
         if len(tokens) > 3:
             return {"status": "error", "message": "Too many arguments."}
         if setting == "public-hostname":
@@ -4961,6 +4967,8 @@ def _canonical_completion(
         if filled[1] == "server" and server:
             if len(filled) == 2:
                 return _filter(["public-hostname", "bootstrap-hostname", "publication-domain", "web-relay-pool"], prefix)
+            if filled[:3]==["set","server","web-relay-pool"] and len(filled)==5:
+                return _filter(["review"],prefix)
         return []
     if verb == "unset":
         if len(filled) == 1:
@@ -4968,6 +4976,8 @@ def _canonical_completion(
         if filled[1] == "server" and server:
             if len(filled) == 2:
                 return _filter(["public-hostname", "bootstrap-hostname", "publication-domain", "web-relay-pool"], prefix)
+            if filled==["unset","server","web-relay-pool"]:
+                return _filter(["review"],prefix)
         return []
     if verb == "create":
         if len(filled) == 1:

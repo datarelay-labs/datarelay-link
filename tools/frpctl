@@ -4702,6 +4702,14 @@ frpctl_dispatch_canonical() {
       frpctl_require_server || return 1
       frpctl_invoke frp-server-set web-relay-pool --unset
       ;;
+    review_server_web_relay_pool)
+      frpctl_require_server || return 1
+      frpctl_invoke frp-server-set web-relay-pool "$(frpctl_json_get "$result" start)" "$(frpctl_json_get "$result" end)" --review
+      ;;
+    review_unset_server_web_relay_pool)
+      frpctl_require_server || return 1
+      frpctl_invoke frp-server-set web-relay-pool --unset --review
+      ;;
     set_service)
       frpctl_require_client || return 1
       frpctl_invoke frp-client set-service \

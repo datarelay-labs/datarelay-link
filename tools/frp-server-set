@@ -18,6 +18,7 @@ These update Server metadata, the private Relay reservation pool or the Async Jo
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import sys
 sys.dont_write_bytecode = True
@@ -59,8 +60,8 @@ def usage():
         '  frp-server-set bootstrap-hostname --unset\n'
         '  frp-server-set publication-domain <fqdn>\n'
         '  frp-server-set publication-domain --unset\n'
-        '  frp-server-set web-relay-pool <start> <end>\n'
-        '  frp-server-set web-relay-pool --unset\n'
+        '  frp-server-set web-relay-pool <start> <end> [--review]\n'
+        '  frp-server-set web-relay-pool --unset [--review]\n'
         '  frp-server-set managed-job-timeout-cap <1..86400>\n'
         '  frp-server-set managed-job-timeout-cap --unset\n',
         file=sys.stderr,
@@ -77,6 +78,11 @@ def main(argv):
         usage()
     normalized = ('bootstrap-hostname' if key.startswith('bootstrap') else
                   key if key in ('managed-job-timeout-cap', 'publication-domain', 'web-relay-pool') else 'hostname')
+    review_only=normalized=='web-relay-pool' and argv[-1]=='--review'
+    if review_only:
+        argv=argv[:-1]
+        if len(argv)<2:
+            usage()
     action = argv[1]
     unset = action in ('--unset', 'unset', '')
     hostname = ''
@@ -141,13 +147,25 @@ def main(argv):
                 proposed = (SCFG.public_hostname(cfg) if normalized == 'hostname'
                             else SCFG.bootstrap_hostname(cfg))
                 frontend.external_ingress_for_root(root, reserved_hosts=(proposed,))
-            SCFG.atomic_write_config(cfg_path, cfg)
+            if review_only:
+                SCFG.atomic_write_config(cfg_path,cfg,review_only=True)
+            else:
+                SCFG.atomic_write_config(cfg_path,cfg)
     except LOCKS.LockTimeout:
         fail('timed out waiting for the server lifecycle lock')
     except SCFG.ConfigError as exc:
         fail(str(exc))
     except Exception as exc:
         fail(str(exc))
+
+    if review_only:
+        print(json.dumps({
+            'state':'REVIEWED_ONLY','applied':False,'live_listener_proof':'NOT_TESTED',
+            'current_pool':[previous['web_relay_port_start'],previous['web_relay_port_end']]
+                if previous else None,
+            'proposed_pool':None if unset else [pool_start,pool_end],
+        },sort_keys=True))
+        return 0
 
     try:
         AUDIT = _load('frp_audit', 'frp_audit.py')
