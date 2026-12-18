@@ -1364,15 +1364,11 @@ def _system_revision_rollback(plane: ControlPlane, value: str) -> int:
     target_text = plane.revision_configuration(revision)
     from drlink_v24_bundle import (
         apply_v24_plan,
-        build_v24_rollback_bundle,
         format_v24_plan,
-        prepare_v24_plan,
+        prepare_v24_rollback,
     )
 
-    rollback_text = build_v24_rollback_bundle(plane, target_text)
-    plan = prepare_v24_plan(
-        plane, rollback_text, allow_legacy_hostname_restore=True
-    )
+    plan = prepare_v24_rollback(plane,target_text)
     if plan.base_revision != plane.current_revision():
         raise ConcurrencyError(
             "REVISION_CONFLICT: configuration changed during rollback review. "

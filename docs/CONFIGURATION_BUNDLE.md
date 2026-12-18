@@ -191,6 +191,16 @@ rollback review again; nothing is applied and the CLI does not report a no-op
 from the stale review. A normal export may include last-observed FQDNs when the
 Server is offline, but rollback with known pending FQDNs requires the live
 authenticated catalog.
+When the Server advertises pending-FQDN support, rollback also compares the
+Agent's complete signed pending-FQDN inventory across review and apply, even
+if the first inventory was empty. A concurrent Server-side addition, withdrawal
+or edit outside the rollback batch requires a fresh review. When a late
+conflict follows an acknowledged write, existing compensation restores only
+the rollback's own verified effects; it does not remove the concurrent edit.
+Port writes in the same protected rollback require the existing signed Port
+review and an acknowledged prior binding for exact compensation.
+
+
 
 
 

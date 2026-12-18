@@ -2121,6 +2121,129 @@ class MgmtApiAuthTests(unittest.TestCase):
         self.assertEqual(mgmt.fetch_server_catalog(root=self.agent_tmp)["ownedPendingWebPublications"],[])
         self.assertEqual(self._snapshot()["ports"],0)
 
+    def test_pending_web_bundle_rollback_fences_remote_only_drift_during_cli_review(self):
+        from unittest import mock
+        from drlink_control_plane import ConcurrencyError
+        import drlink_control_cli as cli
+        import drlink_v24_bundle as bundle
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        agent=ControlPlane(self.agent_tmp)
+        self.addCleanup(agent.close)
+        target=bundle.export_configuration_v24(agent)
+        revision=agent.current_revision()
+        original=bundle.build_v24_rollback_bundle
+        def race(*args,**kwargs):
+            text=original(*args,**kwargs)
+            self.server.reserve_pending_web_publication(MACHINE_A,"new-remote",
+                destination="this-host",service="https",enabled=True)
+            return text
+        with mock.patch.object(agent,"revision_configuration",return_value=target), \
+                mock.patch.object(bundle,"build_v24_rollback_bundle",side_effect=race), \
+                mock.patch.object(cli,"_approve_configuration_mutation") as confirm:
+            with self.assertRaisesRegex(ConcurrencyError,"FQDN inventory changed"):
+                cli._system_revision_rollback(agent,"1")
+            confirm.assert_not_called()
+        self.assertEqual(agent.current_revision(),revision)
+        self.assertFalse(mgmt.cached_pending_web_publications(agent))
+        epoch,rows=mgmt.pending_web_catalog_records(mgmt.fetch_server_catalog(root=self.agent_tmp))
+        self.assertEqual([r["name"] for r in rows],["new-remote"])
+        # The stale empty capture cannot be interpreted as a successful no-op.
+        self.assertTrue(epoch)
+
+    def test_pending_web_bundle_rollback_checks_baseline_after_confirmation(self):
+        from unittest import mock
+        from drlink_control_plane import ConcurrencyError
+        import drlink_v24_bundle as bundle
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        agent=ControlPlane(self.agent_tmp)
+        self.addCleanup(agent.close)
+        target=bundle.export_configuration_v24(agent)
+        v24.set_service_object(self.server,"second-web",type="tcp",port=8443,application="https",oneshot=True)
+        portal=self.server.reserve_pending_web_publication(MACHINE_A,"portal",
+            destination="this-host",service="https",enabled=True)
+        plan=bundle.prepare_v24_rollback(agent,target)
+        self.assertEqual([(c["name"],c["op"]) for c in plan.changes],[("portal","DELETE")])
+        self.server.reserve_pending_web_publication(MACHINE_A,"new-remote",
+            destination="this-host",service="second-web",enabled=True)
+        with mock.patch.object(mgmt,"cancel_pending_web_on_server") as delete:
+            with self.assertRaisesRegex(ConcurrencyError,"FQDN inventory changed"):
+                bundle.apply_v24_plan(agent,plan,confirm=True)
+            delete.assert_not_called()
+        _,rows=mgmt.pending_web_catalog_records(mgmt.fetch_server_catalog(root=self.agent_tmp))
+        self.assertEqual({r["name"] for r in rows},{"portal","new-remote"})
+        self.assertEqual(next(r["id"] for r in rows if r["name"]=="portal"),portal["id"])
+
+    def test_pending_web_bundle_rollback_late_remote_drift_compensates_only_owned_effect(self):
+        from unittest import mock
+        import drlink_v24_bundle as bundle
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        agent=ControlPlane(self.agent_tmp)
+        self.addCleanup(agent.close)
+        target=bundle.export_configuration_v24(agent)
+        v24.set_service_object(self.server,"second-web",type="tcp",port=8443,application="https",oneshot=True)
+        portal=self.server.reserve_pending_web_publication(MACHINE_A,"portal",
+            destination="this-host",service="https",enabled=True)
+        plan=bundle.prepare_v24_rollback(agent,target)
+        revision=agent.current_revision()
+        original=bundle._verify_final_pending_web_bundle
+        created=[]
+        def race(*args,**kwargs):
+            created.append(self.server.reserve_pending_web_publication(MACHINE_A,"new-remote",
+                destination="this-host",service="second-web",enabled=True))
+            return original(*args,**kwargs)
+        with mock.patch.object(bundle,"_verify_final_pending_web_bundle",side_effect=race):
+            with self.assertRaisesRegex(ControlPlaneError,"Previous desired configuration was restored"):
+                bundle.apply_v24_plan(agent,plan,confirm=True)
+        _,rows=mgmt.pending_web_catalog_records(mgmt.fetch_server_catalog(root=self.agent_tmp))
+        by_name={r["name"]:r for r in rows}
+        self.assertEqual(set(by_name),{"portal","new-remote"})
+        self.assertEqual(by_name["portal"]["public_hostname"],portal["public_hostname"])
+        self.assertEqual(by_name["new-remote"]["id"],created[0]["id"])
+        self.assertEqual(agent.current_revision(),revision)
+        fresh=bundle.prepare_v24_rollback(agent,target)
+        self.assertEqual(bundle.apply_v24_plan(agent,fresh,confirm=True)["status"],"APPLIED")
+        self.assertEqual(mgmt.pending_web_catalog_records(mgmt.fetch_server_catalog(root=self.agent_tmp))[1],[])
+
+    def test_pending_web_bundle_rollback_port_effect_uses_exact_compensation(self):
+        from unittest import mock
+        import drlink_v24_bundle as bundle
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        agent=ControlPlane(self.agent_tmp)
+        self.addCleanup(agent.close)
+        target=bundle.export_configuration_v24(agent)
+        body="""configurationBundle:
+  context: agent
+  remoteServices:
+    - name: shell
+      publication: port
+      destination: this-host
+      service: ssh
+"""
+        with mock.patch("drlink_v24_runtime.apply_agent_runtime",return_value={"ok":True}):
+            bundle.apply_v24_plan(agent,bundle.prepare_v24_plan(agent,body),confirm=True)
+        catalog=mgmt.fetch_server_catalog(root=self.agent_tmp)
+        _,old_port=mgmt.reviewed_port_record(catalog,"shell")
+        plan=bundle.prepare_v24_rollback(agent,target)
+        self.assertEqual(plan.changes[0]["port_review"]["prior"]["publication_id"],old_port["publication_id"])
+        revision=agent.current_revision()
+        original=bundle._verify_final_pending_web_bundle
+        def race(*args,**kwargs):
+            self.server.reserve_pending_web_publication(MACHINE_A,"new-remote",
+                destination="this-host",service="https",enabled=True)
+            return original(*args,**kwargs)
+        with mock.patch.object(bundle,"_verify_final_pending_web_bundle",side_effect=race):
+            with self.assertRaisesRegex(ControlPlaneError,"Previous desired configuration was restored"):
+                bundle.apply_v24_plan(agent,plan,confirm=True)
+        catalog=mgmt.fetch_server_catalog(root=self.agent_tmp)
+        _,restored=mgmt.reviewed_port_record(catalog,"shell")
+        self.assertEqual(mgmt.reviewed_port_definition(restored),mgmt.reviewed_port_definition(old_port))
+        self.assertEqual([r["name"] for r in mgmt.pending_web_catalog_records(catalog)[1]],["new-remote"])
+        self.assertEqual(agent.current_revision(),revision)
+
     def test_pending_web_bundle_absence_never_retargets_existing_port(self):
         from unittest import mock
         from drlink_v24_bundle import (prepare_v24_plan,apply_v24_plan,parse_v24_bundle,

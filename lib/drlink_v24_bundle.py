@@ -1243,6 +1243,7 @@ class V24Plan:
     source_text: str = ""
     structured_security_impact: list[dict] = field(default_factory=list)
     allow_legacy_hostname_restore: bool = False
+    rollback_web_baseline: Optional[tuple[str, dict]] = None
 
     @property
     def mutating_changes(self) -> list[dict]:
@@ -1473,6 +1474,7 @@ def prepare_v24_plan(
     *,
     role: Optional[str] = None,
     allow_legacy_hostname_restore: bool = False,
+    rollback_web_baseline: Optional[tuple[str, dict]] = None,
 ) -> V24Plan:
     parsed = parse_v24_bundle(raw_text)
     context = parsed["context"]
@@ -1933,6 +1935,8 @@ def prepare_v24_plan(
     else:
         entries = body.get("remoteServices") or []
         catalog, pending, cached = _pending_web_bundle_catalog(plane, entries)
+        if rollback_web_baseline is not None:
+            catalog,pending=_assert_rollback_web_inventory(plane,rollback_web_baseline,catalog=catalog)
         rss = []
         web_changes = []
         for raw_item in entries:
@@ -2016,7 +2020,8 @@ def prepare_v24_plan(
             })
 
     mutating = [c for c in changes if c.get("op") != "NO_CHANGE"]
-    if context == "agent" and any(c["kind"]=="pending-web-publication" for c in changes):
+    if context == "agent" and (rollback_web_baseline is not None
+            or any(c["kind"]=="pending-web-publication" for c in changes)):
         for c in mutating:
             if c["kind"]=="remote-service":
                 c["port_review"]=_prepare_mixed_port_review(plane,c,catalog)
@@ -2034,6 +2039,7 @@ def prepare_v24_plan(
         current_revision=int(plane.current_revision()),
         source_text=str(raw_text or ""),
         allow_legacy_hostname_restore=allow_legacy_hostname_restore,
+        rollback_web_baseline=rollback_web_baseline,
     )
 
 
@@ -2144,6 +2150,7 @@ def _resolve_plan_for_apply(plane: ControlPlane, plan: V24Plan) -> V24Plan:
             refreshed = prepare_v24_plan(
                 plane, source,
                 allow_legacy_hostname_restore=plan.allow_legacy_hostname_restore,
+                rollback_web_baseline=plan.rollback_web_baseline,
             )
             _verify_web_bundle_review(plan, refreshed)
             if refreshed.no_change:
@@ -2161,6 +2168,7 @@ def _resolve_plan_for_apply(plane: ControlPlane, plan: V24Plan) -> V24Plan:
         fresh = prepare_v24_plan(
             plane, source,
             allow_legacy_hostname_restore=plan.allow_legacy_hostname_restore,
+            rollback_web_baseline=plan.rollback_web_baseline,
         )
         _verify_web_bundle_review(plan, fresh)
         resolved_base = getattr(fresh, "base_revision", None)
@@ -2249,13 +2257,35 @@ def _apply_mixed_port_change(plane,change):
     change["applied_port_definition"] = (mgmt.reviewed_port_definition(receipt) if receipt else None)
 
 
+def _assert_rollback_web_inventory(plane, baseline, *, catalog=None, changes=()):
+    """Compare one authenticated owner inventory, excluding only this rollback's writes."""
+    if baseline is None:
+        return
+    import drlink_mgmt_sync as mgmt
+    try:
+        if catalog is None:
+            catalog=mgmt.fetch_server_catalog(root=plane.root)
+        epoch, rows=mgmt.pending_web_catalog_records(catalog)
+    except (ControlPlaneError, ValueError, OSError) as exc:
+        raise ConcurrencyError("PUBLICATION_CONFLICT: current rollback FQDN inventory unavailable; review again.") from exc
+    expected_epoch, prior=baseline
+    changed={c["name"].casefold() for c in changes if c["op"]!="NO_CHANGE"}
+    inventory={r["name"].casefold():r for r in rows}
+    actual={key:row for key,row in inventory.items() if key not in changed}
+    expected={key:row for key,row in prior.items() if key not in changed}
+    if epoch!=expected_epoch or actual!=expected:
+        raise ConcurrencyError("PUBLICATION_CONFLICT: Agent pending FQDN inventory changed during rollback; review again.")
+    return catalog,inventory
+
+
 def _verify_final_pending_web_bundle(plane, plan):
     """Do not commit a local snapshot that already lost its reviewed Server state."""
     changes = [c for c in plan.changes if c.get("kind") == "pending-web-publication"]
-    if not changes:
+    if not changes and plan.rollback_web_baseline is None:
         return
     import drlink_mgmt_sync as mgmt
     catalog = mgmt.fetch_server_catalog(root=plane.root)
+    _assert_rollback_web_inventory(plane,plan.rollback_web_baseline,catalog=catalog,changes=changes)
     epoch, rows = mgmt.pending_web_catalog_records(catalog)
     by_name = {r["name"].casefold():r for r in rows}
     port_names = {str(r.get("name","")).casefold() for r in catalog.get("ownedRemoteServices", [])}
@@ -2717,7 +2747,15 @@ def _apply_one(plane: ControlPlane, change: dict, *, server_reachable_override: 
         raise ControlPlaneError("Unsupported bundle change: %s" % kind)
 
 
-def build_v24_rollback_bundle(plane: ControlPlane, target_text: str) -> str:
+def prepare_v24_rollback(plane: ControlPlane, target_text: str) -> V24Plan:
+    """Prepare a local revision rollback with its volatile authenticated Web baseline."""
+    captured=[]
+    text=build_v24_rollback_bundle(plane,target_text,pending_web_capture=captured)
+    return prepare_v24_plan(plane,text,allow_legacy_hostname_restore=True,
+                            rollback_web_baseline=captured[0] if captured else None)
+
+
+def build_v24_rollback_bundle(plane: ControlPlane, target_text: str, *, pending_web_capture=None) -> str:
     """Build exact desired state for a revision rollback.
 
     ConfigurationBundle input is merge-oriented, so omissions normally
@@ -2725,7 +2763,8 @@ def build_v24_rollback_bundle(plane: ControlPlane, target_text: str) -> str:
     entries for resources or rules that exist now but not in the target.
     """
     target = parse_v24_bundle(target_text)
-    current = parse_v24_bundle(export_configuration_v24(plane, live_pending=True, require_current_pending=True))
+    current = parse_v24_bundle(export_configuration_v24(plane,live_pending=True,
+        require_current_pending=True,pending_web_capture=pending_web_capture))
     if target["context"] != current["context"]:
         raise BundleError(
             "ERROR:\nRollback snapshot role does not match the current host.\n\n"
@@ -2889,7 +2928,7 @@ def _export_selector_union(plane: ControlPlane, body: dict, names: list, *, serv
         suffix += 1
 
 
-def _pending_web_export_rows(plane, *, live_pending=False, require_current_pending=False):
+def _pending_web_export_rows(plane, *, live_pending=False, require_current_pending=False, pending_web_capture=None):
     """Pure cached snapshot for revision capture; optional signed live public export."""
     import drlink_mgmt_sync as mgmt
     try:
@@ -2897,7 +2936,10 @@ def _pending_web_export_rows(plane, *, live_pending=False, require_current_pendi
         if live_pending and mgmt.use_live_mgmt_path(plane.root) and v24.detect_server_reachable(plane, plane.root):
             catalog = mgmt.fetch_server_catalog(root=plane.root)
             if "pendingWebPublicationCAS" in catalog:
-                return mgmt.pending_web_catalog_records(catalog)[1]
+                epoch, rows=mgmt.pending_web_catalog_records(catalog)
+                if pending_web_capture is not None:
+                    pending_web_capture.append((epoch,{r["name"].casefold():r for r in rows}))
+                return rows
             if cached:
                 _bundle_error("Server no longer advertises pending FQDN support; cannot export an incomplete snapshot")
         if not cached:
@@ -2914,7 +2956,8 @@ def _pending_web_export_rows(plane, *, live_pending=False, require_current_pendi
         raise BundleError("Cannot export pending FQDN configuration safely. No configuration file was written.") from exc
 
 
-def export_configuration_v24(plane: ControlPlane, *, live_pending=False, require_current_pending=False) -> str:
+def export_configuration_v24(plane: ControlPlane, *, live_pending=False, require_current_pending=False,
+                             pending_web_capture=None) -> str:
     """Capture configuration and its local revision from one read snapshot."""
     if require_current_pending and not live_pending:
         raise ValueError("Current pending FQDN inventory requires live export")
@@ -2923,17 +2966,17 @@ def export_configuration_v24(plane: ControlPlane, *, live_pending=False, require
         plane.conn.execute("BEGIN")
     try:
         return _export_configuration_v24_snapshot(plane,live_pending=live_pending,
-            require_current_pending=require_current_pending)
+            require_current_pending=require_current_pending,pending_web_capture=pending_web_capture)
     finally:
         if own_snapshot:
             plane._rollback_open_transaction()
 
 
-def _export_configuration_v24_snapshot(plane, *, live_pending, require_current_pending):
+def _export_configuration_v24_snapshot(plane, *, live_pending, require_current_pending,pending_web_capture):
     role = v24.detect_cli_role(plane.root)
     if role == "agent":
         pending = _pending_web_export_rows(plane,live_pending=live_pending,
-            require_current_pending=require_current_pending)
+            require_current_pending=require_current_pending,pending_web_capture=pending_web_capture)
         services = []
         for row in plane.conn.execute(
             "SELECT * FROM agent_remote_services WHERE delete_pending = 0 ORDER BY name"
