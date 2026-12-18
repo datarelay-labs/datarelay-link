@@ -1970,6 +1970,11 @@ class MgmtApiAuthTests(unittest.TestCase):
         delete=parse_v24_bundle(rollback)["body"]["remoteServices"][0]
         self.assertEqual(delete,{"name":"portal","state":"absent","publication":"fqdn"})
         unchanged=self._snapshot()
+        with mock.patch.object(v24,"detect_server_reachable",return_value=False):
+            self.assertIn("publication: fqdn",export_configuration_v24(agent,live_pending=True))
+            with self.assertRaisesRegex(ControlPlaneError,"Rollback of known pending FQDNs"):
+                build_v24_rollback_bundle(agent,empty)
+        self.assertEqual(self._snapshot(),unchanged)
         for rejected in (rollback.replace("publication: fqdn","publication: port"),
                          rollback.replace("state: absent","state: absent\n      service: https")):
             with self.assertRaises(ControlPlaneError):

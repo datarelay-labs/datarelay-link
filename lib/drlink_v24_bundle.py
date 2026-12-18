@@ -2725,7 +2725,7 @@ def build_v24_rollback_bundle(plane: ControlPlane, target_text: str) -> str:
     entries for resources or rules that exist now but not in the target.
     """
     target = parse_v24_bundle(target_text)
-    current = parse_v24_bundle(export_configuration_v24(plane, live_pending=True))
+    current = parse_v24_bundle(export_configuration_v24(plane, live_pending=True, require_current_pending=True))
     if target["context"] != current["context"]:
         raise BundleError(
             "ERROR:\nRollback snapshot role does not match the current host.\n\n"
@@ -2738,7 +2738,9 @@ def build_v24_rollback_bundle(plane: ControlPlane, target_text: str) -> str:
     # This rollback Bundle is generated from current authoritative state.
     # Bind its optimistic-concurrency guard to the current revision rather
     # than to the historical snapshot's exported sourceRevision.
-    body["sourceRevision"] = int(plane.current_revision())
+    # Never bless an intervening edit by reading the revision again after
+    # the rollback resource set has already been captured.
+    body["sourceRevision"] = current_body["sourceRevision"]
 
     def reconcile_named_list(key: str) -> None:
         target_items = list(body.get(key) or [])
@@ -2887,7 +2889,7 @@ def _export_selector_union(plane: ControlPlane, body: dict, names: list, *, serv
         suffix += 1
 
 
-def _pending_web_export_rows(plane, *, live_pending=False):
+def _pending_web_export_rows(plane, *, live_pending=False, require_current_pending=False):
     """Pure cached snapshot for revision capture; optional signed live public export."""
     import drlink_mgmt_sync as mgmt
     try:
@@ -2900,18 +2902,38 @@ def _pending_web_export_rows(plane, *, live_pending=False):
                 _bundle_error("Server no longer advertises pending FQDN support; cannot export an incomplete snapshot")
         if not cached:
             return []
+        if require_current_pending:
+            _bundle_error("Rollback of known pending FQDNs requires a current authenticated Server catalog")
         return mgmt.pending_web_catalog_records({
             "pendingWebPublicationCAS":1,
             "pendingWebPublicationEpoch":cached[0]["server_epoch"],
             "ownedPendingWebPublications":cached})[1]
+    except BundleError:
+        raise
     except (ControlPlaneError, ValueError, KeyError, TypeError, OSError) as exc:
         raise BundleError("Cannot export pending FQDN configuration safely. No configuration file was written.") from exc
 
 
-def export_configuration_v24(plane: ControlPlane, *, live_pending=False) -> str:
+def export_configuration_v24(plane: ControlPlane, *, live_pending=False, require_current_pending=False) -> str:
+    """Capture configuration and its local revision from one read snapshot."""
+    if require_current_pending and not live_pending:
+        raise ValueError("Current pending FQDN inventory requires live export")
+    own_snapshot=not plane.conn.in_transaction
+    if own_snapshot:
+        plane.conn.execute("BEGIN")
+    try:
+        return _export_configuration_v24_snapshot(plane,live_pending=live_pending,
+            require_current_pending=require_current_pending)
+    finally:
+        if own_snapshot:
+            plane._rollback_open_transaction()
+
+
+def _export_configuration_v24_snapshot(plane, *, live_pending, require_current_pending):
     role = v24.detect_cli_role(plane.root)
     if role == "agent":
-        pending = _pending_web_export_rows(plane, live_pending=live_pending)
+        pending = _pending_web_export_rows(plane,live_pending=live_pending,
+            require_current_pending=require_current_pending)
         services = []
         for row in plane.conn.execute(
             "SELECT * FROM agent_remote_services WHERE delete_pending = 0 ORDER BY name"

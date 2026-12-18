@@ -1373,6 +1373,11 @@ def _system_revision_rollback(plane: ControlPlane, value: str) -> int:
     plan = prepare_v24_plan(
         plane, rollback_text, allow_legacy_hostname_restore=True
     )
+    if plan.base_revision != plane.current_revision():
+        raise ConcurrencyError(
+            "REVISION_CONFLICT: configuration changed during rollback review. "
+            "No changes were applied; review the rollback again."
+        )
     sys.stdout.write("Rollback target: revision %s\n" % revision)
     sys.stdout.write(format_v24_plan(plan).replace("No changes were applied.\n", ""))
     from drlink_v24 import pending_managed_remote_service_request_lines

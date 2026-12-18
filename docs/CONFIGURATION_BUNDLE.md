@@ -185,6 +185,14 @@ absence requires a fresh authenticated catalog, including when it is already
 absent. Generated Linux Agent rollback Bundles pin the original kind of each
 extra service they remove. Historical Bundles without the mode are still valid.
 
+Rollback pins the local revision from the same database snapshot as the
+configuration it compares. If that revision changes during review, start the
+rollback review again; nothing is applied and the CLI does not report a no-op
+from the stale review. A normal export may include last-observed FQDNs when the
+Server is offline, but rollback with known pending FQDNs requires the live
+authenticated catalog.
+
+
 
 Invalid example:
 
