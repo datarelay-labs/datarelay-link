@@ -10153,5 +10153,60 @@ class HsiServiceHostnames(unittest.TestCase):
         self.assertFalse(row["public_hostname"])
 
 
+    def test_restart_serving_scope_survives_unrelated_policy_revision_and_fails_closed(self):
+        """Selected serving binds its own route scope, not the global plan revision."""
+        f = frp_frontend
+
+        def plan(*, revision=7, epoch="epoch-a", reserved=("a.example.com",), routes=None, idle=60):
+            value = {"schema_version": 1, "server_epoch": epoch, "revision": revision,
+                     "activation": "NOT_ACTIVE", "transport": "LOOPBACK_QUALIFICATION_ONLY",
+                     "topology": {"deployment_mode": "relay", "reserved_authorities": list(reserved),
+                                  "idle_timeout_seconds": idle},
+                     "routes": routes}
+            value["digest"] = f._web_ingress_digest({k: v for k, v in value.items() if k != "digest"})
+            return value
+
+        mine = {"id": "svc-1", "generation": 3, "hostname": "mine.example.com", "state": "REVIEWED_INTENT",
+                "activation": "NOT_ACTIVE", "blockers": [], "selector_digest": "a" * 64}
+        other = {"id": "svc-2", "generation": 1, "hostname": "other.example.com", "state": "REVIEWED_INTENT",
+                 "activation": "NOT_ACTIVE", "blockers": [], "selector_digest": "b" * 64}
+        base = plan(routes=[mine, other])
+        scope = f._restart_serving_scope_digest(base, "svc-1")
+        self.assertRegex(scope, r"^[0-9a-f]{64}$")
+
+        # Unrelated canonical policy changes keep the same scope.
+        for unrelated in (
+                plan(revision=9, routes=[mine, other]),
+                plan(routes=[mine, {**other, "generation": 2, "hostname": "moved.example.com"}]),
+                plan(routes=[mine, other, {**other, "id": "svc-3"}]),
+                plan(routes=[mine], reserved=("a.example.com", "b.example.com"))):
+            self.assertEqual(f._restart_serving_scope_digest(unrelated, "svc-1"), scope)
+            self.assertNotEqual(unrelated["digest"], base["digest"])
+
+        # Anything that can alter this route or the shared topology fails closed.
+        for changed in (
+                plan(routes=[{**mine, "generation": 4}, other]),
+                plan(routes=[{**mine, "selector_digest": "c" * 64}, other]),
+                plan(routes=[{**mine, "hostname": "new.example.com"}, other]),
+                plan(routes=[{**mine, "blockers": ["hostname conflicts with another or reserved authority"]}, other]),
+                plan(routes=[other]),
+                plan(routes=[mine, {**mine}, other]),
+                plan(epoch="epoch-b", routes=[mine, other]),
+                plan(idle=90, routes=[mine, other])):
+            self.assertNotEqual(f._restart_serving_scope_digest(changed, "svc-1"), scope)
+
+        selected = {"registration": {"serving": {"publication_id": "svc-1", "scope_digest": scope}},
+                    "review": {"plan_digest": base["digest"]}}
+        self.assertTrue(f._restart_plan_current(None, selected, plan(revision=9, routes=[mine, other])))
+        self.assertFalse(f._restart_plan_current(None, selected, plan(routes=[{**mine, "generation": 4}, other])))
+        # Unselected and withdrawn reviews still require the exact whole-plan digest.
+        for review_only in ({"review": {"plan_digest": base["digest"]}},
+                            {"registration": {"serving": {"publication_id": "svc-1", "scope_digest": scope,
+                                                          "withdrawal": {}}},
+                             "review": {"plan_digest": base["digest"]}}):
+            self.assertTrue(f._restart_plan_current(None, review_only, base))
+            self.assertFalse(f._restart_plan_current(None, review_only, plan(revision=9, routes=[mine, other])))
+
+
 if __name__ == "__main__":
     unittest.main()

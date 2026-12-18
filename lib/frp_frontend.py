@@ -5718,13 +5718,14 @@ def restart_continuation_reconcile_selection(value,epoch,*,now=None):
 
 def _validate_restart_serving(value,request,registration):
     """Durable selection is evidence of desired serving, not a reusable data permit."""
-    fields={"version","state","publication_id","request_digest","plan_digest",
+    fields={"version","state","publication_id","request_digest","plan_digest","scope_digest",
         "lease","receipt","correlation","selected_at","digest"}
     if (not isinstance(value,dict) or set(value) not in (fields,fields|{"withdrawal"},fields|{"withdrawal","operator_stop"})
             or type(value["version"]) is not int or value["version"]!=1
             or value["state"]!="RESTART_SERVING_SELECTED"
             or value["publication_id"]!=request["publication_id"] or value["request_digest"]!=request["digest"]
             or not isinstance(value["plan_digest"],str) or not re.fullmatch(r"[0-9a-f]{64}",value["plan_digest"])
+            or not isinstance(value["scope_digest"],str) or not re.fullmatch(r"[0-9a-f]{64}",value["scope_digest"])
             or type(value["selected_at"]) is not int
             or value["digest"]!=_web_ingress_digest({k:v for k,v in value.items() if k not in ("digest","withdrawal","operator_stop")})):
         raise ValueError("invalid retained restart serving selection")
@@ -5774,11 +5775,31 @@ def retained_detached_port_publication(plane,sid):
     return _rollback_publication_preparation(plane,sid,hold) is not None
 
 
-def _restart_selected_plan_digest(value):
+def _restart_serving_scope_digest(plan,sid):
+    """Bind selected serving to this publication's own Web plan scope.
+
+    The whole-plan digest also covers the global policy revision, every other
+    route and the reserved-authority set, so an unrelated canonical policy
+    change would withdraw an otherwise intact selection. This scope keeps the
+    epoch, transport, topology and this publication's exact route (selector,
+    hostname, certificate, origin trust, blockers and generation) and drops
+    only data that cannot alter this route; any change to those still fails
+    closed. A route conflict with another authority surfaces in this route.
+    """
+    topology={k:v for k,v in plan["topology"].items() if k!="reserved_authorities"}
+    routes=[r for r in plan["routes"] if r["id"]==sid]
+    return _web_ingress_digest({"schema_version":plan["schema_version"],"server_epoch":plan["server_epoch"],
+        "activation":plan["activation"],"transport":plan["transport"],"topology":topology,
+        "route":routes[0] if len(routes)==1 else None,"route_count":len(routes)})
+
+
+def _restart_plan_current(plane,value,plan=None):
+    """Selected serving checks its own scope; unselected review keeps the whole plan."""
+    plan=plan_pending_web_ingress(plane) if plan is None else plan
     serving=value.get("registration",{}).get("serving")
     if serving is not None and "withdrawal" not in serving:
-        return serving["plan_digest"]
-    return value["review"]["plan_digest"]
+        return _restart_serving_scope_digest(plan,serving["publication_id"])==serving["scope_digest"]
+    return plan["digest"]==value["review"]["plan_digest"]
 
 
 def restart_serving_withdrawal_selection(value,epoch,*,now=None):
@@ -6110,10 +6131,11 @@ def _write_restart_serving_selection(plane,hold,prepared,value,correlation,publi
     successor=plan_pending_web_ingress(plane)
     if successor!=prior:
         raise ValueError("restart serving altered unrelated Web plan")
+    scope_digest=_restart_serving_scope_digest(successor,sid)
     successor={**successor,"revision":plane.current_revision()+1}
     successor["digest"]=_web_ingress_digest({k:v for k,v in successor.items() if k!="digest"})
     selection={"version":1,"state":"RESTART_SERVING_SELECTED","publication_id":sid,
-        "request_digest":request["digest"],"plan_digest":successor["digest"],
+        "request_digest":request["digest"],"plan_digest":successor["digest"],"scope_digest":scope_digest,
         "lease":lease,"receipt":receipt,"correlation":correlation,"selected_at":int(time.time())}
     selection["digest"]=_web_ingress_digest(selection)
     updated={**value,"registration":{**registration,"serving":selection}}
@@ -6283,7 +6305,7 @@ def port_rollback_restart_delivery(plane,auth,epoch,ack=None,*,registration_capa
                     raise ValueError("rollback restart selected boot changed")
             if (_web_ingress_digest(cfg)!=hold["request"]["review"]["config_digest"]
                     or _rollback_effect_registry_views(hold,_rollback_effect(plane,sid,hold),state)[2]!="CANDIDATE"
-                    or plan_pending_web_ingress(plane)["digest"]!=_restart_selected_plan_digest(value)):
+                    or not _restart_plan_current(plane,value)):
                 raise ValueError("rollback restart successor changed")
             current.append((sid,value))
         if len(current)!=1:
@@ -7920,7 +7942,7 @@ def _restart_registration_native_snapshot(plane,hold,proof,stage_marker,header,i
                 and other.get("mgmt_fingerprint")==client.get("mgmt_fingerprint") for mid,other in state["clients"].items())
             or _web_ingress_digest(cfg)!=hold["request"]["review"]["config_digest"]
             or _rollback_effect_registry_views(hold,_rollback_effect(plane,sid,hold),state)[2]!="CANDIDATE"
-            or plan_pending_web_ingress(plane)["digest"]!=_restart_selected_plan_digest(value)):
+            or not _restart_plan_current(plane,value)):
         return False
     continuation=value["registration"].get("continuation")
     if continuation is not None and (not observe or "revocation" in continuation):
@@ -9866,7 +9888,7 @@ class NativePortRollbackReservation:
                         or self.allocator.load_registry()!=state or _read_port_web_migration_registry(registry)!=state
                         or load_config(cfg_path)!=cfg or _web_ingress_digest(cfg)!=hold["request"]["review"]["config_digest"]
                         or _relay_management_identity(client)!=hold["request"]["review"]["enrollment_binding"]
-                        or plan_pending_web_ingress(plane)["digest"]!=_restart_selected_plan_digest(value)
+                        or not _restart_plan_current(plane,value)
                         or _rollback_effect_registry_views(hold,_rollback_effect(plane,sid,hold),state)[2]!="CANDIDATE"):
                     raise ValueError("restart continuation authority changed")
                 continuation=_new_restart_continuation(value,receipt,client["mgmt_pubkey"])
@@ -9930,7 +9952,7 @@ class NativePortRollbackReservation:
                     raise ValueError("restart serving authority changed during commit")
                 return result
             result=plane._mutate("select committed Port serving","Enable exact detached publication through existing policy",writer)
-            if (plan_pending_web_ingress(plane)["digest"]!=result["selection"]["plan_digest"]
+            if (_restart_serving_scope_digest(plan_pending_web_ingress(plane),sid)!=result["selection"]["scope_digest"]
                     or _rollback_restart_record(plane,sid,hold,prepared)["registration"]["serving"]!=result["selection"]):
                 raise ValueError("restart serving committed projection changed")
             return result
