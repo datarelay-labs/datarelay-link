@@ -2257,6 +2257,21 @@ class HsiServiceHostnames(unittest.TestCase):
                     self.assertEqual(owner._release_unpublished_web_replacements(),0)
                     self.assertIn(candidate["lease_id"],supervisor._lanes)
                     record["previous_reviews"]=[review]
+                    with mock.patch.dict(new,{"preparation_only":False}), \
+                         mock.patch.object(f,"retire_web_relay_lease",wraps=f.retire_web_relay_lease) as retire:
+                        self.assertEqual(owner._release_unpublished_web_replacements(),0)
+                        retire.assert_not_called()
+                    fresh=ledger()[candidate["lease_id"]]
+                    wrong={**fresh,"phase":"RESERVED"}
+                    with self.assertRaisesRegex(ValueError,"retirement authority changed"):
+                        f.retire_web_relay_lease(self.plane,allocator,candidate["lease_id"],
+                            expected_scope_digest=candidate["scope"]["digest"],expected_lease=wrong,
+                            retirement_guard=lambda _:True)
+                    with self.assertRaisesRegex(ValueError,"retirement authority changed"):
+                        f.retire_web_relay_lease(self.plane,allocator,candidate["lease_id"],
+                            expected_scope_digest=candidate["scope"]["digest"],expected_lease=fresh,
+                            retirement_guard=lambda _:False)
+                    self.assertEqual(ledger()[candidate["lease_id"]],fresh)
                     # If the local evidence is unavailable, release is not allowed.
                     with mock.patch.object(supervisor,"_local_retirement_complete",return_value=False):
                         self.assertEqual(owner._release_unpublished_web_replacements(),0)

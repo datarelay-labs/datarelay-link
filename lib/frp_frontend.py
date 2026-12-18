@@ -12762,20 +12762,28 @@ def retain_direct_ingress(plane,allocator,lease,owner):
         return plane.operate('web-relay-direct-retain','Retained isolated direct fixture port; not active',writer)
 
 
-def retire_web_relay_lease(plane,allocator,lease_id,*,expected_scope_digest):
+def retire_web_relay_lease(plane,allocator,lease_id,*,expected_scope_digest,
+        expected_lease=None,retirement_guard=None):
     """Durably deny future callbacks before supervised process teardown.
 
     Idempotent exact-lease transition, including expired or old-epoch records.
+    An automatic unpublished reaper must compare the exact observed
+    lease and recheck current frontend ownership before changing it.
     No listener, credential or process effects occur in this transaction.
     """
     if plane.conn.in_transaction:
         raise ValueError('relay retirement requires independent transaction')
+    if (expected_lease is None)!=(retirement_guard is None) or (
+            retirement_guard is not None and not callable(retirement_guard)):
+        raise ValueError('relay automatic retirement requires exact snapshot and guard')
     with allocator.registry_lock():
         def writer():
             records,_=_web_relay_leases_locked(plane)
             lease=records.get(lease_id)
             if not lease or lease['scope']['digest']!=expected_scope_digest:
                 raise ValueError('relay lease retirement conflict')
+            if expected_lease is not None and (lease!=expected_lease or retirement_guard(lease) is not True):
+                raise ValueError('relay automatic retirement authority changed')
             if lease['phase']!='RETIRING':
                 lease={**lease,'phase':'RETIRING'}
                 _web_relay_store_lease(plane,lease)

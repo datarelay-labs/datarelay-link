@@ -2942,19 +2942,25 @@ class SharedRelayFrontendOwner:
             return (lane.get("preparation_only",False)
                     and "retirement_receipt" in lease
                     and supervisor._local_retirement_complete(lease))
+        def retirement_allowed(lease):
+            if (not unpublished(lease) or "promotion_commit" in lease
+                    or "promotion_intent" in lease and lease["phase"]!="RETIRING"):
+                return False
+            lane=supervisor._lanes.get(lease["lease_id"])
+            return ((lane is None or lane.get("preparation_only",False))
+                and (lease["phase"]=="RETIRING" or time.time()>=frontend.web_relay_operational_deadline(lease)))
+
         released=0
         for candidate in records.values():
-            if not unpublished(candidate) or (candidate["phase"]!="RETIRING"
-                    and time.time()<frontend.web_relay_operational_deadline(candidate)):
+            if not retirement_allowed(candidate):
                 continue
             lid=candidate["lease_id"]
             lane=supervisor._lanes.get(lid)
             try:
                 retired=frontend.retire_web_relay_lease(supervisor._plane,supervisor._allocator,
-                    lid,expected_scope_digest=candidate["scope"]["digest"])
+                    lid,expected_scope_digest=candidate["scope"]["digest"],expected_lease=candidate,
+                    retirement_guard=retirement_allowed)
                 if lane is not None:
-                    if not lane.get("preparation_only",False):
-                        continue
                     if supervisor.stop(lid)["state"]=="DRAINING":
                         continue
                     retired=lane["lease"]
