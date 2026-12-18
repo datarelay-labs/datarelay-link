@@ -120,7 +120,7 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
         agent.reconcile.return_value={"state":"CHILD_STARTED"}
         review={"state":"REVIEWED_INTENT","managed_lifecycle":True,"retained_lease":None,
                 "server_epoch":"epoch","plan_digest":"b"*64,"managed_next_sequence":1}
-        lease={"lease_id":"c"*32}
+        lease={"lease_id":"c"*32,"server_epoch":"epoch"}
         owner_lock=state.with_name("client-private-relay-owner.lock")
         with mock.patch.object(lifecycle,"_normal_installed_managed_state",return_value=state), \
                 mock.patch.object(PrivateWebRelayAgent,"INSTALLED_WORKSPACE",base), \
@@ -731,7 +731,7 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
         reviews=[{'state':'REVIEWED_INTENT','managed_lifecycle':True,'retained_lease':None,
                   'server_epoch':'epoch','plan_digest':digest*64,'managed_next_sequence':seq}
                  for seq,digest in enumerate(('a','b'),1)]
-        leases=[{'lease_id':'a'*32},{'lease_id':'b'*32}]
+        leases=[{'lease_id':ch*32,'server_epoch':'epoch'} for ch in ('a','b')]
         with mock.patch.object(mgmt,'request_private_web_relay_review',
                 side_effect=[reviews[0],reviews[0],reviews[1],reviews[1]]) as review, \
                 mock.patch.object(mgmt,'request_private_web_relay_reservation',side_effect=leases) as reserve, \
@@ -833,6 +833,36 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
             reserve.assert_not_called()
             self.assertEqual(review.call_count,3)
             self.assertTrue((attempt/'relay-receipt.json').is_file())
+
+    def test_managed_retirement_receipt_cannot_hide_residual_workspace(self):
+        import drlink_mgmt_sync as mgmt
+        base,attempt,lease,_=self._stopped_managed_fixture(fenced=True)
+        lifecycle._record_managed_relay_retirement(attempt,lease['lease_id'])
+        marker=attempt/'relay-retired.json'
+        identity=(marker.stat().st_ino,marker.read_bytes())
+        lifecycle._record_managed_relay_retirement(attempt,lease['lease_id'])
+        self.assertEqual((marker.stat().st_ino,marker.read_bytes()),identity)
+        with self.assertRaisesRegex(ValueError,'lease changed'):
+            lifecycle._record_managed_relay_retirement(attempt,'f'*32)
+        self.assertTrue(lifecycle._managed_relay_history_clear(base))
+        residual=attempt/'native-material'
+        residual.mkdir(mode=0o700)
+        with mock.patch.object(mgmt,'request_private_web_relay_review') as review, \
+                mock.patch.object(mgmt,'request_private_web_relay_lease_action') as revoke:
+            self.assertFalse(lifecycle._managed_relay_history_clear(base))
+            self.assertEqual(lifecycle.reconcile_stopped_managed_relay(self.root,base),
+                             {'state':'RECOVERY_REQUIRED','remaining':None})
+            with self.assertRaisesRegex(ValueError,'material absence'):
+                lifecycle._record_managed_relay_retirement(attempt,lease['lease_id'])
+            review.assert_not_called()
+            revoke.assert_not_called()
+        self.assertTrue(residual.is_dir())
+        self.assertEqual((marker.stat().st_ino,marker.read_bytes()),identity)
+        residual.rmdir()
+        receipt=attempt/'relay-receipt.json'
+        receipt.unlink()
+        lifecycle._store_relay_receipt(attempt,{**lease,'lease_id':'f'*32})
+        self.assertFalse(lifecycle._managed_relay_history_clear(base))
 
     def test_managed_recovery_lost_reservation_never_revokes_unidentified_lease(self):
         import drlink_mgmt_sync as mgmt
@@ -1136,6 +1166,8 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
                 mock.patch.object(mgmt,"request_private_web_relay_lease_action",return_value=reply) as query:
             self.assertEqual(lifecycle.observe_installed_managed_ingress(self.root),reply)
             query.assert_called_once_with(root=self.root,lease=lease,action="status",observe_ingress=True)
+            with mock.patch.object(lifecycle,"_managed_receipt",side_effect=[lease,{"server_epoch":"changed"}]):
+                self.assertIsNone(lifecycle.observe_installed_managed_ingress(self.root))
             query.side_effect=mgmt.MgmtSyncError("offline")
             self.assertIsNone(lifecycle.observe_installed_managed_ingress(self.root))
             def stopped(**kwargs):
@@ -1880,6 +1912,39 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
             renew.side_effect=mgmt.MgmtAmbiguousWriteError("lost receipt")
             self.assertEqual(agent.reconcile()["state"],"RETIRE_REQUIRED")
             stop.assert_called_once()
+
+    def test_normal_worker_and_recovery_cli_preserve_suspect_retired_history(self):
+        import io
+        import json
+        from contextlib import redirect_stdout
+        import drlink_mgmt_sync as mgmt
+        from drlink_frpc_supervisor import PrivateWebRelayAgent
+        base,attempt,lease,_=self._stopped_managed_fixture(fenced=True)
+        lifecycle._record_managed_relay_retirement(attempt,lease["lease_id"])
+        extra=attempt/"unverified-metadata"
+        extra.symlink_to(attempt/"relay-receipt.json")
+        state=Path(self.root)/"etc/frp/client-state.json"
+        state.parent.mkdir(parents=True,exist_ok=True)
+        state.write_text("{}")
+        with mock.patch.object(lifecycle,"_normal_installed_managed_state",return_value=state), \
+                mock.patch.object(PrivateWebRelayAgent,"INSTALLED_WORKSPACE",base), \
+                mock.patch.object(PrivateWebRelayAgent,"provision_installed_attempt") as provision, \
+                mock.patch.object(mgmt,"request_private_web_relay_review") as review, \
+                mock.patch.object(mgmt,"request_private_web_relay_lease_action") as action:
+            relay=lifecycle._normal_installed_managed_relay(self.root)
+            relay.resume()
+            relay.tick()
+            self.assertIsNone(relay.session)
+            with mock.patch.object(lifecycle,"installed_managed_relay_recover",
+                    side_effect=lambda:lifecycle.reconcile_stopped_managed_relay(self.root,base)), \
+                    redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(lifecycle.main(["private-relay-recover"]),1)
+            self.assertEqual(json.loads(output.getvalue()),{"state":"RECOVERY_REQUIRED","remaining":None})
+            self.assertFalse(str(attempt) in output.getvalue())
+            provision.assert_not_called()
+            review.assert_not_called()
+            action.assert_not_called()
+            self.assertTrue(extra.is_symlink())
 
     def test_normal_worker_recovers_fenced_stopped_attempt_before_fresh_review(self):
         import drlink_mgmt_sync as mgmt

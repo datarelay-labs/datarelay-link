@@ -934,8 +934,7 @@ class SharedPrivateRelaySession:
         settled={**confirmation,'predecessor_lease_id':self.lease['lease_id']}
         _store_relay_receipt(base,settled,marker='relay-promotion-settled.json')
         _store_relay_receipt(candidate.workspace,settled,marker='relay-promotion-adopted.json')
-        _store_relay_receipt(base,{'state':'RETIRED','lease_id':self.lease['lease_id']},
-                             marker='relay-retired.json')
+        _record_managed_relay_retirement(base,self.lease['lease_id'])
         # The successor is a new signed attempt. Preserve the parent's
         # original digest in its durable history and adopt only the exact
         # newly reserved plan after the existing settled proof.
@@ -1218,9 +1217,8 @@ class ManagedPrivateRelayLifecycle:
             self._await_stopped_recovery()
             return
         try:
-            _store_relay_receipt(session.agent.workspace,
-                {'state':'RETIRED','lease_id':session.lease.get('lease_id') if session.lease else None},
-                marker='relay-retired.json')
+            _record_managed_relay_retirement(session.agent.workspace,
+                session.lease.get('lease_id') if session.lease else None)
         except Exception:
             self.finished=True
             raise
@@ -1457,6 +1455,70 @@ def _cancel_unissued_relay_successor(root,base,prior,epoch,digest,attempt):
     return True
 
 
+_MANAGED_RELAY_HISTORY_FILES=frozenset({
+    'managed-attempt.json','relay-attempt.json','relay-receipt.json','relay-retired.json',
+    'relay-local-stopped.json','relay-replacement-intent.json','relay-replacement-receipt.json',
+    'relay-replacement-started.json','relay-replacement-local-stopped.json',
+    'relay-replacement-cancelled.json','relay-replacement-parent.json','relay-promotion-intent.json',
+    'relay-promotion-confirmed.json','relay-promotion-settled.json','relay-promotion-adopted.json',
+})
+
+
+def _assert_managed_relay_material_absent(attempt, *, permitted=_MANAGED_RELAY_HISTORY_FILES):
+    """Do not read or remove unknown content while checking retired history."""
+    import stat
+    info=attempt.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.geteuid()
+            or stat.S_IMODE(info.st_mode)!=0o700 or attempt.resolve(strict=True)!=attempt):
+        raise ValueError('managed Relay attempt ownership unavailable')
+    for path in attempt.iterdir():
+        if path.name not in permitted:
+            raise ValueError('managed Relay material absence unconfirmed')
+        info=path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid()
+                or stat.S_IMODE(info.st_mode)!=0o600 or info.st_nlink!=1 or info.st_size>65536):
+            raise ValueError('invalid managed Relay history ownership')
+
+
+def _assert_managed_relay_retirement(attempt,intent,receipt):
+    import re
+    if (set(receipt)!={'state','lease_id'} or receipt['state']!='RETIRED'
+            or receipt['lease_id'] is not None and (
+                not isinstance(receipt['lease_id'],str)
+                or not re.fullmatch(r'[0-9a-f]{32}',receipt['lease_id']))):
+        raise ValueError('managed Relay retirement identity invalid')
+    _assert_managed_relay_material_absent(attempt)
+    path=attempt/'relay-receipt.json'
+    if os.path.lexists(path):
+        lease=_managed_receipt(path)
+        if (receipt['lease_id'] is None or lease.get('lease_id')!=receipt['lease_id']
+                or lease.get('server_epoch')!=intent['server_epoch']):
+            raise ValueError('managed Relay retirement lease changed')
+    path=attempt/'relay-local-stopped.json'
+    if os.path.lexists(path):
+        stopped=_managed_receipt(path)
+        # A sequence-fenced, lost reservation reply legitimately has no
+        # local lease ID. The signed cancellation can supply its actual ID.
+        if (stopped.get('state')!='LOCAL_STOPPED' or type(stopped.get('reserve_started')) is not bool
+                or stopped.get('lease_id') is not None and stopped['lease_id']!=receipt['lease_id']
+                or not stopped['reserve_started'] and receipt['lease_id'] is not None):
+            raise ValueError('managed Relay retirement contradicts local stop')
+
+
+def _record_managed_relay_retirement(attempt,lease_id):
+    """Publish or read back the exact certificate-free terminal marker."""
+    from frp_control_locks import fsync_dir
+    receipt={'state':'RETIRED','lease_id':lease_id}
+    intent=_managed_receipt(attempt/'managed-attempt.json')
+    _assert_managed_relay_retirement(attempt,intent,receipt)
+    path=attempt/'relay-retired.json'
+    if os.path.lexists(path):
+        if _managed_receipt(path)!=receipt or not fsync_dir(attempt):
+            raise ValueError('managed Relay retirement readback unavailable')
+        return
+    _store_relay_receipt(attempt,receipt,marker='relay-retired.json')
+
+
 def _managed_relay_attempts(base):
     """Enumerate only trusted managed attempt directories."""
     import stat
@@ -1495,12 +1557,7 @@ def _managed_relay_attempts(base):
                 raise ValueError('managed Relay attempt directory mismatch')
         retired=attempt/'relay-retired.json'
         if os.path.lexists(retired):
-            receipt=_managed_receipt(retired)
-            if (set(receipt)!={'state','lease_id'} or receipt['state']!='RETIRED'
-                    or receipt['lease_id'] is not None and (
-                        not isinstance(receipt['lease_id'],str)
-                        or not re.fullmatch(r'[0-9a-f]{32}',receipt['lease_id']))):
-                raise ValueError('managed Relay retirement identity invalid')
+            _assert_managed_relay_retirement(attempt,intent,_managed_receipt(retired))
             continue
         yield attempt,intent
 
@@ -1608,15 +1665,13 @@ def _review_stopped_relay_pair(parent,child):
                 'state':'REPLACEMENT_PARENT','replacement':link,'lease_id':lease['lease_id']}):
         raise ValueError('managed Relay stopped pair identity changed')
     allowed={'managed-attempt.json','relay-receipt.json','relay-replacement-parent.json','relay-retired.json'}
-    if any(p.name not in allowed for p in child.iterdir()):
-        raise ValueError('managed Relay successor material absence unconfirmed')
+    _assert_managed_relay_material_absent(child,permitted=allowed)
     allowed={'managed-attempt.json','relay-attempt.json','relay-receipt.json','relay-local-stopped.json',
              'relay-replacement-parent.json','relay-promotion-adopted.json','relay-replacement-intent.json',
              'relay-replacement-receipt.json','relay-replacement-started.json',
              'relay-replacement-local-stopped.json','relay-replacement-cancelled.json',
              'relay-promotion-intent.json','relay-promotion-confirmed.json'}
-    if any(p.name not in allowed for p in parent.iterdir()):
-        raise ValueError('managed Relay predecessor material absence unconfirmed')
+    _assert_managed_relay_material_absent(parent,permitted=allowed)
     if os.path.lexists(parent/'relay-promotion-adopted.json'):
         _review_adopted_relay_history(parent,parent_intent)
     else:
@@ -1643,13 +1698,7 @@ def _complete_stopped_relay_successor(parent,child):
             or cancelled.get('managed_attempt')!=lease['replacement']['attempt']
             or cancelled.get('plan_digest')!=_managed_receipt(parent/'relay-replacement-intent.json')['plan_digest']):
         raise ValueError('managed Relay successor cancellation not confirmed')
-    receipt={'state':'RETIRED','lease_id':lease['lease_id']}
-    path=child/'relay-retired.json'
-    if os.path.lexists(path):
-        if _managed_receipt(path)!=receipt:
-            raise ValueError('managed Relay successor retirement changed')
-    else:
-        _store_relay_receipt(child,receipt,marker='relay-retired.json')
+    _record_managed_relay_retirement(child,lease['lease_id'])
 
 
 def _reconcile_stopped_relay_pair(root,pending):
@@ -1695,7 +1744,10 @@ def reconcile_stopped_managed_relay(root,base):
     """
     import drlink_mgmt_sync as mgmt
     import re
-    pending=list(_managed_relay_attempts(base))
+    try:
+        pending=list(_managed_relay_attempts(base))
+    except (OSError,ValueError,TypeError,KeyError):
+        return {'state':'RECOVERY_REQUIRED','remaining':None}
     if not pending:
         return {'state':'CLEAR','remaining':0}
     # At most one exact replacement pair may be stopped-recovered.
@@ -1734,8 +1786,7 @@ def reconcile_stopped_managed_relay(root,base):
         elif any(os.path.lexists(attempt/name) for name in (
                 'relay-replacement-local-stopped.json','relay-promotion-intent.json','relay-promotion-confirmed.json')):
             raise ValueError('unidentified managed Relay promotion history')
-        if any(path.name not in allowed for path in attempt.iterdir()):
-            raise ValueError('managed Relay material absence unconfirmed')
+        _assert_managed_relay_material_absent(attempt,permitted=allowed)
         lease=None
         if stopped['lease_id'] is None and any(os.path.lexists(attempt/name) for name in (
                 'relay-replacement-intent.json','relay-replacement-receipt.json','relay-replacement-cancelled.json')):
@@ -1779,8 +1830,7 @@ def reconcile_stopped_managed_relay(root,base):
                     raise ValueError('managed Relay recovery owner changed')
                 if cancelled['lease_retained']:
                     return {'state':'WAITING_SERVER_RETIREMENT','remaining':1}
-                _store_relay_receipt(attempt,{'state':'RETIRED','lease_id':cancelled['lease_id']},
-                                     marker='relay-retired.json')
+                _record_managed_relay_retirement(attempt,cancelled['lease_id'])
                 return {'state':'CLEAR','remaining':0}
             else:
                 # Historical v1 reservation cannot be fenced by an empty snapshot.
@@ -1809,8 +1859,7 @@ def reconcile_stopped_managed_relay(root,base):
                         or review['server_epoch']!=intent['server_epoch']
                         or review['retained_lease'] is not None):
                     return {'state':'WAITING_SERVER_RETIREMENT','remaining':1}
-        _store_relay_receipt(attempt,{'state':'RETIRED','lease_id':stopped['lease_id']},
-                             marker='relay-retired.json')
+        _record_managed_relay_retirement(attempt,stopped['lease_id'])
         return {'state':'CLEAR','remaining':0}
     except (OSError,ValueError,TypeError,KeyError,mgmt.MgmtSyncError):
         return {'state':'RECOVERY_REQUIRED','remaining':1}
@@ -1882,7 +1931,9 @@ def observe_installed_managed_ingress(root):
                                                           action='status',observe_ingress=True)
         if (load_lifecycle_intent(root)!='running' or not attempt.is_dir()
                 or os.path.lexists(attempt/'relay-local-stopped.json')
-                or os.path.lexists(attempt/'relay-retired.json')):
+                or os.path.lexists(attempt/'relay-retired.json')
+                or list(_managed_relay_attempts(PrivateWebRelayAgent.INSTALLED_WORKSPACE))!=attempts
+                or _managed_receipt(attempt/'relay-receipt.json')!=lease):
             return None
         return status
     except (OSError,ValueError,TypeError,KeyError,mgmt.MgmtSyncError):
