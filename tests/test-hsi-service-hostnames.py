@@ -3012,6 +3012,17 @@ class HsiServiceHostnames(unittest.TestCase):
                 retained.return_value=altered
                 self.assertEqual(invoke(native)["state"],"ROLLBACK_PUBLICATION_SQL_COMMITTED_COLD")
             native.reconcile_port_rollback_readiness.assert_not_called()
+            selected={**value,"registration":{**value["registration"],"serving":{"digest":"f"*64}}}
+            for stale in ({**selected,"request":{"server_epoch":"old"}},
+                    {**selected,"registration":{**selected["registration"],"continuation":{
+                        **value["registration"]["continuation"],"lease":{
+                            **value["registration"]["continuation"]["lease"],"expires_at":now}}}}):
+                retained.return_value=stale
+                native.reconcile_port_rollback_readiness.return_value={"state":"RESTART_SERVING_WITHDRAWN","activation":"NOT_ACTIVE"}
+                self.assertEqual(invoke(native)["state"],"RESTART_SERVING_WITHDRAWN")
+                native.reconcile_port_rollback_readiness.assert_called_once_with(stage_digest=stage,
+                    publication_recover=prep,publication_epoch=epoch,withdraw_restart_serving="f"*64)
+                native.reconcile_port_rollback_readiness.reset_mock()
 
     def test_rollback_empty_lane_reaper_keeps_unrelated_scheduler(self):
         """Execute actual supervisor selection/teardown seam with native observations mocked."""
@@ -4177,6 +4188,60 @@ class HsiServiceHostnames(unittest.TestCase):
                                                         "port_web_rollback_restart_continuation_receipt":continued_receipt})
                                                     self.assertEqual(reply["port_web_rollback_restart_continuation_receipt"],continued_receipt)
                                                     self.assertEqual(observe_restart_fixture()["state"],"RESTART_CONTINUED_CORRELATED")
+                                                    # Explicit serving selection uses the same current detached
+                                                    # child, not a canonical frpc alias or new registration.
+                                                    before_revision=self.plane.current_revision()
+                                                    serving=owner.select_committed_restart_serving(sid,prepared["digest"],epoch,first_lease["digest"])
+                                                    selection=serving["selection"]
+                                                    self.assertEqual(serving["state"],"RESTART_SERVING_SELECTED")
+                                                    self.assertEqual(self.plane.current_revision(),before_revision+1)
+                                                    self.assertEqual(f.plan_pending_web_ingress(self.plane)["digest"],selection["plan_digest"])
+                                                    self.assertEqual(dict(self.plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone()),
+                                                        {**review["successor_publication"],"enabled":1})
+                                                    self.assertEqual(real.load_registry(),successor)
+                                                    status=sync.server_report_remote_service_status(self.plane,auth,{"services":[{
+                                                        "name":ri["name"],"status":"HEALTHY","runtime_verified":True,
+                                                        "publication_id":sid,"publication_generation":req["generation"]}]})
+                                                    self.assertEqual(status["services"][0]["endpoint_port"],port)
+                                                    self.assertFalse(status["services"][0]["runtime_verified"])
+                                                    self.assertEqual(dict(self.plane.conn.execute("SELECT * FROM remote_service_meta WHERE service_id=?",(sid,)).fetchone()),
+                                                        review["successor_metadata"])
+                                                    self.assertEqual(owner.select_committed_restart_serving(sid,prepared["digest"],epoch,
+                                                        first_lease["digest"])["selection"],selection)
+                                                    callback={"proxy_name":ri["candidate_proxy_name"],"proxy_type":"tcp",
+                                                        "remote_addr":"198.51.100.9:12345","user":{"run_id":restart_obs["run_id"]}}
+                                                    peer=object()
+                                                    with mock.patch.object(policy,"generation_status",return_value={
+                                                            "healthy":True,"generation":self.plane.current_revision(),
+                                                            "revision":self.plane.current_revision(),"mismatch":False}):
+                                                        # Actual isolated roots cannot assert an installed native callback.
+                                                        self.assertEqual(policy.authorize_remote(self.plane,proxy_name=ri["candidate_proxy_name"],
+                                                            source_ip="198.51.100.9",restart_callback=(callback,peer))["decision"],"DENY")
+                                                        self.assertEqual(policy.authorize_remote(self.plane,proxy_name=ri["candidate_proxy_name"],
+                                                            source_ip="198.51.100.9")["reason"],"PORT_ROLLBACK_CANDIDATE_NOT_ACTIVE")
+                                                        # Native-bound fixture exercises canonical policy without mocking its verdict.
+                                                        def bound_callback(plane,name,content,connection):
+                                                            self.assertIs(connection,peer)
+                                                            selected=f._rollback_restart_record(plane,sid,hold,prepared)
+                                                            f._restart_serving_current(selected,auth.client["mgmt_pubkey"])
+                                                            self.assertEqual(name,ri["candidate_proxy_name"])
+                                                            if content["user"]["run_id"]!=restart_obs["run_id"]:
+                                                                raise ValueError("foreign callback")
+                                                            return sid
+                                                        with mock.patch.object(f,"current_restart_serving_publication",side_effect=bound_callback):
+                                                            verdict=policy.authorize_remote(self.plane,proxy_name=ri["candidate_proxy_name"],
+                                                                source_ip="198.51.100.9",restart_callback=(callback,peer))
+                                                            self.assertEqual(verdict["decision"],"ALLOW",verdict)
+                                                            denied=policy.authorize_remote(self.plane,proxy_name=ri["candidate_proxy_name"],
+                                                                source_ip="203.0.113.9",restart_callback=({**callback,"remote_addr":"203.0.113.9:12345"},peer))
+                                                            self.assertEqual(denied["decision"],"DENY",denied)
+                                                            self.assertEqual(policy.authorize_remote(self.plane,proxy_name=ri["candidate_proxy_name"],
+                                                                source_ip="198.51.100.9",restart_callback=({**callback,"user":{"run_id":"foreign"}},peer))["decision"],"DENY")
+                                                            self.assertEqual(policy.authorize_remote(self.plane,proxy_name=ri["candidate_proxy_name"],
+                                                                source_ip="203.0.113.9",restart_callback=(callback,peer))["decision"],"DENY")
+                                                        for alias in ri.get("retired_names",hold["request"]["review"]["retired_names"]):
+                                                            self.assertEqual(policy.authorize_remote(self.plane,proxy_name=alias,
+                                                                source_ip="198.51.100.9")["decision"],"DENY")
                                                     with mock.patch("time.time",return_value=new_grant["expires_at"]+5):
                                                         # The expired registration is no longer launch authority,
                                                         # but the original consumed child remains eligible.
@@ -4201,6 +4266,11 @@ class HsiServiceHostnames(unittest.TestCase):
                                                         self.assertEqual(second_lease["sequence"],2)
                                                         self.assertEqual(second_lease["previous_digest"],first_lease["digest"])
                                                         self.assertEqual(second["previous"],{"lease":first_lease,"receipt":continued_receipt})
+                                                        selected=f._rollback_restart_record(self.plane,sid,hold,prepared)
+                                                        self.assertEqual(f._restart_serving_current(selected,auth.client["mgmt_pubkey"]),selection)
+                                                        with mock.patch("time.time",return_value=first_lease["expires_at"]):
+                                                            with self.assertRaises(ValueError):
+                                                                f._restart_serving_current(selected,auth.client["mgmt_pubkey"])
                                                         raced=sync.server_report_agent_lifecycle(self.plane,auth,{**continuation_caps,
                                                             "port_web_rollback_restart_continuation_receipt":continued_receipt})
                                                         self.assertEqual(raced["port_web_rollback_restart_continuation_superseded"],
@@ -4230,8 +4300,8 @@ class HsiServiceHostnames(unittest.TestCase):
                                                         self.assertEqual(reply["port_web_rollback_restart_continuation_receipt"],receipt)
                                                         self.assertNotIn("port_web_rollback_restart_grant",reply)
                                                         self.assertEqual(observe_restart_fixture()["state"],"RESTART_CONTINUED_CORRELATED")
-                                                        with self.assertRaisesRegex(ValueError,"expired challenge"):
-                                                            # Fresh absence must not retire a live continuation.
+                                                        with self.assertRaisesRegex(ValueError,"withdrawal before cold recovery"):
+                                                            # Fresh absence must not retire an enabled serving selection.
                                                             premature={**new_absence,"observed_at":int(time.time())}
                                                             premature["digest"]=f._web_ingress_digest({k:v for k,v in premature.items() if k!="digest"})
                                                             with mock.patch.object(f,"observe_port_rollback_candidate_absence",return_value=premature):
@@ -4253,6 +4323,14 @@ class HsiServiceHostnames(unittest.TestCase):
                                                             root=str(agent_root),observed_epoch=epoch)
                                                         with self.assertRaisesRegex(ValueError,"selected lease changed"):
                                                             owner.revoke_committed_restart_continuation(sid,prepared["digest"],epoch,second_lease["digest"])
+                                                        with self.assertRaisesRegex(ControlPlaneError,"Retired legacy Port|reviewed native lifecycle"):
+                                                            self.plane.set_published_service_enabled(ri["owner_id"],ri["name"],True)
+                                                        withdrawn=self.plane.set_published_service_enabled(ri["owner_id"],ri["name"],False)
+                                                        self.assertEqual(withdrawn["state"],"RESTART_SERVING_WITHDRAWN")
+                                                        self.assertEqual(owner.withdraw_committed_restart_serving(
+                                                            sid,prepared["digest"],epoch,selection["digest"])["withdrawal"],withdrawn["withdrawal"])
+                                                        self.assertEqual(dict(self.plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone()),
+                                                            review["successor_publication"])
                                                         revoked=owner.revoke_committed_restart_continuation(sid,prepared["digest"],epoch,third_lease["digest"])
                                                         self.assertEqual(revoked["state"],"RESTART_CONTINUATION_REVOKED")
                                                         self.assertEqual(owner.revoke_committed_restart_continuation(

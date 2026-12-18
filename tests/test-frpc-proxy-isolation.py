@@ -208,8 +208,20 @@ class Isolation(unittest.TestCase):
             original_server.poll() is None and process_start(original_server.pid)==start)
         listener=_main_frps_candidate_listener(identity,remote,expected_uid=os.getuid(),expected_bind="127.0.0.1")
         self.assertGreater(listener["inode"],0)
+        with socket.create_connection(("127.0.0.1",remote),timeout=1):
+            deadline=time.monotonic()+3
+            while time.monotonic()<deadline and not any(r["op"]=="NewUserConn" for r,_ in events):
+                time.sleep(.02)
+        admission=[r["content"] for r,_ in events if r["op"]=="NewUserConn"]
+        self.assertEqual(len(admission),1)
+        self.assertEqual(admission[0]["proxy_name"],candidate_name)
+        self.assertEqual(admission[0]["proxy_type"],"tcp")
+        self.assertEqual(admission[0]["user"]["run_id"],event["run_id"])
+        self.assertTrue(admission[0]["remote_addr"].startswith("127.0.0.1:"))
+        self.assertEqual(_main_frps_candidate_listener(identity,remote,expected_uid=os.getuid(),
+            expected_bind="127.0.0.1",allow_connected=True),listener)
         with self.assertRaisesRegex(ValueError,"bind address"):
-            _main_frps_candidate_listener(identity,remote,expected_uid=os.getuid(),expected_bind="*")
+            _main_frps_candidate_listener(identity,remote,expected_uid=os.getuid(),expected_bind="*",allow_connected=True)
         # Keep the actual pinned FRPC/FRPS pair running; exercise an adopted
         # deadline using the same PID, RunID, listener inode and native session.
         from unittest import mock
@@ -225,7 +237,8 @@ class Isolation(unittest.TestCase):
             self.assertTrue(child.current())
             self.assertEqual(child.observation()["pid"],obs["pid"])
             self.assertEqual(child.observation()["run_id"],event["run_id"])
-            self.assertEqual(_main_frps_candidate_listener(identity,remote,expected_uid=os.getuid(),expected_bind="127.0.0.1"),listener)
+            self.assertEqual(_main_frps_candidate_listener(identity,remote,expected_uid=os.getuid(),
+                expected_bind="127.0.0.1",allow_connected=True),listener)
             self.assertEqual(len([r for r,_ in events if r["op"]=="NewProxy"]),1)
         self.s._stop_rollback_child()
         deadline=time.monotonic()+5
@@ -292,10 +305,10 @@ class Isolation(unittest.TestCase):
             _main_frps_candidate_listener(prior_identity,remote,
                 expected_uid=os.getuid(),expected_bind="127.0.0.1")
         self.assertGreater(_main_frps_candidate_listener(fresh_identity,remote,
-            expected_uid=os.getuid(),expected_bind="127.0.0.1")["inode"],0)
+            expected_uid=os.getuid(),expected_bind="127.0.0.1",allow_connected=True)["inode"],0)
         with self.assertRaisesRegex(ValueError,"bind address"):
             _main_frps_candidate_listener(fresh_identity,remote,
-                expected_uid=os.getuid(),expected_bind="*")
+                expected_uid=os.getuid(),expected_bind="*",allow_connected=True)
         self.s._stop_rollback_child()
 
     def test_detached_rollback_child_stops_at_monotonic_deadline(self):

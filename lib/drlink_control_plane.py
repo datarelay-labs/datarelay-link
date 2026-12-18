@@ -3479,7 +3479,12 @@ class ControlPlane:
 
         def write():
             nonlocal refresh_sni
-            from frp_frontend import assert_port_legacy_name_not_retired
+            from frp_frontend import assert_port_legacy_name_not_retired,withdraw_selected_restart_serving_for_disable
+            if enabled is False and all(v is None for v in (service_type,target_mode,target_host,target_port,
+                    public_port,public_hostname,from_preset)):
+                detached=withdraw_selected_restart_serving_for_disable(self,client["id"],name)
+                if detached is not None:
+                    return detached
             assert_port_legacy_name_not_retired(self,client["id"],name)
             existing = self.conn.execute(
                 "SELECT * FROM published_services WHERE client_id = ? AND name = ?",
@@ -3652,6 +3657,10 @@ class ControlPlane:
                     )
                 self.conn.execute("DELETE FROM published_services WHERE id = ?", (existing["id"],))
             else:
+                from frp_frontend import withdraw_selected_restart_serving_for_disable
+                detached=withdraw_selected_restart_serving_for_disable(self,client["id"],name)
+                if detached is not None:
+                    return detached
                 self.conn.execute(
                     "UPDATE published_services SET enabled = 0, updated_at = ? WHERE id = ?",
                     (utc_now_iso(), existing["id"]),

@@ -699,6 +699,10 @@ def make_handler(cache: PolicyCache, plugin_path: str, *, relay_fixture_binding=
                                 extra["verified_public_relay_lease"]=verified_public_lease
                         elif scope is not None:
                             extra["expected_fixture_binding"] = scope
+                        elif req.get("op")=="NewUserConn" and re.search(r"-rs-rb-[0-9a-f]{26}$",proxy_name):
+                            # Candidate admission must authenticate the actual
+                            # installed callback; never pass a caller proof.
+                            extra["restart_callback"]=(content,self.request)
                         verdict = RP.authorize_remote(
                             plane,
                             proxy_name=proxy_name,
@@ -4950,7 +4954,7 @@ class SharedRelayFrontendOwner:
             recover_digest=None,recover_epoch=None,publication_grant=None,publication_commit=None,
             publication_recover=None,publication_epoch=None,select_restart=False,restart_registration=None,
             observe_restart=None,retire_restart=None,continue_restart=None,previous_restart_lease=None,
-            revoke_restart=None):
+            revoke_restart=None,serve_restart=None,withdraw_restart_serving=None):
         """Selected native owner; reserve/abort only on exact internal dispatch.
 
         Ordinary reconciliation never reserves from a review or observation.
@@ -4968,6 +4972,11 @@ class SharedRelayFrontendOwner:
                     or not re.fullmatch(r"[0-9a-f]{64}",restart_registration))
                 or retire_restart is not None and (not select_restart or restart_registration is not None
                     or not isinstance(retire_restart,str) or not re.fullmatch(r"[0-9a-f]{64}",retire_restart))
+                or len([x for x in (revoke_restart,continue_restart,observe_restart,
+                    serve_restart,withdraw_restart_serving) if x is not None])>1
+                or any(x is not None and (select_restart or publication_recover is None
+                    or not isinstance(x,str) or not re.fullmatch(r"[0-9a-f]{64}",x))
+                    for x in (serve_restart,withdraw_restart_serving))
                 or revoke_restart is not None and (select_restart or observe_restart is not None
                     or continue_restart is not None or publication_recover is None
                     or not isinstance(revoke_restart,str) or not re.fullmatch(r"[0-9a-f]{64}",revoke_restart))
@@ -5053,17 +5062,30 @@ class SharedRelayFrontendOwner:
                     # and acknowledged continuation. Re-enter the exact
                     # native-owner dispatch, never select a new registration.
                     epoch=plane.conn.execute("SELECT epoch FROM server_epoch WHERE id=1").fetchone()
-                    renewals=[]
+                    renewals=[];withdrawals=[]
                     if epoch is not None and self._web_stage is None:
                         for sid,hold in holds.items():
                             prepared=frontend._rollback_publication_preparation(plane,sid,hold)
                             if prepared is None:
                                 continue
                             value=frontend._rollback_restart_record(plane,sid,hold,prepared)
+                            withdrawal=frontend.restart_serving_withdrawal_selection(value,epoch[0])
+                            if withdrawal is not None:
+                                withdrawals.append((hold,prepared,withdrawal))
+                                continue
                             selection=frontend.restart_continuation_reconcile_selection(value,epoch[0])
                             if selection is not None:
                                 renewals.append((hold,prepared,selection))
-                    if len(renewals)==1:
+                    if len(withdrawals)==1:
+                        selected,prepared,withdrawal=withdrawals[0]
+                        result=self.reconcile_port_rollback_readiness(
+                            stage_digest=selected["request"]["intent"]["digest"],
+                            publication_recover=prepared["digest"],publication_epoch=epoch[0],
+                            withdraw_restart_serving=withdrawal)
+                        if isinstance(result,dict) and result.get("state")=="RESTART_SERVING_WITHDRAWN":
+                            return result
+                        return {"state":"ROLLBACK_RESTART_SERVING_WITHDRAWAL_DEFERRED","activation":"NOT_ACTIVE"}
+                    if len(renewals)==1 and not withdrawals:
                         selected,prepared,selection=renewals[0]
                         result=self.reconcile_port_rollback_readiness(
                             stage_digest=selected["request"]["intent"]["digest"],
@@ -5209,6 +5231,12 @@ class SharedRelayFrontendOwner:
                     if publication_recover is not None:
                         if stage is not None:
                             raise ValueError("rollback committed recovery requires cold native owner")
+                        if serve_restart is not None:
+                            return owner.select_committed_restart_serving(record["intent"]["publication_id"],
+                                publication_recover,publication_epoch,serve_restart)
+                        if withdraw_restart_serving is not None:
+                            return owner.withdraw_committed_restart_serving(record["intent"]["publication_id"],
+                                publication_recover,publication_epoch,withdraw_restart_serving)
                         if revoke_restart is not None:
                             return owner.revoke_committed_restart_continuation(record["intent"]["publication_id"],
                                 publication_recover,publication_epoch,revoke_restart)

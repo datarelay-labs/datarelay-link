@@ -4403,6 +4403,17 @@ def server_report_remote_service_status(plane, auth: MgmtAuthContext, body: dict
                 ).fetchone()
                 if pub is None:
                     continue
+                from frp_frontend import retained_detached_port_publication
+                if retained_detached_port_publication(plane,pub["id"]):
+                    # Legacy status reports cannot rewrite a held detached
+                    # publication or release its reserved endpoint. Native
+                    # continuation is the separate evidence path.
+                    projection=_canonical_status_projection(name,pub,None,
+                        "DEGRADED","Retained detached Port generation; use native verification.")
+                    projection.update(runtime_verified=False,publication_id=pub["id"],
+                        publication_generation=int(pub["row_version"]))
+                    updated.append(projection)
+                    continue
                 if pub["publication_mode"] == "fqdn":
                     projection = _canonical_status_projection(name, pub, None,
                         "DEGRADED", "Shared web ingress not qualified.")

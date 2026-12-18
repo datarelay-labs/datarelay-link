@@ -334,6 +334,7 @@ def authorize_remote(
     expected_fixture_binding: Optional[dict] = None,
     expected_relay_binding: Optional[dict] = None,
     verified_public_relay_lease: Optional[dict] = None,
+    restart_callback: Optional[tuple] = None,
 ) -> dict:
     """Authorize an inbound NewUserConn using canonical Remote Access rules.
 
@@ -370,19 +371,32 @@ def authorize_remote(
         result["reason"] = REASON_GENERATION_MISMATCH if gen["mismatch"] else REASON_DB_UNAVAILABLE
         return result
 
+    restart_publication=None
     try:
-        # Compensation registration is only a native candidate bind. Even
-        # an ordinary SQL alias created later cannot grant data admission
-        # before the verified successor frontend/publication transaction.
-        from frp_frontend import port_rollback_candidate_fenced
+        # The sticky hold still dominates ordinary maps. Only a current
+        # installed callback from the exact selected native process may
+        # establish a candidate binding for the canonical policy evaluator.
+        from frp_frontend import port_rollback_candidate_fenced,current_restart_serving_publication
         if port_rollback_candidate_fenced(plane,proxy_name):
-            result["reason"]="PORT_ROLLBACK_CANDIDATE_NOT_ACTIVE"
-            return result
-        mapped = build_proxy_map(plane).get(proxy_name)
+            if (not isinstance(restart_callback,tuple) or len(restart_callback)!=2
+                    or expected_relay_binding is not None or expected_fixture_binding is not None
+                    or verified_public_relay_lease is not None):
+                result["reason"]="PORT_ROLLBACK_CANDIDATE_NOT_ACTIVE"
+                return result
+            content,connection=restart_callback
+            if parse_remote_addr(content.get("remote_addr"))!=result["source_ip"]:
+                raise ValueError("restart serving callback source changed")
+            restart_publication=current_restart_serving_publication(plane,proxy_name,content,connection)
+            candidates=[v for v in build_proxy_map(plane).values() if v["published_id"]==restart_publication]
+            if not candidates or not all(item==candidates[0] for item in candidates) or not candidates[0]["enabled"]:
+                raise ValueError("restart serving canonical policy projection changed")
+            mapped=candidates[0]
+        else:
+            mapped = build_proxy_map(plane).get(proxy_name)
     except ControlPlaneError as exc:
         result["reason"] = str(exc)
         return result
-    except (ValueError,TypeError,KeyError):
+    except (ValueError,TypeError,KeyError,OSError,RuntimeError,AttributeError):
         result["reason"]=REASON_AUTHORIZATION_ERROR
         return result
 
@@ -478,7 +492,7 @@ def authorize_remote(
     if not public_web_admitted:
         try:
             from frp_frontend import port_web_legacy_fenced
-            if port_web_legacy_fenced(plane,mapped["published_id"]):
+            if restart_publication!=mapped["published_id"] and port_web_legacy_fenced(plane,mapped["published_id"]):
                 result["reason"]="PORT_MIGRATION_LEGACY_FENCED"
                 return result
         except (ValueError,TypeError,KeyError):

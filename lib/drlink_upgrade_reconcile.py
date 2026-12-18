@@ -976,7 +976,12 @@ def effective_remote_service_status(
         return "DEGRADED", "Shared web ingress not qualified.", False
     if not pub["enabled"]:
         return "DISABLED", "", False
-    from frp_frontend import _port_web_execution
+    from frp_frontend import _port_web_execution,retained_detached_port_publication
+    if retained_detached_port_publication(plane,pub["id"]):
+        # Detached runtime ownership is intentionally not an enabled legacy
+        # Registry proxy. Never free it or claim native health from generic
+        # status evidence.
+        return "DEGRADED","Retained detached Port generation; use native verification.",False
     if _port_web_execution(plane,pub["id"]) is not None:
         return "DEGRADED","Legacy Port retirement retained.",False
     dest = str(meta["destination_name"] if meta else "") or ""

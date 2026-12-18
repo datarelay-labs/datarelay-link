@@ -1633,7 +1633,7 @@ def _port_finalization_records(plane):
 
 
 # Installed payload capability for the existing verified-update/restore gates.
-PORT_TRANSITION_RESTORE_FLOOR = 23
+PORT_TRANSITION_RESTORE_FLOOR = 24
 
 
 def has_port_transition_state(conn):
@@ -1791,6 +1791,10 @@ def assert_port_legacy_name_not_retired(plane,owner_id,name):
     if any(r["owner_id"]==owner_id and r["name"].casefold()==name.casefold()
            for r in _port_finalization_records(plane).values()):
         raise ControlPlaneError("Retired legacy Port name requires reviewed rollback")
+    if plane.conn.execute("SELECT 1 FROM published_services p JOIN system_meta k ON k.key=?||p.id "
+            "WHERE p.client_id=? AND p.name=? COLLATE NOCASE AND p.released=0 LIMIT 1",
+            (_PORT_WEB_ROLLBACK_PUBLICATION_PREFIX,owner_id,name)).fetchone():
+        raise ControlPlaneError("Retained detached Port publication requires reviewed native lifecycle")
 
 
 def port_finalization_quarantined_ports(plane):
@@ -5095,7 +5099,7 @@ def _archive_rollback_empty_lane(plane,hold,publication,lease):
     return updated
 
 
-def _assert_committed_cold_publication_sqlite(plane,hold,prepared,epoch):
+def _assert_committed_cold_publication_sqlite(plane,hold,prepared,epoch,*,allow_serving=False):
     """Post-commit authority uses the successor, never the old FQDN row."""
     sid=hold["request"]["intent"]["publication_id"]
     actual_epoch=plane.conn.execute("SELECT epoch FROM server_epoch WHERE id=1").fetchone()
@@ -5104,6 +5108,14 @@ def _assert_committed_cold_publication_sqlite(plane,hold,prepared,epoch):
     claim=plane.conn.execute("SELECT * FROM port_reservations WHERE public_port=?",
         (hold["claim"]["public_port"],)).fetchone()
     recovery=_rollback_publication_recovery(plane,sid,hold)
+    restart=_rollback_restart_record(plane,sid,hold,prepared)
+    serving=restart.get("registration",{}).get("serving") if restart else None
+    active=serving is not None and "withdrawal" not in serving
+    expected_pub=prepared["review"]["successor_publication"]
+    if active:
+        if not allow_serving:
+            raise ValueError("rollback serving selection requires withdrawal before cold recovery")
+        expected_pub={**expected_pub,"enabled":1}
     if (prepared.get("state") not in ("SQL_COMMITTED_COLD","SQL_COMMITTED_LAST_ROUTE") and (
                 prepared.get("state") not in ("SQL_PREPARED_LIVE","JOURNAL_CONFIRMED_LIVE")
                 or recovery is None or recovery["state"]!="COLD_RETIRED"
@@ -5113,7 +5125,7 @@ def _assert_committed_cold_publication_sqlite(plane,hold,prepared,epoch):
             or actual_epoch is None or actual_epoch[0]!=epoch
             or _port_rollback_holds(plane).get(sid)!=hold
             or _rollback_publication_preparation(plane,sid,hold)!=prepared
-            or pub is None or dict(pub)!=prepared["review"]["successor_publication"]
+            or pub is None or dict(pub)!=expected_pub
             or meta is None or dict(meta)!=prepared["review"]["successor_metadata"]
             or claim is None or dict(claim)!=hold["claim"]
             or _web_relay_leases_locked(plane)[0]):
@@ -5462,6 +5474,110 @@ def restart_continuation_reconcile_selection(value,epoch,*,now=None):
     return {"grant_digest":registration["grant"]["digest"],"previous_lease":lease["digest"]}
 
 
+def _validate_restart_serving(value,request,registration):
+    """Durable selection is evidence of desired serving, not a reusable data permit."""
+    fields={"version","state","publication_id","request_digest","plan_digest",
+        "lease","receipt","correlation","selected_at","digest"}
+    if (not isinstance(value,dict) or set(value) not in (fields,fields|{"withdrawal"})
+            or type(value["version"]) is not int or value["version"]!=1
+            or value["state"]!="RESTART_SERVING_SELECTED"
+            or value["publication_id"]!=request["publication_id"] or value["request_digest"]!=request["digest"]
+            or not isinstance(value["plan_digest"],str) or not re.fullmatch(r"[0-9a-f]{64}",value["plan_digest"])
+            or type(value["selected_at"]) is not int
+            or value["digest"]!=_web_ingress_digest({k:v for k,v in value.items() if k not in ("digest","withdrawal")})):
+        raise ValueError("invalid retained restart serving selection")
+    continuation=registration["continuation"]
+    lease=validate_restart_continuation_lease(value["lease"],request,registration["grant"],
+        anchor=continuation["anchor"],child=registration["child"])
+    validate_restart_continuation_receipt(value["receipt"],lease)
+    correlation=_validate_restart_correlation(value["correlation"],request,registration,receipt=value["receipt"])
+    if (_rollback_adoption_native_identity(correlation)!=lease["native_identity"]
+            or not correlation["observed_at"]<=value["selected_at"]<lease["expires_at"]
+            or value["selected_at"]-correlation["observed_at"]>=5
+            or lease["sequence"]>continuation["lease"]["sequence"]
+            or lease["sequence"]==continuation["lease"]["sequence"] and lease!=continuation["lease"]):
+        raise ValueError("restart serving selection correlation changed")
+    if "withdrawal" in value:
+        withdrawal=value["withdrawal"]
+        if (not isinstance(withdrawal,dict) or set(withdrawal)!={"version","state","selection_digest","epoch","observed_at","digest"}
+                or type(withdrawal["version"]) is not int or withdrawal["version"]!=1
+                or withdrawal["state"]!="RESTART_SERVING_WITHDRAWN" or withdrawal["selection_digest"]!=value["digest"]
+                or not isinstance(withdrawal["epoch"],str) or not withdrawal["epoch"]
+                or type(withdrawal["observed_at"]) is not int or withdrawal["observed_at"]<value["selected_at"]
+                or withdrawal["digest"]!=_web_ingress_digest({k:v for k,v in withdrawal.items() if k!="digest"})):
+            raise ValueError("invalid restart serving withdrawal")
+    return value
+
+
+def retained_detached_port_publication(plane,sid):
+    if not plane.conn.execute("SELECT 1 FROM system_meta WHERE key=?",
+            (_PORT_WEB_ROLLBACK_PUBLICATION_PREFIX+sid,)).fetchone():
+        return False
+    hold=_port_rollback_holds(plane).get(sid)
+    if hold is None:
+        raise ValueError("orphan retained detached publication")
+    return _rollback_publication_preparation(plane,sid,hold) is not None
+
+
+def _restart_selected_plan_digest(value):
+    serving=value.get("registration",{}).get("serving")
+    if serving is not None and "withdrawal" not in serving:
+        return serving["plan_digest"]
+    return value["review"]["plan_digest"]
+
+
+def restart_serving_withdrawal_selection(value,epoch,*,now=None):
+    """A selected publication cannot remain enabled on an expired/old epoch.
+
+    This schedules a restrictive effect only. The native owner checks the
+    exact durable row, and recovery still requires a fresh absence proof.
+    """
+    import time
+    if value is None:
+        return None
+    registration=value.get("registration",{})
+    serving=registration.get("serving")
+    continuation=registration.get("continuation")
+    if serving is None or "withdrawal" in serving:
+        return None
+    now=int(time.time()) if now is None else now
+    if (value["request"]["server_epoch"]!=epoch or continuation is None
+            or "revocation" in continuation or now>=continuation["lease"]["expires_at"]):
+        return serving["digest"]
+    return None
+
+
+def _restart_serving_effective_continuation(continuation,request,grant,public_key,*,fresh=True):
+    """Current acknowledgement or exact still-live immediate predecessor.
+
+    During a renewal, the previous receipt can establish only the existing
+    child until its own deadline and observation freshness expire. It never
+    acknowledges or extends the new lease.
+    """
+    if continuation is None or "revocation" in continuation:
+        raise ValueError("restart serving continuation revoked or unavailable")
+    validate_restart_continuation_lease(continuation["lease"],request,grant,fresh=fresh)
+    current=continuation if continuation["receipt"] is not None else continuation.get("previous")
+    if current is None:
+        raise ValueError("restart serving continuation not acknowledged")
+    lease=validate_restart_continuation_lease(current["lease"],request,grant,fresh=fresh)
+    validate_restart_continuation_receipt(current["receipt"],lease,public_key=public_key,fresh=fresh)
+    return current
+
+
+def _restart_serving_current(value,public_key,*,fresh=True):
+    """Only current signed child evidence can accompany a selected service."""
+    request=value["request"];registration=value["registration"]
+    selection=registration.get("serving")
+    continuation=registration.get("continuation")
+    if selection is None or "withdrawal" in selection or continuation is None:
+        raise ValueError("restart serving not current")
+    _validate_restart_serving(selection,request,registration)
+    validate_restart_continuation_receipt(selection["receipt"],selection["lease"],public_key=public_key)
+    _restart_serving_effective_continuation(continuation,request,registration["grant"],public_key,fresh=fresh)
+    return selection
+
+
 def _restart_attempt_deadline(value):
     continuation=value.get("registration",{}).get("continuation")
     return max(value["request"]["expires_at"],continuation["lease"]["expires_at"] if continuation else 0)
@@ -5557,7 +5673,7 @@ def _validate_rollback_restart_record(plane,sid,hold,prepared,value):
         registration=value["registration"]
         if (value["ack"] is None or not isinstance(registration,dict)
                 or set(registration) not in ({"grant","proof"},{"grant","proof","child"},
-                    {"grant","proof","child","continuation"})):
+                    {"grant","proof","child","continuation"},{"grant","proof","child","continuation","serving"})):
             raise ValueError("invalid retained restart registration")
         grant=validate_rollback_restart_registration(registration["grant"],req,value["ack"],hold=hold)
         if not _restart_same_native_generation(review["absence"],grant["native"]):
@@ -5568,6 +5684,8 @@ def _validate_rollback_restart_record(plane,sid,hold,prepared,value):
             validate_rollback_restart_child(registration["child"],req,value["ack"],grant,registration["proof"])
         if "continuation" in registration:
             _validate_restart_continuation(registration["continuation"],req,registration)
+        if "serving" in registration:
+            _validate_restart_serving(registration["serving"],req,registration)
     return value
 
 
@@ -5692,6 +5810,109 @@ def _write_rollback_restart_selection(plane,hold,prepared,review,*,retire_reques
     return value
 
 
+def _write_restart_serving_selection(plane,hold,prepared,value,correlation,public_key):
+    """Canonical desired enablement, exact reserved detached proxy, no rule change."""
+    import time
+    sid=value["request"]["publication_id"];request=value["request"];registration=value["registration"]
+    _assert_committed_cold_publication_sqlite(plane,hold,prepared,request["server_epoch"])
+    if _rollback_restart_record(plane,sid,hold,prepared)!=value or "serving" in registration:
+        raise ValueError("restart serving selection changed")
+    continuation=registration["continuation"]
+    if "revocation" in continuation or continuation["receipt"] is None:
+        raise ValueError("restart serving requires acknowledged continuation")
+    lease=validate_restart_continuation_lease(continuation["lease"],request,registration["grant"],
+        anchor=continuation["anchor"],child=registration["child"],fresh=True)
+    receipt=validate_restart_continuation_receipt(continuation["receipt"],lease,public_key=public_key,fresh=True)
+    _validate_restart_correlation(correlation,request,registration,receipt=receipt,fresh=True)
+    if _rollback_adoption_native_identity(correlation)!=lease["native_identity"]:
+        raise ValueError("restart serving native identity changed")
+    prior=plan_pending_web_ingress(plane)
+    if prior["digest"]!=value["review"]["plan_digest"]:
+        raise ValueError("restart serving prior plan changed")
+    if plane.conn.execute("UPDATE published_services SET enabled=1 WHERE id=? AND client_id=? AND row_version=? "
+            "AND enabled=0 AND released=0 AND publication_mode='port' AND public_port=?",
+            (sid,request["owner_id"],request["generation"],hold["claim"]["public_port"])).rowcount!=1:
+        raise ValueError("restart serving publication CAS changed")
+    successor=plan_pending_web_ingress(plane)
+    if successor!=prior:
+        raise ValueError("restart serving altered unrelated Web plan")
+    successor={**successor,"revision":plane.current_revision()+1}
+    successor["digest"]=_web_ingress_digest({k:v for k,v in successor.items() if k!="digest"})
+    selection={"version":1,"state":"RESTART_SERVING_SELECTED","publication_id":sid,
+        "request_digest":request["digest"],"plan_digest":successor["digest"],
+        "lease":lease,"receipt":receipt,"correlation":correlation,"selected_at":int(time.time())}
+    selection["digest"]=_web_ingress_digest(selection)
+    updated={**value,"registration":{**registration,"serving":selection}}
+    _store_rollback_restart_record(plane,sid,updated)
+    if _rollback_restart_record(plane,sid,hold,prepared)!=updated:
+        raise ValueError("restart serving selection readback changed")
+    _assert_committed_cold_publication_sqlite(plane,hold,prepared,request["server_epoch"],allow_serving=True)
+    return {"entity":{"type":"published-service","id":sid},"state":selection["state"],
+        "activation":"SELECTED_REQUIRES_LIVE_ADMISSION","selection":selection}
+
+
+def _write_restart_serving_withdrawal(plane,hold,prepared,value,epoch):
+    """Restrictive atomic withdrawal; old selection and lease remain history."""
+    import time
+    sid=value["request"]["publication_id"];registration=value["registration"]
+    selection=registration["serving"];continuation=registration["continuation"]
+    _assert_committed_cold_publication_sqlite(plane,hold,prepared,epoch,allow_serving=True)
+    if _rollback_restart_record(plane,sid,hold,prepared)!=value or "withdrawal" in selection:
+        raise ValueError("restart serving withdrawal changed")
+    if plane.conn.execute("UPDATE published_services SET enabled=0 WHERE id=? AND client_id=? AND row_version=? "
+            "AND enabled=1 AND released=0 AND publication_mode='port' AND public_port=?",
+            (sid,value["request"]["owner_id"],value["request"]["generation"],hold["claim"]["public_port"])).rowcount!=1:
+        raise ValueError("restart serving withdrawal publication CAS changed")
+    now=int(time.time())
+    withdrawal={"version":1,"state":"RESTART_SERVING_WITHDRAWN","selection_digest":selection["digest"],
+        "epoch":epoch,"observed_at":now}
+    withdrawal["digest"]=_web_ingress_digest(withdrawal)
+    if "revocation" not in continuation:
+        revocation={"version":1,"state":"RESTART_CONTINUATION_REVOKED","activation":"NOT_ACTIVE",
+            "request_digest":value["request"]["digest"],"lease_digest":continuation["lease"]["digest"],
+            "server_epoch":value["request"]["server_epoch"],"observed_at":now}
+        revocation["digest"]=_web_ingress_digest(revocation)
+        continuation={**continuation,"revocation":revocation}
+    updated={**value,"registration":{**registration,"continuation":continuation,
+        "serving":{**selection,"withdrawal":withdrawal}}}
+    _store_rollback_restart_record(plane,sid,updated)
+    if _rollback_restart_record(plane,sid,hold,prepared)!=updated:
+        raise ValueError("restart serving withdrawal readback changed")
+    _assert_committed_cold_publication_sqlite(plane,hold,prepared,epoch)
+    return {"entity":{"type":"published-service","id":sid},"state":withdrawal["state"],
+        "activation":"NOT_ACTIVE","withdrawal":withdrawal}
+
+
+def withdraw_selected_restart_serving_for_disable(plane,owner_id,name):
+    """Honor the existing explicit restrictive disable, never ordinary re-enable.
+
+    The authorized control-plane writer owns this transaction and revision.
+    No native observation is needed to remove data authority, no Port release
+    or detached launch is performed.
+    """
+    if not plane.conn.in_transaction:
+        raise ValueError("restart serving disable requires owned transaction")
+    row=plane.conn.execute("SELECT id FROM published_services WHERE client_id=? AND name=? COLLATE NOCASE AND released=0",
+        (owner_id,name)).fetchone()
+    if row is None or not plane.conn.execute("SELECT 1 FROM system_meta WHERE key=?",
+            (_PORT_WEB_ROLLBACK_PUBLICATION_PREFIX+row[0],)).fetchone():
+        return None
+    sid=row[0];hold=_port_rollback_holds(plane).get(sid)
+    if hold is None:
+        raise ValueError("restart serving disable retained hold unavailable")
+    prepared=_rollback_publication_preparation(plane,sid,hold)
+    value=_rollback_restart_record(plane,sid,hold,prepared)
+    selection=value.get("registration",{}).get("serving") if value else None
+    epoch=plane.conn.execute("SELECT epoch FROM server_epoch WHERE id=1").fetchone()
+    if epoch is None:
+        raise ValueError("restart serving disable epoch unavailable")
+    if selection is None or "withdrawal" in selection:
+        _assert_committed_cold_publication_sqlite(plane,hold,prepared,epoch[0])
+        return {"entity":{"type":"published-service","id":sid,"name":name},
+            "state":"RESTART_SERVING_NOT_ACTIVE","activation":"NOT_ACTIVE"}
+    return _write_restart_serving_withdrawal(plane,hold,prepared,value,epoch[0])
+
+
 def _write_rollback_restart_registration(plane,hold,prepared,review,request_digest,public_key):
     """Selected current native owner issues a new non-serving attempt."""
     import time,secrets
@@ -5757,14 +5978,14 @@ def port_rollback_restart_delivery(plane,auth,epoch,ack=None,*,registration_capa
                     continue
             elif time.time()>=value["request"]["expires_at"]:
                 continue
-            _assert_committed_cold_publication_sqlite(plane,hold,prepared,epoch)
+            _assert_committed_cold_publication_sqlite(plane,hold,prepared,epoch,allow_serving=True)
             if Path(plane.root or "/").resolve()==Path("/"):
                 import drlink_mcp_tls as tls
                 if tls._native_boot_id()!=value["review"]["cold_frontend"]["boot_id"]:
                     raise ValueError("rollback restart selected boot changed")
             if (_web_ingress_digest(cfg)!=hold["request"]["review"]["config_digest"]
                     or _rollback_effect_registry_views(hold,_rollback_effect(plane,sid,hold),state)[2]!="CANDIDATE"
-                    or plan_pending_web_ingress(plane)["digest"]!=value["review"]["plan_digest"]):
+                    or plan_pending_web_ingress(plane)["digest"]!=_restart_selected_plan_digest(value)):
                 raise ValueError("rollback restart successor changed")
             current.append((sid,value))
         if len(current)!=1:
@@ -7377,7 +7598,8 @@ def _restart_native_attempt_events(stream,native,target):
             or event["proxy_type"] in ("tcp","udp") and event["port"]==0)]
 
 
-def _restart_registration_native_snapshot(plane,hold,proof,stage_marker,header,identity,stream,event,*,observe=False):
+def _restart_registration_native_snapshot(plane,hold,proof,stage_marker,header,identity,stream,event,*,observe=False,
+        serving_admission=False):
     """Under the native lock and SQLite snapshot, authorize or observe only this bounded bind."""
     import time
     from frp_server_config import load_config
@@ -7387,7 +7609,7 @@ def _restart_registration_native_snapshot(plane,hold,proof,stage_marker,header,i
     if value is None or value.get("registration",{}).get("proof")!=proof:
         return False
     req=value["request"];ack=value["ack"];grant=value["registration"]["grant"]
-    _assert_committed_cold_publication_sqlite(plane,hold,prepared,req["server_epoch"])
+    _assert_committed_cold_publication_sqlite(plane,hold,prepared,req["server_epoch"],allow_serving=observe)
     cfg_path=Path(plane.root or "/")/"etc/drlink/config.json"
     cfg=load_config(cfg_path);registry=_port_web_migration_registry(plane,cfg)
     state=_read_port_web_migration_registry(registry)
@@ -7400,7 +7622,7 @@ def _restart_registration_native_snapshot(plane,hold,proof,stage_marker,header,i
                 and other.get("mgmt_fingerprint")==client.get("mgmt_fingerprint") for mid,other in state["clients"].items())
             or _web_ingress_digest(cfg)!=hold["request"]["review"]["config_digest"]
             or _rollback_effect_registry_views(hold,_rollback_effect(plane,sid,hold),state)[2]!="CANDIDATE"
-            or plan_pending_web_ingress(plane)["digest"]!=value["review"]["plan_digest"]):
+            or plan_pending_web_ingress(plane)["digest"]!=_restart_selected_plan_digest(value)):
         return False
     continuation=value["registration"].get("continuation")
     if continuation is not None and (not observe or "revocation" in continuation):
@@ -7408,7 +7630,13 @@ def _restart_registration_native_snapshot(plane,hold,proof,stage_marker,header,i
     validate_rollback_restart_ack(ack,req,public_key=client["mgmt_pubkey"])
     validate_rollback_restart_registration_proof(proof,req,ack,grant,
         public_key=client["mgmt_pubkey"],fresh=continuation is None)
-    deadline=grant["expires_at"] if continuation is None else continuation["lease"]["expires_at"]
+    effective=continuation
+    if serving_admission:
+        if not observe:
+            raise ValueError("restart serving is not registration authority")
+        _restart_serving_current(value,client["mgmt_pubkey"])
+        effective=_restart_serving_effective_continuation(continuation,req,grant,client["mgmt_pubkey"])
+    deadline=grant["expires_at"] if effective is None else effective["lease"]["expires_at"]
     native=grant["native"]
     if not _restart_native_journal_current(native,header,identity,stream):
         return False
@@ -7433,15 +7661,17 @@ def _restart_registration_native_snapshot(plane,hold,proof,stage_marker,header,i
     if child is None:
         return False
     validate_rollback_restart_child(child,req,ack,grant,proof,public_key=client["mgmt_pubkey"],fresh=continuation is None)
-    if continuation is not None:
-        if continuation["receipt"] is None:
+    if effective is not None:
+        if effective["receipt"] is None:
             return False
-        child=validate_restart_continuation_receipt(continuation["receipt"],continuation["lease"],
+        child=validate_restart_continuation_receipt(effective["receipt"],effective["lease"],
             public_key=client["mgmt_pubkey"],fresh=True)
     actual=attempts[0]
     if actual["run_id"]!=child["observation"]["run_id"]:
         raise ValueError("restart Agent and native FRPS RunID mismatch")
-    listener=_main_frps_candidate_listener(identity,grant["remote_port"],expected_bind="*")
+    selected=value["registration"].get("serving")
+    listener_options={"allow_connected":True} if selected is not None and "withdrawal" not in selected else {}
+    listener=_main_frps_candidate_listener(identity,grant["remote_port"],expected_bind="*",**listener_options)
     if not current() or not port_rollback_candidate_fenced(plane,grant["proxy_name"]):
         return False
     result={"version":1,"state":"RESTART_NATIVE_CORRELATED" if continuation is None else
@@ -7670,12 +7900,13 @@ def _rollback_candidate_registration_event(stream,record):
     return matches[0]
 
 
-def _main_frps_candidate_listener(identity,port,*,expected_bind,expected_uid=0):
-    """Read exact native listener ownership and selected bind without connecting.
+def _main_frps_candidate_listener(identity,port,*,expected_bind,expected_uid=0,allow_connected=False):
+    """Read exact listener ownership, not absence of established serving sockets.
 
-    "*" means a wildcard socket in the actual observed address family,
-    not proof of dual-stack or external reachability. Linux procfs encodes
-    each address word in host byte order.
+    The default cold/candidate proof is unchanged. Only selected serving
+    permits connected TCP sockets of the same native process and kernel-only
+    SYN/closing records; competing listeners, UDP and foreign live sockets
+    remain ambiguous. "*" means a wildcard in the observed address family.
     """
     if type(port) is not int or not 1<=port<=65535 or not identity.current():
         raise ValueError("rollback native listener identity unavailable")
@@ -7691,7 +7922,7 @@ def _main_frps_candidate_listener(identity,port,*,expected_bind,expected_uid=0):
             int(raw[i:i+8],16).to_bytes(4,sys.byteorder) for i in range(0,width,8)))
         return address.is_unspecified if expected is None else address==expected
     def snapshot():
-        found=[]
+        found=[];connected=set()
         for table in ("/proc/net/tcp","/proc/net/tcp6","/proc/net/udp","/proc/net/udp6"):
             with open(table,encoding="ascii") as stream:
                 next(stream)
@@ -7704,11 +7935,36 @@ def _main_frps_candidate_listener(identity,port,*,expected_bind,expected_uid=0):
                     address,number=parts[1].rsplit(":",1)
                     if int(number,16)!=port:
                         continue
-                    if table.endswith(("udp","udp6")) or parts[3]!="0A" or int(parts[7])!=expected_uid or int(parts[9])<=0:
+                    state=parts[3];uid=int(parts[7]);inode=int(parts[9])
+                    if table.endswith(("udp","udp6")):
                         raise ValueError("rollback candidate has ambiguous socket ownership")
-                    found.append({"family":table.rsplit("/",1)[-1],"address":address,"inode":int(parts[9])})
+                    if state=="0A":
+                        if uid!=expected_uid or inode<=0:
+                            raise ValueError("rollback candidate has ambiguous socket ownership")
+                        found.append({"family":table.rsplit("/",1)[-1],"address":address,"inode":inode})
+                        continue
+                    remote_address,remote_port=parts[2].rsplit(":",1)
+                    if (not allow_connected or int(remote_port,16)==0 or int(remote_address,16)==0
+                            or state not in ("01","03","04","05","06","08","09","0B","0C")):
+                        raise ValueError("rollback candidate has ambiguous socket ownership")
+                    if inode==0:
+                        # Kernel-only SYN_RECV/TIME_WAIT/FIN_WAIT2 (orphan)
+                        # have no process FD. Do not accept an ownerless live
+                        # established socket, nor a nonconnected local bind.
+                        if state not in ("03","05","06","0C"):
+                            raise ValueError("rollback candidate has ambiguous socket ownership")
+                    elif uid!=expected_uid or inode<0:
+                        raise ValueError("rollback candidate has ambiguous socket ownership")
+                    else:
+                        connected.add(inode)
         if len(found)!=1:
             raise ValueError("rollback candidate listener not uniquely observed")
+        if allow_connected:
+            required={"socket:[%d]"%inode for inode in connected|{found[0]["inode"]}}
+            with os.scandir("/proc/%d/fd"%identity.pid) as entries:
+                owned={readlink_if_present(entry.path) for entry in entries}
+            if not required<=owned:
+                raise ValueError("rollback candidate connected socket is not owned by current FRPS")
         return found[0]
     before=snapshot()
     if not bind_matches(before):
@@ -7853,6 +8109,59 @@ def observe_committed_restart_registration(plane,sid,grant_digest):
                     return result
                 finally:
                     plane._rollback_open_transaction()
+            finally:
+                identity.close()
+
+
+def current_restart_serving_publication(plane,proxy_name,content,connection):
+    """Authenticate the current installed main FRPS callback and exact live child.
+
+    This is a binding for the existing Remote Access evaluator, never a policy
+    decision. No caller-supplied proof, historical alias, or fixture override.
+    """
+    from frp_control_locks import ExclusiveFileLock
+    from frp_server_config import load_config
+    if (Path(plane.root or "/").resolve()!=Path("/") or not plane.conn.in_transaction
+            or not isinstance(content,dict) or content.get("proxy_name")!=proxy_name
+            or content.get("proxy_type")!="tcp" or not isinstance(content.get("user"),dict)):
+        raise ValueError("restart serving requires installed main FRPS callback")
+    matches=[(sid,h) for sid,h in _port_rollback_holds(plane).items()
+        if h["request"]["intent"]["candidate_proxy_name"]==proxy_name]
+    if len(matches)!=1:
+        raise ValueError("restart serving candidate identity unavailable")
+    sid,hold=matches[0]
+    prepared=_rollback_publication_preparation(plane,sid,hold)
+    value=_rollback_restart_record(plane,sid,hold,prepared)
+    if value is None:
+        raise ValueError("restart serving selection unavailable")
+    registration=value.get("registration",{})
+    cfg=load_config(Path(plane.root or "/")/"etc/drlink/config.json")
+    registry=_port_web_migration_registry(plane,cfg)
+    state=_read_port_web_migration_registry(registry)
+    client=state["clients"][value["request"]["owner_id"]]
+    selection=_restart_serving_current(value,client["mgmt_pubkey"])
+    _assert_committed_cold_publication_sqlite(plane,hold,prepared,value["request"]["server_epoch"],allow_serving=True)
+    if content["user"].get("run_id")!=selection["correlation"]["run_id"]:
+        raise ValueError("restart serving callback RunID changed")
+    with ExclusiveFileLock(_MAIN_FRPS_JOURNAL.with_suffix(".lock"),timeout=2):
+        with _open_main_frps_journal() as stream:
+            header=_read_main_frps_header(stream)
+            identity=_main_frps_native_identity(header)
+            try:
+                peer=LinuxRelayProcessPeer(identity.pid,expected_executable=_MAIN_FRPS_BINARY,expected_uid=0)
+                if not peer.callback(connection,callback_port=_MAIN_FRPS_CALLBACK_PORT):
+                    raise ValueError("restart serving callback transport identity unavailable")
+                grant=registration["grant"]
+                result=_restart_registration_native_snapshot(plane,hold,registration["proof"],
+                    value["request"]["stage_digest"],header,identity,stream,
+                    {"name":grant["proxy_name"],"port":grant["remote_port"]},observe=True,serving_admission=True)
+                if (not isinstance(result,dict) or result["run_id"]!=content["user"]["run_id"]
+                        or _rollback_adoption_native_identity(result)!=selection["lease"]["native_identity"]
+                        or header["config"]!=_main_frps_config_identity()
+                        or header["binary"]["file"]!=_main_frps_binary_identity()["file"]
+                        or _read_port_web_migration_registry(registry)!=state or not identity.current()):
+                    raise ValueError("restart serving current native correlation unavailable")
+                return sid
             finally:
                 identity.close()
 
@@ -9220,12 +9529,12 @@ class NativePortRollbackReservation:
             cfg=load_config(cfg_path)
             registry=_port_web_migration_registry(plane,cfg)
             def writer():
-                _assert_committed_cold_publication_sqlite(plane,hold,prepared,current_epoch)
+                _assert_committed_cold_publication_sqlite(plane,hold,prepared,current_epoch,allow_serving=True)
                 if (_rollback_restart_record(plane,sid,hold,prepared)!=value or not current()
                         or self.allocator.load_registry()!=state or _read_port_web_migration_registry(registry)!=state
                         or load_config(cfg_path)!=cfg or _web_ingress_digest(cfg)!=hold["request"]["review"]["config_digest"]
                         or _relay_management_identity(client)!=hold["request"]["review"]["enrollment_binding"]
-                        or plan_pending_web_ingress(plane)["digest"]!=value["review"]["plan_digest"]
+                        or plan_pending_web_ingress(plane)["digest"]!=_restart_selected_plan_digest(value)
                         or _rollback_effect_registry_views(hold,_rollback_effect(plane,sid,hold),state)[2]!="CANDIDATE"):
                     raise ValueError("restart continuation authority changed")
                 continuation=_new_restart_continuation(value,receipt,client["mgmt_pubkey"])
@@ -9235,6 +9544,87 @@ class NativePortRollbackReservation:
                     raise ValueError("restart continuation commit changed")
                 return continuation
             return plane.operate("continue committed Port child","Retain native correlated child without data admission",writer)
+
+    def select_committed_restart_serving(self,sid,preparation_digest,current_epoch,lease_digest):
+        """Select desired serving only after current exact owner/child correlation."""
+        from frp_control_locks import acquire_lifecycle_lock
+        from frp_server_config import load_config
+        import drlink_mcp_tls as tls
+        plane=self.plane
+        if plane.conn.in_transaction:
+            raise ValueError("restart serving selection requires independent native owner")
+        with acquire_lifecycle_lock(self.generation.base,timeout=30),self.allocator.remote_service_transaction():
+            hold=_port_rollback_holds(plane).get(sid)
+            prepared=_rollback_publication_preparation(plane,sid,hold)
+            if prepared is None or prepared["digest"]!=preparation_digest:
+                raise ValueError("restart serving preparation changed")
+            value=_rollback_restart_record(plane,sid,hold,prepared)
+            if value is None or value["request"]["server_epoch"]!=current_epoch:
+                raise ValueError("restart serving epoch changed")
+            registration=value.get("registration",{})
+            continuation=registration.get("continuation")
+            retained=registration.get("serving")
+            if continuation is None or (retained["lease"]["digest"] if retained else continuation["lease"]["digest"])!=lease_digest:
+                raise ValueError("restart serving selected lease changed")
+            raw=self.generation.render_candidate([])[0]
+            cfg_path=self.generation.base/"etc/drlink/config.json";cfg=load_config(cfg_path)
+            registry=_port_web_migration_registry(plane,cfg);state=self.allocator.load_registry()
+            client=state["clients"][value["request"]["owner_id"]]
+            def current():
+                return (self.current(hold["request"]) is True
+                    and tls._read_private_relay_frontend_journal(self.generation.base) is None
+                    and not tls._read_web_resource_inventory(self.generation.base)
+                    and _port_cold_frontend_identity(self.generation,raw)==value["review"]["cold_frontend"]
+                    and load_config(cfg_path)==cfg and _web_ingress_digest(cfg)==hold["request"]["review"]["config_digest"]
+                    and self.allocator.load_registry()==state and _read_port_web_migration_registry(registry)==state
+                    and _relay_management_identity(client)==hold["request"]["review"]["enrollment_binding"]
+                    and _rollback_effect_registry_views(hold,_rollback_effect(plane,sid,hold),state)[2]=="CANDIDATE")
+            if not current():
+                raise ValueError("restart serving native or registry authority changed")
+            correlation=observe_committed_restart_registration(plane,sid,registration["grant"]["digest"])
+            if not current():
+                raise ValueError("restart serving native authority changed")
+            prior=registration.get("serving")
+            if prior is not None:
+                _restart_serving_current(value,client["mgmt_pubkey"])
+                if prior["lease"]["digest"]!=lease_digest:
+                    raise ValueError("restart serving selection already retained")
+                return {"state":prior["state"],"activation":"SELECTED_REQUIRES_LIVE_ADMISSION","selection":prior}
+            def writer():
+                if not current():
+                    raise ValueError("restart serving authority changed before commit")
+                result=_write_restart_serving_selection(plane,hold,prepared,value,correlation,client["mgmt_pubkey"])
+                if not current():
+                    raise ValueError("restart serving authority changed during commit")
+                return result
+            result=plane._mutate("select committed Port serving","Enable exact detached publication through existing policy",writer)
+            if (plan_pending_web_ingress(plane)["digest"]!=result["selection"]["plan_digest"]
+                    or _rollback_restart_record(plane,sid,hold,prepared)["registration"]["serving"]!=result["selection"]):
+                raise ValueError("restart serving committed projection changed")
+            return result
+
+    def withdraw_committed_restart_serving(self,sid,preparation_digest,current_epoch,selection_digest):
+        """Disable desired serving and revoke its child without releasing the Port."""
+        from frp_control_locks import acquire_lifecycle_lock
+        plane=self.plane
+        if plane.conn.in_transaction:
+            raise ValueError("restart serving withdrawal requires independent native owner")
+        with acquire_lifecycle_lock(self.generation.base,timeout=30),self.allocator.remote_service_transaction():
+            hold=_port_rollback_holds(plane).get(sid)
+            prepared=_rollback_publication_preparation(plane,sid,hold)
+            if prepared is None or prepared["digest"]!=preparation_digest:
+                raise ValueError("restart serving withdrawal preparation changed")
+            value=_rollback_restart_record(plane,sid,hold,prepared)
+            selection=value.get("registration",{}).get("serving") if value else None
+            epoch=plane.conn.execute("SELECT epoch FROM server_epoch WHERE id=1").fetchone()
+            if selection is None or selection["digest"]!=selection_digest or epoch is None or epoch[0]!=current_epoch:
+                raise ValueError("restart serving withdrawal selection changed")
+            if "withdrawal" in selection:
+                return {"state":"RESTART_SERVING_WITHDRAWN","activation":"NOT_ACTIVE","withdrawal":selection["withdrawal"]}
+            if self.current(hold["request"]) is not True:
+                raise ValueError("restart serving withdrawal owner changed")
+            return plane._mutate("withdraw committed Port serving","Disable exact detached publication and retain history",
+                lambda:_write_restart_serving_withdrawal(plane,hold,prepared,value,current_epoch))
 
     def revoke_committed_restart_continuation(self,sid,preparation_digest,current_epoch,lease_digest):
         """Restrictive exact selected-owner CAS; retain the last lease for drain.
@@ -9260,6 +9650,13 @@ class NativePortRollbackReservation:
             continuation=registration.get("continuation")
             if continuation is None or continuation["lease"]["digest"]!=lease_digest:
                 raise ValueError("restart revocation selected lease changed")
+            selected=registration.get("serving")
+            if selected is not None and "withdrawal" not in selected:
+                if self.current(hold["request"]) is not True:
+                    raise ValueError("restart serving withdrawal owner changed")
+                plane._mutate("withdraw committed Port serving","Disable exact detached publication and revoke child",
+                    lambda:_write_restart_serving_withdrawal(plane,hold,prepared,value,current_epoch))
+                return _rollback_restart_record(plane,sid,hold,prepared)["registration"]["continuation"]["revocation"]
             def writer():
                 _assert_committed_cold_publication_sqlite(plane,hold,prepared,current_epoch)
                 if (_rollback_restart_record(plane,sid,hold,prepared)!=value
