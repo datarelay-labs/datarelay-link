@@ -383,6 +383,47 @@ class AgentLifecycleReconnectSync(unittest.TestCase):
             self.assertEqual(report.call_count,2)
             launch.assert_not_called()
 
+    def test_restart_continuation_superseded_receipt_requires_exact_authenticated_successor(self):
+        import time
+        import drlink_mgmt_sync as mgmt
+        import frp_frontend as f
+        now=int(time.time())
+        req={"version":1,"state":"RESTART_REVIEW_SELECTED","activation":"NOT_ACTIVE",
+            "publication_id":"pub","owner_id":"a"*32,"server_epoch":"new","retained_epoch":"old",
+            "generation":2,"intent_digest":"b"*64,"stage_digest":"c"*64,
+            "candidate_digest":"d"*64,"preparation_digest":"e"*64,"review_digest":"f"*64,
+            "challenge":"1"*64,"issued_at":now,"expires_at":now+120}
+        req["digest"]=f._web_ingress_digest(req)
+        old={"lease_digest":"2"*64,"observation":{"grant_digest":"3"*64},"signature":"fixture"}
+        lease={"server_epoch":"new","activation":"NOT_ACTIVE","sequence":2,"previous_digest":old["lease_digest"],
+            "grant_digest":old["observation"]["grant_digest"]}
+        response={"state":"connected","server_epoch":"new","remote_service_negotiated":["epoch_v1"],
+            "remote_service_requests":[],
+            "port_web_rollback_restart_continuation":{"request":req,"lease":lease},
+            "port_web_rollback_restart_continuation_superseded":{
+                "kind":"CONTINUATION","receipt_digest":f._web_ingress_digest(old)}}
+        with mock.patch.object(mgmt,"resolve_mgmt_base_url",return_value="https://control.example.com"), \
+             mock.patch.object(mgmt,"mgmt_insecure_tls_enabled",return_value=False), \
+             mock.patch.object(mgmt,"_load_response_mac",return_value="a"*64), \
+             mock.patch.object(f,"requested_agent_port_releases",return_value=[]), \
+             mock.patch.object(mgmt,"_request_json",return_value=response) as request:
+            self.assertEqual(mgmt.report_agent_lifecycle_on_server(root=self.root,
+                port_rollback_restart_continuation_receipt=old),response)
+            request.return_value={**response,"port_web_rollback_restart_continuation":{
+                "request":req,"lease":{**lease,"previous_digest":"0"*64}}}
+            with self.assertRaisesRegex(mgmt.MgmtSyncError,"Unexpected Port restart continuation"):
+                mgmt.report_agent_lifecycle_on_server(root=self.root,port_rollback_restart_continuation_receipt=old)
+            request.return_value={**response,"port_web_rollback_restart_continuation_superseded":{
+                "kind":"CONTINUATION","receipt_digest":"0"*64}}
+            with self.assertRaisesRegex(mgmt.MgmtSyncError,"Unexpected Port restart continuation"):
+                mgmt.report_agent_lifecycle_on_server(root=self.root,port_rollback_restart_continuation_receipt=old)
+            child={"request_digest":req["digest"],"observation":{"grant_digest":lease["grant_digest"]},"signature":"fixture"}
+            request.return_value={**response,"port_web_rollback_restart_continuation":{
+                "request":req,"lease":{**lease,"sequence":1,"previous_digest":None}},
+                "port_web_rollback_restart_continuation_superseded":{"kind":"CHILD","receipt_digest":f._web_ingress_digest(child)}}
+            self.assertEqual(mgmt.report_agent_lifecycle_on_server(root=self.root,
+                port_rollback_restart_child=child),request.return_value)
+
     def test_rollback_generation_delivery_retries_lost_signed_receipt_without_runtime(self):
         import time,base64
         import drlink_mgmt_sync as mgmt

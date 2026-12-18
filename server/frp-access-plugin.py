@@ -4949,7 +4949,8 @@ class SharedRelayFrontendOwner:
             registration_stage=None,observe_grant=None,apply_grant=None,reverse_grant=None,adopt_grant=None,
             recover_digest=None,recover_epoch=None,publication_grant=None,publication_commit=None,
             publication_recover=None,publication_epoch=None,select_restart=False,restart_registration=None,
-            observe_restart=None,retire_restart=None,continue_restart=None,previous_restart_lease=None):
+            observe_restart=None,retire_restart=None,continue_restart=None,previous_restart_lease=None,
+            revoke_restart=None):
         """Selected native owner; reserve/abort only on exact internal dispatch.
 
         Ordinary reconciliation never reserves from a review or observation.
@@ -4967,6 +4968,9 @@ class SharedRelayFrontendOwner:
                     or not re.fullmatch(r"[0-9a-f]{64}",restart_registration))
                 or retire_restart is not None and (not select_restart or restart_registration is not None
                     or not isinstance(retire_restart,str) or not re.fullmatch(r"[0-9a-f]{64}",retire_restart))
+                or revoke_restart is not None and (select_restart or observe_restart is not None
+                    or continue_restart is not None or publication_recover is None
+                    or not isinstance(revoke_restart,str) or not re.fullmatch(r"[0-9a-f]{64}",revoke_restart))
                 or continue_restart is not None and (select_restart or observe_restart is not None or publication_recover is None
                     or not isinstance(continue_restart,str) or not re.fullmatch(r"[0-9a-f]{64}",continue_restart))
                 or previous_restart_lease is not None and (continue_restart is None
@@ -5045,6 +5049,31 @@ class SharedRelayFrontendOwner:
                         result=self.apply_staged_rollback_publication_successor()
                         return {**result,"state":"JOURNAL_CONFIRMED_LIVE","activation":"NOT_ACTIVE"}
                 if holds and dispatch_digest is None:
+                    # Ordinary reconcile may renew only a previously selected
+                    # and acknowledged continuation. Re-enter the exact
+                    # native-owner dispatch, never select a new registration.
+                    epoch=plane.conn.execute("SELECT epoch FROM server_epoch WHERE id=1").fetchone()
+                    renewals=[]
+                    if epoch is not None and self._web_stage is None:
+                        for sid,hold in holds.items():
+                            prepared=frontend._rollback_publication_preparation(plane,sid,hold)
+                            if prepared is None:
+                                continue
+                            value=frontend._rollback_restart_record(plane,sid,hold,prepared)
+                            selection=frontend.restart_continuation_reconcile_selection(value,epoch[0])
+                            if selection is not None:
+                                renewals.append((hold,prepared,selection))
+                    if len(renewals)==1:
+                        selected,prepared,selection=renewals[0]
+                        result=self.reconcile_port_rollback_readiness(
+                            stage_digest=selected["request"]["intent"]["digest"],
+                            publication_recover=prepared["digest"],publication_epoch=epoch[0],
+                            continue_restart=selection["grant_digest"],
+                            previous_restart_lease=selection["previous_lease"])
+                        if isinstance(result,dict) and "lease" in result:
+                            return {"state":"ROLLBACK_RESTART_CONTINUATION_RENEWED","activation":"NOT_ACTIVE",
+                                "lease_digest":result["lease"]["digest"]}
+                        return {"state":"ROLLBACK_RESTART_CONTINUATION_DEFERRED","activation":"NOT_ACTIVE"}
                     sid,hold=next(iter(holds.items()))
                     prepared=frontend._rollback_publication_preparation(plane,sid,hold)
                     recovery=frontend._rollback_publication_recovery(plane,sid,hold)
@@ -5180,6 +5209,9 @@ class SharedRelayFrontendOwner:
                     if publication_recover is not None:
                         if stage is not None:
                             raise ValueError("rollback committed recovery requires cold native owner")
+                        if revoke_restart is not None:
+                            return owner.revoke_committed_restart_continuation(record["intent"]["publication_id"],
+                                publication_recover,publication_epoch,revoke_restart)
                         if continue_restart is not None:
                             return owner.observe_committed_restart(record["intent"]["publication_id"],
                                 publication_recover,publication_epoch,continue_restart,retain_child=True,

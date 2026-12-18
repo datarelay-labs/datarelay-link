@@ -1633,7 +1633,7 @@ def _port_finalization_records(plane):
 
 
 # Installed payload capability for the existing verified-update/restore gates.
-PORT_TRANSITION_RESTORE_FLOOR = 22
+PORT_TRANSITION_RESTORE_FLOOR = 23
 
 
 def has_port_transition_state(conn):
@@ -5405,14 +5405,61 @@ def validate_restart_continuation_receipt(receipt,lease,*,public_key=None,fresh=
 
 
 def _validate_restart_continuation(value,request,registration):
-    if not isinstance(value,dict) or set(value)!={"anchor","lease","receipt"}:
+    if (not isinstance(value,dict) or set(value)-{"anchor","lease","receipt","previous","revocation"}
+            or not {"anchor","lease","receipt"}<=set(value)):
         raise ValueError("invalid restart continuation record")
     anchor=_validate_restart_correlation(value["anchor"],request,registration)
     lease=validate_restart_continuation_lease(value["lease"],request,registration["grant"],
         anchor=anchor,child=registration["child"])
     if value["receipt"] is not None:
         validate_restart_continuation_receipt(value["receipt"],lease)
+    if "previous" in value:
+        prior=value["previous"]
+        if not isinstance(prior,dict) or set(prior)!={"lease","receipt"}:
+            raise ValueError("invalid previous restart continuation")
+        old=validate_restart_continuation_lease(prior["lease"],request,registration["grant"],
+            anchor=anchor,child=registration["child"])
+        validate_restart_continuation_receipt(prior["receipt"],old)
+        if (lease["previous_digest"]!=old["digest"] or lease["sequence"]!=old["sequence"]+1
+                or not old["issued_at"]<=lease["issued_at"]<old["expires_at"]<lease["expires_at"]):
+            raise ValueError("restart continuation predecessor changed")
+    if "revocation" in value:
+        revocation=value["revocation"]
+        fields={"version","state","activation","request_digest","lease_digest","server_epoch","observed_at","digest"}
+        if (not isinstance(revocation,dict) or set(revocation)!=fields
+                or type(revocation["version"]) is not int or revocation["version"]!=1
+                or revocation["state"]!="RESTART_CONTINUATION_REVOKED" or revocation["activation"]!="NOT_ACTIVE"
+                or revocation["request_digest"]!=request["digest"] or revocation["lease_digest"]!=lease["digest"]
+                or revocation["server_epoch"]!=request["server_epoch"]
+                or type(revocation["observed_at"]) is not int
+                or revocation["observed_at"]<lease["issued_at"]
+                or revocation["digest"]!=_web_ingress_digest({k:v for k,v in revocation.items() if k!="digest"})):
+            raise ValueError("invalid restart continuation revocation")
     return value
+
+
+def restart_continuation_reconcile_selection(value,epoch,*,now=None):
+    """Pure renewal scheduler for an explicitly retained, acknowledged child.
+
+    Never select an initial lease, registration, or a replacement attempt.
+    A delayed heartbeat does not extend a deadline or revoke an unrelated
+    service. The selected native owner independently proves the effect.
+    """
+    import time
+    if value is None or value["request"]["server_epoch"]!=epoch:
+        return None
+    registration=value.get("registration",{})
+    continuation=registration.get("continuation")
+    if continuation is None or "revocation" in continuation or continuation["receipt"] is None:
+        return None
+    lease=continuation["lease"]
+    now=int(time.time()) if now is None else now
+    observation=continuation["receipt"]["observation"]
+    if (not lease["issued_at"]<=now<lease["expires_at"]
+            or lease["expires_at"]-now>_RESTART_CONTINUATION_TTL//2
+            or not 0<=now-observation["observed_at"]<5):
+        return None
+    return {"grant_digest":registration["grant"]["digest"],"previous_lease":lease["digest"]}
 
 
 def _restart_attempt_deadline(value):
@@ -5434,6 +5481,8 @@ def _new_restart_continuation(value,correlation,public_key):
         deadline=grant["expires_at"]
     else:
         anchor=prior["anchor"]
+        if "revocation" in prior:
+            raise ValueError("restart continuation revoked")
         if prior["receipt"] is None:
             raise ValueError("restart continuation previous lease not acknowledged")
         validate_restart_continuation_receipt(prior["receipt"],prior["lease"],public_key=public_key,fresh=True)
@@ -5453,7 +5502,10 @@ def _new_restart_continuation(value,correlation,public_key):
         "previous_digest":previous["digest"] if previous else None,
         "issued_at":now,"expires_at":now+_RESTART_CONTINUATION_TTL}
     lease["digest"]=_web_ingress_digest(lease)
-    return _validate_restart_continuation({"anchor":anchor,"lease":lease,"receipt":None},request,registration)
+    result={"anchor":anchor,"lease":lease,"receipt":None}
+    if prior is not None:
+        result["previous"]={"lease":prior["lease"],"receipt":prior["receipt"]}
+    return _validate_restart_continuation(result,request,registration)
 
 
 def _rollback_restart_record(plane,sid,hold,prepared):
@@ -5700,7 +5752,8 @@ def port_rollback_restart_delivery(plane,auth,epoch,ack=None,*,registration_capa
                 continue
             continuation=value.get("registration",{}).get("continuation")
             if continuation is not None:
-                if not continuation_capable or time.time()>=continuation["lease"]["expires_at"]:
+                if (not continuation_capable or "revocation" in continuation
+                        or time.time()>=continuation["lease"]["expires_at"]):
                     continue
             elif time.time()>=value["request"]["expires_at"]:
                 continue
@@ -5731,10 +5784,34 @@ def port_rollback_restart_delivery(plane,auth,epoch,ack=None,*,registration_capa
             validate_restart_continuation_lease(lease,req,grant,anchor=continuation["anchor"],
                 child=registration["child"],fresh=True)
             # Continuation carries historical evidence, not a launch directive.
-            if ack is not None or registration_proof is not None or child_receipt is not None:
+            if ack is not None or registration_proof is not None or child_receipt is not None and continuation_receipt is not None:
                 raise ValueError("restart registration superseded by continuation")
             result={"port_web_rollback_restart_continuation":{"request":req,"lease":lease}}
+            if child_receipt is not None:
+                # The first explicit selection can race an already in-flight
+                # signed child heartbeat. Confirm only exact live predecessor.
+                if lease["sequence"]!=1:
+                    raise ValueError("restart child receipt superseded")
+                child=validate_rollback_restart_child(child_receipt,req,value["ack"],grant,
+                    registration["proof"],public_key=client["mgmt_pubkey"],fresh=True)
+                if _web_ingress_digest(_rollback_child_identity(child["observation"]))!=lease["child_identity"]:
+                    raise ValueError("restart continuation predecessor child changed")
+                result["port_web_rollback_restart_continuation_superseded"]={
+                    "kind":"CHILD","receipt_digest":_web_ingress_digest(child)}
+                return result
             if continuation_receipt is not None:
+                if continuation_receipt.get("lease_digest")!=lease["digest"]:
+                    # A renewal may commit between the Agent's heartbeat and
+                    # signed receipt. The immediate, still-live predecessor
+                    # is verified but never becomes current receipt authority.
+                    previous=continuation.get("previous")
+                    if previous is None or continuation_receipt.get("lease_digest")!=previous["lease"]["digest"]:
+                        raise ValueError("restart continuation receipt superseded")
+                    validate_restart_continuation_receipt(continuation_receipt,previous["lease"],
+                        public_key=client["mgmt_pubkey"],fresh=True)
+                    result["port_web_rollback_restart_continuation_superseded"]={
+                        "kind":"CONTINUATION","receipt_digest":_web_ingress_digest(continuation_receipt)}
+                    return result
                 receipt=validate_restart_continuation_receipt(continuation_receipt,lease,
                     public_key=client["mgmt_pubkey"],fresh=True)
                 old=continuation["receipt"]
@@ -7326,7 +7403,7 @@ def _restart_registration_native_snapshot(plane,hold,proof,stage_marker,header,i
             or plan_pending_web_ingress(plane)["digest"]!=value["review"]["plan_digest"]):
         return False
     continuation=value["registration"].get("continuation")
-    if continuation is not None and not observe:
+    if continuation is not None and (not observe or "revocation" in continuation):
         return False
     validate_rollback_restart_ack(ack,req,public_key=client["mgmt_pubkey"])
     validate_rollback_restart_registration_proof(proof,req,ack,grant,
@@ -9123,6 +9200,8 @@ class NativePortRollbackReservation:
             if registration is None or registration["grant"]["digest"]!=grant_digest:
                 raise ValueError("restart observation registration changed")
             prior=registration.get("continuation")
+            if prior is not None and "revocation" in prior:
+                raise ValueError("restart continuation revoked")
             if retain_child and prior is not None and prior["lease"]["previous_digest"]==previous_lease:
                 validate_restart_continuation_lease(prior["lease"],value["request"],registration["grant"],fresh=True)
                 return prior
@@ -9156,6 +9235,48 @@ class NativePortRollbackReservation:
                     raise ValueError("restart continuation commit changed")
                 return continuation
             return plane.operate("continue committed Port child","Retain native correlated child without data admission",writer)
+
+    def revoke_committed_restart_continuation(self,sid,preparation_digest,current_epoch,lease_digest):
+        """Restrictive exact selected-owner CAS; retain the last lease for drain.
+
+        The signed lifecycle will omit revoked authority. The Agent withdraws
+        its consumed launch, or its existing monotonic deadline stops it when
+        the management channel is unavailable. Never free the numeric claim.
+        """
+        import time
+        from frp_control_locks import acquire_lifecycle_lock
+        plane=self.plane
+        if plane.conn.in_transaction:
+            raise ValueError("restart revocation requires independent owner")
+        with acquire_lifecycle_lock(self.generation.base,timeout=30),self.allocator.remote_service_transaction():
+            hold=_port_rollback_holds(plane).get(sid)
+            prepared=_rollback_publication_preparation(plane,sid,hold)
+            if prepared is None or prepared["digest"]!=preparation_digest:
+                raise ValueError("restart revocation preparation changed")
+            value=_rollback_restart_record(plane,sid,hold,prepared)
+            if value is None or value["request"]["server_epoch"]!=current_epoch:
+                raise ValueError("restart revocation epoch changed")
+            registration=value.get("registration",{})
+            continuation=registration.get("continuation")
+            if continuation is None or continuation["lease"]["digest"]!=lease_digest:
+                raise ValueError("restart revocation selected lease changed")
+            def writer():
+                _assert_committed_cold_publication_sqlite(plane,hold,prepared,current_epoch)
+                if (_rollback_restart_record(plane,sid,hold,prepared)!=value
+                        or self.current(hold["request"]) is not True):
+                    raise ValueError("restart revocation authority changed")
+                if "revocation" in continuation:
+                    return continuation["revocation"]
+                receipt={"version":1,"state":"RESTART_CONTINUATION_REVOKED","activation":"NOT_ACTIVE",
+                    "request_digest":value["request"]["digest"],"lease_digest":lease_digest,
+                    "server_epoch":current_epoch,"observed_at":int(time.time())}
+                receipt["digest"]=_web_ingress_digest(receipt)
+                updated={**value,"registration":{**registration,"continuation":{**continuation,"revocation":receipt}}}
+                _store_rollback_restart_record(plane,sid,updated)
+                if _rollback_restart_record(plane,sid,hold,prepared)!=updated:
+                    raise ValueError("restart revocation readback changed")
+                return receipt
+            return plane.operate("revoke committed Port child","Withdraw exact continuation; preserve attempt and Port claim",writer)
 
     def observe_registration(self,sid,digest,grant_digest):
         """Read-only exact selected-owner observation; never switch frontend."""

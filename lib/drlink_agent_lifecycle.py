@@ -334,9 +334,16 @@ def _reconcile_once(root: Optional[str] = None) -> dict:
                                         child=sign_agent_restart_child(plane,restart,grant,observation,root=root)
                                         receipt=report_agent_lifecycle_on_server(root=root,state="connected",
                                             port_rollback_restart_child=child)
-                                        if receipt.get("port_web_rollback_restart_child")!=child:
+                                        if receipt.get("port_web_rollback_restart_child")==child:
+                                            generation_status="RESTART_NATIVE_CHILD_OBSERVED_NOT_ACTIVE"
+                                        elif receipt.get("port_web_rollback_restart_continuation_superseded",{}).get("kind")=="CHILD":
+                                            from frp_frontend import retain_agent_restart_continuation
+                                            successor=receipt["port_web_rollback_restart_continuation"]
+                                            retain_agent_restart_continuation(plane,successor["request"],successor["lease"],
+                                                observation,root=root,observed_epoch=heartbeat.get("server_epoch"))
+                                            generation_status="RESTART_CONTINUATION_RETAINED_NOT_ACTIVE"
+                                        else:
                                             raise ValueError("restart child receipt not confirmed")
-                                        generation_status="RESTART_NATIVE_CHILD_OBSERVED_NOT_ACTIVE"
             except (ValueError,OSError,RuntimeError,ControlPlaneError,MgmtSyncError,LockTimeout,KeyError,TypeError):
                 generation_status=("RESTART_REGISTRATION_PENDING_NOT_ACTIVE" if restart_grant is not None
                     else "GENERATION_PENDING")
@@ -364,9 +371,15 @@ def _reconcile_once(root: Optional[str] = None) -> dict:
                     receipt=sign_agent_restart_continuation(plane,lease,observation,root=root)
                     result=report_agent_lifecycle_on_server(root=root,state="connected",
                         port_rollback_restart_continuation_receipt=receipt)
-                    if result.get("port_web_rollback_restart_continuation_receipt")!=receipt:
+                    if result.get("port_web_rollback_restart_continuation_receipt")==receipt:
+                        generation_status="RESTART_CONTINUED_CHILD_OBSERVED_NOT_ACTIVE"
+                    elif result.get("port_web_rollback_restart_continuation_superseded",{}).get("kind")=="CONTINUATION":
+                        successor=result["port_web_rollback_restart_continuation"]
+                        retain_agent_restart_continuation(plane,successor["request"],successor["lease"],
+                            observation,root=root,observed_epoch=heartbeat.get("server_epoch"))
+                        generation_status="RESTART_CONTINUATION_RETAINED_NOT_ACTIVE"
+                    else:
                         raise ValueError("restart continuation receipt not confirmed")
-                    generation_status="RESTART_CONTINUED_CHILD_OBSERVED_NOT_ACTIVE"
             except (ValueError,OSError,RuntimeError,ControlPlaneError,MgmtSyncError,LockTimeout,KeyError,TypeError):
                 generation_status="RESTART_CONTINUATION_PENDING_NOT_ACTIVE"
                 launch_keep=None

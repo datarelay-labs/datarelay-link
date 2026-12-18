@@ -1120,7 +1120,8 @@ def _request_json(
                                                 "port_web_rollback_child_receipt","port_web_rollback_adoption",
                                                 "port_web_rollback_adoption_receipt","port_web_rollback_restart","port_web_rollback_restart_ack",
                                                 "port_web_rollback_restart_grant","port_web_rollback_restart_proof","port_web_rollback_restart_child",
-                                                "port_web_rollback_restart_continuation","port_web_rollback_restart_continuation_receipt"))))
+                                                "port_web_rollback_restart_continuation","port_web_rollback_restart_continuation_receipt",
+                                                "port_web_rollback_restart_continuation_superseded"))))
                                         else {}))
     except MgmtSyncError as exc:
         if relay_write:
@@ -2009,10 +2010,10 @@ def report_agent_lifecycle_on_server(
         raise MgmtSyncError("Port restart acknowledgement not confirmed")
     if port_rollback_restart_proof is not None and response.get("port_web_rollback_restart_proof")!=port_rollback_restart_proof:
         raise MgmtSyncError("Port restart registration proof not confirmed")
-    if port_rollback_restart_child is not None and response.get("port_web_rollback_restart_child")!=port_rollback_restart_child:
-        raise MgmtSyncError("Port restart child receipt not confirmed")
-    if any(k in response for k in ("port_web_rollback_restart_continuation","port_web_rollback_restart_continuation_receipt")):
-        from frp_frontend import validate_rollback_restart_request,validate_restart_continuation_receipt
+    superseded=False
+    if any(k in response for k in ("port_web_rollback_restart_continuation","port_web_rollback_restart_continuation_receipt",
+            "port_web_rollback_restart_continuation_superseded")):
+        from frp_frontend import validate_rollback_restart_request,validate_restart_continuation_receipt,_web_ingress_digest
         try:
             continuation=response["port_web_rollback_restart_continuation"]
             if (not retirement_capable or body.get("port_web_rollback_restart_continuation_v1") is not True
@@ -2030,9 +2031,34 @@ def report_agent_lifecycle_on_server(
                 echoed=validate_restart_continuation_receipt(response["port_web_rollback_restart_continuation_receipt"],lease)
                 if port_rollback_restart_continuation_receipt is None or echoed!=port_rollback_restart_continuation_receipt:
                     raise ValueError("restart continuation receipt changed")
+            marker=response.get("port_web_rollback_restart_continuation_superseded")
+            if marker is not None:
+                if (not isinstance(marker,dict) or set(marker)!={"kind","receipt_digest"}
+                        or "port_web_rollback_restart_continuation_receipt" in response):
+                    raise ValueError("ambiguous restart continuation supersession")
+                if marker["kind"]=="CHILD":
+                    sent=port_rollback_restart_child
+                    if (sent is None or port_rollback_restart_continuation_receipt is not None
+                            or lease.get("sequence")!=1 or lease.get("previous_digest") is not None
+                            or req["digest"]!=sent["request_digest"]
+                            or lease.get("grant_digest")!=sent["observation"]["grant_digest"]):
+                        raise ValueError("restart continuation child predecessor changed")
+                elif marker["kind"]=="CONTINUATION":
+                    sent=port_rollback_restart_continuation_receipt
+                    if (sent is None or port_rollback_restart_child is not None
+                            or lease.get("previous_digest")!=sent["lease_digest"]
+                            or lease.get("grant_digest")!=sent["observation"]["grant_digest"]):
+                        raise ValueError("restart continuation lease predecessor changed")
+                else:
+                    raise ValueError("unknown restart continuation supersession")
+                if marker["receipt_digest"]!=_web_ingress_digest(sent):
+                    raise ValueError("restart continuation predecessor receipt changed")
+                superseded=True
         except (ValueError,TypeError,KeyError) as exc:
             raise MgmtSyncError("Unexpected Port restart continuation") from exc
-    if port_rollback_restart_continuation_receipt is not None and response.get("port_web_rollback_restart_continuation_receipt")!=port_rollback_restart_continuation_receipt:
+    if port_rollback_restart_child is not None and not superseded and response.get("port_web_rollback_restart_child")!=port_rollback_restart_child:
+        raise MgmtSyncError("Port restart child receipt not confirmed")
+    if port_rollback_restart_continuation_receipt is not None and not superseded and response.get("port_web_rollback_restart_continuation_receipt")!=port_rollback_restart_continuation_receipt:
         raise MgmtSyncError("Port restart continuation receipt not confirmed")
     if "port_web_release_receipts" in response:
         receipts=response["port_web_release_receipts"]

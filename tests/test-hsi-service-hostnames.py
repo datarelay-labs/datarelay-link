@@ -2971,6 +2971,48 @@ class HsiServiceHostnames(unittest.TestCase):
                 self.assertEqual(result["history_digest"],history["digest"])
                 native.apply_staged_rollback_publication_successor.assert_called_once()
 
+    def test_automatic_restart_continuation_dispatch_only_selected_current_child(self):
+        import importlib.util
+        import time
+        import threading
+        from types import SimpleNamespace
+        f=frp_frontend
+        spec=importlib.util.spec_from_file_location("restart_auto_access",ROOT/"server/frp-access-plugin.py")
+        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        native=object.__new__(module.SharedRelayFrontendOwner)
+        native.supervisor=SimpleNamespace(_lock=threading.RLock(),_plane=self.plane,_qualification_http_port=80)
+        native.generation=SimpleNamespace(base=Path("/"))
+        native._web_stage=None
+        epoch=self.plane.conn.execute("SELECT epoch FROM server_epoch WHERE id=1").fetchone()[0]
+        now=int(time.time())
+        grant="a"*64;lease_digest="b"*64;stage="c"*64;prep="d"*64
+        hold={"request":{"intent":{"digest":stage}}}
+        prepared={"state":"SQL_COMMITTED_COLD","digest":prep}
+        value={"request":{"server_epoch":epoch},"registration":{"grant":{"digest":grant},
+            "continuation":{"lease":{"digest":lease_digest,"issued_at":now-60,"expires_at":now+30},
+                "receipt":{"observation":{"observed_at":now}}}}}
+        invoke=module.SharedRelayFrontendOwner.reconcile_port_rollback_readiness
+        native.reconcile_port_rollback_readiness=mock.Mock(return_value={"lease":{"digest":"e"*64}})
+        with mock.patch.object(f,"_port_rollback_holds",return_value={"target":hold}), \
+             mock.patch.object(f,"_rollback_publication_preparation",return_value=prepared), \
+             mock.patch.object(f,"_rollback_publication_recovery",return_value=None), \
+             mock.patch.object(f,"_interrupted_rollback_withdrawal",return_value=None), \
+             mock.patch.object(f,"_rollback_restart_record",return_value=value) as retained, \
+             mock.patch("time.time",return_value=now):
+            self.assertEqual(invoke(native)["state"],"ROLLBACK_RESTART_CONTINUATION_RENEWED")
+            native.reconcile_port_rollback_readiness.assert_called_once_with(stage_digest=stage,
+                publication_recover=prep,publication_epoch=epoch,continue_restart=grant,previous_restart_lease=lease_digest)
+            native.reconcile_port_rollback_readiness.reset_mock()
+            for altered in (None,{**value,"request":{"server_epoch":"old"}},
+                    {**value,"registration":{"grant":{"digest":grant}}},
+                    {**value,"registration":{"grant":{"digest":grant},"continuation":{
+                        **value["registration"]["continuation"],"receipt":None}}},
+                    {**value,"registration":{"grant":{"digest":grant},"continuation":{
+                        **value["registration"]["continuation"],"revocation":{}}}}):
+                retained.return_value=altered
+                self.assertEqual(invoke(native)["state"],"ROLLBACK_PUBLICATION_SQL_COMMITTED_COLD")
+            native.reconcile_port_rollback_readiness.assert_not_called()
+
     def test_rollback_empty_lane_reaper_keeps_unrelated_scheduler(self):
         """Execute actual supervisor selection/teardown seam with native observations mocked."""
         import importlib.util
@@ -4107,6 +4149,12 @@ class HsiServiceHostnames(unittest.TestCase):
                                                     self.assertEqual(delivered["port_web_rollback_restart_continuation"],
                                                         {"request":req,"lease":first_lease})
                                                     self.assertNotIn("port_web_rollback_restart_grant",delivered)
+                                                    raced=sync.server_report_agent_lifecycle(self.plane,auth,{**continuation_caps,
+                                                        "port_web_rollback_restart_child":child})
+                                                    self.assertEqual(raced["port_web_rollback_restart_continuation_superseded"],
+                                                        {"kind":"CHILD","receipt_digest":f._web_ingress_digest(child)})
+                                                    self.assertNotIn("port_web_rollback_restart_child",raced)
+                                                    self.assertIsNone(f._rollback_restart_record(self.plane,sid,hold,prepared)["registration"]["continuation"]["receipt"])
                                                     self.assertFalse(restart_gate(new_content))
                                                     with self.assertRaisesRegex(ValueError,"local live child changed"):
                                                         f.retain_agent_restart_continuation(ap,req,first_lease,
@@ -4152,6 +4200,18 @@ class HsiServiceHostnames(unittest.TestCase):
                                                         second_lease=second["lease"]
                                                         self.assertEqual(second_lease["sequence"],2)
                                                         self.assertEqual(second_lease["previous_digest"],first_lease["digest"])
+                                                        self.assertEqual(second["previous"],{"lease":first_lease,"receipt":continued_receipt})
+                                                        raced=sync.server_report_agent_lifecycle(self.plane,auth,{**continuation_caps,
+                                                            "port_web_rollback_restart_continuation_receipt":continued_receipt})
+                                                        self.assertEqual(raced["port_web_rollback_restart_continuation_superseded"],
+                                                            {"kind":"CONTINUATION","receipt_digest":f._web_ingress_digest(continued_receipt)})
+                                                        self.assertEqual(raced["port_web_rollback_restart_continuation"]["lease"],second_lease)
+                                                        self.assertNotIn("port_web_rollback_restart_continuation_receipt",raced)
+                                                        self.assertIsNone(f._rollback_restart_record(self.plane,sid,hold,prepared)["registration"]["continuation"]["receipt"])
+                                                        with self.assertRaises(sync.MgmtSyncError):
+                                                            sync.server_report_agent_lifecycle(self.plane,auth,{**continuation_caps,
+                                                                "port_web_rollback_restart_continuation_receipt":{**continued_receipt,
+                                                                    "observation":{**continued_obs,"run_id":"foreign"}}})
                                                         self.assertGreater(second_lease["expires_at"],req["expires_at"])
                                                         self.assertEqual(owner.observe_committed_restart(sid,prepared["digest"],epoch,
                                                             new_grant["digest"],retain_child=True,previous_lease=first_lease["digest"]),second)
@@ -4177,6 +4237,35 @@ class HsiServiceHostnames(unittest.TestCase):
                                                             with mock.patch.object(f,"observe_port_rollback_candidate_absence",return_value=premature):
                                                                 owner.select_committed_cold_restart(sid,prepared["digest"],epoch,
                                                                     retire_request=req["digest"])
+                                                        selected_value=f._rollback_restart_record(self.plane,sid,hold,prepared)
+                                                        self.assertEqual(f.restart_continuation_reconcile_selection(selected_value,epoch),
+                                                            {"grant_digest":new_grant["digest"],"previous_lease":second_lease["digest"]})
+                                                        self.assertIsNone(f.restart_continuation_reconcile_selection(selected_value,ri["server_epoch"]))
+                                                        self.assertIsNone(f.restart_continuation_reconcile_selection(selected_value,epoch,
+                                                            now=second_lease["expires_at"]))
+                                                        third=owner.observe_committed_restart(sid,prepared["digest"],epoch,
+                                                            new_grant["digest"],retain_child=True,previous_lease=second_lease["digest"])
+                                                        third_lease=third["lease"]
+                                                        self.assertEqual(third_lease["sequence"],3)
+                                                        self.assertIsNone(f.restart_continuation_reconcile_selection(
+                                                            f._rollback_restart_record(self.plane,sid,hold,prepared),epoch))
+                                                        f.retain_agent_restart_continuation(ap,req,third_lease,continued_obs,
+                                                            root=str(agent_root),observed_epoch=epoch)
+                                                        with self.assertRaisesRegex(ValueError,"selected lease changed"):
+                                                            owner.revoke_committed_restart_continuation(sid,prepared["digest"],epoch,second_lease["digest"])
+                                                        revoked=owner.revoke_committed_restart_continuation(sid,prepared["digest"],epoch,third_lease["digest"])
+                                                        self.assertEqual(revoked["state"],"RESTART_CONTINUATION_REVOKED")
+                                                        self.assertEqual(owner.revoke_committed_restart_continuation(
+                                                            sid,prepared["digest"],epoch,third_lease["digest"]),revoked)
+                                                        self.assertIsNone(f.restart_continuation_reconcile_selection(
+                                                            f._rollback_restart_record(self.plane,sid,hold,prepared),epoch))
+                                                        with self.assertRaisesRegex(ValueError,"revoked"):
+                                                            owner.observe_committed_restart(sid,prepared["digest"],epoch,
+                                                                new_grant["digest"],retain_child=True,previous_lease=second_lease["digest"])
+                                                        self.assertNotIn("port_web_rollback_restart_continuation",
+                                                            sync.server_report_agent_lifecycle(self.plane,auth,continuation_caps))
+                                                        self.assertFalse(observe_restart_fixture())
+                                                        self.assertFalse(restart_gate(new_content))
                                                     self.assertTrue(f.port_rollback_candidate_fenced(self.plane,ri["candidate_proxy_name"]))
                                             close=f._main_frps_registration_event("CloseProxy",new_content,"restart-close")
                                             journal.seek(0,2);journal.write((json.dumps(close)+"\n").encode());journal.flush()
@@ -4200,7 +4289,7 @@ class HsiServiceHostnames(unittest.TestCase):
                                             self.assertEqual(config.read_bytes(),untouched_config)
                                             self.assertEqual(state_path.read_bytes(),untouched_state)
                                             self.assertTrue(all(l["state"]=="WITHDRAWN" for l in f.agent_rollback_launches(ap.conn).values()))
-                                        with mock.patch("time.time",return_value=second_lease["expires_at"]):
+                                        with mock.patch("time.time",return_value=third_lease["expires_at"]):
                                             self.assertNotIn("port_web_rollback_restart_continuation",
                                                 sync.server_report_agent_lifecycle(self.plane,auth,continuation_caps))
                                             self.assertNotIn("port_web_rollback_restart",sync.server_report_agent_lifecycle(self.plane,auth,restart_caps))
@@ -4219,7 +4308,7 @@ class HsiServiceHostnames(unittest.TestCase):
                                                     owner.select_committed_cold_restart(sid,prepared["digest"],epoch,
                                                         retire_request=req["digest"])
                                             self.assertEqual(f._rollback_restart_record(self.plane,sid,hold,prepared),old_server)
-                                            retired_absence={**new_absence,"observed_at":second_lease["expires_at"],
+                                            retired_absence={**new_absence,"observed_at":third_lease["expires_at"],
                                                 "journal_identity":f._main_frps_journal_identity(journal)}
                                             retired_absence["digest"]=f._web_ingress_digest({k:v for k,v in retired_absence.items() if k!="digest"})
                                             with mock.patch.object(f,"_port_cold_frontend_identity",return_value=new_cold), \
