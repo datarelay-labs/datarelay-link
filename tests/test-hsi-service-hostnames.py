@@ -3200,6 +3200,17 @@ class HsiServiceHostnames(unittest.TestCase):
                         owner.run(sid,ri["digest"])
             held=f._port_rollback_holds(self.plane)[sid]
             self.assertEqual(held["state"],"PREPARED")
+            from drlink_control_cli import dispatch
+            revision=self.plane.current_revision()
+            registry_snapshot=registry.read_bytes()
+            with contextlib.redirect_stdout(io.StringIO()) as status_output:
+                self.assertEqual(dispatch(["show","managed-host",OWNER_A,"remote-services","migration",
+                                          "portal","rollback-status"],plane=self.plane),0)
+            status=json.loads(status_output.getvalue())
+            self.assertEqual(status["state"],"PREPARED")
+            self.assertEqual(status["candidate_port"],port)
+            self.assertFalse(status["serving_verified"])
+            self.assertEqual((self.plane.current_revision(),registry.read_bytes()),(revision,registry_snapshot))
             self.assertEqual(f.plan_pending_web_ingress(self.plane),before_plan)
             self.assertEqual(f.read_port_rollback_holds(self.tmp),{sid:held})
             self.assertIn(port,real.protected_ports())
@@ -4990,6 +5001,34 @@ class HsiServiceHostnames(unittest.TestCase):
                         self.assertEqual(rollback["activation"],"NOT_ACTIVE")
                         self.assertFalse(rollback["agent_execution_retained"])
                         self.assertEqual(f.review_port_web_rollback(self.plane,OWNER_A,"portal"),rollback)
+                        def operator_rollback(verb,*extra,error=None):
+                            command=["show","managed-host",OWNER_A,"remote-services","migration","portal",verb,*extra]
+                            self.assertEqual(grammar.match(command,"server")["action"],"control_plane")
+                            reader=ControlPlane(self.tmp,read_only=True)
+                            try:
+                                with contextlib.redirect_stdout(io.StringIO()) as output, \
+                                        contextlib.redirect_stderr(io.StringIO()) as err:
+                                    rc=dispatch(command,plane=reader)
+                                self.assertFalse(reader.conn.in_transaction)
+                                if error is not None:
+                                    self.assertNotEqual(rc,0)
+                                    self.assertIn(error,output.getvalue()+err.getvalue())
+                                    return None
+                                self.assertEqual(rc,0,err.getvalue())
+                                return json.loads(output.getvalue())
+                            finally:
+                                reader.close()
+                        safe=operator_rollback("rollback-review")
+                        self.assertEqual(safe["digest"],rollback["digest"])
+                        self.assertEqual(safe["candidate_port"],publication["public_port"])
+                        self.assertEqual(safe["activation"],"NOT_ACTIVE")
+                        self.assertNotIn("enrollment_binding",safe)
+                        self.assertNotIn("candidate_proxy_name",safe)
+                        self.assertEqual(operator_rollback("rollback-status"),{"state":"REVIEW_REQUIRED",
+                            "source_phase":"LEGACY_FENCED","publication_id":sid,"candidate_port":None,
+                            "current_publication_mode":"port","current_publication_enabled":True,
+                            "serving_verified":False})
+                        operator_rollback("rollback-review","65536",error="Usage: migration")
                         with self.assertRaisesRegex(ValueError,"retains its original"):
                             f.review_port_web_rollback(self.plane,OWNER_A,"portal",
                                 candidate_port=publication["public_port"]+1)
@@ -5730,6 +5769,13 @@ class HsiServiceHostnames(unittest.TestCase):
                                     self.assertEqual(review_rollback["activation"],"NOT_ACTIVE")
                                     self.assertEqual(review_rollback["history"]["release_digest"],released["digest"])
                                     self.assertTrue(review_rollback["agent_execution_retained"])
+                                    operator_rollback("rollback-review",error="explicit candidate Port")
+                                    operator_rollback("rollback-review",str(intent["port"]),
+                                                      error="already reserved or protected")
+                                    proposed=operator_rollback("rollback-review",str(intent["port"]+1))
+                                    self.assertEqual(proposed["digest"],review_rollback["digest"])
+                                    self.assertEqual(proposed["allocation"],"NEW_RESERVATION_REQUIRED")
+                                    self.assertEqual(operator_rollback("rollback-status")["source_phase"],"RELEASED")
                                     self.assertEqual(f.review_port_web_rollback(self.plane,OWNER_A,"portal",
                                         candidate_port=intent["port"]+1),review_rollback)
                                     self.assertEqual(self.plane.current_revision(),before_review_revision)

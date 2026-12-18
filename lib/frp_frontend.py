@@ -3571,6 +3571,61 @@ def review_port_web_rollback(plane,owner_id,name,*,candidate_port=None):
             plane._rollback_open_transaction()
 
 
+def port_web_rollback_operator_review(plane,owner_id,name,*,candidate_port=None):
+    """Redacted operator planning receipt, never a rollback command."""
+    review=review_port_web_rollback(plane,owner_id,name,candidate_port=candidate_port)
+    return {key:review[key] for key in (
+        "state","activation","phase","publication_id","name","generation",
+        "original_port","candidate_port","allocation","blockers","digest")}
+
+
+def port_web_rollback_operator_status(plane,owner_id,name):
+    """Publish only durable rollback milestones, not an active service claim."""
+    if plane.conn.in_transaction:
+        raise ValueError("Port rollback status requires independent snapshot")
+    plane.conn.execute("BEGIN")
+    try:
+        row=_port_rollback_source_row(plane,owner_id,name)
+        if row is None:
+            raise ValueError("exact current Port rollback publication unavailable")
+        sid=row["id"]
+        record=_port_rollback_record(plane,sid)
+        if record is None:
+            migration=_port_web_cutover(plane,sid)
+            finalization=_port_finalization_records(plane).get(sid)
+            phase=(finalization["state"] if finalization is not None else
+                   migration["state"] if migration is not None else None)
+            if phase is None:
+                raise ValueError("Port rollback history unavailable")
+            milestone="REVIEW_REQUIRED" if phase in ("RELEASED","LEGACY_FENCED") else "SOURCE_NOT_SETTLED"
+            candidate=None
+        else:
+            intent=record["intent"]
+            if intent["owner_id"]!=owner_id or intent["name"]!=row["name"]:
+                raise ValueError("Port rollback status owner changed")
+            phase=intent["phase"]
+            candidate=intent["candidate_port"]
+            milestone="AGENT_OBSERVED" if record["ack"] is not None else "REQUESTED"
+            hold=_port_rollback_holds(plane).get(sid)
+            if hold is not None:
+                milestone=hold["state"]
+                if milestone=="RESERVED":
+                    generation=_port_rollback_generation(plane,sid,hold)
+                    if generation is not None:
+                        milestone=("DETACHED_CHILD_RECORDED" if "child" in generation else
+                                   "DETACHED_REGISTRATION_GRANTED" if "grant" in generation else
+                                   "GENERATION_ACKNOWLEDGED" if generation["ack"] is not None else
+                                   "GENERATION_STAGED")
+                    prepared=_rollback_publication_preparation(plane,sid,hold)
+                    if prepared is not None:
+                        milestone=prepared["state"]
+        return {"state":milestone,"source_phase":phase,"publication_id":sid,
+            "candidate_port":candidate,"current_publication_mode":row["publication_mode"],
+            "current_publication_enabled":bool(row["enabled"]),"serving_verified":False}
+    finally:
+        plane._rollback_open_transaction()
+
+
 def _port_rollback_source_row(plane,owner_id,name):
     row=plane.conn.execute("SELECT p.*,m.destination_name,m.destination_client_id,"
         "m.service_object_id,m.pool_class,m.pending_allocation,m.delete_pending,"

@@ -920,6 +920,25 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                 "Find a HOST ID: show managed-hosts\n"
                 "Inspect services: show managed-host <HOST> remote-services"
             )
+        if len(rest)>=6 and rest[2:4]==["remote-services","migration"] and rest[5] in ("rollback-review","rollback-status"):
+            import json,re
+            from frp_frontend import port_web_rollback_operator_review,port_web_rollback_operator_status
+            owner=plane.require_client(rest[1])["id"]
+            if (rest[5]=="rollback-review" and (len(rest)==6 or
+                    len(rest)==7 and re.fullmatch(r"[0-9]{1,5}",rest[6]) and 1<=int(rest[6])<=65535)):
+                operation=port_web_rollback_operator_review
+                kwargs={"candidate_port":int(rest[6]) if len(rest)==7 else None}
+            elif rest[5]=="rollback-status" and len(rest)==6:
+                operation=port_web_rollback_operator_status
+                kwargs={}
+            else:
+                raise ControlPlaneError("Usage: migration <NAME> rollback-review [PORT] | rollback-status")
+            try:
+                result=operation(plane,owner,rest[4],**kwargs)
+            except (ValueError,OSError) as exc:
+                raise ControlPlaneError(str(exc)) from exc
+            sys.stdout.write(json.dumps(result,indent=2)+"\n")
+            return 0
         if len(rest) in (5,6) and rest[2:4]==["remote-services","migration"]:
             import json
             from frp_frontend import review_port_web_migration,_port_web_migrations,review_port_web_cutover,port_web_cutover_status

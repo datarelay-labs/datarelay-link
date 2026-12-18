@@ -3565,6 +3565,8 @@
       "show managed-host <HOST> remote-services migration <NAME> prepared",
       "show managed-host <HOST> remote-services migration <NAME> cutover-review",
       "show managed-host <HOST> remote-services migration <NAME> cutover-status",
+      "show managed-host <HOST> remote-services migration <NAME> rollback-review [PORT]",
+      "show managed-host <HOST> remote-services migration <NAME> rollback-status",
       "show managed-host <HOST> agent",
       "show managed-host <HOST> addresses"
     ],
