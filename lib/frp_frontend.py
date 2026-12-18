@@ -654,6 +654,101 @@ def review_port_web_migration(plane,owner_id,name,*,hostname="auto"):
         raise ControlPlaneError("Migration review failed: "+str(exc)) from exc
 
 
+_PORT_MIGRATION_PAGE_SIZE=12
+_PORT_MIGRATION_REVIEW_BLOCKERS={
+    "pending managed request conflicts with migration":"MANAGED_REQUEST_PENDING",
+    "existing Port service conflicts with infrastructure or Fixed TCP pool":"PORT_TOPOLOGY_CONFLICT",
+    "exact existing port reservation unavailable":"PORT_RESERVATION_UNVERIFIED",
+    "exact existing registry ownership unavailable":"REGISTRY_OWNERSHIP_UNVERIFIED",
+    "existing registry endpoint differs from publication":"REGISTRY_ENDPOINT_CHANGED",
+    "explicit HTTP/HTTPS object and unchanged effective target required":"WEB_SERVICE_OR_TARGET_REVIEW_REQUIRED",
+}
+
+
+def review_managed_port_web_candidates(plane,owner_id,*,after=None):
+    """One bounded owner page of independent Port-to-FQDN previews."""
+    from frp_control_locks import ExclusiveFileLock,registry_lock_path,acquire_lifecycle_lock
+    from frp_server_config import load_config
+    from drlink_control_db import ControlPlaneError
+    from drlink_mgmt_sync import _require_managed_host
+    if plane.conn.in_transaction:
+        raise ValueError("migration candidate review requires an independent snapshot")
+    if after is not None and (not isinstance(after,str) or not after.strip() or len(after)>256):
+        raise ValueError("invalid migration candidate page cursor")
+    root=Path(plane.root or "/").resolve()
+    path=root/"etc/drlink/config.json"
+    cfg=load_config(path)
+    registry=_port_web_migration_registry(plane,cfg)
+    with acquire_lifecycle_lock(root),ExclusiveFileLock(registry_lock_path(root,registry)):
+        state=_read_port_web_migration_registry(registry)
+        if load_config(path)!=cfg:
+            raise ValueError("migration candidate configuration changed")
+        plane.conn.execute("BEGIN")
+        try:
+            _require_managed_host(plane,owner_id)
+            revision=plane.current_revision()
+            retained=_port_web_migrations(plane)
+            page=plane.conn.execute(
+                "SELECT p.id,p.name,p.public_port,p.publication_mode,p.enabled,m.runtime_verified,m.status,"
+                "m.pending_allocation,m.delete_pending,m.pool_class,o.application "
+                "FROM published_services p LEFT JOIN remote_service_meta m ON m.service_id=p.id "
+                "LEFT JOIN service_objects o ON o.id=m.service_object_id "
+                "WHERE p.client_id=? AND p.released=0 AND (? IS NULL OR p.name > ? COLLATE NOCASE) "
+                "ORDER BY p.name COLLATE NOCASE,p.id LIMIT ?",
+                (owner_id,after,after,_PORT_MIGRATION_PAGE_SIZE+1)).fetchall()
+            entries=[]
+            pending_gate=[]
+            try:
+                assert_web_relay_quiescent(root)
+            except (ValueError,OSError,ControlPlaneError):
+                pending_gate.append("PRIVATE_RELAY_QUIESCENCE_NOT_PROVEN")
+            if retained:
+                pending_gate.append("ANOTHER_MIGRATION_MUST_BE_RESOLVED")
+            for row in page[:_PORT_MIGRATION_PAGE_SIZE]:
+                sid=row["id"]
+                view={"name":row["name"],"publication_id":sid,"current_mode":row["publication_mode"],
+                      "public_port":row["public_port"]}
+                entries.append(view)
+                if sid in retained:
+                    existing=retained[sid]
+                    view.update(state="PREPARATION_RETAINED",hostname=existing["review"]["candidate"]["hostname"])
+                    continue
+                if row["publication_mode"]!="port":
+                    view.update(state="NOT_A_PORT_PUBLICATION")
+                    continue
+                if (row["public_port"] is None or row["pending_allocation"] or row["delete_pending"]
+                        or row["pool_class"]!="normal"):
+                    view.update(state="BLOCKED",blockers=["PENDING_DELETING_OR_FIXED_TCP"])
+                    continue
+                if row["application"] not in ("http","https"):
+                    view.update(state="BLOCKED",blockers=["EXPLICIT_WEB_SERVICE_REQUIRED"])
+                    continue
+                try:
+                    review=_review_port_web_migration_locked(plane,owner_id,row["name"],
+                        hostname="auto",cfg=cfg,state=state)
+                except (ValueError,ControlPlaneError) as exc:
+                    view.update(state="BLOCKED",
+                        blockers=[_PORT_MIGRATION_REVIEW_BLOCKERS.get(str(exc),"INDIVIDUAL_REVIEW_REQUIRED")])
+                    continue
+                source,candidate=review["source"],review["candidate"]
+                blockers=[b for b in review["blockers"] if b!="REPLACEMENT_RUNTIME_AND_CUTOVER_NOT_QUALIFIED"]
+                if not source["enabled"] or not source["runtime_verified"] or source["status"]!="HEALTHY":
+                    blockers.append("VERIFIED_SERVING_PORT_REQUIRED")
+                if candidate["application"]=="https":
+                    blockers.append("NAMED_ORIGIN_TRUST_REQUIRED_AT_PREPARE")
+                blockers.extend(pending_gate)
+                view.update(state="BLOCKED" if blockers else "PREPARATION_CANDIDATE",
+                    hostname=candidate["hostname"],application=candidate["application"],blockers=blockers,
+                    review_digest=review["digest"])
+            if load_config(path)!=cfg or _read_port_web_migration_registry(registry)!=state:
+                raise ValueError("migration candidate review authority changed")
+            return {"state":"REVIEW_ONLY","activation":"NOT_ACTIVE","source_revision":revision,
+                "next_after":entries[-1]["name"] if len(page)>_PORT_MIGRATION_PAGE_SIZE else None,
+                "services":entries}
+        finally:
+            plane._rollback_open_transaction()
+
+
 def assert_port_web_migration_review_current(plane,review):
     """A read-only stale-review detector for a future verified cutover writer."""
     if not isinstance(review,dict) or review.get("state")!="REVIEW_ONLY":

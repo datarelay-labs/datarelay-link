@@ -227,6 +227,75 @@ class HsiServiceHostnames(unittest.TestCase):
         self.assertEqual(result["state"],"PENDING_INGRESS")
         self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM port_reservations").fetchone()[0],1)
 
+    def test_managed_migration_candidate_page_leads_to_existing_exact_prepare(self):
+        import drlink_mgmt_sync as mgmt
+        import frp_ctl_grammar as grammar
+        from drlink_control_cli import dispatch
+        f=frp_frontend
+        root=Path(self.tmp)
+        registry=root/"var/lib/drlink/runtime/client-inventory.json"
+        registry.parent.mkdir(parents=True,exist_ok=True)
+        (root/"etc/drlink/config.json").write_text(json.dumps({
+            "role":"server","public_ip":"control.example.com","publication_domain":"web.example.com",
+            "deployment_mode":"single443","frp_control_public_port":443,"web_relay_port_start":18000,
+            "web_relay_port_end":18009,"web_relay_public_ingress":True,"registry_file":str(registry)}))
+        for service,port,app in (("batch-web",8080,"http"),("batch-archive",8081,"http"),
+                                  ("batch-legacy",2222,None)):
+            v24.set_service_object(self.plane,service,type="tcp",port=port,application=app,oneshot=True)
+        auth=mgmt.MgmtAuthContext(OWNER_A,{},"fixture",1)
+        for name,service in (("portal","batch-web"),("legacy","batch-legacy")):
+            mgmt.server_upsert_remote_service(self.plane,auth,{"name":name,"destination":"this-host",
+                "service":service,"enabled":True,"runtime_verified":True})
+        self.plane.reserve_pending_web_publication(OWNER_A,"archive",destination="this-host",
+            service="batch-archive",enabled=True)
+        self.plane.reserve_pending_web_publication(OWNER_B,"not-your-service",destination="this-host",
+            service="batch-archive",enabled=True)
+        portal=dict(self.plane.conn.execute("SELECT * FROM published_services WHERE name='portal'").fetchone())
+        self.plane.conn.execute("UPDATE remote_service_meta SET status='HEALTHY',runtime_verified=1 WHERE service_id=?",
+                                (portal["id"],))
+        self.plane.commit_if_autonomous()
+        registry.write_text(json.dumps({"schema_version":2,"clients":{OWNER_A:{"services":{"rs-portal":{
+            "name":"portal","protocol":"tcp","local_ip":portal["target_host"],"local_port":8080,
+            "remote_port":portal["public_port"],"enabled":True,"v24_remote_service":True,
+            "pool_class":"normal"}}},OWNER_B:{"services":{}}}}))
+        original=(self.plane.current_revision(),registry.read_bytes())
+        command=["show","managed-host",OWNER_A,"remote-services","migration-candidates"]
+        self.assertEqual(grammar.match(command,"server")["action"],"control_plane")
+        self.assertNotEqual(grammar.match(command,"agent")["status"],"ok")
+        def inspect(*suffix):
+            reader=ControlPlane(self.tmp,read_only=True)
+            try:
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(dispatch(command+list(suffix),plane=reader),0)
+                self.assertFalse(reader.conn.in_transaction)
+                return json.loads(output.getvalue())
+            finally:
+                reader.close()
+        with mock.patch.object(f,"_PORT_MIGRATION_PAGE_SIZE",2):
+            first=inspect()
+            self.assertEqual(first["state"],"REVIEW_ONLY")
+            self.assertEqual([(r["name"],r["state"]) for r in first["services"]],
+                             [("archive","NOT_A_PORT_PUBLICATION"),("legacy","BLOCKED")])
+            self.assertEqual(first["services"][1]["blockers"],["EXPLICIT_WEB_SERVICE_REQUIRED"])
+            self.assertEqual(first["next_after"],"legacy")
+            second=inspect("after",first["next_after"])
+            self.assertIsNone(second["next_after"])
+            self.assertEqual(second["source_revision"],first["source_revision"])
+            [candidate]=second["services"]
+            self.assertEqual(candidate["name"],"portal")
+            self.assertEqual(candidate["state"],"PREPARATION_CANDIDATE")
+            self.assertEqual(candidate["hostname"],"portal.web.example.com")
+        self.assertEqual((self.plane.current_revision(),registry.read_bytes()),original)
+        exact=f.review_port_web_migration(self.plane,OWNER_A,"portal")
+        self.assertEqual(candidate["review_digest"],exact["digest"])
+        with mock.patch("sys.stdin",io.StringIO("y\n")),contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(dispatch(["set","managed-host",OWNER_A,"remote-service","portal","migration",
+                "prepare","migration-review",candidate["review_digest"]],plane=self.plane),0)
+        self.assertEqual(inspect("after","legacy")["services"][0]["state"],"PREPARATION_RETAINED")
+        self.assertEqual(dict(self.plane.conn.execute("SELECT * FROM published_services WHERE id=?",
+                                                    (portal["id"],)).fetchone()),portal)
+        self.assertEqual(registry.read_bytes(),original[1])
+
     def test_port_fqdn_migration_review_preserves_exact_endpoint(self):
         import drlink_mgmt_sync as mgmt
         import drlink_runtime_policy as policy

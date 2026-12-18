@@ -920,6 +920,18 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                 "Find a HOST ID: show managed-hosts\n"
                 "Inspect services: show managed-host <HOST> remote-services"
             )
+        if rest[2:4]==["remote-services","migration-candidates"]:
+            import json
+            from frp_frontend import review_managed_port_web_candidates
+            if len(rest)!=4 and (len(rest)!=6 or rest[4]!="after"):
+                raise ControlPlaneError("Usage: show managed-host <HOST> remote-services migration-candidates [after NAME]")
+            owner=plane.require_client(rest[1])["id"]
+            try:
+                result=review_managed_port_web_candidates(plane,owner,after=rest[5] if len(rest)==6 else None)
+            except (ValueError,OSError) as exc:
+                raise ControlPlaneError(str(exc)) from exc
+            sys.stdout.write(json.dumps(result,indent=2)+"\n")
+            return 0
         if len(rest)>=6 and rest[2:4]==["remote-services","migration"] and rest[5] in ("rollback-review","rollback-status"):
             import json,re
             from frp_frontend import port_web_rollback_operator_review,port_web_rollback_operator_status

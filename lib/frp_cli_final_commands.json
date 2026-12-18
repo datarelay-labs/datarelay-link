@@ -3561,6 +3561,7 @@
     "examples": [
       "show managed-host <HOST>",
       "show managed-host <HOST> remote-services",
+      "show managed-host <HOST> remote-services migration-candidates [after NAME]",
       "show managed-host <HOST> remote-services migration <NAME> [FQDN|auto]",
       "show managed-host <HOST> remote-services migration <NAME> prepared",
       "show managed-host <HOST> remote-services migration <NAME> cutover-review",
