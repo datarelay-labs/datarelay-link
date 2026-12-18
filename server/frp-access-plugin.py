@@ -4954,7 +4954,7 @@ class SharedRelayFrontendOwner:
             recover_digest=None,recover_epoch=None,publication_grant=None,publication_commit=None,
             publication_recover=None,publication_epoch=None,select_restart=False,restart_registration=None,
             observe_restart=None,retire_restart=None,continue_restart=None,previous_restart_lease=None,
-            revoke_restart=None,serve_restart=None,withdraw_restart_serving=None):
+            revoke_restart=None,serve_restart=None,withdraw_restart_serving=None,automatic_withdrawal=False):
         """Selected native owner; reserve/abort only on exact internal dispatch.
 
         Ordinary reconciliation never reserves from a review or observation.
@@ -5081,7 +5081,7 @@ class SharedRelayFrontendOwner:
                         result=self.reconcile_port_rollback_readiness(
                             stage_digest=selected["request"]["intent"]["digest"],
                             publication_recover=prepared["digest"],publication_epoch=epoch[0],
-                            withdraw_restart_serving=withdrawal)
+                            withdraw_restart_serving=withdrawal,automatic_withdrawal=True)
                         if isinstance(result,dict) and result.get("state")=="RESTART_SERVING_WITHDRAWN":
                             return result
                         return {"state":"ROLLBACK_RESTART_SERVING_WITHDRAWAL_DEFERRED","activation":"NOT_ACTIVE"}
@@ -5236,7 +5236,7 @@ class SharedRelayFrontendOwner:
                                 publication_recover,publication_epoch,serve_restart)
                         if withdraw_restart_serving is not None:
                             return owner.withdraw_committed_restart_serving(record["intent"]["publication_id"],
-                                publication_recover,publication_epoch,withdraw_restart_serving)
+                                publication_recover,publication_epoch,withdraw_restart_serving,automatic=automatic_withdrawal)
                         if revoke_restart is not None:
                             return owner.revoke_committed_restart_continuation(record["intent"]["publication_id"],
                                 publication_recover,publication_epoch,revoke_restart)

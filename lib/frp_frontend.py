@@ -1633,7 +1633,7 @@ def _port_finalization_records(plane):
 
 
 # Installed payload capability for the existing verified-update/restore gates.
-PORT_TRANSITION_RESTORE_FLOOR = 24
+PORT_TRANSITION_RESTORE_FLOOR = 25
 
 
 def has_port_transition_state(conn):
@@ -5499,8 +5499,11 @@ def _validate_restart_serving(value,request,registration):
         raise ValueError("restart serving selection correlation changed")
     if "withdrawal" in value:
         withdrawal=value["withdrawal"]
-        if (not isinstance(withdrawal,dict) or set(withdrawal)!={"version","state","selection_digest","epoch","observed_at","digest"}
-                or type(withdrawal["version"]) is not int or withdrawal["version"]!=1
+        fields={"version","state","selection_digest","epoch","observed_at","digest"}
+        version=withdrawal.get("version") if isinstance(withdrawal,dict) else None
+        if (type(version) is not int or version not in (1,2)
+                or set(withdrawal)!=(fields if version==1 else fields|{"cause"})
+                or version==2 and withdrawal["cause"] not in ("operator_disable","operator_revoke","safety_suspend")
                 or withdrawal["state"]!="RESTART_SERVING_WITHDRAWN" or withdrawal["selection_digest"]!=value["digest"]
                 or not isinstance(withdrawal["epoch"],str) or not withdrawal["epoch"]
                 or type(withdrawal["observed_at"]) is not int or withdrawal["observed_at"]<value["selected_at"]
@@ -5851,7 +5854,7 @@ def _write_restart_serving_selection(plane,hold,prepared,value,correlation,publi
         "activation":"SELECTED_REQUIRES_LIVE_ADMISSION","selection":selection}
 
 
-def _write_restart_serving_withdrawal(plane,hold,prepared,value,epoch):
+def _write_restart_serving_withdrawal(plane,hold,prepared,value,epoch,*,cause):
     """Restrictive atomic withdrawal; old selection and lease remain history."""
     import time
     sid=value["request"]["publication_id"];registration=value["registration"]
@@ -5859,12 +5862,14 @@ def _write_restart_serving_withdrawal(plane,hold,prepared,value,epoch):
     _assert_committed_cold_publication_sqlite(plane,hold,prepared,epoch,allow_serving=True)
     if _rollback_restart_record(plane,sid,hold,prepared)!=value or "withdrawal" in selection:
         raise ValueError("restart serving withdrawal changed")
+    if cause=="safety_suspend" and restart_serving_withdrawal_selection(value,epoch)!=selection["digest"]:
+        raise ValueError("restart serving safety suspension no longer required")
     if plane.conn.execute("UPDATE published_services SET enabled=0 WHERE id=? AND client_id=? AND row_version=? "
             "AND enabled=1 AND released=0 AND publication_mode='port' AND public_port=?",
             (sid,value["request"]["owner_id"],value["request"]["generation"],hold["claim"]["public_port"])).rowcount!=1:
         raise ValueError("restart serving withdrawal publication CAS changed")
     now=int(time.time())
-    withdrawal={"version":1,"state":"RESTART_SERVING_WITHDRAWN","selection_digest":selection["digest"],
+    withdrawal={"version":2,"state":"RESTART_SERVING_WITHDRAWN","selection_digest":selection["digest"],"cause":cause,
         "epoch":epoch,"observed_at":now}
     withdrawal["digest"]=_web_ingress_digest(withdrawal)
     if "revocation" not in continuation:
@@ -5910,7 +5915,7 @@ def withdraw_selected_restart_serving_for_disable(plane,owner_id,name):
         _assert_committed_cold_publication_sqlite(plane,hold,prepared,epoch[0])
         return {"entity":{"type":"published-service","id":sid,"name":name},
             "state":"RESTART_SERVING_NOT_ACTIVE","activation":"NOT_ACTIVE"}
-    return _write_restart_serving_withdrawal(plane,hold,prepared,value,epoch[0])
+    return _write_restart_serving_withdrawal(plane,hold,prepared,value,epoch[0],cause="operator_disable")
 
 
 def _write_rollback_restart_registration(plane,hold,prepared,review,request_digest,public_key):
@@ -9603,7 +9608,7 @@ class NativePortRollbackReservation:
                 raise ValueError("restart serving committed projection changed")
             return result
 
-    def withdraw_committed_restart_serving(self,sid,preparation_digest,current_epoch,selection_digest):
+    def withdraw_committed_restart_serving(self,sid,preparation_digest,current_epoch,selection_digest,*,automatic=False):
         """Disable desired serving and revoke its child without releasing the Port."""
         from frp_control_locks import acquire_lifecycle_lock
         plane=self.plane
@@ -9624,7 +9629,8 @@ class NativePortRollbackReservation:
             if self.current(hold["request"]) is not True:
                 raise ValueError("restart serving withdrawal owner changed")
             return plane._mutate("withdraw committed Port serving","Disable exact detached publication and retain history",
-                lambda:_write_restart_serving_withdrawal(plane,hold,prepared,value,current_epoch))
+                lambda:_write_restart_serving_withdrawal(plane,hold,prepared,value,current_epoch,
+                    cause="safety_suspend" if automatic else "operator_disable"))
 
     def revoke_committed_restart_continuation(self,sid,preparation_digest,current_epoch,lease_digest):
         """Restrictive exact selected-owner CAS; retain the last lease for drain.
@@ -9655,7 +9661,7 @@ class NativePortRollbackReservation:
                 if self.current(hold["request"]) is not True:
                     raise ValueError("restart serving withdrawal owner changed")
                 plane._mutate("withdraw committed Port serving","Disable exact detached publication and revoke child",
-                    lambda:_write_restart_serving_withdrawal(plane,hold,prepared,value,current_epoch))
+                    lambda:_write_restart_serving_withdrawal(plane,hold,prepared,value,current_epoch,cause="operator_revoke"))
                 return _rollback_restart_record(plane,sid,hold,prepared)["registration"]["continuation"]["revocation"]
             def writer():
                 _assert_committed_cold_publication_sqlite(plane,hold,prepared,current_epoch)

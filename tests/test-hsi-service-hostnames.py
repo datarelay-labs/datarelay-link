@@ -3021,7 +3021,7 @@ class HsiServiceHostnames(unittest.TestCase):
                 native.reconcile_port_rollback_readiness.return_value={"state":"RESTART_SERVING_WITHDRAWN","activation":"NOT_ACTIVE"}
                 self.assertEqual(invoke(native)["state"],"RESTART_SERVING_WITHDRAWN")
                 native.reconcile_port_rollback_readiness.assert_called_once_with(stage_digest=stage,
-                    publication_recover=prep,publication_epoch=epoch,withdraw_restart_serving="f"*64)
+                    publication_recover=prep,publication_epoch=epoch,withdraw_restart_serving="f"*64,automatic_withdrawal=True)
                 native.reconcile_port_rollback_readiness.reset_mock()
 
     def test_rollback_empty_lane_reaper_keeps_unrelated_scheduler(self):
@@ -4326,8 +4326,12 @@ class HsiServiceHostnames(unittest.TestCase):
                                                             owner.revoke_committed_restart_continuation(sid,prepared["digest"],epoch,second_lease["digest"])
                                                         with self.assertRaisesRegex(ControlPlaneError,"Retired legacy Port|reviewed native lifecycle"):
                                                             self.plane.set_published_service_enabled(ri["owner_id"],ri["name"],True)
+                                                        with self.assertRaisesRegex(ControlPlaneError,"safety suspension no longer required"):
+                                                            owner.withdraw_committed_restart_serving(sid,prepared["digest"],epoch,
+                                                                selection["digest"],automatic=True)
                                                         withdrawn=self.plane.set_published_service_enabled(ri["owner_id"],ri["name"],False)
                                                         self.assertEqual(withdrawn["state"],"RESTART_SERVING_WITHDRAWN")
+                                                        self.assertEqual(withdrawn["withdrawal"]["cause"],"operator_disable")
                                                         self.assertEqual(owner.withdraw_committed_restart_serving(
                                                             sid,prepared["digest"],epoch,selection["digest"])["withdrawal"],withdrawn["withdrawal"])
                                                         self.assertEqual(dict(self.plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone()),
