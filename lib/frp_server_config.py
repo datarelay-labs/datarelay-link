@@ -822,7 +822,7 @@ def assert_private_web_relay_config_change(path,cfg):
                                           service_port_range,tcp_relay_port_range)
     from frp_frontend import (read_web_relay_port_inventory,external_ingress_plan,
                               _external_reserved_ports,relay_installed_http_port,
-                              assert_web_relay_quiescent)
+                              assert_web_relay_quiescent,port_transition_quarantine_sources)
     selected=relay_installed_http_port(cfg)
     if relay_installed_http_port(old)!=selected:
         assert_web_relay_quiescent(str(root))
@@ -862,10 +862,15 @@ def assert_private_web_relay_config_change(path,cfg):
     # Include canonical public-port ownership, not just registry projection.
     import sqlite3
     from contextlib import closing
+    from types import SimpleNamespace
     from drlink_control_db import db_path
     db=db_path(str(root))
     if db.exists():
         with closing(sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True,timeout=2)) as conn:
+            conn.row_factory=sqlite3.Row
+            conn.execute("BEGIN")
+            if reserved.intersection(port_transition_quarantine_sources(SimpleNamespace(conn=conn))):
+                raise ConfigError("private relay reservation overlaps retained Port transition quarantine")
             for table in ("port_reservations","published_services"):
                 occupied={r[0] for r in conn.execute(
                     "SELECT public_port FROM "+table+" WHERE released=0 AND public_port IS NOT NULL")}

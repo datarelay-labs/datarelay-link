@@ -10804,11 +10804,22 @@ def review_authenticated_web_relay_scope(plane, auth, plan, *, relay_bindings,
             plane._rollback_open_transaction()
 
 
+def port_transition_quarantine_sources(plane):
+    """Numeric ownership from validated transition history, independent of Registry/SQL rows."""
+    reserved={}
+    for source,ports in (
+            ('PORT_FINALIZATION_QUARANTINE',port_finalization_quarantined_ports(plane)),
+            ('PORT_ROLLBACK_QUARANTINE',port_rollback_quarantined_ports(plane))):
+        for port in ports:
+            reserved.setdefault(port,set()).add(source)
+    return reserved
+
+
 def _web_relay_forbidden_ports(plane, *, registry=None):
     import frp_server_config as server_config
     from frp_infrastructure_ports import infrastructure_ports, service_port_range, tcp_relay_port_range
     cfg=server_config.load_config(Path(plane.root or '/')/'etc/drlink/config.json')
-    forbidden=infrastructure_ports(cfg) | {80,443}
+    forbidden=infrastructure_ports(cfg) | {80,443} | set(port_transition_quarantine_sources(plane))
     for lo,hi in (service_port_range(cfg),tcp_relay_port_range(cfg)):
         forbidden.update(range(lo,hi+1))
     forbidden.update(int(row[0]) for row in plane.conn.execute(
@@ -10875,6 +10886,9 @@ def public_web_port_conflicts(plane,registry,cfg):
         for row in plane.conn.execute(
                 'SELECT public_port FROM '+table+' WHERE released=0 AND public_port IS NOT NULL'):
             add(row[0],source)
+    for port,sources in port_transition_quarantine_sources(plane).items():
+        for source in sources:
+            add(port,source)
     for port in external_ingress_plan(Path(plane.root or '/'),
             frontend_port=int(cfg.get('frp_control_public_port') or 443),
             mcp_authority_reviewed=True,validate_material=False)['backend_ports']:
@@ -12092,7 +12106,7 @@ def web_relay_protected_ports(plane):
         configured=web_relay_port_pool(load_config(path))
     except FileNotFoundError:
         configured=set()
-    return configured|web_relay_leased_ports(plane)|port_finalization_quarantined_ports(plane)|port_rollback_quarantined_ports(plane)
+    return configured|web_relay_leased_ports(plane)|set(port_transition_quarantine_sources(plane))
 
 
 def read_web_relay_port_inventory(root):

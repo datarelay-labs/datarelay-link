@@ -74,9 +74,11 @@ class HsiServiceHostnames(unittest.TestCase):
         self.plane.conn.execute("INSERT INTO port_reservations(public_port,client_id,service_id,service_name,released,created_at)"
             " VALUES(443,?,?,?,0,'now')",(OWNER_A,"fixture","fixture"))
         self.plane.commit_if_autonomous()
-        with mock.patch.object(f,"external_ingress_plan",return_value={"backend_ports":{80,18080}}):
-            expected=[{"port":80,"sources":["EXTERNAL_BACKEND","REGISTRY_RESERVATION"]},
-                      {"port":443,"sources":["REGISTRY_SERVICE","SQL_PORT_RESERVATION"]}]
+        with mock.patch.object(f,"external_ingress_plan",return_value={"backend_ports":{80,18080}}), \
+                mock.patch.object(f,"port_finalization_quarantined_ports",return_value={80}), \
+                mock.patch.object(f,"port_rollback_quarantined_ports",return_value={443,19000}):
+            expected=[{"port":80,"sources":["EXTERNAL_BACKEND","PORT_FINALIZATION_QUARANTINE","REGISTRY_RESERVATION"]},
+                      {"port":443,"sources":["PORT_ROLLBACK_QUARANTINE","REGISTRY_SERVICE","SQL_PORT_RESERVATION"]}]
             self.assertEqual(f.public_web_port_conflicts(self.plane,state,cfg),expected)
             report=f.review_public_web_port_ownership(self.plane,cfg)
             self.assertEqual(report,{"state":"CONFLICT","conflicts":expected,"live_listener_proof":"NOT_TESTED"})
@@ -4672,6 +4674,7 @@ class HsiServiceHostnames(unittest.TestCase):
                         owner.abort(sid,ri["digest"])
                 aborting=f._port_rollback_holds(self.plane)[sid]
                 self.assertEqual(aborting["state"],"ABORTING")
+                self.assertIn("PORT_ROLLBACK_QUARANTINE",f.port_transition_quarantine_sources(self.plane)[port])
                 self.assertEqual(f.plan_pending_web_ingress(self.plane),before_plan)
                 self.assertIn(port,real.protected_ports())
                 self.assertEqual(dict(self.plane.conn.execute("SELECT * FROM port_reservations WHERE public_port=?",(port,)).fetchone()),aborting["claim"])
@@ -5606,6 +5609,51 @@ class HsiServiceHostnames(unittest.TestCase):
                                         self.assertEqual(f._port_release_registry_projection(retiring,real.load_registry())["state"],"ABSENT")
                                         self.assertEqual(f._port_release_registry_projection(retiring,json.loads(mirror.read_text()))["state"],"ABSENT")
                                         self.assertTrue(json.loads(mirror.read_text())["fixture_unrelated"])
+                                        self.assertEqual(f.port_transition_quarantine_sources(self.plane),
+                                            {intent["port"]:{"PORT_FINALIZATION_QUARANTINE"}})
+                                        # Move the original public range out of the way only in this
+                                        # disposable fixture to expose the ledger as the sole conflict.
+                                        def check_private_pool_change(blocked):
+                                            import sqlite3
+                                            from contextlib import closing
+                                            from drlink_control_db import db_path
+                                            import frp_server_config as scfg
+                                            # Isolate the exact Port ledger from unrelated private
+                                            # Relay leases that still own their own pool elsewhere.
+                                            with tempfile.TemporaryDirectory() as directory:
+                                                root=Path(directory)
+                                                config_file=root/"etc/drlink/config.json"
+                                                config_file.parent.mkdir(parents=True)
+                                                clone_registry=root/"var/lib/drlink/runtime/client-inventory.json"
+                                                clone_registry.parent.mkdir(parents=True)
+                                                clone_registry.write_bytes(registry.read_bytes())
+                                                candidate={**cfg,"port_start":7500,"port_end":7598,
+                                                           "registry_file":str(clone_registry)}
+                                                config_file.write_text(json.dumps(candidate))
+                                                start=intent["port"]
+                                                with closing(sqlite3.connect(db_path(directory))) as clone:
+                                                    self.plane.conn.backup(clone)
+                                                    clone.execute("DELETE FROM system_meta WHERE key GLOB 'web_relay_lease:*'")
+                                                    clone.commit()
+                                                    clone.row_factory=sqlite3.Row
+                                                    inventory=SimpleNamespace(root=directory,conn=clone)
+                                                    self.assertEqual(start in f._web_relay_forbidden_ports(
+                                                        inventory,registry=real.load_registry()),blocked)
+                                                env=dict(os.environ,FRP_DEPLOY_TEST_ROOT=directory,
+                                                         PYTHONDONTWRITEBYTECODE="1")
+                                                saved=config_file.read_bytes()
+                                                result=subprocess.run([sys.executable,str(ROOT/"tools/frp-server-set"),
+                                                    "web-relay-pool",str(start),str(start+3)],env=env,
+                                                    capture_output=True,text=True,timeout=15)
+                                                if blocked:
+                                                    self.assertNotEqual(result.returncode,0)
+                                                    self.assertIn("retained Port transition quarantine",result.stderr)
+                                                    self.assertEqual(config_file.read_bytes(),saved)
+                                                else:
+                                                    self.assertEqual(result.returncode,0,result.stderr)
+                                                    self.assertEqual(scfg.load_config(config_file)["web_relay_port_start"],start)
+                                        if registry_release=="cold":
+                                            check_private_pool_change(True)
                                         # Ordinary registry mutation preserves
                                         # the already-absent half; old replay
                                         # and stale identity are forbidden.
@@ -5634,6 +5682,9 @@ class HsiServiceHostnames(unittest.TestCase):
                                     self.assertEqual(f._port_finalization_holds(self.plane),{})
                                     self.assertEqual(f._port_finalization_records(self.plane)[sid],released)
                                     self.assertEqual(f.read_port_finalization_quarantined_ports(self.tmp),set())
+                                    self.assertEqual(f.port_transition_quarantine_sources(self.plane),{})
+                                    if registry_release=="cold":
+                                        check_private_pool_change(False)
                                     self.assertEqual(real.load_registry()["clients"][OWNER_B]["note"],"retained unrelated edit")
                                     self.assertTrue(f.main_frps_registration_allowed(self.plane,
                                         {"proxy_name":"unrelated","proxy_type":"tcp","remote_port":intent["port"]}))

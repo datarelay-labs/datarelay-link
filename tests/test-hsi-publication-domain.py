@@ -66,6 +66,29 @@ class PublicationDomainTests(unittest.TestCase):
             self.assertEqual(call("--unset").returncode,0)
             self.assertEqual(json.loads(path.read_text()),original)
 
+    def test_internal_qualification_respects_public_inventory_outside_explicit_pool(self):
+        from drlink_control_plane import ControlPlane
+        from frp_control_locks import ExclusiveFileLock, lifecycle_lock_path
+        with tempfile.TemporaryDirectory(prefix="drlink-qual-port-") as directory:
+            root=Path(directory)
+            path=root/"etc/drlink/config.json"
+            path.parent.mkdir(parents=True)
+            original={"role":"server","public_ip":"192.0.2.8","deployment_mode":"single443",
+                      "web_relay_port_start":18000,"web_relay_port_end":18009}
+            path.write_text(json.dumps(original))
+            ControlPlane(directory).close()
+            registry=root/"var/lib/drlink/runtime/client-inventory.json"
+            registry.parent.mkdir(parents=True)
+            registry.write_text(json.dumps({"clients":{},"reserved":[18480]}))
+            proposed={**original,"web_relay_qualification_http_port":18480}
+            with ExclusiveFileLock(lifecycle_lock_path(root)):
+                with self.assertRaisesRegex(config.ConfigError,"existing public reservation"):
+                    config.atomic_write_config(path,proposed)
+                self.assertEqual(json.loads(path.read_text()),original)
+                registry.write_text(json.dumps({"clients":{},"reserved":[]}))
+                config.atomic_write_config(path,proposed)
+                self.assertEqual(json.loads(path.read_text()),proposed)
+
     def test_tool_uses_existing_config_and_does_not_change_authorities(self):
         with tempfile.TemporaryDirectory(prefix="drlink-domain-") as directory:
             root=Path(directory)
