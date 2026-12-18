@@ -9521,10 +9521,18 @@ class NativePortRollbackReservation:
                     raise ValueError("rollback restart selected authority changed")
                 if recovery_withdrawal is not None:
                     previous=_rollback_restart_record(plane,sid,hold,prepared)
+                    expected={"request_digest":retire_request,"withdrawal_digest":recovery_withdrawal,
+                        "current_epoch":current_epoch}
                     candidate=restart_suspended_recovery_selection(previous,current_epoch)
-                    if candidate!={"request_digest":retire_request,"withdrawal_digest":recovery_withdrawal,
-                            "current_epoch":current_epoch}:
-                        raise ValueError("suspended restart recovery intent or authority changed")
+                    if candidate!=expected:
+                        # An exact lost-reply retry may acknowledge the same
+                        # archived transition; it never rotates again or
+                        # issues authority for an unrelated current request.
+                        retired=_restart_history_for_publication(plane,sid,hold,prepared).get(retire_request)
+                        if (retired is None or previous is None
+                                or previous["request"]!=retired["successor"]["request"]
+                                or restart_suspended_recovery_selection(retired["attempt"],current_epoch)!=expected):
+                            raise ValueError("suspended restart recovery intent or authority changed")
                 if registration_request is None:
                     if retire_request is None:
                         value=_write_rollback_restart_selection(plane,hold,prepared,review)

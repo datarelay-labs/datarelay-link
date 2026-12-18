@@ -4351,18 +4351,20 @@ class HsiServiceHostnames(unittest.TestCase):
                                                         candidate=f.restart_suspended_recovery_selection(suspended,epoch,now=due)
                                                         self.assertEqual(candidate,{"request_digest":req["digest"],"current_epoch":epoch,
                                                             "withdrawal_digest":withdrawn["withdrawal"]["digest"]})
-                                                        stopped=self.plane.set_published_service_enabled(ri["owner_id"],ri["name"],False)
-                                                        self.assertEqual(stopped["state"],"RESTART_SERVING_NOT_ACTIVE")
-                                                        retained_serving=f._rollback_restart_record(self.plane,sid,hold,prepared)["registration"]["serving"]
-                                                        self.assertEqual(retained_serving["withdrawal"],withdrawn["withdrawal"])
-                                                        self.assertEqual(retained_serving["operator_stop"]["withdrawal_digest"],withdrawn["withdrawal"]["digest"])
-                                                        self.assertEqual(retained_serving["operator_stop"]["cause"],"operator_disable")
-                                                        self.assertIsNone(f.restart_suspended_recovery_selection(
-                                                            f._rollback_restart_record(self.plane,sid,hold,prepared),epoch,now=due))
-                                                        self.plane.set_published_service_enabled(ri["owner_id"],ri["name"],False)
-                                                        self.assertEqual(f._rollback_restart_record(self.plane,sid,hold,prepared)["registration"]["serving"],retained_serving)
-                                                        self.assertEqual(owner.withdraw_committed_restart_serving(
-                                                            sid,prepared["digest"],epoch,selection["digest"])["withdrawal"],withdrawn["withdrawal"])
+                                                        if commit_cold!="recover-suspended":
+                                                            stopped=self.plane.set_published_service_enabled(ri["owner_id"],ri["name"],False)
+                                                            self.assertEqual(stopped["state"],"RESTART_SERVING_NOT_ACTIVE")
+                                                            retained_serving=f._rollback_restart_record(self.plane,sid,hold,prepared)["registration"]["serving"]
+                                                            self.assertEqual(retained_serving["withdrawal"],withdrawn["withdrawal"])
+                                                            self.assertEqual(retained_serving["operator_stop"]["withdrawal_digest"],withdrawn["withdrawal"]["digest"])
+                                                            self.assertEqual(retained_serving["operator_stop"]["cause"],"operator_disable")
+                                                            self.assertIsNone(f.restart_suspended_recovery_selection(
+                                                                f._rollback_restart_record(self.plane,sid,hold,prepared),epoch,now=due))
+                                                            self.plane.set_published_service_enabled(ri["owner_id"],ri["name"],False)
+                                                            self.assertEqual(f._rollback_restart_record(self.plane,sid,hold,prepared)["registration"]["serving"],retained_serving)
+                                                        if commit_cold!="recover-suspended":
+                                                            self.assertEqual(owner.withdraw_committed_restart_serving(
+                                                                sid,prepared["digest"],epoch,selection["digest"])["withdrawal"],withdrawn["withdrawal"])
                                                         self.assertEqual(dict(self.plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone()),
                                                             review["successor_publication"])
                                                         status_revision=self.plane.current_revision()
@@ -4373,10 +4375,11 @@ class HsiServiceHostnames(unittest.TestCase):
                                                         self.assertFalse(reported["services"][0]["runtime_verified"])
                                                         self.assertEqual(reported["services"][0]["endpoint_port"],port)
                                                         self.assertEqual(self.plane.current_revision(),status_revision)
-                                                        revoked=owner.revoke_committed_restart_continuation(sid,prepared["digest"],epoch,third_lease["digest"])
-                                                        self.assertEqual(revoked["state"],"RESTART_CONTINUATION_REVOKED")
-                                                        self.assertEqual(owner.revoke_committed_restart_continuation(
-                                                            sid,prepared["digest"],epoch,third_lease["digest"]),revoked)
+                                                        if commit_cold!="recover-suspended":
+                                                            revoked=owner.revoke_committed_restart_continuation(sid,prepared["digest"],epoch,third_lease["digest"])
+                                                            self.assertEqual(revoked["state"],"RESTART_CONTINUATION_REVOKED")
+                                                            self.assertEqual(owner.revoke_committed_restart_continuation(
+                                                                sid,prepared["digest"],epoch,third_lease["digest"]),revoked)
                                                         self.assertIsNone(f.restart_continuation_reconcile_selection(
                                                             f._rollback_restart_record(self.plane,sid,hold,prepared),epoch))
                                                         with self.assertRaisesRegex(ValueError,"revoked"):
@@ -4439,10 +4442,16 @@ class HsiServiceHostnames(unittest.TestCase):
                                                     owner.select_committed_cold_restart(sid,prepared["digest"],epoch)
                                                 with self.assertRaisesRegex(ValueError,"exact retained attempt"):
                                                     owner.select_committed_cold_restart(sid,prepared["digest"],epoch,retire_request="0"*64)
-                                                replacement=owner.select_committed_cold_restart(sid,prepared["digest"],epoch,
-                                                    retire_request=req["digest"])
-                                                self.assertEqual(owner.select_committed_cold_restart(sid,prepared["digest"],epoch,
-                                                    retire_request=req["digest"]),replacement)
+                                                exact={"retire_request":req["digest"]}
+                                                digest=old_server["registration"]["serving"]["withdrawal"]["digest"]
+                                                with self.assertRaisesRegex(ValueError,"recovery intent or authority changed"):
+                                                    owner.select_committed_cold_restart(sid,prepared["digest"],epoch,
+                                                        **exact,recovery_withdrawal=digest if commit_cold!="recover-suspended" else "0"*64)
+                                                self.assertEqual(f._rollback_restart_record(self.plane,sid,hold,prepared),old_server)
+                                                if commit_cold=="recover-suspended":
+                                                    exact["recovery_withdrawal"]=digest
+                                                replacement=owner.select_committed_cold_restart(sid,prepared["digest"],epoch,**exact)
+                                                self.assertEqual(owner.select_committed_cold_restart(sid,prepared["digest"],epoch,**exact),replacement)
                                                 successor_req=replacement["request"]
                                                 self.assertNotEqual(successor_req["digest"],req["digest"])
                                                 self.assertIsNone(replacement["ack"])
@@ -5756,7 +5765,7 @@ class HsiServiceHostnames(unittest.TestCase):
                                     if rollback_reserve:
                                         held=self._exercise_port_rollback_reservation(f._port_rollback_record(self.plane,sid),
                                             proof,real,mod,registry,ap,agent_root,owner_key,
-                                            recover_epoch=registry_release=="cold",commit_cold=rollback_reserve=="commit-cold",
+                                            recover_epoch=registry_release=="cold",commit_cold=rollback_reserve if rollback_reserve in ("commit-cold","recover-suspended") else False,
                                             interrupt_pre_sql=rollback_reserve=="interrupt-pre-sql")
                                         self.assertEqual(held["registry_before"]["state"],"ABSENT")
                                         self.assertEqual(f._port_finalization_records(self.plane)[sid],released)
@@ -5906,6 +5915,10 @@ class HsiServiceHostnames(unittest.TestCase):
     def test_port_rollback_cold_publication_commit_keeps_candidate_fenced(self):
         self.test_verified_public_web_lease_uses_existing_remote_policy(migration=True,cutover=True,
             finalization_commit=True,registry_release=True,rollback_reserve="commit-cold")
+
+    def test_suspended_port_uses_exact_fresh_challenge_and_registration(self):
+        self.test_verified_public_web_lease_uses_existing_remote_policy(migration=True,cutover=True,
+            finalization_commit=True,registry_release=True,rollback_reserve="recover-suspended")
 
     def test_interrupted_pre_sql_rollback_withdraws_with_history(self):
         self.test_verified_public_web_lease_uses_existing_remote_policy(migration=True,cutover=True,
