@@ -4919,6 +4919,22 @@ class HsiServiceHostnames(unittest.TestCase):
                             self.assertEqual(dispatch(cmd,plane=self.plane),0)
                         request=f._port_web_cutover(self.plane,sid)
                         self.assertEqual(request["state"],"REQUESTED")
+                        def assert_inventory(expected=None):
+                            for argv in (["show","managed-services"],
+                                    ["show","managed-host",OWNER_A,"remote-services"]):
+                                with self.subTest(argv=argv),contextlib.redirect_stdout(io.StringIO()) as output:
+                                    self.assertEqual(dispatch(argv,plane=self.plane),0)
+                                    lines=[line for line in output.getvalue().splitlines()
+                                        if "portal" in line.split()]
+                                    self.assertEqual(len(lines),1,lines)
+                                    line=lines[0]
+                                    self.assertEqual(str(publication["public_port"]) in line,expected is None,line)
+                                    if expected:
+                                        self.assertTrue(line.endswith(expected),line)
+                                    else:
+                                        self.assertNotIn("LEGACY_FENCED",line)
+                                    self.assertFalse(self.plane.conn.in_transaction)
+                        assert_inventory()
                         self.assertEqual(legacy()["decision"],"ALLOW")
                         with self.assertRaisesRegex(ValueError,"native authority"):
                             f.fence_reviewed_port_web_cutover(self.plane,allocator,request,native_current=lambda:False)
@@ -4938,6 +4954,9 @@ class HsiServiceHostnames(unittest.TestCase):
                         self.assertEqual(owner.reconcile_port_web_cutover(),"LEGACY_FENCED")
                         fenced=f._port_web_cutover(self.plane,sid)
                         self.assertEqual(fenced["state"],"LEGACY_FENCED")
+                        assert_inventory("LEGACY_FENCED")
+                        with mock.patch.object(f,"_port_web_cutover",side_effect=ValueError("invalid cutover")):
+                            assert_inventory("PORT_STATUS_UNVERIFIED")
                         before_rollback_revision=self.plane.current_revision()
                         before_rollback_registry=registry.read_bytes()
                         rollback=f.review_port_web_rollback(self.plane,OWNER_A,"portal")

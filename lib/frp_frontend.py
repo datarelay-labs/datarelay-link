@@ -832,6 +832,37 @@ def _port_web_cutover(plane,publication_id):
     return record
 
 
+def port_web_inventory_admission(plane,rows):
+    """Conservative guidance for legacy Port rows, not an admission check."""
+    ports={row["id"]:row for row in rows if row["publication_mode"]=="port"}
+    if not ports:
+        return {}
+    own_snapshot=not plane.conn.in_transaction
+    if own_snapshot:
+        plane.conn.execute("BEGIN")
+    try:
+        status={}
+        for key, in plane.conn.execute("SELECT key FROM system_meta WHERE key GLOB ?",
+                (_PORT_WEB_CUTOVER_PREFIX+"*",)):
+            sid=key[len(_PORT_WEB_CUTOVER_PREFIX):]
+            row=ports.get(sid)
+            if row is None:
+                continue
+            try:
+                record=_port_web_cutover(plane,sid)
+                review=record["review"]
+                if review["owner_id"]!=row["client_id"] or review["source_port"]!=row["public_port"]:
+                    raise ValueError("Port cutover inventory binding changed")
+                if record["state"]=="LEGACY_FENCED":
+                    status[sid]="LEGACY_FENCED"
+            except (ValueError,KeyError,TypeError):
+                status[sid]="PORT_STATUS_UNVERIFIED"
+        return status
+    finally:
+        if own_snapshot:
+            plane._rollback_open_transaction()
+
+
 def port_web_legacy_fenced(plane,publication_id):
     """Sticky even after native lease loss; no implicit raw Port fallback."""
     record=_port_web_cutover(plane,publication_id)

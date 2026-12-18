@@ -359,8 +359,22 @@ _CONNECTION_DISPLAY_NOTE = (
     "Replace <username> with your SSH login name. Legacy unclassified TCP "
     "standard-port hints are not application verification. "
     "PENDING_INGRESS is a reservation view, not live ingress verification. "
+    "LEGACY_FENCED blocks new connections; existing streams may still be draining. "
     "Status does not verify target application availability.\n"
 )
+
+
+def _read_managed_service_inventory(plane, sql, params=()):
+    from frp_frontend import port_web_inventory_admission
+    own_snapshot=not plane.conn.in_transaction
+    if own_snapshot:
+        plane.conn.execute("BEGIN")
+    try:
+        rows=plane.conn.execute(sql,params).fetchall()
+        return rows,port_web_inventory_admission(plane,rows)
+    finally:
+        if own_snapshot:
+            plane._rollback_open_transaction()
 
 
 def _show_pending_web_readiness(plane, rows):
@@ -818,7 +832,7 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             raise ControlPlaneError("Usage: show managed-services")
         # Use the same authoritative publications and status calculation as
         # the per-host view. Include disabled/reserved mappings, not releases.
-        rows = plane.conn.execute(
+        rows, legacy_admission = _read_managed_service_inventory(plane,
             "SELECT s.*, c.label AS host_label, c.hostname AS host_name, "
             "m.status AS service_status, m.pending_allocation, m.runtime_verified, "
             "o.name AS object_name, o.type AS object_type, o.application AS object_application "
@@ -827,7 +841,7 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             "LEFT JOIN service_objects o ON o.id=m.service_object_id "
             "WHERE s.released=0 ORDER BY s.public_port IS NULL, s.public_port, "
             "COALESCE(c.label,c.hostname,c.id), s.name, s.id"
-        ).fetchall()
+        )
         if not rows:
             sys.stdout.write("No Managed Services configured.\n")
             return 0
@@ -859,6 +873,8 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             if row["publication_mode"] == "fqdn":
                 public = _fqdn_connection_display(row["public_hostname"], row["publication_intent_json"])
                 status = "PENDING_INGRESS"
+            elif row["id"] in legacy_admission:
+                public, status = "-", legacy_admission[row["id"]]
             table.append((public, row["host_label"] or row["host_name"] or cid[:8], row["name"], endpoint(row["target_host"], row["target_port"]), status))
         widths = [max(len(str(value[i])) for value in [columns] + table) for i in range(len(columns))]
         for line in [columns] + table:
@@ -949,7 +965,7 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             ))
         client = plane.require_client(rest[1])
         if view == "remote-services":
-            services = plane.conn.execute(
+            services, legacy_admission = _read_managed_service_inventory(plane,
                 "SELECT s.id, s.client_id, s.row_version, s.name, s.public_port, s.public_hostname, s.enabled, s.publication_mode, "
                 "s.publication_intent_json, s.service_type, s.target_port, m.destination_name, m.status, "
                 "m.service_object_id, m.pending_allocation, m.runtime_verified, "
@@ -958,7 +974,7 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                 "LEFT JOIN service_objects o ON o.id=m.service_object_id "
                 "WHERE s.client_id = ? AND s.released = 0 ORDER BY s.name",
                 (client["id"],),
-            ).fetchall()
+            )
             if not services:
                 sys.stdout.write(
                     "No Remote Services reported for this Managed Host.\n"
@@ -988,6 +1004,8 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                 )
                 if s["publication_mode"] == "fqdn":
                     status = "PENDING_INGRESS"
+                elif s["id"] in legacy_admission:
+                    endpoint, status = "-", legacy_admission[s["id"]]
                 sys.stdout.write(
                     "%-18s %-14s %-10s %-24s %-32s %s\n"
                     % (
