@@ -4329,9 +4329,19 @@ class HsiServiceHostnames(unittest.TestCase):
                                                         with self.assertRaisesRegex(ControlPlaneError,"safety suspension no longer required"):
                                                             owner.withdraw_committed_restart_serving(sid,prepared["digest"],epoch,
                                                                 selection["digest"],automatic=True)
-                                                        withdrawn=self.plane.set_published_service_enabled(ri["owner_id"],ri["name"],False)
+                                                        with mock.patch.object(f,"restart_serving_withdrawal_selection",return_value=selection["digest"]):
+                                                            withdrawn=owner.withdraw_committed_restart_serving(sid,prepared["digest"],epoch,
+                                                                selection["digest"],automatic=True)
                                                         self.assertEqual(withdrawn["state"],"RESTART_SERVING_WITHDRAWN")
-                                                        self.assertEqual(withdrawn["withdrawal"]["cause"],"operator_disable")
+                                                        self.assertEqual(withdrawn["withdrawal"]["cause"],"safety_suspend")
+                                                        stopped=self.plane.set_published_service_enabled(ri["owner_id"],ri["name"],False)
+                                                        self.assertEqual(stopped["state"],"RESTART_SERVING_NOT_ACTIVE")
+                                                        retained_serving=f._rollback_restart_record(self.plane,sid,hold,prepared)["registration"]["serving"]
+                                                        self.assertEqual(retained_serving["withdrawal"],withdrawn["withdrawal"])
+                                                        self.assertEqual(retained_serving["operator_stop"]["withdrawal_digest"],withdrawn["withdrawal"]["digest"])
+                                                        self.assertEqual(retained_serving["operator_stop"]["cause"],"operator_disable")
+                                                        self.plane.set_published_service_enabled(ri["owner_id"],ri["name"],False)
+                                                        self.assertEqual(f._rollback_restart_record(self.plane,sid,hold,prepared)["registration"]["serving"],retained_serving)
                                                         self.assertEqual(owner.withdraw_committed_restart_serving(
                                                             sid,prepared["digest"],epoch,selection["digest"])["withdrawal"],withdrawn["withdrawal"])
                                                         self.assertEqual(dict(self.plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone()),

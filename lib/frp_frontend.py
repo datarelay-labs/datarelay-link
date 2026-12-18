@@ -1633,7 +1633,7 @@ def _port_finalization_records(plane):
 
 
 # Installed payload capability for the existing verified-update/restore gates.
-PORT_TRANSITION_RESTORE_FLOOR = 25
+PORT_TRANSITION_RESTORE_FLOOR = 26
 
 
 def has_port_transition_state(conn):
@@ -5478,13 +5478,13 @@ def _validate_restart_serving(value,request,registration):
     """Durable selection is evidence of desired serving, not a reusable data permit."""
     fields={"version","state","publication_id","request_digest","plan_digest",
         "lease","receipt","correlation","selected_at","digest"}
-    if (not isinstance(value,dict) or set(value) not in (fields,fields|{"withdrawal"})
+    if (not isinstance(value,dict) or set(value) not in (fields,fields|{"withdrawal"},fields|{"withdrawal","operator_stop"})
             or type(value["version"]) is not int or value["version"]!=1
             or value["state"]!="RESTART_SERVING_SELECTED"
             or value["publication_id"]!=request["publication_id"] or value["request_digest"]!=request["digest"]
             or not isinstance(value["plan_digest"],str) or not re.fullmatch(r"[0-9a-f]{64}",value["plan_digest"])
             or type(value["selected_at"]) is not int
-            or value["digest"]!=_web_ingress_digest({k:v for k,v in value.items() if k not in ("digest","withdrawal")})):
+            or value["digest"]!=_web_ingress_digest({k:v for k,v in value.items() if k not in ("digest","withdrawal","operator_stop")})):
         raise ValueError("invalid retained restart serving selection")
     continuation=registration["continuation"]
     lease=validate_restart_continuation_lease(value["lease"],request,registration["grant"],
@@ -5509,6 +5509,16 @@ def _validate_restart_serving(value,request,registration):
                 or type(withdrawal["observed_at"]) is not int or withdrawal["observed_at"]<value["selected_at"]
                 or withdrawal["digest"]!=_web_ingress_digest({k:v for k,v in withdrawal.items() if k!="digest"})):
             raise ValueError("invalid restart serving withdrawal")
+        if "operator_stop" in value:
+            stop=value["operator_stop"]
+            fields={"version","cause","withdrawal_digest","epoch","observed_at","digest"}
+            if (not isinstance(stop,dict) or set(stop)!=fields or type(stop["version"]) is not int
+                    or stop["version"]!=1 or stop["cause"] not in ("operator_disable","operator_revoke")
+                    or stop["withdrawal_digest"]!=withdrawal["digest"]
+                    or not isinstance(stop["epoch"],str) or not stop["epoch"]
+                    or type(stop["observed_at"]) is not int or stop["observed_at"]<withdrawal["observed_at"]
+                    or stop["digest"]!=_web_ingress_digest({k:v for k,v in stop.items() if k!="digest"})):
+                raise ValueError("invalid restart serving operator stop")
     return value
 
 
@@ -5888,6 +5898,26 @@ def _write_restart_serving_withdrawal(plane,hold,prepared,value,epoch,*,cause):
         "activation":"NOT_ACTIVE","withdrawal":withdrawal}
 
 
+def _record_restart_serving_operator_stop(plane,hold,prepared,value,epoch,*,cause):
+    """Record an explicit stop without changing the withdrawn serving receipt."""
+    import time
+    sid=value["request"]["publication_id"];registration=value["registration"]
+    selection=registration["serving"];withdrawal=selection["withdrawal"]
+    _assert_committed_cold_publication_sqlite(plane,hold,prepared,epoch)
+    if not plane.conn.in_transaction or _rollback_restart_record(plane,sid,hold,prepared)!=value:
+        raise ValueError("restart operator stop requires exact owned withdrawal")
+    if "operator_stop" in selection:
+        return selection["operator_stop"]
+    receipt={"version":1,"cause":cause,"withdrawal_digest":withdrawal["digest"],
+        "epoch":epoch,"observed_at":int(time.time())}
+    receipt["digest"]=_web_ingress_digest(receipt)
+    updated={**value,"registration":{**registration,"serving":{**selection,"operator_stop":receipt}}}
+    _store_rollback_restart_record(plane,sid,updated)
+    if _rollback_restart_record(plane,sid,hold,prepared)!=updated:
+        raise ValueError("restart serving operator stop readback changed")
+    return receipt
+
+
 def withdraw_selected_restart_serving_for_disable(plane,owner_id,name):
     """Honor the existing explicit restrictive disable, never ordinary re-enable.
 
@@ -5913,6 +5943,8 @@ def withdraw_selected_restart_serving_for_disable(plane,owner_id,name):
         raise ValueError("restart serving disable epoch unavailable")
     if selection is None or "withdrawal" in selection:
         _assert_committed_cold_publication_sqlite(plane,hold,prepared,epoch[0])
+        if selection is not None and selection["withdrawal"].get("cause") not in ("operator_disable","operator_revoke"):
+            _record_restart_serving_operator_stop(plane,hold,prepared,value,epoch[0],cause="operator_disable")
         return {"entity":{"type":"published-service","id":sid,"name":name},
             "state":"RESTART_SERVING_NOT_ACTIVE","activation":"NOT_ACTIVE"}
     return _write_restart_serving_withdrawal(plane,hold,prepared,value,epoch[0],cause="operator_disable")
@@ -9625,6 +9657,12 @@ class NativePortRollbackReservation:
             if selection is None or selection["digest"]!=selection_digest or epoch is None or epoch[0]!=current_epoch:
                 raise ValueError("restart serving withdrawal selection changed")
             if "withdrawal" in selection:
+                if (not automatic and "operator_stop" not in selection
+                        and selection["withdrawal"].get("cause") not in ("operator_disable","operator_revoke")):
+                    if self.current(hold["request"]) is not True:
+                        raise ValueError("restart serving operator stop owner changed")
+                    plane._mutate("record committed Port operator stop","Preserve explicit stop after suspension",
+                        lambda:_record_restart_serving_operator_stop(plane,hold,prepared,value,current_epoch,cause="operator_disable"))
                 return {"state":"RESTART_SERVING_WITHDRAWN","activation":"NOT_ACTIVE","withdrawal":selection["withdrawal"]}
             if self.current(hold["request"]) is not True:
                 raise ValueError("restart serving withdrawal owner changed")
@@ -9669,6 +9707,9 @@ class NativePortRollbackReservation:
                         or self.current(hold["request"]) is not True):
                     raise ValueError("restart revocation authority changed")
                 if "revocation" in continuation:
+                    if (selected is not None and "withdrawal" in selected
+                            and selected["withdrawal"].get("cause") not in ("operator_disable","operator_revoke")):
+                        _record_restart_serving_operator_stop(plane,hold,prepared,value,current_epoch,cause="operator_revoke")
                     return continuation["revocation"]
                 receipt={"version":1,"state":"RESTART_CONTINUATION_REVOKED","activation":"NOT_ACTIVE",
                     "request_digest":value["request"]["digest"],"lease_digest":lease_digest,
