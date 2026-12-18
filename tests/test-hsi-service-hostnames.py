@@ -9048,6 +9048,96 @@ class HsiServiceHostnames(unittest.TestCase):
                 # The probe only sent its ClientHello; no application origin
                 # response or policy decision is fabricated.
 
+    def test_ingress_scheduler_startup_fences_partial_listener_registration(self):
+        import runpy
+        import selectors
+        import socket
+        import threading
+        from types import SimpleNamespace
+        plugin=runpy.run_path(str(ROOT/"server/frp-access-plugin.py"))
+        scheduler_class=plugin["SharedRelayIngressScheduler"]
+        real_selector=selectors.DefaultSelector
+        for mode in ("DIRECT","SHARED"):
+            with self.subTest(mode=mode):
+                supervisor=object.__new__(plugin["PrivateWebRelaySupervisor"])
+                supervisor._plane=self.plane
+                supervisor._lock=threading.RLock()
+                supervisor._ingress=None
+                supervisor._direct_ingress={}
+                supervisor._web_resources=None
+                supervisor._lanes={}
+                supervisor._authority_current=lambda lane:True
+                listeners=[]
+                paths=[]
+                routes={}
+                shared={}
+                for n in range(2):
+                    rid="pub-%d"%n
+                    lease_id="lease-%d"%n
+                    proxy="route-%d"%n
+                    route={"proxy_name":proxy,"publication_id":rid,"generation":1}
+                    listener=socket.socket(socket.AF_INET if mode=="DIRECT" else socket.AF_UNIX,socket.SOCK_STREAM)
+                    listeners.append(listener)
+                    self.addCleanup(listener.close)
+                    if mode=="DIRECT":
+                        listener.bind(("127.0.0.1",0))
+                        listener.listen(1)
+                        # The isolated fixture alone uses loopback; no production selector changes.
+                        with mock.patch.object(frp_frontend,"validate_isolated_web_destinations"):
+                            owner=frp_frontend.NativeDirectIngressListener(listener,route)
+                        supervisor._direct_ingress[(lease_id,proxy)]=owner
+                        supervisor._lanes[lease_id]={"lease":{"scope":{"routes":{proxy:route}},
+                            "direct_ingress":{proxy:{"port":owner.endpoint[1],
+                                                    "device":owner.identity[0],"inode":owner.identity[1]}}}}
+                    else:
+                        path=Path(self.tmp)/("scheduler-"+rid+".sock")
+                        listener.bind(str(path))
+                        listener.listen(1)
+                        paths.append(path)
+                        self.addCleanup(path.unlink,missing_ok=True)
+                        shared[rid]=(listener,path,None)
+                        routes[rid]={"lease_id":lease_id,"route":route,"mode":"HTTP"}
+                if mode=="SHARED":
+                    peer=object.__new__(frp_frontend.NativeWebIngressFrontendPeer)
+                    peer.generation=SimpleNamespace(base=Path(self.tmp))
+                    peer.listeners=shared
+                    peer.current=lambda:True
+                    peer._route_listener_current=lambda route,listener:True
+                    scheduler=scheduler_class(supervisor,peer,routes)
+                    supervisor._ingress=scheduler
+                    launch=scheduler.start
+                else:
+                    launch=supervisor.start_direct_ingress
+                real=real_selector()
+                registrations=[]
+                def register(*args):
+                    registrations.append(args)
+                    if len(registrations)==2:
+                        raise OSError("fixture second descriptor rejected")
+                    return real.register(*args)
+                with mock.patch.object(real,"register",side_effect=register), \
+                        mock.patch.object(selectors,"DefaultSelector",return_value=real), \
+                        mock.patch("threading.Thread.start") as thread_start:
+                    with self.assertRaisesRegex(OSError,"second descriptor rejected"):
+                        launch()
+                    thread_start.assert_not_called()
+                failed=supervisor._ingress
+                self.assertEqual(len(registrations),2)
+                self.assertTrue(failed.reaped())
+                self.assertFalse(failed.current())
+                self.assertEqual(real.get_map(),None)
+                self.assertTrue(all(listener.fileno()==-1 for listener in listeners))
+                self.assertFalse(failed.lease_admission_current("lease-0"))
+                if mode=="DIRECT":
+                    with mock.patch.object(frp_frontend.NativeDirectIngressListener,"absent",return_value=False):
+                        with self.assertRaisesRegex(ValueError,"retirement unconfirmed"):
+                            supervisor.reap_direct_ingress()
+                    self.assertTrue(supervisor.reap_direct_ingress())
+                    self.assertIn("lease-0",supervisor._lanes)  # no durable release
+                else:
+                    self.assertTrue(all(path.exists() for path in paths))
+                    self.assertFalse(failed.paths_absent())
+
     def test_direct_fixture_listener_receipt_fences_replacement_and_route(self):
         import socket
         route={"proxy_name":"proxy","publication_id":"pub","generation":1}

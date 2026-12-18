@@ -1864,6 +1864,7 @@ class SharedRelayIngressScheduler:
         self._capacity=capacity
         self._closed=False
         self._failed=False
+        self._selector=None
         self._thread=threading.Thread(target=self._dispatch,name="drlink-web-ingress",daemon=True)
         for publication_id,(listener,_,_) in self._web_listeners.items():
             route=self.routes[publication_id]["route"]
@@ -1901,12 +1902,26 @@ class SharedRelayIngressScheduler:
             raise
 
     def start(self):
-        if self._thread.ident is not None or self._closed:
+        """Register the exact endpoint cohort before acknowledging startup."""
+        import selectors
+        if self._thread.ident is not None or self._closed or self._selector is not None:
             raise ValueError("ingress scheduler cannot be restarted")
         try:
+            selector=selectors.DefaultSelector()
+            self._selector=selector
+            for publication_id,(listener,_,_) in self._web_listeners.items():
+                selector.register(listener,selectors.EVENT_READ,("web",publication_id))
+            for key,owner in self.direct.items():
+                selector.register(owner.listener,selectors.EVENT_READ,("direct",key))
+            if not self._authority_current():
+                raise ValueError("ingress listener authority changed before startup")
+            # Only the dispatch thread closes a selector it has started using.
             self._thread.start()
         except BaseException:
-            self.abort_unstarted()
+            if self._thread.ident is None:
+                self.abort_unstarted()
+            else:
+                self.retire()
             raise
 
     def abort_unstarted(self):
@@ -1914,8 +1929,13 @@ class SharedRelayIngressScheduler:
             raise ValueError("started ingress scheduler requires drain")
         self._failed=True
         self.retire()
-        self._close_listeners()
-        self._pool.close()
+        try:
+            if self._selector is not None:
+                self._selector.close()
+        finally:
+            self._selector=None
+            self._close_listeners()
+            self._pool.close()
         with self._lock:
             self._closed=True
 
@@ -2107,13 +2127,8 @@ class SharedRelayIngressScheduler:
                 and self._thread.is_alive() and self._authority_current())
 
     def _dispatch(self):
-        import selectors
         try:
-            with selectors.DefaultSelector() as selector:
-                for publication_id,(listener,_,_) in self._web_listeners.items():
-                    selector.register(listener,selectors.EVENT_READ,("web",publication_id))
-                for key,owner in self.direct.items():
-                    selector.register(owner.listener,selectors.EVENT_READ,("direct",key))
+            with self._selector as selector:
                 while not self._stop.is_set():
                     if self.draining():
                         self._drain_wait()
