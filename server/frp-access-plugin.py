@@ -5126,8 +5126,27 @@ class SharedRelayFrontendOwner:
                         return {"state":"ROLLBACK_RESTART_CONTINUATION_DEFERRED","activation":"NOT_ACTIVE"}
                     if len(recoveries)==1 and not withdrawals and not renewals:
                         sid,preparation,selection=recoveries[0]
-                        return {"state":"ROLLBACK_RESTART_SUSPENSION_RECOVERY_REVIEW_REQUIRED","activation":"NOT_ACTIVE",
-                            "publication_id":sid,"preparation_digest":preparation,**selection}
+                        # A safety-suspended selected service may receive one
+                        # fresh challenge only after the previous request and
+                        # continuation have expired and the cold native owner
+                        # has just proved the old child/listener absent. The
+                        # successor carries no old Grant or proof; the Agent
+                        # must acknowledge this new request before a distinct
+                        # bounded registration Grant can be issued. Operator
+                        # stops are excluded by restart_suspended_recovery_selection.
+                        result=self.reconcile_port_rollback_readiness(
+                            stage_digest=holds[sid]["request"]["intent"]["digest"],
+                            publication_recover=preparation,publication_epoch=epoch[0],
+                            select_restart=True,retire_restart=selection["request_digest"],
+                            recovery_withdrawal=selection["withdrawal_digest"])
+                        if isinstance(result,dict) and result.get("state")=="RESTART_REVIEW_SELECTED":
+                            return {"state":"ROLLBACK_RESTART_FRESH_REVIEW_SELECTED",
+                                "activation":"NOT_ACTIVE","publication_id":sid,
+                                "preparation_digest":preparation,
+                                "request_digest":result.get("request",{}).get("digest")}
+                        return {"state":"ROLLBACK_RESTART_FRESH_REVIEW_DEFERRED",
+                            "activation":"NOT_ACTIVE","publication_id":sid,
+                            "preparation_digest":preparation}
                     sid,hold=next(iter(holds.items()))
                     prepared=frontend._rollback_publication_preparation(plane,sid,hold)
                     recovery=frontend._rollback_publication_recovery(plane,sid,hold)

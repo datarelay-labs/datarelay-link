@@ -3135,9 +3135,15 @@ class HsiServiceHostnames(unittest.TestCase):
                 "registration":{"serving":{"withdrawal":{"version":2,"cause":"safety_suspend","digest":"2"*64}},
                     "continuation":{"lease":{"expires_at":now},"revocation":{}}}}
             retained.return_value=suspended
-            self.assertEqual(invoke(native),{"state":"ROLLBACK_RESTART_SUSPENSION_RECOVERY_REVIEW_REQUIRED",
+            native.reconcile_port_rollback_readiness.return_value={"state":"RESTART_REVIEW_SELECTED",
+                "activation":"NOT_ACTIVE","request":{"digest":"3"*64}}
+            self.assertEqual(invoke(native),{"state":"ROLLBACK_RESTART_FRESH_REVIEW_SELECTED",
                 "activation":"NOT_ACTIVE","publication_id":"target","preparation_digest":prep,
-                "request_digest":"1"*64,"withdrawal_digest":"2"*64,"current_epoch":epoch})
+                "request_digest":"3"*64})
+            native.reconcile_port_rollback_readiness.assert_called_once_with(stage_digest=stage,
+                publication_recover=prep,publication_epoch=epoch,select_restart=True,
+                retire_restart="1"*64,recovery_withdrawal="2"*64)
+            native.reconcile_port_rollback_readiness.reset_mock()
             suspended["registration"]["serving"]["operator_stop"]={}
             self.assertEqual(invoke(native)["state"],"ROLLBACK_PUBLICATION_SQL_COMMITTED_COLD")
             native.reconcile_port_rollback_readiness.assert_not_called()
