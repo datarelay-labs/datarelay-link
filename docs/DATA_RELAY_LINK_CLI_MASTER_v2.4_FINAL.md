@@ -1684,6 +1684,12 @@ an explicit candidate Port that passes the existing ownership checks.
 shows only durable milestones, the current publication mode, and whether
 the canonical row is enabled. Neither command reserves a Port, requests a
 rollback, nor verifies live traffic.
+A retained intent shows its expiry separately from any durable reservation:
+an expired request without a reservation must be explicitly cancelled by the
+existing owner workflow before requesting a new review. Expiry never removes a
+durable hold. Repeating an identical current receipt does not create a new
+intent or audit mutation.
+
 
 **WP2-C rollback Publication consent (source only):** the internal v7 signed status/consent contract distinguishes reverse compensation from forward v6 Port finalization. The explicit Native Owner collects all exact current owner receipts for the selected review; Agents consume each candidate attempt once and keep their existing serving plan unchanged. Cold absence of serving owners is not a release or activation grant. No new public CLI verb, persistent state format, installed mutation or permission change. Actual native/SQLite commit, exact RunID admission, permanent Agent authority and restart recovery remain required before the transition can be reported active.
 

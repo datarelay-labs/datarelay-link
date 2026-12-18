@@ -3581,6 +3581,7 @@ def port_web_rollback_operator_review(plane,owner_id,name,*,candidate_port=None)
 
 def port_web_rollback_operator_status(plane,owner_id,name):
     """Publish only durable rollback milestones, not an active service claim."""
+    import time
     if plane.conn.in_transaction:
         raise ValueError("Port rollback status requires independent snapshot")
     plane.conn.execute("BEGIN")
@@ -3590,6 +3591,7 @@ def port_web_rollback_operator_status(plane,owner_id,name):
             raise ValueError("exact current Port rollback publication unavailable")
         sid=row["id"]
         record=_port_rollback_record(plane,sid)
+        timing={}
         if record is None:
             migration=_port_web_cutover(plane,sid)
             finalization=_port_finalization_records(plane).get(sid)
@@ -3606,7 +3608,17 @@ def port_web_rollback_operator_status(plane,owner_id,name):
             phase=intent["phase"]
             candidate=intent["candidate_port"]
             milestone="AGENT_OBSERVED" if record["ack"] is not None else "REQUESTED"
+            epoch=plane.conn.execute("SELECT epoch FROM server_epoch WHERE id=1").fetchone()
+            if epoch is None or not epoch[0]:
+                raise ValueError("Server epoch unavailable")
+            now=int(time.time())
+            intent_status=("REQUEST_EPOCH_CHANGED" if epoch[0]!=intent["server_epoch"] else
+                           "REQUEST_EXPIRED" if now>=intent["expires_at"] else
+                           "REQUEST_CLOCK_MISMATCH" if now<intent["issued_at"] else "WITHIN_REVIEW_WINDOW")
+            timing={"intent_status":intent_status,"intent_expires_at":intent["expires_at"]}
             hold=_port_rollback_holds(plane).get(sid)
+            if hold is None and intent_status!="WITHIN_REVIEW_WINDOW":
+                milestone=intent_status
             if hold is not None:
                 milestone=hold["state"]
                 if milestone=="RESERVED":
@@ -3621,7 +3633,7 @@ def port_web_rollback_operator_status(plane,owner_id,name):
                         milestone=prepared["state"]
         return {"state":milestone,"source_phase":phase,"publication_id":sid,
             "candidate_port":candidate,"current_publication_mode":row["publication_mode"],
-            "current_publication_enabled":bool(row["enabled"]),"serving_verified":False}
+            "current_publication_enabled":bool(row["enabled"]),"serving_verified":False,**timing}
     finally:
         plane._rollback_open_transaction()
 
@@ -3903,6 +3915,7 @@ def _port_rollback_snapshot(plane,writer,*,write=False):
     """Canonical lifecycle -> registry -> SQLite order for all review CAS."""
     from frp_control_locks import acquire_lifecycle_lock,ExclusiveFileLock,registry_lock_path
     from frp_server_config import load_config
+    from drlink_control_db import NoOpMutation
     root=Path(plane.root or "/").resolve()
     path=root/"etc/drlink/config.json"
     if plane.conn.in_transaction:
@@ -3914,9 +3927,15 @@ def _port_rollback_snapshot(plane,writer,*,write=False):
         def checked():
             if load_config(path)!=cfg:
                 raise ValueError("Port rollback configuration changed")
-            result=writer(cfg,state)
-            if load_config(path)!=cfg or _read_port_web_migration_registry(registry)!=state:
-                raise ValueError("Port rollback review authority changed")
+            def recheck():
+                if load_config(path)!=cfg or _read_port_web_migration_registry(registry)!=state:
+                    raise ValueError("Port rollback review authority changed")
+            try:
+                result=writer(cfg,state)
+            except NoOpMutation:
+                recheck()
+                raise
+            recheck()
             return result
         if write:
             return plane.operate("Port rollback review","Non-executable reviewed rollback coordination",checked)
@@ -3941,6 +3960,7 @@ def _assert_port_rollback_current(plane,record,cfg,state,now):
 def request_port_web_rollback(plane,owner_id,name,digest,*,candidate_port=None):
     """Retain a bounded, explicitly reviewed intent; never an execution grant."""
     import time,secrets
+    from drlink_control_db import NoOpMutation
     def writer(cfg,state):
         if _port_rollback_holds(plane):
             raise ValueError("Port rollback quarantine requires exact recovery")
@@ -3957,16 +3977,21 @@ def request_port_web_rollback(plane,owner_id,name,digest,*,candidate_port=None):
                 key[len(_PORT_WEB_ROLLBACK_PREFIX):])
             if other["intent"]["publication_id"]!=sid and now<other["intent"]["expires_at"]:
                 raise ValueError("another Port rollback request retained")
-        if prior is not None and now<prior["intent"]["expires_at"]:
+        if prior is not None:
+            if not prior["intent"]["issued_at"]<=now<prior["intent"]["expires_at"]:
+                raise ValueError("Port rollback request outside its review window; cancel explicitly")
             if prior["review"]!=review:
                 raise ValueError("active Port rollback request retained; cancel explicitly")
-            return prior
+            raise NoOpMutation(prior)
         record={"review":review,"intent":_port_rollback_intent(review,now,secrets.token_hex(16)),"ack":None}
         _validate_port_rollback_record(record,sid)
-        plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?)",
             (_PORT_WEB_ROLLBACK_PREFIX+sid,json.dumps(record,sort_keys=True,separators=(",",":"))))
         return record
-    return _port_rollback_snapshot(plane,writer,write=True)
+    try:
+        return _port_rollback_snapshot(plane,writer,write=True)
+    except NoOpMutation as exact:
+        return exact.args[0]
 
 
 def cancel_port_web_rollback(plane,sid,digest):
@@ -3985,6 +4010,7 @@ def cancel_port_web_rollback(plane,sid,digest):
 def port_rollback_delivery(plane,auth,epoch,ack=None):
     """Authenticated, same-enrollment and same-epoch observation exchange only."""
     import time
+    from drlink_control_db import NoOpMutation
     if auth.allocator is None or not isinstance(epoch,str) or not epoch:
         raise ValueError("Port rollback enrolled epoch required")
     def writer(cfg,state):
@@ -4017,14 +4043,16 @@ def port_rollback_delivery(plane,auth,epoch,ack=None):
                 raise ValueError("Port rollback observation not owned or stale")
             record=current[0]
             _validate_port_rollback_ack(ack,record["intent"])
-            if record["ack"] is not None and record["ack"]!=ack:
-                raise ValueError("Port rollback observation changed; request a new review")
-            if record["ack"] is None:
-                record={**record,"ack":ack}
-                plane.conn.execute("UPDATE system_meta SET value=? WHERE key=?",
-                    (json.dumps(record,sort_keys=True,separators=(",",":")),
-                        _PORT_WEB_ROLLBACK_PREFIX+record["intent"]["publication_id"]))
-            return {"port_web_rollback_intent":record["intent"],"port_web_rollback_ack":ack}
+            result={"port_web_rollback_intent":record["intent"],"port_web_rollback_ack":ack}
+            if record["ack"] is not None:
+                if record["ack"]!=ack:
+                    raise ValueError("Port rollback observation changed; request a new review")
+                raise NoOpMutation(result)
+            record={**record,"ack":ack}
+            plane.conn.execute("UPDATE system_meta SET value=? WHERE key=?",
+                (json.dumps(record,sort_keys=True,separators=(",",":")),
+                    _PORT_WEB_ROLLBACK_PREFIX+record["intent"]["publication_id"]))
+            return result
         if len(current)!=1:
             return {}
         record=current[0]
@@ -4032,7 +4060,10 @@ def port_rollback_delivery(plane,auth,epoch,ack=None):
         if record["ack"] is not None:
             result["port_web_rollback_ack"]=record["ack"]
         return result
-    return _port_rollback_snapshot(plane,writer,write=ack is not None)
+    try:
+        return _port_rollback_snapshot(plane,writer,write=ack is not None)
+    except NoOpMutation as exact:
+        return exact.args[0]
 
 
 def observe_port_rollback_candidate_absence(plane,record):
@@ -10119,6 +10150,7 @@ def store_agent_port_rollback_observation(plane,intent,*,root=None,observed_epoc
     import drlink_v24 as v24
     import drlink_v24_runtime as runtime
     from frp_control_locks import ExclusiveFileLock
+    from drlink_control_db import NoOpMutation
     _validate_port_rollback_intent(intent)
     from drlink_runtime_policy import expected_proxy_name
     identity=v24.load_agent_identity(root)
@@ -10186,13 +10218,16 @@ def store_agent_port_rollback_observation(plane,intent,*,root=None,observed_epoc
                     if any(prior["ack"][k]!=ack[k] for k in
                             ("local_state","retirement_intent_digest","release_digest")):
                         raise ValueError("local Port rollback observation changed")
-                    return prior["ack"]
+                    raise NoOpMutation(prior["ack"])
                 if now<old["expires_at"]:
                     raise ValueError("different local Port rollback request retained")
             plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (key,json.dumps({"intent":intent,"ack":ack},sort_keys=True,separators=(",",":"))))
             return ack
-        return plane.operate("observe Port rollback","Retain local observation; no proxy effect",writer)
+        try:
+            return plane.operate("observe Port rollback","Retain local observation; no proxy effect",writer)
+        except NoOpMutation as exact:
+            return exact.args[0]
 
 
 def cancel_prepared_port_web_migration(plane,*,publication_id,digest):

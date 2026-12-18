@@ -3210,6 +3210,10 @@ class HsiServiceHostnames(unittest.TestCase):
             self.assertEqual(status["state"],"PREPARED")
             self.assertEqual(status["candidate_port"],port)
             self.assertFalse(status["serving_verified"])
+            with mock.patch("time.time",return_value=ri["expires_at"]):
+                overdue=f.port_web_rollback_operator_status(self.plane,OWNER_A,ri["name"])
+                self.assertEqual(overdue["intent_status"],"REQUEST_EXPIRED")
+                self.assertEqual(overdue["state"],"PREPARED")
             self.assertEqual((self.plane.current_revision(),registry.read_bytes()),(revision,registry_snapshot))
             self.assertEqual(f.plan_pending_web_ingress(self.plane),before_plan)
             self.assertEqual(f.read_port_rollback_holds(self.tmp),{sid:held})
@@ -5114,7 +5118,12 @@ class HsiServiceHostnames(unittest.TestCase):
                                 self.assertEqual(rb_intent["next_generation"],rb_intent["generation"]+1)
                                 self.assertEqual(len(rb_intent["candidate_proxy_id"]),32)
                                 self.assertNotIn(rb_intent["candidate_proxy_name"],rollback["retired_names"])
+                                def audit_count(plane):
+                                    return plane.conn.execute("SELECT COUNT(*) FROM audit_events").fetchone()[0]
+                                after_request=audit_count(self.plane)
                                 self.assertEqual(f.request_port_web_rollback(self.plane,OWNER_A,"portal",rollback["digest"]),request_rb)
+                                self.assertEqual(audit_count(self.plane),after_request)
+                                self.assertEqual(operator_rollback("rollback-status")["intent_status"],"WITHIN_REVIEW_WINDOW")
                                 self.assertNotIn("port_web_rollback_intent",sync.server_report_agent_lifecycle(self.plane,auth,body))
                                 rb_reply=sync.server_report_agent_lifecycle(self.plane,auth,caps)
                                 self.assertEqual(rb_reply["port_web_rollback_intent"],rb_intent)
@@ -5123,10 +5132,16 @@ class HsiServiceHostnames(unittest.TestCase):
                                 rb_ack=f.store_agent_port_rollback_observation(ap,rb_intent,root=str(agent_root),
                                     observed_epoch=rb_intent["server_epoch"])
                                 self.assertEqual(rb_ack["local_state"],"PORT_NOT_ARMED")
+                                after_agent_ack=audit_count(ap)
                                 self.assertEqual(f.store_agent_port_rollback_observation(ap,rb_intent,root=str(agent_root),
                                     observed_epoch=rb_intent["server_epoch"]),rb_ack)
+                                self.assertEqual(audit_count(ap),after_agent_ack)
                                 self.assertEqual(sync.server_report_agent_lifecycle(self.plane,auth,
                                     {**caps,"port_web_rollback_ack":rb_ack})["port_web_rollback_ack"],rb_ack)
+                                after_server_ack=audit_count(self.plane)
+                                self.assertEqual(f.port_rollback_delivery(self.plane,auth,rb_intent["server_epoch"],
+                                    ack=rb_ack)["port_web_rollback_ack"],rb_ack)
+                                self.assertEqual(audit_count(self.plane),after_server_ack)
                                 native=mock.Mock(return_value=True)
                                 self.assertEqual(f.review_port_rollback_readiness(self.plane,sid,native_current=native)["state"],
                                     "AGENT_RETIREMENT_PENDING")
@@ -5136,6 +5151,10 @@ class HsiServiceHostnames(unittest.TestCase):
                                      mock.patch("frp_server_config.load_config",return_value=cfg):
                                     self.assertEqual(owner.reconcile_port_rollback_readiness()["state"],"AGENT_RETIREMENT_PENDING")
                                 with mock.patch("time.time",return_value=rb_intent["expires_at"]):
+                                    self.assertEqual(operator_rollback("rollback-status")["state"],"REQUEST_EXPIRED")
+                                    with self.assertRaisesRegex(ValueError,"outside its review window; cancel explicitly"):
+                                        f.request_port_web_rollback(self.plane,OWNER_A,"portal",rollback["digest"])
+                                    self.assertEqual(f._port_rollback_record(self.plane,sid)["intent"],rb_intent)
                                     self.assertEqual(f.port_rollback_delivery(self.plane,auth,rb_intent["server_epoch"]),{})
                                     with self.assertRaisesRegex(ValueError,"expired"):
                                         f.review_port_rollback_readiness(self.plane,sid,native_current=native)

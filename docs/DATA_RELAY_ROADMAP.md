@@ -972,6 +972,8 @@ Batch A starts with separating accepted connection ownership from shared fronten
 
 The exact suspension recovery review supports lost-reply reconciliation only when the current attempt is still the archived transition’s exact successor under fresh native checks. It does not rotate that attempt again. The isolated continuity contract covers wrong-digest and operator-stop refusals, the fresh inactive challenge, signed Agent acknowledgement, new registration grant and proof, and continued denial until separate serving verification.
 
+**WP2-C bounded rollback intent coordination:** exact current request and acknowledgement retries at both ends are readbacks, with no duplicate audit operation. An expired previous attempt cannot reopen itself through a replay; exact cancellation is required before a new intent. Operator status reports the review window and epoch separately from durable holds, which remain recoverable only through the existing native owner path.
+
 **WP2-C operator rollback review/status:** the existing Server migration CLI can now review the exact reverse-Port candidate before any mutation and inspect the validated rollback ledger. Fenced Port keeps its reservation; a released FQDN requires explicit eligible Port selection. Review/status redact underlying registry, enrollment and native identity data and do not reserve, enable or claim live serving.
 
 **WP2-C current native serving observation:** an explicit installed-owner, read-only status request checks the current signed child, reserved Port, enrolled identity and native journal/listener, and binds the reported observation to the exact serving selection. The result does not assert successful traffic, authorize access, renew a lease or turn generic status HEALTHY.
