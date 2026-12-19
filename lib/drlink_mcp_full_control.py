@@ -169,7 +169,7 @@ def _local_account_identity(name: str) -> dict:
             "source": identity_digest(after)}
 
 
-def approve_execution_profile(default: str, accounts: dict) -> dict:
+def approve_execution_profile(default: str, accounts: dict, *, generation: str | None = None) -> dict:
     """Create a versioned approval record for an already reviewed local setup.
 
     Internal operator-side contract, not a public MCP method. Persistence and
@@ -206,7 +206,7 @@ def approve_execution_profile(default: str, accounts: dict) -> dict:
         selected[name] = {"identity": evidence, "administrative": spec['administrative'],
                           "roots": roots, "cwd": cwd}
     try:
-        return v24.normalize_approved_execution_profile({"version":1,"generation":secrets.token_hex(32),
+        return v24.normalize_approved_execution_profile({"version":1,"generation":generation or secrets.token_hex(32),
                                                          "default":default,"accounts":selected})
     except ControlPlaneError as exc:
         raise FullControlDenied(str(exc)) from exc

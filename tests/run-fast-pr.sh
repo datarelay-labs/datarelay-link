@@ -266,6 +266,7 @@ python3 tests/test-v24-offline-tombstone-duplicate.py
 echo "=== Native MCP full-control regressions ==="
 python3 tests/test-mcp-server-full-control.py
 python3 tests/test-mcp-full-control-rollout.py
+python3 tests/test-execution-approval-migration.py
 python3 tests/test-mcp-server-self.py
 python3 tests/test-mcp-operator-rollout.py
 python3 tests/test-mcp-native-direct-upgrade.py

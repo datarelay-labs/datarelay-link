@@ -717,7 +717,7 @@ def assert_server_execution_payload_compatible(root,payload):
         raise ConfigError("UEI_SECURITY_FLOOR: incompatible Server execution payload; no downgrade or rollback allowed")
 
 
-def persist_server_execution_approval(root, *, expected_generation, default=None, accounts=None, reviewed_profile=None):
+def persist_server_execution_approval(root, *, expected_generation, default=None, accounts=None, reviewed_profile=None, generation=None):
     """Local operator transaction only. No remote request may call this writer.
 
     Every replacement/withdrawal allocates a fresh generation under the
@@ -738,7 +738,7 @@ def persist_server_execution_approval(root, *, expected_generation, default=None
         current=_server_execution_record(config)
         if (current["generation"] if current else None)!=expected_generation:
             raise ConfigError("Server execution approval changed; review current generation")
-        profile=None if accounts is None else approve_execution_profile(default,accounts)
+        profile=None if accounts is None else approve_execution_profile(default,accounts,generation=generation)
         if profile is not None:
             if reviewed_profile is not None and (profile["default"]!=reviewed_profile["default"]
                     or profile["accounts"]!=reviewed_profile["accounts"]):
@@ -756,6 +756,232 @@ def persist_server_execution_approval(root, *, expected_generation, default=None
         if load_server_execution_record(base)!=record:
             raise ConfigError("Server execution approval persistence unconfirmed")
         return record
+
+
+_LEGACY_PROFILE_DROPIN="etc/systemd/system/drlink-mcp-bridge.service.d/zz-native-full-control.conf"
+_LEGACY_ROLLOUT_BACKUPS="var/backups/drlink-native-mcp"
+_MIGRATION_RECEIPT="execution-migration.json"
+_READ_ONLY_PERMISSIONS={"host-info","process-read","file-read"}
+
+
+class ExecutionMigrationRefused(ConfigError):
+    """No verified prior approval: nothing is created and the owner must approve locally."""
+
+
+def _refuse(reason):
+    raise ExecutionMigrationRefused(reason)
+
+
+def _legacy_dropin_evidence(base):
+    """Return (values, sha256) of the unmodified operator-managed legacy profile."""
+    import hashlib
+    from drlink_mcp_full_control import (FullControlDenied,read_managed_profile,
+        managed_profile_environment,validate_managed_full_control_environment)
+    try:
+        values=read_managed_profile(base)
+        if values is None:_refuse("no legacy execution profile is installed")
+        values=validate_managed_full_control_environment(values)
+        raw=(base/_LEGACY_PROFILE_DROPIN).read_bytes()
+        if managed_profile_environment(raw)!=values:_refuse("legacy execution profile changed while being read")
+    except (FullControlDenied,OSError) as exc:
+        _refuse("legacy execution profile is not a verified managed profile: "+type(exc).__name__)
+    return values,hashlib.sha256(raw).hexdigest()
+
+
+def _legacy_rollout_receipt(base,digest):
+    """The newest rollout receipt must still be the applied one for this exact profile."""
+    import json,stat
+    root=base/_LEGACY_ROLLOUT_BACKUPS
+    try:
+        info=root.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022:
+            _refuse("rollout receipt directory is not trusted")
+        names=sorted(path.name for path in root.iterdir() if path.is_dir() and not path.is_symlink())
+    except OSError:
+        _refuse("no operator rollout receipt")
+    for name in reversed(names):
+        path=root/name/"receipt.json"
+        if not path.exists() and not path.is_symlink():continue
+        try:
+            info=path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022 or info.st_size>1<<20:
+                _refuse("an operator rollout receipt is not trusted")
+            receipt=json.loads(path.read_text(encoding="utf-8"))
+        except (OSError,ValueError):
+            _refuse("an operator rollout receipt cannot be read")
+        files=receipt.get("files") if isinstance(receipt,dict) else None
+        entry=files.get(_LEGACY_PROFILE_DROPIN) if isinstance(files,dict) else None
+        if receipt.get("version")!=1 or receipt.get("service")!="drlink-mcp-bridge.service" or not isinstance(entry,dict):
+            continue
+        if receipt.get("status")!="applied":
+            _refuse("the latest operator rollout was rolled back or withdrawn")
+        if entry.get("after")!=digest:
+            _refuse("the installed profile does not match its operator rollout receipt")
+        return name
+    _refuse("no operator rollout receipt")
+
+
+def _legacy_account_settings(values):
+    """Exactly the accounts, roots and directories the legacy profile already allowed."""
+    import pwd
+    from drlink_mcp_full_control import _profile_accounts,legacy_execution_account
+    prefix="DRLINK_MCP_SERVER_"
+    entries=_profile_accounts(values)
+    allowed=values[prefix+"ALLOWED_ROOTS"].split(os.pathsep)
+    administrative=values[prefix+"ADMIN_ENABLED"]=="1"
+    settings={}
+    for name,spec in entries.items():
+        try:entry=pwd.getpwnam(name)
+        except KeyError:_refuse("a legacy execution account no longer exists")
+        if spec["uid"] is not None and spec["uid"]!=entry.pw_uid:_refuse("a legacy execution account UID changed")
+        if entry.pw_uid==0 and not administrative:_refuse("legacy administrative opt-in is not enabled")
+        roots=list(spec.get("roots") or allowed)
+        if not all(any(root==item or root.startswith(item.rstrip("/")+"/") for item in allowed) for root in roots):
+            _refuse("an account root exceeds the legacy allowed roots")
+        settings[name]={"administrative":entry.pw_uid==0,"roots":roots,"cwd":spec.get("cwd") or entry.pw_dir}
+    default=legacy_execution_account(values)
+    if default is None and len(settings)==1:default=next(iter(settings))
+    if default not in settings:_refuse("the legacy profile has no single default account")
+    return default,settings
+
+
+def _legacy_rule_expired(value,now):
+    from datetime import datetime,timezone
+    if value is None:return False
+    try:when=datetime.fromisoformat(str(value).replace("Z","+00:00"))
+    except ValueError:return True
+    if when.tzinfo is None:when=when.replace(tzinfo=timezone.utc)
+    return when<=now
+
+
+def _legacy_rule_plan(base,values,default,settings):
+    """Unbound Server rules that were effective before the upgrade, plus live bound rules."""
+    from datetime import datetime,timezone
+    import drlink_v24 as v24
+    from drlink_control_plane import ControlPlane
+    from drlink_mcp_full_control import legacy_execution_rule_ids
+    frozen=legacy_execution_rule_ids(values)
+    reader=values.get("DRLINK_MCP_SERVER_READ_USER") or None
+    now=datetime.now(timezone.utc)
+    plane=ControlPlane(str(base),read_only=True)
+    try:
+        rules=[]
+        for rule_id,fingerprint in v24.snapshot_legacy_server_execution_rules(plane).items():
+            if not fingerprint or (frozen is not None and frozen.get(rule_id)!=fingerprint):continue
+            row=plane.conn.execute("SELECT * FROM ai_policy_rules WHERE id=?",(rule_id,)).fetchone()
+            if row is None or _legacy_rule_expired(row["expires_at"],now):continue
+            if v24._ai_rule_permissions(plane,row)<=_READ_ONLY_PERMISSIONS and (
+                    reader!=default or settings[default]["administrative"]):continue
+            rules.append({"id":rule_id,"name":row["name"],"row_version":row["row_version"]})
+        bound=plane.conn.execute("SELECT COUNT(*) FROM ai_policy_rules WHERE destination_ref_kind='server' "
+                                 "AND execution_json IS NOT NULL AND enabled=1").fetchone()[0]
+    finally:
+        plane.close()
+    return rules,bound
+
+
+def _bind_legacy_rules(base,rules,account):
+    """Bind each previously effective legacy rule to the one account it already used."""
+    import drlink_v24 as v24
+    from drlink_control_plane import ControlPlane
+    plane=ControlPlane(str(base))
+    try:
+        for item in rules:
+            row=plane.conn.execute("SELECT row_version,execution_json FROM ai_policy_rules WHERE id=?",
+                                   (item["id"],)).fetchone()
+            if row is None or row["execution_json"] is not None or row["row_version"]!=item["row_version"]:
+                raise ConfigError("AI Access rule changed during execution approval migration")
+            v24.set_ai_access_rule(plane,item["name"],execution={"default":account,"accounts":[account]},confirm=True)
+    finally:
+        plane.close()
+
+
+def _write_migration_receipt(snapshot,receipt):
+    """Owner-private proof that this snapshot's upgrade created exactly this approval."""
+    import json
+    path=Path(snapshot)/_MIGRATION_RECEIPT
+    temporary=path.with_name(path.name+".tmp")
+    fd=os.open(temporary,os.O_WRONLY|os.O_CREAT|os.O_TRUNC|os.O_NOFOLLOW,0o600)
+    with os.fdopen(fd,"w",encoding="utf-8") as stream:
+        json.dump(receipt,stream,sort_keys=True)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary,path)
+
+
+def snapshot_owns_execution_migration(root,snapshot):
+    """True only if the live approval is the one this snapshot's own upgrade migrated."""
+    import json,stat
+    try:
+        path=Path(snapshot)/_MIGRATION_RECEIPT
+        info=path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid!=0 or info.st_mode&0o077:return False
+        receipt=json.loads(path.read_text(encoding="utf-8"))
+        live=load_server_execution_record(root)
+    except (OSError,ValueError,ConfigError):
+        return False
+    return bool(live and live["profile"] is not None and isinstance(receipt,dict)
+                and receipt.get("version")==1 and receipt.get("generation")==live["generation"]
+                and receipt.get("machine_id")==live["machine_id"])
+
+
+def migrate_legacy_server_execution_approval(root=None,*,snapshot=None):
+    """Carry a verified operator approval into the protected approval record.
+
+    Nothing is inferred or widened: the account set, roots, default directory,
+    administrative intent and effective AI Access rules are exactly those of the
+    unmodified operator-applied profile. A present record (approved or withdrawn),
+    a missing/stale receipt, an expired or revoked grant or any mismatch creates
+    nothing; the owner then approves locally with `drlink system execution configure`.
+    """
+    import secrets
+    base=Path(root or "/").absolute()
+    try:
+        if server_execution_migration_required(base):
+            return {"status":"SKIPPED","reason":"a local execution approval record already exists"}
+        values,digest=_legacy_dropin_evidence(base)
+        receipt=_legacy_rollout_receipt(base,digest)
+        if os.geteuid()!=0:_refuse("migration requires the local operator")
+        default,settings=_legacy_account_settings(values)
+        rules,bound=_legacy_rule_plan(base,values,default,settings)
+        if not rules and not bound:_refuse("no effective AI Access grant used the legacy profile")
+    except ExecutionMigrationRefused as exc:
+        return {"status":"REFUSED","reason":str(exc)}
+    from drlink_mcp_full_control import FullControlDenied,approve_execution_profile
+    generation=secrets.token_hex(32)
+    try:
+        reviewed=approve_execution_profile(default,settings,generation=generation)
+        if snapshot:
+            _write_migration_receipt(snapshot,{"version":1,"generation":generation,"rollout":receipt,
+                "machine_id":Path("/etc/machine-id").read_text().strip(),"profile_sha256":digest,
+                "rules":[item["id"] for item in rules]})
+        _bind_legacy_rules(base,rules,default)
+        record=persist_server_execution_approval(base,expected_generation=None,default=default,
+            accounts=settings,reviewed_profile=reviewed,generation=generation)
+    except FullControlDenied as exc:
+        raise ConfigError(str(exc)) from exc
+    return {"status":"MIGRATED","reason":"verified operator approval carried over","generation":record["generation"],
+            "accounts":sorted(settings),"default":default,"rules":len(rules)}
+
+
+def _migration_cli(argv):
+    import argparse
+    parser=argparse.ArgumentParser(description="Server execution approval upgrade migration")
+    parser.add_argument("action",choices=("migrate-execution-approval",))
+    parser.add_argument("--root",default="/")
+    parser.add_argument("--snapshot")
+    args=parser.parse_args(argv)
+    try:result=migrate_legacy_server_execution_approval(args.root,snapshot=args.snapshot)
+    except (ConfigError,OSError,ValueError) as exc:
+        print("EXECUTION_APPROVAL_MIGRATION=FAILED reason=%s"%exc)
+        return 1
+    print("EXECUTION_APPROVAL_MIGRATION=%s reason=%s"%(result["status"],result["reason"]))
+    if result["status"]=="MIGRATED":
+        print("EXECUTION_APPROVAL_ACCOUNTS=%s default=%s rules=%d"%(
+            ",".join(result["accounts"]),result["default"],result["rules"]))
+    if result["status"]=="REFUSED":
+        print("EXECUTION_APPROVAL_OWNER_ACTION=sudo drlink system execution configure")
+    return 0
 
 
 def _reapply_config_egress_permissions(path):
@@ -986,3 +1212,7 @@ def config_path(root=None):
     if root is None:
         root = deploy_root()
     return Path(root + '/etc/drlink/config.json')
+
+
+if __name__=="__main__":
+    raise SystemExit(_migration_cli(sys.argv[1:]))

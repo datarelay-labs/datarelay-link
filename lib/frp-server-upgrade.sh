@@ -1152,6 +1152,20 @@ frp_server_upgrade_restore_snapshot_files() {
   return 0
 }
 
+frp_server_upgrade_migrate_execution_approval() {
+  # Carry over only a verified, unexpired operator approval; never create one.
+  local snapshot="$1" py out rc=0
+  py="$(frp_server_fs /usr/local/lib/drlink/frp_server_config.py)"
+  [[ -f "$py" ]] || return 0
+  if [[ "${FRP_SERVER_UPGRADE_HOOK_FAIL:-}" == "execution-migration" ]]; then
+    echo "ERROR: simulated execution approval migration failure" >&2
+    return 1
+  fi
+  out="$(python3 "$py" migrate-execution-approval --root "$(frp_server_fs /)" --snapshot "$snapshot")" || rc=$?
+  [[ -z "$out" ]] || printf '%s\n' "$out"
+  return "$rc"
+}
+
 frp_server_upgrade_rollback() {
   local snapshot="$1"
   # Runtime restoration may need SQLite writes; never keep our copy guard.
@@ -2108,6 +2122,14 @@ frp_server_apply_project_upgrade() {
     echo "ERROR: simulated runtime convergence failure" >&2
     frp_server_upgrade_rollback "$snapshot"
     frp_emit_failure_class HEALTH_CHECK_FAILED
+    return 1
+  fi
+
+  # Last mutation before the version write: the approval record is the commit
+  # point and a later failure rolls back through the snapshot-owned receipt.
+  if ! frp_server_upgrade_migrate_execution_approval "$snapshot"; then
+    frp_server_upgrade_rollback "$snapshot"
+    frp_emit_failure_class EXECUTION_APPROVAL_MIGRATION_FAILED
     return 1
   fi
 

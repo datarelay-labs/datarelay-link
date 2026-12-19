@@ -289,8 +289,14 @@ def restore(root, dest):
     meta = json.loads(meta_path.read_text(encoding='utf-8'))
     files_dir = dest / 'files'
     from frp_server_config import (assert_server_execution_payload_compatible,
-        load_server_execution_record,server_execution_migration_required,ConfigError)
-    assert_server_execution_payload_compatible(root,files_dir)
+        load_server_execution_record,server_execution_migration_required,ConfigError,
+        snapshot_owns_execution_migration)
+    # Only the exact approval this snapshot's own upgrade migrated from the
+    # prior operator profile may be undone with it; any other generation
+    # (reapproval, withdrawal, foreign) keeps the floor.
+    owned=snapshot_owns_execution_migration(root,dest)
+    if not owned:
+        assert_server_execution_payload_compatible(root,files_dir)
     # Software rollback is not execution-approval rollback. An ordinary
     # transaction's snapshot is taken under the existing lifecycle lock;
     # a different generation means it is not a valid authority snapshot.
@@ -304,7 +310,10 @@ def restore(root, dest):
             if snapshot_config.is_symlink():
                 raise ConfigError("Unsafe software rollback config")
             archived=json.loads(snapshot_config.read_text(encoding="utf-8"))
-        if live_marker or (isinstance(archived,dict) and "server_execution_identity" in archived):
+        if owned and (len(config_items)!=1 or not isinstance(archived,dict)
+                or "server_execution_identity" in archived or config_rel in (meta.get("absent") or [])):
+            raise ConfigError("UEI_SECURITY_FLOOR: migrated approval snapshot is not a pre-migration configuration")
+        if not owned and (live_marker or (isinstance(archived,dict) and "server_execution_identity" in archived)):
             live=load_server_execution_record(root) if live_marker else None
             if (len(config_items)!=1 or not isinstance(archived,dict)
                     or archived.get("server_execution_identity")!=live
