@@ -1050,8 +1050,9 @@ coexist_http_fixture() {
 }
 
 coexist_http_cleanup() {
+  run_client co-89-tls-fixture-stop "d='$HTTP_FIXTURE_DIR'; if [ -f \"\$d/tls/tls.pid\" ]; then sudo kill \$(cat \"\$d/tls/tls.pid\") 2>/dev/null || true; fi; sleep 1; sudo rm -rf \"\$d/tls\"" || true
   run_client_confirm_yes co-90-remote-service-cleanup "sudo /usr/local/bin/drlink unset remote-service coexist-web >/dev/null 2>&1 || true; sudo /usr/local/bin/drlink unset remote-service coexist-tls >/dev/null 2>&1 || true" || true
-  run_server co-91-object-cleanup "printf 'y\n' | sudo /usr/local/bin/drlink unset service-object coexist-http >/dev/null 2>&1 || true; printf 'y\n' | sudo /usr/local/bin/drlink unset service-object coexist-tls >/dev/null 2>&1 || true" || true
+  run_server co-91-object-cleanup "printf 'y\n' | sudo /usr/local/bin/drlink unset service-object coexist-http >/dev/null 2>&1 || true" || true
   cleanup_http_fixture || true
 }
 
@@ -1095,29 +1096,44 @@ PY" || return 1
   run_server co443-03-sni-flag-kept "sudo python3 -c \"import json;c=json.load(open('/etc/drlink/config.json'));assert c['remote_service_sni_enabled'] is True and c['deployment_mode']=='single443'\"; sudo systemctl is-active drlink-frontend drlink-server" || return 1
   coexist_http_fixture || return 1
 
-  # TLS service on the Agent: backend terminates TLS with its own certificate.
-  run_client co443-10-tls-fixture "set -e; d='$HTTP_FIXTURE_DIR'; mkdir -p \"\$d/tls\"; cd \"\$d/tls\"; openssl req -x509 -newkey rsa:2048 -nodes -keyout k.pem -out c.pem -days 2 -subj '/CN=$COEXIST_SNI_HOST' -addext 'subjectAltName=DNS:$COEXIST_SNI_HOST' >/dev/null 2>&1; printf 'coexist-tls\n' >index.html; cat >srv.py <<'PY'
-import http.server, ssl, sys
-h=http.server.SimpleHTTPRequestHandler
-s=http.server.ThreadingHTTPServer(('127.0.0.1',18443),h)
-c=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); c.load_cert_chain('c.pem','k.pem')
-s.socket=c.wrap_socket(s.socket,server_side=True); s.serve_forever()
+  # TLS service on the Agent: the backend terminates TLS with its own certificate.
+  # The shared-443 SNI route is built only for the built-in https Remote Service
+  # (published service_type=https), whose local target is 127.0.0.1:443.
+  run_client co443-10-tls-fixture "set -e; d='$HTTP_FIXTURE_DIR'; sudo mkdir -p \"\$d/tls\"; cd \"\$d/tls\"; sudo openssl req -x509 -newkey rsa:2048 -nodes -keyout k.pem -out c.pem -days 2 -subj '/CN=$COEXIST_SNI_HOST' -addext 'subjectAltName=DNS:$COEXIST_SNI_HOST' >/dev/null 2>&1; printf 'coexist-tls\n' | sudo tee index.html >/dev/null; sudo tee srv.py >/dev/null <<'PY'
+import http.server, os, ssl
+os.chdir(os.path.dirname(os.path.abspath(__file__)))
+open('tls.pid', 'w').write(str(os.getpid()))
+s = http.server.ThreadingHTTPServer(('127.0.0.1', 443), http.server.SimpleHTTPRequestHandler)
+c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); c.load_cert_chain('c.pem', 'k.pem')
+s.socket = c.wrap_socket(s.socket, server_side=True); s.serve_forever()
 PY
-nohup python3 srv.py >srv.log 2>&1 </dev/null & echo \$! >\"\$d/tls.pid\"; sleep 1; curl -ksS https://127.0.0.1:18443 | grep -q coexist-tls" || return 1
-  run_server co443-11-tls-object "sudo /usr/local/bin/drlink set service-object coexist-tls type tcp port 18443 && sudo /usr/local/bin/drlink show service-object coexist-tls" || return 1
-  run_client co443-11b-sync "sudo /usr/local/bin/drlink system synchronize" || return 1
-  run_client co443-12-tls-service "sudo /usr/local/bin/drlink set remote-service coexist-tls destination this-host service coexist-tls hostname '$COEXIST_SNI_HOST' enabled && sudo /usr/local/bin/drlink show remote-service coexist-tls" || return 1
-  run_server co443-13-sni-routes "sudo /usr/local/bin/drlink system synchronize >/dev/null 2>&1 || true; sudo ss -ltnp | grep -E ':443 '; sudo ls /etc/drlink | head -20" || true
+sudo chown -R \"\$(id -un)\" \"\$d/tls\"; sudo sh -c \"nohup python3 \$d/tls/srv.py >\$d/tls/srv.log 2>&1 </dev/null &\"; sleep 2; sudo chown -R \"\$(id -un)\" \"\$d/tls\"; curl -ksS https://127.0.0.1:443 | grep -q coexist-tls" || return 1
+  run_client co443-12-tls-service "sudo /usr/local/bin/drlink set remote-service coexist-tls destination this-host service https hostname '$COEXIST_SNI_HOST' enabled && sudo /usr/local/bin/drlink show remote-service coexist-tls" || return 1
+  run_server co443-13-sni-routes "sudo ss -ltnp | grep -E ':443 ' | cut -c1-140; sudo grep -n -E 'stream|ssl_preread|$COEXIST_SNI_HOST' /etc/drlink/frontend.conf | head; sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX' remote-services" || true
 
-  coexist_probe co443-20-baseline sni || return 1
-  coexist_restart_matrix co443 sni || return 1
+  # The shared-443 service SNI route exists only when the product renders a
+  # stream/ssl_preread route for this hostname. Never fabricate it: when it is
+  # absent, record a GAP and verify only control + allocated-port recovery.
+  local sni_arg="sni"
+  if ! ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" "sudo grep -q ssl_preread /etc/drlink/frontend.conf && sudo grep -q '$COEXIST_SNI_HOST' /etc/drlink/frontend.conf" >/dev/null 2>&1; then
+    sni_arg=""
+    note "SINGLE443_SHARED_SERVICE_SNI=GAP frontend.conf has no ssl_preread route for $COEXIST_SNI_HOST (https Remote Service stays service_type=tcp on its allocated port); SNI probes NOT_RUN"
+  fi
+
+  coexist_probe co443-20-baseline $sni_arg || return 1
+  coexist_restart_matrix co443 $sni_arg || return 1
 
   # frontend (shared 443) restart as an additional supervisor/service
   run_server co443-30-frontend-restart "sudo systemctl restart drlink-frontend && sleep 1 && systemctl is-active drlink-frontend" || return 1
-  coexist_wait_recover co443-30-frontend sni || return 1
-  coexist_probe co443-31-after sni || return 1
-  COEXIST_RESULT=PASS
-  note "SINGLE443_COEXISTENCE=PASS control+port endpoint+SNI route concurrently, recovery after server/agent/supervised-child/frontend restarts"
+  coexist_wait_recover co443-30-frontend $sni_arg || return 1
+  coexist_probe co443-31-after $sni_arg || return 1
+  if [[ -n "$sni_arg" ]]; then
+    COEXIST_RESULT=PASS
+    note "SINGLE443_COEXISTENCE=PASS control+port endpoint+SNI route concurrently, recovery after server/agent/supervised-child/frontend restarts"
+  else
+    COEXIST_RESULT=GAP
+    note "SINGLE443_RESTART_RECOVERY=PASS control+allocated-port traffic only; SINGLE443_COEXISTENCE=GAP (shared-443 service SNI not active; not counted as coexistence)"
+  fi
 }
 
 scenario_coexistence() {
