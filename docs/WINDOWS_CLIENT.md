@@ -6,6 +6,12 @@ This client reuses the existing Data Relay Link allocator protocol (bootstrap re
 
 FRP pin: **0.71.0** Windows amd64 (`frp_0.71.0_windows_amd64.zip`).
 
+## Planned Native Runtime lifecycle improvement (NRA)
+
+The [integrated architecture roadmap](DATA_RELAY_ROADMAP.md) plans cross-platform executor and supervisor lifecycle improvements, preserving the Windows Agent's existing identity, permissions, install/recovery and Job Object semantics. A full native executor port is conditional on design evidence and separate scope approval; current PowerShell behavior remains supported. Final native Windows qualification is part of the integrated NRA-6 campaign.
+
+The expanded roadmap adds NRA-2B Agent transport and applicable NRA-4A bounded helper integration with Windows-compatible trust/proxy/account and Job Object contracts. Full Windows native executor (NRA-4B) remains conditional on actual evidence and separate scope, not a completed port. Preserve PowerShell installation/recovery; no claim of installed Windows qualification.
+
 ## Install layout
 
 ```text
@@ -180,3 +186,7 @@ under `ProgramData` persists across reboot.
 - No secrets in `client-state.json` or status/info output
 - CA pin required for first enrollment
 - Identity private key: DPAPI on Windows; plain restricted file only under Linux test root (`FRP_WINDOWS_ROOT`) with a warning
+
+## UEI execution support boundary (target)
+
+Existing SYSTEM lifecycle identity is not an AI execution grant. Use an explicitly approved existing Windows account and actual token/SID/profile/OS rights, not password vault, inherited SYSTEM or user-name substitution. Reuse native Windows executor and Job Object, qualify token identity, profile, file ownership, descendant termination and restart on native Windows. No auto-grant on install/upgrade/rollback; until compatible and configured, deny AI execution while retaining connectivity.

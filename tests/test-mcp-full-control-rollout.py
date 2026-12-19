@@ -16,6 +16,7 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'lib'))
 HELPER = ROOT / "tools/operator-native-mcp-full-control.py"
 if not HELPER.exists():
     HELPER = Path(__file__).with_name("operator-native-mcp-full-control.py")
@@ -133,11 +134,127 @@ class RolloutTests(unittest.TestCase):
             self.assertEqual(rollout.configure_installed(settings, self.layout)["status"], "already configured")
         self.assert_untouched()
 
+    def test_optional_account_cwd_uses_runtime_home_without_mutating_profile(self):
+        from types import SimpleNamespace
+        name = self.account.pw_name
+        entry = {"uid": self.account.pw_uid}
+        settings = {"exec_accounts": {name: entry}, "roots": [self.account.pw_dir]}
+        self.assertEqual(rollout.effective_profile_cwd(name, entry), self.account.pw_dir)
+        with patch.object(rollout.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as probe:
+            rollout.verify_selected_worker(settings, self.layout)
+        self.assertIn(self.account.pw_dir, probe.call_args.args[0])
+        self.assertEqual(entry, {"uid": self.account.pw_uid})
+        with self.assertRaisesRegex(rollout.RolloutError, "changed after review"):
+            rollout.effective_profile_cwd(name, {"uid": self.account.pw_uid + 1})
+
+    def test_running_profile_reader_exact_keys_and_invalid_values(self):
+        from drlink_mcp_full_control import running_profile_environment_values, FullControlDenied
+        key = b"DRLINK_MCP_SERVER_EXEC_USER"
+        raw = b"UNRELATED=private\0" + key + b"=operator\0" + key + b"\xff=ignored\0"
+        expected = {key.decode("ascii"): "operator"}
+        self.assertEqual(running_profile_environment_values(raw), expected)
+        for invalid in (key+b"=operator\0"+key+b"=other\0", key+b"=\xff\0",
+                        b"x"*(1024*1024+1)):
+            with self.subTest(size=len(invalid)), self.assertRaises(FullControlDenied):
+                running_profile_environment_values(invalid)
+        from io import BytesIO
+        with patch.object(rollout.subprocess, "check_output", return_value="123\n"), \
+             patch("builtins.open", return_value=BytesIO(raw)):
+            self.assertEqual(rollout.running_profile_environment(), expected)
+        with patch.object(rollout.subprocess, "check_output", return_value="123\n"), \
+             patch("builtins.open", return_value=BytesIO(key+b"=\xff\0")):
+            with self.assertRaisesRegex(rollout.RolloutError, "encoding"):
+                rollout.running_profile_environment()
+
+    def test_legacy_profile_semantics_not_serialization_order(self):
+        from drlink_mcp_full_control import managed_profile_environment
+        prefix = "DRLINK_MCP_SERVER_"
+        settings = rollout.multi_account_profile([self.account.pw_name], [str(self.root)],
+            self.account.pw_uid == 0, reader=self.account.pw_name if self.account.pw_uid else None)
+        settings.update(legacy_account=self.account.pw_name,legacy_rules={"old":"a"*64})
+        values = rollout._profile_environment(settings)
+        lines = rollout.dropin(settings).decode().splitlines()
+        prior = ("# Previous generator\n [Service] \n" + "\n".join(
+            "  " + line.replace("Environment=", "Environment = ",1) + "  "
+            for line in reversed(lines[2:]))+"\n").encode()
+        self.assertEqual(managed_profile_environment(prior),managed_profile_environment(rollout.dropin(settings)))
+        self.assertEqual(rollout._existing_profile_settings(values,prior),settings)
+        for invalid in (prior+b"Environment=DRLINK_MCP_SERVER_ADMIN_ENABLED=0\n",
+                        prior+b"ExecStart=/bin/true\n", prior+b"[Unit]\n",
+                        prior+b"Environment=OTHER=1\n", prior+b"Environment=\n"):
+            with self.subTest(invalid=invalid[-60:]), self.assertRaises(rollout.RolloutError):
+                rollout._existing_profile_settings(values,invalid)
+        with self.assertRaises(rollout.RolloutError):
+            rollout._existing_profile_settings(dict(values,DRLINK_MCP_SERVER_ADMIN_ENABLED="2"),prior)
+        changed = dict(values)
+        changed[prefix+"EXEC_ACCOUNTS"] = json.dumps(settings["exec_accounts"],indent=2)
+        self.assertEqual(rollout._existing_profile_settings(changed,prior),settings)
+        changed[prefix+"EXEC_ACCOUNTS"] = '{"x":{"uid":0,"uid":1}}'
+        with self.assertRaises(rollout.RolloutError):
+            rollout._existing_profile_settings(changed,prior)
+
+    def test_diagnostics_reports_profile_mismatch_not_overall_pass(self):
+        from drlink_control_plane import ControlPlane
+        import drlink_mcp_full_control as full
+        import frp_doctor
+        plane = ControlPlane(str(self.layout.root))
+        self.addCleanup(plane.close)
+        values = rollout._profile_environment(self.settings)
+        stored = full.managed_profile_environment(rollout.dropin(self.settings))
+        report = frp_doctor.Report()
+        report.role = "server"
+        report.scope = "mcp"
+        with patch.object(full,"read_managed_profile",return_value=stored), \
+             patch.object(ControlPlane,"_native_mcp_runtime_settings",
+                return_value=dict(values,DRLINK_MCP_SERVER_ADMIN_ENABLED="1" if values["DRLINK_MCP_SERVER_ADMIN_ENABLED"]=="0" else "0")), \
+             patch("drlink_mcp_tls.doctor_checks",return_value=[{"id":"mcp_tls","status":"PASS","summary":"fixture TLS"}]):
+            self.assertEqual(plane.native_mcp_runtime_status()["profile_consistency"],"MISMATCH")
+            self.assertEqual(plane.native_mcp_local_accounts(),[])
+            self.assertEqual(plane.native_mcp_account_details(),[])
+            self.assertFalse(plane.native_mcp_reader_ready())
+            self.assertEqual(plane.native_mcp_configured_profile()["accounts"],[self.account.pw_name])
+            with patch("drlink_v24.resolve_ai_execution_grant") as resolve:
+                grants=plane.native_mcp_grant_test("fixture","command-exec")
+                self.assertEqual(grants[0]["result"],"NOT TESTED")
+                resolve.assert_not_called()
+            frp_doctor.check_mcp_tls(report,frp_doctor.Paths(str(self.layout.root)))
+        self.assertEqual(report.overall(),"FAIL")
+        self.assertIn("Overall: FAIL",frp_doctor.render_human(report))
+        self.assertTrue(any(c["id"]=="mcp_execution_profile_consistency" and c["status"]==frp_doctor.FAIL for c in report.checks))
+        with patch.object(full,"read_managed_profile",return_value=stored):
+            self.assertEqual(full.managed_profile_consistency(values),("MATCH","Stored and running execution settings match"))
+            self.assertEqual(full.managed_profile_consistency(None)[0],"UNVERIFIED")
+            with patch.object(ControlPlane,"_native_mcp_runtime_settings",return_value=values):
+                self.assertEqual(plane.native_mcp_local_accounts(),[self.account.pw_name])
+                self.assertEqual(plane.native_mcp_account_details()[0]["uid"],self.account.pw_uid)
+            with patch.object(ControlPlane,"_native_mcp_runtime_settings",return_value=None):
+                self.assertEqual(plane.native_mcp_local_accounts(),[])
+                self.assertEqual(plane.native_mcp_grant_test("fixture","command-exec")[0]["result"],"NOT TESTED")
+        with patch.object(full,"read_managed_profile",side_effect=full.FullControlDenied("duplicate")):
+            self.assertEqual(full.managed_profile_consistency(values)[0],"INVALID")
+
+    def test_semantically_equal_review_does_not_rewrite_existing_profile(self):
+        self.installed_runtime()
+        target=self.layout.target(rollout.TARGETS[-1])
+        target.parent.mkdir(parents=True,exist_ok=True)
+        lines=rollout.dropin(self.settings).splitlines()
+        previous=b"# previous format\n[Service]\n"+b"\n".join(reversed(lines[2:]))+b"\n"
+        target.write_bytes(previous)
+        with patch.object(rollout,"running_profile_environment",return_value=rollout._profile_environment(self.settings)), \
+             patch.object(rollout,"verify_selected_worker"), patch.object(rollout,"verify_installed_profile"):
+            plan=rollout.prepare_profile_update(self.settings,self.layout)
+            self.assertFalse(plan["migration"])
+            self.assertEqual(rollout.configure_installed(self.settings,self.layout,reviewed=plan)["status"],"already configured")
+            self.assertEqual(target.read_bytes(),previous)
+            self.mocks[-1].assert_not_called()
+        self.assert_untouched()
+
     def test_migration_preserves_old_scope_and_rolls_back_exact_bytes(self):
         self.installed_runtime()
         target = self.layout.target(rollout.TARGETS[-1])
         target.parent.mkdir(parents=True, exist_ok=True)
-        old_bytes = rollout.dropin(self.settings)
+        lines = rollout.dropin(self.settings).splitlines()
+        old_bytes = b"# Previous generator\n[Service]\n"+b"\n".join(reversed(lines[2:]))+b"\n"
         target.write_bytes(old_bytes)
         old = rollout._profile_environment(self.settings)
         user = self.account.pw_name

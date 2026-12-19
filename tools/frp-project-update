@@ -53,6 +53,9 @@ if [[ ${EUID} -ne 0 && -z "${FRP_SERVER_TEST_ROOT:-}" ]]; then
   exit 1
 fi
 
+# Even an explicitly selected release line must not bypass a pending
+# recovery journal. The ordinary updater cannot resume a DR transaction.
+frp_txn_validate_role server || exit 1
 if ! frp_resolve_project_update_identity; then
   exit 1
 fi
@@ -60,7 +63,28 @@ export FRP_RELEASE_CHANNEL="$FRP_RESOLVED_RELEASE_CHANNEL"
 echo "Resolved release channel : ${FRP_RESOLVED_RELEASE_CHANNEL}"
 echo "Resolved source ref      : ${FRP_RESOLVED_SOURCE_REF}"
 
+# Keep the installed updater in control of compatibility before executing any
+# candidate bootstrap (including --check). Existing artifact authentication
+# remains mandatory; the candidate cannot decide its own security floor.
+frp_server_check_candidate_execution_floor() {
+  local candidate="$1" kind="$2" floor_lib
+  if [[ -f "${_SCRIPT_DIR}/../lib/frp_server_config.py" ]]; then
+    floor_lib="${_SCRIPT_DIR}/../lib"
+  else
+    floor_lib=/usr/local/lib/drlink
+  fi
+  python3 - "$floor_lib" "${FRP_SERVER_TEST_ROOT:-/}" "$candidate" "$kind" <<'PYFLOOR'
+import sys
+sys.path.insert(0,sys.argv[1])
+from frp_server_config import assert_server_execution_candidate_compatible,ConfigError
+from drlink_control_db import ControlPlaneError
+try:assert_server_execution_candidate_compatible(sys.argv[2],sys.argv[3],bundle=sys.argv[4]=="bundle")
+except (ControlPlaneError,ConfigError,OSError,ValueError) as exc:raise SystemExit(str(exc))
+PYFLOOR
+}
+
 if [[ -n "$SOURCE" ]]; then
+  frp_server_check_candidate_execution_floor "$SOURCE" source || exit 1
   # Prefer exact git HEAD for local --source so pretags installs do not emit
   # nonexistent vPROJECT_VERSION Zero-Touch URLs.
   frp_infer_expected_source_ref_from_git_source "$SOURCE"
@@ -114,6 +138,7 @@ frp_verify_sha256 "$expected" "$bundle" >/dev/null || {
   echo "ERROR: downloaded server project update failed SHA256 verification" >&2
   exit 1
 }
+frp_server_check_candidate_execution_floor "$bundle" bundle || exit 1
 chmod 0755 "$bundle"
 
 args=(--upgrade)

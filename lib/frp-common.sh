@@ -3147,6 +3147,56 @@ frp_close_linux_lock_fd() {
   eval "exec ${fd}>&-"
 }
 
+# Cross-language maintenance guard: same stable inode as
+# frp_control_locks.TLS_ISSUANCE_LOCK_REL. Server-only; never wait while
+# holding a lifecycle/DB lock. Fresh installs without a state directory
+# cannot have an active TLS issuer, and must retain legacy migration order.
+frp_acquire_tls_maintenance_lock() {
+  local lock="$1" old_umask
+  local parent="${lock%/*}"
+  if [[ ! -e "$parent" && ! -L "$parent" ]]; then
+    return 0
+  fi
+  frp_require_safe_write_path "$lock" || return 1
+  if [[ ! -d "$parent" || -L "$parent" || ( -e "$lock" && ! -f "$lock" ) ]]; then
+    echo "ERROR: unsafe TLS maintenance lock path." >&2
+    return 1
+  fi
+  old_umask="$(umask)"
+  umask 077
+  if ! frp_open_linux_lock_fd "$lock"; then
+    umask "$old_umask"
+    echo "ERROR: cannot open TLS maintenance lock." >&2
+    return 1
+  fi
+  umask "$old_umask"
+  FRP_TLS_MAINTENANCE_LOCK_FD="$FRP_LINUX_LOCK_FD"
+  if ! python3 - "$FRP_TLS_MAINTENANCE_LOCK_FD" <<'PYTLSLOCK'
+import fcntl, sys
+try:
+    fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)
+except OSError:
+    raise SystemExit(1)
+PYTLSLOCK
+  then
+    frp_close_linux_lock_fd "$FRP_TLS_MAINTENANCE_LOCK_FD"
+    unset FRP_TLS_MAINTENANCE_LOCK_FD
+    echo "ERROR: TLS issuance or maintenance in progress; retry later." >&2
+    return 1
+  fi
+}
+
+frp_release_tls_maintenance_lock() {
+  if [[ -n "${FRP_TLS_MAINTENANCE_LOCK_FD:-}" ]]; then
+    python3 - "$FRP_TLS_MAINTENANCE_LOCK_FD" <<'PYTLSUNLOCK' 2>/dev/null || true
+import fcntl, sys
+fcntl.flock(int(sys.argv[1]), fcntl.LOCK_UN)
+PYTLSUNLOCK
+    frp_close_linux_lock_fd "$FRP_TLS_MAINTENANCE_LOCK_FD"
+    unset FRP_TLS_MAINTENANCE_LOCK_FD
+  fi
+}
+
 frp_acquire_host_role_directory_lock() {
   local lock_dir="${1:-$(frp_host_role_lock_path)}.dir"
   if [[ -L "$lock_dir" || ( -e "$lock_dir" && ! -d "$lock_dir" ) ]]; then

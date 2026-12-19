@@ -57,7 +57,7 @@ class NativeDomainTests(unittest.TestCase):
             self.unit.write_text(domain.target_unit(self.release))
             release, text = domain.read_live_unit()
             self.assertEqual(text, domain.target_unit(self.release))
-            self.unit.write_text("ExecStart=/usr/bin/frps\n")
+            self.unit.write_text("[Service]\nExecStart=/usr/bin/frps\n")
             with self.assertRaisesRegex(RuntimeError, "Unexpected Native MCP Preview executable"):
                 domain.read_live_unit()
 

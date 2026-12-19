@@ -81,6 +81,9 @@ python3 tests/test-agent-online-catalog-edit-sync.py
 python3 tests/test-agent-orphan-restore-no-churn.py
 python3 tests/test-remote-service-upsert-no-churn.py
 python3 tests/test-hsi-service-hostnames.py
+python3 tests/test-hsi-application-intent.py
+python3 tests/test-hsi-publication-domain.py
+python3 tests/test-hsi-certificate-scope.py
 python3 tests/test-zero-touch-doc-contract.py
 python3 tests/test-zero-touch-guided-preflight.py
 python3 tests/test-operator-input-validation.py
@@ -155,7 +158,7 @@ python3 tests/test-zero-touch-customer-proxy.py
 ./tests/test-client-platform.sh
 ./tests/test-install-enrolled-proxy-verification.sh
 for macos_test in ./tests/test-macos-*.sh; do
-  "$macos_test"
+  bash "$macos_test"
 done
 ./tests/test-portability.sh
 ./tests/test-systemd-runtime-prep.sh
@@ -225,9 +228,23 @@ python3 tests/test-mcp-server-local-executor.py
 python3 tests/test-umcp-python-baseline.py
 python3 tests/test-umcp-python-server-retired.py
 python3 tests/test-umcp-oauth-adapter.py
+python3 tests/test-umcp-agent-completion.py
+# Exercise the packaged Rust executable, not an unbuilt Cargo target.
+mcp_target="$(rustc +1.75.0 -vV | sed -n 's/^host: //p')"
+case "$mcp_target" in
+  x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu) ;;
+  *) echo "ERROR: unsupported native Server qualification target: $mcp_target" >&2; exit 1 ;;
+esac
+python3 scripts/verify-native-mcp-server-assets.py --target "$mcp_target"
+python3 scripts/verify-native-runtime-assets.py --target "$mcp_target"
+python3 scripts/check-native-linux-abi.py --target "$mcp_target"
+DRLINK_MCP_SERVER_BINARY="$ROOT/lib/native/$mcp_target/drlink-mcp-server" \
+DRLINK_MCP_NATIVE_LIBRARY="$ROOT/lib/native/$mcp_target/libdrlink_mcp_runtime.so" \
 python3 tests/test-umcp-rust-server.py
+python3 tests/test-native-linux-abi.py
 python3 tests/test-mcp-server-full-control.py
 python3 tests/test-mcp-full-control-rollout.py
+python3 tests/test-execution-approval-migration.py
 python3 tests/test-mcp-native-domain.py
 python3 tests/test-mcp-native-letsencrypt-preflight.py
 python3 tests/test-mcp-native-direct-upgrade.py
@@ -282,6 +299,7 @@ python3 tests/test-fresh-client-trust-bootstrap.py
 ./tests/test-product-upgrade-policy.sh
 ./tests/test-frpctl-doctor.sh
 ./tests/test-port-architecture.sh
+python3 tests/test-port-transition-update-floor.py
 ./tests/test-egress-port-architecture.sh
 ./tests/test-perf-baseline-evidence-contract.sh
 python3 tests/test-perf-baseline-resource-measurement.py
@@ -408,6 +426,20 @@ python3 tests/test-v24-managed-remote-service-wizard.py
 python3 tests/test-v24-wizard-supported-service-choices.py
 python3 tests/test-v24-wizard-group-and-noop.py
 python3 tests/test-egress-session-peer-reauth.py
+# Native Linux IPC requires the real packaged worker and freshly built probe.
+# This is a regression gate, not a replacement for installed User E2E.
+if [[ "$(uname -s)" == Linux ]]; then
+  nra_target="$(rustc +1.75.0 -vV | sed -n 's/^host: //p')"
+  case "$nra_target" in
+    x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu) ;;
+    *) echo "ERROR: unsupported native Egress qualification target: $nra_target" >&2; exit 1 ;;
+  esac
+  cargo +1.75.0 build --locked --target "$nra_target" --manifest-path native/drlink-egress/Cargo.toml --example ipc_probe
+  nra_probe="$ROOT/native/drlink-egress/target/$nra_target/debug/examples/ipc_probe"
+  nra_worker="$ROOT/lib/native/$nra_target/drlink-egress-worker"
+  test -x "$nra_probe" && test -x "$nra_worker"
+  DRLINK_NRA_IPC_PROBE="$nra_probe" DRLINK_NRA_WORKER="$nra_worker" python3 tests/test-nra-egress-handoff.py
+fi
 python3 tests/test-mcp-universal-client-compat.py
 python3 tests/test-session-expiry-admission-only.py
 python3 tests/test-v24-ai-claim-revalidation.py
@@ -433,6 +465,7 @@ python3 tests/test-remote-service-activation-exit.py
 python3 tests/test-doctor-agent-runtime-projection.py
 python3 tests/test-agent-idle-runtime-health.py
 python3 tests/test-v24-mgmt-api-auth.py
+python3 tests/test-nra-allocator-tls-fixture.py
 python3 tests/test-v24-cli-product-scenarios.py
 python3 tests/test-v24-cli-product-closure.py
 python3 tests/test-v24-false-pass-hardening.py

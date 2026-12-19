@@ -126,6 +126,10 @@ frp_write_compatible_systemd_unit \
   "$ROOT/server/drlink-frontend.service" \
   "$WORKDIR/frontend-252.service"
 grep -q '^ProtectSystem=strict' "$WORKDIR/frontend-252.service" || fail "frontend modern unit lost strict"
+for unit in allocator frontend; do
+  grep -q '^ReadWritePaths=-/run/drlink-frontend-source -/run/drlink-frontend-source-tmp$' \
+    "$WORKDIR/$unit-252.service" || fail "dedicated source topology writable paths missing"
+done
 export FRP_TEST_SYSTEMD_VERSION=219
 frp_write_compatible_systemd_unit \
   "$ROOT/server/drlink-frontend.service" \
@@ -135,6 +139,10 @@ if grep -q '^ProtectSystem=' "$WORKDIR/frontend-219.service"; then
 fi
 grep -q '^RuntimeDirectory=drlink/frontend' "$WORKDIR/frontend-219.service" \
   || fail "frontend unit lost RuntimeDirectory on old systemd"
+for version in 219 252; do
+  grep -q '^ExecStartPre=/usr/bin/python3 /usr/local/lib/drlink/frp_frontend.py --recover-installed-web-before-start$' \
+    "$WORKDIR/frontend-$version.service" || fail "frontend prestart recovery hook missing"
+done
 unset FRP_TEST_SYSTEMD_VERSION
 pass "SYSTEMD_OLD_UNIT_COMPAT"
 
@@ -309,9 +317,19 @@ grep -q 'frp_write_compatible_systemd_unit' "$ROOT/install-server.sh" || fail "s
 pass "SERVER_INSTALL_LAYOUT"
 pass "CLIENT_INSTALL_LAYOUT"
 
-grep -qE 'bootstrap-client\.sh \| sudo bash -s -- --upgrade|bash -s -- --upgrade|bootstrap-client\.sh --upgrade' \
-  "$ROOT/install-client.sh" \
-  || fail "upgrade path documented"
+# Installer help must direct existing Agents to the supported product update;
+# the legacy bridge documentation must preserve exact-source digest verification.
+grep -qF 'Use --upgrade / drlink system update product' "$ROOT/install-client.sh" \
+  || fail "supported upgrade path documented"
+grep -qF 'An Enrollment Code is not required for a software update.' "$ROOT/install-client.sh" \
+  || fail "software update does not re-enroll"
+for required in 'immutable full 40-character commit SHA' \
+  '"$expected" == "$actual"' \
+  'FRP_EXPECTED_SOURCE_REF="$COMMIT" FRP_EXPECTED_SOURCE_HEAD="$COMMIT"' \
+  'FRP_BUNDLE_SHA256="$actual" bash bootstrap-client.sh --upgrade'; do
+  grep -qF "$required" "$ROOT/docs/FRP_UPGRADE.md" \
+    || fail "verified legacy upgrade path documented: $required"
+done
 grep -q 'Enrollment Code : NOT REQUIRED' "$ROOT/tests/test-client-upgrade.sh" \
   || fail "upgrade tests"
 pass "CLIENT_SAFE_UPGRADE_PORTABILITY"

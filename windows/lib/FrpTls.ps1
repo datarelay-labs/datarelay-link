@@ -569,7 +569,8 @@ function Invoke-FrpHttpsJson {
         [string]$Body,
         [hashtable]$Headers,
         [string]$CaPath,
-        [int]$TimeoutSec = 30
+        [int]$TimeoutSec = 30,
+        [switch]$PrivateRelay
     )
     if ($Url -notmatch '^https://') {
         throw 'ERROR: only https:// URLs are supported'
@@ -585,7 +586,7 @@ function Invoke-FrpHttpsJson {
     # default. Opt into curl only with FRP_WINDOWS_FORCE_CURL=1.
     $forceDotNetHttp = ($env:FRP_WINDOWS_FORCE_DOTNET_HTTP -eq '1')
     $forceCurl = ($env:FRP_WINDOWS_FORCE_CURL -eq '1')
-    $useCurl = (-not $forceDotNetHttp) -and $forceCurl -and (Get-Command curl.exe -ErrorAction SilentlyContinue)
+    $useCurl = (-not $PrivateRelay) -and (-not $forceDotNetHttp) -and $forceCurl -and (Get-Command curl.exe -ErrorAction SilentlyContinue)
     if ($useCurl) {
         $tmpBody = $null
         $tmpResp = [System.IO.Path]::GetTempFileName()
@@ -629,6 +630,7 @@ function Invoke-FrpHttpsJson {
     try {
         [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $pin.Callback
         $req = [System.Net.HttpWebRequest]::Create($Url)
+        if ($PrivateRelay) { $req.AllowAutoRedirect = $false }
         $req.Method = $Method.ToUpperInvariant()
         $req.ContentType = 'application/json'
         $req.Timeout = $TimeoutSec * 1000

@@ -100,6 +100,950 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
         self.seed.close()
         self.tmp.cleanup()
 
+    def test_ai_init_admission_bounds_opens_without_sharing_connections(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        from unittest import mock
+        entered = threading.Barrier(3)
+        release = threading.Event()
+        lock = threading.Lock()
+        opened = []
+        calls = 0
+        original = self.mod._open_control_plane
+
+        def gated(*args, **kwargs):
+            nonlocal calls
+            with lock:
+                calls += 1
+                number = calls
+            if number <= 2:
+                entered.wait(timeout=5)
+                if not release.wait(5):
+                    raise RuntimeError("test gate timeout")
+            return original(*args, **kwargs)
+
+        with mock.patch.object(self.mod,"_open_control_plane",side_effect=gated):
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                futures = [pool.submit(self.allocator.open_ai_request_plane) for _ in range(4)]
+                try:
+                    entered.wait(timeout=5)
+                    with lock:
+                        self.assertEqual(calls,2)
+                    self.assertFalse(self.allocator._ai_init_gate.acquire(blocking=False))
+                finally:
+                    release.set()
+                for f in futures:
+                    opened.append(f.result(timeout=10))
+        try:
+            self.assertTrue(all(plane is not None for plane in opened))
+            self.assertEqual(len({id(p.conn) for p in opened}),4)
+            self.assertTrue(all(not p.conn.in_transaction for p in opened))
+        finally:
+            for p in opened:
+                if p is not None:
+                    p.close()
+        with mock.patch.object(self.mod,"_open_control_plane",side_effect=RuntimeError("fixture")):
+            with self.assertRaisesRegex(RuntimeError,"fixture"):
+                self.allocator.open_ai_request_plane()
+        self.assertTrue(self.allocator._ai_init_gate.acquire(blocking=False))
+        self.allocator._ai_init_gate.release()
+
+    def test_request_spool_schedule_does_not_share_db_connections(self):
+        from unittest import mock
+        from drlink_control_plane import ControlPlane
+
+        schedule = self.allocator._request_spool_maintenance
+        opened = []
+        try:
+            with mock.patch.object(ControlPlane, "_recover_ai_spool_startup", autospec=True) as startup, \
+                 mock.patch.object(ControlPlane, "_run_ai_spool_periodic", autospec=True) as periodic:
+                def open_request():
+                    plane = self.mod._open_control_plane(
+                        self.allocator.cfg, spool_maintenance=schedule)
+                    self.assertIsNotNone(plane)
+                    opened.append(plane)
+                    return plane
+                first = open_request()
+                second = open_request()
+                self.assertIsNot(first.conn, second.conn)
+                self.assertEqual(startup.call_count, 1)
+                self.assertEqual(periodic.call_count, 0)
+                second._maybe_sweep_ai_job_result_spools()
+                self.assertEqual(periodic.call_count, 0)
+                schedule._last -= schedule.INTERVAL_SECONDS + 1
+                third = open_request()
+                self.assertIsNot(second.conn, third.conn)
+                self.assertEqual(periodic.call_count, 1)
+                # A distinct DB identity forces startup recovery instead of
+                # inheriting the earlier database's maintenance receipt.
+                with tempfile.TemporaryDirectory(prefix="allocator-other-db-") as root:
+                    other = ControlPlane(root, spool_maintenance=schedule)
+                    try:
+                        self.assertEqual(startup.call_count, 2)
+                    finally:
+                        other.close()
+                open_request()
+                self.assertEqual(startup.call_count, 3)
+        finally:
+            for plane in reversed(opened):
+                plane.close()
+
+    def test_native_relay_allocator_attachment_requires_verified_owner_and_uses_tls_dispatch(self):
+        import http.client
+        import threading
+        from unittest import mock
+        import drlink_mcp_tls as tls
+        root=Path(self.tmp.name).resolve()
+        self.mod.atomic_write_json(self.cfg["registry_file"],self.mod.empty_registry())
+        pki=frp_pki.ensure_pki(str(root/"pki"),"127.0.0.1")
+        context=self.mod.allocator_ssl_context({"tls_server_cert":pki["server_crt"],
+                                                "tls_server_key":pki["server_key"]})
+        trust=ssl.create_default_context(cafile=pki["ca_crt"])
+        observer=tls.NativeManagementSourceObserver(root)
+        observers=mock.Mock(spec=tls.NativeManagementSourceObservers)
+        observers.allocator=observer
+        contract=mock.Mock(spec=tls.NativeRelayManagementContract)
+        contract.source_observer=observers
+        proof=mock.Mock(spec=tls.NativeRelayRouteProof)
+        proof.management_contract=contract
+        generation=mock.Mock(spec=tls.NativeRelayFrontendGeneration)
+        generation.base=root
+        generation.verify_routes=proof
+        generation.reload_pending=False
+        generation.verified_generation=None
+        generation.path=root/"frontend.conf"
+        generation.path.write_bytes(b"fixture frontend")
+        generation._master_current.return_value=True
+        generation._workers.return_value={(123,456)}
+        owner=mock.Mock()
+        owner.supervisor._lock=threading.RLock()
+        owner.generation=generation
+        owner.supervisor._allocator=self.allocator
+        owner.supervisor._plane.root=str(root)
+        owner.blocked=False
+        owner._web_stage=None
+        owner.sha256=self.mod.hashlib.sha256(generation.path.read_bytes()).hexdigest()
+        owner.reconcile_lifecycle.return_value={"state":"RECONCILED"}
+        def dispatch(method,path,headers,body,**kwargs):
+            self.assertEqual((method,body),("POST",b"{}"))
+            self.assertIn(path,("/v1/web-relay/status","/v1/web-relay/review"))
+            if path.endswith("/review"):
+                self.assertTrue(owner.blocked)
+            self.assertTrue(kwargs["transport_check"]())
+            self.assertIs(kwargs["verifier"].allocator,self.allocator)
+            self.assertIs(kwargs["shared_frontend"],owner)
+            return 200,{"state":"fixture","activation":"NOT_ACTIVE"}
+        owner.supervisor.handle_private_management.side_effect=dispatch
+        # Direct fixture attachment and automatic owner startup share the
+        # exact same current-generation fence.
+        manual=self.mod.make_allocator_server(self.allocator,"127.0.0.1",0,context,
+            native_source_observer=observer)
+        try:
+            with self.assertRaisesRegex(ValueError,"verified isolated"):
+                manual.attach_native_relay_owner(owner)
+            generation.verified_generation=(owner.sha256,frozenset({(123,456)}))
+            generation._workers.return_value={(123,999)}
+            with self.assertRaisesRegex(ValueError,"verified isolated"):
+                manual.attach_native_relay_owner(owner)
+            generation._workers.return_value={(123,456)}
+        finally:
+            manual.server_close()
+        entered=threading.Event()
+        release=threading.Event()
+        def start_owner():
+            entered.set()
+            if not release.wait(5):
+                raise ValueError("fixture startup deadline")
+            return owner
+        factory=mock.Mock(side_effect=start_owner)
+        server=self.mod.make_allocator_server(self.allocator,"127.0.0.1",0,context,
+            native_source_observer=observer,native_relay_owner_factory=factory)
+        thread=threading.Thread(target=server.serve_forever,kwargs={"poll_interval":.02})
+        thread.start()
+        def request(path="/v1/web-relay/status"):
+            conn=http.client.HTTPSConnection("127.0.0.1",server.server_address[1],
+                                             context=trust,timeout=5)
+            try:
+                conn.request("POST",path,body=b"{}",
+                             headers={"Content-Type":"application/json"})
+                response=conn.getresponse()
+                return response.status,json.loads(response.read())
+            finally:
+                conn.close()
+        try:
+            self.assertTrue(entered.wait(5))
+            self.assertEqual(request()[0],404)
+            self.assertEqual(request("/v1/web-relay/renew")[0],404)
+            owner.supervisor.handle_private_management.assert_not_called()
+            # Once a factory is selected, no second attachment actor can
+            # race its recovery/proof and publish another owner.
+            with self.assertRaisesRegex(ValueError,"verified isolated"):
+                server.attach_native_relay_owner(owner)
+            release.set()
+            deadline=time.monotonic()+5
+            while server.native_relay_owner is None and time.monotonic()<deadline:
+                time.sleep(.01)
+            self.assertIs(server.native_relay_owner,owner)
+            factory.assert_called_once_with()
+            self.assertEqual(request(),(200,{"state":"fixture","activation":"NOT_ACTIVE"}))
+            owner.supervisor.handle_private_management.assert_called_once()
+            # Recovery refuses reserve/material but retains signed review,
+            # status and revoke so an owner can locate its retained lease.
+            owner.reconcile_lifecycle.return_value={"state":"RECOVERY_REQUIRED"}
+            server._reconcile_native_relay()
+            self.assertEqual(request("/v1/web-relay/renew")[0],503)
+            self.assertTrue(server._relay_recovery_required)
+            self.assertTrue(owner.blocked)
+            for path in ("session","material"):
+                self.assertEqual(request("/v1/web-relay/"+path)[0],503)
+            owner.supervisor.handle_private_management.assert_called_once()
+            self.assertEqual(request("/v1/web-relay/review")[0],200)
+            self.assertEqual(request()[0],200)
+            owner.supervisor.handle_private_management.reset_mock()
+            with owner.supervisor._lock:
+                server.native_relay_closing=True
+            self.assertEqual(request()[0],503)
+            owner.supervisor.handle_private_management.assert_not_called()
+            with self.assertRaisesRegex(ValueError,"verified isolated"):
+                server.attach_native_relay_owner(owner)
+        finally:
+            release.set()
+            server.shutdown()
+            thread.join(5)
+            server.server_close()
+        owner.fence_service_shutdown.assert_called_once_with()
+        generation.close.assert_called_once_with()
+
+    def test_installed_observer_cannot_select_unqualified_relay_owner_factory(self):
+        from unittest import mock
+        import drlink_mcp_tls as tls
+        factory=mock.Mock()
+        with mock.patch.object(self.mod.RP,'root_from_cfg',return_value='/'), \
+                mock.patch.object(tls,'_require_installed_source_service'), \
+                mock.patch.object(self.mod,'make_handler') as handler:
+            observer=tls.NativeManagementSourceObserver('/',installed_service='drlink-allocator.service')
+            with self.assertRaisesRegex(ValueError,'explicit isolated source observer'):
+                self.mod.make_allocator_server(self.allocator,'127.0.0.1',0,None,
+                    native_source_observer=observer,native_relay_owner_factory=factory)
+            factory.assert_not_called()
+            handler.assert_not_called()
+
+    def test_installed_recovery_waits_for_dependencies_without_attempting_recovery(self):
+        from unittest import mock
+        import drlink_mcp_tls as tls
+        import frp_frontend as frontend
+        observer=object.__new__(tls.NativeManagementSourceObserver)
+        observer.root=Path('/')
+        observer.installed_service='drlink-allocator.service'
+        allocator=mock.Mock()
+        allocator.config_path='/etc/drlink/config.json'
+        allocator.cfg={}
+        with mock.patch.object(self.mod.RP,'root_from_cfg',return_value='/'), \
+                mock.patch.object(tls,'_require_installed_source_service'), \
+                mock.patch.object(tls.NativeSystemdFrontendIdentity,'_unit',side_effect=[
+                    ValueError('not running'),(123,'fixture','fixture'),(123,'fixture','fixture')]), \
+                mock.patch.object(frontend,'InstalledNativeSourceTopology'), \
+                mock.patch.object(tls,'NativeMcpSourceObserverClient',
+                    side_effect=[FileNotFoundError('not ready'),mock.Mock()]), \
+                mock.patch.object(tls,'installed_relay_management_contract') as build:
+            factory=self.mod._InstalledRelayRecoveryFactory(allocator,observer)
+            self.assertFalse(factory.ready())
+            self.assertFalse(factory.ready())
+            self.assertTrue(factory.ready())
+            self.assertFalse(factory._attempted)
+            build.assert_not_called()
+
+    def test_allocator_main_selects_recovery_only_with_explicit_mode(self):
+        from unittest import mock
+        import drlink_mcp_tls as tls
+        allocator=mock.Mock()
+        allocator.config_path='/etc/drlink/config.json'
+        allocator.cfg={'listen_host':'127.0.0.1'}
+        for explicit in (False,True):
+            args=['frp-port-allocator.py','--config',allocator.config_path]
+            if explicit:
+                args.append('--native-relay-recovery')
+            with self.subTest(explicit=explicit), \
+                    mock.patch.object(sys,'argv',args), \
+                    mock.patch.object(self.mod,'Allocator',return_value=allocator), \
+                    mock.patch.object(self.mod.RP,'root_from_cfg',return_value='/'), \
+                    mock.patch('frp_infrastructure_ports.web_relay_port_pool',return_value={18000,18001,18002,18003}), \
+                    mock.patch.object(tls,'NativeManagementSourceObserver') as observer, \
+                    mock.patch.object(self.mod,'_InstalledRelayRecoveryFactory') as factory, \
+                    mock.patch('drlink_upgrade_reconcile.reconcile_from_allocator',return_value={'ok':True}), \
+                    mock.patch.object(self.mod,'cfg_allocator_listen_port',return_value=6099), \
+                    mock.patch.object(self.mod,'allocator_ssl_context') as ssl_context, \
+                    mock.patch.object(self.mod,'make_allocator_server') as make:
+                self.mod.main()
+                expected_observer=observer.return_value if explicit else None
+                expected_factory=factory.return_value if explicit else None
+                make.assert_called_once_with(allocator,'127.0.0.1',6099,ssl_context.return_value,
+                    native_source_observer=expected_observer,native_relay_owner_factory=expected_factory)
+                make.return_value.serve_forever.assert_called_once()
+                make.return_value.server_close.assert_called_once()
+                if explicit:
+                    factory.assert_called_once_with(allocator,expected_observer)
+                else:
+                    observer.assert_not_called()
+                    factory.assert_not_called()
+
+    def test_installed_recovery_factory_defers_canonical_contract_and_never_replays_failure(self):
+        from unittest import mock
+        import drlink_mcp_tls as tls
+        observer=object.__new__(tls.NativeManagementSourceObserver)
+        observer.root=Path('/')
+        observer.installed_service='drlink-allocator.service'
+        allocator=mock.Mock()
+        allocator.config_path='/etc/drlink/config.json'
+        allocator.cfg={}
+        with mock.patch.object(self.mod.RP,'root_from_cfg',return_value='/'), \
+                mock.patch.object(tls,'_require_installed_source_service'), \
+                mock.patch.object(tls,'installed_relay_management_contract',
+                                  side_effect=ValueError('no assigned source')) as build:
+            factory=self.mod._InstalledRelayRecoveryFactory(allocator,observer)
+            build.assert_not_called()
+            with self.assertRaisesRegex(ValueError,'no assigned source'):
+                factory()
+            build.assert_called_once_with(observer)
+            with self.assertRaisesRegex(ValueError,'cannot be replayed'):
+                factory()
+            build.assert_called_once_with(observer)
+
+    def test_installed_recovery_factory_binds_exact_observer_and_releases_resources(self):
+        from unittest import mock
+        import drlink_mcp_tls as tls
+        factory_type=self.mod._InstalledRelayRecoveryFactory
+        observer=object.__new__(tls.NativeManagementSourceObserver)
+        observer.root=Path('/')
+        observer.installed_service='drlink-allocator.service'
+        observers=object.__new__(tls.NativeManagementSourceObservers)
+        observers.root=Path('/')
+        observers.allocator=observer
+        contract=object.__new__(tls.NativeRelayManagementContract)
+        contract.source_observer=observers
+        allocator=mock.Mock()
+        allocator.config_path='/etc/drlink/config.json'
+        allocator.cfg={}
+        with mock.patch.object(self.mod.RP,'root_from_cfg',return_value='/'), \
+                mock.patch.object(tls,'_require_installed_source_service') as require:
+            factory=factory_type(allocator,observer,contract)
+            require.assert_called_once_with('drlink-allocator.service')
+            other=object.__new__(tls.NativeManagementSourceObserver)
+            other.root=Path('/')
+            other.installed_service='drlink-allocator.service'
+            with self.assertRaisesRegex(ValueError,'canonical allocator observation'):
+                factory_type(allocator,other,contract)
+            with mock.patch.object(self.mod,'make_handler') as handler:
+                with self.assertRaisesRegex(ValueError,'installed recovery owner'):
+                    self.mod.make_allocator_server(allocator,'127.0.0.1',0,None,
+                        native_source_observer=other,native_relay_owner_factory=factory)
+                handler.assert_not_called()
+            allocator.config_path='/tmp/config.json'
+            with self.assertRaisesRegex(ValueError,'canonical allocator observation'):
+                factory.assert_current()
+        owner,plane,cache=mock.Mock(),mock.Mock(),mock.Mock()
+        factory._resources=(owner,plane,cache)
+        with self.assertRaisesRegex(ValueError,'ownership mismatch'):
+            factory.release(mock.Mock())
+        plane.close.assert_not_called()
+        cache._drop_idle.side_effect=RuntimeError('cleanup failed')
+        with self.assertRaisesRegex(RuntimeError,'cleanup failed'):
+            factory.release(owner)
+        plane.close.assert_called_once_with()
+        self.assertIsNone(factory._resources)
+
+    def test_native_relay_failed_start_is_not_replayed(self):
+        from unittest import mock
+        import drlink_mcp_tls as tls
+        root=Path(self.tmp.name).resolve()
+        pki=frp_pki.ensure_pki(str(root/"pki"),"127.0.0.1")
+        context=self.mod.allocator_ssl_context({"tls_server_cert":pki["server_crt"],
+                                                "tls_server_key":pki["server_key"]})
+        observer=tls.NativeManagementSourceObserver(root)
+        factory=mock.Mock(side_effect=ValueError("ambiguous recovery"))
+        server=self.mod.make_allocator_server(self.allocator,"127.0.0.1",0,context,
+            native_source_observer=observer,native_relay_owner_factory=factory)
+        try:
+            server.service_actions()
+            server._relay_job.join(5)
+            self.assertFalse(server._relay_job.is_alive())
+            self.assertTrue(server._relay_recovery_required)
+            self.assertIsNone(server.native_relay_owner)
+            server.service_actions()
+            factory.assert_called_once_with()
+        finally:
+            server.server_close()
+
+    def test_native_deferred_signed_tls_claim_releases_slot_and_keeps_mac(self):
+        import http.client
+        import threading
+        from unittest import mock
+        from drlink_db_watch import get_watcher
+        from drlink_mcp_runtime import open_native_deadline_queue
+        queue = open_native_deadline_queue(1)
+        if queue is None:
+            self.skipTest("new native deadline queue unavailable")
+        queue.stop()
+        queue.close()
+        root = Path(self.tmp.name)
+        key, pub, mac = _write_identity(root / "agent", MACHINE_A, "agent-a")
+        state = self.mod.empty_registry()
+        state["clients"][MACHINE_A] = {
+            "hostname": "agent-a", "services": {}, "mgmt_status": "enrolled",
+            "mgmt_pubkey": pub, "mgmt_mac_key": mac,
+        }
+        self.mod.atomic_write_json(self.cfg["registry_file"], state)
+        pki = frp_pki.ensure_pki(str(root / "pki"), "127.0.0.1")
+        ctx = self.mod.allocator_ssl_context({"tls_server_cert":pki["server_crt"],
+                                             "tls_server_key":pki["server_key"]})
+        trust = ssl.create_default_context(cafile=pki["ca_crt"])
+        with mock.patch.object(self.mod,"ALLOCATOR_MAX_CONCURRENT",2):
+            server = self.mod.make_allocator_server(self.allocator,"127.0.0.1",0,ctx)
+        server.max_parked = 2
+        server.enable_native_ingress()
+        self.assertIsNotNone(server.native_accept)
+        server.enable_native_deferred()
+        thread = threading.Thread(target=server.serve_forever,kwargs={"poll_interval":.01})
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join,2)
+        self.addCleanup(server.shutdown)
+        watcher=get_watcher(self.seed.db_file)
+        self.addCleanup(watcher.stop)
+        port=server.server_address[1]
+        path="/v1/ai-jobs/claim"
+        body=b'{"limit":1,"wait_ms":6000}'
+        headers,_,nonce,_=_signed_headers(key,MACHINE_A,body,MGMT.MGMT_OP_AI_JOB_CLAIM,"POST",path)
+        headers["Connection"]="close"
+        def open_claim(request_headers, payload=body):
+            c=http.client.HTTPSConnection("127.0.0.1",port,context=trust,timeout=10)
+            c.request("POST",path,payload,request_headers)
+            return c
+        def read(c):
+            try:
+                r=c.getresponse()
+                return r.status,json.loads(r.read())
+            finally:
+                c.close()
+        # Verify the exact signed response bytes using the enrolled key.
+        def verify(payload, expected_nonce):
+            self.assertEqual(payload["request_nonce"],expected_nonce)
+            received=payload.pop("response_hmac")
+            self.assertEqual(received,MGMT.hmac_hex(mac,MGMT.canonical_json(payload)))
+        def wait_for_ingress_release():
+            # Two slots, at most one continuation worker. Once both slots
+            # are observed free, the previous ingress has unwound; a timer
+            # wake can no longer consume all ingress capacity.
+            self.assertTrue(server._slot_sem.acquire(timeout=2))
+            try:
+                self.assertTrue(server._slot_sem.acquire(timeout=2))
+                server._slot_sem.release()
+            finally:
+                server._slot_sem.release()
+        first=open_claim(headers)
+        self.addCleanup(first.close)
+        deadline=time.monotonic()+2
+        while watcher.subscription_count()<1 and time.monotonic()<deadline:
+            time.sleep(.005)
+        self.assertEqual(watcher.subscription_count(),1)
+        wait_for_ingress_release()
+        # The shared claim-work gate may temporarily refuse ingress while
+        # a continuation is executing. Once admitted, the same nonce must
+        # be rejected as replay; SERVER_BUSY itself must never consume it.
+        deadline = time.monotonic() + 2
+        while True:
+            code,payload=read(open_claim(headers))
+            if code != 503:
+                break
+            self.assertEqual(payload["error_class"],"SERVER_BUSY")
+            self.assertLess(time.monotonic(),deadline,payload)
+            time.sleep(.02)
+        self.assertEqual(code,403,payload)
+        self.assertEqual(payload["error_class"],"REPLAY_REJECTED")
+        wait_for_ingress_release()
+        # Another admitted empty claim occupies the other parked token,
+        # not another active worker. A third gets a signed empty reply.
+        h2,_,n2,_=_signed_headers(key,MACHINE_A,body,MGMT.MGMT_OP_AI_JOB_CLAIM,"POST",path)
+        # A keep-alive claim must also park without a dedicated worker.
+        h2["Connection"]="keep-alive"
+        second=open_claim(h2)
+        self.addCleanup(second.close)
+        deadline=time.monotonic()+2
+        while watcher.subscription_count()<2 and time.monotonic()<deadline:
+            time.sleep(.005)
+        self.assertEqual(watcher.subscription_count(),2)
+        self.assertEqual(server._parked,2)
+        wait_for_ingress_release()
+        h3,_,n3,_=_signed_headers(key,MACHINE_A,body,MGMT.MGMT_OP_AI_JOB_CLAIM,"POST",path)
+        h3["Connection"]="close"
+        code,payload=read(open_claim(h3))
+        self.assertEqual(code,200,payload)
+        verify(payload,n3)
+        self.assertEqual(payload["jobs"],[])
+        wait_for_ingress_release()
+        # Another persistent request shares the same cap.
+        legacy_headers,_,legacy_nonce,_=_signed_headers(key,MACHINE_A,body,MGMT.MGMT_OP_AI_JOB_CLAIM,"POST",path)
+        legacy_headers["Connection"]="keep-alive"
+        code,payload=read(open_claim(legacy_headers))
+        self.assertEqual(code,200,payload)
+        verify(payload,legacy_nonce)
+        self.assertEqual(payload["jobs"],[])
+        self.assertEqual(server._parked,2)
+        # Real SQLite enqueue wakes a native token. A single job cannot
+        # be delivered twice even when both subscriptions are signalled.
+        job=self.seed.enqueue_ai_job(principal_id=None,endpoint_object_id=None,
+            client_id=MACHINE_A,capability="read_file",arguments={"path":"/fixture"},
+            patterns=["/fixture"],timeout=30)
+        from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+        with ThreadPoolExecutor(max_workers=2) as readers:
+            pending={readers.submit(read,first):nonce,readers.submit(read,second):n2}
+            ready,_=wait(pending,timeout=3,return_when=FIRST_COMPLETED)
+            self.assertEqual(len(ready),1)
+            done=ready.pop()
+            status,payload=done.result()
+            self.assertEqual(status,200,payload)
+            verify(payload,pending.pop(done))
+            self.assertEqual([r["id"] for r in payload["jobs"]],[job])
+            claimed=payload["jobs"][0]
+            self.assertEqual(self.seed.conn.execute("SELECT status FROM ai_jobs WHERE id=?",(job,)).fetchone()[0],"running")
+            wait_for_ingress_release()
+            self.assertEqual(watcher.subscription_count(),1)
+            # Completion must get the remaining active capacity while another
+            # authenticated request remains parked.
+            complete_path="/v1/ai-jobs/complete"
+            complete=json.dumps({"id":job,"claim_token":claimed["claim_token"],
+                "attempt_id":claimed["attempt_id"],"result":{"ok":True}}).encode()
+            ch,_,cn,_=_signed_headers(key,MACHINE_A,complete,MGMT.MGMT_OP_AI_JOB_COMPLETE,"POST",complete_path)
+            ch["Connection"]="close"
+            c=http.client.HTTPSConnection("127.0.0.1",port,context=trust,timeout=4)
+            c.request("POST",complete_path,complete,ch)
+            status,payload=read(c)
+            self.assertEqual(status,200,payload)
+            verify(payload,cn)
+            self.assertTrue(payload["ok"])
+            for f,expected_nonce in pending.items():
+                status,payload=f.result(timeout=6)
+                self.assertEqual(status,200,payload)
+                verify(payload,expected_nonce)
+                self.assertEqual(payload["jobs"],[])
+        deadline=time.monotonic()+2
+        while watcher.subscription_count() and time.monotonic()<deadline:
+            time.sleep(.005)
+        self.assertEqual(watcher.subscription_count(),0)
+        wait_for_ingress_release()
+        # Server shutdown retires an outstanding token and its original
+        # TLS socket without sending an unconfirmed result.
+        h4,_,_,_=_signed_headers(key,MACHINE_A,body,MGMT.MGMT_OP_AI_JOB_CLAIM,"POST",path)
+        h4["Connection"]="close"
+        held=open_claim(h4)
+        self.addCleanup(held.close)
+        deadline=time.monotonic()+2
+        while watcher.subscription_count()<1 and time.monotonic()<deadline:
+            time.sleep(.005)
+        self.assertEqual(watcher.subscription_count(),1)
+        wait_for_ingress_release()
+        server.shutdown()
+        thread.join(2)
+        server.server_close()
+        self.assertEqual(watcher.subscription_count(),0)
+        self.assertEqual(server._parked,0)
+        self.assertFalse(server.native_deferred._dispatcher.is_alive())
+        self.assertTrue(server.idle_probe_reader.closed)
+        self.assertIsNone(server.idle_probe_reader.entry)
+        with self.assertRaises((http.client.RemoteDisconnected, OSError)):
+            held.getresponse()
+
+    def test_deferred_idle_probe_never_returns_a_response_or_bypasses_full_validation(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        auth = SimpleNamespace(machine_id=MACHINE_A)
+        handler = SimpleNamespace(server=SimpleNamespace(native_deferred=None),
+                                  send_json=mock.Mock())
+        task = self.mod.DeferredAllocatorClaim(handler, self.allocator, self.seed,
+                                               auth, 1, 25)
+        task._first_step = False
+        with mock.patch.object(self.mod,"_open_control_plane",return_value=None) as opened:
+            self.assertGreater(task.step(),0)
+            opened.assert_not_called()
+            handler.send_json.assert_not_called()
+            job = self.seed.enqueue_ai_job(principal_id=None,endpoint_object_id=None,
+                client_id=MACHINE_A,capability="read_file",arguments={"path":"/fixture"},
+                patterns=["/fixture"],timeout=30)
+            self.assertIsNone(task.step())
+            opened.assert_called_once()
+            self.assertEqual(handler.send_json.call_args.args[0],503)
+            handler.send_json.reset_mock()
+            opened.reset_mock()
+            self.seed.conn.execute("DELETE FROM ai_jobs WHERE id=?",(job,))
+            task.deadline = time.monotonic() - 1
+            self.assertIsNone(task.step())
+            opened.assert_called_once()
+            self.assertEqual(handler.send_json.call_args.args[0],503)
+        task.deadline = time.monotonic() + 25
+        task.db_identity = (-1,-1)
+        self.assertFalse(task._idle_probe())
+        task.db_identity = self.seed._db_ident
+        with mock.patch("drlink_control_db.connect_read_only",side_effect=OSError("fixture")):
+            self.assertFalse(task._idle_probe())
+
+    def test_deferred_claim_rejects_replaced_db_even_at_same_path(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        auth = SimpleNamespace(machine_id=MACHINE_A)
+        for case in ("different-open-inode", "changed-live-inode", "unknown-inode", "same-inode"):
+            with self.subTest(case=case):
+                handler = SimpleNamespace(server=SimpleNamespace(native_deferred=None),
+                                          send_json=mock.Mock())
+                task = self.mod.DeferredAllocatorClaim(handler, self.allocator,
+                                                       self.seed, auth, 1, 25)
+                opened = mock.Mock()
+                opened.db_file = self.seed.db_file
+                ident = self.seed._db_ident
+                opened._db_ident = ((-1, -1) if case == "different-open-inode"
+                                    else ident)
+                opened._db_file_ident.return_value = (
+                    (-1, -1) if case == "changed-live-inode" else
+                    None if case == "unknown-inode" else opened._db_ident)
+                with mock.patch.object(self.allocator, "open_ai_request_plane",
+                                       return_value=opened), \
+                     mock.patch.object(self.mod.MGMT_SYNC, "resume_deferred_ai_claim",
+                                       return_value=(200, {"jobs": []})) as resume:
+                    self.assertIsNone(task.step())
+                    if case == "same-inode":
+                        resume.assert_called_once_with(opened, auth, 1, False)
+                        self.assertEqual(handler.send_json.call_args.args[0], 200)
+                    else:
+                        resume.assert_not_called()
+                        self.assertEqual(handler.send_json.call_args.args[0], 503)
+                    opened.close.assert_called_once()
+
+    def test_deferred_claim_rejects_actual_same_path_database_replacement(self):
+        import sqlite3
+        from types import SimpleNamespace
+        from unittest import mock
+        handler = SimpleNamespace(server=SimpleNamespace(native_deferred=None),
+                                  send_json=mock.Mock())
+        auth = SimpleNamespace(machine_id=MACHINE_A)
+        task = self.mod.DeferredAllocatorClaim(handler, self.allocator,
+                                               self.seed, auth, 1, 25)
+        path = self.seed.db_file
+        replacement = path.with_name("fixture-replacement.db")
+        # Use a complete SQLite backup and replace only this disposable DB.
+        # Close both connections so no old WAL remains attached.
+        target = sqlite3.connect(str(replacement))
+        try:
+            self.seed.conn.backup(target)
+        finally:
+            target.close()
+        self.seed.close()
+        os.replace(str(replacement), str(path))
+        st = path.stat()
+        self.assertNotEqual((st.st_dev, st.st_ino), task.db_identity)
+        self.assertFalse(task._idle_probe())
+        with mock.patch.object(self.mod.MGMT_SYNC, "resume_deferred_ai_claim") as resume:
+            self.assertIsNone(task.step())
+            resume.assert_not_called()
+        self.assertEqual(handler.send_json.call_args.args[0], 503)
+        # The new DB itself remains usable; the old admission alone is refused.
+        opened = self.allocator.open_ai_request_plane()
+        self.assertIsNotNone(opened)
+        try:
+            self.assertEqual(opened.conn.execute(
+                "SELECT id FROM clients WHERE id=?", (MACHINE_A,)).fetchone()[0], MACHINE_A)
+        finally:
+            opened.close()
+
+    def test_native_claim_work_reserves_completion_and_lifecycle_capacity(self):
+        """Actual TLS: both admission and resume share a claim-only limit.
+
+        Hold one classified claim at a deterministic seam, not a timing
+        race. Another signed claim is refused before nonce/DB mutation;
+        completion and lifecycle still pass their real signed handlers.
+        """
+        import http.client
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest import mock
+        from drlink_db_watch import get_watcher
+        from drlink_mcp_runtime import open_native_deadline_queue
+
+        if not sys.platform.startswith("linux"):
+            self.skipTest("native Linux ingress required")
+        queue = open_native_deadline_queue(1)
+        if queue is None:
+            self.skipTest("native deadline queue unavailable")
+        queue.stop()
+        queue.close()
+        root = Path(self.tmp.name)
+        key, pub, mac = _write_identity(root / "agent", MACHINE_A, "agent-a")
+        state = self.mod.empty_registry()
+        state["clients"][MACHINE_A] = {
+            "hostname": "agent-a", "services": {}, "mgmt_status": "enrolled",
+            "mgmt_pubkey": pub, "mgmt_mac_key": mac,
+        }
+        self.mod.atomic_write_json(self.cfg["registry_file"], state)
+        # Create two already-running jobs; completion must still be admitted
+        # when the only claim work permit is occupied.
+        for _ in range(2):
+            self.seed.enqueue_ai_job(principal_id=None,endpoint_object_id=None,
+                client_id=MACHINE_A,capability="read_file",arguments={"path":"/fixture"},
+                patterns=["/fixture"],timeout=60)
+        jobs = self.seed.claim_ai_jobs(MACHINE_A,limit=2)
+        self.assertEqual(len(jobs),2)
+        pki = frp_pki.ensure_pki(str(root / "pki"), "127.0.0.1")
+        ctx = self.mod.allocator_ssl_context({"tls_server_cert":pki["server_crt"],
+                                             "tls_server_key":pki["server_key"]})
+        trust = ssl.create_default_context(cafile=pki["ca_crt"])
+        with mock.patch.object(self.mod,"ALLOCATOR_MAX_CONCURRENT",2):
+            server = self.mod.make_allocator_server(self.allocator,"127.0.0.1",0,ctx)
+        server.enable_native_ingress()
+        server.enable_native_deferred()
+        self.assertIsNotNone(server.native_deferred)
+        thread = threading.Thread(target=server.serve_forever,kwargs={"poll_interval":.01})
+        thread.start()
+        watcher = get_watcher(self.seed.db_file)
+        entered, release = threading.Event(), threading.Event()
+        resumed, resume_release = threading.Event(), threading.Event()
+        claim_path = "/v1/ai-jobs/claim"
+        complete_path = "/v1/ai-jobs/complete"
+        lifecycle_path = "/v1/agent-lifecycle"
+        body = b'{"limit":1,"wait_ms":25000}'
+        dispatch = self.mod.MGMT_SYNC.handle_allocator_http
+        resume = self.mod.MGMT_SYNC.resume_deferred_ai_claim
+        port = server.server_address[1]
+
+        def blocked_dispatch(plane, method, path, *args, **kwargs):
+            if path == claim_path:
+                entered.set()
+                if not release.wait(8):
+                    raise RuntimeError("claim test release missing")
+            return dispatch(plane,method,path,*args,**kwargs)
+
+        def blocked_resume(*args, **kwargs):
+            resumed.set()
+            if not resume_release.wait(8):
+                raise RuntimeError("resume test release missing")
+            return resume(*args,**kwargs)
+
+        def post(path, payload, op):
+            headers,_,nonce,_ = _signed_headers(key,MACHINE_A,payload,op,"POST",path)
+            headers["Connection"] = "close"
+            connection = http.client.HTTPSConnection("127.0.0.1",port,context=trust,timeout=15)
+            try:
+                connection.request("POST",path,payload,headers)
+                response = connection.getresponse()
+                return response.status,json.loads(response.read()),nonce
+            finally:
+                connection.close()
+
+        def verified(receipt):
+            code,payload,nonce = receipt
+            self.assertEqual(code,200,payload)
+            self.assertEqual(payload["request_nonce"],nonce)
+            received = payload.pop("response_hmac")
+            self.assertEqual(received,MGMT.hmac_hex(mac,MGMT.canonical_json(payload)))
+            return payload
+
+        def check_busy_then_complete(job):
+            status,payload,rejected_nonce = post(claim_path,body,MGMT.MGMT_OP_AI_JOB_CLAIM)
+            self.assertEqual(status,503,payload)
+            self.assertEqual(payload["error_class"],"SERVER_BUSY")
+            self.assertIsNone(self.allocator.check_nonce(MACHINE_A,rejected_nonce,int(time.time())))
+            completion = json.dumps({"id":job["id"],"claim_token":job["claim_token"],
+                "attempt_id":job["attempt_id"],"result":{"ok":True}}).encode()
+            self.assertTrue(verified(post(complete_path,completion,MGMT.MGMT_OP_AI_JOB_COMPLETE))["ok"])
+            self.assertEqual(self.seed.get_ai_job(job["id"])["status"],"done")
+            verified(post(lifecycle_path,b'{"state":"connected"}',MGMT.MGMT_OP_AGENT_LIFECYCLE))
+            # Health/control also has a free ingress slot despite claim work.
+            c = http.client.HTTPSConnection("127.0.0.1",port,context=trust,timeout=4)
+            try:
+                c.request("GET","/healthz",headers={"Connection":"close"})
+                response = c.getresponse()
+                self.assertEqual(response.status,200,response.read())
+            finally:
+                c.close()
+
+        try:
+            with mock.patch.object(self.mod.MGMT_SYNC,"handle_allocator_http",side_effect=blocked_dispatch), \
+                 mock.patch.object(self.mod.MGMT_SYNC,"resume_deferred_ai_claim",side_effect=blocked_resume), \
+                 ThreadPoolExecutor(max_workers=1) as reader:
+                pending = reader.submit(post,claim_path,body,MGMT.MGMT_OP_AI_JOB_CLAIM)
+                try:
+                    self.assertTrue(entered.wait(3))
+                    check_busy_then_complete(jobs[0])
+                    release.set()
+                    self.assertTrue(resumed.wait(3))
+                    check_busy_then_complete(jobs[1])
+                    new_job = self.seed.enqueue_ai_job(principal_id=None,endpoint_object_id=None,
+                        client_id=MACHINE_A,capability="read_file",arguments={"path":"/fixture"},
+                        patterns=["/fixture"],timeout=30)
+                    resume_release.set()
+                    reply = verified(pending.result(timeout=5))
+                    self.assertEqual([job["id"] for job in reply["jobs"]],[new_job])
+                finally:
+                    release.set()
+                    resume_release.set()
+                    # If a test assertion fails while the request is held,
+                    # close its exact listener rather than wait 25 seconds.
+                    if not pending.done():
+                        server.shutdown()
+                        thread.join(2)
+                        server.server_close()
+        finally:
+            release.set()
+            resume_release.set()
+            server.shutdown()
+            thread.join(2)
+            server.server_close()
+            watcher.stop()
+        self.assertEqual(server._parked,0)
+        self.assertTrue(server.try_claim_work())
+        server.release_claim_work()
+
+    def test_native_agent_signed_https_reuse_proxy_and_no_replay(self):
+        import threading
+        from unittest import mock
+        from connect_proxy_fixture import Server as ProxyServer
+        from drlink_agent_proxy import save_proxy, parse_proxy_url
+        from drlink_mcp_runtime import open_native_framed_stream
+        if open_native_framed_stream() is None:
+            self.skipTest("new native framed stream unavailable")
+        root = Path(self.tmp.name)
+        agent_root = root / "agent"
+        key, pub, mac = _write_identity(agent_root, MACHINE_A, "agent-a")
+        state = self.mod.empty_registry()
+        state["clients"][MACHINE_A] = {
+            "hostname": "agent-a", "services": {}, "mgmt_status": "enrolled",
+            "mgmt_pubkey": pub, "mgmt_mac_key": mac,
+        }
+        self.mod.atomic_write_json(self.cfg["registry_file"], state)
+        pki = frp_pki.ensure_pki(str(root / "pki"), "127.0.0.1")
+        ca = agent_root / "etc/frp/allocator-ca.crt"
+        original_ca = Path(pki["ca_crt"]).read_bytes()
+        ca.write_bytes(original_ca)
+        ctx = self.mod.allocator_ssl_context({"tls_server_cert":pki["server_crt"],
+                                             "tls_server_key":pki["server_key"]})
+        server = self.mod.make_allocator_server(self.allocator,"127.0.0.1",0,ctx)
+        server.enable_native_ingress()
+        server.enable_native_deferred()
+        thread = threading.Thread(target=server.serve_forever,kwargs={"poll_interval":.01})
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join,2)
+        self.addCleanup(server.shutdown)
+        port=server.server_address[1]
+        url="https://127.0.0.1:%d/v1/ai-jobs/claim" % port
+        proxy=ProxyServer(("127.0.0.1",0),"fixture:secret")
+        proxy_thread=threading.Thread(target=proxy.serve_forever,daemon=True)
+        proxy_thread.start()
+        self.addCleanup(proxy.server_close)
+        self.addCleanup(proxy.shutdown)
+        def claim():
+            return mgmt._request_json("POST",url,{"limit":1},root=str(agent_root))
+        with mock.patch.dict(os.environ,{"HTTP_PROXY":"http://127.0.0.1:1",
+                                        "HTTPS_PROXY":"http://127.0.0.1:1",
+                                        "NO_PROXY":"*"}), \
+                mock.patch.object(mgmt,"_tls_context",wraps=mgmt._tls_context) as build, \
+                mgmt.agent_management_transport() as session:
+            self.assertIsNotNone(session)
+            self.assertEqual(claim(),{"jobs":[]})
+            first=session.connection
+            first_context=session.context
+            self.assertIsNotNone(first.sock)
+            self.assertEqual(claim(),{"jobs":[]})
+            self.assertIs(session.connection,first)
+            self.assertIs(session.context,first_context)
+            self.assertEqual(build.call_count,1)
+            self.assertEqual(proxy.events,[])
+            # An explicit saved proxy invalidates both cached trust/session
+            # ownership. NO_PROXY must not bypass it.
+            save_proxy(parse_proxy_url("http://fixture:secret@127.0.0.1:%d" %
+                                       proxy.server_address[1]),str(agent_root))
+            self.assertEqual(claim(),{"jobs":[]})
+            proxied=session.connection
+            self.assertIsNot(proxied,first)
+            self.assertIsNone(first.sock)
+            self.assertEqual(claim(),{"jobs":[]})
+            self.assertIs(session.connection,proxied)
+            self.assertEqual(proxy.events,["OK CONNECT 127.0.0.1:%d"%port])
+            self.assertEqual(build.call_count,2)
+            # Once the server has answered, simulate loss of the response.
+            # One signed request was sent; no automatic replay/direct path.
+            with mock.patch.object(session.native,"read",side_effect=OSError("fixture lost response")) as read, \
+                    mock.patch.object(mgmt,"_sign_request_headers",wraps=mgmt._sign_request_headers) as sign:
+                with self.assertRaises(mgmt.MgmtAmbiguousWriteError):
+                    claim()
+                self.assertEqual(read.call_count,1)
+                self.assertEqual(sign.call_count,1)
+            self.assertIsNone(session.connection)
+            self.assertEqual(len(proxy.events),1)
+            self.assertEqual(claim(),{"jobs":[]})
+            self.assertEqual(len(proxy.events),2)
+            ca.write_text("invalid trust")
+            with self.assertRaises(mgmt.MgmtSyncError) as raised:
+                claim()
+            self.assertNotIsInstance(raised.exception,mgmt.MgmtAmbiguousWriteError)
+            self.assertIsNone(session.connection)
+            self.assertEqual(len(proxy.events),2)
+            ca.write_bytes(original_ca)
+            self.assertEqual(claim(),{"jobs":[]})
+            self.assertEqual(len(proxy.events),3)
+            # An idle connection is retired even when no further exchange
+            # occurs; the one reusable idle worker is not per-request.
+            idle_worker=session._idle_worker
+            deadline=time.monotonic()+3
+            while session.connection is not None and time.monotonic()<deadline:
+                time.sleep(.01)
+            self.assertIsNone(session.connection)
+            self.assertIs(session._idle_worker,idle_worker)
+            # A refused authenticated CONNECT must never use Direct.
+            save_proxy(parse_proxy_url("http://fixture:wrong@127.0.0.1:%d" %
+                                       proxy.server_address[1]),str(agent_root))
+            with self.assertRaises(mgmt.MgmtAmbiguousWriteError):
+                claim()
+            self.assertIsNone(session.connection)
+            self.assertEqual(proxy.events[-1],"DENY 407 CONNECT 127.0.0.1:%d"%port)
+            self.assertEqual(len(proxy.events),4)
+        self.assertFalse(idle_worker.is_alive())
+        # The parser's declared length is an exact boundary before auth.
+        import http.client
+        body=b'{"limit":1}'
+        headers,_,nonce,_=_signed_headers(key,MACHINE_A,body,MGMT.MGMT_OP_AI_JOB_CLAIM,
+                                          "POST","/v1/ai-jobs/claim")
+        headers["Content-Length"]=str(len(body)+1)
+        headers["Connection"]="close"
+        client_context=ssl.create_default_context(cafile=str(ca))
+        with mock.patch.object(self.mod,"ALLOCATOR_REQUEST_TIMEOUT_SEC",.2):
+            c=http.client.HTTPSConnection("127.0.0.1",port,context=client_context,timeout=3)
+            try:
+                c.request("POST","/v1/ai-jobs/claim",body,headers)
+                response=c.getresponse()
+                self.assertEqual(response.status,400)
+                response.read()
+            finally:
+                c.close()
+        self.assertIsNone(self.allocator.check_nonce(MACHINE_A,nonce,int(time.time())))
+        # Once response headers/body are partially sent, a native error
+        # may close the TLS connection but must not emit a second response.
+        headers,_,nonce,_=_signed_headers(key,MACHINE_A,body,MGMT.MGMT_OP_AI_JOB_CLAIM,
+                                          "POST","/v1/ai-jobs/claim")
+        headers["Connection"]="close"
+        def fail_write(writer, data, sock):
+            writer(data[:2])
+            raise OSError("fixture partial response")
+        with mock.patch.object(server.native_framed_stream,"write",side_effect=fail_write) as write:
+            c=http.client.HTTPSConnection("127.0.0.1",port,context=client_context,timeout=3)
+            try:
+                c.request("POST","/v1/ai-jobs/claim",body,headers)
+                response=c.getresponse()
+                self.assertEqual(response.status,200)
+                with self.assertRaises(http.client.IncompleteRead):
+                    response.read()
+            finally:
+                c.close()
+            self.assertEqual(write.call_count,1)
+        self.assertEqual(self.allocator.check_nonce(MACHINE_A,nonce,int(time.time())),"replayed request")
+
     def test_ai_claim_authentication_and_nonce_commit_share_registry_lock(self):
         from unittest import mock
         key, pub, mac = _write_identity(Path(self.tmp.name) / "agent", MACHINE_A, "agent-a")
@@ -115,11 +1059,15 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
             key, MACHINE_A, body, MGMT.MGMT_OP_AI_JOB_CLAIM, "POST", path)
         verifier = mgmt.AllocatorMgmtVerifier(self.allocator)
         with mock.patch.object(self.allocator, "registry_lock",
-                               wraps=self.allocator.registry_lock) as lock:
+                               wraps=self.allocator.registry_lock) as lock, \
+                mock.patch.object(self.allocator, "load_nonces", wraps=self.allocator.load_nonces) as load, \
+                mock.patch.object(self.allocator, "save_nonces", wraps=self.allocator.save_nonces) as save:
             code, payload = mgmt.handle_allocator_http(
                 self.seed, "POST", path, headers, body, verifier=verifier)
             self.assertEqual(code, 200, payload)
             self.assertEqual(lock.call_count, 1, "AI admission must acquire registry lock once")
+            self.assertEqual(load.call_count,1,"AI admission loads one lock-owned nonce snapshot")
+            self.assertEqual(save.call_count,1,"unexpired nonce state commits once")
         self.assertEqual(self.allocator.check_nonce(MACHINE_A, nonce, int(time.time())),
                          "replayed request")
         code, payload = mgmt.handle_allocator_http(
@@ -136,6 +1084,27 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
             self.seed, "POST", path, headers, body, verifier=verifier)
         self.assertEqual(code, 403, payload)
         self.assertIsNone(self.allocator.check_nonce(MACHINE_A, rejected_nonce, int(time.time())))
+
+    def test_production_ai_admission_missing_response_key_never_mutates(self):
+        from unittest import mock
+        key,pub,_mac=_write_identity(Path(self.tmp.name)/"agent",MACHINE_A,"agent-a")
+        state=self.mod.empty_registry()
+        state["clients"][MACHINE_A]={"hostname":"agent-a","services":{},
+            "mgmt_status":"enrolled","mgmt_pubkey":pub}
+        self.mod.atomic_write_json(self.cfg["registry_file"],state)
+        verifier=mgmt.AllocatorMgmtVerifier(self.allocator)
+        for op,path,body in (
+            (MGMT.MGMT_OP_AI_JOB_CLAIM,"/v1/ai-jobs/claim",b'{"limit":1}'),
+            (MGMT.MGMT_OP_AI_JOB_COMPLETE,"/v1/ai-jobs/complete",b'{"id":"fixture"}'),
+        ):
+            headers,_,nonce,_=_signed_headers(key,MACHINE_A,body,op,"POST",path)
+            with mock.patch.object(mgmt,"server_claim_ai_jobs") as claim, \
+                    mock.patch.object(mgmt,"server_complete_ai_job") as complete:
+                code,payload=mgmt.handle_allocator_http(self.seed,"POST",path,headers,body,verifier=verifier)
+                self.assertEqual(code,403,payload)
+                claim.assert_not_called()
+                complete.assert_not_called()
+            self.assertIsNone(self.allocator.check_nonce(MACHINE_A,nonce,int(time.time())))
 
     def test_parallel_ai_claim_replay_and_failed_nonce_write_fail_closed(self):
         from concurrent.futures import ThreadPoolExecutor
@@ -678,8 +1647,35 @@ class MgmtApiAuthTests(unittest.TestCase):
         self.assertEqual(owned[0]["endpoint_port"], published["endpoint_port"])
         self.assertEqual(owned[0]["publication_id"], published["publication"]["id"])
         self.assertEqual(owned[0]["machine_id"], MACHINE_A)
+        self.assertIn("public_hostname", owned[0])
+        self.assertIsNone(owned[0]["public_hostname"])
         self.assertEqual(self.server.current_revision(), before)
         self.assertEqual(mgmt.build_catalog_payload(self.server, machine_id=MACHINE_B)["ownedRemoteServices"], [])
+
+    def test_catalog_roundtrip_preserves_public_hostname_and_clear(self):
+        v24.set_service_object(self.server, "web", type="tcp", port=8080, oneshot=True)
+        def publish(hostname):
+            body = json.loads(self._create_body("web-hostname"))
+            body.update({"service": "web", "target_port": 8080, "public_hostname": hostname})
+            return mgmt._request_json("POST", self.base + "/v1/remote-services", body, root=self.agent_tmp)
+        for requested, expected in (("Portal.Example.com.", "portal.example.com"), ("", None)):
+            result = publish(requested)
+            self.assertEqual(result["public_hostname"], expected)
+            revision = self.server.current_revision()
+            catalog = mgmt.fetch_server_catalog(root=self.agent_tmp)
+            owned = catalog["ownedRemoteServices"]
+            self.assertEqual(len(owned), 1)
+            self.assertIn("public_hostname", owned[0])
+            self.assertEqual(owned[0]["public_hostname"], expected)
+            if expected is not None:
+                self.assertEqual(owned[0]["endpoint_host"], expected)
+            else:
+                # Catalog deliberately leaves an unavailable shared endpoint empty;
+                # the Agent can fall back to its enrolled address.
+                self.assertNotEqual(owned[0]["endpoint_host"], "portal.example.com")
+            self.assertEqual(owned[0]["generation"], result["publication_generation"])
+            self.assertEqual(self.server.current_revision(), revision)
+            self.assertEqual(mgmt.build_catalog_payload(self.server, machine_id=MACHINE_B)["ownedRemoteServices"], [])
 
     def test_publication_compare_and_set_rejects_stale_offline_writes(self):
         url = self.base + "/v1/remote-services"
@@ -719,6 +1715,942 @@ class MgmtApiAuthTests(unittest.TestCase):
                                {"expected_publication_version": version(current)}, root=self.agent_tmp)
         self.assertEqual(self._snapshot(), before)
         self.assertEqual(self.server.conn.execute("SELECT public_port FROM published_services WHERE id=?", (recreated["publication_id"],)).fetchone()[0], recreated["endpoint_port"])
+
+    def test_epoch_bound_port_restoration_and_stale_absence(self):
+        url = self.base + "/v1/remote-services"
+        catalog = mgmt.fetch_server_catalog(root=self.agent_tmp)
+        self.assertEqual(catalog["portPublicationEpochCAS"], 1)
+        epoch = catalog["pendingWebPublicationEpoch"]
+        absent = {"id": None, "generation": None}
+        body = json.loads(self._create_body("epoch-port"))
+        body.update(expected_publication_version=absent, expected_server_epoch=epoch)
+        before = self._snapshot()
+        with self.assertRaisesRegex(mgmt.MgmtSyncError, "PUBLICATION_CONFLICT"):
+            mgmt._request_json("POST", url, dict(body, expected_server_epoch="old"), root=self.agent_tmp)
+        self.assertEqual(self._snapshot(), before)
+        first = mgmt._request_json("POST", url, body, root=self.agent_tmp)
+        version = {"id": first["publication_id"], "generation": first["publication_generation"]}
+        delete = {"expected_publication_version": version, "expected_server_epoch": epoch}
+        before = self._snapshot()
+        with self.assertRaisesRegex(mgmt.MgmtSyncError, "PUBLICATION_CONFLICT"):
+            mgmt._request_json("DELETE", url + "/epoch-port", dict(delete, expected_server_epoch="old"), root=self.agent_tmp)
+        self.assertEqual(self._snapshot(), before)
+        self.assertEqual(mgmt._request_json("DELETE", url+"/epoch-port", delete, root=self.agent_tmp)["status"], "DELETED")
+        before = self._snapshot()
+        with self.assertRaisesRegex(mgmt.MgmtSyncError, "PUBLICATION_CONFLICT"):
+            mgmt._request_json("DELETE", url+"/epoch-port", delete, root=self.agent_tmp)
+        self.assertEqual(self._snapshot(), before)
+        restored = mgmt._request_json("POST", url, dict(body, preserve_endpoint_port=first["endpoint_port"],
+                          require_exact_endpoint_port=True), root=self.agent_tmp)
+        self.assertEqual(restored["endpoint_port"], first["endpoint_port"])
+
+    def test_agent_web_wizard_signed_create_and_edit(self):
+        import io
+        from contextlib import redirect_stdout
+        import drlink_v24_cli as cli
+        from drlink_v24_wizard import ScriptedIO,set_wizard_io
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        agent=ControlPlane(self.agent_tmp)
+        self.addCleanup(agent.close)
+        def run(answers):
+            out=[]
+            set_wizard_io(ScriptedIO(answers,out=out))
+            try:
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(cli.handle_set(agent,["remote-service","portal"]),0)
+            finally:
+                set_wizard_io(None)
+            return "".join(out)
+        # Explicit Port-first review still offers the reviewed FQDN alternative.
+        text=run(["","https","","2","4","3"])
+        self.assertIn("Publication : FQDN",text)
+        self.assertEqual(self._snapshot()["services"],0)
+        # New classified Web service on a confirmed Server: FQDN is the first choice.
+        text=run(["","https","","1","1"])
+        self.assertIn("TLS Mode    : server",text)
+        row=mgmt.cached_pending_web_publications(agent)[0]
+        self.assertEqual(row["destination"],"this-host")
+        self.assertEqual(row["public_hostname"],"portal.web.example.com")
+        run(["2","7","passthrough","1"])
+        row=mgmt.cached_pending_web_publications(agent)[0]
+        self.assertEqual(row["tls_mode"],"passthrough")
+        self.assertEqual(agent.conn.execute("SELECT COUNT(*) FROM agent_remote_services").fetchone()[0],0)
+        self.assertEqual(self._snapshot()["ports"],0)
+
+    def test_agent_cli_pending_fqdn_projection_and_no_legacy_runtime(self):
+        import io
+        from contextlib import redirect_stdout
+        from unittest import mock
+        import drlink_v24_cli as cli
+        import frp_ctl_grammar as grammar
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        agent=ControlPlane(self.agent_tmp)
+        self.addCleanup(agent.close)
+        command=["set","remote-service","portal",
+                 "service","https","publication","fqdn","tls","passthrough","enabled"]
+        self.assertEqual(grammar.match(command,"client")["status"],"ok")
+        output=io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(cli.handle_set(agent,command[1:]),0)
+            self.assertEqual(cli.handle_show(agent,["remote-service","portal"]),0)
+            self.assertEqual(cli.handle_show(agent,["remote-services"]),0)
+        self.assertIn("PENDING_INGRESS",output.getvalue())
+        self.assertIn("portal.web.example.com",output.getvalue())
+        self.assertNotIn("HEALTHY",output.getvalue())
+        self.assertEqual(agent.conn.execute("SELECT COUNT(*) FROM agent_remote_services").fetchone()[0],0)
+        before=self._snapshot()
+        with self.assertRaisesRegex(ControlPlaneError,"migration"):
+            cli.handle_set(agent,["remote-service","portal","publication","port"])
+        self.assertEqual(self._snapshot(),before)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.handle_set(agent,["remote-service","portal","disabled"]),0)
+        pending=mgmt.fetch_server_catalog(root=self.agent_tmp)["ownedPendingWebPublications"][0]
+        self.assertFalse(pending["desired_enabled"])
+        self.assertEqual(pending["tls_mode"],"passthrough")
+        mgmt.apply_catalog_to_agent(agent,{"serviceObjects":[]})
+        self.assertTrue(mgmt.cached_pending_web_publications(agent))
+        with mock.patch.object(mgmt,"fetch_server_catalog",side_effect=mgmt.MgmtSyncError("offline")):
+            with self.assertRaises(mgmt.MgmtSyncError):
+                cli.handle_set(agent,["remote-service","portal","enabled"])
+        self.assertEqual(agent.conn.execute("SELECT COUNT(*) FROM agent_remote_services").fetchone()[0],0)
+        with mock.patch("drlink_control_cli._stdin_is_interactive",return_value=True), \
+             mock.patch("drlink_control_cli._confirm_from_stdin",return_value=True), redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.handle_unset(agent,["remote-service","portal"]),0)
+        self.assertEqual(mgmt.cached_pending_web_publications(agent),[])
+        self.assertEqual(self._snapshot()["ports"],0)
+
+    def test_agent_public_surfaces_discover_server_created_fqdn_without_sync(self):
+        import io
+        from contextlib import redirect_stdout
+        from unittest import mock
+        import drlink_v24_cli as cli
+        import drlink_v24_bundle as bundle
+        from drlink_v24_wizard import ScriptedIO,set_wizard_io
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        agent=ControlPlane(self.agent_tmp)
+        self.addCleanup(agent.close)
+        def reserve():
+            return self.server.reserve_pending_web_publication(MACHINE_A,"portal",
+                destination="this-host",service="https",enabled=True)
+        def clear_cache():
+            with agent.batch():
+                agent.conn.execute("DELETE FROM agent_object_catalog WHERE kind='pending-web-publication'")
+            agent.commit_if_autonomous()
+        first=reserve()
+        self.assertFalse(mgmt.cached_pending_web_publications(agent))
+        before=agent.current_revision()
+        out=io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(cli.handle_show(agent,["remote-service","PORTAL"]),0)
+            self.assertEqual(cli.handle_show(agent,["remote-services"]),0)
+        self.assertEqual(out.getvalue().count("portal.web.example.com"),4)
+        self.assertNotIn("INGRESS_READY",out.getvalue())
+        self.assertEqual(agent.current_revision(),before)
+        self.assertFalse(mgmt.cached_pending_web_publications(agent))
+        # A legacy Port request cannot reinterpret the newly discovered FQDN.
+        with self.assertRaisesRegex(ControlPlaneError,"migration"):
+            cli.handle_set(agent,["remote-service","portal","publication","port"])
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.handle_set(agent,["remote-service","portal","disabled"]),0)
+        current=mgmt.pending_web_catalog_records(mgmt.fetch_server_catalog(root=self.agent_tmp))[1][0]
+        self.assertEqual(current["id"],first["id"])
+        self.assertFalse(current["desired_enabled"])
+        clear_cache()
+        wizard_out=[]
+        set_wizard_io(ScriptedIO(["2","1","y","1"],out=wizard_out))
+        try:
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.handle_set(agent,["remote-service","portal"]),0)
+        finally:
+            set_wizard_io(None)
+        self.assertIn("Publication : FQDN","".join(wizard_out))
+        current=mgmt.pending_web_catalog_records(mgmt.fetch_server_catalog(root=self.agent_tmp))[1][0]
+        self.assertTrue(current["desired_enabled"])
+        clear_cache()
+        exported=bundle.export_configuration_v24(agent,live_pending=True)
+        self.assertIn("publication: fqdn",exported)
+        self.assertIn("portal.web.example.com",exported)
+        clear_cache()
+        # Reject a deletion/recreation between discovery and the confirmed edit.
+        original=v24.change_pending_web_agent
+        raced=False
+        def race(plane,name,fields,**kwargs):
+            nonlocal raced
+            if not raced:
+                raced=True
+                self.server.cancel_pending_web_publication(MACHINE_A,name,
+                    expected_version={"id":current["id"],"generation":current["generation"]},
+                    expected_epoch=current["server_epoch"])
+                reserve()
+            return original(plane,name,fields,**kwargs)
+        with mock.patch.object(v24,"change_pending_web_agent",side_effect=race):
+            with self.assertRaisesRegex(ControlPlaneError,"changed after review"):
+                cli.handle_set(agent,["remote-service","portal","disabled"])
+        clear_cache()
+        with mock.patch("drlink_control_cli._stdin_is_interactive",return_value=True), \
+             mock.patch("drlink_control_cli._confirm_from_stdin",return_value=False),redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.handle_unset(agent,["remote-service","portal"]),1)
+        self.assertTrue(mgmt.pending_web_catalog_records(mgmt.fetch_server_catalog(root=self.agent_tmp))[1])
+        with mock.patch("drlink_control_cli._stdin_is_interactive",return_value=True), \
+             mock.patch("drlink_control_cli._confirm_from_stdin",return_value=True),redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.handle_unset(agent,["remote-service","portal"]),0)
+        self.assertFalse(mgmt.cached_pending_web_publications(agent))
+        self.assertEqual(agent.conn.execute("SELECT COUNT(*) FROM agent_remote_services").fetchone()[0],0)
+        self.assertEqual(self._snapshot()["ports"],0)
+
+    def test_pending_web_discovery_preserves_offline_and_rejects_invalid_authority(self):
+        from unittest import mock
+        import drlink_v24_cli as cli
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        agent=ControlPlane(self.agent_tmp)
+        self.addCleanup(agent.close)
+        self.server.reserve_pending_web_publication(MACHINE_A,"portal",
+            destination="this-host",service="https",enabled=True)
+        catalog=mgmt.fetch_server_catalog(root=self.agent_tmp)
+        mgmt.refresh_pending_web_projection(agent,catalog)
+        with mock.patch.object(mgmt,"fetch_server_catalog",side_effect=mgmt.MgmtUnavailableError("offline")):
+            self.assertEqual(v24.observe_pending_web_agent_records(agent),mgmt.cached_pending_web_publications(agent))
+        with mock.patch.object(mgmt,"fetch_server_catalog",return_value={"serviceObjects":[]}):
+            self.assertEqual(v24.observe_pending_web_agent_records(agent),mgmt.cached_pending_web_publications(agent))
+        with mock.patch.object(mgmt,"fetch_server_catalog",return_value={**catalog,"ownedPendingWebPublications":[{}]}):
+            with self.assertRaises(mgmt.MgmtSyncError):
+                v24.observe_pending_web_agent_records(agent)
+        with agent.batch():
+            agent.conn.execute("DELETE FROM agent_object_catalog WHERE kind='pending-web-publication'")
+        agent.commit_if_autonomous()
+        with mock.patch.object(mgmt,"fetch_server_catalog",side_effect=mgmt.MgmtAuthError("denied")), \
+             mock.patch.object(v24,"set_remote_service_agent") as port:
+            with self.assertRaises(mgmt.MgmtAuthError):
+                cli.handle_set(agent,["remote-service","portal","service","https","enabled"])
+            port.assert_not_called()
+        self.assertEqual(self._snapshot()["ports"],0)
+
+    def test_pending_web_bundle_plan_apply_export_rollback(self):
+        from unittest import mock
+        from drlink_v24_bundle import (prepare_v24_plan, apply_v24_plan,
+            export_configuration_v24, build_v24_rollback_bundle, parse_v24_bundle, format_v24_plan)
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"old.example.com"}')
+        agent=ControlPlane(self.agent_tmp)
+        self.addCleanup(agent.close)
+        empty=export_configuration_v24(agent)
+        text="""configurationBundle:
+  context: agent
+  remoteServices:
+    - name: portal
+      publication: fqdn
+      service: https
+      hostnameIntent: auto
+      tlsMode: passthrough
+      enabled: true
+"""
+        initial=self._snapshot()
+        plan=prepare_v24_plan(agent,text)
+        self.assertEqual(self._snapshot(),initial)
+        self.assertIn("PENDING_INGRESS; not exposed",format_v24_plan(plan))
+        with mock.patch("drlink_v24_runtime.apply_agent_runtime") as activate:
+            self.assertEqual(apply_v24_plan(agent,plan,confirm=True)["status"],"APPLIED")
+            activate.assert_not_called()
+        snapshot=export_configuration_v24(agent)
+        row=parse_v24_bundle(snapshot)["body"]["remoteServices"][0]
+        self.assertEqual((row["publication"],row["hostnameIntent"],row["publicHostname"]),
+                         ("fqdn","auto","portal.old.example.com"))
+        self.assertEqual(row["tlsMode"],"passthrough")
+        self.assertTrue(prepare_v24_plan(agent,snapshot).no_change)
+        self.assertEqual(apply_v24_plan(agent,prepare_v24_plan(agent,snapshot),confirm=True)["status"],"NO_CHANGE")
+        edit=text.replace("enabled: true","enabled: false")
+        stale=prepare_v24_plan(agent,edit)
+        v24.change_pending_web_agent(agent,"portal",{"tls":"server"})
+        with self.assertRaisesRegex(ControlPlaneError,"PUBLICATION_CONFLICT"):
+            apply_v24_plan(agent,stale,confirm=True)
+        self.assertTrue(mgmt.cached_pending_web_publications(agent)[0]["desired_enabled"])
+        rollback=build_v24_rollback_bundle(agent,empty)
+        delete=parse_v24_bundle(rollback)["body"]["remoteServices"][0]
+        self.assertEqual(delete,{"name":"portal","state":"absent","publication":"fqdn"})
+        unchanged=self._snapshot()
+        with mock.patch.object(v24,"detect_server_reachable",return_value=False):
+            self.assertIn("publication: fqdn",export_configuration_v24(agent,live_pending=True))
+            with self.assertRaisesRegex(ControlPlaneError,"Rollback of known pending FQDNs"):
+                build_v24_rollback_bundle(agent,empty)
+        self.assertEqual(self._snapshot(),unchanged)
+        for rejected in (rollback.replace("publication: fqdn","publication: port"),
+                         rollback.replace("state: absent","state: absent\n      service: https")):
+            with self.assertRaises(ControlPlaneError):
+                prepare_v24_plan(agent,rejected)
+            self.assertEqual(self._snapshot(),unchanged)
+        self.assertEqual(apply_v24_plan(agent,prepare_v24_plan(agent,rollback),confirm=True)["status"],"APPLIED")
+        self.assertEqual(mgmt.cached_pending_web_publications(agent),[])
+        explicit=rollback.replace("  sourceRevision: %d\n" % parse_v24_bundle(rollback)["body"]["sourceRevision"],"")
+        self.assertTrue(prepare_v24_plan(agent,explicit).no_change)
+        with mock.patch.object(mgmt,"fetch_server_catalog",side_effect=mgmt.MgmtUnavailableError("offline")):
+            with self.assertRaisesRegex(ControlPlaneError,"pending FQDN"):
+                prepare_v24_plan(agent,explicit)
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"new.example.com"}')
+        rollback=build_v24_rollback_bundle(agent,snapshot)
+        self.assertEqual(apply_v24_plan(agent,prepare_v24_plan(agent,rollback),confirm=True)["status"],"APPLIED")
+        restored=mgmt.cached_pending_web_publications(agent)[0]
+        self.assertEqual(restored["public_hostname"],"portal.old.example.com")
+        self.assertEqual(restored["hostname_intent"],"auto")
+        self.assertEqual(restored["tls_mode"],"passthrough")
+        self.assertEqual(self._snapshot()["ports"],0)
+        self.assertEqual(agent.conn.execute("SELECT COUNT(*) FROM agent_remote_services").fetchone()[0],0)
+
+    def test_pending_web_bundle_second_write_failure_compensates_first(self):
+        from unittest import mock
+        from drlink_v24_bundle import prepare_v24_plan, apply_v24_plan
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        agent=ControlPlane(self.agent_tmp)
+        self.addCleanup(agent.close)
+        text="""configurationBundle:
+  context: agent
+  remoteServices:
+    - name: portal
+      publication: fqdn
+      service: https
+    - name: other
+      publication: fqdn
+      service: http
+"""
+        plan=prepare_v24_plan(agent,text)
+        revision=agent.current_revision()
+        reserve=mgmt.reserve_pending_web_on_server
+        def fail_second(*args,**kwargs):
+            if kwargs.get("name")=="other":
+                raise mgmt.MgmtSyncError("injected second reservation failure")
+            return reserve(*args,**kwargs)
+        with mock.patch.object(mgmt,"reserve_pending_web_on_server",side_effect=fail_second):
+            with self.assertRaisesRegex(ControlPlaneError,"injected second reservation failure"):
+                apply_v24_plan(agent,plan,confirm=True)
+        self.assertEqual(agent.current_revision(),revision)
+        self.assertEqual(mgmt.cached_pending_web_publications(agent),[])
+        self.assertEqual(mgmt.fetch_server_catalog(root=self.agent_tmp)["ownedPendingWebPublications"],[])
+        self.assertEqual(self._snapshot()["ports"],0)
+
+    def test_mixed_bundle_compensates_port_and_fqdn_under_reviewed_versions(self):
+        from unittest import mock
+        import drlink_v24_bundle as bundle
+        from drlink_control_plane import ConcurrencyError
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        agent=ControlPlane(self.agent_tmp)
+        self.addCleanup(agent.close)
+        text="""configurationBundle:
+  context: agent
+  remoteServices:
+    - name: portal
+      publication: fqdn
+      service: https
+    - name: shell
+      destination: this-host
+      service: ssh
+      publicHostname: shell.example.com
+      enabled: true
+"""
+        plan=bundle.prepare_v24_plan(agent,text)
+        self.assertEqual(sum(c.get("port_review") is not None for c in plan.changes),1)
+        before=agent.current_revision()
+        with mock.patch.object(bundle,"_verify_final_pending_web_bundle",
+                               side_effect=ConcurrencyError("injected mixed final conflict")):
+            with self.assertRaisesRegex(ControlPlaneError,"Previous desired configuration was restored"):
+                bundle.apply_v24_plan(agent,plan,confirm=True)
+        catalog=mgmt.fetch_server_catalog(root=self.agent_tmp)
+        self.assertEqual(catalog["ownedRemoteServices"],[])
+        self.assertEqual(catalog["ownedPendingWebPublications"],[])
+        self.assertEqual(agent.current_revision(),before)
+        self.assertEqual(agent.conn.execute("SELECT COUNT(*) FROM agent_remote_services").fetchone()[0],0)
+        self.assertEqual(self._snapshot()["ports"],0)
+
+    def test_port_and_pending_web_share_effective_binding_uniqueness(self):
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        v24.set_service_object(self.server,"shared-web",type="tcp",port=8443,application="https",oneshot=True)
+        for name in ("origin-a","origin-b"):
+            v24.set_network_object(self.server,name,type="ip",value="192.0.2.42",oneshot=True)
+        catalog=mgmt.fetch_server_catalog(root=self.agent_tmp)
+        epoch=catalog["pendingWebPublicationEpoch"]
+        absent={"id":None,"generation":None}
+        def reserve(name,dest):
+            return mgmt.reserve_pending_web_on_server(root=self.agent_tmp,name=name,destination=dest,
+                service="shared-web",enabled=True,expected_publication_version=absent,expected_server_epoch=epoch,
+                expected_selector=mgmt.pending_web_selector_review(mgmt.fetch_server_catalog(root=self.agent_tmp),dest,"shared-web"))
+        first=reserve("portal","origin-a")
+        before=self._snapshot()
+        with self.assertRaisesRegex(ControlPlaneError,"binding already uses"):
+            reserve("duplicate","origin-b")
+        desired={"destination":"origin-b","service":"shared-web","enabled":True}
+        selector=mgmt.pending_web_selector_review(catalog,"origin-b","shared-web",allow_fixed=True)
+        with self.assertRaisesRegex(ControlPlaneError,"binding already uses"):
+            mgmt.reviewed_port_upsert(self.agent_tmp,"legacy",epoch,absent,selector,desired)
+        self.assertEqual(self._snapshot(),before)
+        mgmt.cancel_pending_web_on_server(root=self.agent_tmp,name="portal",
+            expected_publication_version={"id":first["id"],"generation":first["generation"]},expected_server_epoch=epoch)
+        mgmt.reviewed_port_upsert(self.agent_tmp,"legacy",epoch,absent,selector,desired)
+        before=self._snapshot()
+        with self.assertRaisesRegex(ControlPlaneError,"binding already uses"):
+            reserve("portal","origin-a")
+        self.assertEqual(self._snapshot(),before)
+
+    def test_pending_web_bundle_final_conflict_compensates_owned_writes(self):
+        from unittest import mock
+        from drlink_control_plane import ConcurrencyError
+        import drlink_v24_bundle as bundle
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        agent=ControlPlane(self.agent_tmp)
+        self.addCleanup(agent.close)
+        text="""configurationBundle:
+  context: agent
+  remoteServices:
+    - name: portal
+      publication: fqdn
+      service: https
+"""
+        plan=bundle.prepare_v24_plan(agent,text)
+        revision=agent.current_revision()
+        # Conflict at the final boundary, after an acknowledged reservation.
+        with mock.patch.object(bundle,"_verify_final_pending_web_bundle",
+                               side_effect=ConcurrencyError("injected late conflict")):
+            with self.assertRaisesRegex(ControlPlaneError,"Previous desired configuration was restored"):
+                bundle.apply_v24_plan(agent,plan,confirm=True)
+        self.assertEqual(agent.current_revision(),revision)
+        self.assertEqual(mgmt.cached_pending_web_publications(agent),[])
+        self.assertEqual(mgmt.fetch_server_catalog(root=self.agent_tmp)["ownedPendingWebPublications"],[])
+        self.assertEqual(self._snapshot()["ports"],0)
+
+    def test_pending_web_bundle_rollback_fences_remote_only_drift_during_cli_review(self):
+        from unittest import mock
+        from drlink_control_plane import ConcurrencyError
+        import drlink_control_cli as cli
+        import drlink_v24_bundle as bundle
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        agent=ControlPlane(self.agent_tmp)
+        self.addCleanup(agent.close)
+        target=bundle.export_configuration_v24(agent)
+        revision=agent.current_revision()
+        original=bundle.build_v24_rollback_bundle
+        def race(*args,**kwargs):
+            text=original(*args,**kwargs)
+            self.server.reserve_pending_web_publication(MACHINE_A,"new-remote",
+                destination="this-host",service="https",enabled=True)
+            return text
+        with mock.patch.object(agent,"revision_configuration",return_value=target), \
+                mock.patch.object(bundle,"build_v24_rollback_bundle",side_effect=race), \
+                mock.patch.object(cli,"_approve_configuration_mutation") as confirm:
+            with self.assertRaisesRegex(ConcurrencyError,"FQDN inventory changed"):
+                cli._system_revision_rollback(agent,"1")
+            confirm.assert_not_called()
+        self.assertEqual(agent.current_revision(),revision)
+        self.assertFalse(mgmt.cached_pending_web_publications(agent))
+        epoch,rows=mgmt.pending_web_catalog_records(mgmt.fetch_server_catalog(root=self.agent_tmp))
+        self.assertEqual([r["name"] for r in rows],["new-remote"])
+        # The stale empty capture cannot be interpreted as a successful no-op.
+        self.assertTrue(epoch)
+
+    def test_pending_web_bundle_rollback_checks_baseline_after_confirmation(self):
+        from unittest import mock
+        from drlink_control_plane import ConcurrencyError
+        import drlink_v24_bundle as bundle
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        agent=ControlPlane(self.agent_tmp)
+        self.addCleanup(agent.close)
+        target=bundle.export_configuration_v24(agent)
+        v24.set_service_object(self.server,"second-web",type="tcp",port=8443,application="https",oneshot=True)
+        portal=self.server.reserve_pending_web_publication(MACHINE_A,"portal",
+            destination="this-host",service="https",enabled=True)
+        plan=bundle.prepare_v24_rollback(agent,target)
+        self.assertEqual([(c["name"],c["op"]) for c in plan.changes],[("portal","DELETE")])
+        self.server.reserve_pending_web_publication(MACHINE_A,"new-remote",
+            destination="this-host",service="second-web",enabled=True)
+        with mock.patch.object(mgmt,"cancel_pending_web_on_server") as delete:
+            with self.assertRaisesRegex(ConcurrencyError,"FQDN inventory changed"):
+                bundle.apply_v24_plan(agent,plan,confirm=True)
+            delete.assert_not_called()
+        _,rows=mgmt.pending_web_catalog_records(mgmt.fetch_server_catalog(root=self.agent_tmp))
+        self.assertEqual({r["name"] for r in rows},{"portal","new-remote"})
+        self.assertEqual(next(r["id"] for r in rows if r["name"]=="portal"),portal["id"])
+
+    def test_pending_web_bundle_rollback_late_remote_drift_compensates_only_owned_effect(self):
+        from unittest import mock
+        import drlink_v24_bundle as bundle
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        agent=ControlPlane(self.agent_tmp)
+        self.addCleanup(agent.close)
+        target=bundle.export_configuration_v24(agent)
+        v24.set_service_object(self.server,"second-web",type="tcp",port=8443,application="https",oneshot=True)
+        portal=self.server.reserve_pending_web_publication(MACHINE_A,"portal",
+            destination="this-host",service="https",enabled=True)
+        plan=bundle.prepare_v24_rollback(agent,target)
+        revision=agent.current_revision()
+        original=bundle._verify_final_pending_web_bundle
+        created=[]
+        def race(*args,**kwargs):
+            created.append(self.server.reserve_pending_web_publication(MACHINE_A,"new-remote",
+                destination="this-host",service="second-web",enabled=True))
+            return original(*args,**kwargs)
+        with mock.patch.object(bundle,"_verify_final_pending_web_bundle",side_effect=race):
+            with self.assertRaisesRegex(ControlPlaneError,"Previous desired configuration was restored"):
+                bundle.apply_v24_plan(agent,plan,confirm=True)
+        _,rows=mgmt.pending_web_catalog_records(mgmt.fetch_server_catalog(root=self.agent_tmp))
+        by_name={r["name"]:r for r in rows}
+        self.assertEqual(set(by_name),{"portal","new-remote"})
+        self.assertEqual(by_name["portal"]["public_hostname"],portal["public_hostname"])
+        self.assertEqual(by_name["new-remote"]["id"],created[0]["id"])
+        self.assertEqual(agent.current_revision(),revision)
+        fresh=bundle.prepare_v24_rollback(agent,target)
+        self.assertEqual(bundle.apply_v24_plan(agent,fresh,confirm=True)["status"],"APPLIED")
+        self.assertEqual(mgmt.pending_web_catalog_records(mgmt.fetch_server_catalog(root=self.agent_tmp))[1],[])
+
+    def test_pending_web_bundle_rollback_port_effect_uses_exact_compensation(self):
+        from unittest import mock
+        import drlink_v24_bundle as bundle
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        agent=ControlPlane(self.agent_tmp)
+        self.addCleanup(agent.close)
+        target=bundle.export_configuration_v24(agent)
+        body="""configurationBundle:
+  context: agent
+  remoteServices:
+    - name: shell
+      publication: port
+      destination: this-host
+      service: ssh
+"""
+        with mock.patch("drlink_v24_runtime.apply_agent_runtime",return_value={"ok":True}):
+            bundle.apply_v24_plan(agent,bundle.prepare_v24_plan(agent,body),confirm=True)
+        catalog=mgmt.fetch_server_catalog(root=self.agent_tmp)
+        _,old_port=mgmt.reviewed_port_record(catalog,"shell")
+        plan=bundle.prepare_v24_rollback(agent,target)
+        self.assertEqual(plan.changes[0]["port_review"]["prior"]["publication_id"],old_port["publication_id"])
+        revision=agent.current_revision()
+        original=bundle._verify_final_pending_web_bundle
+        def race(*args,**kwargs):
+            self.server.reserve_pending_web_publication(MACHINE_A,"new-remote",
+                destination="this-host",service="https",enabled=True)
+            return original(*args,**kwargs)
+        with mock.patch.object(bundle,"_verify_final_pending_web_bundle",side_effect=race):
+            with self.assertRaisesRegex(ControlPlaneError,"Previous desired configuration was restored"):
+                bundle.apply_v24_plan(agent,plan,confirm=True)
+        catalog=mgmt.fetch_server_catalog(root=self.agent_tmp)
+        _,restored=mgmt.reviewed_port_record(catalog,"shell")
+        self.assertEqual(mgmt.reviewed_port_definition(restored),mgmt.reviewed_port_definition(old_port))
+        self.assertEqual([r["name"] for r in mgmt.pending_web_catalog_records(catalog)[1]],["new-remote"])
+        self.assertEqual(agent.current_revision(),revision)
+
+    def test_pending_web_bundle_absence_never_retargets_existing_port(self):
+        from unittest import mock
+        from drlink_v24_bundle import (prepare_v24_plan,apply_v24_plan,parse_v24_bundle,
+                                      build_v24_rollback_bundle,export_configuration_v24)
+        agent=ControlPlane(self.agent_tmp)
+        self.addCleanup(agent.close)
+        empty=export_configuration_v24(agent)
+        prefix="configurationBundle:\n  context: agent\n  remoteServices:\n    - name: portal\n"
+        create=prefix+"      publication: port\n      destination: this-host\n      service: ssh\n"
+        with mock.patch("drlink_v24_runtime.apply_agent_runtime",return_value={"ok":True}):
+            self.assertEqual(apply_v24_plan(agent,prepare_v24_plan(agent,create),confirm=True)["status"],"APPLIED")
+        original=self._snapshot()
+        self.assertEqual(original["ports"],1)
+        with self.assertRaisesRegex(ControlPlaneError,"existing port publication"):
+            prepare_v24_plan(agent,prefix+"      publication: fqdn\n      state: absent\n")
+        self.assertEqual(self._snapshot(),original)
+        rollback=build_v24_rollback_bundle(agent,empty)
+        self.assertEqual(parse_v24_bundle(rollback)["body"]["remoteServices"],
+                         [{"name":"portal","state":"absent","publication":"port"}])
+        reviewed=prepare_v24_plan(agent,rollback)
+        self.assertEqual([(c["kind"],c["op"]) for c in reviewed.changes],[("remote-service","DELETE")])
+        self.assertEqual(self._snapshot(),original)
+
+    def test_pending_web_bundle_invalid_and_offline_never_falls_back(self):
+        from unittest import mock
+        from drlink_v24_bundle import prepare_v24_plan
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        agent=ControlPlane(self.agent_tmp)
+        self.addCleanup(agent.close)
+        base="configurationBundle:\n  context: agent\n  remoteServices:\n    - name: portal\n      publication: fqdn\n      service: https\n"
+        initial=self._snapshot()
+        for invalid in ("      hostnameIntent: none\n", "      hostnameIntent: explicit\n",
+                        "      publicScheme: http\n      tlsMode: passthrough\n",
+                        "      hostnameIntent: auto\n      publicHostname: BAD.Example.com\n",
+                        "      destination: missing-target\n"):
+            with self.subTest(invalid=invalid),self.assertRaises(ControlPlaneError):
+                prepare_v24_plan(agent,base+invalid)
+            self.assertEqual(self._snapshot(),initial)
+        with mock.patch.object(mgmt,"fetch_server_catalog",side_effect=mgmt.MgmtUnavailableError("offline")), \
+             mock.patch.object(mgmt,"reserve_pending_web_on_server") as write:
+            with self.assertRaisesRegex(ControlPlaneError,"pending FQDN"):
+                prepare_v24_plan(agent,base)
+            write.assert_not_called()
+        self.assertEqual(self._snapshot(),initial)
+
+    def test_pending_web_bundle_compensation_preserves_desired_state(self):
+        from unittest import mock
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"old.example.com"}')
+        agent=ControlPlane(self.agent_tmp)
+        self.addCleanup(agent.close)
+        def observed():
+            epoch,rows=mgmt.pending_web_catalog_records(mgmt.fetch_server_catalog(root=self.agent_tmp))
+            return epoch, next((r for r in rows if r["name"]=="portal"),None)
+        def change(fields, cancel=False, fail_projection=False):
+            epoch,prior=observed()
+            catalog=mgmt.fetch_server_catalog(root=self.agent_tmp)
+            mgmt.refresh_pending_web_projection(agent,catalog)
+            prior_selector=(mgmt.pending_web_selector_review(catalog,prior["destination"],prior["service"])
+                            if prior else None)
+            reviewed=(epoch,prior["id"] if prior else None,prior["generation"] if prior else None)
+            depth=v24._agent_synchronize_lock_enter()
+            agent.conn.execute("BEGIN IMMEDIATE")
+            try:
+                with agent.batch(isolated=True):
+                    if fail_projection:
+                        with mock.patch.object(mgmt,"refresh_pending_web_projection",side_effect=ControlPlaneError("injected projection failure")):
+                            v24.change_pending_web_agent(agent,"portal",fields,cancel=cancel,observed=prior,
+                                reviewed=reviewed,prior_selector_review=prior_selector,_bundle_effect=True)
+                    else:
+                        v24.change_pending_web_agent(agent,"portal",fields,cancel=cancel,observed=prior,
+                            reviewed=reviewed,prior_selector_review=prior_selector,_bundle_effect=True)
+            finally:
+                agent.conn.rollback()
+                v24._agent_synchronize_lock_restore(depth)
+        fields={"service":"https","enabled":"yes","publication":"fqdn"}
+        change(fields)
+        self.assertIsNotNone(observed()[1])
+        self.assertTrue(v24.reconcile_agent_mgmt_side_effects(agent)["ok"])
+        self.assertIsNone(observed()[1])
+        v24.change_pending_web_agent(agent,"portal",fields)
+        original=observed()[1]
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"new.example.com"}')
+        with self.assertRaisesRegex(ControlPlaneError,"projection refresh failed"):
+            change({"enabled":"no"},fail_projection=True)
+        self.assertFalse(observed()[1]["desired_enabled"])
+        self.assertTrue(v24.reconcile_agent_mgmt_side_effects(agent)["ok"])
+        self.assertEqual(v24._pending_web_desired(observed()[1]),v24._pending_web_desired(original))
+        change({},cancel=True)
+        self.assertIsNone(observed()[1])
+        self.assertTrue(v24.reconcile_agent_mgmt_side_effects(agent)["ok"])
+        restored=observed()[1]
+        self.assertEqual(v24._pending_web_desired(restored),v24._pending_web_desired(original))
+        self.assertNotEqual(restored["id"],original["id"])
+        self.assertEqual(mgmt.cached_pending_web_publications(agent),[restored])
+        change({"enabled":"no"})
+        current=observed()[1]
+        mgmt.reserve_pending_web_on_server(root=self.agent_tmp,name="portal",
+            destination=current["destination"],service=current["service"],enabled=True,
+            expected_publication_version=v24._pending_web_version(current),
+            expected_server_epoch=current["server_epoch"])
+        newer=observed()[1]
+        report=v24.reconcile_agent_mgmt_side_effects(agent)
+        self.assertFalse(report["ok"])
+        self.assertIn("PUBLICATION_CONFLICT",str(report))
+        self.assertEqual(observed()[1],newer)
+        self.assertEqual(self._snapshot()["ports"],0)
+        self.assertEqual(agent.conn.execute("SELECT COUNT(*) FROM agent_remote_services").fetchone()[0],0)
+
+    def test_pending_web_bundle_ambiguous_effect_never_guesses_ownership(self):
+        from unittest import mock
+        agent=ControlPlane(self.agent_tmp)
+        self.addCleanup(agent.close)
+        v24._record_agent_mgmt_effect(agent,{"op":"ambiguous-web","name":"portal","root":self.agent_tmp})
+        with mock.patch.object(mgmt,"reserve_pending_web_on_server") as reserve, \
+             mock.patch.object(mgmt,"cancel_pending_web_on_server") as cancel:
+            report=v24.reconcile_agent_mgmt_side_effects(agent)
+        self.assertFalse(report["ok"])
+        self.assertIn("outcome is unknown",str(report))
+        reserve.assert_not_called()
+        cancel.assert_not_called()
+
+    def test_signed_pending_web_atomic_selector_review(self):
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        v24.set_service_object(self.server,"selector-web",type="tcp",port=8443,application="https",oneshot=True)
+        v24.set_network_object(self.server,"selector-origin",type="ip",value="192.0.2.10",oneshot=True)
+        def catalog():
+            return mgmt.fetch_server_catalog(root=self.agent_tmp)
+        def selector():
+            return mgmt.pending_web_selector_review(catalog(),"selector-origin","selector-web")
+        reviewed = selector()
+        args = dict(root=self.agent_tmp,name="selector-portal",destination="selector-origin",
+                    service="selector-web",enabled=True,expected_publication_version={"id":None,"generation":None},
+                    expected_server_epoch=catalog()["pendingWebPublicationEpoch"],expected_selector=reviewed)
+        v24.set_service_object(self.server,"selector-web",port=9443,oneshot=True)
+        before = self._snapshot()
+        with self.assertRaisesRegex(mgmt.MgmtSyncError,"PUBLICATION_CONFLICT.*selector"):
+            mgmt.reserve_pending_web_on_server(**args)
+        self.assertEqual(self._snapshot(),before)
+        args["expected_selector"] = selector()
+        v24.set_network_object(self.server,"selector-origin",value="192.0.2.11",oneshot=True)
+        before = self._snapshot()
+        with self.assertRaisesRegex(mgmt.MgmtSyncError,"PUBLICATION_CONFLICT.*selector"):
+            mgmt.reserve_pending_web_on_server(**args)
+        self.assertEqual(self._snapshot(),before)
+        args["expected_selector"] = selector()
+        result=mgmt.reserve_pending_web_on_server(**args)
+        self.assertEqual(result["state"],"PENDING_INGRESS")
+        row=self.server.conn.execute("SELECT target_host,target_port,public_port FROM published_services WHERE id=?",
+                                     (result["id"],)).fetchone()
+        self.assertEqual(tuple(row),("192.0.2.11",9443,None))
+        self.assertEqual(self._snapshot()["ports"],before["ports"])
+
+    def test_pending_web_origin_intent_is_negotiated_and_preserved(self):
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        catalog=mgmt.fetch_server_catalog(root=self.agent_tmp)
+        self.assertEqual(catalog["pendingWebOriginIntent"],1)
+        epoch=catalog["pendingWebPublicationEpoch"]
+        selector=mgmt.pending_web_selector_review(catalog,"this-host","https")
+        origin={"origin_host":"backend.internal:8443","origin_tls_name":"backend.internal"}
+        args=dict(root=self.agent_tmp,name="portal",destination="this-host",service="https",
+            enabled=True,expected_server_epoch=epoch,expected_selector=selector,
+            expected_publication_version={"id":None,"generation":None})
+        first=mgmt.reserve_pending_web_on_server(**args,origin_fields=origin)
+        args["expected_publication_version"]={"id":first["id"],"generation":first["generation"]}
+        before=self._snapshot()
+        with self.assertRaisesRegex(mgmt.MgmtSyncError,"origin intent capability"):
+            mgmt.reserve_pending_web_on_server(**args)
+        with self.assertRaisesRegex(mgmt.MgmtSyncError,"origin intent capability"):
+            mgmt.cancel_pending_web_on_server(root=self.agent_tmp,name="portal",
+                expected_publication_version=args["expected_publication_version"],expected_server_epoch=epoch)
+        with self.assertRaisesRegex(mgmt.MgmtSyncError,"passthrough"):
+            mgmt.reserve_pending_web_on_server(**args,tls_mode="passthrough",origin_contract=True)
+        self.assertEqual(self._snapshot(),before)
+        agent=ControlPlane(self.agent_tmp)
+        self.addCleanup(agent.close)
+        import drlink_v24_bundle as bundle
+        mgmt.refresh_pending_web_projection(agent,mgmt.fetch_server_catalog(root=self.agent_tmp))
+        exported=bundle.export_configuration_v24(agent)
+        self.assertIn("backend.internal:8443",exported)
+        self.assertIn("originTlsName:",exported)
+        cleared=mgmt.reserve_pending_web_on_server(**args,
+            origin_fields={"origin_host":None,"origin_tls_name":None},tls_mode="passthrough")
+        self.assertNotIn("origin_host",cleared)
+        self.assertNotIn("origin_tls_name",cleared)
+        self.assertEqual(cleared["tls_mode"],"passthrough")
+        self.assertIsNone(cleared["public_port"])
+
+    def test_pending_web_prior_selector_fences_replace_and_cancel(self):
+        import copy
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        v24.set_service_object(self.server,"prior-web",type="tcp",port=8443,application="https",oneshot=True)
+        v24.set_service_object(self.server,"replacement-web",type="tcp",port=9443,application="https",oneshot=True)
+        v24.set_network_object(self.server,"prior-origin",type="ip",value="192.0.2.15",oneshot=True)
+        catalog=mgmt.fetch_server_catalog(root=self.agent_tmp)
+        self.assertEqual(catalog["pendingWebPriorSelectorCAS"],1)
+        original=mgmt.pending_web_selector_review(catalog,"prior-origin","prior-web")
+        first=mgmt.reserve_pending_web_on_server(root=self.agent_tmp,name="portal",destination="prior-origin",
+            service="prior-web",enabled=True,expected_publication_version={"id":None,"generation":None},
+            expected_server_epoch=catalog["pendingWebPublicationEpoch"],expected_selector=original)
+        # A stale prior-object generation must fail even if the current
+        # publication version and the *new* destination are both correct.
+        stale=copy.deepcopy(original)
+        stale["service"]["generation"]+=1
+        version={"id":first["id"],"generation":first["generation"]}
+        epoch=catalog["pendingWebPublicationEpoch"]
+        replacement=mgmt.pending_web_selector_review(mgmt.fetch_server_catalog(root=self.agent_tmp),
+                                                     "this-host","replacement-web")
+        before=self._snapshot()
+        with self.assertRaisesRegex(mgmt.MgmtSyncError,"PUBLICATION_CONFLICT.*prior FQDN selector"):
+            mgmt.reserve_pending_web_on_server(root=self.agent_tmp,name="portal",destination="this-host",
+                service="replacement-web",enabled=True,expected_publication_version=version,
+                expected_server_epoch=epoch,expected_selector=replacement,expected_prior_selector=stale)
+        with self.assertRaisesRegex(mgmt.MgmtSyncError,"PUBLICATION_CONFLICT.*prior FQDN selector"):
+            mgmt.cancel_pending_web_on_server(root=self.agent_tmp,name="portal",expected_publication_version=version,
+                expected_server_epoch=epoch,expected_prior_selector=stale)
+        self.assertEqual(self._snapshot(),before)
+        updated=mgmt.reserve_pending_web_on_server(root=self.agent_tmp,name="portal",destination="this-host",
+            service="replacement-web",enabled=True,expected_publication_version=version,expected_server_epoch=epoch,
+            expected_selector=replacement,expected_prior_selector=original)
+        self.assertEqual(updated["id"],first["id"])
+        version={"id":updated["id"],"generation":updated["generation"]}
+        mgmt.cancel_pending_web_on_server(root=self.agent_tmp,name="portal",expected_publication_version=version,
+            expected_server_epoch=epoch,expected_prior_selector=replacement)
+        self.assertFalse(mgmt.pending_web_catalog_records(mgmt.fetch_server_catalog(root=self.agent_tmp))[1])
+
+    def test_pending_web_review_fences_managed_host_effective_address(self):
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        v24.set_service_object(self.server,"selector-managed-web",type="tcp",port=8443,
+                               application="https",oneshot=True)
+        self.server.upsert_client(MACHINE_B,label="selector-peer",hostname="selector-peer")
+        self.server.set_endpoint_addresses("selector-peer",[
+            {"address":"192.0.2.20","active":False},
+            {"address":"192.0.2.21","active":True}])
+        catalog=mgmt.fetch_server_catalog(root=self.agent_tmp)
+        review=mgmt.pending_web_selector_review(catalog,"selector-peer","selector-managed-web")
+        self.assertEqual(review["destination"]["target_host"],"192.0.2.21")
+        self.assertEqual(review["destination"]["destination_client_id"],MACHINE_B)
+        args=dict(root=self.agent_tmp,name="peer-portal",destination="selector-peer",
+                  service="selector-managed-web",enabled=True,expected_selector=review,
+                  expected_publication_version={"id":None,"generation":None},
+                  expected_server_epoch=catalog["pendingWebPublicationEpoch"])
+        self.server.set_endpoint_addresses("selector-peer",[
+            {"address":"192.0.2.20","active":True},
+            {"address":"192.0.2.21","active":False}])
+        before=self._snapshot()
+        with self.assertRaisesRegex(mgmt.MgmtSyncError,"PUBLICATION_CONFLICT.*selector"):
+            mgmt.reserve_pending_web_on_server(**args)
+        self.assertEqual(self._snapshot(),before)
+        args["expected_selector"]=mgmt.pending_web_selector_review(
+            mgmt.fetch_server_catalog(root=self.agent_tmp),"selector-peer","selector-managed-web")
+        result=mgmt.reserve_pending_web_on_server(**args)
+        row=self.server.conn.execute("SELECT target_host,public_port FROM published_services WHERE id=?",
+                                     (result["id"],)).fetchone()
+        self.assertEqual(tuple(row),("192.0.2.20",None))
+
+    def test_signed_pending_web_protocol_cas_and_cancellation(self):
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        url=self.base+"/v1/web-publications"
+        absent={"id":None,"generation":None}
+        before=self._snapshot()
+        catalog=mgmt.fetch_server_catalog(root=self.agent_tmp)
+        self.assertEqual(catalog["pendingWebPublicationCAS"],1)
+        self.assertEqual(catalog["ownedPendingWebPublications"],[])
+        args=dict(name="portal",destination="this-host",service="https",enabled=True,
+                  expected_publication_version=absent,
+                  expected_server_epoch=catalog["pendingWebPublicationEpoch"])
+        first=mgmt.reserve_pending_web_on_server(root=self.agent_tmp,**args)
+        self.assertEqual(first["public_hostname"],"portal.web.example.com")
+        self.assertEqual(first["state"],"PENDING_INGRESS")
+        self.assertIsNone(first["public_port"])
+        self.assertEqual(self._snapshot()["ports"],before["ports"])
+        version={"id":first["id"],"generation":first["generation"]}
+        args["expected_publication_version"]=version
+        self.assertEqual(mgmt.reserve_pending_web_on_server(root=self.agent_tmp,**args),first)
+        catalog=mgmt.fetch_server_catalog(root=self.agent_tmp)
+        self.assertEqual(catalog["ownedRemoteServices"],[])
+        self.assertEqual(catalog["ownedPendingWebPublications"][0]["generation"],first["generation"])
+        self.assertEqual(mgmt.build_catalog_payload(self.server,machine_id=MACHINE_B)["ownedPendingWebPublications"],[])
+        self.assertNotIn("ownedPendingWebPublications",mgmt.build_catalog_payload(self.server))
+        args["enabled"]=False
+        second=mgmt.reserve_pending_web_on_server(root=self.agent_tmp,**args)
+        self.assertGreater(second["generation"],first["generation"])
+        snapshot=self._snapshot()
+        with self.assertRaisesRegex(mgmt.MgmtSyncError,"PUBLICATION_CONFLICT"):
+            mgmt.reserve_pending_web_on_server(root=self.agent_tmp,**args)
+        with self.assertRaisesRegex(mgmt.MgmtSyncError,"PUBLICATION_CONFLICT"):
+            mgmt.cancel_pending_web_on_server(root=self.agent_tmp,name="portal",expected_publication_version=version,
+                                              expected_server_epoch=args["expected_server_epoch"])
+        self.assertEqual(self._snapshot(),snapshot)
+        args["expected_publication_version"]={"id":second["id"],"generation":second["generation"]}
+        result=mgmt.cancel_pending_web_on_server(root=self.agent_tmp,name="portal",
+                   expected_publication_version=args["expected_publication_version"],
+                   expected_server_epoch=args["expected_server_epoch"])
+        self.assertEqual(result["state"],"CANCELLED")
+        self.assertEqual(self._snapshot()["services"],before["services"])
+        self.assertEqual(self._snapshot()["ports"],before["ports"])
+        args["expected_publication_version"]=absent
+        third=mgmt.reserve_pending_web_on_server(root=self.agent_tmp,**args)
+        self.assertNotEqual(third["id"],first["id"])
+        with self.assertRaisesRegex(mgmt.MgmtSyncError,"PUBLICATION_CONFLICT"):
+            mgmt.cancel_pending_web_on_server(root=self.agent_tmp,name="portal",expected_publication_version=version,
+                                              expected_server_epoch=args["expected_server_epoch"])
+        self.assertEqual(self._snapshot()["ports"],before["ports"])
+
+    def test_signed_pending_web_exact_automatic_restore_requires_capability(self):
+        from unittest import mock
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"new.example.com"}')
+        epoch=v24.current_server_epoch(self.server)
+        args=dict(name="portal",destination="this-host",service="https",enabled=True,
+                  expected_publication_version={"id":None,"generation":None},expected_server_epoch=epoch,
+                  hostname="auto",assigned_hostname="portal.old.example.com")
+        catalog=mgmt.fetch_server_catalog(root=self.agent_tmp)
+        self.assertEqual(catalog.pop("pendingWebAssignedHostname"),1)
+        with mock.patch.object(mgmt,"fetch_server_catalog",return_value=catalog), \
+             mock.patch.object(mgmt,"_request_json") as send:
+            with self.assertRaisesRegex(mgmt.MgmtSyncError,"exact automatic FQDN restoration"):
+                mgmt.reserve_pending_web_on_server(root=self.agent_tmp,**args)
+            send.assert_not_called()
+        before=self._snapshot()
+        result=mgmt.reserve_pending_web_on_server(root=self.agent_tmp,**args)
+        self.assertEqual(result["public_hostname"],args["assigned_hostname"])
+        self.assertEqual(result["hostname_intent"],"auto")
+        self.assertEqual(self._snapshot()["ports"],before["ports"])
+        args["expected_publication_version"]={"id":result["id"],"generation":result["generation"]}
+        self.assertEqual(mgmt.reserve_pending_web_on_server(root=self.agent_tmp,**args),result)
+
+    def test_pending_web_protocol_concurrent_cas_and_restore_epoch(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        epoch=mgmt.fetch_server_catalog(root=self.agent_tmp)["pendingWebPublicationEpoch"]
+        args=dict(name="portal",destination="this-host",service="http",enabled=True,
+                  expected_publication_version={"id":None,"generation":None},
+                  expected_server_epoch=epoch,protocol_version=1)
+        url=self.base+"/v1/web-publications"
+        barrier=Barrier(2)
+        def create(hostname):
+            barrier.wait(timeout=5)
+            try:
+                return mgmt._request_json("POST",url,dict(args,hostname=hostname),root=self.agent_tmp)
+            except mgmt.MgmtSyncError as exc:
+                return str(exc)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes=list(pool.map(create,("one.example.com","two.example.com")))
+        successes=[x for x in outcomes if isinstance(x,dict)]
+        self.assertEqual(len(successes),1,outcomes)
+        self.assertTrue(any(isinstance(x,str) and "PUBLICATION_CONFLICT" in x for x in outcomes),outcomes)
+        first=successes[0]
+        self.assertEqual(self._snapshot()["ports"],0)
+        backup=self.server.backup(os.path.join(self.server_tmp,"pending-web-restore.tar"))
+        version={"id":first["id"],"generation":first["generation"]}
+        args.update(expected_publication_version=version,enabled=False)
+        self.server.restore(backup)
+        snapshot=self._snapshot()
+        fresh=mgmt.fetch_server_catalog(root=self.agent_tmp)
+        self.assertNotEqual(fresh["pendingWebPublicationEpoch"],epoch)
+        self.assertEqual(fresh["ownedPendingWebPublications"][0]["id"],first["id"])
+        self.assertEqual(fresh["ownedPendingWebPublications"][0]["generation"],first["generation"])
+        with self.assertRaisesRegex(mgmt.MgmtSyncError,"Server epoch changed"):
+            mgmt._request_json("POST",url,args,root=self.agent_tmp)
+        with self.assertRaisesRegex(mgmt.MgmtSyncError,"Server epoch changed"):
+            mgmt._request_json("DELETE",url+"/portal",{"protocol_version":1,
+                "expected_server_epoch":epoch,"expected_publication_version":version},root=self.agent_tmp)
+        self.assertEqual(self._snapshot(),snapshot)
+        args["expected_server_epoch"]=fresh["pendingWebPublicationEpoch"]
+        result=mgmt._request_json("POST",url,args,root=self.agent_tmp)
+        self.assertGreater(result["generation"],first["generation"])
+        self.assertFalse(result["desired_enabled"])
+        self.assertIsNone(result["public_port"])
+
+    def test_pending_web_protocol_rejects_legacy_server_and_invalid_writes(self):
+        from unittest import mock
+        args=dict(name="portal",destination="this-host",service="http",enabled=True,
+                  expected_publication_version={"id":None,"generation":None},
+                  expected_server_epoch=v24.current_server_epoch(self.server))
+        before=self._snapshot()
+        with mock.patch.object(mgmt,"fetch_server_catalog",return_value={"publicationVersionCAS":1}), \
+             mock.patch.object(mgmt,"_request_json") as send:
+            with self.assertRaisesRegex(mgmt.MgmtSyncError,"does not support"):
+                mgmt.reserve_pending_web_on_server(root=self.agent_tmp,**args)
+            send.assert_not_called()
+        Path(self.server_tmp,"etc/drlink/config.json").write_text(
+            '{"role":"server","publication_domain":"web.example.com"}')
+        url=self.base+"/v1/web-publications"
+        for invalid in ({"expected_publication_version":None},{"enabled":"yes"},
+                        {"target_host":"127.0.0.1"},{"protocol_version":2},
+                        {"service":"ssh"},{"hostname":"none"}):
+            body=dict(args,protocol_version=1)
+            body.update(invalid)
+            with self.subTest(invalid=invalid),self.assertRaises(mgmt.MgmtSyncError):
+                mgmt._request_json("POST",url,body,root=self.agent_tmp)
+            self.assertEqual(self._snapshot(),before)
+        code,_=self._http("POST","/v1/web-publications",body=json.dumps(dict(args,protocol_version=1)).encode())
+        self.assertEqual(code,403)
+        self.assertEqual(self._snapshot(),before)
 
     def test_stale_publication_generation_cannot_verify_rebound_service(self):
         v24.set_service_object(self.server, "alternate-ssh", type="tcp", port=2222, oneshot=True)
@@ -1509,6 +3441,65 @@ class MgmtApiErrorClassificationTests(unittest.TestCase):
         self.assertNotEqual(msg, mgmt.AUTH_REJECTED)
         self.assertNotIn("re-enrolled", msg.lower())
         self.assertNotIn("management identity has been revoked", msg.lower())
+
+    def test_reviewed_publication_missing_local_response_key_never_sends(self):
+        from unittest import mock
+        requests = [
+            ("POST", "/v1/web-publications", {"name": "portal"}),
+            ("DELETE", "/v1/web-publications/portal", {"expected_server_epoch": "epoch"}),
+            ("POST", "/v1/remote-services", {"name": "shell", "expected_server_epoch": "epoch"}),
+            ("DELETE", "/v1/remote-services/shell", {"expected_server_epoch": "epoch"}),
+        ]
+        with mock.patch.dict(os.environ, {"DRLINK_TEST_ROOT": self.agent_tmp}), \
+             mock.patch.object(mgmt, "_load_response_mac", return_value=""), \
+             mock.patch.object(mgmt, "_sign_request_headers") as sign, \
+             mock.patch.object(mgmt, "_management_opener") as opener:
+            for method, path, body in requests:
+                with self.subTest(method=method, path=path), self.assertRaises(mgmt.MgmtSyncError) as exc:
+                    mgmt._request_json(method, self.base + path, body, root=self.agent_tmp)
+                self.assertNotIsInstance(exc.exception, mgmt.MgmtAmbiguousWriteError)
+                self.assertIn("response key", str(exc.exception))
+            sign.assert_not_called()
+            opener.assert_not_called()
+
+    def test_private_relay_refuses_insecure_or_unsigned_transport(self):
+        from unittest import mock
+        endpoint="https://control.example.com/v1/web-relay/material"
+        with mock.patch.object(mgmt,"_sign_request_headers") as sign, \
+             mock.patch.object(mgmt,"_management_opener") as opener, \
+             mock.patch.object(mgmt,"_load_response_mac",return_value="a"*64):
+            with self.assertRaises(mgmt.MgmtSyncError):
+                mgmt._request_json("POST",endpoint.replace("https:","http:"),{},root=self.agent_tmp)
+            with mock.patch.object(mgmt,"mgmt_insecure_tls_enabled",return_value=True):
+                with self.assertRaises(mgmt.MgmtSyncError):
+                    mgmt._request_json("POST",endpoint,{},root=self.agent_tmp)
+            sign.assert_not_called()
+            opener.assert_not_called()
+        with mock.patch.dict(os.environ,{"DRLINK_TEST_ROOT":self.agent_tmp}), \
+             mock.patch.object(mgmt,"_load_response_mac",return_value=""):
+            with self.assertRaises(mgmt.MgmtSyncError):
+                mgmt._verify_response_mac({},root=self.agent_tmp,request_nonce="nonce",require_key=True)
+
+    def test_pending_web_gateway_and_invalid_encoding_are_ambiguous(self):
+        from io import BytesIO
+        from unittest import mock
+        import urllib.error
+        from types import SimpleNamespace
+        url=self.base+"/v1/web-publications"
+        for code in (500,502,503,504):
+            error=urllib.error.HTTPError(url,code,"fixture gateway failure",{},BytesIO(b'{"error":"fixture"}'))
+            opener=SimpleNamespace(open=mock.Mock(side_effect=error))
+            with self.subTest(code=code),mock.patch.object(mgmt,"_management_opener",return_value=opener):
+                with self.assertRaises(mgmt.MgmtAmbiguousWriteError):
+                    mgmt._request_json("POST",url,{"name":"portal"},root=self.agent_tmp)
+        for body in (b"\xff",b'{"error":"unexpected"}'):
+            response=mock.MagicMock()
+            response.__enter__.return_value=response
+            response.read.return_value=body
+            opener=SimpleNamespace(open=mock.Mock(return_value=response))
+            with self.subTest(body=body),mock.patch.object(mgmt,"_management_opener",return_value=opener):
+                with self.assertRaises(mgmt.MgmtAmbiguousWriteError):
+                    mgmt._request_json("POST",url,{"name":"portal"},root=self.agent_tmp)
 
     def test_mutating_transport_failure_is_ambiguous(self):
         original = mgmt.AGENT_PROXY.build_opener

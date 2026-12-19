@@ -6,6 +6,12 @@
 
 **Current execution environment (owner decision 2026-12-12):** all deployment and test execution, including CI, must use native OS installations and authorized actual VMs only. No alternative test infrastructure may replace missing native hosts.
 
+## Owner decision — integrated NRA development and qualification (2026-12-13)
+
+The [NRA-0–6 roadmap](DATA_RELAY_ROADMAP.md) requires all admitted architecture changes to be integrated before the final NRA-6 qualification campaign. During implementation use focused RED/GREEN and affected interface/security tests; consolidate audit/fix before freeze. Do not restart full regression, soak or Full User E2E after each subtask. Preserve active runs and independently selected E2E contracts; this rule does not delay an explicit E2E request or remove required coverage. Once frozen, use one shared exact HEAD and unified evidence ledger. Required two complete same-HEAD PASS runs for release and applicable retest after candidate changes remain mandatory.
+
+**2026-12-14 expanded inventory:** NRA-1A/2A/2B/4A/3A must be implemented and wired, conditional NRA-5A/4B disposition recorded and canonical assets/package refreshed before final integrated qualification. First-batch `c1414072` results remain exact-candidate evidence only. Targeted compile/contract/security tests during the additional source batch; consolidated tests, tuning, native OS lifecycle, mixed load/soak and actual user/client acceptance after freeze. No existing scenario, release gate, real-host requirement or independently requested E2E lane is changed. The [roadmap](DATA_RELAY_ROADMAP.md) is the single scope inventory.
+
 ### Test-method documentation proposal — review boundary (2026-11-01)
 
 [E2E_TEST_METHOD_POLICY.md](E2E_TEST_METHOD_POLICY.md) records the proposed three-track schedule, platform/assertion evidence schema, independent-oracle harness, resource locks and owner decision record; [FULL_USER_E2E_APPLICATION_MATRIX_DRAFT.md](FULL_USER_E2E_APPLICATION_MATRIX_DRAFT.md) enumerates all 116 canonical IDs for owner applicability review. These are **draft design artifacts**, not permission to reduce this procedure's mandatory tests or to mutate a live RUN_ID. Preserve current per-scenario checkpoints until a versioned cell-events reducer is implemented, validated and approved. Existing AI/Direct actor authenticity, real traffic, 3,600-second Soak and two same-exact-HEAD complete passes remain unaltered.
@@ -92,3 +98,7 @@ After each real Direct/AI scenario action, **update the existing scenario-result
 **Release state remains HOLD** until actual independent E2E, CLI-FCS, machine qualification, CI/hash/provenance/smoke and owner acceptance gates pass.
 
 For the planned Universal MCP candidate, execute the actual four-client UMCP-6/7 acceptance in the [canonical DL-9 roadmap](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30) in addition to the retained owner/UI gate; do not infer interoperability from SDK or synthetic evidence.
+
+## UEI integrated qualification (target)
+
+After the UEI-1 document gate and UEI-2/3 implementation, run the integrated native campaign within the existing authorized estate and scenario ledger. Verify real setup/default account UX and independent actual AI operations, revocation/disconnect/restart, no implicit administrative rollback, and unaffected network connectivity. Preserve previous active lanes, fixture credentials, existing release gates and exact Source HEAD. No duplicate test actor or installed permissions change from this note.

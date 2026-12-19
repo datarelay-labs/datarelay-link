@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import secrets
+import signal
 import socket
 import socketserver
 import sys
@@ -60,6 +61,17 @@ def _load_module(name: str, rel: str):
 
 EG = _load_module("frp_egress_control", "frp_egress_control.py")
 RT = _load_module("frp_egress_runtime", "frp_egress_runtime.py")
+
+def _open_native_worker(executable, max_sessions):
+    # Explicit native selection; legacy startup remains independent.
+    _load_module("drlink_egress_handoff", "drlink_egress_handoff.py")
+    _load_module("drlink_egress_broker", "drlink_egress_broker.py")
+    module = _load_module("drlink_egress_worker", "drlink_egress_worker.py")
+    return module.NativeWorker(executable, max_sessions=max_sessions,
+        setup_workers=min(32, max_sessions),
+        revalidate_ms=int(RT.SESSION_REVALIDATE_INTERVAL * 1000),
+        idle_ms=int(RT.IDLE_TIMEOUT * 1000))
+
 try:
     RP = _load_module("drlink_runtime_policy", "drlink_runtime_policy.py")
 except SystemExit:
@@ -77,8 +89,15 @@ class TcpEgressState:
         per_source_limit: int = DEFAULT_PER_SOURCE_LIMIT,
         dns_pending_limit: int = DEFAULT_DNS_PENDING_LIMIT,
         dns_worker_limit: int = DEFAULT_DNS_WORKERS,
+        native_broker=None,
+        native_worker=None,
+        native_connect_io=None,
     ):
         self.cache = cache
+        self.native_broker = native_broker
+        self.native_worker = native_worker
+        self.native_connect_io = native_connect_io
+        self.native_ingress_failed = threading.Event()
         self.resolve_fn = resolve_fn
         self.connect_fn = connect_fn
         self.max_concurrent = max_concurrent
@@ -138,7 +157,7 @@ class TcpEgressState:
                 sess["policy_generation"] = int(generation)
 
 
-class RelayServer(socketserver.ThreadingTCPServer):
+class RelayServer(RT.NativeAcceptServerMixin, socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
     # TCPServer.__init__ calls server_activate()/listen() before returning.
@@ -148,6 +167,12 @@ class RelayServer(socketserver.ThreadingTCPServer):
         self.state = state
         self.relay_id = relay_id
         super().__init__(server_address, _RelayHandler)
+        if state.native_worker is not None:
+            try:
+                self.enable_native_accept(state.native_worker)
+            except BaseException:
+                self.server_close()
+                raise
 
     def process_request(self, request, client_address):
         """Reserve concurrency slots in the accept loop, before any worker.
@@ -165,6 +190,13 @@ class RelayServer(socketserver.ThreadingTCPServer):
             state.release()
             self._reject(request, source_ip)
             return
+        if state.native_broker is not None:
+            if state.native_broker.setup.submit(self._serve_admitted, request, client_address):
+                return
+            state.release_source(source_ip)
+            state.release()
+            self._reject(request, source_ip)
+            return
         try:
             thread = threading.Thread(
                 target=self._serve_admitted, args=(request, client_address)
@@ -179,12 +211,18 @@ class RelayServer(socketserver.ThreadingTCPServer):
             self.shutdown_request(request)
 
     def _serve_admitted(self, request, client_address):
+        deferred = False
         try:
-            self.finish_request(request, client_address)
+            if self.state.native_broker is not None:
+                deferred = handle_tcp_client(
+                    self.state, request, client_address, self.relay_id, admitted=True)
+            else:
+                self.finish_request(request, client_address)
         except Exception:
             self.handle_error(request, client_address)
         finally:
-            self.shutdown_request(request)
+            if not deferred:
+                self.shutdown_request(request)
 
     def _reject(self, request, source_ip: str) -> None:
         # Last-loaded cfg only: a rejection must not trigger a policy reload in
@@ -225,7 +263,8 @@ def _new_ids() -> tuple[str, str]:
 
 
 def _authorize_fixed_tcp_isolated(
-    state: TcpEgressState, relay_id: str, source_ip: str, *, admitted: bool = False
+    state: TcpEgressState, relay_id: str, source_ip: str, *, admitted: bool = False,
+    candidate_ips=None,
 ) -> tuple[dict, dict]:
     """Return the decision and audit config from one isolated authorization.
 
@@ -260,7 +299,7 @@ def _authorize_fixed_tcp_isolated(
         result = RP.authorize_fixed_tcp(
             plane, relay_id=relay_id, source_ip=source_ip,
             validated_revision=plane._validated_revision,
-            admitted=admitted,
+            admitted=admitted, candidate_ips=candidate_ips,
         )
         return result, cfg
     except Exception:
@@ -290,6 +329,7 @@ def handle_tcp_client(
     upstream = None
     acquired = bool(admitted)
     source_acquired = bool(admitted)
+    deferred = False
     try:
         if not admitted:
             if not state.try_acquire():
@@ -352,12 +392,32 @@ def handle_tcp_client(
         port = int(decision.get("port"))
         try:
             validated = state.dns.resolve_validated(hostname)
+            if state.native_broker is not None:
+                current, cfg = _authorize_fixed_tcp_isolated(
+                    state, relay_id, source_ip, candidate_ips=validated)
+                approved = list(current.get("authorized_candidates") or [])
+                if (current.get("decision") != EG.DECISION_ALLOW
+                        or current.get("hostname") != hostname
+                        or current.get("port") != port or not approved):
+                    EG.emit_conn_log({
+                        "timestamp": EG.utc_now_iso(),
+                        "connection_id": connection_id, "source_ip": source_ip,
+                        "hostname": hostname, "port": port, "protocol": EG.PROTOCOL_TCP,
+                        "relay_id": relay_id, "decision": EG.DECISION_DENY,
+                        "reason": EG.REASON_DESTINATION_NOT_ALLOWED,
+                        "outcome": EG.AUDIT_POLICY_DENY,
+                        "policy_generation": current.get("policy_generation"),
+                    }, cfg=cfg)
+                    return
+                validated = approved
+                decision = current
             upstream = RT.happy_eyeballs_connect(
                 state.connect_fn,
                 validated,
                 port,
                 hostname,
                 total_timeout=RT.CONNECT_TIMEOUT,
+                native_io=state.native_connect_io, cancelled=lambda: state.shutting_down,
             )
             # Exact IP only — never pass hostname to connect for re-resolve.
             peer = upstream.getpeername()
@@ -423,6 +483,7 @@ def handle_tcp_client(
             "profile_id": decision.get("profile_id"),
             "relay_id": relay_id,
             "policy_generation": decision.get("policy_generation"),
+            "connected_ip": RT.normalize_ip(connected_ip),
         }
         state.register_session(session)
         EG.emit_conn_log(
@@ -445,18 +506,7 @@ def handle_tcp_client(
             },
             cfg=cfg,
         )
-        try:
-            outcome = RT.relay_bidirectional(
-                request,
-                upstream,
-                cache=state.cache,
-                session=session,
-                cfg=cfg,
-                update_generation=state.update_session_generation,
-                revalidate_interval=RT.SESSION_REVALIDATE_INTERVAL,
-                idle_timeout=RT.IDLE_TIMEOUT,
-                authorize_fn=lambda: _session_still_authorized(state, session),
-            )
+        def emit_terminal(outcome):
             if outcome not in (EG.AUDIT_POLICY_REVOKED, EG.AUDIT_RELAY_FAILURE):
                 EG.emit_conn_log(
                     {
@@ -476,22 +526,68 @@ def handle_tcp_client(
                     },
                     cfg=cfg,
                 )
+
+        try:
+            if state.native_broker is not None:
+                # The peer must be the exact validated TCP target, including port.
+                # Never derive a new destination or re-resolve during handoff.
+                client_peer = request.getpeername()
+                upstream_peer = upstream.getpeername()
+                if (RT.normalize_ip(client_peer[0]) != RT.normalize_ip(source_ip)
+                    or RT.normalize_ip(upstream_peer[0]) != session["connected_ip"]
+                    or upstream_peer[1] != port):
+                    RT._emit_native_relay_failure(session, cfg)
+                    return False
+
+                def authorize(cp, up, revision):
+                    return _native_fixed_tcp_revision(state, session, cp, up, revision)
+
+                def complete(receipt):
+                    try:
+                        emit_terminal(RT.native_relay_outcome(
+                            receipt, cache=state.cache, session=session, cfg=cfg))
+                    finally:
+                        state.unregister_session(session_id)
+                        state.release_source(source_ip)
+                        state.release()
+
+                deferred = state.native_broker.handoff(
+                    request, upstream, client_peer=client_peer, upstream_peer=upstream_peer,
+                    revision=session["policy_generation"], authorize=authorize, complete=complete)
+                if not deferred:
+                    RT._emit_native_relay_failure(session, cfg)
+                return deferred
+
+            outcome = RT.relay_bidirectional(
+                request,
+                upstream,
+                cache=state.cache,
+                session=session,
+                cfg=cfg,
+                update_generation=state.update_session_generation,
+                revalidate_interval=RT.SESSION_REVALIDATE_INTERVAL,
+                idle_timeout=RT.IDLE_TIMEOUT,
+                authorize_fn=lambda: _session_still_authorized(state, session),
+            )
+            emit_terminal(outcome)
         finally:
-            state.unregister_session(session_id)
+            if not deferred:
+                state.unregister_session(session_id)
     finally:
-        if upstream is not None:
+        if not deferred:
+            if upstream is not None:
+                try:
+                    upstream.close()
+                except OSError:
+                    pass
             try:
-                upstream.close()
+                request.close()
             except OSError:
                 pass
-        try:
-            request.close()
-        except OSError:
-            pass
-        if source_acquired:
-            state.release_source(source_ip)
-        if acquired:
-            state.release()
+            if source_acquired:
+                state.release_source(source_ip)
+            if acquired:
+                state.release()
 
 
 def ipaddress_compress(ip: str) -> str:
@@ -518,6 +614,27 @@ def _session_still_authorized(state: TcpEgressState, session: dict) -> bool:
     return True
 
 
+def _native_fixed_tcp_revision(state, session, client_peer, upstream_peer, revision):
+    """Revalidate the immutable connected target; never allow a changed relay
+    destination to keep an old socket alive. Preserve admission-only expiry.
+    """
+    if (RT.normalize_ip(client_peer[0]) != RT.normalize_ip(session["source_ip"])
+        or RT.normalize_ip(upstream_peer[0]) != session.get("connected_ip")
+        or upstream_peer[1] != session["port"]):
+        return None
+    decision, _cfg = _authorize_fixed_tcp_isolated(
+        state, session["relay_id"], session["source_ip"], admitted=True,
+        candidate_ips=[session["connected_ip"]])
+    if (decision.get("decision") != EG.DECISION_ALLOW
+        or decision.get("hostname") != session["hostname"]
+        or decision.get("port") != session["port"]
+        or session["connected_ip"] not in {
+            RT.normalize_ip(ip) for ip in decision.get("authorized_candidates") or []}):
+        return None
+    generation = decision.get("policy_generation")
+    return generation if type(generation) is int and generation >= revision else None
+
+
 def _desired_enabled_relays(plane) -> dict[str, tuple[str, int]]:
     desired = {}
     if plane is None or RP is None:
@@ -533,6 +650,8 @@ def _desired_enabled_relays(plane) -> dict[str, tuple[str, int]]:
 
 
 def sync_listeners(state: TcpEgressState) -> None:
+    if state.native_ingress_failed.is_set():
+        raise RuntimeError("native Egress ingress failed; refusing fallback")
     # Reload can invalidate the shared plane concurrently with an active
     # admission. Keep listener inventory on a private, pinned SQLite snapshot.
     plane = None
@@ -568,12 +687,24 @@ def sync_listeners(state: TcpEgressState) -> None:
             continue
         try:
             server = RelayServer((addr, port), state, rid)
+            def run_listener(server=server):
+                try:
+                    server.serve_forever()
+                except Exception:
+                    if state.native_worker is not None:
+                        state.native_ingress_failed.set()
+                    raise
             thread = threading.Thread(
-                target=server.serve_forever,
+                target=run_listener,
                 name="drlink-tcp-egress-%s" % rid[:16],
                 daemon=True,
             )
-            thread.start()
+            try:
+                thread.start()
+            except BaseException:
+                # No dispatcher owns the listener if Thread.start fails.
+                server.server_close()
+                raise
             state._servers[rid] = server
         except OSError as exc:
             sys.stderr.write(
@@ -604,6 +735,10 @@ def _write_effective(state: TcpEgressState) -> None:
         "schema_version": int(snap.schema_version) if snap else None,
         "listeners": listeners,
         "active_sessions": len(state._sessions),
+        "relay_mode": ("worker" if state.native_broker is not None else "legacy"),
+        "relay_runtime": RT.relay_runtime_snapshot(),
+        "native_worker_runtime": (state.native_broker.runtime_snapshot()
+            if state.native_broker is not None else None),
     }
     path = run_dir / "effective.json"
     tmp = path.with_suffix(".tmp")
@@ -614,41 +749,67 @@ def _write_effective(state: TcpEgressState) -> None:
         pass
 
 
-def serve(config_path: Path) -> None:
+def serve(config_path: Path, *, native_worker_executable=None, stop_event=None) -> None:
     cache = RT.PolicyCache(config_path)
-    state = TcpEgressState(cache)
-    stop = threading.Event()
-
-    def health_loop():
-        while not stop.wait(1.0):
-            try:
-                cache.reload(force=False)
-                sync_listeners(state)
-                _write_effective(state)
-            except Exception as exc:
-                sys.stderr.write("tcp-egress sync error: %s\n" % exc)
-
-    sync_listeners(state)
-    _write_effective(state)
-    thread = threading.Thread(target=health_loop, name="drlink-tcp-egress-sync", daemon=True)
-    thread.start()
+    worker = (_open_native_worker(native_worker_executable, DEFAULT_MAX_CONCURRENT)
+              if native_worker_executable is not None else None)
+    state = thread = None
+    stop = stop_event if stop_event is not None else threading.Event()
     try:
-        while True:
-            time.sleep(3600)
+        state = TcpEgressState(cache, native_broker=worker.broker if worker is not None else None,
+                               native_worker=worker,
+                               native_connect_io=worker.connect_io() if worker is not None else None)
+
+        def health_loop():
+            while not stop.wait(1.0):
+                try:
+                    cache.reload(force=False)
+                    sync_listeners(state)
+                    _write_effective(state)
+                except Exception as exc:
+                    sys.stderr.write("tcp-egress sync error: %s\n" % exc)
+
+        sync_listeners(state)
+        _write_effective(state)
+        thread = threading.Thread(target=health_loop, name="drlink-tcp-egress-sync", daemon=True)
+        thread.start()
+        while not stop.wait(0.5 if worker is not None else 1.0):
+            if worker is not None and (not worker.healthy() or state.native_ingress_failed.is_set()):
+                raise RuntimeError("native Egress worker stopped; refusing fallback")
     except KeyboardInterrupt:
         pass
     finally:
         stop.set()
-        state.shutting_down = True
-        for server in list(state._servers.values()):
-            try:
-                server.shutdown()
-            except Exception as exc:
-                _LOG.warning("TCP relay shutdown failed (%s)", type(exc).__name__)
-            try:
-                server.server_close()
-            except OSError as exc:
-                _LOG.warning("TCP relay socket close failed (%s)", type(exc).__name__)
+        if state is not None:
+            state.shutting_down = True
+        try:
+            if thread is not None:
+                thread.join()
+            if state is not None:
+                for server in list(state._servers.values()):
+                    try:
+                        server.shutdown()
+                    except Exception as exc:
+                        _LOG.warning("TCP relay shutdown failed (%s)", type(exc).__name__)
+                    try:
+                        server.server_close()
+                    except OSError as exc:
+                        _LOG.warning("TCP relay socket close failed (%s)", type(exc).__name__)
+        finally:
+            if worker is not None:
+                worker.close()
+
+
+def _select_packaged_worker(mode):
+    if mode == "legacy":
+        return None
+    if mode != "worker":
+        raise ValueError("invalid Egress relay mode")
+    _load_module("drlink_egress_handoff", "drlink_egress_handoff.py")
+    _load_module("drlink_egress_broker", "drlink_egress_broker.py")
+    module = _load_module("drlink_egress_worker", "drlink_egress_worker.py")
+    return module.packaged_worker(require_http_io=True)
+
 
 
 def main(argv=None):
@@ -658,11 +819,18 @@ def main(argv=None):
         default="/etc/drlink/config.json",
         help="Path to /etc/drlink/config.json",
     )
+    parser.add_argument("--relay-mode", choices=("legacy", "worker"), default="legacy",
+                        help="Explicit native worker selection; legacy is rollback/default until qualification")
     args = parser.parse_args(argv)
     config_path = Path(ROOT + args.config) if ROOT and args.config.startswith("/") else Path(args.config)
     if not config_path.is_file():
         raise SystemExit("ERROR: missing config %s" % config_path)
-    serve(config_path)
+    executable = _select_packaged_worker(args.relay_mode)
+    stop = threading.Event() if executable is not None else None
+    if stop is not None:
+        signal.signal(signal.SIGTERM, lambda *_: stop.set())
+        signal.signal(signal.SIGINT, lambda *_: stop.set())
+    serve(config_path, native_worker_executable=executable, stop_event=stop)
 
 
 if __name__ == "__main__":

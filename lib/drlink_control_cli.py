@@ -70,7 +70,7 @@ def _configuration_export(plane: ControlPlane, rest):
         )
     from drlink_v24_bundle import export_configuration_v24
 
-    text = export_configuration_v24(plane)
+    text = export_configuration_v24(plane, live_pending=True)
     Path = __import__("pathlib").Path
     Path(out_path).write_text(text, encoding="utf-8")
     sys.stdout.write("Configuration exported (redacted): %s\n" % out_path)
@@ -300,11 +300,15 @@ def _public_command_is_read_only(tokens) -> bool:
     if verb != "system" or len(tokens) < 2:
         return False
     op = str(tokens[1])
+    if tokens==["system","execution","status"]:
+        return True
     if op in ("diagnostics", "revisions", "revision", "diff", "audit"):
         return True
     if op == "export" and len(tokens) >= 3 and tokens[2] == "configuration":
         return True
     if op == "certificate" and len(tokens) >= 3 and tokens[2] in ("status", "preflight"):
+        return True
+    if tokens[:3] == ["system", "certificate", "remote-service"] and tokens[3:] in (["status"], ["preflight"]):
         return True
     return False
 
@@ -1360,15 +1364,16 @@ def _system_revision_rollback(plane: ControlPlane, value: str) -> int:
     target_text = plane.revision_configuration(revision)
     from drlink_v24_bundle import (
         apply_v24_plan,
-        build_v24_rollback_bundle,
         format_v24_plan,
-        prepare_v24_plan,
+        prepare_v24_rollback,
     )
 
-    rollback_text = build_v24_rollback_bundle(plane, target_text)
-    plan = prepare_v24_plan(
-        plane, rollback_text, allow_legacy_hostname_restore=True
-    )
+    plan = prepare_v24_rollback(plane,target_text)
+    if plan.base_revision != plane.current_revision():
+        raise ConcurrencyError(
+            "REVISION_CONFLICT: configuration changed during rollback review. "
+            "No changes were applied; review the rollback again."
+        )
     sys.stdout.write("Rollback target: revision %s\n" % revision)
     sys.stdout.write(format_v24_plan(plan).replace("No changes were applied.\n", ""))
     from drlink_v24 import pending_managed_remote_service_request_lines
@@ -1412,6 +1417,11 @@ def _system(plane: ControlPlane, rest):
         return _configuration_diff(plane, rest[2:])
     if rest[0] == "apply" and len(rest) >= 2 and rest[1] == "configuration":
         return _configuration_apply(plane, rest[2:])
+    if rest[0]=="execution":
+        from drlink_v24_wizard import run_local_execution_setup
+        if len(rest)>2:
+            raise ControlPlaneError("Usage: system execution [status|configure|withdraw]")
+        return run_local_execution_setup(plane,rest[1] if len(rest)==2 else "configure")
     if rest[0] == "synchronize":
         import drlink_v24 as v24
 
@@ -1535,6 +1545,101 @@ def _ai_identity_action(plane: ControlPlane, name: str, args: list[str]) -> int:
     return 0
 
 
+def _remote_service_certificate(plane: ControlPlane, rest):
+    """Separate staged web material from legacy MCP activation."""
+    import drlink_v24 as v24
+
+    if v24.detect_cli_role(plane.root) != "server":
+        raise SystemExit("Remote Service certificate management requires a DRLink Server.")
+    try:
+        if rest == ["status"]:
+            sys.stdout.write(json.dumps({"purpose": "remote-service", "certificates":
+                mcp_tls.remote_service_certificate_status(plane.root),
+                "origin_trust":mcp_tls.remote_service_origin_trust_status(plane.root)}, indent=2) + "\n")
+            return 0
+        if rest == ["preflight"]:
+            report = mcp_tls.remote_service_certificate_preflight(plane.root, plane=plane)
+            sys.stdout.write(json.dumps(report, indent=2) + "\n")
+            return 1
+        if rest and rest[0] in ("issue","renew"):
+            required=2 if rest[0]=="issue" else 3
+            auto_renew=len(rest)==required+1 and rest[-1]=="auto-renew"
+            if len(rest)!=required and not auto_renew:
+                raise SystemExit("Usage: system certificate remote-service issue <FQDN> [auto-renew] | renew <FQDN> <REVISION> [auto-renew]")
+            revision=rest[2] if rest[0]=="renew" else None
+            review=mcp_tls.review_remote_service_acme(plane,rest[1],expected_revision=revision,auto_renew=auto_renew)
+            if not _confirm_from_stdin(
+                    "Request ACME certificate for %s (%s)? %s [y/N]" %
+                    (review["hostname"],"automatic renewal enabled" if auto_renew else "manual renewal only",
+                     "Use verified native HTTP-01 route without reload; request supervised certificate selection."
+                     if "live_frontend" in review else "Use temporary HTTP-01 routing after verified Relay retirement; certificate remains staged.")):
+                sys.stdout.write("Cancelled. No changes applied.\n")
+                return 1
+            view=mcp_tls.issue_reviewed_remote_service_acme(plane,review)
+            sys.stdout.write("Live ACME selection requested; NOT ACTIVE.\n" if view.get("live_selection")
+                             else "Certificate staged; NOT ACTIVE.\n")
+            sys.stdout.write(json.dumps(view,indent=2)+"\n")
+            return 0
+        if len(rest)==4 and rest[0] in ("promote","discard"):
+            operation,scope,revision,candidate_revision=rest
+            if not _confirm_from_stdin(
+                    "Confirm certificate candidate %s for scope %s current %s candidate %s? %s [y/N]" % (
+                        operation,scope,revision,candidate_revision,
+                        "Select when retired, or request live selection with exact active generation and all serving consents." if operation=="promote"
+                        else "Discard preserves the selected certificate and its renewal policy.")):
+                sys.stdout.write("Cancelled. No changes applied.\n")
+                return 1
+            view=mcp_tls.resolve_remote_service_certificate_candidate(plane.root,scope=scope,
+                revision=revision,candidate_revision=candidate_revision,operation=operation)
+            mcp_tls._audit(plane,"remote_service_certificate_candidate_"+operation,hostname=scope,
+                extra={"revision":view["revision"],"candidate_revision":candidate_revision},purpose="remote-service")
+            if view.get("live_selection"):
+                sys.stdout.write("Live selection requested; NOT ACTIVE. Check certificate status for the selected revision.\n")
+            sys.stdout.write(json.dumps(view,indent=2)+"\n")
+            return 0
+        if len(rest) == 3 and rest[0] in ("rollback", "revoke"):
+            operation, scope, revision = rest
+            if not _confirm_from_stdin(
+                    "Confirm staged certificate %s for scope %s revision %s? %s No MCP change. [y/N]"
+                    % (operation, scope, revision, "Restore when retired, or request live rollback with exact active generation and all serving consents." if operation=="rollback"
+                       else "Local withdrawal removes the staged scope keys; active worker material requires supervised retirement. This is not CA revocation.")):
+                sys.stdout.write("Cancelled. No changes applied.\n")
+                return 1
+            view = mcp_tls.change_remote_service_certificate(
+                plane.root, scope=scope, revision=revision, operation=operation)
+            mcp_tls._audit(plane, "remote_service_certificate_" + operation,
+                           hostname=view["scope_id"], extra={"revision": view["revision"],
+                           "fingerprint": view["fingerprint_sha256"]}, purpose="remote-service")
+            if view.get("live_selection"):
+                sys.stdout.write("Live rollback requested; NOT ACTIVE. Check certificate status for the selected revision.\n")
+            sys.stdout.write(json.dumps(view, indent=2) + "\n")
+            return 0
+        if len(rest) == 3 and rest[0] == "import-origin-trust" and not any(arg.startswith("-") for arg in rest[1:]):
+            view=mcp_tls.stage_remote_service_origin_trust(plane.root,reference=rest[1],ca_path=rest[2])
+            mcp_tls._audit(plane,"remote_service_origin_trust_staged",hostname=view["reference"],
+                           extra={"sha256":view["sha256"]},purpose="remote-service")
+            sys.stdout.write("Origin trust staged; NOT ACTIVE. No frontend or MCP change.\n")
+            sys.stdout.write(json.dumps(view,indent=2)+"\n")
+            return 0
+        if len(rest) in (3, 4) and rest[0] == "import" and not any(arg.startswith("-") for arg in rest[1:]):
+            view = mcp_tls.stage_remote_service_certificate(
+                plane.root, cert_path=rest[1], key_path=rest[2],
+                chain_path=rest[3] if len(rest) == 4 else None)
+            mcp_tls._audit(plane, "remote_service_certificate_staged",
+                           hostname=view["scope_id"], mode=mcp_tls.MODE_USER_CERTIFICATE,
+                           extra={"fingerprint": view["fingerprint_sha256"]},
+                           purpose="remote-service")
+            if view["state"]=="PENDING_REPLACEMENT":
+                sys.stdout.write("Certificate successor retained; NOT ACTIVE. Current Relay revision unchanged. Use promote with both revisions after verified retirement, or discard.\n")
+            else:
+                sys.stdout.write("Certificate staged; NOT ACTIVE. No frontend or MCP change.\n")
+            sys.stdout.write(json.dumps(view, indent=2) + "\n")
+            return 0
+        raise SystemExit("Usage: system certificate remote-service status | preflight | issue <FQDN> [auto-renew] | renew <FQDN> <REVISION> [auto-renew] | import <CERT> <KEY> [CHAIN] | promote <SCOPE> <REVISION> <CANDIDATE-REVISION> | discard <SCOPE> <REVISION> <CANDIDATE-REVISION> | rollback <SCOPE> <REVISION> | revoke <SCOPE> <REVISION> | import-origin-trust <NAME> <CA>")
+    except McpTlsError as exc:
+        raise SystemExit("%s (%s)" % (exc, exc.failure_class)) from exc
+
+
 def _system_certificate(plane: ControlPlane, rest):
     if not rest:
         raise SystemExit(
@@ -1545,9 +1650,21 @@ def _system_certificate(plane: ControlPlane, rest):
             "  system certificate renew [--force]\n"
             "  system certificate status\n"
             "  system certificate preflight\n"
+            "  system certificate remote-service status\n"
+            "  system certificate remote-service preflight\n"
+            "  system certificate remote-service issue <FQDN> [auto-renew]\n"
+            "  system certificate remote-service renew <FQDN> <REVISION> [auto-renew]\n"
+            "  system certificate remote-service import <CERT> <KEY> [CHAIN]\n"
+            "  system certificate remote-service import-origin-trust <NAME> <CA>\n"
+            "  system certificate remote-service promote <SCOPE> <REVISION> <CANDIDATE-REVISION>\n"
+            "  system certificate remote-service discard <SCOPE> <REVISION> <CANDIDATE-REVISION>\n"
+            "  system certificate remote-service rollback <SCOPE> <REVISION>\n"
+            "  system certificate remote-service revoke <SCOPE> <REVISION>\n"
         )
     op = rest[0]
     root = plane.root
+    if op == "remote-service":
+        return _remote_service_certificate(plane, rest[1:])
     try:
         if op != "status":
             mcp_tls.require_public_frontend(root)

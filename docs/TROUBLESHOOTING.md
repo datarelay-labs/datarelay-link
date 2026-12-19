@@ -3,6 +3,9 @@
 > **Status:** v2.4 operator guide
 > **Authority:** This guide does not redefine product behavior. Use the Product Master and CLI Master for normative semantics.
 
+
+> **Native Runtime scope update (2026-12-14):** For the [expanded NRA roadmap](DATA_RELAY_ROADMAP.md), distinguish native asset selection and explicit legacy mode, Egress setup/relay, MCP public transport versus signed Management/Agent path, file/process helper execution, FRP callback transport and existing authoritative policy/nonce/job state. Record actual exact-source mode, counters, receipt and failure class; do not infer permission from connectivity, retry an ambiguous mutation, bypass TLS or claim an untested installed path. Remaining native paths are development work, not new public diagnostics commands.
+
 ## 1. Start with identity and role
 
 Run:
@@ -139,7 +142,7 @@ AI authentication
 AI Access policy
 destination selector
 Permission Object / Permission Group
-identity/target effective native Server execution accounts and default cwd (Managed Hosts retain Agent execution)
+identity/target effective execution account and default cwd (Managed Host UEI target; unavailable until qualified)
 local account eligibility and direct-file roots
 target OS permissions
 ```
@@ -150,7 +153,7 @@ Test:
 test ai-access source <AI_IDENTITY> destination <DESTINATION> permission <PERMISSION>
 ```
 
-Authentication failure is not corrected by disabling policy enforcement. For native Server execution, use effective target discovery to identify authorized accounts/default cwd. For Managed Hosts check the central Rule and existing Agent readiness; no additional local AI setup. Do not guess paths, retry denied commands as root or widen access to fix diagnostics. Distinguish local readiness from live authenticated MCP success; use the explicit reviewed AI Access workflow for any needed changes.
+Authentication failure is not corrected by disabling policy enforcement. For native Server execution, use effective target discovery to identify authorized accounts/default cwd. For qualified Managed Hosts check the central Rule, Agent readiness and approved host default; missing or incompatible UEI setup denies AI execution without disabling connectivity. Do not change the Agent service identity to repair execution. Do not guess paths, retry denied commands as root or widen access to fix diagnostics. Distinguish local readiness from live authenticated MCP success; use the explicit reviewed AI Access workflow for any needed changes.
 
 ## 8. ConfigurationBundle rejected
 

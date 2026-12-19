@@ -124,7 +124,8 @@ def read_only_completion_inventory(role, root=""):
                 "SELECT name FROM service_objects WHERE type IN ('tcp','fixed-tcp') ORDER BY name")]
         if client:
             result["local_services"] = [str(row["name"]) for row in conn.execute(
-                "SELECT name FROM agent_remote_services WHERE delete_pending = 0 ORDER BY name")]
+                "SELECT name FROM agent_remote_services WHERE delete_pending = 0 "
+                "UNION SELECT name FROM agent_object_catalog WHERE kind='pending-web-publication' ORDER BY name")]
         result["names"] = sorted(set(result["names"]))
         return result
     finally:
@@ -1677,8 +1678,19 @@ def context_help(tokens, role, names=None, clients=None):
                     [
                         ("public-hostname", "Optional public DNS hostname for published services"),
                         ("bootstrap-hostname", "Optional Zero-Touch HTTPS entry hostname (inherits public-hostname)"),
+                        ("publication-domain", "DNS suffix for new web publication intent"),
+                        ("web-relay-pool", "Disjoint private Relay port interval"),
                     ]
                 )
+            if tokens[2] == "web-relay-pool":
+                return ("Usage:\n  set server web-relay-pool <start> <end> [review]\n"
+                        "  unset server web-relay-pool [review]\n"
+                        "Review checks configured ownership without applying changes or testing live listeners.\n"
+                        "Explicit private reservation only; no ingress activation. Retained leases prevent conflicting changes.\n")
+            if tokens[2] == "publication-domain":
+                return ("Usage:\n  set server publication-domain <fqdn>\n"
+                        "  unset server publication-domain\n"
+                        "Separate DNS suffix; does not activate shared ingress or change existing endpoints.\n")
             if tokens[2] == "bootstrap-hostname":
                 return (
                     "Usage:\n"
@@ -1717,6 +1729,8 @@ def context_help(tokens, role, names=None, clients=None):
                 "Usage:\n"
                 "  unset server public-hostname\n"
                 "  unset server bootstrap-hostname\n"
+                "  unset server publication-domain\n"
+                "  unset server web-relay-pool\n"
             )
         if tokens[1] == "client":
             if len(tokens) == 2:
@@ -2635,6 +2649,10 @@ def _match_system(tokens, role, names=None):
         return _control_plane_ok(tokens)
     if op == "diff" and len(tokens) >= 3 and tokens[2] == "configuration":
         return _control_plane_ok(tokens)
+    if op=="execution":
+        if len(tokens)>3 or (len(tokens)==3 and tokens[2] not in ("status","configure","withdraw")):
+            return incomplete("Unknown execution setup operation.",["system execution","system execution status","system execution withdraw"])
+        return _control_plane_ok(tokens)
     if op in CONTROL_PLANE_SYSTEM:
         return _control_plane_ok(tokens)
     if op == "revoke":
@@ -3205,10 +3223,12 @@ def _match_set(tokens, role, names=None):
     if resource == "server":
         if not server:
             return {"status": "role", "need": "server", "command": "set server"}
-        # Canonical: public-hostname / bootstrap-hostname.
+        # Publication suffix is independent of the infrastructure hostnames.
         server_settings = [
             "public-hostname",
             "bootstrap-hostname",
+            "publication-domain",
+            "web-relay-pool",
         ]
         if len(tokens) < 3:
             return incomplete(
@@ -3216,20 +3236,35 @@ def _match_set(tokens, role, names=None):
                 [
                     "set server public-hostname <fqdn>",
                     "set server bootstrap-hostname <fqdn>",
+                    "set server publication-domain <fqdn>",
+                    "set server web-relay-pool <start> <end>",
                 ],
                 server_settings,
                 tip="drlink help set",
             )
         setting = tokens[2]
-        if setting not in ("public-hostname", "bootstrap-hostname"):
+        if setting not in server_settings:
             return incomplete(
                 "Unknown server setting.",
                 [
                     "set server public-hostname <fqdn>",
                     "set server bootstrap-hostname <fqdn>",
+                    "set server publication-domain <fqdn>",
+                    "set server web-relay-pool <start> <end>",
                 ],
                 server_settings,
             )
+        if setting == "web-relay-pool":
+            review=len(tokens)==6 and tokens[-1]=="review"
+            bounds=tokens[3:5] if review else tokens[3:]
+            if len(bounds)!=2 or not all(re.fullmatch(r"[0-9]{1,5}",v) for v in bounds):
+                return incomplete("Expected two decimal port bounds.",
+                                  ["set server web-relay-pool <start> <end>"])
+            start,end=map(int,bounds)
+            if not 1024<start<=end<=65535 or end-start+1<4:
+                return {"status":"error","message":"Invalid private Relay pool bounds (at least four ports)."}
+            action="review_server_web_relay_pool" if review else "set_server_web_relay_pool"
+            return {"status":"ok","action":action,"start":start,"end":end}
         if len(tokens) < 4:
             return incomplete(
                 "Missing hostname.",
@@ -3247,6 +3282,9 @@ def _match_set(tokens, role, names=None):
                 "action": "set_server_hostname",
                 "value": tokens[3],
             }
+        if setting == "publication-domain":
+            return {"status": "ok", "action": "set_server_publication_domain",
+                    "value": tokens[3]}
         return {
             "status": "ok",
             "action": "set_server_bootstrap_hostname",
@@ -3293,6 +3331,8 @@ def _match_unset(tokens, role, names=None):
         settings = [
             "public-hostname",
             "bootstrap-hostname",
+            "publication-domain",
+            "web-relay-pool",
         ]
         if len(tokens) < 3:
             return incomplete(
@@ -3300,6 +3340,8 @@ def _match_unset(tokens, role, names=None):
                 [
                     "unset server public-hostname",
                     "unset server bootstrap-hostname",
+                    "unset server publication-domain",
+                    "unset server web-relay-pool",
                 ],
                 settings,
                 tip="drlink help unset",
@@ -3311,15 +3353,23 @@ def _match_unset(tokens, role, names=None):
                 [
                     "unset server public-hostname",
                     "unset server bootstrap-hostname",
+                    "unset server publication-domain",
+                    "unset server web-relay-pool",
                 ],
                 settings,
             )
+        if setting=="web-relay-pool" and tokens[3:]==["review"]:
+            return {"status":"ok","action":"review_unset_server_web_relay_pool"}
         if len(tokens) > 3:
             return {"status": "error", "message": "Too many arguments."}
         if setting == "public-hostname":
             return {"status": "ok", "action": "unset_server_hostname"}
         if setting == "bootstrap-hostname":
             return {"status": "ok", "action": "unset_server_bootstrap_hostname"}
+        if setting == "publication-domain":
+            return {"status": "ok", "action": "unset_server_publication_domain"}
+        if setting == "web-relay-pool":
+            return {"status":"ok","action":"unset_server_web_relay_pool"}
     if resource == "enrollment":
         if len(tokens) < 3:
             return incomplete(
@@ -3670,13 +3720,14 @@ def _match_restore(tokens, role, names=None):
         if len(tokens) == 1:
             return incomplete("Missing resource.", ["restore backup <path>"], ["backup"])
         return incomplete("Missing backup path.", ["restore backup <path>"])
-    if tokens[1] == "backup":
-        if len(tokens) != 3:
-            return incomplete("Unexpected arguments.", ["restore backup <path>"])
-        return {"status": "ok", "action": "restore_backup", "path": tokens[2], "passthrough": []}
-    if len(tokens) != 2:
-        return incomplete("Unexpected arguments.", ["system restore <PATH>"])
-    return {"status": "ok", "action": "restore_backup", "path": tokens[1], "passthrough": []}
+    rest=tokens[2:] if tokens[1]=="backup" else tokens[1:]
+    if len(rest)==2 and rest[1]=="withdraw-execution":
+        return {"status":"ok","action":"restore_backup","path":rest[0],
+                "withdraw_execution":"1","passthrough":[]}
+    if len(rest)!=1:
+        return incomplete("Unexpected arguments.",["system restore <PATH> [withdraw-execution]"])
+    return {"status":"ok","action":"restore_backup","path":rest[0],"passthrough":[]}
+
 
 
 def _match_add(tokens, role, names=None):
@@ -4378,6 +4429,8 @@ def _tab_desc_map(line, role, names=None, clients=None):
             return {
                 "public-hostname": "Optional public DNS hostname for published services",
                 "bootstrap-hostname": "Optional Zero-Touch HTTPS entry hostname (inherits public-hostname)",
+                "publication-domain": "DNS suffix for new web publication intent",
+                "web-relay-pool": "Disjoint private Relay port interval",
             }, "named"
     if verb == "set" and len(filled) >= 2 and filled[1] == "client":
         if len(filled) == 2:
@@ -4398,6 +4451,8 @@ def _tab_desc_map(line, role, names=None, clients=None):
             return {
                 "public-hostname": "Remove public DNS hostname",
                 "bootstrap-hostname": "Remove Zero-Touch bootstrap hostname",
+                "publication-domain": "Remove publication suffix",
+                "web-relay-pool": "Remove unused private Relay pool",
             }, "named"
     if verb == "unset" and len(filled) >= 2 and filled[1] == "client":
         if len(filled) == 2:
@@ -4911,14 +4966,18 @@ def _canonical_completion(
                 return _filter(["name", "description"], prefix)
         if filled[1] == "server" and server:
             if len(filled) == 2:
-                return _filter(["public-hostname", "bootstrap-hostname"], prefix)
+                return _filter(["public-hostname", "bootstrap-hostname", "publication-domain", "web-relay-pool"], prefix)
+            if filled[:3]==["set","server","web-relay-pool"] and len(filled)==5:
+                return _filter(["review"],prefix)
         return []
     if verb == "unset":
         if len(filled) == 1:
             return _filter(_unset_resources(role), prefix)
         if filled[1] == "server" and server:
             if len(filled) == 2:
-                return _filter(["public-hostname", "bootstrap-hostname"], prefix)
+                return _filter(["public-hostname", "bootstrap-hostname", "publication-domain", "web-relay-pool"], prefix)
+            if filled==["unset","server","web-relay-pool"]:
+                return _filter(["review"],prefix)
         return []
     if verb == "create":
         if len(filled) == 1:

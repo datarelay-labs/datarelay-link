@@ -11,8 +11,9 @@ commits. Each change bumps ``generation`` and wakes every waiter. The database
 stays the source of truth: callers re-read it after a wake-up, and fall back to
 a bounded poll when no wake-up arrives, so a missed signal costs only latency.
 
-The watcher only reads (one trivial pragma, about 100 per second at the default
-interval). It never writes and never holds a transaction open.
+The watcher only reads. It retains the configured interval while subscribers
+or generation waiters exist, and backs off to 100 ms while idle. Registration
+wakes it immediately. It never writes or holds a transaction open.
 
 Waking everyone on every commit does not scale: with a hundred held claims and
 dozens of result waits, one enqueue made every waiter run its own database
@@ -38,6 +39,7 @@ from typing import Dict, Optional, Union
 LOG = logging.getLogger("drlink.dbwatch")
 
 DEFAULT_INTERVAL_SECONDS = 0.01
+IDLE_INTERVAL_SECONDS = 0.1
 START_BASELINE_WAIT_SECONDS = 0.2
 # How often the loop checks that the database file still exists (a restore or a
 # deleted test root replaces or removes it).
@@ -56,7 +58,8 @@ class Subscription:
     """One waiter's interest in a topic (see ``DbChangeWatcher.subscribe``)."""
 
     def __init__(self, watcher: "DbChangeWatcher", kind: str, key: str,
-                 native_signal_factory=None):
+                 native_signal_factory=None, on_signal=None):
+        self._on_signal = on_signal
         self.kind = kind
         self.key = key
         self._watcher = watcher
@@ -84,6 +87,12 @@ class Subscription:
 
     def _signal(self) -> None:
         self._event.set()
+        callback = self._on_signal
+        if callback is not None:
+            try:
+                callback()
+            except Exception as exc:
+                LOG.warning("DB topic notification failed (%s)", type(exc).__name__)
         # close() can clear the field while notifications are delivered outside
         # the watcher's topic lock. Keep one reference for the complete call;
         # NativeWaitSignal makes a concurrent close safe under its own lock.
@@ -97,6 +106,7 @@ class Subscription:
 
     def close(self) -> None:
         self._watcher._unregister(self)
+        self._on_signal = None
         if self._native_signal is not None:
             self._native_signal.close()
             self._native_signal = None
@@ -115,13 +125,15 @@ class DbChangeWatcher:
         self._cond = threading.Condition()
         self._generation = 0
         self._stop = threading.Event()
+        self._activity = threading.Event()
+        self._generation_waiters = 0
         self._ready = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._topic_lock = threading.Lock()
         self._topics: Dict[tuple, list] = {}
         # Counters for tests and metrics: evaluations = per-change topic queries,
         # wakeups = subscriber signals sent by them.
-        self.stats = {"evaluations": 0, "wakeups": 0}
+        self.stats = {"evaluations": 0, "wakeups": 0, "data_version_checks": 0}
 
     # -- state -------------------------------------------------------------
     @property
@@ -150,6 +162,7 @@ class DbChangeWatcher:
             if self._thread and self._thread.is_alive():
                 return self
             self._stop.clear()
+            self._activity.clear()
             self._ready.clear()
             self._thread = threading.Thread(
                 target=self._run, name="drlink-db-watch", daemon=True
@@ -163,6 +176,7 @@ class DbChangeWatcher:
 
     def stop(self) -> None:
         self._stop.set()
+        self._activity.set()
         with self._cond:
             self._cond.notify_all()
         self._wake_all_topics()
@@ -182,16 +196,21 @@ class DbChangeWatcher:
         with self._cond:
             if self._generation > since_generation or self._stop.is_set():
                 return self._generation
-            self._cond.wait_for(
-                lambda: self._generation > since_generation or self._stop.is_set(),
-                timeout=deadline_wait,
-            )
-            return self._generation
+            self._generation_waiters += 1
+            self._activity.set()
+            try:
+                self._cond.wait_for(
+                    lambda: self._generation > since_generation or self._stop.is_set(),
+                    timeout=deadline_wait,
+                )
+                return self._generation
+            finally:
+                self._generation_waiters -= 1
 
     # -- topics ------------------------------------------------------------
-    def subscribe(self, kind: str, key: str, native_signal_factory=None) -> Subscription:
+    def subscribe(self, kind: str, key: str, native_signal_factory=None, on_signal=None) -> Subscription:
         """Register for wake-ups about ``key``. Register BEFORE looking at the DB."""
-        return Subscription(self, str(kind), str(key), native_signal_factory)
+        return Subscription(self, str(kind), str(key), native_signal_factory, on_signal)
 
     def subscription_count(self) -> int:
         with self._topic_lock:
@@ -200,6 +219,7 @@ class DbChangeWatcher:
     def _register(self, sub: Subscription) -> None:
         with self._topic_lock:
             self._topics.setdefault((sub.kind, sub.key), []).append(sub)
+        self._activity.set()
 
     def _unregister(self, sub: Subscription) -> None:
         with self._topic_lock:
@@ -292,13 +312,27 @@ class DbChangeWatcher:
             # assumed, every subscriber re-reads the database.
             self._wake_all_topics()
 
+    def _wait_interval(self):
+        with self._cond:
+            active = self._generation_waiters > 0
+        with self._topic_lock:
+            active = active or bool(self._topics)
+        return self.interval if active else max(self.interval, IDLE_INTERVAL_SECONDS)
+
     def _run(self) -> None:
         conn: Optional[sqlite3.Connection] = None
         last: Optional[int] = None
         next_file_check = 0.0
+        file_identity = None
         try:
             while not self._stop.is_set():
+                self._activity.clear()
                 if conn is None:
+                    try:
+                        st = self.db_path.stat()
+                        file_identity = (st.st_dev, st.st_ino)
+                    except OSError:
+                        file_identity = None
                     conn = self._open()
                     last = None
                     if conn is None:
@@ -308,7 +342,12 @@ class DbChangeWatcher:
                 now = time.monotonic()
                 if now >= next_file_check:
                     next_file_check = now + FILE_CHECK_EVERY_SECONDS
-                    if not self.db_path.exists():
+                    try:
+                        st = self.db_path.stat()
+                        current_identity = (st.st_dev, st.st_ino)
+                    except OSError:
+                        current_identity = None
+                    if current_identity is None or current_identity != file_identity:
                         try:
                             conn.close()
                         except sqlite3.Error:
@@ -319,6 +358,7 @@ class DbChangeWatcher:
                         continue
                 try:
                     current = self._data_version(conn)
+                    self.stats["data_version_checks"] += 1
                 except sqlite3.Error:
                     # The file was replaced (restore) or is momentarily
                     # unreadable: reopen and treat it as a change so waiters
@@ -336,7 +376,7 @@ class DbChangeWatcher:
                     self._dispatch_topics(conn)
                 last = current
                 self._ready.set()
-                self._stop.wait(self.interval)
+                self._activity.wait(self._wait_interval())
         except Exception:  # pragma: no cover - last-resort guard, never kill the process
             LOG.exception("DbChangeWatcher stopped unexpectedly")
         finally:

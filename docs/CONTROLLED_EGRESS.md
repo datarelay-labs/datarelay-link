@@ -5,6 +5,13 @@
 > **Policy model:** deny-by-default WHITELIST Internet Access policy using the shared v2.4 control plane
 > **Public SSOT:** `PRODUCT_MASTER.md` + `DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md`
 
+
+## Unified Native Egress data plane (NRA-1 / NRA-1A)
+
+The first-batch candidate `c1414072` integrates the existing bounded Rust async Worker, private descriptor handoff, native public TCP accept and bounded HTTP framing/exact body/spool I/O. HTTP forwards one framed request and hands off the response direction; CONNECT and Fixed TCP hand off duplex streams. The legacy mode remains the installed default/explicit rollback; worker selection verifies trusted packaged assets and fails closed. This is source/package evidence, not installed qualification.
+
+The [expanded NRA roadmap](DATA_RELAY_ROADMAP.md) requires NRA-1A to complete bounded asynchronous validated-IP connection racing (replace per-candidate Python threads and polling), cancellation/loser closure and CONNECT ClientHello framing/parsing work in the existing runtime. DNS/SSRF and canonical hostname/SNI binding, policy/revision/revocation, exact connected kernel peer and audit remain Python authority. Preserve all request/body/spool limits, TLS passthrough and protocol semantics; no re-resolution, implicit fallback or new public listener. Management TLS Installation Grant Relay stays on its current path unless the conditional NRA-5A design preserves its existing grant/trust/endpoint contracts. Qualify actual full-path TCP/TLS CPU/GiB, throughput, latency and failure cases only after expanded implementation; historical relay-only metrics are not installed capacity.
+
 ## 1. Purpose
 
 Internet Access is Data Relay Link's controlled outbound connectivity plane.
@@ -584,3 +591,7 @@ protected host configured with standard proxy settings pointing to Data Relay Li
 For APT specifically, qualify a real repository/update workflow using explicitly allowed repository FQDNs. Do not use broad wildcard authorization merely to obtain PASS. Use strict update failure semantics such as `apt-get -o APT::Update::Error-Mode=any update`; if that option is unavailable, explicitly detect any failed required index and count it as FAIL even when APT exits 0. Remove at least one destination actually required by that update path, correlate the failed required index with the Data Relay Link proxy DENY audit, then restore that destination and prove recovery.
 
 The distinct outbound Fixed TCP listener remains an unqualified architecture target for proxy-unaware applications (section 17); it is not an alternative to the mandatory HTTP/HTTPS proxy-aware application qualification above.
+
+## UEI separation from Internet Access (target)
+
+Retain current Internet Access policy and native Egress runtime independently from AI execution readiness. An AI execution account uses the OS and configured network rights; Internet Access does not itself grant Command/File/Process/Job access. UEI failure or incompatible peer must not disable existing Internet Access.

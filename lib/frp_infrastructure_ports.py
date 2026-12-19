@@ -145,13 +145,39 @@ def infrastructure_ports(cfg: Optional[dict] = None) -> Set[int]:
     return protected
 
 
+def web_relay_port_pool(cfg: Optional[dict] = None) -> Set[int]:
+    """Explicit private web relay pool. Absent means disabled, never defaults."""
+    cfg=cfg or {}
+    keys=("web_relay_port_start","web_relay_port_end")
+    if not any(k in cfg for k in keys):
+        return set()
+    lo,hi=(cfg.get(k) for k in keys)
+    if (type(lo) is not int or type(hi) is not int
+            or not 1024<lo<=hi<=65535 or hi-lo+1<4):
+        raise ValueError("invalid explicit private web relay port pool")
+    protected=infrastructure_ports(cfg)|{80,443}
+    for key in ("allocator_public_port","frp_control_public_port","frontend_listen_port"):
+        if cfg.get(key) is not None:
+            value=coerce_port(cfg[key])
+            if value is None:
+                raise ValueError("invalid public infrastructure port")
+            protected.add(value)
+    for a,b in (service_port_range(cfg),tcp_relay_port_range(cfg)):
+        if ranges_overlap(lo,hi,a,b):
+            raise ValueError("private web relay pool overlaps published or Fixed TCP pool")
+    pool=set(range(lo,hi+1))
+    if pool&protected:
+        raise ValueError("private web relay pool overlaps infrastructure")
+    return pool
+
+
 def protected_listen_ports(
     cfg: Optional[dict] = None,
     *,
     extra: Optional[Iterable[int]] = None,
 ) -> Set[int]:
     """Infrastructure + optional extras that must not be used as TCP relay listeners."""
-    protected = set(infrastructure_ports(cfg))
+    protected = set(infrastructure_ports(cfg)) | web_relay_port_pool(cfg)
     if extra:
         for port in extra:
             coerced = coerce_port(port)

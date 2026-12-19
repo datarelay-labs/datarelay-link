@@ -6,6 +6,16 @@ Released tags/artifacts are immutable. Historical source is never rewritten to m
 
 ## [Unreleased]
 
+### Planned — UEI P0 (owner 2026-12-16)
+
+Unified Execution Identity supersedes the historical Server-self-only account-selection target for future qualified Managed Hosts. UEI-1 design/doc reconciliation is in progress; no runtime changes or new supported capability are claimed. See the roadmap. Existing version and qualification gates are unchanged.
+
+### Native Runtime roadmap expansion (development only)
+
+- The first-batch Rust Egress/MCP/POSIX runtime development package `c1414072` is preserved as exact-source evidence.
+- The [NRA roadmap](docs/DATA_RELAY_ROADMAP.md) now includes five outstanding native implementation areas (Egress setup, Management API, Agent communication, File/Process Worker and FRP Access transport); conditional Grant/Windows scope remains bounded. No implementation, deployment or release completion is claimed by this documentation update.
+- Implement the added inventory as one batch before consolidated qualification and tuning; public contracts and single Python authority unchanged.
+
 ### Implemented (feature branch)
 
 - Isolated HTTPS E2E environment for the Rust Native MCP server

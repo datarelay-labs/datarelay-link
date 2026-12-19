@@ -1153,9 +1153,10 @@ frpctl_nav_workflow manage_host
         self.assertIn("127.0.0.1:22", out)
         self.assertIn("DISABLED", out)
         self.assertIn("DEGRADED", out)
-        self.assertIn("relay.example.test:6001", out)
+        self.assertIn("ssh -p 6001 <username>@relay.example.test", out)
+        self.assertIn("https://relay.example.test:6003", out)
         self.assertNotIn("Released", out)
-        self.assertLess(out.index(":6001"), out.index(":6003"))
+        self.assertLess(out.index("ssh -p 6001"), out.index(":6003"))
         self.assertEqual(self.plane.current_revision(), before)
         self.assertEqual(grammar.match(["show", "managed-services"], "server")["status"], "ok")
         self.assertNotEqual(grammar.match(["show", "managed-services"], "client")["status"], "ok")
@@ -1166,9 +1167,33 @@ frpctl_nav_workflow manage_host
         # Invoke the public shell entrypoint against the same isolated DB.
         result = subprocess.run(["bash", str(ROOT / "tools/drlink"), "show", "managed-services"], env=dict(os.environ, FRP_CTL_TEST_ROOT=self.tmp, FRP_CTL_BIN_DIR=str(ROOT / "tools")), text=True, capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("relay.example.test:6001", result.stdout)
+        self.assertIn("ssh -p 6001 <username>@relay.example.test", result.stdout)
         self.assertIn("10.0.0.8:443", result.stdout)
         self.assertEqual(self.plane.current_revision(), before)
+
+    def test_managed_service_connection_format_is_display_only(self):
+        import drlink_v24_cli as views
+        protocol = views._connection_protocol
+        display = views._connection_display
+        self.assertEqual(display("remote.isoc.ooo", 6000, protocol(object_name="ssh", object_type="tcp", application="tcp", target_port=22)),
+                         "ssh -p 6000 <username>@remote.isoc.ooo")
+        self.assertEqual(display("remote.isoc.ooo", 6001, protocol(object_type="tcp", application="http", target_port=8080)),
+                         "http://remote.isoc.ooo:6001")
+        self.assertEqual(display("remote.isoc.ooo", 6002, protocol(object_type="tcp", target_port=443)),
+                         "https://remote.isoc.ooo:6002")
+        self.assertEqual(display("remote.isoc.ooo", 6004, protocol(object_name="rdp", object_type="tcp", application="tcp", target_port=3389)),
+                         "mstsc /v:remote.isoc.ooo:6004")
+        self.assertEqual(display("remote.isoc.ooo", 6005, protocol(object_name="custom", object_type="tcp", application="tcp", target_port=443)),
+                         "remote.isoc.ooo:6005")
+        self.assertIsNone(protocol(object_type="udp", target_port=443))
+        self.assertEqual(display("2001:db8::1", 6002, "https"), "https://[2001:db8::1]:6002")
+        self.assertEqual(display("remote.isoc.ooo", 6002, "https", pending=True), "Pending allocation")
+        self.assertEqual(display("bad.example.com;command", 6000, "ssh"), "-")
+        self.assertEqual(views._fqdn_connection_display("xyz.remote.isoc.ooo",
+            {"application":"http", "public_scheme":"https"}), "https://xyz.remote.isoc.ooo")
+        self.assertEqual(views._fqdn_connection_display("xyz.remote.isoc.ooo",
+            {"application":"https", "public_scheme":"http"}), "http://xyz.remote.isoc.ooo")
+        self.assertEqual(views._fqdn_connection_display("xyz.remote.isoc.ooo", "invalid"), "-")
 
     def test_managed_host_remote_services_empty_state_names_agent_next_action(self):
         v24.ensure_v2_schema(self.plane.conn)
