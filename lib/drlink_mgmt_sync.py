@@ -3064,6 +3064,18 @@ def _publication_receipt(row):
     return {field: row[field] for field in PUBLICATION_RECEIPT_FIELDS}
 
 
+def remote_service_sni_ready_for_plane(plane) -> bool:
+    """Whether this Server renders shared-443 Remote Service SNI routes."""
+    from frp_server_config import ConfigError, load_config, remote_service_sni_ready
+    path = Path(plane.root or "/") / "etc/drlink/config.json"
+    if not path.is_file():
+        return False
+    try:
+        return remote_service_sni_ready(load_config(path))
+    except (OSError, ValueError, TypeError, KeyError, ConfigError):
+        return False
+
+
 def _remote_service_state_current(plane, pub, *, client_id, target_mode, target_host,
                                   target_port, enabled, endpoint_port, status, reason,
                                   pool_class, service_object_id, destination,
@@ -3730,7 +3742,7 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
                 destination_client_id=destination_client_id,
                 runtime_verified=runtime_verified,
                 public_hostname=desired_hostname,
-                service_type=remote_service_publication_type(sobj, desired_hostname),
+                service_type=remote_service_publication_type(sobj, desired_hostname, remote_service_sni_ready_for_plane(plane)),
             )
             if stored_state is not None:
                 status, reason = stored_state
@@ -3744,7 +3756,7 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
             plane.set_published_service(
                 client["id"],
                 name,
-                service_type=remote_service_publication_type(sobj, desired_hostname),
+                service_type=remote_service_publication_type(sobj, desired_hostname, remote_service_sni_ready_for_plane(plane)),
                 target_mode=target_mode,
                 target_host=target_host,
                 target_port=target_port,

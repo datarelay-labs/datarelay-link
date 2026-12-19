@@ -9979,7 +9979,7 @@ def set_remote_service_agent(
                 plane_db.set_published_service(
                     client_for_pub["id"],
                     name,
-                    service_type=remote_service_publication_type(sobj, desired_hostname),
+                    service_type=remote_service_publication_type(sobj, desired_hostname, mgmt.remote_service_sni_ready_for_plane(plane_db)),
                     target_mode=target_mode,
                     target_host=target_host,
                     target_port=sport,

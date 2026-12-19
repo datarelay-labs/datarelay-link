@@ -474,6 +474,11 @@ server_install_env() {
   if [[ -n "$PUBLIC_HOSTNAME" ]]; then
     env+=("FRP_PUBLIC_HOSTNAME=$PUBLIC_HOSTNAME")
   fi
+  if [[ "${FRP_E2E_CONTROL_HOST_DNS:-0}" == 1 && "${FRP_E2E_DEPLOYMENT_MODE:-direct}" == single443 && -n "$PUBLIC_HOSTNAME" ]]; then
+    # Shared-443 Remote Service SNI requires a DNS control hostname: install the
+    # Server with its DNS name as the control host instead of the raw address.
+    env=("${env[@]/FRP_PUBLIC_IP=$SERVER_IP/FRP_PUBLIC_IP=$PUBLIC_HOSTNAME}")
+  fi
   printf '%s ' "${env[@]}"
 }
 

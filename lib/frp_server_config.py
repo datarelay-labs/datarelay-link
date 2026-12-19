@@ -207,6 +207,23 @@ def control_host(cfg):
     raise ConfigError('public_ip is not configured')
 
 
+def remote_service_sni_ready(cfg):
+    """True when the shared-443 frontend can render Remote Service SNI routes.
+
+    Requires single443, the explicit remote_service_sni_enabled flag and a DNS
+    control hostname: an IP control host would make the frontend refuse to
+    start, so such a Server keeps publishing Remote Services on allocated ports.
+    """
+    if (not isinstance(cfg, dict) or cfg.get('deployment_mode') != 'single443'
+            or cfg.get('remote_service_sni_enabled') is not True):
+        return False
+    try:
+        host = control_host(cfg)
+    except ConfigError:
+        return False
+    return not is_ip_literal(host)
+
+
 def validate_publication_domain(value):
     """A DNS suffix for new web publication intent, never a control authority."""
     if not isinstance(value, str) or not value.strip():

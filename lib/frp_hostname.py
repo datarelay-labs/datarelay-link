@@ -144,12 +144,13 @@ def normalize_web_origin_fields(values, *, application, tls_mode):
     return result
 
 
-def remote_service_publication_type(service_object, public_hostname) -> str:
+def remote_service_publication_type(service_object, public_hostname, sni_ready=False) -> str:
     """Published-service type recorded for a Remote Service.
 
     A Remote Service whose Service Object is classified application=https and
     that carries an explicit public hostname is an HTTPS publication, so the
-    shared-443 SNI route builder can see it. Everything else stays plain tcp.
+    shared-443 SNI route builder can see it, but only on a Server that can
+    actually render SNI routes (sni_ready). Everything else stays plain tcp.
     """
     application = None
     if service_object is not None:
@@ -157,4 +158,4 @@ def remote_service_publication_type(service_object, public_hostname) -> str:
             application = service_object["application"]
         except (KeyError, IndexError, TypeError):
             application = None
-    return "https" if public_hostname and application == "https" else "tcp"
+    return "https" if sni_ready and public_hostname and application == "https" else "tcp"
