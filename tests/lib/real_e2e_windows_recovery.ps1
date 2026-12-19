@@ -41,17 +41,17 @@ switch ($Action) {
         'WINDOWS_AGENT_STATE_OK'
     }
     'kill-agent' {
-        # Observation only: the product has no process supervisor on Windows, so a killed
-        # frpc.exe is expected to stay down until the autostart task runs again.
+        # The lifecycle worker supervises frpc: a killed (not paused) Agent must come back
+        # without any manual action or boot-task run.
         $a = Get-Agent
         if (-not $a) { 'AGENT_DOWN'; exit 1 }
         $old = [int]$a.ProcessId
         "OLD_PID=$old"
         Stop-Process -Id $old -Force
-        $n = Wait-NewAgent $old 60
+        $n = Wait-NewAgent $old 150
         if ($n) { "NEW_PID=$($n.ProcessId)"; 'AGENT_RESPAWNED_BY_SUPERVISOR'; exit 0 }
-        'NO_AUTORESPAWN_WITHIN_60S'
-        exit 0
+        'NO_AUTORESPAWN_WITHIN_150S'
+        exit 1
     }
     'restart-task' {
         $a = Get-Agent

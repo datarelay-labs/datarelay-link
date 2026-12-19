@@ -747,19 +747,13 @@ scenario_windows_recovery() {
   win_ps winrec-00-state state || { fail_stop; return 1; }
   wait_external_ssh winrec-00-external-ssh || { fail_stop; return 1; }
 
-  # r1: Agent process killed. The Windows Agent has no process supervisor (the lifecycle
-  # worker only runs managed operations), so an automatic respawn is reported as observed,
-  # not required: a missing respawn is the documented GAP, never a silent PASS.
+  # r1: Agent process killed (not paused). The lifecycle worker supervises frpc and must
+  # restart it without manual action; a missing respawn is a FAIL.
   win_ps winrec-r1-kill-agent kill-agent || { fail_stop; return 1; }
-  if grep -aq AGENT_RESPAWNED_BY_SUPERVISOR "$OUT_DIR/winrec-r1-kill-agent.log"; then
-    note "WINDOWS_AGENT_PROCESS_SUPERVISION=PASS killed Agent respawned without manual action"
-    wait_external_ssh winrec-r1-external-ssh 40 3 || { fail_stop; return 1; }
-    win_ps winrec-r1-state state || { fail_stop; return 1; }
-  else
-    note "WINDOWS_AGENT_PROCESS_SUPERVISION=GAP killed Agent stayed down for 60s; only the boot-time autostart task restarts it (roadmap: automated recovery scheduling open)"
-    record winrec-r1-external-ssh SKIP 0 0
-    WINDOWS_SUPERVISION=GAP
-  fi
+  grep -aq AGENT_RESPAWNED_BY_SUPERVISOR "$OUT_DIR/winrec-r1-kill-agent.log" || { fail_stop; return 1; }
+  note "WINDOWS_AGENT_PROCESS_SUPERVISION=PASS killed Agent respawned without manual action"
+  wait_external_ssh winrec-r1-external-ssh 40 3 || { fail_stop; return 1; }
+  win_ps winrec-r1-state state || { fail_stop; return 1; }
 
   # r2: Agent (re)started through its autostart task
   win_ps winrec-r2-restart-task restart-task || { fail_stop; return 1; }

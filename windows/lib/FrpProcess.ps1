@@ -898,3 +898,60 @@ function Get-FrpClientStatus {
         Transport = $(if ($state) { $state.frp_transport } else { $null })
     }
 }
+
+function Write-FrpSupervisionEvent {
+    <#
+    .SYNOPSIS
+      Append one line to the Agent supervision log (bounded; never throws).
+    #>
+    param([Parameter(Mandatory = $true)][string]$Event)
+    try {
+        $path = Join-Path (Get-FrpLogsDir) 'agent-supervision.log'
+        if ((Test-Path -LiteralPath $path) -and ((Get-Item -LiteralPath $path).Length -gt 262144)) {
+            $tail = @(Get-Content -LiteralPath $path -Tail 200)
+            Set-Content -LiteralPath $path -Value $tail
+        }
+        Add-Content -LiteralPath $path -Value ('{0} {1}' -f [DateTimeOffset]::UtcNow.ToString('o'), $Event)
+    } catch { }
+}
+
+function Invoke-FrpAgentSupervisionStep {
+    <#
+    .SYNOPSIS
+      Restart frpc when it stopped unexpectedly. Returns a status class:
+      SUPERVISION_RUNNING | SUPERVISION_IDLE | SUPERVISION_NOT_ENROLLED |
+      SUPERVISION_LOCK_BUSY | SUPERVISION_RESTARTED | SUPERVISION_RESTART_FAILED.
+    .DESCRIPTION
+      Only an explicit active runtime intent with a required relay is restarted. An intentional
+      pause, an unknown intent (never invented), no enabled relay service, or a host that is not
+      enrolled is left alone. The decision is re-checked under the client lock so an update or
+      stop that holds the lock is never raced.
+    #>
+    try {
+        $meta = Read-FrpPidMetadata
+        if ($null -ne $meta -and (Test-FrpProcessAlive -ProcessId ([int]$meta.pid) -ValidateOwnership -ExpectedExe $meta.exe)) {
+            return 'SUPERVISION_RUNNING'
+        }
+        $st = Get-FrpClientStatus
+        if (-not $st.Enrolled) { return 'SUPERVISION_NOT_ENROLLED' }
+        if ($st.Running) { return 'SUPERVISION_RUNNING' }
+        if ($st.RuntimeIntent -ne 'active' -or -not $st.RelayRequired) { return 'SUPERVISION_IDLE' }
+        $result = Invoke-FrpWithClientLock {
+            $again = Get-FrpClientStatus
+            if ($again.Running) { return 'SUPERVISION_RUNNING' }
+            if ($again.RuntimeIntent -ne 'active' -or -not $again.RelayRequired) { return 'SUPERVISION_IDLE' }
+            Start-FrpClient | Out-Null
+            return 'SUPERVISION_RESTARTED'
+        }
+        if ($result -is [string]) {
+            if ($result -eq 'SUPERVISION_RESTARTED') { Write-FrpSupervisionEvent 'agent stopped unexpectedly; frpc restarted' }
+            return $result
+        }
+        return 'SUPERVISION_LOCK_BUSY'
+    } catch {
+        $msg = [string]$_.Exception.Message
+        if ($msg.Length -gt 160) { $msg = $msg.Substring(0, 160) }
+        Write-FrpSupervisionEvent ('restart failed: ' + ($msg -replace '[\r\n]+', ' '))
+        return 'SUPERVISION_RESTART_FAILED'
+    }
+}

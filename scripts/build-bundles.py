@@ -4,6 +4,7 @@ import hashlib
 import io
 import tarfile
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -162,6 +163,9 @@ files=[
  'tools/frpctl',
 ]
 
+CLIENT_TEMPLATE = None
+CLIENT_REASSEMBLE_LINES = []
+
 def write_server_bundle(rels):
     out=[
         '#!/usr/bin/env bash',
@@ -204,14 +208,20 @@ def write_server_bundle(rels):
         '_drlink_progress_pid=$!',
     ]
     for rel in rels:
-        data=base64.b64encode(bundle_payload(rel)).decode()
+        payload = bundle_payload(rel)
+        target = rel
+        if rel == 'dist/bootstrap-client.sh' and CLIENT_TEMPLATE is not None:
+            payload, target = CLIENT_TEMPLATE, rel + '.tmpl'
+        data=base64.b64encode(payload).decode()
         if '/binaries/' in rel or rel.startswith('dist/bootstrap-client.'):
-            out.append(f'echo "Restoring installer payload: {Path(rel).name}" >&2')
-        parent=str(Path(rel).parent)
+            out.append(f'echo "Restoring installer payload: {Path(target).name}" >&2')
+        parent=str(Path(target).parent)
         if parent!='.': out.append(f'mkdir -p "$TMP/{parent}"')
-        out.append(f"base64 -d >\"$TMP/{rel}\" <<'B64'")
+        out.append(f"base64 -d >\"$TMP/{target}\" <<'B64'")
         for i in range(0,len(data),76): out.append(data[i:i+76])
         out.append('B64')
+    if CLIENT_TEMPLATE is not None:
+        out.extend(CLIENT_REASSEMBLE_LINES)
     for rel in rels:
         if rel.endswith('.sh') or rel.startswith('tools/') or rel.endswith('.py') or rel.endswith('/drlink-egress-worker'):
             out.append(f'chmod +x "$TMP/{rel}"')
@@ -374,6 +384,53 @@ for path in sorted((root / 'third_party' / 'frp').rglob('*')):
     if path.is_file():
         server_rels.append(path.relative_to(root).as_posix())
 server_rels.extend(['dist/bootstrap-client.sh', 'dist/bootstrap-client.ps1'])
+SHARED_MARK = '@@FRP_SHARED_PAYLOAD@@ '
+_server_hash = {rel: hashlib.sha256(bundle_payload(rel)).hexdigest()
+                for rel in server_rels if not rel.startswith('dist/')}
+_client_bytes = (dist / 'bootstrap-client.sh').read_bytes()
+_cl = _client_bytes.decode('ascii').split('\n')
+assert _cl[-1] == ''
+_cl = _cl[:-1]
+_tmpl, _i, _shared = [], 0, 0
+while _i < len(_cl):
+    _line = _cl[_i]
+    _m = re.match(r"^_frp_b64d >\"\$TMP/([^\"]+)\" <<'B64'$", _line)
+    if _m:
+        _j = _cl.index('B64', _i + 1)
+        _rel = _m.group(1)
+        _body = ''.join(_cl[_i + 1:_j])
+        if _server_hash.get(_rel) == hashlib.sha256(base64.b64decode(_body)).hexdigest():
+            _tmpl.extend([_line, SHARED_MARK + _rel, 'B64'])
+            _shared += 1
+        else:
+            _tmpl.extend(_cl[_i:_j + 1])
+        _i = _j + 1
+    else:
+        _tmpl.append(_line)
+        _i += 1
+CLIENT_TEMPLATE = ('\n'.join(_tmpl) + '\n').encode('ascii')
+CLIENT_REASSEMBLE_LINES = [
+    'echo "Restoring shared client payload..." >&2',
+    '_drlink_b64_fold() { base64 -w 76 "$1" 2>/dev/null || { base64 <"$1" | tr -d \'\\n\' | fold -w 76; printf \'\\n\'; }; }',
+    '{',
+    '  while IFS= read -r _drlink_l || [[ -n "$_drlink_l" ]]; do',
+    f'    if [[ "$_drlink_l" == \'{SHARED_MARK}\'* ]]; then',
+    f'      _drlink_b64_fold "$TMP/${{_drlink_l#{SHARED_MARK}}}"',
+    '    else',
+    '      printf \'%s\\n\' "$_drlink_l"',
+    '    fi',
+    '  done <"$TMP/dist/bootstrap-client.sh.tmpl"',
+    '} >"$TMP/dist/bootstrap-client.sh"',
+    'rm -f "$TMP/dist/bootstrap-client.sh.tmpl"',
+    'if command -v sha256sum >/dev/null 2>&1; then _drlink_got="$(sha256sum "$TMP/dist/bootstrap-client.sh" | cut -d\' \' -f1)"',
+    'else _drlink_got="$(shasum -a 256 "$TMP/dist/bootstrap-client.sh" | cut -d\' \' -f1)"; fi',
+    f'if [[ "$_drlink_got" != "{hashlib.sha256(_client_bytes).hexdigest()}" ]]; then',
+    '  echo "ERROR: Incomplete or corrupt installer payload (client bundle reassembly). Installation has not started." >&2',
+    '  exit 1',
+    'fi',
+    'unset _drlink_l _drlink_got',
+]
+print(f'client template: {len(_client_bytes)} -> {len(CLIENT_TEMPLATE)} bytes, shared blocks {_shared}', file=sys.stderr)
 lines = write_server_bundle(server_rels)
 lines.append(SERVER_BOOTSTRAP_REF_SNIPPET)
 lines.append('umask "$_drlink_original_umask"; _drlink_started=1; "$TMP/install-server.sh" "$@"')
