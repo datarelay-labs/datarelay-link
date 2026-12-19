@@ -1107,7 +1107,7 @@ s = http.server.ThreadingHTTPServer(('127.0.0.1', 443), http.server.SimpleHTTPRe
 c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); c.load_cert_chain('c.pem', 'k.pem')
 s.socket = c.wrap_socket(s.socket, server_side=True); s.serve_forever()
 PY
-sudo chown -R \"\$(id -un)\" \"\$d/tls\"; sudo sh -c \"nohup python3 \$d/tls/srv.py >\$d/tls/srv.log 2>&1 </dev/null &\"; sleep 2; sudo chown -R \"\$(id -un)\" \"\$d/tls\"; curl -ksS https://127.0.0.1:443 | grep -q coexist-tls" || return 1
+sudo chown -R \"\$(id -un)\" \"\$d/tls\"; sudo sh -c \"nohup python3 \$d/tls/srv.py >\$d/tls/srv.log 2>&1 </dev/null &\"; sudo chown -R \"\$(id -un)\" \"\$d/tls\"; ok=0; for i in 1 2 3 4 5 6 7 8 9 10; do sleep 1; if curl -ksS --max-time 5 https://127.0.0.1:443 2>/dev/null | grep -q coexist-tls; then ok=1; break; fi; done; test \"\$ok\" = 1" || return 1
   run_client co443-12-tls-service "sudo /usr/local/bin/drlink set remote-service coexist-tls destination this-host service https hostname '$COEXIST_SNI_HOST' enabled && sudo /usr/local/bin/drlink show remote-service coexist-tls" || return 1
   run_server co443-13-sni-routes "sudo ss -ltnp | grep -E ':443 ' | cut -c1-140; sudo grep -n -E 'stream|ssl_preread|$COEXIST_SNI_HOST' /etc/drlink/frontend.conf | head; sudo /usr/local/bin/drlink show managed-host '$CLIENT_MID_PREFIX' remote-services" || true
 
