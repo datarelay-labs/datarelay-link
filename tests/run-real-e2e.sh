@@ -428,7 +428,7 @@ cleanup_http_fixture() {
   if [[ "${HTTP_FIXTURE_STARTED:-0}" == 1 ]]; then
     # Only the PIDs and native fixture directory created by this scenario.
     # A failed teardown remains a concrete failure, not a fabricated PASS.
-    run_client fixture-cleanup "set -e; d='$HTTP_FIXTURE_DIR'; for f in \"\$d\"/*.pid; do [ -f \"\$f\" ] || continue; p=\$(cat \"\$f\"); case \"\$p\" in *[!0-9]*|'') exit 1;; esac; if kill -0 \"\$p\" 2>/dev/null; then ps -p \"\$p\" -o args= | grep -F -- \"\$d/\" >/dev/null || exit 1; kill \"\$p\"; for i in 1 2 3 4 5; do kill -0 \"\$p\" 2>/dev/null || break; sleep 1; done; if kill -0 \"\$p\" 2>/dev/null; then ps -p \"\$p\" -o stat= | grep -q '^Z' || exit 1; fi; fi; done; rm -rf -- \"\$d\"; test ! -e \"\$d\"" || return 1
+    run_client fixture-cleanup "set -e; d='$HTTP_FIXTURE_DIR'; if [ -f \"\$d/tls/tls.pid\" ]; then sudo kill \$(cat \"\$d/tls/tls.pid\") 2>/dev/null || true; sleep 1; fi; for f in \"\$d\"/*.pid; do [ -f \"\$f\" ] || continue; p=\$(cat \"\$f\"); case \"\$p\" in *[!0-9]*|'') exit 1;; esac; if kill -0 \"\$p\" 2>/dev/null; then ps -p \"\$p\" -o args= | grep -F -- \"\$d/\" >/dev/null || exit 1; kill \"\$p\"; for i in 1 2 3 4 5; do kill -0 \"\$p\" 2>/dev/null || break; sleep 1; done; if kill -0 \"\$p\" 2>/dev/null; then ps -p \"\$p\" -o stat= | grep -q '^Z' || exit 1; fi; fi; done; rm -rf -- \"\$d\"; test ! -e \"\$d\"" || return 1
     HTTP_FIXTURE_STARTED=0
   fi
   return 0
