@@ -619,6 +619,14 @@ verify_qualified_installer_urls() {
   run_server qualified-installer-sources "sudo /usr/local/bin/drlink system status | tee /dev/stderr | grep -q '/artifacts/agent/bootstrap-client.sh' && sudo /usr/local/bin/drlink system status | grep -q '/artifacts/agent/bootstrap-client.ps1'"
 }
 
+windows_uninstall_release() {
+  run_client 52-client-uninstall "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"& 'C:\\ProgramData\\drlink\\tools\\drlink.cmd' system uninstall --yes; 1..30 | ForEach-Object { if (Test-Path 'C:\\ProgramData\\drlink') { Start-Sleep 1 } }; if (Test-Path 'C:\\ProgramData\\drlink') { exit 1 }; Write-Output UNINSTALL_OK\"" || { fail_stop; return 1; }
+  # Local uninstall preserves server reservations by design; release so matrix fleet
+  # DNS does not probe a dead Windows proxy after the profile completes.
+  run_server 53-release-client "printf 'y\n' | sudo /usr/local/bin/drlink unset managed-host '$CLIENT_MID_PREFIX'" || { fail_stop; return 1; }
+  return 0
+}
+
 scenario_windows_full() {
   # Minimal Real E2E for Windows client: enroll + published SSH + uninstall.
   # Full Linux service/reboot/backup matrix is not portable to Windows OpenSSH/cmd.
@@ -656,11 +664,119 @@ scenario_windows_full() {
     MATRIX_UNINSTALL=SKIP
     return 0
   fi
-  run_client 52-client-uninstall "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"& 'C:\\ProgramData\\drlink\\tools\\drlink.cmd' system uninstall --yes; 1..30 | ForEach-Object { if (Test-Path 'C:\\ProgramData\\drlink') { Start-Sleep 1 } }; if (Test-Path 'C:\\ProgramData\\drlink') { exit 1 }; Write-Output UNINSTALL_OK\"" || { fail_stop; return 1; }
-  # Local uninstall preserves server reservations by design; release so matrix fleet
-  # DNS does not probe a dead Windows proxy after the profile completes.
-  run_server 53-release-client "printf 'y\n' | sudo /usr/local/bin/drlink unset managed-host '$CLIENT_MID_PREFIX'" || { fail_stop; return 1; }
+  windows_uninstall_release || return 1
   MATRIX_UNINSTALL=PASS
+}
+
+# Windows recovery: the enrolled Agent must survive its own process being killed, its
+# autostart task being restarted, a Server restart and a full OS reboot, with the
+# published SSH endpoint answering again after each. The reverse test tunnel
+# (FRPE2EReverseSSH) is owned by the host and is never touched.
+WIN_RECOVER_REBOOT_TIMEOUT="${FRP_E2E_WIN_REBOOT_TIMEOUT:-900}"
+
+win_ps_script() {
+  local label="$1" action="$2" script="$OUT_DIR/$label.ps1"
+  { printf "\$Action = '%s'\n" "$action"; cat "$ROOT/tests/lib/real_e2e_windows_recovery.ps1"; } >"$script"
+  python3 "$ROOT/tests/lib/real_e2e_windows_command.py" --encode-file "$script"
+}
+
+win_ps() {
+  local label="$1" action="$2" enc
+  enc="$(win_ps_script "$label" "$action")" || return 1
+  run_client "$label" "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $enc"
+}
+
+win_ps_raw() {
+  local label="$1" action="$2" enc
+  enc="$(win_ps_script "$label" "$action")" || return 1
+  ssh "${SSH_OPTS[@]}" "$CLIENT_ALIAS" "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $enc" 2>/dev/null | tr -d '\r'
+}
+
+windows_reboot_cycle() {
+  local before after start now ok=0
+  win_ps winrec-r4-boot-before boot-id || return 1
+  before="$(grep -ao 'BOOT_ID=[0-9T:.+-]*' "$OUT_DIR/winrec-r4-boot-before.log" | head -1)"
+  [[ -n "$before" ]] || { record winrec-r4-boot-before-parse FAIL 1 0; return 1; }
+  win_ps winrec-r4-reboot reboot || return 1
+  start="$(date +%s)"
+  sleep 20
+  while :; do
+    if ssh "${SSH_OPTS[@]}" "$CLIENT_ALIAS" hostname >/dev/null 2>&1; then
+      after="$(win_ps_raw winrec-r4-boot-poll boot-id | grep -ao 'BOOT_ID=[0-9T:.+-]*' | head -1)"
+      if [[ -n "$after" && "$after" != "$before" ]]; then ok=1; break; fi
+    fi
+    now="$(date +%s)"
+    (( now - start >= WIN_RECOVER_REBOOT_TIMEOUT )) && break
+    sleep 10
+  done
+  now="$(date +%s)"
+  if (( ok )); then
+    record winrec-r4-host-back-new-boot PASS 0 "$((now - start))"
+  else
+    record winrec-r4-host-back-new-boot FAIL 1 "$((now - start))"
+    note "WINDOWS_REBOOT_RECOVERY=FAIL host did not return with a new boot id within ${WIN_RECOVER_REBOOT_TIMEOUT}s"
+    return 1
+  fi
+  # the Agent must come back by itself (autostart/lifecycle); no manual start
+  start="$(date +%s)"; ok=0
+  while :; do
+    if win_ps_raw winrec-r4-state-poll state | grep -aq WINDOWS_AGENT_STATE_OK; then ok=1; break; fi
+    now="$(date +%s)"
+    (( now - start >= 300 )) && break
+    sleep 10
+  done
+  now="$(date +%s)"
+  if (( ok )); then record winrec-r4-agent-recovered PASS 0 "$((now - start))"
+  else record winrec-r4-agent-recovered FAIL 1 "$((now - start))"; return 1; fi
+  wait_external_ssh winrec-r4-external-ssh 60 5 || return 1
+  return 0
+}
+
+scenario_windows_recovery() {
+  local keep="$SKIP_UNINSTALL"
+  SKIP_UNINSTALL=1
+  scenario_windows_full || { SKIP_UNINSTALL="$keep"; return 1; }
+  SKIP_UNINSTALL="$keep"
+  win_ps winrec-00-state state || { fail_stop; return 1; }
+  wait_external_ssh winrec-00-external-ssh || { fail_stop; return 1; }
+
+  # r1: Agent process killed -> lifecycle worker respawns it
+  win_ps winrec-r1-kill-agent kill-agent || { fail_stop; return 1; }
+  wait_external_ssh winrec-r1-external-ssh 40 3 || { fail_stop; return 1; }
+  win_ps winrec-r1-state state || { fail_stop; return 1; }
+
+  # r2: Agent restarted through its autostart task
+  win_ps winrec-r2-restart-task restart-task || { fail_stop; return 1; }
+  wait_external_ssh winrec-r2-external-ssh 40 3 || { fail_stop; return 1; }
+  win_ps winrec-r2-state state || { fail_stop; return 1; }
+
+  # r3: Server restart -> the Agent reconnects and the endpoint answers again
+  run_server winrec-r3-server-restart "sudo systemctl restart drlink-server && sleep 2 && systemctl is-active drlink-server" || { fail_stop; return 1; }
+  wait_external_ssh winrec-r3-external-ssh 60 3 || { fail_stop; return 1; }
+  win_ps winrec-r3-state state || { fail_stop; return 1; }
+
+  # r4: full OS reboot. Opt-in only: the host's own reverse test tunnel must come back too,
+  # so a reboot is requested explicitly with FRP_E2E_WIN_REBOOT=1.
+  if [[ "${FRP_E2E_WIN_REBOOT:-0}" == "1" ]]; then
+    windows_reboot_cycle || { fail_stop; return 1; }
+    win_ps winrec-r4-state state || { fail_stop; return 1; }
+    note "WINDOWS_RECOVERY=PASS agent kill, autostart-task restart, server restart and OS reboot each recovered the published SSH endpoint"
+    MATRIX_REBOOT=PASS
+  else
+    record winrec-r4-os-reboot SKIP 0 0
+    note "WINDOWS_OS_REBOOT=NOT_RUN set FRP_E2E_WIN_REBOOT=1 to reboot the Windows host"
+    note "WINDOWS_RECOVERY=PASS agent kill, autostart-task restart and server restart recovered the published SSH endpoint; OS reboot NOT_RUN"
+    MATRIX_REBOOT=SKIP
+  fi
+
+  if [[ "$SKIP_UNINSTALL" == "1" ]]; then
+    note "SKIP_UNINSTALL=1 keeping Windows client enrolled for live fleet"
+    MATRIX_UNINSTALL=SKIP
+    return 0
+  fi
+  windows_uninstall_release || { fail_stop; return 1; }
+  MATRIX_UNINSTALL=PASS
+  return 0
 }
 
 scenario_macos_full() {
@@ -1222,6 +1338,9 @@ main() {
     case "$SCENARIO" in
       full|install)
         scenario_windows_full
+        ;;
+      recovery)
+        scenario_windows_recovery
         ;;
       *)
         note "windows scenario '$SCENARIO' not implemented; use full"
