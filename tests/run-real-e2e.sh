@@ -679,7 +679,9 @@ WIN_RECOVER_REBOOT_TIMEOUT="${FRP_E2E_WIN_REBOOT_TIMEOUT:-900}"
 WIN_REC_REMOTE='%TEMP%\drlink-e2e-recovery.ps1'
 
 win_ps_upload() {
-  ssh "${SSH_OPTS[@]}" "$CLIENT_ALIAS" 'powershell.exe -NoProfile -NonInteractive -Command "[IO.File]::WriteAllText($env:TEMP + \"\drlink-e2e-recovery.ps1\", [Console]::In.ReadToEnd())"' \
+  # A just-rebooted host can accept the connection and then never deliver stdin EOF; a bounded
+  # call lets the caller retry instead of hanging the whole scenario.
+  timeout 90 ssh "${SSH_OPTS[@]}" "$CLIENT_ALIAS" 'powershell.exe -NoProfile -NonInteractive -Command "[IO.File]::WriteAllText($env:TEMP + \"\drlink-e2e-recovery.ps1\", [Console]::In.ReadToEnd())"' \
     <"$ROOT/tests/lib/real_e2e_windows_recovery.ps1"
 }
 
@@ -692,7 +694,7 @@ win_ps() {
 win_ps_raw() {
   local label="$1" action="$2"
   win_ps_upload >/dev/null 2>&1 || return 1
-  ssh "${SSH_OPTS[@]}" "$CLIENT_ALIAS" "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $WIN_REC_REMOTE -Action $action" 2>/dev/null | tr -d '\r'
+  timeout 120 ssh "${SSH_OPTS[@]}" "$CLIENT_ALIAS" "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $WIN_REC_REMOTE -Action $action" 2>/dev/null | tr -d '\r'
 }
 
 windows_reboot_cycle() {
