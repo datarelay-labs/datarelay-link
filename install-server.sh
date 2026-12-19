@@ -1603,10 +1603,9 @@ if hasattr(mod, "_reapply_config_egress_permissions"):
 PY
 }
 
-write_frps_toml() {
-  local dest="$1"
+frps_toml_content() {
   if frp_mode_is_single443; then
-    frp_atomic_write "$dest" 0600 <<EOF2
+    cat <<EOF2
 bindAddr = "${FRP_CONTROL_BIND_ADDR:-127.0.0.1}"
 bindPort = ${FRP_CONTROL_LISTEN_PORT}
 proxyBindAddr = "0.0.0.0"
@@ -1629,7 +1628,7 @@ path = "/access-auth"
 ops = ["NewProxy", "CloseProxy", "NewUserConn"]
 EOF2
   else
-    frp_atomic_write "$dest" 0600 <<EOF2
+    cat <<EOF2
 bindPort = ${FRP_CONTROL_LISTEN_PORT}
 
 auth.method = "token"
@@ -1650,6 +1649,25 @@ path = "/access-auth"
 ops = ["NewUserConn"]
 EOF2
   fi
+}
+
+# The main FRPS start authority fences native registrations by the identity
+# (inode and timestamps) of frps.toml. Replacing an identical file therefore
+# invalidates a running frps without any restart signal, and every later
+# NewProxy is rejected ("main FRPS registration authority unavailable").
+# Keep the existing file when the generated content and mode already match.
+write_frps_toml() {
+  local dest="$1" tmp
+  tmp="$(mktemp)" || return 1
+  frps_toml_content >"$tmp" || { rm -f "$tmp"; return 1; }
+  if [[ -f "$dest" ]] && cmp -s "$tmp" "$dest" && [[ "$(stat -c %a "$dest" 2>/dev/null)" == 600 ]]; then
+    rm -f "$tmp"
+    return 0
+  fi
+  frp_atomic_write "$dest" 0600 <"$tmp"
+  local rc=$?
+  rm -f "$tmp"
+  return "$rc"
 }
 
 # Read-only check of the active MCP TLS intent against proposed Agent roles.

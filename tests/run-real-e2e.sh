@@ -457,16 +457,20 @@ server_install_env() {
   local env=(
     "FRP_PUBLIC_IP=$SERVER_IP"
     "FRP_INTERNAL_IP=$SERVER_IP"
-    "FRP_DEPLOYMENT_MODE=direct"
-    "FRP_CONTROL_PUBLIC_PORT=443"
-    "FRP_CONTROL_LISTEN_PORT=443"
-    "FRP_ALLOCATOR_PUBLIC_PORT=6099"
-    "FRP_ALLOCATOR_LISTEN_PORT=6099"
+    "FRP_DEPLOYMENT_MODE=${FRP_E2E_DEPLOYMENT_MODE:-direct}"
     "FRP_PORT_START=6000"
     "FRP_PORT_END=6098"
-    "FRP_ALLOCATOR_PUBLIC_URL=https://$SERVER_IP:6099/enroll"
     "FRP_CLIENT_INSTALLER_URL=https://raw.githubusercontent.com/datarelay-labs/datarelay-link/${INSTALLER_SHA:-$HEAD_SHA}/dist/bootstrap-client.sh"
   )
+  if [[ "${FRP_E2E_DEPLOYMENT_MODE:-direct}" == single443 ]]; then
+    # single443 owns shared TCP/443 with the project frontend; control and allocator
+    # ports come from the installer defaults, and the mode switch is explicit.
+    env+=("FRP_CONFIRM_MODE_SWITCH=yes")
+  else
+    env+=("FRP_CONTROL_PUBLIC_PORT=443" "FRP_CONTROL_LISTEN_PORT=443"
+      "FRP_ALLOCATOR_PUBLIC_PORT=6099" "FRP_ALLOCATOR_LISTEN_PORT=6099"
+      "FRP_ALLOCATOR_PUBLIC_URL=https://$SERVER_IP:6099/enroll")
+  fi
   if [[ -n "$PUBLIC_HOSTNAME" ]]; then
     env+=("FRP_PUBLIC_HOSTNAME=$PUBLIC_HOSTNAME")
   fi
@@ -910,6 +914,224 @@ scenario_uninstall_reinstall() {
   MATRIX_UNINSTALL=PASS
 }
 
+# ---------------------------------------------------------------------------
+# Direct/Control coexistence and supervisor-restart traffic recovery.
+#
+# Each mode is verified by itself and reported separately.  An individual mode
+# success is never counted as coexistence: COEXIST_RESULT is PASS only when the
+# single443 shared-443 phase proves Control, the allocated-port endpoint and the
+# SNI route carry traffic at the same time and recover together after restarts.
+# Direct mode is recorded as the product reports it (preflight topology_readiness).
+# ---------------------------------------------------------------------------
+COEXIST_HTTP_PORT=""
+COEXIST_SNI_HOST=""
+COEXIST_SNI_PORT=""
+COEXIST_RECOVER_TIMEOUT="${FRP_E2E_COEXIST_RECOVER_TIMEOUT:-180}"
+COEXIST_RESULT="NOT_RUN"
+
+coexist_probe_raw() {
+  local sni="$1"
+  ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" "curl -fsS --max-time 8 'http://127.0.0.1:$COEXIST_HTTP_PORT' | grep -q coexist-web" >/dev/null 2>&1 || return 1
+  ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" "timeout 6 bash -c 'exec 3<>/dev/tcp/127.0.0.1/$SSH_PUBLIC_PORT; head -c 4 <&3 | grep -q SSH-'" >/dev/null 2>&1 || return 1
+  if [[ -n "$sni" ]]; then
+    ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" "curl -ksS --max-time 10 --resolve '$COEXIST_SNI_HOST:443:127.0.0.1' 'https://$COEXIST_SNI_HOST/' | grep -q coexist-tls" >/dev/null 2>&1 || return 1
+  fi
+  return 0
+}
+
+coexist_probe() {
+  local label="$1" sni="${2:-}"
+  run_server "$label-http" "curl -fsS --max-time 8 'http://127.0.0.1:$COEXIST_HTTP_PORT' | grep -q coexist-web" || return 1
+  wait_external_ssh "$label-external-ssh" || return 1
+  run_server "$label-ssh-banner" "timeout 6 bash -c 'exec 3<>/dev/tcp/127.0.0.1/$SSH_PUBLIC_PORT; head -c 4 <&3 | grep -q SSH-'" || return 1
+  if [[ -n "$sni" ]]; then
+    run_server "$label-sni-content" "curl -ksS --max-time 10 --resolve '$COEXIST_SNI_HOST:443:127.0.0.1' 'https://$COEXIST_SNI_HOST/' | grep -q coexist-tls" || return 1
+    run_server "$label-sni-cert" "echo | openssl s_client -connect 127.0.0.1:443 -servername '$COEXIST_SNI_HOST' 2>/dev/null | openssl x509 -noout -subject | tee /dev/stderr | grep -q '$COEXIST_SNI_HOST'" || return 1
+    run_server "$label-sni-unknown-closed" "! curl -ksS --max-time 6 --resolve 'unknown-sni.invalid:443:127.0.0.1' 'https://unknown-sni.invalid/' >/dev/null 2>&1" || return 1
+  fi
+  return 0
+}
+
+coexist_wait_recover() {
+  local label="$1" sni="${2:-}" start now
+  start="$(date +%s)"
+  while :; do
+    if coexist_probe_raw "$sni"; then
+      now="$(date +%s)"
+      record "$label-recovered" PASS 0 "$((now - start))"
+      return 0
+    fi
+    now="$(date +%s)"
+    if (( now - start >= COEXIST_RECOVER_TIMEOUT )); then
+      record "$label-recovered" FAIL 1 "$((now - start))"
+      return 1
+    fi
+    sleep 3
+  done
+}
+
+# kill the supervised children of a unit's MainPID; the supervisor itself must stay and respawn them
+coexist_kill_children() {
+  local label="$1" runner="$2" alias="$3" unit="$4" script="$OUT_DIR/coexist-kill.sh"
+  cat >"$script" <<'KILL'
+#!/bin/bash
+# Supervisor-restart proof.  If the unit's MainPID has supervised children, kill them and
+# require the same supervisor PID to respawn all of them.  If the unit's MainPID is itself
+# the service process (frps under drlink-server), kill it and require systemd to start a
+# new MainPID.  Either way the unit must end active.
+unit="$1"
+p="$(systemctl show -p MainPID --value "$unit")"
+before="$(pgrep -P "$p" | sort)"
+echo "main=$p"; echo "children_before=$(echo $before)"
+if [ -n "$before" ]; then
+  echo MODE=children
+  for c in $before; do kill -KILL "$c"; done
+  for i in $(seq 1 90); do
+    [ "$(systemctl show -p MainPID --value "$unit")" = "$p" ] || { echo SUPERVISOR_PID_CHANGED; exit 2; }
+    after="$(pgrep -P "$p" | sort)"
+    if [ -n "$after" ] && [ -z "$(comm -12 <(echo "$before") <(echo "$after"))" ]; then
+      echo "children_after=$(echo $after)"; echo CHILDREN_RESPAWNED_BY_SUPERVISOR; exit 0
+    fi
+    sleep 1
+  done
+  echo TIMEOUT_NO_RESPAWN; exit 3
+fi
+echo MODE=mainpid
+[ -n "$p" ] && [ "$p" != 0 ] || { echo NO_MAINPID; exit 1; }
+kill -KILL "$p"
+for i in $(seq 1 90); do
+  n="$(systemctl show -p MainPID --value "$unit")"
+  if [ -n "$n" ] && [ "$n" != 0 ] && [ "$n" != "$p" ] && systemctl is-active --quiet "$unit"; then
+    echo "main_after=$n"; echo MAINPID_RESPAWNED_BY_SYSTEMD; exit 0
+  fi
+  sleep 1
+done
+echo TIMEOUT_NO_RESPAWN; exit 3
+KILL
+  run_local "$label-push" bash -lc "ssh ${SSH_OPTS[*]} '$alias' 'cat >/tmp/coexist-kill.sh' < '$script'" || return 1
+  "$runner" "$label" "sudo bash /tmp/coexist-kill.sh $unit" || return 1
+}
+
+coexist_restart_matrix() {
+  local tag="$1" sni="${2:-}"
+  run_server "$tag-r1-server-restart" "sudo systemctl restart drlink-server && sleep 1 && systemctl is-active drlink-server" || return 1
+  coexist_wait_recover "$tag-r1-server" "$sni" || return 1
+  coexist_probe "$tag-r1-after" "$sni" || return 1
+
+  run_client "$tag-r2-agent-restart" "sudo systemctl restart drlink-client && sleep 1 && systemctl is-active drlink-client" || return 1
+  coexist_wait_recover "$tag-r2-agent" "$sni" || return 1
+  coexist_probe "$tag-r2-after" "$sni" || return 1
+
+  coexist_kill_children "$tag-r3-server-supervised" run_server "$SERVER_ALIAS" drlink-server || return 1
+  coexist_wait_recover "$tag-r3-server" "$sni" || return 1
+  coexist_probe "$tag-r3-after" "$sni" || return 1
+
+  coexist_kill_children "$tag-r4-agent-supervised" run_client "$CLIENT_ALIAS" drlink-client || return 1
+  coexist_wait_recover "$tag-r4-agent" "$sni" || return 1
+  coexist_probe "$tag-r4-after" "$sni" || return 1
+
+  run_server "$tag-r5-both-server" "sudo systemctl restart drlink-server" || return 1
+  run_client "$tag-r5-both-agent" "sudo systemctl restart drlink-client" || return 1
+  coexist_wait_recover "$tag-r5-both" "$sni" || return 1
+  coexist_probe "$tag-r5-after" "$sni" || return 1
+  return 0
+}
+
+coexist_http_fixture() {
+  local service_object="coexist-http" remote_service="coexist-web"
+  HTTP_FIXTURE_DIR="/tmp/drlink-real-e2e-$RUN_ID"; HTTP_FIXTURE_STARTED=1
+  run_client co-10-fixture "set -e; d='$HTTP_FIXTURE_DIR'; mkdir -p \"\$d/web\"; printf 'coexist-web\n' >\"\$d/web/index.html\"; nohup python3 -m http.server 18090 --bind 127.0.0.1 -d \"\$d/web\" >\"\$d/web.log\" 2>&1 </dev/null & echo \$! >\"\$d/web.pid\"; sleep 1; curl -fsS http://127.0.0.1:18090 | grep -q coexist-web" || return 1
+  run_server co-11-object "sudo /usr/local/bin/drlink set service-object '$service_object' type tcp port 18090 && sudo /usr/local/bin/drlink show service-object '$service_object'" || return 1
+  run_client co-11b-sync "sudo /usr/local/bin/drlink system synchronize" || return 1
+  run_client co-11c-add "sudo /usr/local/bin/drlink set remote-service '$remote_service' destination this-host service '$service_object' enabled && sudo /usr/local/bin/drlink show remote-service '$remote_service'" || return 1
+  COEXIST_HTTP_PORT="$(ssh "${SSH_OPTS[@]}" "$CLIENT_ALIAS" "sudo /usr/local/bin/drlink show remote-service '$remote_service' | sed -n 's/^Endpoint[[:space:]]*: .*:\\([0-9][0-9]*\\)\$/\\1/p' | tail -n1" | tr -d '\r\n')"
+  [[ -n "$COEXIST_HTTP_PORT" ]] || { record co-11d-endpoint-port FAIL 1 0; return 1; }
+  note "COEXIST_HTTP_PORT=$COEXIST_HTTP_PORT"
+}
+
+coexist_http_cleanup() {
+  run_client_confirm_yes co-90-remote-service-cleanup "sudo /usr/local/bin/drlink unset remote-service coexist-web >/dev/null 2>&1 || true; sudo /usr/local/bin/drlink unset remote-service coexist-tls >/dev/null 2>&1 || true" || true
+  run_server co-91-object-cleanup "printf 'y\n' | sudo /usr/local/bin/drlink unset service-object coexist-http >/dev/null 2>&1 || true; printf 'y\n' | sudo /usr/local/bin/drlink unset service-object coexist-tls >/dev/null 2>&1 || true" || true
+  cleanup_http_fixture || true
+}
+
+scenario_coexistence_direct() {
+  discover_client_identity || return 1
+  run_server codir-00-preflight "sudo /usr/local/bin/drlink system certificate remote-service preflight | tee /tmp/coexist-direct-preflight.json; python3 -c \"import json;t=json.load(open('/tmp/coexist-direct-preflight.json'))['topology_readiness'];print('TOPOLOGY',t['state'],t.get('conflict'));assert t['state']=='DIRECT_SHARED_FRONTEND_UNAVAILABLE' and t.get('conflict')=='FRPS_OWNS_443'\"" || return 1
+  note "DIRECT_SHARED_FRONTEND_COEXISTENCE=GAP product reports DIRECT_SHARED_FRONTEND_UNAVAILABLE/FRPS_OWNS_443; not counted as coexistence"
+  run_server codir-01-listeners "sudo ss -ltnp | grep -E ':(443|6099) '; sudo python3 -c \"import json;c=json.load(open('/etc/drlink/config.json'));assert c['deployment_mode']=='direct';print('MODE',c['deployment_mode'],c.get('frp_control_public_port'))\"" || return 1
+  coexist_http_fixture || return 1
+  coexist_probe codir-02-baseline "" || return 1
+  coexist_restart_matrix codir "" || return 1
+  coexist_http_cleanup
+  note "DIRECT_RESTART_RECOVERY=PASS (Direct control + allocated-port traffic only; not coexistence)"
+}
+
+scenario_coexistence_single443() {
+  if [[ -z "$PUBLIC_HOSTNAME" ]]; then
+    note "SINGLE443_COEXISTENCE=NOT_RUN reason=no-control-hostname"
+    record co443-skipped SKIP 0 0
+    return 0
+  fi
+  COEXIST_SNI_HOST="e2e-sni.$PUBLIC_HOSTNAME"
+  FRP_E2E_DEPLOYMENT_MODE=single443
+  scenario_install || return 1
+  run_server co443-00-mode "sudo python3 -c \"import json;c=json.load(open('/etc/drlink/config.json'));print({k:c.get(k) for k in ('deployment_mode','frp_transport','frp_control_public_port','frp_control_listen_port','remote_service_sni_enabled')});assert c['deployment_mode']=='single443'\"; sudo systemctl is-active drlink-frontend drlink-server" || return 1
+  run_server co443-01-enable-sni "sudo python3 - <<'PY'
+import json, os, tempfile
+p='/etc/drlink/config.json'
+st=os.stat(p)
+c=json.load(open(p))
+c['remote_service_sni_enabled']=True
+fd,tmp=tempfile.mkstemp(dir='/etc/drlink')
+with os.fdopen(fd,'w') as f:
+    json.dump(c,f,indent=2); f.write('\n')
+os.chmod(tmp,st.st_mode&0o7777); os.chown(tmp,st.st_uid,st.st_gid); os.replace(tmp,p)
+print('SNI_FLAG_SET')
+PY" || return 1
+  local env_prefix
+  env_prefix="$(server_install_env)"
+  run_local co443-02-server-reinstall bash -lc "ssh ${SSH_OPTS[*]} '$SERVER_ALIAS' 'sudo env $env_prefix bash -s --' < '$ROOT/dist/bootstrap-server.sh'" || return 1
+  run_server co443-03-sni-flag-kept "sudo python3 -c \"import json;c=json.load(open('/etc/drlink/config.json'));assert c['remote_service_sni_enabled'] is True and c['deployment_mode']=='single443'\"; sudo systemctl is-active drlink-frontend drlink-server" || return 1
+  coexist_http_fixture || return 1
+
+  # TLS service on the Agent: backend terminates TLS with its own certificate.
+  run_client co443-10-tls-fixture "set -e; d='$HTTP_FIXTURE_DIR'; mkdir -p \"\$d/tls\"; cd \"\$d/tls\"; openssl req -x509 -newkey rsa:2048 -nodes -keyout k.pem -out c.pem -days 2 -subj '/CN=$COEXIST_SNI_HOST' -addext 'subjectAltName=DNS:$COEXIST_SNI_HOST' >/dev/null 2>&1; printf 'coexist-tls\n' >index.html; cat >srv.py <<'PY'
+import http.server, ssl, sys
+h=http.server.SimpleHTTPRequestHandler
+s=http.server.ThreadingHTTPServer(('127.0.0.1',18443),h)
+c=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); c.load_cert_chain('c.pem','k.pem')
+s.socket=c.wrap_socket(s.socket,server_side=True); s.serve_forever()
+PY
+nohup python3 srv.py >srv.log 2>&1 </dev/null & echo \$! >\"\$d/tls.pid\"; sleep 1; curl -ksS https://127.0.0.1:18443 | grep -q coexist-tls" || return 1
+  run_server co443-11-tls-object "sudo /usr/local/bin/drlink set service-object coexist-tls type tcp port 18443 && sudo /usr/local/bin/drlink show service-object coexist-tls" || return 1
+  run_client co443-11b-sync "sudo /usr/local/bin/drlink system synchronize" || return 1
+  run_client co443-12-tls-service "sudo /usr/local/bin/drlink set remote-service coexist-tls destination this-host service coexist-tls hostname '$COEXIST_SNI_HOST' enabled && sudo /usr/local/bin/drlink show remote-service coexist-tls" || return 1
+  run_server co443-13-sni-routes "sudo /usr/local/bin/drlink system synchronize >/dev/null 2>&1 || true; sudo ss -ltnp | grep -E ':443 '; sudo ls /etc/drlink | head -20" || true
+
+  coexist_probe co443-20-baseline sni || return 1
+  coexist_restart_matrix co443 sni || return 1
+
+  # frontend (shared 443) restart as an additional supervisor/service
+  run_server co443-30-frontend-restart "sudo systemctl restart drlink-frontend && sleep 1 && systemctl is-active drlink-frontend" || return 1
+  coexist_wait_recover co443-30-frontend sni || return 1
+  coexist_probe co443-31-after sni || return 1
+  COEXIST_RESULT=PASS
+  note "SINGLE443_COEXISTENCE=PASS control+port endpoint+SNI route concurrently, recovery after server/agent/supervised-child/frontend restarts"
+}
+
+scenario_coexistence() {
+  local failed=0
+  run_profile_phase coexist-direct "" scenario_coexistence_direct || failed=1
+  run_profile_phase coexist-single443 "" scenario_coexistence_single443 || { failed=1; COEXIST_RESULT=FAIL; }
+  [[ -d "$OUT_DIR" ]] && cp -a "$OUT_DIR" "${OUT_DIR}-single443-evidence" 2>/dev/null || true
+  # restore the designated Server to its Direct baseline
+  FRP_E2E_DEPLOYMENT_MODE=direct
+  run_profile_phase coexist-restore-direct "" scenario_install || failed=1
+  note "COEXISTENCE_RESULT=$COEXIST_RESULT"
+  finish "$failed"
+}
+
 scenario_groups_probe() {
   run_server 60-groups-probe "sudo /usr/local/bin/drlink show managed-host-groups || true"
 }
@@ -1039,6 +1261,9 @@ main() {
       ;;
     uninstall) discover_client_identity || fail_stop; scenario_uninstall_reinstall ;;
     dns) scenario_dns_only ;;
+    coexistence) scenario_coexistence ;;
+    coexistence-direct) scenario_coexistence_direct; finish "$?" ;;
+    coexistence-single443) scenario_coexistence_single443; finish "$?" ;;
     *)
       note "unknown scenario $SCENARIO"
       finish 2

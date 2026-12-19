@@ -147,9 +147,7 @@ echo EXACT_OFFLINE_BUNDLE_EXECUTION=PASS
                       for n in ('drlink-mcp-server', 'mcp-server-build.json', 'drlink-egress-worker')]
         self.assertLess(ONLINE.stat().st_size+core.stat().st_size+
                         sum(x.stat().st_size for x in assets + mcp_assets),
-                        # Budget re-baselined 2026-12-18: source growth since the 12/13 artifacts
-                        # (measured online/offline 0.813, core/offline 0.280) exceeded 0.80/0.25.
-                        OFFLINE.stat().st_size*0.83)
+                        OFFLINE.stat().st_size*0.8)
     def test_one_shared_core_replaces_per_architecture_copies(self):
         self.assertEqual(sorted(p.name for p in (ROOT / 'dist').glob('bootstrap-server-core*')),
                          ['bootstrap-server-core.tar'])
@@ -181,7 +179,7 @@ echo EXACT_OFFLINE_BUNDLE_EXECUTION=PASS
             self.assertEqual(len(tail), len(offline)-offset)
             self.assertEqual(hashlib.sha256(tail).digest(),
                              hashlib.sha256(offline[offset:]).digest())
-        self.assertLess(core.stat().st_size, OFFLINE.stat().st_size * 0.30)
+        self.assertLess(core.stat().st_size, OFFLINE.stat().st_size * 0.25)
     def assert_downloads(self, arch, native):
         requests = self.log.read_text().splitlines()
         target = 'x86_64-unknown-linux-gnu' if arch == 'x86_64' else 'aarch64-unknown-linux-gnu'
