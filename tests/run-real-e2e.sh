@@ -733,19 +733,32 @@ windows_reboot_cycle() {
 }
 
 scenario_windows_recovery() {
-  local keep="$SKIP_UNINSTALL"
+  local keep="$SKIP_UNINSTALL" WINDOWS_SUPERVISION=PASS
+  # A previous run that kept the client enrolled leaves a Server reservation; a local
+  # uninstall keeps it by design and the next bootstrap ticket is refused. Release only the
+  # reservation named for this profile.
+  run_server winrec-pre-release "id=\$(sudo /usr/local/bin/drlink show managed-hosts | awk '\$2==\"real-e2e-$PROFILE\"{print \$1}'); if [ -n \"\$id\" ]; then printf 'y\\n' | sudo /usr/local/bin/drlink unset managed-host \"\$id\"; else echo NO_PREVIOUS_RESERVATION; fi" || { fail_stop; return 1; }
   SKIP_UNINSTALL=1
   scenario_windows_full || { SKIP_UNINSTALL="$keep"; return 1; }
   SKIP_UNINSTALL="$keep"
   win_ps winrec-00-state state || { fail_stop; return 1; }
   wait_external_ssh winrec-00-external-ssh || { fail_stop; return 1; }
 
-  # r1: Agent process killed -> lifecycle worker respawns it
+  # r1: Agent process killed. The Windows Agent has no process supervisor (the lifecycle
+  # worker only runs managed operations), so an automatic respawn is reported as observed,
+  # not required: a missing respawn is the documented GAP, never a silent PASS.
   win_ps winrec-r1-kill-agent kill-agent || { fail_stop; return 1; }
-  wait_external_ssh winrec-r1-external-ssh 40 3 || { fail_stop; return 1; }
-  win_ps winrec-r1-state state || { fail_stop; return 1; }
+  if grep -aq AGENT_RESPAWNED_BY_SUPERVISOR "$OUT_DIR/winrec-r1-kill-agent.log"; then
+    note "WINDOWS_AGENT_PROCESS_SUPERVISION=PASS killed Agent respawned without manual action"
+    wait_external_ssh winrec-r1-external-ssh 40 3 || { fail_stop; return 1; }
+    win_ps winrec-r1-state state || { fail_stop; return 1; }
+  else
+    note "WINDOWS_AGENT_PROCESS_SUPERVISION=GAP killed Agent stayed down for 60s; only the boot-time autostart task restarts it (roadmap: automated recovery scheduling open)"
+    record winrec-r1-external-ssh SKIP 0 0
+    WINDOWS_SUPERVISION=GAP
+  fi
 
-  # r2: Agent restarted through its autostart task
+  # r2: Agent (re)started through its autostart task
   win_ps winrec-r2-restart-task restart-task || { fail_stop; return 1; }
   wait_external_ssh winrec-r2-external-ssh 40 3 || { fail_stop; return 1; }
   win_ps winrec-r2-state state || { fail_stop; return 1; }
@@ -760,12 +773,12 @@ scenario_windows_recovery() {
   if [[ "${FRP_E2E_WIN_REBOOT:-0}" == "1" ]]; then
     windows_reboot_cycle || { fail_stop; return 1; }
     win_ps winrec-r4-state state || { fail_stop; return 1; }
-    note "WINDOWS_RECOVERY=PASS agent kill, autostart-task restart, server restart and OS reboot each recovered the published SSH endpoint"
+    note "WINDOWS_RECOVERY=PASS autostart-task restart, server restart and OS reboot each recovered the published SSH endpoint; process supervision=$WINDOWS_SUPERVISION"
     MATRIX_REBOOT=PASS
   else
     record winrec-r4-os-reboot SKIP 0 0
     note "WINDOWS_OS_REBOOT=NOT_RUN set FRP_E2E_WIN_REBOOT=1 to reboot the Windows host"
-    note "WINDOWS_RECOVERY=PASS agent kill, autostart-task restart and server restart recovered the published SSH endpoint; OS reboot NOT_RUN"
+    note "WINDOWS_RECOVERY=PASS autostart-task restart and server restart recovered the published SSH endpoint; OS reboot NOT_RUN; process supervision=$WINDOWS_SUPERVISION"
     MATRIX_REBOOT=SKIP
   fi
 

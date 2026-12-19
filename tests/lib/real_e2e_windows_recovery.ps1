@@ -40,23 +40,24 @@ switch ($Action) {
         'WINDOWS_AGENT_STATE_OK'
     }
     'kill-agent' {
+        # Observation only: the product has no process supervisor on Windows, so a killed
+        # frpc.exe is expected to stay down until the autostart task runs again.
         $a = Get-Agent
         if (-not $a) { 'AGENT_DOWN'; exit 1 }
         $old = [int]$a.ProcessId
         "OLD_PID=$old"
         Stop-Process -Id $old -Force
-        $n = Wait-NewAgent $old 120
-        if (-not $n) { 'TIMEOUT_NO_RESPAWN'; exit 3 }
-        "NEW_PID=$($n.ProcessId)"
-        'AGENT_RESPAWNED_BY_LIFECYCLE'
+        $n = Wait-NewAgent $old 60
+        if ($n) { "NEW_PID=$($n.ProcessId)"; 'AGENT_RESPAWNED_BY_SUPERVISOR'; exit 0 }
+        'NO_AUTORESPAWN_WITHIN_60S'
+        exit 0
     }
     'restart-task' {
         $a = Get-Agent
-        if (-not $a) { 'AGENT_DOWN'; exit 1 }
-        $old = [int]$a.ProcessId
+        $old = 0
+        if ($a) { $old = [int]$a.ProcessId; Stop-Process -Id $old -Force }
         "OLD_PID=$old"
         Stop-ScheduledTask -TaskName 'DataRelayLinkClient' -ErrorAction SilentlyContinue
-        Stop-Process -Id $old -Force
         Start-ScheduledTask -TaskName 'DataRelayLinkClient'
         $n = Wait-NewAgent $old 120
         if (-not $n) { 'TIMEOUT_NO_RESTART'; exit 3 }
