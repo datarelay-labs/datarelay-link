@@ -620,7 +620,7 @@ verify_qualified_installer_urls() {
 }
 
 windows_uninstall_release() {
-  run_client 52-client-uninstall "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"& 'C:\\ProgramData\\drlink\\tools\\drlink.cmd' system uninstall --yes; 1..30 | ForEach-Object { if (Test-Path 'C:\\ProgramData\\drlink') { Start-Sleep 1 } }; if (Test-Path 'C:\\ProgramData\\drlink') { exit 1 }; Write-Output UNINSTALL_OK\"" || { fail_stop; return 1; }
+  run_client 52-client-uninstall "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"foreach(\$i in 1..36){ \$o = (& 'C:\\ProgramData\\drlink\\tools\\drlink.cmd' system uninstall --yes 2>&1 | Out-String); Write-Output \$o; if(\$o -notmatch 'already running'){ break }; Start-Sleep 10 }; 1..30 | ForEach-Object { if (Test-Path 'C:\\ProgramData\\drlink') { Start-Sleep 1 } }; if (Test-Path 'C:\\ProgramData\\drlink') { exit 1 }; Write-Output UNINSTALL_OK\"" || { fail_stop; return 1; }
   # Local uninstall preserves server reservations by design; release so matrix fleet
   # DNS does not probe a dead Windows proxy after the profile completes.
   run_server 53-release-client "printf 'y\n' | sudo /usr/local/bin/drlink unset managed-host '$CLIENT_MID_PREFIX'" || { fail_stop; return 1; }

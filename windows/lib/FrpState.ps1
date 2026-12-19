@@ -687,7 +687,9 @@ function Test-FrpObjectHasProperty {
     param($Object, [Parameter(Mandatory = $true)][string]$Name)
     if ($null -eq $Object) { return $false }
     if ($Object -is [System.Collections.IDictionary]) {
-        return $Object.Contains($Name)
+        # Windows PowerShell 5.1 hides IDictionary.Contains on generic Dictionary[string,object]
+        # (explicit interface implementation); call it through the interface.
+        return ([System.Collections.IDictionary]$Object).Contains($Name)
     }
     return (@($Object.PSObject.Properties.Name) -contains $Name)
 }
