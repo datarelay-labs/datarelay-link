@@ -474,11 +474,6 @@ server_install_env() {
   if [[ -n "$PUBLIC_HOSTNAME" ]]; then
     env+=("FRP_PUBLIC_HOSTNAME=$PUBLIC_HOSTNAME")
   fi
-  if [[ "${FRP_E2E_CONTROL_HOST_DNS:-0}" == 1 && "${FRP_E2E_DEPLOYMENT_MODE:-direct}" == single443 && -n "$PUBLIC_HOSTNAME" ]]; then
-    # Shared-443 Remote Service SNI requires a DNS control hostname: install the
-    # Server with its DNS name as the control host instead of the raw address.
-    env=("${env[@]/FRP_PUBLIC_IP=$SERVER_IP/FRP_PUBLIC_IP=$PUBLIC_HOSTNAME}")
-  fi
   printf '%s ' "${env[@]}"
 }
 
@@ -1257,7 +1252,7 @@ sudo chown -R \"\$(id -un)\" \"\$d/tls\"; sudo sh -c \"nohup python3 \$d/tls/srv
   local sni_arg="sni"
   if ! ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" "sudo grep -q ssl_preread /etc/drlink/frontend.conf && sudo grep -q '$COEXIST_SNI_HOST' /etc/drlink/frontend.conf" >/dev/null 2>&1; then
     sni_arg=""
-    note "SINGLE443_SHARED_SERVICE_SNI=GAP frontend.conf has no ssl_preread route for $COEXIST_SNI_HOST (https Remote Service stays service_type=tcp on its allocated port); SNI probes NOT_RUN"
+    note "SINGLE443_SHARED_SERVICE_SNI=GAP frontend.conf has no ssl_preread route for $COEXIST_SNI_HOST. Legacy shared-443 service SNI needs a DNS control hostname and the installer accepts a Public IP only (the frontend refuses SNI routes on an IP control host); HTTPS hostname publication on single443 is the FQDN publication workflow. SNI probes NOT_RUN"
   fi
 
   coexist_probe co443-20-baseline $sni_arg || return 1
