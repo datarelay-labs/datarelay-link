@@ -746,6 +746,13 @@ scenario_windows_recovery() {
   SKIP_UNINSTALL=1
   scenario_windows_full || { SKIP_UNINSTALL="$keep"; return 1; }
   SKIP_UNINSTALL="$keep"
+  # Right after install/enroll the Agent may still be applying the first published configuration
+  # (a deliberate frpc restart ~30 s later). Let it settle before the recorded state check; the
+  # check itself stays strict.
+  for _settle in $(seq 1 24); do
+    win_ps_raw winrec-00-settle-poll state | grep -aq WINDOWS_AGENT_STATE_OK && break
+    sleep 5
+  done
   win_ps winrec-00-state state || { fail_stop; return 1; }
   wait_external_ssh winrec-00-external-ssh || { fail_stop; return 1; }
 
