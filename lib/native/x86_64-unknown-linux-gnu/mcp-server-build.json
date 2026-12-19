@@ -1,16 +1,26 @@
 {
-  "binary": "f2e233e2a43f4658fc9432b4b54c586715f6f5655818ace254e1dd588b5b6022",
-  "build_script": "7d94c9c60f11e3689ae7b470a3f1550b3fb0fabe1abc6c6c2c880a79c6af66ed",
+  "abi_audit": "c2dcfcef744be2bb5e6b6f2bccb43611b43da0b85bc4a5bb72a1d8bf7ef4ce5b",
+  "binary": "67033c81e89847cb3df9921732ef16cafda7849f066a03b2195ca7cdcfbe13bb",
+  "build_policy": "7ebf25843822306a07677b7b0a75e403ddef7446e3fd9cf8c67b4497ba9f709d",
+  "build_script": "bcac49762f105fc85abb747798ec490df057f4f0cdaaa62c81bff63c0dedef0f",
   "cargo_lock": "931426c8f9531a12eb7c45ccf9f2da6f0340fe0585dfa47f7d85be8725e0c998",
-  "linker": "cc",
-  "linker_version": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+  "glibc_baseline": "2.28",
+  "linker": "zig cc",
+  "linker_archive_sha256": "24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c",
+  "linker_host": "x86_64",
+  "linker_target": "x86_64-linux-gnu.2.28",
+  "linker_version": "0.14.1",
   "rustc": "1.75.0",
   "schema": 1,
-  "source_head": "7d7bc1ac18880f622bad50b8a9d86cf3dbb8807e",
+  "source_head": "dff5e184721b5b5de7c463f4acaa8df82d8efa32",
   "sources": {
+    "native/drlink-mcp-runtime/src/file_ops.rs": "54af0be0901c0ac6bb347e85484d296c62b526fb2c9d87b6f975ce5d6ba012d1",
     "native/drlink-mcp-server/Cargo.lock": "931426c8f9531a12eb7c45ccf9f2da6f0340fe0585dfa47f7d85be8725e0c998",
-    "native/drlink-mcp-server/Cargo.toml": "706f223ffca8c32d083942929713326ba906193ee0fbdb876ff3cfb6c593a194",
-    "native/drlink-mcp-server/src/main.rs": "f7c7528b88c4eee0272df9fc4012b799981ffe0a8e79550e1aae538fe3645a2c"
+    "native/drlink-mcp-server/Cargo.toml": "47a572ab9d94fd90f4124f10f0c140b9498289eb73283128e326874cddeff9b5",
+    "native/drlink-mcp-server/src/control_transport.rs": "1a2307790354eb1afdb59af59d7f73802030202a4bf68374271cb9f252b1f7d3",
+    "native/drlink-mcp-server/src/file_worker.rs": "46aa118eeca1651f86d56d38957535679d3837c29fd105c9125927d3f23a116d",
+    "native/drlink-mcp-server/src/main.rs": "4dad5cdffdecaf58e77f5c9941cf31463cae30a59d2a0edea0c633094343c90b",
+    "native/drlink-mcp-server/src/owner_watchdog.rs": "792e97455a74c1686226bfb76b8a00d9c361f77f24fd886babd49864f792db44"
   },
   "target": "x86_64-unknown-linux-gnu"
 }
