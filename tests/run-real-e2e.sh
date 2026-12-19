@@ -674,22 +674,25 @@ scenario_windows_full() {
 # (FRPE2EReverseSSH) is owned by the host and is never touched.
 WIN_RECOVER_REBOOT_TIMEOUT="${FRP_E2E_WIN_REBOOT_TIMEOUT:-900}"
 
-win_ps_script() {
-  local label="$1" action="$2" script="$OUT_DIR/$label.ps1"
-  { printf "\$Action = '%s'\n" "$action"; cat "$ROOT/tests/lib/real_e2e_windows_recovery.ps1"; } >"$script"
-  python3 "$ROOT/tests/lib/real_e2e_windows_command.py" --encode-file "$script"
+# The recovery script is too long for one Windows command line once encoded, so it is
+# streamed to the host's temp directory and run with -File.
+WIN_REC_REMOTE='%TEMP%\drlink-e2e-recovery.ps1'
+
+win_ps_upload() {
+  ssh "${SSH_OPTS[@]}" "$CLIENT_ALIAS" 'powershell.exe -NoProfile -NonInteractive -Command "[IO.File]::WriteAllText($env:TEMP + \"\drlink-e2e-recovery.ps1\", [Console]::In.ReadToEnd())"' \
+    <"$ROOT/tests/lib/real_e2e_windows_recovery.ps1"
 }
 
 win_ps() {
-  local label="$1" action="$2" enc
-  enc="$(win_ps_script "$label" "$action")" || return 1
-  run_client "$label" "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $enc"
+  local label="$1" action="$2"
+  win_ps_upload >"$OUT_DIR/$label-upload.log" 2>&1 || { record "$label" FAIL 1 0; note "FAIL_CMD=$label upload"; return 1; }
+  run_client "$label" "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $WIN_REC_REMOTE -Action $action"
 }
 
 win_ps_raw() {
-  local label="$1" action="$2" enc
-  enc="$(win_ps_script "$label" "$action")" || return 1
-  ssh "${SSH_OPTS[@]}" "$CLIENT_ALIAS" "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $enc" 2>/dev/null | tr -d '\r'
+  local label="$1" action="$2"
+  win_ps_upload >/dev/null 2>&1 || return 1
+  ssh "${SSH_OPTS[@]}" "$CLIENT_ALIAS" "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $WIN_REC_REMOTE -Action $action" 2>/dev/null | tr -d '\r'
 }
 
 windows_reboot_cycle() {

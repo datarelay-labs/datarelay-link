@@ -1,5 +1,6 @@
-# Real E2E Windows recovery helper. The harness prepends: $Action = '<name>'
+# Real E2E Windows recovery helper, run as: powershell -File <this> -Action <name>
 # No credentials are read or printed; only process ids, task states and the boot time.
+param([string]$Action)
 $ProgressPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'Stop'
 $AgentExe = 'C:\ProgramData\drlink\bin\frpc.exe'
