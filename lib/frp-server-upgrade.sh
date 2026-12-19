@@ -1163,6 +1163,10 @@ frp_server_upgrade_migrate_execution_approval() {
   fi
   out="$(python3 "$py" migrate-execution-approval --root "$(frp_server_fs /)" --snapshot "$snapshot")" || rc=$?
   [[ -z "$out" ]] || printf '%s\n' "$out"
+  if [[ "$rc" -eq 0 && "${FRP_SERVER_UPGRADE_HOOK_FAIL:-}" == "execution-migration-committed" ]]; then
+    echo "ERROR: simulated failure after the execution approval was committed" >&2
+    return 1
+  fi
   return "$rc"
 }
 
