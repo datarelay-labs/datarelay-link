@@ -1602,9 +1602,14 @@ switch ($Command) {
                 Write-Host 'Identity   : preserved'
                 exit 0
             }
+            # Re-register only what is missing or unhealthy. Install-FrpAutostartTask ends the
+            # task before replacing it, and this command normally runs *as* that boot task:
+            # re-registering a healthy task would terminate the resume itself before frpc starts.
+            $autoHealthy = $autoOn -and (Test-FrpAutostartHealthy)
+            $lifecycleHealthy = $lifecycleOn -and (Test-FrpLifecycleTaskHealthy)
             try {
-                Install-FrpAutostartTask | Out-Null
-                Install-FrpLifecycleTask | Out-Null
+                if (-not $autoHealthy) { Install-FrpAutostartTask | Out-Null }
+                if (-not $lifecycleHealthy) { Install-FrpLifecycleTask | Out-Null }
             } catch {
                 Write-Host $_.Exception.Message
                 exit 1

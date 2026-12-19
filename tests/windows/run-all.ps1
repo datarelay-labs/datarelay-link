@@ -82,6 +82,7 @@ $tests = @(
     'test-sync-reconcile.ps1',
     'test-autostart.ps1',
     'test-autostart-cli.ps1',
+    'test-resume-healthy-tasks.ps1',
     'test-apply-transaction.ps1',
     'test-client-lock.ps1',
     'test-dpapi-localmachine.ps1'
