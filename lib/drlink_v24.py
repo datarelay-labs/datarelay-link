@@ -9967,6 +9967,7 @@ def set_remote_service_agent(
             raise StaleReconciliation("Remote Service changed during synchronization")
         # Nested helpers (set_published_service) also call _mutate; run them as batch
         # participants of this outer transaction.
+        from frp_hostname import remote_service_publication_type
         with plane_db.batch():
             if (
                 server_reachable
@@ -9978,7 +9979,7 @@ def set_remote_service_agent(
                 plane_db.set_published_service(
                     client_for_pub["id"],
                     name,
-                    service_type="tcp",
+                    service_type=remote_service_publication_type(sobj, desired_hostname),
                     target_mode=target_mode,
                     target_host=target_host,
                     target_port=sport,

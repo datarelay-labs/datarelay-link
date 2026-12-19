@@ -3068,7 +3068,7 @@ def _remote_service_state_current(plane, pub, *, client_id, target_mode, target_
                                   target_port, enabled, endpoint_port, status, reason,
                                   pool_class, service_object_id, destination,
                                   destination_client_id, runtime_verified,
-                                  public_hostname):
+                                  public_hostname, service_type="tcp"):
     """Return the stored (status, reason) when the stored publication, meta and
     port claim already equal the desired Remote Service state, so an upsert
     would only churn the revision; otherwise None.
@@ -3088,7 +3088,7 @@ def _remote_service_state_current(plane, pub, *, client_id, target_mode, target_
         if int(pub["released"] or 0) != 0:
             return None
         if (
-            str(pub["service_type"]) != "tcp"
+            str(pub["service_type"]) != str(service_type)
             or str(pub["target_mode"]) != str(target_mode)
             or str(pub["target_host"]) != str(target_host)
             or int(pub["target_port"]) != int(target_port)
@@ -3482,6 +3482,7 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
         raise MgmtSyncError(str(first_exc)) from first_exc
 
     sobj = authoritative["service_object"]
+    from frp_hostname import remote_service_publication_type
     target_host = str(authoritative["target_host"])
     target_port = int(authoritative["target_port"])
     target_mode = str(authoritative["target_mode"])
@@ -3729,6 +3730,7 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
                 destination_client_id=destination_client_id,
                 runtime_verified=runtime_verified,
                 public_hostname=desired_hostname,
+                service_type=remote_service_publication_type(sobj, desired_hostname),
             )
             if stored_state is not None:
                 status, reason = stored_state
@@ -3742,7 +3744,7 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
             plane.set_published_service(
                 client["id"],
                 name,
-                service_type="tcp",
+                service_type=remote_service_publication_type(sobj, desired_hostname),
                 target_mode=target_mode,
                 target_host=target_host,
                 target_port=target_port,
