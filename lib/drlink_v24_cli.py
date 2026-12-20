@@ -415,7 +415,54 @@ def _show_pending_web_readiness(plane, rows):
         sys.stdout.write("  %s (%s): %s\n" % (row["name"],row["public_hostname"],detail))
 
 
-def _agent_authenticated_management(plane, runtime_level):
+class _CatalogRead:
+    """One signed Server catalog read shared by a single `show` invocation.
+
+    The result, or the exception, is remembered so the pending-reservation view
+    and the management-identity check agree and never trigger a second request.
+    """
+
+    def __init__(self, plane):
+        self._plane = plane
+        self._done = False
+        self._value = None
+        self._error = None
+
+    def __call__(self):
+        if not self._done:
+            import drlink_mgmt_sync as mgmt
+            self._done = True
+            try:
+                self._value = mgmt.fetch_server_catalog(self._plane.root)
+            except Exception as exc:
+                self._error = exc
+        if self._error is not None:
+            raise self._error
+        return self._value
+
+
+def _observe_pending_for_show(plane, read):
+    """Return (records, denied).
+
+    Only an *unavailable* Server (handled inside observe_pending_web_agent_records)
+    may fall back to the cached reservations. An authentication, TLS or malformed
+    response is a denial: the cache is NOT presented as current, nothing from the
+    error is shown, and the caller keeps the fail-closed DEGRADED projection.
+    """
+    import drlink_mgmt_sync as mgmt
+    try:
+        return v24.observe_pending_web_agent_records(plane, read_catalog=read), False
+    except mgmt.MgmtSyncError:
+        return [], True
+
+
+_PENDING_DENIED_NOTE = (
+    "Note: Server reservations could not be verified because Server management "
+    "access was refused. Run 'system diagnostics' on this Agent.\n"
+)
+
+
+def _agent_authenticated_management(plane, runtime_level, read=None):
     """One bounded signed Server catalog read before projecting Agent HEALTHY.
 
     FRP transport success is not evidence of an enrolled management identity.
@@ -429,7 +476,7 @@ def _agent_authenticated_management(plane, runtime_level):
         # Explicit local/fault-injection management mode has no remote claim.
         return None
     try:
-        catalog = mgmt.fetch_server_catalog(plane.root)
+        catalog = (read or (lambda: mgmt.fetch_server_catalog(plane.root)))()
         return (
             isinstance(catalog, dict)
             and isinstance(catalog.get('managedHosts'), list)
@@ -1204,11 +1251,14 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         return _show_ai_log(plane, rest[1:])
     if res in ("remote-services",):
         _require_agent(plane)
-        pending = v24.observe_pending_web_agent_records(plane)
+        read = _CatalogRead(plane)
+        pending, denied = _observe_pending_for_show(plane, read)
         from drlink_agent_lifecycle import observe_installed_managed_ingress
         observed=observe_installed_managed_ingress(plane.root) if pending else None
         for record in pending:
             _print_pending_web(record,observed=observed)
+        if denied:
+            sys.stdout.write(_PENDING_DENIED_NOTE)
 
         rows = list(
             plane.conn.execute(
@@ -1223,7 +1273,7 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             "NAME", "DESTINATION", "SERVICE", "ENDPOINT", "HOSTNAME", "STATUS"))
         runtime_level = _agent_runtime_level(plane)
         management_verified = (
-            _agent_authenticated_management(plane, runtime_level)
+            _agent_authenticated_management(plane, runtime_level, read)
             if any(row['enabled'] and str(row['status']).upper() == 'HEALTHY' for row in rows)
             else None
         )
@@ -1244,8 +1294,9 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         _require_agent(plane)
         if len(rest) < 2:
             raise ControlPlaneError("Usage: show remote-service <NAME>\nFind an identifier: show remote-services")
-        pending = next((r for r in v24.observe_pending_web_agent_records(plane)
-                        if r["name"].casefold()==rest[1].casefold()),None)
+        read = _CatalogRead(plane)
+        records, denied = _observe_pending_for_show(plane, read)
+        pending = next((r for r in records if r["name"].casefold()==rest[1].casefold()),None)
         if pending:
             from drlink_agent_lifecycle import observe_installed_managed_ingress
             _print_pending_web(pending,observed=observe_installed_managed_ingress(plane.root))
@@ -1253,12 +1304,19 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         row = plane.conn.execute(
             "SELECT * FROM agent_remote_services WHERE name = ? COLLATE NOCASE", (rest[1],)
         ).fetchone()
+        if (not row or row["delete_pending"]) and denied:
+            import drlink_mgmt_sync as mgmt
+            if any(r["name"].casefold() == rest[1].casefold()
+                   for r in mgmt.cached_pending_web_publications(plane)):
+                raise ControlPlaneError(v24.cli_error(
+                    "Remote Service '%s' could not be verified: Server management access was refused. "
+                    "Run 'system diagnostics' on this Agent." % rest[1]))
         if not row or row["delete_pending"]:
             raise ControlPlaneError(v24.cli_error("Remote Service '%s' was not found." % rest[1]))
         endpoint = _agent_connection_display(plane, row)
         runtime_level = _agent_runtime_level(plane)
         management_verified = (
-            _agent_authenticated_management(plane, runtime_level)
+            _agent_authenticated_management(plane, runtime_level, read)
             if row['enabled'] and str(row['status']).upper() == 'HEALTHY'
             else None
         )

@@ -9217,19 +9217,22 @@ def pending_web_agent_record(plane_db, name):
                  if row["name"].casefold() == name.casefold()),None)
 
 
-def observe_pending_web_agent_records(plane_db):
+def observe_pending_web_agent_records(plane_db, *, read_catalog=None):
     """Read current authenticated reservations without modifying the local catalog.
 
     Older/unavailable Servers are not evidence that cached reservations were
     removed. Authentication, TLS and malformed responses are not offline
     fallbacks. Preserve the ordinary offline catalog when no live path exists.
+
+    ``read_catalog`` lets one CLI invocation share a single signed catalog read
+    with its management-identity check; it must raise the same errors.
     """
     import drlink_mgmt_sync as mgmt
     cached = mgmt.cached_pending_web_publications(plane_db)
     if not mgmt.use_live_mgmt_path(plane_db.root):
         return cached
     try:
-        catalog = mgmt.fetch_server_catalog(root=plane_db.root)
+        catalog = (read_catalog or (lambda: mgmt.fetch_server_catalog(root=plane_db.root)))()
     except mgmt.MgmtUnavailableError:
         return cached
     if "pendingWebPublicationCAS" not in catalog:
