@@ -12346,12 +12346,21 @@ def web_relay_leased_ports(plane):
 def web_relay_protected_ports(plane):
     """Pool plus retained leases, including quarantine outside current config."""
     from frp_infrastructure_ports import web_relay_port_pool
-    from frp_server_config import load_config
     path=Path(plane.root or '/')/'etc/drlink/config.json'
     try:
-        configured=web_relay_port_pool(load_config(path))
+        # Only a Server has this config, and frp_server_config.py ships only
+        # there. Agents reach this inventory through the published-service
+        # setters and must see an empty pool without importing it. A host that
+        # does have the config still fails closed if the module is missing.
+        os.lstat(path)
     except FileNotFoundError:
         configured=set()
+    else:
+        from frp_server_config import load_config
+        try:
+            configured=web_relay_port_pool(load_config(path))
+        except FileNotFoundError:
+            configured=set()
     return configured|web_relay_leased_ports(plane)|set(port_transition_quarantine_sources(plane))
 
 
