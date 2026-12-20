@@ -6849,15 +6849,20 @@ PYFLOOR
 }
 
 frp_client_assert_execution_payload_compatible() {
-  local payload="$1" floor_lib
+  local payload="$1" backup="${2:-}" floor_lib port_db
   # Use the running source's existing Agent library. Do not import staged code.
   floor_lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-  python3 - "$floor_lib" "$(frp_client_state_path)" "$payload" "$(frp_client_path /var/lib/drlink/drlink.db)" "$(frp_client_path /usr/local/lib/drlink/frp_frontend.py)" <<'PYFLOOR'
+  port_db="$(frp_client_path /var/lib/drlink/drlink.db)"
+  # Rollback only: no database before the upgrade and none now means nothing was lost.
+  if [[ -n "$backup" && -f "${backup}/port-db.absent" && ! -e "$port_db" && ! -L "$port_db" ]]; then
+    port_db=""
+  fi
+  python3 - "$floor_lib" "$(frp_client_state_path)" "$payload" "$port_db" "$(frp_client_path /usr/local/lib/drlink/frp_frontend.py)" <<'PYFLOOR'
 import sys
 sys.path.insert(0,sys.argv[1])
 from drlink_v24_runtime import assert_agent_execution_payload_compatible
 from drlink_control_db import ControlPlaneError
-try:assert_agent_execution_payload_compatible(sys.argv[2],sys.argv[3],port_db=sys.argv[4],installed_module=sys.argv[5])
+try:assert_agent_execution_payload_compatible(sys.argv[2],sys.argv[3],port_db=sys.argv[4] or None,installed_module=sys.argv[5])
 except (ControlPlaneError,OSError,ValueError) as exc:raise SystemExit(str(exc))
 PYFLOOR
 }
@@ -6954,6 +6959,14 @@ frp_client_upgrade_backup_tools() {
   fi
   frp_client_capture_ai_agent_service_state "$dest"
   frp_client_mgmt_origin_invoke snapshot "${dest}/mgmt-origin-state" || return 1
+  # A host that had no control database before the upgrade has no Port transition history to
+  # lose. Rollback may then judge an absent database by that fact; a database that existed (or
+  # a backup without this marker) keeps the fail-closed "history missing" rule.
+  if [[ -e "$(frp_client_path /var/lib/drlink/drlink.db)" || -L "$(frp_client_path /var/lib/drlink/drlink.db)" ]]; then
+    touch "${dest}/port-db.present"
+  else
+    touch "${dest}/port-db.absent"
+  fi
   live="$(frp_allocator_ca_path)"
   if [[ -f "$live" ]]; then
     install -m 0644 "$live" "${dest}/allocator-ca.before"
@@ -7175,7 +7188,7 @@ frp_client_upgrade_rollback() {
     return 1
   fi
   _FRP_CLIENT_UPGRADE_IN_ROLLBACK=1
-  if frp_client_assert_execution_payload_compatible "$backup/files" \
+  if frp_client_assert_execution_payload_compatible "$backup/files" "$backup" \
     && frp_client_upgrade_restore_tools "$backup" \
     && frp_client_upgrade_verify_restored "$backup" \
     && frp_client_restore_ai_agent_service_state "$backup"; then
