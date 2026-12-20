@@ -243,6 +243,7 @@ DRLINK_MCP_NATIVE_LIBRARY="$ROOT/lib/native/$mcp_target/libdrlink_mcp_runtime.so
 python3 tests/test-umcp-rust-server.py
 python3 tests/test-native-linux-abi.py
 python3 tests/test-mcp-server-full-control.py
+python3 tests/test-approval-account-drift.py
 python3 tests/test-mcp-full-control-rollout.py
 python3 tests/test-execution-approval-migration.py
 python3 tests/test-mcp-native-domain.py
