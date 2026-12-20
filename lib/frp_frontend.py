@@ -12,6 +12,7 @@ if sys.version_info < (3, 7):
     raise SystemExit(1)
 
 import argparse
+import contextlib
 import json
 import hashlib
 import glob
@@ -1173,10 +1174,9 @@ def record_main_frps_prestart():
             if not durable_replace(tmp,_MAIN_FRPS_JOURNAL):
                 raise ValueError("main FRPS journal durability unavailable")
         finally:
-            try:
+            # The temp file is already gone after a successful durable_replace.
+            with contextlib.suppress(FileNotFoundError):
                 Path(tmp).unlink()
-            except FileNotFoundError:
-                pass
     return tracking
 
 
@@ -1583,30 +1583,18 @@ def _review_port_web_finalization_locked(plane,sid,*,require_live_cutover):
     intent.update(preparation["origin"])
     plane.conn.execute("SAVEPOINT port_finalization_preview")
     try:
-        changed=plane.conn.execute(
-            "UPDATE port_reservations SET released=1 WHERE public_port=? AND client_id=? "
-            "AND service_id=? AND service_name=? AND released=0",
-            (source["port"],owner,sid,source["name"]))
-        if changed.rowcount!=1:
+        changed=_control_plane().port_reservation_release(plane.conn,source["port"],owner,sid,source["name"])
+        if changed!=1:
             raise ValueError("original Port reservation changed")
-        changed=plane.conn.execute(
-            "UPDATE published_services SET service_type='tcp',publication_mode='fqdn',public_port=NULL,"
-            "public_hostname=?,publication_intent_json=?,enabled=0,row_version=row_version+1,updated_at=? "
-            "WHERE id=? AND client_id=? AND row_version=? AND released=0 AND publication_mode='port' "
-            "AND public_port=? AND enabled=1",
-            (candidate["hostname"],json.dumps(intent,sort_keys=True,separators=(",",":")),
-                utc_now_iso(),sid,owner,source["generation"],source["port"]))
-        if changed.rowcount!=1:
+        changed=_control_plane().published_service_port_to_hostname(plane.conn,sid,owner,source["generation"],source["port"],candidate["hostname"],json.dumps(intent,sort_keys=True,separators=(",",":")),utc_now_iso())
+        if changed!=1:
             raise ValueError("original publication changed")
-        changed=plane.conn.execute(
-            "UPDATE remote_service_meta SET status='DEGRADED',pending_allocation=1,runtime_verified=0,"
-            "reason='Shared web ingress not qualified.' WHERE service_id=? AND delete_pending=0",
-            (sid,))
-        if changed.rowcount!=1:
+        changed=_control_plane().remote_service_meta_transition(plane.conn,sid,status='DEGRADED',pending_allocation=1,runtime_verified=0,reason='Shared web ingress not qualified.')
+        if changed!=1:
             raise ValueError("original Remote Service metadata changed")
         for prefix in (_PORT_WEB_MIGRATION_PREFIX,_PORT_WEB_CUTOVER_PREFIX,
                        _PORT_WEB_RETIRE_PREFIX,_PORT_WEB_EXECUTION_PREFIX):
-            if plane.conn.execute("DELETE FROM system_meta WHERE key=?",(prefix+sid,)).rowcount!=1:
+            if _control_plane().port_web_meta_delete(plane.conn,prefix+sid)!=1:
                 raise ValueError("original migration transaction changed")
         successor=plan_pending_web_ingress(plane)
         projected_row=plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone()
@@ -2038,10 +2026,7 @@ def assert_port_finalization_registry_preserved(root,state,*,previous=None):
 
 
 def _port_finalization_store_hold(plane,record):
-    plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?) "
-        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        (_PORT_FINALIZATION_HOLD_PREFIX+record["publication_id"],
-         json.dumps(record,sort_keys=True,separators=(",",":"))))
+    _control_plane().port_web_meta_upsert(plane.conn,_PORT_FINALIZATION_HOLD_PREFIX+record["publication_id"],json.dumps(record,sort_keys=True,separators=(",",":")))
 
 
 def _write_port_finalization_sqlite_preparation(plane,review,consents,*,native_intent,native_commit,native_journal=None):
@@ -2097,23 +2082,15 @@ def _write_port_finalization_sqlite_preparation(plane,review,consents,*,native_i
     _port_finalization_store_hold(plane,hold)
     if _port_finalization_holds(plane)!={sid:hold}:
         raise ValueError("Port finalization quarantine write unconfirmed")
-    if plane.conn.execute("UPDATE port_reservations SET released=1 WHERE public_port=? AND client_id=? "
-            "AND service_id=? AND service_name=? AND released=0",
-            (hold["port"],hold["owner_id"],sid,hold["name"])).rowcount!=1:
+    if _control_plane().port_reservation_release(plane.conn,hold["port"],hold["owner_id"],sid,hold["name"])!=1:
         raise ValueError("Port finalization reservation changed")
-    if plane.conn.execute("UPDATE published_services SET service_type=?,publication_mode=?,public_port=NULL,"
-            "public_hostname=?,publication_intent_json=?,enabled=0,row_version=?,updated_at=? "
-            "WHERE id=? AND client_id=? AND row_version=? AND released=0 AND publication_mode='port' "
-            "AND public_port=? AND enabled=1",
-            (pub["service_type"],pub["publication_mode"],pub["public_hostname"],pub["publication_intent_json"],
-             pub["row_version"],utc_now_iso(),sid,hold["owner_id"],hold["generation"]-1,hold["port"])).rowcount!=1:
+    if _control_plane().published_service_restore_hostname(plane.conn,sid,hold["owner_id"],hold["generation"]-1,hold["port"],pub["service_type"],pub["publication_mode"],pub["public_hostname"],pub["publication_intent_json"],pub["row_version"],utc_now_iso())!=1:
         raise ValueError("Port finalization source publication changed")
-    if plane.conn.execute("UPDATE remote_service_meta SET status='DEGRADED',pending_allocation=1,runtime_verified=0,"
-            "reason='Shared web ingress not qualified.' WHERE service_id=? AND delete_pending=0",(sid,)).rowcount!=1:
+    if _control_plane().remote_service_meta_transition(plane.conn,sid,status='DEGRADED',pending_allocation=1,runtime_verified=0,reason='Shared web ingress not qualified.')!=1:
         raise ValueError("Port finalization source metadata changed")
     for prefix in (_PORT_WEB_MIGRATION_PREFIX,_PORT_WEB_CUTOVER_PREFIX,
                    _PORT_WEB_RETIRE_PREFIX,_PORT_WEB_EXECUTION_PREFIX):
-        if plane.conn.execute("DELETE FROM system_meta WHERE key=?",(prefix+sid,)).rowcount!=1:
+        if _control_plane().port_web_meta_delete(plane.conn,prefix+sid)!=1:
             raise ValueError("Port finalization original migration authority changed")
     for lease in prepared.values():
         _web_relay_store_lease(plane,lease)
@@ -3591,7 +3568,8 @@ def arm_agent_port_web_execution(plane,intent,grant,*,root=None):
     try:
         plane.operate("arm Port retirement","Persist exact local suppression before runtime effect",write)
     except NoOpMutation:
-        pass
+        return False  # already armed with this exact intent; nothing was written
+    return True
 
 
 def _validate_port_web_agent_absence(result,intent):
@@ -4041,6 +4019,21 @@ def _port_rollback_snapshot(plane,writer,*,write=False):
             plane._rollback_open_transaction()
 
 
+def _control_plane():
+    """The writer layer (lazy: drlink_control_plane imports this module)."""
+    import drlink_control_plane
+    return drlink_control_plane
+
+
+def _port_rollback_is_current(plane,record,cfg,state,now):
+    """Boolean form of _assert_port_rollback_current (ValueError means not current)."""
+    try:
+        _assert_port_rollback_current(plane,record,cfg,state,now)
+    except ValueError:
+        return False
+    return True
+
+
 def _assert_port_rollback_current(plane,record,cfg,state,now):
     intent=record["intent"]
     if not intent["issued_at"]<=now<intent["expires_at"]:
@@ -4124,9 +4117,7 @@ def port_rollback_delivery(plane,auth,epoch,ack=None):
                     or record["review"]["enrollment_binding"]!=binding
                     or not intent["issued_at"]<=int(time.time())<intent["expires_at"]):
                 continue
-            try:
-                _assert_port_rollback_current(plane,record,cfg,state,int(time.time()))
-            except ValueError:
+            if not _port_rollback_is_current(plane,record,cfg,state,int(time.time())):
                 continue
             current.append(record)
         if ack is not None:
@@ -4392,8 +4383,7 @@ def _rollback_effect(plane,sid,hold):
 
 
 def _store_rollback_effect(plane,sid,value):
-    plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        (_PORT_WEB_ROLLBACK_EFFECT_PREFIX+sid,json.dumps(value,sort_keys=True,separators=(",",":"))))
+    _control_plane().port_web_meta_upsert(plane.conn,_PORT_WEB_ROLLBACK_EFFECT_PREFIX+sid,json.dumps(value,sort_keys=True,separators=(",",":")))
 
 
 def _rollback_effect_state(effect,state):
@@ -4553,8 +4543,7 @@ def _rollback_adoption(plane,sid,hold,effect=None):
 
 
 def _store_rollback_adoption(plane,sid,value):
-    plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        (_PORT_WEB_ROLLBACK_ADOPTION_PREFIX+sid,json.dumps(value,sort_keys=True,separators=(",",":"))))
+    _control_plane().port_web_meta_upsert(plane.conn,_PORT_WEB_ROLLBACK_ADOPTION_PREFIX+sid,json.dumps(value,sort_keys=True,separators=(",",":")))
 
 
 def _new_rollback_adoption_lease(record,effect,previous,proof):
@@ -4706,19 +4695,13 @@ def _project_rollback_publication_sqlite(plane,hold,stage):
                 if row is None:
                     raise ValueError("rollback publication history unavailable")
                 history[prefix]=_web_ingress_digest(json.loads(row[0],object_pairs_hook=_unique_json))
-                if plane.conn.execute("DELETE FROM system_meta WHERE key=?",(prefix+sid,)).rowcount!=1:
+                if _control_plane().port_web_meta_delete(plane.conn,prefix+sid)!=1:
                     raise ValueError("rollback publication history changed")
         else:
             history[_PORT_FINALIZATION_HOLD_PREFIX]=intent["release_digest"]
-        if plane.conn.execute("UPDATE published_services SET service_type=?,publication_mode='port',"
-                "public_port=?,public_hostname=NULL,publication_intent_json=NULL,enabled=0,row_version=? "
-                "WHERE id=? AND client_id=? AND name=? AND row_version=? AND released=0",
-                (candidate["service_type"],candidate["public_port"],candidate["row_version"],
-                 sid,intent["owner_id"],intent["name"],intent["generation"])).rowcount!=1:
+        if _control_plane().published_service_project_port(plane.conn,sid,intent["owner_id"],intent["name"],intent["generation"],candidate["service_type"],candidate["public_port"],candidate["row_version"])!=1:
             raise ValueError("rollback publication projection changed")
-        if plane.conn.execute("UPDATE remote_service_meta SET status='DEGRADED',pending_allocation=0,runtime_verified=0,"
-                "reason='Compensating Port generation not qualified.' WHERE service_id=? AND delete_pending=0",
-                (sid,)).rowcount!=1:
+        if _control_plane().remote_service_meta_transition(plane.conn,sid,status='DEGRADED',pending_allocation=0,runtime_verified=0,reason='Compensating Port generation not qualified.')!=1:
             raise ValueError("rollback publication metadata changed")
         projected=dict(plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone())
         if any(projected[k]!=v for k,v in candidate.items()):
@@ -5274,18 +5257,12 @@ def _write_last_route_publication(plane,hold,value,cfg,state):
             if old is None or _web_ingress_digest(old)!=review["historical_records"].get(prefix):
                 raise ValueError("last-route rollback fenced history changed")
             archive[prefix]=old
-            if plane.conn.execute("DELETE FROM system_meta WHERE key=?",(prefix+sid,)).rowcount!=1:
+            if _control_plane().port_web_meta_delete(plane.conn,prefix+sid)!=1:
                 raise ValueError("last-route rollback archive CAS changed")
     desired=review["successor_publication"];metadata=review["successor_metadata"]
-    if plane.conn.execute("UPDATE published_services SET service_type=?,publication_mode='port',public_port=?,"
-            "public_hostname=NULL,publication_intent_json=NULL,enabled=0,row_version=? WHERE id=? AND client_id=? "
-            "AND name=? AND row_version=? AND released=0",
-            (desired["service_type"],desired["public_port"],desired["row_version"],sid,desired["client_id"],
-             desired["name"],desired["row_version"]-1)).rowcount!=1:
+    if _control_plane().published_service_project_port(plane.conn,sid,desired["client_id"],desired["name"],desired["row_version"]-1,desired["service_type"],desired["public_port"],desired["row_version"])!=1:
         raise ValueError("last-route rollback publication CAS changed")
-    if plane.conn.execute("UPDATE remote_service_meta SET status=?,pending_allocation=?,runtime_verified=?,reason=? "
-            "WHERE service_id=? AND delete_pending=0",(metadata["status"],metadata["pending_allocation"],
-             metadata["runtime_verified"],metadata["reason"],sid)).rowcount!=1:
+    if _control_plane().remote_service_meta_transition(plane.conn,sid,status=metadata["status"],pending_allocation=metadata["pending_allocation"],runtime_verified=metadata["runtime_verified"],reason=metadata["reason"])!=1:
         raise ValueError("last-route rollback metadata CAS changed")
     committed={**value,"state":"SQL_COMMITTED_LAST_ROUTE","history_archive":archive,"retired_leases":deepcopy(records)}
     committed["digest"]=_web_ingress_digest({k:v for k,v in committed.items() if k!="digest"})
@@ -6122,16 +6099,14 @@ def _archive_restart_attempt(plane,sid,hold,prepared,prior,successor):
         "attempt":prior,"successor":successor}
     entry["digest"]=_web_ingress_digest(entry)
     _validate_restart_history_entry(plane,sid,hold,prepared,entry,key)
-    plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?)",
-        (key,json.dumps(entry,sort_keys=True,separators=(",",":"))))
+    _control_plane().port_web_meta_insert(plane.conn,key,json.dumps(entry,sort_keys=True,separators=(",",":")))
     if _read_port_web_operation(plane,_PORT_WEB_ROLLBACK_RESTART_HISTORY_PREFIX,
             sid+":"+prior["request"]["digest"])!=entry:
         raise ValueError("restart attempt history readback changed")
 
 
 def _store_rollback_restart_record(plane,sid,value):
-    plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        (_PORT_WEB_ROLLBACK_RESTART_PREFIX+sid,json.dumps(value,sort_keys=True,separators=(",",":"))))
+    _control_plane().port_web_meta_upsert(plane.conn,_PORT_WEB_ROLLBACK_RESTART_PREFIX+sid,json.dumps(value,sort_keys=True,separators=(",",":")))
 
 
 def _write_rollback_restart_selection(plane,hold,prepared,review,*,retire_request=None,public_key=None):
@@ -6218,9 +6193,7 @@ def _write_restart_serving_selection(plane,hold,prepared,value,correlation,publi
     prior=plan_pending_web_ingress(plane)
     if prior["digest"]!=value["review"]["plan_digest"]:
         raise ValueError("restart serving prior plan changed")
-    if plane.conn.execute("UPDATE published_services SET enabled=1 WHERE id=? AND client_id=? AND row_version=? "
-            "AND enabled=0 AND released=0 AND publication_mode='port' AND public_port=?",
-            (sid,request["owner_id"],request["generation"],hold["claim"]["public_port"])).rowcount!=1:
+    if _control_plane().published_service_set_serving(plane.conn,sid,request["owner_id"],request["generation"],hold["claim"]["public_port"],enabled=True)!=1:
         raise ValueError("restart serving publication CAS changed")
     successor=plan_pending_web_ingress(plane)
     if successor!=prior:
@@ -6251,9 +6224,7 @@ def _write_restart_serving_withdrawal(plane,hold,prepared,value,epoch,*,cause):
         raise ValueError("restart serving withdrawal changed")
     if cause=="safety_suspend" and restart_serving_withdrawal_selection(value,epoch)!=selection["digest"]:
         raise ValueError("restart serving safety suspension no longer required")
-    if plane.conn.execute("UPDATE published_services SET enabled=0 WHERE id=? AND client_id=? AND row_version=? "
-            "AND enabled=1 AND released=0 AND publication_mode='port' AND public_port=?",
-            (sid,value["request"]["owner_id"],value["request"]["generation"],hold["claim"]["public_port"])).rowcount!=1:
+    if _control_plane().published_service_set_serving(plane.conn,sid,value["request"]["owner_id"],value["request"]["generation"],hold["claim"]["public_port"],enabled=False)!=1:
         raise ValueError("restart serving withdrawal publication CAS changed")
     now=int(time.time())
     withdrawal={"version":2,"state":"RESTART_SERVING_WITHDRAWN","selection_digest":selection["digest"],"cause":cause,
@@ -6602,8 +6573,7 @@ def _archive_agent_restart_attempt(plane,old,request,public_key):
     entry={"version":1,"state":"RESTART_LOCAL_ATTEMPT_RETIRED","attempt":old,"successor":request}
     entry["digest"]=_web_ingress_digest(entry)
     _validate_agent_restart_history(entry,key,public_key)
-    plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?)",
-        (key,json.dumps(entry,sort_keys=True,separators=(",",":"))))
+    _control_plane().port_web_meta_insert(plane.conn,key,json.dumps(entry,sort_keys=True,separators=(",",":")))
 
 
 def store_agent_rollback_restart_observation(plane,request,*,root=None,observed_epoch):
@@ -6758,16 +6728,9 @@ def _write_cold_rollback_publication(plane,hold,cfg,state,review,proof,cold_fron
     if cold_frontend["boot_id"]!=proof["boot_id"]:
         raise ValueError("rollback publication native boot changed")
     pub=review["successor_publication"];meta=review["successor_metadata"]
-    if plane.conn.execute("UPDATE published_services SET service_type=?,publication_mode='port',"
-            "public_port=?,public_hostname=NULL,publication_intent_json=NULL,enabled=0,row_version=? "
-            "WHERE id=? AND client_id=? AND name=? AND row_version=? AND released=0 "
-            "AND publication_mode='fqdn' AND enabled=0 AND public_port IS NULL",
-            (pub["service_type"],pub["public_port"],pub["row_version"],sid,pub["client_id"],
-             pub["name"],pub["row_version"]-1)).rowcount!=1:
+    if _control_plane().published_service_project_port(plane.conn,sid,pub["client_id"],pub["name"],pub["row_version"]-1,pub["service_type"],pub["public_port"],pub["row_version"],from_hostname_only=True)!=1:
         raise ValueError("rollback cold publication CAS changed")
-    if plane.conn.execute("UPDATE remote_service_meta SET status=?,pending_allocation=?,runtime_verified=?,reason=? "
-            "WHERE service_id=? AND delete_pending=0",
-            (meta["status"],meta["pending_allocation"],meta["runtime_verified"],meta["reason"],sid)).rowcount!=1:
+    if _control_plane().remote_service_meta_transition(plane.conn,sid,status=meta["status"],pending_allocation=meta["pending_allocation"],runtime_verified=meta["runtime_verified"],reason=meta["reason"])!=1:
         raise ValueError("rollback cold publication metadata CAS changed")
     if (dict(plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone())!=pub
             or dict(plane.conn.execute("SELECT * FROM remote_service_meta WHERE service_id=?",(sid,)).fetchone())!=meta
@@ -6777,8 +6740,7 @@ def _write_cold_rollback_publication(plane,hold,cfg,state,review,proof,cold_fron
         "publication_id":sid,"hold_digest":hold["digest"],"review":review,
         "native_proof":proof,"cold_frontend":cold_frontend,"consent":consent}
     value["digest"]=_web_ingress_digest(value)
-    plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?)",
-        (_PORT_WEB_ROLLBACK_PUBLICATION_PREFIX+sid,json.dumps(value,sort_keys=True,separators=(",",":"))))
+    _control_plane().port_web_meta_insert(plane.conn,_PORT_WEB_ROLLBACK_PUBLICATION_PREFIX+sid,json.dumps(value,sort_keys=True,separators=(",",":")))
     if (_rollback_publication_preparation(plane,sid,hold)!=value
             or _web_relay_leases_locked(plane)[0]):
         raise ValueError("rollback cold publication preparation readback changed")
@@ -6796,9 +6758,8 @@ def _store_live_rollback_publication(plane,sid,value,*,previous=None):
     encoded=json.dumps(value,sort_keys=True,separators=(",",":"))
     key=_PORT_WEB_ROLLBACK_PUBLICATION_PREFIX+sid
     if previous is None:
-        plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?)",(key,encoded))
-    elif plane.conn.execute("UPDATE system_meta SET value=? WHERE key=? AND value=?",
-            (encoded,key,json.dumps(previous,sort_keys=True,separators=(",",":")))).rowcount!=1:
+        _control_plane().port_web_meta_insert(plane.conn,key,encoded)
+    elif _control_plane().port_web_meta_swap(plane.conn,key,encoded,json.dumps(previous,sort_keys=True,separators=(",",":")))!=1:
         raise ValueError("rollback publication shared receipt changed")
 
 
@@ -6847,7 +6808,7 @@ def _write_live_rollback_publication(plane,hold,cfg,state,review,consents,*,nati
             if value is None or _web_ingress_digest(value)!=review["historical_records"].get(prefix):
                 raise ValueError("rollback live publication fenced history changed")
             archive[prefix]=value
-            if plane.conn.execute("DELETE FROM system_meta WHERE key=?",(prefix+sid,)).rowcount!=1:
+            if _control_plane().port_web_meta_delete(plane.conn,prefix+sid)!=1:
                 raise ValueError("rollback live publication history CAS changed")
     pub=review["successor_publication"];meta=review["successor_metadata"]
     prior=plane.conn.execute("SELECT * FROM published_services WHERE id=?",(sid,)).fetchone()
@@ -6855,15 +6816,9 @@ def _write_live_rollback_publication(plane,hold,cfg,state,review,consents,*,nati
     if (prior is None or prior_meta is None or _web_ingress_digest(dict(prior))!=review["prior_publication_digest"]
             or _web_ingress_digest(dict(prior_meta))!=review["prior_metadata_digest"]):
         raise ValueError("rollback live publication predecessor changed")
-    if plane.conn.execute("UPDATE published_services SET service_type=?,publication_mode='port',"
-            "public_port=?,public_hostname=NULL,publication_intent_json=NULL,enabled=0,row_version=? "
-            "WHERE id=? AND client_id=? AND name=? AND row_version=? AND released=0",
-            (pub["service_type"],pub["public_port"],pub["row_version"],sid,pub["client_id"],
-             pub["name"],pub["row_version"]-1)).rowcount!=1:
+    if _control_plane().published_service_project_port(plane.conn,sid,pub["client_id"],pub["name"],pub["row_version"]-1,pub["service_type"],pub["public_port"],pub["row_version"])!=1:
         raise ValueError("rollback live publication CAS changed")
-    if plane.conn.execute("UPDATE remote_service_meta SET status=?,pending_allocation=?,runtime_verified=?,reason=? "
-            "WHERE service_id=? AND delete_pending=0",
-            (meta["status"],meta["pending_allocation"],meta["runtime_verified"],meta["reason"],sid)).rowcount!=1:
+    if _control_plane().remote_service_meta_transition(plane.conn,sid,status=meta["status"],pending_allocation=meta["pending_allocation"],runtime_verified=meta["runtime_verified"],reason=meta["reason"])!=1:
         raise ValueError("rollback live publication metadata CAS changed")
     value={"version":1,"state":"SQL_PREPARED_LIVE","activation":"NOT_ACTIVE","publication_id":sid,
         "hold_digest":hold["digest"],"review":review,"native_proof":native_proof,
@@ -7119,10 +7074,8 @@ def _begin_interrupted_rollback_withdrawal(plane,hold,recovery,epoch,cold,absenc
     _validate_interrupted_rollback_withdrawal(value,sid)
     if _read_port_web_operation(plane,_PORT_WEB_ROLLBACK_WITHDRAWN_PREFIX,hold["request"]["intent"]["digest"]) is not None:
         raise ValueError("interrupted rollback selection already withdrawn")
-    plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?)",
-        (_PORT_WEB_ROLLBACK_WITHDRAWING_PREFIX+sid,json.dumps(value,sort_keys=True,separators=(",",":"))))
-    if plane.conn.execute("DELETE FROM system_meta WHERE key=?",
-            (_PORT_WEB_ROLLBACK_RECOVERY_PREFIX+sid,)).rowcount!=1:
+    _control_plane().port_web_meta_insert(plane.conn,_PORT_WEB_ROLLBACK_WITHDRAWING_PREFIX+sid,json.dumps(value,sort_keys=True,separators=(",",":")))
+    if _control_plane().port_web_meta_delete(plane.conn,_PORT_WEB_ROLLBACK_RECOVERY_PREFIX+sid)!=1:
         raise ValueError("interrupted rollback recovery CAS changed")
     if _interrupted_rollback_withdrawal(plane,sid,hold)!=value:
         raise ValueError("interrupted rollback withdrawal readback changed")
@@ -7224,8 +7177,7 @@ def _write_rollback_frontend_quarantine(plane,journal,*,boot_id,running_workers=
         if any(identity[k]!=review["cohort"][lid][k] for k in ("owner_id","scope_digest","claim_id")):
             raise ValueError("rollback recovery lease identity changed")
         _web_relay_store_lease(plane,{**lease,"phase":"RETIRING"})
-    plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?)",
-        (_PORT_WEB_ROLLBACK_RECOVERY_PREFIX+sid,json.dumps(value,sort_keys=True,separators=(",",":"))))
+    _control_plane().port_web_meta_insert(plane.conn,_PORT_WEB_ROLLBACK_RECOVERY_PREFIX+sid,json.dumps(value,sort_keys=True,separators=(",",":")))
     if _rollback_publication_recovery(plane,sid,hold)!=value or any(
             l["phase"]!="RETIRING" for l in _web_relay_leases_locked(plane)[0].values()):
         raise ValueError("rollback recovery quarantine readback changed")
@@ -7256,10 +7208,7 @@ def _write_rollback_frontend_retired(plane,hold,value,journal,identity):
         return value
     retired={**value,"state":"COLD_RETIRED","cold_frontend":identity}
     retired["digest"]=_web_ingress_digest({k:v for k,v in retired.items() if k!="digest"})
-    if plane.conn.execute("UPDATE system_meta SET value=? WHERE key=? AND value=?",
-        (json.dumps(retired,sort_keys=True,separators=(",",":")),
-         _PORT_WEB_ROLLBACK_RECOVERY_PREFIX+value["publication_id"],
-         json.dumps(value,sort_keys=True,separators=(",",":")))).rowcount!=1:
+    if _control_plane().port_web_meta_swap(plane.conn,_PORT_WEB_ROLLBACK_RECOVERY_PREFIX+value["publication_id"],json.dumps(retired,sort_keys=True,separators=(",",":")),json.dumps(value,sort_keys=True,separators=(",",":")))!=1:
         raise ValueError("rollback recovery retirement CAS changed")
     if _rollback_publication_recovery(plane,value["publication_id"],hold)!=retired:
         raise ValueError("rollback recovery retirement readback changed")
@@ -7615,8 +7564,7 @@ def _assert_port_rollback_hold_sqlite(plane,hold,*,release_only=False,recovery_e
 def _store_port_rollback_hold(plane,hold):
     sid=hold["request"]["intent"]["publication_id"]
     _validate_port_rollback_hold(hold,sid)
-    plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        (_PORT_WEB_ROLLBACK_HOLD_PREFIX+sid,json.dumps(hold,sort_keys=True,separators=(",",":"))))
+    _control_plane().port_web_meta_upsert(plane.conn,_PORT_WEB_ROLLBACK_HOLD_PREFIX+sid,json.dumps(hold,sort_keys=True,separators=(",",":")))
 
 
 def _prepare_port_rollback_reservation(plane,record,cfg,state,proof):
@@ -7636,11 +7584,8 @@ def _prepare_port_rollback_reservation(plane,record,cfg,state,proof):
         if before["state"]!="ABSENT":
             raise ValueError("Port rollback candidate registry reservation unavailable")
         port=intent["candidate_port"]
-        changed=plane.conn.execute("INSERT INTO port_reservations(public_port,client_id,service_id,service_name,released,created_at) "
-            "VALUES(?,?,?,?,0,?) ON CONFLICT(public_port) DO UPDATE SET client_id=excluded.client_id,"
-            "service_id=excluded.service_id,service_name=excluded.service_name,released=0,created_at=excluded.created_at "
-            "WHERE port_reservations.released=1",(port,intent["owner_id"],sid,intent["name"],utc_now_iso()))
-        if changed.rowcount!=1:
+        changed=_control_plane().port_reservation_reclaim(plane.conn,port,intent["owner_id"],sid,intent["name"],utc_now_iso())
+        if changed!=1:
             raise ValueError("Port rollback candidate SQLite reservation unavailable")
     claim=plane.conn.execute("SELECT * FROM port_reservations WHERE public_port=?",
         (intent["candidate_port"],)).fetchone()
@@ -7791,8 +7736,16 @@ def _port_rollback_generation(plane,sid,hold=None):
 
 
 def _store_port_rollback_generation(plane,sid,record):
-    plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        (_PORT_WEB_ROLLBACK_GENERATION_PREFIX+sid,json.dumps(record,sort_keys=True,separators=(",",":"))))
+    _control_plane().port_web_meta_upsert(plane.conn,_PORT_WEB_ROLLBACK_GENERATION_PREFIX+sid,json.dumps(record,sort_keys=True,separators=(",",":")))
+
+
+def _port_rollback_generation_is_current(plane,hold,cfg,state):
+    """Boolean form of _assert_port_rollback_generation_current (ValueError means not current)."""
+    try:
+        _assert_port_rollback_generation_current(plane,hold,cfg,state)
+    except ValueError:
+        return False
+    return True
 
 
 def _assert_port_rollback_generation_current(plane,hold,cfg,state):
@@ -8668,9 +8621,7 @@ def port_rollback_generation_delivery(plane,auth,epoch,ack=None,*,registration_c
             record=_port_rollback_generation(plane,sid,hold)
             if record is None or not record["stage"]["issued_at"]<=int(time.time())<record["stage"]["expires_at"]:
                 continue
-            try:
-                _assert_port_rollback_generation_current(plane,hold,cfg,state)
-            except ValueError:
+            if not _port_rollback_generation_is_current(plane,hold,cfg,state):
                 continue
             current.append(record)
         if len(current)!=1:
@@ -8906,8 +8857,7 @@ def agent_rollback_launches(conn):
 def _write_agent_rollback_launch(plane,value):
     key=_PORT_WEB_AGENT_ROLLBACK_LAUNCH_PREFIX+value["grant_digest"]
     _validate_agent_rollback_launch(value,key)
-    plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        (key,json.dumps(value,sort_keys=True,separators=(",",":"))))
+    _control_plane().port_web_meta_upsert(plane.conn,key,json.dumps(value,sort_keys=True,separators=(",",":")))
 
 
 def retain_agent_rollback_launch(plane,stage,grant,*,invocation,boot_id):
@@ -9293,22 +9243,17 @@ def _commit_port_rollback_abort(plane,hold,state,*,recovery_epoch=None,final_abs
             "final_absence":final_absence}
         final["digest"]=_web_ingress_digest({k:v for k,v in final.items() if k!="digest"})
         _validate_interrupted_rollback_withdrawal(final,sid,terminal=True)
-        plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?)",
-            (_PORT_WEB_ROLLBACK_WITHDRAWN_PREFIX+intent["digest"],json.dumps(final,sort_keys=True,separators=(",",":"))))
-        if plane.conn.execute("DELETE FROM system_meta WHERE key=?",
-                (_PORT_WEB_ROLLBACK_WITHDRAWING_PREFIX+sid,)).rowcount!=1:
+        _control_plane().port_web_meta_insert(plane.conn,_PORT_WEB_ROLLBACK_WITHDRAWN_PREFIX+intent["digest"],json.dumps(final,sort_keys=True,separators=(",",":")))
+        if _control_plane().port_web_meta_delete(plane.conn,_PORT_WEB_ROLLBACK_WITHDRAWING_PREFIX+sid)!=1:
             raise ValueError("interrupted rollback withdrawal CAS changed")
     if intent["phase"]=="RELEASED":
-        if plane.conn.execute("UPDATE port_reservations SET released=1 WHERE public_port=? "
-                "AND client_id=? AND service_id=? AND service_name=? AND released=0",
-                (intent["candidate_port"],intent["owner_id"],sid,intent["name"])).rowcount!=1:
+        if _control_plane().port_reservation_release(plane.conn,intent["candidate_port"],intent["owner_id"],sid,intent["name"])!=1:
             raise ValueError("Port rollback abort SQLite reservation changed")
     if _port_rollback_generation(plane,sid,hold) is not None:
-        if plane.conn.execute("DELETE FROM system_meta WHERE key=?",
-                (_PORT_WEB_ROLLBACK_GENERATION_PREFIX+sid,)).rowcount!=1:
+        if _control_plane().port_web_meta_delete(plane.conn,_PORT_WEB_ROLLBACK_GENERATION_PREFIX+sid)!=1:
             raise ValueError("Port rollback generation withdrawal changed")
     for prefix in (_PORT_WEB_ROLLBACK_HOLD_PREFIX,_PORT_WEB_ROLLBACK_PREFIX):
-        if plane.conn.execute("DELETE FROM system_meta WHERE key=?",(prefix+sid,)).rowcount!=1:
+        if _control_plane().port_web_meta_delete(plane.conn,prefix+sid)!=1:
             raise ValueError("Port rollback abort request changed")
     return {"state":"ABORTED","activation":"NOT_ACTIVE","publication_id":sid,
         "intent_digest":intent["digest"]}
@@ -13638,7 +13583,7 @@ class NativePortFinalizationTransition:
             raise ValueError("Port finalization native worker cohort changed")
         return record,receipt
 
-    def commit(self):
+    def commit_generation(self):
         if self.plane.conn.in_transaction or self.intent is None or self.commit_receipt is not None:
             raise ValueError("Port finalization commit ownership unavailable")
         observed,commit=self._native_proof(confirmed=False)
@@ -13839,7 +13784,7 @@ class NativeRollbackPublicationTransition:
             raise ValueError("rollback publication native worker cohort changed")
         return record,receipt
 
-    def commit(self):
+    def commit_generation(self):
         if self.plane.conn.in_transaction or self.intent is None or self.commit_receipt is not None:
             raise ValueError("rollback publication commit ownership unavailable")
         observed,commit=self._native_proof(confirmed=False)
@@ -13974,7 +13919,7 @@ class NativeWebCertificateTransition:
             before,after,snapshot,control_reviews=controls,serving_anchors=anchors)
         return self.intent
 
-    def commit(self):
+    def commit_generation(self):
         import drlink_mcp_tls as tls
         from copy import deepcopy
         plane=self.plane

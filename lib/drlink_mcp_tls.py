@@ -1078,6 +1078,19 @@ def _live_certificate_selection_current(root,scope,pending,*,allow_transition=Fa
     return selection
 
 
+def _live_certificate_selection_is_current(root,scope,pending,*,allow_transition=False):
+    """Boolean form of _live_certificate_selection_current.
+
+    A ValueError there means "this selection is no longer current"; callers that
+    only branch on that answer use this instead of swallowing the exception.
+    """
+    try:
+        _live_certificate_selection_current(root,scope,pending,allow_transition=allow_transition)
+    except ValueError:
+        return False
+    return True
+
+
 def _guard_live_certificate_candidate_resolution(root,scope,pending):
     """Pending key material still belongs to its journaled transition."""
     if "live_selection" not in pending:
@@ -1123,9 +1136,7 @@ def _request_live_certificate_selection(root,scope,record,pending,operation):
         other=item.get("pending_replacement",{})
         if item["scope_id"]==scope or "live_selection" not in other:
             continue
-        try:
-            _live_certificate_selection_current(base,item["scope_id"],other)
-        except ValueError:
+        if not _live_certificate_selection_is_current(base,item["scope_id"],other):
             continue
         raise McpTlsError("another live certificate selection is pending",failure_class="CERT_SCOPE_CONFLICT")
     _selected_retained_certificate_record(base,scope,record,candidate)
@@ -1785,14 +1796,10 @@ def _stage_remote_service_material_owned(root,cert,key,chain=None,*,expected_rev
                     _confirm_remote_service_record(path,old,sync_directory=True)
                     return _remote_service_record_view(scope,old)
                 _guard_live_certificate_candidate_resolution(root,scope,pending)
-                if "live_selection" in pending:
-                    try:
-                        _live_certificate_selection_current(root,scope,pending,allow_transition=True)
-                    except ValueError:
-                        pass
-                    else:
-                        raise McpTlsError("discard the pending live certificate selection before importing replacement material",
-                                          failure_class="CERT_SCOPE_CONFLICT")
+                if "live_selection" in pending and _live_certificate_selection_is_current(
+                        root,scope,pending,allow_transition=True):
+                    raise McpTlsError("discard the pending live certificate selection before importing replacement material",
+                                      failure_class="CERT_SCOPE_CONFLICT")
                 pending={"base_revision":old["revision"],"revision":secrets.token_hex(32),"current":current_material}
                 updated={**old,"version":3,"pending_replacement":pending}
                 view=_pending_remote_service_view(scope,pending)
@@ -2020,9 +2027,7 @@ def review_remote_service_acme(plane,hostname,*,expected_revision=None,auto_rene
                 pending=item.get("pending_replacement",{})
                 if "live_selection" not in pending:
                     continue
-                try:
-                    _live_certificate_selection_current(plane.root,item["scope_id"],pending)
-                except ValueError:
+                if not _live_certificate_selection_is_current(plane.root,item["scope_id"],pending):
                     continue
                 raise ValueError("another live certificate selection is pending")
         return result
@@ -5135,14 +5140,16 @@ def _read_private_relay_frontend_journal(base):
             for web in matching:
                 _validate_web_termination_receipt(web,termination,
                     required=record['resource_phase']=='ACTIVE')
-        elif (resources:=_read_web_resource_record(base)) is not None:
-            web=record['current_web_review']
-            if ('certificate_successor' in resources or 'port_finalization_successor' in resources or 'rollback_publication_successor' in resources or resources['phase']!='STAGED' or resources['pending'] is not None
-                    or resources['prior_sha256']!=record['previous_sha256']
-                    or resources['candidate_sha256']!=record['candidate_sha256']
-                    or web is None or resources['plan_digest']!=web['plan_digest']
-                    or resources.get('socket_generation')!=web.get('socket_generation')):
-                raise ValueError('web journal/resource generation mismatch')
+        else:
+            resources=_read_web_resource_record(base)
+            if resources is not None:
+                web=record['current_web_review']
+                if ('certificate_successor' in resources or 'port_finalization_successor' in resources or 'rollback_publication_successor' in resources or resources['phase']!='STAGED' or resources['pending'] is not None
+                        or resources['prior_sha256']!=record['previous_sha256']
+                        or resources['candidate_sha256']!=record['candidate_sha256']
+                        or web is None or resources['plan_digest']!=web['plan_digest']
+                        or resources.get('socket_generation')!=web.get('socket_generation')):
+                    raise ValueError('web journal/resource generation mismatch')
         retired=record['retired_web_reviews']
         if (not isinstance(retired,list) or len(retired)>_WEB_GENERATION_LIMIT or retired!=_retired_web_reviews(*retired)
                 or any(w.get('public_http') and (base!=Path('/') or version!=3) for w in retired)):
@@ -8399,7 +8406,7 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                     # selected material, the full SQLite cohort and the same
                     # native journal commit are all confirmed. Any ambiguity
                     # enters the existing paired retirement path.
-                    commit=certificate_owner.commit()
+                    commit=certificate_owner.commit_generation()
                     journal['certificate_commit']=deepcopy(commit)
                     _store_private_relay_frontend_journal(base,journal)
                     if (_read_private_relay_frontend_journal(base)!=
@@ -8407,7 +8414,7 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                             or certificate_owner.confirm_journal_commit() is not True):
                         raise ValueError('certificate generation commit unconfirmed')
                 if finalizing:
-                    commit=port_finalization_owner.commit()
+                    commit=port_finalization_owner.commit_generation()
                     journal["port_finalization_commit"]=deepcopy(commit)
                     _store_private_relay_frontend_journal(base,journal)
                     if (_read_private_relay_frontend_journal(base)!=
@@ -8415,7 +8422,7 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                             or port_finalization_owner.confirm_journal_commit() is not True):
                         raise ValueError("Port finalization generation commit unconfirmed")
                 if reversing:
-                    commit=rollback_publication_owner.commit()
+                    commit=rollback_publication_owner.commit_generation()
                     journal["rollback_publication_commit"]=deepcopy(commit)
                     _store_private_relay_frontend_journal(base,journal)
                     if (_read_private_relay_frontend_journal(base)!=

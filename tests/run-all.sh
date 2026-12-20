@@ -300,6 +300,7 @@ python3 tests/test-fresh-client-trust-bootstrap.py
 ./tests/test-frpctl-doctor.sh
 ./tests/test-port-architecture.sh
 python3 tests/test-port-transition-update-floor.py
+python3 tests/test-port-web-owner-writes.py
 ./tests/test-egress-port-architecture.sh
 ./tests/test-perf-baseline-evidence-contract.sh
 python3 tests/test-perf-baseline-resource-measurement.py

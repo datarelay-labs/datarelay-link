@@ -1241,7 +1241,7 @@ class HsiServiceHostnames(unittest.TestCase):
             resources=resources,predecessor=active,review=review,cohort=receipt,consents=consents,
             leases=leases,control_reviews=controls)
         with self.assertRaisesRegex(ValueError,'commit ownership unavailable'):
-            transaction.commit()
+            transaction.commit_generation()
         with self.assertRaisesRegex(ValueError,'before authority commit'):
             resources.transfer(successor_peer)
         probe=tls.NativeWebRouteProof(generation,successor_peer,source_address='10.0.0.1',port=443)

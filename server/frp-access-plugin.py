@@ -4040,9 +4040,7 @@ class SharedRelayFrontendOwner:
                     pending=item.get('pending_replacement',{})
                     if 'live_selection' not in pending:
                         continue
-                    try:
-                        tls._live_certificate_selection_current(self.generation.base,item['scope_id'],pending)
-                    except ValueError:
+                    if not tls._live_certificate_selection_is_current(self.generation.base,item['scope_id'],pending):
                         continue
                     candidates.append((item['scope_id'],item['revision'],pending['revision']))
             if not candidates:
