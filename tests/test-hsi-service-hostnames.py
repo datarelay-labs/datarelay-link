@@ -1737,9 +1737,13 @@ class HsiServiceHostnames(unittest.TestCase):
     def test_native_replacement_prepares_independent_children_without_public_grant(self):
         self._exercise_native_replacement(commit=False)
 
+    @unittest.skipUnless(sys.platform=="linux" and Path("/usr/local/bin/frps").is_file(),
+                         "native stock FRPS fixture unavailable")
     def test_native_replacement_ledger_commits_only_after_exact_active_proof(self):
         self._exercise_native_replacement(commit=True)
 
+    @unittest.skipUnless(sys.platform=="linux" and Path("/usr/local/bin/frps").is_file(),
+                         "native stock FRPS fixture unavailable")
     def test_native_promoted_anchor_releases_old_ports_and_allows_next_attempt(self):
         self._exercise_native_replacement(commit=True,anchor=True)
 
