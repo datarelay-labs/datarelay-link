@@ -58,6 +58,7 @@ python3 tests/test-mcp-bridge-call-budget.py
 DRLINK_MCP_RUNTIME=rust \
 DRLINK_MCP_NATIVE_LIBRARY="$ROOT/native/drlink-mcp-runtime/target/release/libdrlink_mcp_runtime.so" \
 python3 tests/test-mcp-server-full-control.py
+python3 tests/test-approval-account-drift.py
 DRLINK_MCP_RUNTIME=rust \
 DRLINK_MCP_NATIVE_LIBRARY="$ROOT/native/drlink-mcp-runtime/target/release/libdrlink_mcp_runtime.so" \
 python3 tests/test-mcp-server-local-executor.py

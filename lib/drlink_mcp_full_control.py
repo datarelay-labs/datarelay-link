@@ -86,6 +86,13 @@ class Account:
     def launch_options(self) -> dict:
         if self.approved_identity is not None:
             identity = _local_account_identity(self.name)
+            if identity_digest(identity) != self.approved_identity:
+                # Approvals recorded before account-scoped evidence bound the raw
+                # passwd/group/nsswitch file metadata. Accept such a record only while
+                # that exact legacy evidence still matches; any drift stays denied.
+                legacy = _local_account_identity(self.name, legacy_source=True)
+                if identity_digest(legacy) == self.approved_identity:
+                    identity = legacy
             if (identity_digest(identity) != self.approved_identity or
                     identity['uid'] != self.uid or identity['gid'] != self.gid or
                     identity['home'] != self.home or
@@ -116,8 +123,10 @@ def identity_digest(value: dict) -> str:
 
 
 def _local_account_source():
-    # Linux local account database only. Source metadata is conservative: even
-    # an unrelated rewrite invalidates approval. Never read shadow/passwords.
+    # Linux local account database only. File metadata is used to prove that the
+    # databases are trusted and did not change while one identity was resolved; it is
+    # NOT part of the persisted approval evidence (see _account_evidence). Never read
+    # shadow/passwords.
     if not sys.platform.startswith("linux"):
         raise FullControlDenied("Local execution identity provider is not qualified")
     result = {}
@@ -133,7 +142,70 @@ def _local_account_source():
     return result
 
 
-def _local_account_identity(name: str) -> dict:
+def _home_identity(path: str) -> list:
+    """Home directory lifecycle evidence: device, inode, owner and inode generation.
+
+    The inode generation (FS_IOC_GETVERSION) changes when a freed inode number is reused,
+    so deleting an account with its home and recreating it cannot look identical even if
+    the allocator hands back the same inode number. Filesystems without the ioctl record
+    None, which still binds device, inode and owner.
+    """
+    info = os.stat(path)
+    generation = None
+    try:
+        import fcntl
+        request = 0x80007601 | (struct.calcsize("l") << 16)
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            generation = struct.unpack("l", fcntl.ioctl(fd, request, bytes(struct.calcsize("l"))))[0]
+        finally:
+            os.close(fd)
+    except (ImportError, OSError, struct.error):
+        generation = None
+    return [info.st_dev, info.st_ino, info.st_uid, generation]
+
+
+def _account_evidence(name: str, passwd_text: str, group_text: str, nss_text: str,
+                      home_identity: list) -> str:
+    """Digest only the local records that define one approved account.
+
+    Creating or deleting an unrelated local account rewrites /etc/passwd and /etc/group
+    but changes none of the inputs below, so it must not revoke this approval. Any change
+    to this account's own passwd record, its primary or supplementary group membership,
+    the NSS provider order for passwd/group/initgroups, or the identity of its home
+    directory changes the digest. Deleting and recreating the account is denied while it is
+    absent and, once recreated, whenever the recreated record or home directory differs.
+    The password field and GECOS are never read into the evidence.
+    """
+    own = []
+    for line in passwd_text.splitlines():
+        fields = line.split(":")
+        if fields and fields[0] == name:
+            if len(fields) != 7:
+                raise FullControlDenied("Execution account provider is not qualified")
+            own.append([fields[0], fields[2], fields[3], fields[5], fields[6]])
+    if len(own) != 1:
+        raise FullControlDenied("Execution account provider is not qualified")
+    gid = own[0][2]
+    groups = []
+    for line in group_text.splitlines():
+        fields = line.split(":")
+        if len(fields) != 4:
+            continue
+        members = [member for member in fields[3].split(",") if member]
+        if fields[2] == gid or name in members:
+            groups.append([fields[0], fields[2]])
+    nss = []
+    for line in nss_text.splitlines():
+        line = line.split("#", 1)[0].strip()
+        key, sep, value = line.partition(":")
+        if sep and key.strip() in ("passwd", "group", "initgroups"):
+            nss.append([key.strip(), " ".join(value.split())])
+    return identity_digest({"version": 2, "passwd": own[0], "groups": sorted(groups),
+                            "nss": sorted(nss), "home": home_identity})
+
+
+def _local_account_identity(name: str, *, legacy_source: bool = False) -> dict:
     """Resolve actual local POSIX identity under one observed account-source snapshot."""
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}[$]?", name):
         raise FullControlDenied("Invalid execution account name")
@@ -145,7 +217,9 @@ def _local_account_identity(name: str) -> dict:
         # Restrict this implementation to the local passwd record, never read
         # the password field into the persisted identity or disclose it.
         with open('/etc/passwd', encoding='utf-8') as source:
-            records = [line.rstrip('\n').split(':') for line in source if line.split(':', 1)[0] == name]
+            passwd_text = source.read()
+        records = [line.rstrip('\n').split(':') for line in passwd_text.splitlines()
+                   if line.split(':', 1)[0] == name]
         if len(records) != 1 or len(records[0]) != 7:
             raise FullControlDenied("Execution account provider is not qualified")
         local = records[0]
@@ -154,6 +228,12 @@ def _local_account_identity(name: str) -> dict:
             raise FullControlDenied("Local execution account identity is ambiguous")
         if not Path(entry.pw_dir).is_absolute() or not Path(entry.pw_dir).is_dir():
             raise FullControlDenied("Execution account home is unavailable")
+        with open('/etc/group', encoding='utf-8') as source:
+            group_text = source.read()
+        with open('/etc/nsswitch.conf', encoding='utf-8') as source:
+            nss_text = source.read()
+        evidence = _account_evidence(name, passwd_text, group_text, nss_text,
+                                     _home_identity(entry.pw_dir))
     except (KeyError, OSError, ValueError, UnicodeError) as exc:
         raise FullControlDenied("Local execution account identity unavailable") from exc
     after = _local_account_source()
@@ -161,7 +241,7 @@ def _local_account_identity(name: str) -> dict:
         raise FullControlDenied("Local execution account source changed during resolution")
     return {"name": name, "uid": entry.pw_uid, "gid": entry.pw_gid,
             "home": entry.pw_dir, "groups": groups, "shell": entry.pw_shell,
-            "source": identity_digest(after)}
+            "source": identity_digest(after) if legacy_source else evidence}
 
 
 def approve_execution_profile(default: str, accounts: dict) -> dict:
