@@ -1890,8 +1890,9 @@ frp_release_server_lock() {
 
 frp_server_lock_return_trap() {
   # bash RETURN traps fire for every nested function; only unlock when
-  # frp_server_main itself is returning.
-  if [[ "${FUNCNAME[0]:-}" == "frp_server_main" ]]; then
+  # frp_server_main itself is returning. This handler runs as its own function,
+  # so FUNCNAME[0] is the handler and FUNCNAME[1] is the function returning.
+  if [[ "${FUNCNAME[1]:-}" == "frp_server_main" ]]; then
     frp_release_server_lock
   fi
 }

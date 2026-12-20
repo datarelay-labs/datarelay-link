@@ -456,6 +456,17 @@ if grep -q 'restart drlink-server' "$SRV/var/lib/drlink/install-actions.log"; th
   restart_n="$(grep -c 'restart drlink-server' "$SRV/var/lib/drlink/install-actions.log" || true)"
   [[ "$restart_n" -le 2 ]] || fail "too many frps restarts: $restart_n"
 fi
+# frp_server_main must hand its TLS maintenance lock back when it returns. A
+# lock fd left open by this call would block every later server operation that
+# runs in the same shell (here: the interrupted-install retry further down).
+python3 - "$SRV/var/lib/drlink/mcp-tls-issuance.lock" <<'PY' || fail "TLS maintenance lock still held after frp_server_main returned"
+import fcntl, sys
+with open(sys.argv[1], "a") as handle:
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        raise SystemExit(1)
+PY
 pass "SERVER_REINSTALL_IDEMPOTENT"
 pass "SERVER_CA_PRESERVED"
 pass "SERVER_TOKEN_PRESERVED"
