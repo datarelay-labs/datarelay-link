@@ -12,6 +12,11 @@ unset FRP_TEST_UNAME_S FRP_TEST_UNAME_M FRP_TEST_MACOS_PRODUCT_VERSION \
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1" >&2; exit 1; }
 
+# The healthy-Server fixtures are checked by the real Server execution
+# configuration reader, which requires every parent directory to be root-owned.
+# Fail clearly instead of surfacing a misleading "healthy server" diagnostic.
+[[ "$(id -u)" == 0 ]] || fail "requires root (run via sudo): Server execution config authority is root-owned"
+
 chmod +x "$ROOT/tools/frpctl" "$ROOT/tools/drlink"
 CTL="$ROOT/tools/drlink"
 # shellcheck disable=SC1091

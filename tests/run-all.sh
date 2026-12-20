@@ -298,7 +298,15 @@ python3 tests/test-v24-cli-slice-a.py
 python3 tests/test-zero-touch-windows-pin.py
 python3 tests/test-fresh-client-trust-bootstrap.py
 ./tests/test-product-upgrade-policy.sh
-./tests/test-frpctl-doctor.sh
+# The doctor fixtures exercise the real root-owned Server execution
+# configuration authority (every parent directory must be uid 0), so this test
+# needs real root, like the entry approval test above. Product privilege checks
+# are not mocked for unprivileged runners.
+if [[ "$(id -u)" == 0 ]]; then
+  PYTHONDONTWRITEBYTECODE=1 ./tests/test-frpctl-doctor.sh
+else
+  sudo -n env PYTHONDONTWRITEBYTECODE=1 ./tests/test-frpctl-doctor.sh
+fi
 ./tests/test-port-architecture.sh
 python3 tests/test-port-transition-update-floor.py
 python3 tests/test-client-rollback-port-floor.py
