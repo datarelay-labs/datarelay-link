@@ -47,6 +47,9 @@ FRP_ALLOCATOR_RUNTIME_HELPERS=(
   frp_server_config.py
   frp_version_identity.py
   frp_hostname.py
+  frp_egress_runtime.py
+  frp_policy_fingerprint.py
+  frp_state_paths.py
 )
 # Long-running Access plugin import closure (server/frp-access-plugin.py loads
 # its helpers by path, and they import each other, including lazily). The
@@ -89,6 +92,10 @@ FRP_ACCESS_RUNTIME_HELPERS=(
   drlink_agent_proxy.py
   drlink_install_grant.py
   drlink_install_transport.py
+  frp_egress_runtime.py
+  frp_pki.py
+  frp_policy_fingerprint.py
+  frp_state_paths.py
 )
 # Long-running Egress gateway and TCP egress import closure (shared: both
 # processes load frp_egress_control/frp_egress_runtime and the policy modules).
@@ -141,6 +148,8 @@ FRP_EGRESS_RUNTIME_HELPERS=(
   native/aarch64-unknown-linux-gnu/drlink-egress-worker
   native/aarch64-unknown-linux-gnu/libdrlink_egress.so
   native/aarch64-unknown-linux-gnu/runtime-build.json
+  frp_pki.py
+  frp_state_paths.py
 )
 # Policy modules imported by the access plugin and both egress gateways. These
 # services keep the code they loaded at start, so a change to any file listed
@@ -208,6 +217,10 @@ FRP_MCP_BRIDGE_RUNTIME_HELPERS=(
   native/aarch64-unknown-linux-gnu/libdrlink_mcp_runtime.so
   native/aarch64-unknown-linux-gnu/mcp-server-build.json
   native/aarch64-unknown-linux-gnu/runtime-build.json
+  frp_egress_runtime.py
+  frp_pki.py
+  frp_policy_fingerprint.py
+  frp_state_paths.py
 )
 _FRP_UPGRADE_MUTATION_STARTED=0
 _FRP_UPGRADE_ROLLBACK_DONE=0
