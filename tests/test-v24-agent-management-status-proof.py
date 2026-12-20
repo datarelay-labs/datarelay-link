@@ -15,6 +15,33 @@ import drlink_v24_cli as cli
 import drlink_mgmt_sync as mgmt
 
 
+class _Result:
+    """Cursor stand-in: iterable and fetchone(), like sqlite3.Cursor."""
+    def __init__(self, rows):
+        self._rows = list(rows)
+
+    def __iter__(self):
+        return iter(self._rows)
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+
+def _conn(*, rows=None, row=None):
+    """MagicMock connection answering the service query with the given rows and the
+    Agent object-catalog query (a separate table) with an empty result."""
+    conn = mock.MagicMock()
+    answer = list(rows) if rows is not None else ([row] if row is not None else [])
+
+    def execute(sql, *args, **kwargs):
+        if "agent_object_catalog" in sql:
+            return _Result([])
+        return _Result(answer)
+
+    conn.execute.side_effect = execute
+    return conn
+
+
 class CatalogProofTests(unittest.TestCase):
     def setUp(self):
         self.plane = SimpleNamespace(root="/")
@@ -58,8 +85,7 @@ class CatalogProofTests(unittest.TestCase):
 
     def test_auth_success_can_remain_healthy_and_reuses_one_read(self):
         services = [dict(self.healthy_row, name="ssh"), dict(self.healthy_row, name="web")]
-        self.plane.conn = mock.MagicMock()
-        self.plane.conn.execute.return_value = services
+        self.plane.conn = _conn(rows=services)
         with (
             mock.patch.object(cli, "_require_agent"),
             mock.patch.object(cli, "_agent_runtime_level", return_value="Healthy"),
@@ -75,8 +101,7 @@ class CatalogProofTests(unittest.TestCase):
 
     def test_S008_list_checks_each_proxy_without_hiding_healthy_sibling(self):
         services = [dict(self.healthy_row, name="ssh"), dict(self.healthy_row, name="web")]
-        self.plane.conn = mock.MagicMock()
-        self.plane.conn.execute.return_value = services
+        self.plane.conn = _conn(rows=services)
         def verify(_plane, name, *, root):
             self.assertEqual(root, "/")
             return ("DEGRADED", "Runtime proxy absent") if name == "ssh" else ("HEALTHY", "")
@@ -109,8 +134,7 @@ class CatalogProofTests(unittest.TestCase):
             )
 
     def test_S008_single_service_does_not_claim_target_listener_verified(self):
-        self.plane.conn = mock.MagicMock()
-        self.plane.conn.execute.return_value.fetchone.return_value = self.healthy_row
+        self.plane.conn = _conn(row=self.healthy_row)
         with (
             mock.patch.object(cli, "_require_agent"),
             mock.patch.object(cli, "_agent_runtime_level", return_value="Healthy"),
@@ -128,8 +152,7 @@ class CatalogProofTests(unittest.TestCase):
 
     def test_catalog_denied_projects_all_healthy_rows_degraded_once(self):
         services = [dict(self.healthy_row, name="ssh"), dict(self.healthy_row, name="web")]
-        self.plane.conn = mock.MagicMock()
-        self.plane.conn.execute.return_value = services
+        self.plane.conn = _conn(rows=services)
         with (
             mock.patch.object(cli, "_require_agent"),
             mock.patch.object(cli, "_agent_runtime_level", return_value="Healthy"),
@@ -170,8 +193,7 @@ class CatalogProofTests(unittest.TestCase):
             read.assert_not_called()
 
     def test_single_service_guidance_is_actionable_without_exposing_auth_error(self):
-        self.plane.conn = mock.MagicMock()
-        self.plane.conn.execute.return_value.fetchone.return_value = self.healthy_row
+        self.plane.conn = _conn(row=self.healthy_row)
         with (
             mock.patch.object(cli, "_require_agent"),
             mock.patch.object(cli, "_agent_runtime_level", return_value="Healthy"),
