@@ -109,6 +109,8 @@ class CatalogProofTests(unittest.TestCase):
             mock.patch.object(cli, "_require_agent"),
             mock.patch.object(cli, "_agent_runtime_level", return_value="Healthy"),
             mock.patch.object(cli, "_agent_authenticated_management", return_value=True),
+            # offline fixture: never consult the real /var/lib/drlink/server-endpoint.json
+            mock.patch.object(mgmt, "use_live_mgmt_path", return_value=False),
             mock.patch("drlink_agent_lifecycle.load_lifecycle_intent", return_value="active"),
             mock.patch("drlink_v24_runtime.verified_remote_service_status", side_effect=verify) as proof,
             redirect_stdout(io.StringIO()) as output,
@@ -139,6 +141,8 @@ class CatalogProofTests(unittest.TestCase):
             mock.patch.object(cli, "_require_agent"),
             mock.patch.object(cli, "_agent_runtime_level", return_value="Healthy"),
             mock.patch.object(cli, "_agent_authenticated_management", return_value=True),
+            # offline fixture: never consult the real /var/lib/drlink/server-endpoint.json
+            mock.patch.object(mgmt, "use_live_mgmt_path", return_value=False),
             mock.patch("drlink_agent_lifecycle.load_lifecycle_intent", return_value="active"),
             mock.patch("drlink_v24_runtime.verified_remote_service_status",
                        return_value=("HEALTHY", "")),
