@@ -3170,10 +3170,15 @@ class TestInstalledRelayFrontendGeneration(unittest.TestCase):
             with mock.patch.object(mcp_tls.NativeSystemdFrontendIdentity,'CONFIG',path), \
                     mock.patch.object(mcp_tls,'_private_relay_frontend_journal_path',return_value=journal), \
                     mock.patch.object(mcp_tls,'_web_resource_record_path',return_value=resources), \
+                    mock.patch.object(mcp_tls,'_reconcile_ordinary_sni_prestart',
+                        return_value={'state':'NO_JOURNAL','activation':'NOT_ACTIVE'}) as ordinary, \
                     mock.patch.object(mcp_tls,'prepare_installed_reboot_web_frontend',
                         return_value={'state':'PREPARED_RETIREMENT'}) as prepare:
+                # No retained evidence: only the ordinary committed-SNI reconciliation runs
+                # (its own authority files are covered by its dedicated tests, not /etc here).
                 fe.main(['--recover-installed-web-before-start'])
                 prepare.assert_not_called()
+                ordinary.assert_called_once_with(Path('/'))
                 journal.write_bytes(b'fixture')
                 fe.main(['--recover-installed-web-before-start'])
                 prepare.assert_called_once_with()
@@ -3185,6 +3190,7 @@ class TestInstalledRelayFrontendGeneration(unittest.TestCase):
                 path.write_bytes(mcp_tls._PRIVATE_RELAY_FRONTEND_MARKER+b'a'*64+b'\n')
                 fe.main(['--recover-installed-web-before-start'])
                 self.assertEqual(prepare.call_count,3)
+                self.assertEqual(ordinary.call_count,1)    # retained evidence never takes the ordinary path
 
     def test_same_boot_bound_journal_can_prepare_clean_config_without_reaping(self):
         record,resources=self._reboot_web_record_fixture()
