@@ -1014,8 +1014,20 @@ seed_stale_oauth_runtime() {
   cat >"$conf" <<'EOF'
 events {}
 http {
+  # A previously generated product control server: the reviewed shape the
+  # frontend generator recognises (control WebSocket and install-relay
+  # locations under one server_name). An unrecognised inline server is
+  # refused instead of being discarded, so the stale fixture must be one the
+  # product itself generated, here without /oauth/continue.
   server {
     listen 443 ssl;
+    server_name relay.example.test;
+    location = /~!frp {
+      proxy_pass http://127.0.0.1:7000;
+    }
+    location = /bootstrap/install-relay {
+      proxy_pass http://127.0.0.1:6099;
+    }
     location = /oauth/authorize {
       proxy_pass http://127.0.0.1:6103;
     }
