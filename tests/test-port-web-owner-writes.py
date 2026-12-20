@@ -126,6 +126,21 @@ class OwnerWriteLayer(unittest.TestCase):
         self.assertEqual(self.conn.execute("SELECT status FROM remote_service_meta WHERE service_id='s'")
                          .fetchone()[0], "DEGRADED")
 
+    def test_every_status_an_earlier_version_stored_is_accepted_and_rolls_back(self):
+        # Rows written by public-preview-2.4.0 and later use only these three statuses
+        # (drlink_transitions registers every pairwise edge); none may be rejected by the guard.
+        statuses = ("HEALTHY", "DEGRADED", "DISABLED")
+        for frm in statuses:
+            for to in statuses:
+                sid = "s-%s-%s" % (frm, to)
+                self.conn.execute("INSERT INTO remote_service_meta(service_id,status,reason) VALUES(?,?,'')", (sid, frm))
+                self.begin()
+                self.assertEqual(cp.remote_service_meta_transition(
+                    self.conn, sid, status=to, pending_allocation=1, runtime_verified=0, reason="r"), 1, (frm, to))
+                self.conn.execute("ROLLBACK")
+                self.assertEqual(self.conn.execute("SELECT status,reason FROM remote_service_meta WHERE service_id=?",
+                                                   (sid,)).fetchone()[:], (frm, ""), "rollback must restore (%s,%s)" % (frm, to))
+
 
 if __name__ == "__main__":
     unittest.main()
