@@ -4945,6 +4945,16 @@ frpctl_dispatch_canonical() {
         [[ "${_frp_up_rc}" -eq 0 ]]
       fi
       ;;
+    update_rollback)
+      # Software rollback: the pre-check and the y/N approval live in the
+      # installed updater so the CLI cannot apply without showing them.
+      frpctl_require_server || return 1
+      if [[ "$(frpctl_json_get "$result" rollback_check)" == "1" ]]; then
+        frpctl_run frp-project-update --rollback --check
+      else
+        frpctl_run frp-project-update --rollback
+      fi
+      ;;
     update_frp)
       if ! frpctl_is_server && ! frpctl_is_client; then
         frpctl_require_install || return 1

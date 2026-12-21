@@ -1120,6 +1120,8 @@ def _update_help(role):
     ]
     if server:
         lines.append("  system update check-engine")
+        lines.append("  system update check-rollback")
+        lines.append("  system update rollback")
     lines.extend(
         [
             "",
@@ -1130,6 +1132,12 @@ def _update_help(role):
     if server:
         lines.append(
             "system update check-engine checks upstream Relay Engine releases (read-only)."
+        )
+        lines.append(
+            "system update check-rollback shows whether the previous release can be restored (read-only)."
+        )
+        lines.append(
+            "system update rollback returns to the release from before the last product update, after a pre-check and y/N."
         )
     lines.extend(
         [
@@ -1993,7 +2001,7 @@ def _machine_allowed_flags(tokens):
 
 def _option_rejection_message(tok, focus):
     parts = str(focus).split()
-    if parts[:2] == ['system', 'update'] and len(parts) >= 3 and parts[2] in ('product', 'engine', 'check-engine'):
+    if parts[:2] == ['system', 'update'] and len(parts) >= 3 and parts[2] in ('product', 'engine', 'check-engine', 'rollback', 'check-rollback'):
         # An unsupported option's value is not a positional update argument.
         # Teach the valid public command rather than forwarding a local source
         # path (or other option value) to the updater as an unexpected argument.
@@ -3642,6 +3650,19 @@ def _match_update(tokens, role, names=None):
             tip="drlink help update",
         )
     resource = tokens[1]
+    if resource in ("rollback", "check-rollback"):
+        # Software rollback is a Server command and takes no words or options:
+        # the previous release is fixed by the last successful product update.
+        if not server:
+            return {"status": "role", "need": "server", "command": "system update " + resource}
+        if len(tokens) > 2:
+            return incomplete("Unexpected arguments.", ["system update " + resource])
+        return {
+            "status": "ok",
+            "action": "update_rollback",
+            "passthrough": [],
+            "rollback_check": "1" if resource == "check-rollback" else "",
+        }
     if resource in ("product", "project", "frp", "engine") or resource.startswith("-"):
         if resource.startswith("-"):
             return public_option_rejection(tokens) or {

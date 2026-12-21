@@ -16,6 +16,7 @@ fi
 usage() {
   cat <<'EOF'
 Usage: frp-project-update [--check] [--source DIR] [--channel CHANNEL]
+       frp-project-update --rollback [--check]
 
 Safely refresh Data Relay Link server management software without changing the
 FRP binary or asking installation questions.
@@ -23,15 +24,23 @@ FRP binary or asking installation questions.
   --check, --dry-run  verify the candidate and report update availability only
   --source DIR        use a local source tree (tests/development)
   --channel CHANNEL   explicit release line: dev or stable
+  --rollback          return to the release before the last successful upgrade of
+                      this host (single use). It shows the pre-check first and
+                      changes nothing until you answer y; with --check it only
+                      shows the pre-check. It cannot be combined with --source
+                      or --channel.
   -h, --help          show this help
 EOF
 }
 
 CHECK_ONLY=0
+ROLLBACK=0
 SOURCE=""
+CHANNEL_GIVEN=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --check|--dry-run) CHECK_ONLY=1; shift ;;
+    --rollback) ROLLBACK=1; shift ;;
     --source)
       [[ $# -ge 2 ]] || { echo "ERROR: --source requires a directory" >&2; exit 2; }
       SOURCE="$2"
@@ -41,6 +50,7 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 ]] || { echo "ERROR: --channel requires dev or stable" >&2; exit 2; }
       FRP_RELEASE_CHANNEL="$2"
       export FRP_RELEASE_CHANNEL
+      CHANNEL_GIVEN=1
       shift 2
       ;;
     -h|--help) usage; exit 0 ;;
@@ -51,6 +61,40 @@ done
 if [[ ${EUID} -ne 0 && -z "${FRP_SERVER_TEST_ROOT:-}" ]]; then
   echo "ERROR: run with sudo" >&2
   exit 1
+fi
+
+if [[ "$ROLLBACK" == "1" && ( -n "$SOURCE" || "$CHANNEL_GIVEN" == "1" ) ]]; then
+  echo "ERROR: --rollback returns to the previous release of this host; it cannot be combined with --source or --channel." >&2
+  exit 2
+fi
+
+# Independent software rollback: the installed (current) release verifies and
+# applies the return to the snapshot of the last successful upgrade. Nothing is
+# downloaded and no upstream release identity is resolved.
+if [[ "$ROLLBACK" == "1" ]]; then
+  frp_txn_validate_role server || exit 1
+  # An unfinished transaction owns the installed files: a rollback on top of it
+  # could not tell which release is really installed.
+  for pending in "$(frp_txn_marker_path server)" "$(frp_txn_legacy_marker_path)"; do
+    if [[ -e "$pending" || -L "$pending" ]]; then
+      echo "ERROR: RECOVERY_REQUIRED: an unfinished server transaction exists; finish or recover it before a rollback. Nothing was changed." >&2
+      exit 1
+    fi
+  done
+  if [[ -f "${_SCRIPT_DIR}/../lib/frp_software_rollback.py" ]]; then
+    rollback_module="${_SCRIPT_DIR}/../lib/frp_software_rollback.py"
+  else
+    rollback_module=/usr/local/lib/drlink/frp_software_rollback.py
+  fi
+  if [[ ! -f "$rollback_module" ]]; then
+    echo "ERROR: this installation has no software rollback support; nothing was changed." >&2
+    exit 1
+  fi
+  rollback_args=()
+  if [[ "$CHECK_ONLY" == "1" ]]; then
+    rollback_args+=(--check)
+  fi
+  exec python3 "$rollback_module" "${rollback_args[@]+"${rollback_args[@]}"}"
 fi
 
 if ! frp_resolve_project_update_identity; then

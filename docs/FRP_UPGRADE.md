@@ -413,7 +413,7 @@ digest). That digest is not a substitute for SHA256SUMS verification.
   qualified package is available, the updater fails closed. The legacy direct
   GitHub download path is available only when an operator explicitly sets
   `FRP_UPDATE_ALLOW_GITHUB_FALLBACK=1` for that invocation.
-- Server project tools: use `drlink system update product` rollback / restore from backup (implementation: `frp-project-update`).
+- Server project tools: `drlink system update check-rollback` (read-only) and `drlink system update rollback` (implementation: `frp-project-update --rollback`) return to the release from before the last successful `drlink system update product` on the same host, using the snapshot that update took. The check refuses, before stopping any service, when the snapshot, host, security floor, configuration identity or approval generation cannot be confirmed. Runtime state, approvals and withdrawals are never restored. Installing an older build with `--source` is not a rollback.
 - Disaster recovery: `sudo drlink system restore <backup>` after validating it with `sudo drlink system backup validate <backup>`.
 
 ## Operator-managed HTTPS virtual hosts (single-443)

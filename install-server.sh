@@ -30,6 +30,7 @@ for f in \
   "$BASE_DIR/lib/frp_pki.py" \
   "$BASE_DIR/lib/frp_frontend.py" \
   "$BASE_DIR/lib/frp_install_txn.py" \
+  "$BASE_DIR/lib/frp_software_rollback.py" \
   "$BASE_DIR/lib/frp-server-upgrade.sh" \
   "$BASE_DIR/lib/frp_client_registry.py" \
   "$BASE_DIR/lib/frp_audit.py" \

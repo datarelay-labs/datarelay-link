@@ -1156,6 +1156,20 @@ INSTALLED_BUNDLE="$(sed -n 's/^BUNDLE_SHA256=//p' "$IDENT/etc/drlink/version" | 
 grep -q 'Agent Host re-enrollment: NOT REQUIRED' "$WORKDIR/local-id-apply.out" || fail "local-source identity re-enroll"
 pass "LOCAL_SOURCE_CHECK_APPLY_IDENTITY_PARITY"
 
+# A successful upgrade seals its snapshot as the rollback point of that upgrade.
+RB_SNAP="$(find "$IDENT/var/lib/drlink/backups" -mindepth 1 -maxdepth 1 -type d -name 'project-update-*' | sort | tail -1)"
+[[ -n "$RB_SNAP" && -f "$RB_SNAP/rollback-point.json" ]] || fail "successful upgrade recorded no rollback point"
+python3 - "$RB_SNAP/rollback-point.json" "$IDENT/etc/drlink/version" <<'PYRB' || fail "rollback point does not describe the upgrade"
+import json, sys
+point = json.load(open(sys.argv[1]))
+assert point["state"] == "available", point["state"]
+assert point["to"]["ref"] and point["to"]["ref"] != point["from"]["ref"], point
+installed = dict(l.split("=", 1) for l in open(sys.argv[2]).read().splitlines() if "=" in l)
+assert point["to"]["version"] == installed.get("PROJECT_VERSION", point["to"]["version"]), point
+PYRB
+[[ -f "$IDENT/usr/local/lib/drlink/frp_software_rollback.py" ]] || fail "rollback module was not installed"
+pass "UPGRADE_RECORDS_ROLLBACK_POINT"
+
 IDENT_VER="$(sha "$IDENT/etc/drlink/version")"
 IDENT_BACKUPS="$(find "$IDENT/var/lib/drlink/backups" -mindepth 1 -maxdepth 1 -type d | wc -l)"
 env -u FRP_BUNDLE_SHA256 FRP_SERVER_TEST_ROOT="$IDENT" FRP_RELEASE_CHANNEL="$TREE_CHANNEL" \

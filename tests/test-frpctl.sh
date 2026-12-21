@@ -252,6 +252,14 @@ export FRP_CTL_DRY_RUN=1
 grep -qx 'DISPATCH frp-project-update' "$WORKDIR/server-update-product.out"   || fail "server product update dispatch"
 "$CTL" system update engine >"$WORKDIR/server-update-engine.out"
 grep -qx 'DISPATCH frp-update' "$WORKDIR/server-update-engine.out"   || fail "server engine update dispatch"
+"$CTL" system update check-rollback >"$WORKDIR/server-update-check-rollback.out"
+grep -qx 'DISPATCH frp-project-update --rollback --check' "$WORKDIR/server-update-check-rollback.out"   || fail "server rollback pre-check dispatch"
+"$CTL" system update rollback >"$WORKDIR/server-update-rollback.out"
+grep -qx 'DISPATCH frp-project-update --rollback' "$WORKDIR/server-update-rollback.out"   || fail "server rollback dispatch"
+if "$CTL" system update rollback --yes >"$WORKDIR/server-update-rollback-opt.out" 2>&1; then
+  fail "rollback accepted an option"
+fi
+! grep -q 'DISPATCH' "$WORKDIR/server-update-rollback-opt.out" || fail "rollback option reached the updater"
 "$CTL" system backup /tmp/drlink-test-backup.tar.gz >"$WORKDIR/server-backup.out"
 grep -qx 'DISPATCH frp-backup /tmp/drlink-test-backup.tar.gz' "$WORKDIR/server-backup.out"   || fail "server backup dispatch"
 unset FRP_CTL_DRY_RUN

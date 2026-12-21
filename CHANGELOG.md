@@ -8,6 +8,15 @@ Released tags/artifacts are immutable. Historical source is never rewritten to m
 
 ### Implemented (feature branch)
 
+- Independent software rollback (Server): `system update check-rollback` (read-only pre-check)
+  and `system update rollback` (pre-check, explicit y/N, apply) return a host to the release from
+  before its last successful product update, using the snapshot that update recorded
+  (`lib/frp_software_rollback.py`, `frp-project-update --rollback`). Refuses without any change when
+  snapshot integrity, host or configuration identity cannot be confirmed; fails closed instead of
+  restoring if an execution approval model is present that the restore authority checks do not
+  cover (UEI_SECURITY_FLOOR); never restores approvals, withdrawals or runtime state; recovers the running release
+  when the return fails and reports that as FAIL. Arbitrary-SHA and archive recovery, `system restore`
+  semantics and snapshot retention are unchanged.
 - Isolated HTTPS E2E environment for the Rust Native MCP server
   (`tools/operator-native-mcp-e2e-isolated.py`): own unit, loopback port, control socket and
   state root; never the live Server DB, nginx, frps or the preview unit; auto-approval,
