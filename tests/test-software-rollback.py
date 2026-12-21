@@ -1,0 +1,392 @@
+#!/usr/bin/env python3
+"""Independent software rollback after a successful upgrade (operator CLI core).
+
+Covers: read-only pre-check, refusal before any change, cancel/EOF without
+change, recovery to the verified current version on failure, and that a
+withdrawn/changed execution approval is never revived by an older snapshot.
+Real systemd is never touched (FRP_SERVER_TEST_ROOT fixture root).
+"""
+import hashlib
+import io
+import json
+import os
+import shutil
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "lib"))
+os.environ["FRP_SERVER_TEST_ROOT"] = "/nonexistent-test-root"
+
+import frp_install_txn  # noqa: E402
+import frp_server_config  # noqa: E402
+import frp_software_rollback as rb  # noqa: E402
+
+MACHINE_ID = Path("/etc/machine-id").read_text().strip()
+# A tree without an execution-approval model has no approval generation or
+# withdrawal state to compare; the approval cases then do not apply (SKIP, not PASS).
+HAS_APPROVAL = hasattr(frp_server_config, "load_server_execution_record")
+needs_approval = unittest.skipUnless(
+    HAS_APPROVAL, "this tree has no execution approval model")
+GEN1 = "1" * 64
+GEN2 = "2" * 64
+OLD_HEAD = "a" * 40
+NEW_HEAD = "b" * 40
+SW_REL = "usr/local/lib/drlink/frp-common.sh"
+LIB = "usr/local/lib/drlink"
+UNIT = "etc/systemd/system/drlink-mcp-bridge.service"
+
+
+def _fake_read_config(root):
+    path = Path(root or "/") / "etc/drlink/config.json"
+    config = json.loads(path.read_text())
+    st = path.stat()
+    return path, config, (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def version_text(head, version):
+    return ("PROJECT_VERSION=%s\nFRP_VERSION=0.71.0\nRELEASE_CHANNEL=dev\n"
+            "SOURCE_REF=%s\nSOURCE_HEAD=%s\n" % (version, head, head))
+
+
+def write(path, text, mode=0o644):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    os.chmod(path, mode)
+
+
+def digest(root):
+    out = {}
+    for p in sorted(Path(root).rglob("*")):
+        if p.is_file():
+            out[str(p.relative_to(root))] = hashlib.sha256(p.read_bytes()).hexdigest()
+    return out
+
+
+class Fixture:
+    """A host whose current state is the result of a successful upgrade."""
+
+    def __init__(self, floor_in_snapshot=2, identity=GEN1):
+        self.tmp = Path(tempfile.mkdtemp(prefix="frp-sw-rollback."))
+        self.root = self.tmp / "root"
+        self.backups = self.root / "var/lib/drlink/backups"
+        self.backups.mkdir(parents=True)
+        self.identity = identity
+        self._payload(floor_in_snapshot)
+        write(self.root / "etc/drlink/version", version_text(OLD_HEAD, "2.4.0"))
+        self._config(identity)
+        write(self.root / SW_REL, "previous release\n")
+        # Protected state that no software rollback may touch.
+        db = self.root / "var/lib/drlink/drlink.db"
+        db.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(db)
+        conn.execute("CREATE TABLE system_meta (key TEXT PRIMARY KEY, value TEXT)")
+        conn.commit()
+        conn.close()
+        write(self.root / "var/lib/drlink/access-control.json", '{"rules":["kept"]}\n', 0o600)
+        write(self.root / "var/lib/drlink/registry.json", '{"clients":{}}\n', 0o600)
+        self.snap = self.backups / "project-update-20261221T000000Z"
+        self.snap.mkdir()
+        frp_install_txn.snapshot(self.root, self.snap)
+        # The upgrade's own mutation: new software + new version.
+        self._payload(2)
+        write(self.root / SW_REL, "current release\n")
+        write(self.root / "etc/drlink/version", version_text(NEW_HEAD, "2.4.1"))
+
+    def _payload(self, floor):
+        for name in ("drlink_control_db.py", "drlink_mcp_control.py", "frp_frontend.py"):
+            if not (ROOT / "lib" / name).is_file():
+                continue
+            text = (ROOT / "lib" / name).read_text()
+            if name == "drlink_control_db.py":
+                text = text.replace("UEI_SECURITY_FLOOR = 2", "UEI_SECURITY_FLOOR = %d" % floor, 1)
+            write(self.root / LIB / name, text)
+        write(self.root / UNIT, (ROOT / "server/drlink-mcp-bridge.service").read_text())
+
+    def _config(self, generation):
+        config = {"public_host": "h.example"}
+        if HAS_APPROVAL:
+            config["server_execution_identity"] = {
+                "machine_id": MACHINE_ID, "generation": generation, "profile": None}
+        write(self.root / "etc/drlink/config.json", json.dumps(config, sort_keys=True) + "\n")
+
+    def config_bytes(self):
+        return (self.root / "etc/drlink/config.json").read_bytes()
+
+    def record(self):
+        rb.record_point(self.root, self.snap)
+
+    def live_identity(self):
+        return json.loads((self.root / "etc/drlink/config.json").read_text())["server_execution_identity"]
+
+    def cleanup(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+class SoftwareRollbackTest(unittest.TestCase):
+    def setUp(self):
+        if HAS_APPROVAL:
+            patcher = mock.patch.object(frp_server_config, "_read_server_execution_config", _fake_read_config)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.fx = Fixture()
+        self.addCleanup(self.fx.cleanup)
+        self.fx.record()
+
+    def plan(self):
+        return rb.rollback_plan(self.fx.root, self.fx.backups)
+
+    # -- read-only pre-check ------------------------------------------------
+    def test_precheck_reports_shas_snapshot_services_and_scope_without_change(self):
+        before = digest(self.fx.root)
+        plan = self.plan()
+        self.assertEqual(plan["current_ref"], NEW_HEAD)
+        self.assertEqual(plan["return_ref"], OLD_HEAD)
+        self.assertTrue(plan["snapshot"].endswith("project-update-20261221T000000Z"))
+        self.assertIn("drlink-mcp-bridge.service", plan["services"])
+        self.assertIn("etc/drlink/config.json", plan["config_scope"])
+        self.assertIn("var/lib/drlink/drlink.db", plan["state_preserved"])
+        self.assertEqual(digest(self.fx.root), before)
+
+    # -- refusals: nothing may change --------------------------------------
+    def assert_refused_without_change(self, expect):
+        before = digest(self.fx.root)
+        with self.assertRaises(rb.RollbackRefused) as ctx:
+            self.plan()
+        self.assertIn(expect, str(ctx.exception))
+        result = rb.rollback_apply(self.fx.root, self.fx.backups, approved=True, skip_services=True)
+        self.assertEqual(result["status"], "REFUSED")
+        self.assertEqual(digest(self.fx.root), before)
+
+    def test_refuses_snapshot_without_rollback_point(self):
+        (self.fx.snap / "rollback-point.json").unlink()
+        self.assert_refused_without_change("rollback point")
+
+    def test_refuses_tampered_snapshot_file(self):
+        (self.fx.snap / "files" / SW_REL).write_text("tampered\n")
+        self.assert_refused_without_change("integrity")
+
+    def test_refuses_snapshot_from_another_host(self):
+        marker = self.fx.snap / "rollback-point.json"
+        data = json.loads(marker.read_text())
+        data["machine_id"] = "f" * 32
+        marker.write_text(json.dumps(data))
+        self.assert_refused_without_change("host")
+
+    def test_refuses_when_installed_release_is_not_the_upgrade_result(self):
+        write(self.fx.root / "etc/drlink/version", version_text("c" * 40, "2.4.2"))
+        self.assert_refused_without_change("installed release")
+
+    @needs_approval
+    def test_refuses_snapshot_below_uei_security_floor(self):
+        self.fx.cleanup()
+        self.fx = Fixture(floor_in_snapshot=1)
+        self.addCleanup(self.fx.cleanup)
+        self.fx.record()
+        self.assert_refused_without_change("UEI_SECURITY_FLOOR")
+
+    @needs_approval
+    def test_refuses_when_approval_generation_changed_since_upgrade(self):
+        self.fx._config(GEN2)  # operator withdrew / re-approved after the upgrade
+        self.assert_refused_without_change("approval generation")
+        self.assertEqual(self.fx.live_identity()["generation"], GEN2)
+
+    @needs_approval
+    def test_refuses_when_snapshot_config_is_a_different_approval_generation(self):
+        cfg = self.fx.snap / "files/etc/drlink/config.json"
+        data = json.loads(cfg.read_text())
+        data["server_execution_identity"]["generation"] = GEN2
+        cfg.write_text(json.dumps(data))
+        marker = self.fx.snap / "rollback-point.json"
+        # Re-seal so that only the approval comparison can refuse.
+        self.fx.record()
+        self.assert_refused_without_change("approval generation")
+        self.assertEqual(marker.exists(), True)
+
+    # -- trees without an execution approval model -------------------------------
+    @unittest.skipIf(HAS_APPROVAL, "approval model present: covered by the approval cases")
+    def test_point_and_plan_record_no_approval_without_a_model(self):
+        point = json.loads((self.fx.snap / "rollback-point.json").read_text())
+        self.assertIsNone(point["approval"])
+        self.assertIsNone(self.plan()["approval"])
+
+    @unittest.skipIf(HAS_APPROVAL, "approval model present: covered by the approval cases")
+    def test_refuses_fail_closed_once_an_approval_model_exists_but_authority_checks_do_not_cover_it(self):
+        # Simulates a tree that gains an execution approval model without
+        # extending install_txn.assert_restore_authority: rollback must refuse.
+        before = digest(self.fx.root)
+        with mock.patch.object(frp_server_config, "load_server_execution_record",
+                               lambda root: None, create=True):
+            with self.assertRaises(rb.RollbackRefused) as ctx:
+                self.plan()
+            self.assertIn("UEI_SECURITY_FLOOR", str(ctx.exception))
+            result = rb.rollback_apply(self.fx.root, self.fx.backups, approved=True, skip_services=True)
+            self.assertEqual(result["status"], "REFUSED")
+        self.assertEqual(digest(self.fx.root), before)
+
+    # -- apply ---------------------------------------------------------------
+    def test_apply_returns_to_previous_release_and_preserves_state_and_approval(self):
+        config_before = self.fx.config_bytes()
+        access_before = (self.fx.root / "var/lib/drlink/access-control.json").read_bytes()
+        result = rb.rollback_apply(self.fx.root, self.fx.backups, approved=True, skip_services=True)
+        self.assertEqual(result["status"], "ROLLED_BACK")
+        self.assertEqual((self.fx.root / SW_REL).read_text(), "previous release\n")
+        self.assertIn(OLD_HEAD, (self.fx.root / "etc/drlink/version").read_text())
+        self.assertEqual(self.fx.config_bytes(), config_before)
+        self.assertEqual((self.fx.root / "var/lib/drlink/access-control.json").read_bytes(), access_before)
+
+    def test_rollback_point_is_single_use(self):
+        rb.rollback_apply(self.fx.root, self.fx.backups, approved=True, skip_services=True)
+        with self.assertRaises(rb.RollbackRefused):
+            self.plan()
+
+    def test_check_mode_does_not_apply_even_when_not_approved(self):
+        before = digest(self.fx.root)
+        result = rb.rollback_apply(self.fx.root, self.fx.backups, approved=False, skip_services=True)
+        self.assertEqual(result["status"], "CHECK")
+        self.assertEqual(digest(self.fx.root), before)
+
+    @needs_approval
+    def test_already_withdrawn_approval_stays_withdrawn_after_rollback(self):
+        self.assertIsNone(self.fx.live_identity()["profile"])
+        rb.rollback_apply(self.fx.root, self.fx.backups, approved=True, skip_services=True)
+        self.assertIsNone(self.fx.live_identity()["profile"])
+        self.assertEqual(self.fx.live_identity()["generation"], GEN1)
+
+    # -- failure and recovery -------------------------------------------------
+    def test_apply_failure_recovers_to_verified_current_release(self):
+        with mock.patch.dict(os.environ, {"FRP_SOFTWARE_ROLLBACK_HOOK_FAIL": "apply"}):
+            result = rb.rollback_apply(self.fx.root, self.fx.backups, approved=True, skip_services=True)
+        self.assertEqual(result["status"], "RECOVERED")
+        self.assertNotEqual(result["status"], "ROLLED_BACK")
+        self.assertEqual((self.fx.root / SW_REL).read_text(), "current release\n")
+        self.assertIn(NEW_HEAD, (self.fx.root / "etc/drlink/version").read_text())
+        if HAS_APPROVAL:
+            self.assertEqual(self.fx.live_identity()["generation"], GEN1)
+
+    def test_recovery_failure_reports_actual_state_and_never_success(self):
+        with mock.patch.dict(os.environ, {"FRP_SOFTWARE_ROLLBACK_HOOK_FAIL": "apply,recovery"}):
+            result = rb.rollback_apply(self.fx.root, self.fx.backups, approved=True, skip_services=True)
+        self.assertEqual(result["status"], "RECOVERY_FAILED")
+        self.assertIn("next_action", result)
+        self.assertTrue(result["next_action"])
+
+    # -- operator command ----------------------------------------------------
+    def run_cli(self, argv, stdin_text=""):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, "stdin", io.StringIO(stdin_text)), \
+                mock.patch.object(sys, "stdout", out), mock.patch.object(sys, "stderr", err):
+            code = rb.main(["--root", str(self.fx.root), "--backups", str(self.fx.backups),
+                            ] + argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_cli_check_prints_plan_and_changes_nothing(self):
+        before = digest(self.fx.root)
+        code, out, _ = self.run_cli(["--check"])
+        self.assertEqual(code, 0)
+        self.assertIn(OLD_HEAD, out)
+        self.assertIn(NEW_HEAD, out)
+        self.assertEqual(digest(self.fx.root), before)
+
+    def test_cli_eof_cancels_without_change(self):
+        before = digest(self.fx.root)
+        code, out, err = self.run_cli([], stdin_text="")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(digest(self.fx.root), before)
+        self.assertNotIn("ROLLBACK=PASS", out)
+
+    def test_cli_answer_no_cancels_without_change(self):
+        before = digest(self.fx.root)
+        code, _, _ = self.run_cli([], stdin_text="n\n")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(digest(self.fx.root), before)
+
+    def test_cli_answer_yes_applies(self):
+        code, out, _ = self.run_cli([], stdin_text="y\n")
+        self.assertEqual(code, 0)
+        self.assertIn("SOFTWARE_ROLLBACK=PASS", out)
+        self.assertEqual((self.fx.root / SW_REL).read_text(), "previous release\n")
+
+    def test_cli_refusal_exits_nonzero_before_prompting(self):
+        (self.fx.snap / "rollback-point.json").unlink()
+        before = digest(self.fx.root)
+        code, out, err = self.run_cli(["--yes"])
+        self.assertEqual(code, 1)
+        self.assertEqual(digest(self.fx.root), before)
+        self.assertNotIn("SOFTWARE_ROLLBACK=PASS", out)
+
+    def test_cli_recovery_exit_codes_are_distinct_and_not_success(self):
+        with mock.patch.dict(os.environ, {"FRP_SOFTWARE_ROLLBACK_HOOK_FAIL": "apply"}):
+            code, out, _ = self.run_cli(["--yes"])
+        self.assertEqual(code, 3)
+        self.assertIn("SOFTWARE_ROLLBACK=FAIL", out)
+        self.assertIn("RECOVERED_TO_CURRENT=YES", out)
+
+    def test_cli_recovery_failure_exit_code(self):
+        with mock.patch.dict(os.environ, {"FRP_SOFTWARE_ROLLBACK_HOOK_FAIL": "apply,recovery"}):
+            code, out, _ = self.run_cli(["--yes"])
+        self.assertEqual(code, 4)
+        self.assertIn("RECOVERY_REQUIRED=YES", out)
+        self.assertNotIn("SOFTWARE_ROLLBACK=PASS", out)
+
+    def test_cli_unknown_option_changes_nothing(self):
+        before = digest(self.fx.root)
+        with self.assertRaises(SystemExit) as ctx:
+            self.run_cli(["--frobnicate"])
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertEqual(digest(self.fx.root), before)
+
+
+    def test_record_point_subcommand_seals_the_snapshot_for_rollback(self):
+        marker = self.fx.snap / "rollback-point.json"
+        marker.unlink()
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, "stdout", out), mock.patch.object(sys, "stderr", err):
+            code = rb.main(["record-point", "--root", str(self.fx.root),
+                            "--snapshot", str(self.fx.snap)])
+        self.assertEqual(code, 0, out.getvalue() + err.getvalue())
+        self.assertTrue(marker.is_file())
+        plan = rb.rollback_plan(self.fx.root, self.fx.backups)
+        self.assertEqual(plan["return_ref"], OLD_HEAD)
+        self.assertEqual(plan["current_ref"], NEW_HEAD)
+
+    def test_record_point_failure_exits_nonzero_without_marker(self):
+        marker = self.fx.snap / "rollback-point.json"
+        marker.unlink()
+        (self.fx.snap / "metadata.json").unlink()
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, "stdout", out), mock.patch.object(sys, "stderr", err):
+            code = rb.main(["record-point", "--root", str(self.fx.root),
+                            "--snapshot", str(self.fx.snap)])
+        self.assertNotEqual(code, 0)
+        self.assertFalse(marker.exists())
+
+
+    def test_apply_refused_while_another_lifecycle_operation_holds_the_host_lock(self):
+        import fcntl
+        lock = Path(tempfile.mkdtemp(prefix="rb-lock-")) / "host-role.lock"
+        lock.write_text("")
+        before = digest(self.fx.root)
+        with open(lock, "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with mock.patch.dict(os.environ, {"DRLINK_HOST_ROLE_LOCK_FILE": str(lock)}):
+                result = rb.rollback_apply(self.fx.root, self.fx.backups, approved=True)
+        self.assertEqual(result["status"], "REFUSED")
+        self.assertIn("already running", result["reason"])
+        self.assertEqual(digest(self.fx.root), before)
+        self.assertEqual(json.loads((self.fx.snap / "rollback-point.json").read_text())["state"],
+                         "available")
+
+    def test_apply_proceeds_when_the_host_lock_is_free(self):
+        lock = Path(tempfile.mkdtemp(prefix="rb-lock-")) / "host-role.lock"
+        with mock.patch.dict(os.environ, {"DRLINK_HOST_ROLE_LOCK_FILE": str(lock)}):
+            result = rb.rollback_apply(self.fx.root, self.fx.backups, approved=True)
+        self.assertEqual(result["status"], "ROLLED_BACK")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
