@@ -8537,6 +8537,12 @@ class ControlPlane:
         summary = str(operand or "")
         if len(summary) > 200:
             summary = summary[:197] + "..."
+        # A fresh install has no config_revisions row yet (OAuth identity creation/approval and
+        # `set mcp-server ...` do not write one) and current_revision() is 0 there.  audit_events.revision
+        # REFERENCES config_revisions(revision), so revision 0 would violate the foreign key and the first
+        # MCP tools/call would fail with "internal error".  "No revision yet" is stored as NULL, exactly as
+        # _audit(revision=None) already does; once a revision exists the rows keep referencing it.
+        revision = self.current_revision() or None
         values = (
             utc_now_iso(),
             p["id"] if p else None,
@@ -8547,7 +8553,7 @@ class ControlPlane:
             rule or "",
             result,
             duration_ms,
-            self.current_revision(),
+            revision,
             summary,
         )
         # Commit both audit ledgers together; no second fsync or partial intent.
@@ -8574,7 +8580,7 @@ class ControlPlane:
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     utc_now_iso(),
-                    self.current_revision(),
+                    revision,
                     principal,
                     "ai %s" % capability,
                     "ai-principal",
