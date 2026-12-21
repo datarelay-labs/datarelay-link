@@ -3779,7 +3779,7 @@ PY
 
 frpctl_confirm_restore() {
   local archive="$1" withdraw="${2:-0}"
-  local ans=""
+  local ans="" read_rc=0
   if [[ ! -t 0 ]]; then
     echo "ERROR: restore requires interactive TTY confirmation." >&2
     echo "Run interactively and answer y." >&2
@@ -3796,7 +3796,17 @@ frpctl_confirm_restore() {
   fi
   # Test-input spools and internal passthrough flags cannot supply operator
   # consent for the public interactive-only restore workflow.
-  ans="$(FRP_CTL_TEST_INPUT= frpctl_read_step "Continue with restore? [y/N]: " "N")" || { frpctl_read_abort $?; return $?; }
+  # frpctl_read_abort reports a user cancel as status 0 so wizards can `return $?`.
+  # Here status 0 means "approved", so never return the abort helper's status:
+  # cancel (read status 3) -> 3, end of input / read error -> 1. Only y/yes returns 0.
+  ans="$(FRP_CTL_TEST_INPUT= frpctl_read_step "Continue with restore? [y/N]: " "N")" || {
+    read_rc=$?
+    frpctl_read_abort "$read_rc" || true
+    if [[ "$read_rc" -eq 3 ]]; then
+      return 3
+    fi
+    return 1
+  }
   case "$(printf '%s' "$ans" | tr '[:upper:]' '[:lower:]')" in
     y|yes) return 0 ;;
     *)
