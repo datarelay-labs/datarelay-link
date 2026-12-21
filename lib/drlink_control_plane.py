@@ -116,6 +116,135 @@ class OAuthPendingCapacityError(ControlPlaneError):
         )
 
 
+class OAuthRequestError(ControlPlaneError):
+    """A pending OAuth request lookup or decision failed for a reason the backend can name.
+
+    ``reason`` is one of: not_found, completed, denied, expired, already_approved, not_pending, wrong_identity.
+    ``not_found`` is deliberately not refined: expired and completed rows are deleted, so a missing ID cannot be
+    told apart from a mistyped ID or an ID issued by another server.  The message text is unchanged for callers
+    that match on it; ``bound_identity`` is only set for ``wrong_identity``.
+    """
+
+    def __init__(self, message: str, reason: str, *, bound_identity: Optional[str] = None):
+        super().__init__(message)
+        self.reason = reason
+        self.bound_identity = bound_identity
+
+
+_OAUTH_FAILURE_PARTICIPLE = {"approve": "approved", "deny": "denied"}
+
+
+def _oauth_printable(value) -> str:
+    """Operator-supplied IDs and names are echoed back; never let them carry control characters."""
+    return "".join(ch if ch.isprintable() else "?" for ch in str(value))[:200]
+
+
+def oauth_request_failure_guidance(
+    reason: str, pending_id: str, identity: str, *, action: str = "approve",
+    bound_identity: Optional[str] = None,
+) -> str:
+    """Operator-facing text for a failed ``set ai-identity <NAME> approve|deny <PENDING-ID>``.
+
+    Only causes the backend can tell apart are named.  A missing request is reported as "not found" with the
+    checks that apply whatever the cause was.  Only commands that exist are suggested.
+    """
+    rid = _oauth_printable(pending_id)
+    name = _oauth_printable(identity)
+    done = _OAUTH_FAILURE_PARTICIPLE.get(action, "approved")
+    again = "set ai-identity %s %s <NEW-PENDING-ID>" % (name, action)
+    restart = "Start the connection again from the AI client and use the new request ID."
+    if reason == "not_found":
+        head = [
+            "No OAuth request with ID %s was found on this server." % rid,
+            "The ID alone does not show why: it may have been mistyped, issued by a different server, or "
+            "removed after it expired or completed.",
+        ]
+        steps = [
+            "1. Copy the Pending request ID again from the OAuth page in the browser.",
+            "2. Run this command on the server that serves the MCP endpoint (check with: system diagnostics mcp).",
+            "3. If the browser request no longer exists, start the connection again from the AI client and use "
+            "the new ID:",
+            "     %s" % again,
+        ]
+    elif reason == "expired":
+        head = ["OAuth request %s has expired." % rid, "Expired requests cannot be %s." % done]
+        steps = [
+            "Start the connection again from the AI client, then run this before the new request expires:",
+            "  %s" % again,
+        ]
+    elif reason == "completed":
+        head = [
+            "OAuth request %s was already completed through the browser." % rid,
+            "It cannot be %s again." % done,
+        ]
+        steps = [
+            "Check the result with:",
+            "  show ai-identity %s" % name,
+            "If the client still cannot connect, " + restart[0].lower() + restart[1:],
+        ]
+    elif reason == "denied":
+        head = ["OAuth request %s was denied." % rid, "A denied request cannot be approved."]
+        steps = [
+            "If the connection should be allowed, start it again from the AI client and approve the new ID:",
+            "  set ai-identity %s approve <NEW-PENDING-ID>" % name,
+        ]
+    elif reason == "already_approved" and action == "approve":
+        head = ["OAuth request %s was already approved." % rid]
+        steps = [
+            "Return to the waiting browser and select Retry.",
+            "Check the result with:",
+            "  show ai-identity %s" % name,
+        ]
+    elif reason == "already_approved":
+        head = ["OAuth request %s was already approved." % rid, "An approved request cannot be denied."]
+        steps = ["Check the AI Identity state with:", "  show ai-identity %s" % name]
+    elif reason == "wrong_identity":
+        if bound_identity:
+            bound = _oauth_printable(bound_identity)
+            head = [
+                "OAuth request %s is bound to AI Identity '%s', not '%s'." % (rid, bound, name),
+                "Nothing was changed for either identity.",
+            ]
+            steps = [
+                "If '%s' is the intended identity, run:" % bound,
+                "  set ai-identity %s %s %s" % (bound, action, rid),
+                "Otherwise " + restart[0].lower() + restart[1:],
+            ]
+        else:
+            head = ["OAuth request %s is bound to a different AI Identity." % rid]
+            steps = [restart]
+    elif reason == "wrong_endpoint":
+        head = ["OAuth request %s belongs to a different MCP endpoint than this server's." % rid]
+        steps = [
+            "Check this server's endpoint with: system diagnostics mcp",
+            "Start the connection again from the AI client against that endpoint.",
+        ]
+    elif reason == "legacy":
+        head = [
+            "OAuth request %s was bound to an AI Identity before approval and cannot be approved safely." % rid
+        ]
+        steps = ["Start a new OAuth request from the AI client and approve it for the intended AI Identity:",
+                 "  %s" % again]
+    else:  # not_pending and anything else the backend names
+        head = ["OAuth request %s is not in a state that can be %s." % (rid, done)]
+        steps = [restart]
+    return "ERROR:\n%s\n\nNext:\n%s\n\nNo changes were applied." % (
+        "\n".join(head), "\n".join("  " + s if not s.startswith("  ") else s for s in steps))
+
+
+def oauth_request_failure_error(
+    reason: str, pending_id: str, identity: str, *, action: str = "approve",
+    bound_identity: Optional[str] = None,
+) -> ControlPlaneError:
+    """ControlPlaneError carrying the guidance; ``failure_reported`` tells the interactive CLI not to add a
+    second generic failure block (the return code stays 1)."""
+    err = ControlPlaneError(
+        oauth_request_failure_guidance(reason, pending_id, identity, action=action, bound_identity=bound_identity)
+    )
+    err.failure_reported = True
+    return err
+
+
 NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9._-]{0,63}$")
 TAG_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 BACKUP_FORMAT = "drlink-control-backup"
@@ -5923,20 +6052,22 @@ class ControlPlane:
     ) -> dict:
         row = self.conn.execute("SELECT * FROM ai_oauth_pending WHERE id = ?", (pending_id,)).fetchone()
         if row is None:
-            raise ControlPlaneError("OAuth request not found")
+            raise OAuthRequestError("OAuth request not found", "not_found")
         if principal_name:
             bound = self.conn.execute("SELECT name FROM ai_principals WHERE id=?", (row["principal_id"],)).fetchone()
             if bound is None or (bound["name"] != OAUTH_UNBOUND_PRINCIPAL
                                  and bound["name"].lower() != principal_name.lower()):
-                raise ControlPlaneError("pending OAuth request is bound to a different AI Identity")
+                raise OAuthRequestError(
+                    "pending OAuth request is bound to a different AI Identity", "wrong_identity",
+                    bound_identity=(bound["name"] if bound is not None else None))
         status = str(row["status"] or "pending")
         if str(row["consumed_at"] or "").strip():
-            raise ControlPlaneError("OAuth request already completed")
+            raise OAuthRequestError("OAuth request already completed", "completed")
         if status == "denied":
-            raise ControlPlaneError("OAuth request was denied")
+            raise OAuthRequestError("OAuth request was denied", "denied")
         if self._oauth_pending_expired(row):
             self._expire_oauth_pending_row(row)
-            raise ControlPlaneError("OAuth request expired")
+            raise OAuthRequestError("OAuth request expired", "expired")
         if status == "approved":
             # Idempotent confirmation while browser has not continued yet.
             # Do not re-emit the authorization code; browser /oauth/continue delivers it once.
@@ -5951,7 +6082,7 @@ class ControlPlane:
                 out["code"] = row["code_plain"]
             return out
         if status != "pending":
-            raise ControlPlaneError("OAuth request is not pending")
+            raise OAuthRequestError("OAuth request is not pending", "not_pending")
         principal = self.conn.execute(
             "SELECT * FROM ai_principals WHERE id = ?", (row["principal_id"],)
         ).fetchone()
@@ -6022,7 +6153,9 @@ class ControlPlane:
             if str(principal["credential_status"] or "").lower() not in ("pending", "verified", "active"):
                 raise self._oauth_approval_lifecycle_error(principal["name"])
             if principal_name and str(principal["name"]).lower() != str(principal_name).lower():
-                raise ControlPlaneError("pending OAuth request is bound to a different AI Identity")
+                raise OAuthRequestError(
+                    "pending OAuth request is bound to a different AI Identity", "wrong_identity",
+                    bound_identity=principal["name"])
             principal_id = principal["id"]
         code = "drc_" + secrets.token_urlsafe(24)
         digest = hashlib.sha256(code.encode("utf-8")).hexdigest()
@@ -6097,14 +6230,16 @@ class ControlPlane:
     def deny_oauth_pending(self, pending_id: str, *, principal_name: Optional[str] = None) -> dict:
         row = self.conn.execute("SELECT * FROM ai_oauth_pending WHERE id = ?", (pending_id,)).fetchone()
         if row is None:
-            raise ControlPlaneError("OAuth request not found")
+            raise OAuthRequestError("OAuth request not found", "not_found")
         if principal_name:
             bound = self.conn.execute("SELECT name FROM ai_principals WHERE id=?", (row["principal_id"],)).fetchone()
             if bound is None or (bound["name"] != OAUTH_UNBOUND_PRINCIPAL
                                  and bound["name"].lower() != principal_name.lower()):
-                raise ControlPlaneError("pending OAuth request is bound to a different AI Identity")
+                raise OAuthRequestError(
+                    "pending OAuth request is bound to a different AI Identity", "wrong_identity",
+                    bound_identity=(bound["name"] if bound is not None else None))
         if str(row["consumed_at"] or "").strip():
-            raise ControlPlaneError("OAuth request already completed")
+            raise OAuthRequestError("OAuth request already completed", "completed")
         status = str(row["status"] or "pending")
         if status == "denied":
             return {
@@ -6114,10 +6249,10 @@ class ControlPlane:
                 "completion_token": row["completion_token"],
             }
         if status == "approved":
-            raise ControlPlaneError("OAuth request already approved")
+            raise OAuthRequestError("OAuth request already approved", "already_approved")
         if self._oauth_pending_expired(row):
             self._expire_oauth_pending_row(row)
-            raise ControlPlaneError("OAuth request expired")
+            raise OAuthRequestError("OAuth request expired", "expired")
         now = utc_now_iso()
         with self.batch():
             _transitions.transition(
@@ -6150,7 +6285,7 @@ class ControlPlane:
         # Expiry bounds the whole transaction, including post-approval continuation.
         if self._oauth_pending_expired(row):
             self._expire_oauth_pending_row(row)
-            raise ControlPlaneError("OAuth request expired")
+            raise OAuthRequestError("OAuth request expired", "expired")
         status = str(row["status"] or "pending")
         if status == "pending":
             # The waiting page must distinguish an unbound DCR/CIMD request

@@ -16,6 +16,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 
 try:
     import readline
@@ -361,6 +362,39 @@ def _refresh_editor_inventory(editor, frpctl_bin):
     return True
 
 
+def _new_failure_note() -> str:
+    """Side channel the backend writes to when its failure already carries its own guidance."""
+    try:
+        handle, path = tempfile.mkstemp(prefix="drlink-repl-failure-")
+        os.close(handle)
+        return path
+    except OSError:
+        return ""
+
+
+def _failure_note_reported(path: str) -> bool:
+    try:
+        return bool(path) and os.path.getsize(path) > 0
+    except OSError:
+        return False
+
+
+def _drop_failure_note(path: str) -> None:
+    if not path:
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _needs_generic_failure_line(returncode, tokens, reported: bool = False) -> bool:
+    """The generic block is for failures that explained nothing; reported failures already did."""
+    if reported:
+        return False
+    return returncode not in (0, 130) and tokens[0] not in ("?", "help")
+
+
 def _run_backend(argv, env):
     # Isolate the command tree so Ctrl+C can cancel every descendant without
     # signalling the interactive CLI or other operator sessions.
@@ -460,6 +494,9 @@ def run_repl(frpctl_bin, payload):
         env["FRP_CTL_REPL"] = "1"
         env.pop("FRP_CTL_SOURCED", None)
         env.pop("FRP_CTL_TEST_INPUT", None)
+        note = _new_failure_note()
+        if note:
+            env["FRP_CTL_REPL_FAILURE_NOTE"] = note
         try:
             proc = _run_backend([frpctl_bin] + tokens, env=env)
         except OSError as exc:
@@ -467,6 +504,9 @@ def run_repl(frpctl_bin, payload):
                 "ERROR: could not run the Data Relay Link CLI backend: %s\n" % exc
             )
             continue
+        finally:
+            reported = _failure_note_reported(note)
+            _drop_failure_note(note)
         if proc is None:
             continue
         # Successful uninstall of the active product role exits the REPL cleanly
@@ -479,7 +519,7 @@ def run_repl(frpctl_bin, payload):
                     "WARNING: completion inventory may be stale because it could "
                     "not be refreshed. Run: system diagnostics\n"
                 )
-        if proc.returncode not in (0, 130) and tokens[0] not in ("?", "help"):
+        if _needs_generic_failure_line(proc.returncode, tokens, reported):
             print()
             print("Command failed with exit code %s." % proc.returncode)
             print()

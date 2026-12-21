@@ -15,6 +15,7 @@ from drlink_control_plane import (
     ControlPlane,
     MCP_AUTH_MODEL,
 )
+from drlink_control_plane import OAuthRequestError, oauth_request_failure_error
 from drlink_configuration_bundle import (
     BundleError,
     read_bundle_from_path_or_stdin,
@@ -333,7 +334,23 @@ def dispatch(tokens, *, root=None, plane: Optional[ControlPlane] = None, client_
         return 0
     except (ControlPlaneError, ConcurrencyError, SchemaTooNewError, DatabaseCorruptError) as exc:
         sys.stderr.write("%s\n" % exc)
+        _note_reported_failure(exc)
         return 1
+
+
+def _note_reported_failure(exc) -> None:
+    """Tell the interactive CLI that this failure already printed its own next-step guidance.
+
+    The return code is unchanged; only the generic "Command failed with exit code N." block is skipped.
+    """
+    path = os.environ.get("FRP_CTL_REPL_FAILURE_NOTE")
+    if not path or not getattr(exc, "failure_reported", False):
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write("1")
+    except OSError:
+        pass
 
 
 def _dispatch(plane: ControlPlane, verb: str, tokens, client_sel):
@@ -1519,11 +1536,19 @@ def _ai_identity_action(plane: ControlPlane, name: str, args: list[str]) -> int:
         raise SystemExit(error)
     action = args[0]
     if action == "approve":
-        _run(plane.approve_oauth_pending, args[1], name)
+        try:
+            _run(plane.approve_oauth_pending, args[1], name)
+        except OAuthRequestError as exc:
+            raise oauth_request_failure_error(
+                exc.reason, args[1], name, action="approve", bound_identity=exc.bound_identity) from exc
         sys.stdout.write("Authorization approved. The browser continues via /oauth/continue to the registered redirect.\n")
         sys.stdout.write("The authorization code is delivered only through the one-time browser continuation redirect.\n")
     elif action == "deny":
-        _run(plane.deny_oauth_pending, args[1], principal_name=name)
+        try:
+            _run(plane.deny_oauth_pending, args[1], principal_name=name)
+        except OAuthRequestError as exc:
+            raise oauth_request_failure_error(
+                exc.reason, args[1], name, action="deny", bound_identity=exc.bound_identity) from exc
         sys.stdout.write("Authorization denied. The browser continues via /oauth/continue with access_denied.\n")
     elif action == "rotate":
         result = _run(plane.rotate_ai_credential, name)

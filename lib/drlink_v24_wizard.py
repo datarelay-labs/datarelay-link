@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from drlink_control_db import ControlPlaneError, NoOpMutation
-from drlink_control_plane import ControlPlane
+from drlink_control_plane import ControlPlane, oauth_request_failure_error
 import drlink_v24 as v24
 
 CIDR_RE = re.compile(
@@ -1660,21 +1660,29 @@ def _external_ai_connection(plane, name, io, provider):
         "SELECT r.*, p.name AS identity_name FROM ai_oauth_pending r JOIN ai_principals p ON p.id=r.principal_id WHERE r.id=?",
         (pending,)).fetchone()
     if row is None:
-        reason = "OAuth request not found; copy the current browser request ID"
-    elif row["consumed_at"] or row["status"] != "pending":
-        reason = "OAuth request is no longer pending; start a new request"
+        reason = "not_found"
+    elif row["consumed_at"]:
+        reason = "completed"
+    elif row["status"] == "denied":
+        reason = "denied"
+    elif row["status"] == "approved":
+        reason = "already_approved"
+    elif row["status"] != "pending":
+        reason = "not_pending"
     elif plane._oauth_pending_expired(row):
-        reason = "OAuth request expired; start a new request"
+        reason = "expired"
     elif row["resource"] != resource:
-        reason = "OAuth request belongs to a different MCP endpoint"
+        reason = "wrong_endpoint"
     elif plane.is_legacy_oauth_binding(row["client_id"], row["identity_name"]):
-        reason = "Legacy OAuth application request was bound before approval; start a new OAuth request"
+        reason = "legacy"
     elif row["identity_name"].lower() not in (name.lower(), OAUTH_UNBOUND_PRINCIPAL):
-        reason = "OAuth request belongs to a different AI Identity"
+        reason = "wrong_identity"
     else:
         reason = None
     if reason:
-        raise ControlPlaneError(reason + ". No approval was applied.")
+        raise oauth_request_failure_error(
+            reason, pending, name, action="approve",
+            bound_identity=(row["identity_name"] if reason == "wrong_identity" else None))
     # repr prevents control characters in externally supplied metadata from
     # rewriting the terminal review. Never display codes, verifiers or tokens.
     for label, value in (("AI Identity", name), ("Request ID", pending),
