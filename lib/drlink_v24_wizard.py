@@ -1712,6 +1712,14 @@ def _local_execution_record(plane):
     raise ControlPlaneError("Local execution setup requires one installed Server or Agent role")
 
 
+def _emit_execution_account_roles(io):
+    """Keep the three different accounts distinct on every execution screen."""
+    _emit(io,"Installer account: ran the installer; it only installs and never grants execution.")
+    _emit(io,"Host-approved accounts: chosen on this host by its administrator; the only accounts it can launch.")
+    _emit(io,"AI Access allowed accounts: chosen per AI Identity in its Rule; a job needs an account in both lists.")
+    _emit(io,"Default is a normal account; root only when both lists name it, in a separate job. DRLink never escalates or retries as another account.")
+
+
 def _local_execution_review(plane,io,action):
     """Shared reviewed local workflow. The public caller owns the TTY/root gate."""
     from drlink_mcp_full_control import approve_execution_profile,FullControlDenied
@@ -1721,6 +1729,7 @@ def _local_execution_review(plane,io,action):
     generation=current["generation"] if current else None
     old=current["profile"] if current else None
     _emit(io,"Local execution identity — "+v24.role_label(role))
+    _emit_execution_account_roles(io)
     _emit(io,"Current approval: "+("approved" if old else "withdrawn" if current else "not configured"))
     if old:
         _emit(io,"Default: "+old["default"]+"; Accounts: "+", ".join(old["accounts"]))

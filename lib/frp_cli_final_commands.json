@@ -3712,7 +3712,7 @@
     "roles": "any",
     "category": "System",
     "summary": "Review local execution account approval",
-    "detail": "Configure existing OS accounts on this host or explicitly withdraw approval. The local administrator reviews default account, approved alternatives, administrative opt-in and directories; AI Access remains separate. Status reports stored approval, not a live execution test. Linux native provider only.",
+    "detail": "Configure existing OS accounts on this host or explicitly withdraw approval. The installer account (which only installs) is separate from the host-approved accounts chosen here and from the accounts an AI Access Rule allows per AI; a job needs an account in both, and root only when the host approval and the Rule both name it, in a separate job. The local administrator reviews default account, approved alternatives, administrative opt-in and directories. Status reports stored approval, not a live execution test. Linux native provider only.",
     "examples": ["system execution", "system execution status", "system execution configure", "system execution withdraw"],
     "args": [{"name": "<ACTION>", "complete": ["status", "configure", "withdraw"], "required": false}],
     "tail": null,
