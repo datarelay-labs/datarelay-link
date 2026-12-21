@@ -2005,6 +2005,53 @@ def _machine_allowed_flags(tokens):
     return allowed
 
 
+_HELP_FLAGS = ("-h", "--help")
+
+
+def _catalog_command_for(tokens):
+    """Most specific catalog command for the non-option tokens (and those tokens)."""
+    toks = [str(t) for t in tokens if not str(t).startswith("-")]
+    for size in range(len(toks), 0, -1):
+        cmd = CATALOG.find(toks[:size], include_aliases=True)
+        if cmd is not None:
+            return cmd, toks[:size]
+    return None, toks
+
+
+def _changes_state(cmd):
+    """True when running the command can change configuration, security or service state."""
+    if cmd is None:
+        return False
+    return (
+        str(cmd.get("risk") or "none") != "none"
+        or bool(cmd.get("destructive"))
+        or str(cmd.get("confirmation") or "none") != "none"
+    )
+
+
+def _help_flag_focus(tokens):
+    """Command words for ``<command> --help`` / ``-h`` (help only, never the command itself).
+
+    Returns None when the line is not a plain help request: another option is
+    present (normal option rejection applies) or the command owns its own help
+    flag (``system uninstall``).
+    """
+    toks = [str(t) for t in tokens]
+    if not any(t in _HELP_FLAGS for t in toks):
+        return None
+    rest = [t for t in toks if t not in _HELP_FLAGS]
+    if rest and rest[0] == "help":
+        rest = rest[1:]
+    if rest and rest[-1] == "?":
+        rest = rest[:-1]
+    if not rest or any(t.startswith("-") for t in rest):
+        return None
+    if tuple(rest[:2]) == ("system", "uninstall"):
+        return None
+    cmd, matched = _catalog_command_for(rest)
+    return matched if cmd is not None else rest
+
+
 def _option_rejection_message(tok, focus):
     parts = str(focus).split()
     if parts[:2] == ['system', 'update'] and len(parts) >= 3 and parts[2] in ('product', 'engine', 'check-engine'):
@@ -2012,6 +2059,23 @@ def _option_rejection_message(tok, focus):
         # Teach the valid public command rather than forwarding a local source
         # path (or other option value) to the updater as an unexpected argument.
         focus = ' '.join(parts[:3])
+    cmd, _matched = _catalog_command_for(str(focus).split())
+    if _changes_state(cmd):
+        # A wrong option on a command that changes state must never advise running
+        # that command.  Point to its help, which is read-only.
+        command = " ".join(str(p) for p in cmd.get("path") or ())
+        return {
+            "status": "error",
+            "exit_code": 2,
+            "message": (
+                "Unknown input: %s\n\n"
+                "Data Relay Link commands do not use --options.\n"
+                "Nothing was changed.\n\n"
+                "To see what this command does and how to run it:\n"
+                "  help %s"
+            )
+            % (tok, command),
+        }
     return {
         "status": "error",
         "exit_code": 2,
@@ -2204,6 +2268,11 @@ def match(tokens, role, names=None, clients=None):
     # Binary shell meta-flags (not REPL command options).
     if list(tokens) in (["--help"], ["-h"]):
         return {"status": "unknown", "command": tokens[0]}
+    # ``<command> --help`` is a read-only help request, the same as ``<command> ?``.
+    # It is answered here and never reaches a command handler.
+    help_words = _help_flag_focus(tokens)
+    if help_words is not None:
+        return match(help_words + ["?"], role, names=names, clients=clients)
     if tokens[-1] == "?":
         raw_focus = [str(t) for t in tokens[:-1]]
         rejected = reject_obsolete_surface(raw_focus, role)
