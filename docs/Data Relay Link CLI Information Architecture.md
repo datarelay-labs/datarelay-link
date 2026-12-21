@@ -138,7 +138,7 @@ Data Relay Link — DRLink Server
 │   │   ├── Permission Objects
 │   │   └── Permission Groups
 │   ├── Enable Enforcement
-│   ├── Disable Enforcement
+│   ├── Disable Enforcement (DENY ALL)
 │   ├── Access Log
 │   └── Test / Explain
 │
