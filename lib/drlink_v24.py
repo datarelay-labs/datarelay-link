@@ -407,7 +407,18 @@ def resolve_permission_ref(plane_db, token: str) -> tuple[str, sqlite3.Row]:
         return "permission_object", pobj
     if pgrp is not None:
         return "permission_group", pgrp
-    raise ControlPlaneError(cli_error("Permission '%s' was not found." % token))
+    raise ControlPlaneError(
+        cli_error(
+            "Permission '%s' was not found." % token,
+            expected="  Permission Object name\n  Permission Group name",
+            next_step=(
+                "A Rule's permission takes the NAME of a Permission Object or Group, not a "
+                "permission atom. List them (read-only):\n"
+                "  show permission-objects\n  show permission-groups\n"
+                "Create one with: set permission-object"
+            ),
+        )
+    )
 
 
 def _mark_legacy_requests_delivered(conn: sqlite3.Connection) -> int:

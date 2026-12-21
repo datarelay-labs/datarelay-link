@@ -220,6 +220,7 @@ python3 tests/test-config-bundle-review-flow.py
 python3 tests/test-help-structure.py
 python3 tests/test-synchronize-preview.py
 python3 tests/test-help-roles-and-terms.py
+python3 tests/test-permission-and-executor-guidance.py
 python3 tests/test-mcp-managed-host-jobs.py
 python3 tests/test-mcp-bridge-job-metrics.py
 python3 tests/test-mcp-bridge-call-budget.py
