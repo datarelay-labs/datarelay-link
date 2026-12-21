@@ -7376,6 +7376,47 @@ def _collect_degraded_remote_services(plane_db) -> list[dict]:
     return rows
 
 
+def agent_synchronize_preview(plane_db) -> dict:
+    """Read-only counts of what an explicit `system synchronize` is about to touch.
+    Returns {} when the Agent state cannot be read; the preview is advisory only."""
+    try:
+        conn = plane_db.conn
+        pending_allocations = conn.execute(
+            "SELECT COUNT(*) FROM agent_remote_services WHERE delete_pending = 0 AND pending_allocation = 1"
+        ).fetchone()[0]
+        pending_deletes = conn.execute(
+            "SELECT COUNT(*) FROM agent_remote_services WHERE delete_pending = 1"
+        ).fetchone()[0]
+        in_use = conn.execute(
+            "SELECT COUNT(*) FROM agent_remote_services WHERE delete_pending = 0 AND pending_allocation = 0 AND enabled = 1"
+        ).fetchone()[0]
+    except Exception:
+        return {}
+    return {
+        "pending_allocations": int(pending_allocations),
+        "pending_deletes": int(pending_deletes),
+        "in_use": int(in_use),
+    }
+
+
+def format_synchronize_preview(preview: dict) -> str:
+    if not preview:
+        return ""
+    allocations = int(preview.get("pending_allocations", 0))
+    deletes = int(preview.get("pending_deletes", 0))
+    in_use = int(preview.get("in_use", 0))
+    lines = ["Before applying: system synchronize"]
+    if allocations or deletes:
+        lines.append("  Pending endpoint allocations : %d" % allocations)
+        lines.append("  Earlier requested deletes    : %d (removed from this Agent Host now)" % deletes)
+    else:
+        lines.append("  No pending allocations or deletes are recorded.")
+    lines.append("  Remote Services in use       : %d" % in_use)
+    lines.append("  Activation may interrupt active connections of Remote Services that need re-activation.")
+    lines.append("  Review first (read-only): show remote-services")
+    return "\n".join(lines) + "\n\n"
+
+
 def format_synchronize_result(result: dict) -> str:
     status = str(result.get("status") or "SYNCHRONIZED").upper()
     affected = list(result.get("affected") or [])

@@ -1449,6 +1449,9 @@ def _system(plane: ControlPlane, rest):
             raise SystemExit(
                 "ERROR:\nsystem synchronize is an Agent Host operation.\n\nNo changes were applied."
             )
+        # Preview goes to stderr: stdout keeps its one-line result contract.
+        sys.stderr.write(v24.format_synchronize_preview(v24.agent_synchronize_preview(plane)))
+        sys.stderr.flush()
         result = v24.synchronize_agent_remote_services(plane, root=plane.root)
         sys.stdout.write(v24.format_synchronize_result(result))
         status = str(result.get("status") or "").upper()
