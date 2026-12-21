@@ -2052,10 +2052,14 @@ def _help_flag_focus(tokens):
     if not any(t in _HELP_FLAGS for t in toks):
         return None
     rest = [t for t in toks if t not in _HELP_FLAGS]
+    asked_for_help_itself = bool(rest) and rest[0] == "help"
     if rest and rest[0] == "help":
         rest = rest[1:]
     if rest and rest[-1] == "?":
         rest = rest[:-1]
+    if not rest and asked_for_help_itself:
+        # "help --help" / "help -h": the top-level help page, same as "help ?".
+        return []
     if not rest or any(t.startswith("-") for t in rest):
         return None
     if tuple(rest[:2]) == ("system", "uninstall"):
@@ -2331,7 +2335,8 @@ def match(tokens, role, names=None, clients=None):
     # It is answered here and never reaches a command handler.
     help_words = _help_flag_focus(tokens)
     if help_words is not None:
-        return match(help_words + ["?"], role, names=names, clients=clients)
+        # An empty focus is "help --help": answer exactly like "help ?".
+        return match((help_words or ["help"]) + ["?"], role, names=names, clients=clients)
     if tokens[-1] == "?":
         raw_focus = [str(t) for t in tokens[:-1]]
         rejected = reject_obsolete_surface(raw_focus, role)

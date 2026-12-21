@@ -198,6 +198,18 @@ class ReadOnlyQueriesNeverMutate(unittest.TestCase):
             self.assertEqual(wrong.get("status"), "error")
             self.assertIn("Run:\n  show status", wrong["message"])
 
+    def test_help_command_accepts_its_own_help_flag(self):
+        # `help --help` / `help -h` is a help request, not an "unknown --option" error.
+        for role in ROLES:
+            question = g.match(["help", "?"], role)
+            for flag in ("--help", "-h"):
+                with self.subTest(role=role, flag=flag):
+                    result = g.match(["help", flag], role)
+                    self.assertEqual(result.get("status"), "ok", result)
+                    self.assertEqual(result.get("action"), "context_help", result)
+                    self.assertEqual(result.get("message"), question.get("message"))
+                    self.assertNotIn("do not use --options", result.get("message", ""))
+
     def test_root_help_flag_and_uninstall_help_are_unchanged(self):
         self.assertEqual(g.match(["--help"], "server").get("status"), "unknown")
         self.assertEqual(g.match(["-h"], "client").get("status"), "unknown")
