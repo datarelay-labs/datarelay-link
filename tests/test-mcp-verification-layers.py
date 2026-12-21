@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""system diagnostics mcp must keep endpoint/TLS, OAuth, AI Access, local execution approval and real
+command execution apart.  A stored approval, a Healthy endpoint or TLS result, or exit code 0 never
+reads as "command execution verified"; Unknown (unverified) is not "not executable" and carries no
+advice to change configuration, only the next read-only query."""
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib"))
+
+from drlink_control_plane import ControlPlane  # noqa: E402
+
+MCP_OK = {
+    "public_url": "https://mcp.example.test/mcp", "frontend_routed": True, "backend": "Healthy",
+    "bind": "127.0.0.1:1", "protocol": "MCP", "transport": "HTTP", "authentication": "OAuth",
+    "auth_model": "AI Identity", "remote_ready": True, "deployment_mode": "single443",
+}
+
+
+class VerificationLayers(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="drlink-p14-")
+        Path(self.tmp, "etc/drlink").mkdir(parents=True, exist_ok=True)
+        Path(self.tmp, "etc/drlink/config.json").write_text('{"role":"server"}\n', encoding="utf-8")
+        os.environ["FRP_DEPLOY_TEST_ROOT"] = self.tmp
+        self.plane = ControlPlane(self.tmp)
+
+    def tearDown(self):
+        self.plane.close()
+        os.environ.pop("FRP_DEPLOY_TEST_ROOT", None)
+
+    def _text(self, readiness, reason, accounts=("aella",)):
+        status = {"self": None, "local": None, "full": None, "admin": None,
+                  "profile_consistency": "STORED", "readiness": readiness, "reason": reason}
+        with mock.patch.object(self.plane, "mcp_endpoint_status", return_value=dict(MCP_OK)), \
+                mock.patch.object(self.plane, "native_mcp_runtime_status", return_value=status), \
+                mock.patch.object(self.plane, "native_mcp_local_accounts", return_value=list(accounts)), \
+                mock.patch.object(self.plane, "native_mcp_account_details", return_value=[]):
+            return self.plane.diagnostics_mcp()
+
+    def test_five_layers_are_listed_separately(self):
+        text = self._text("Unknown", "Stored approval; live owner/AI operation NOT TESTED")
+        for label in ("1 Endpoint / TLS", "2 OAuth / AI Identity", "3 AI Access rules",
+                      "4 Local execution approval", "5 Command execution"):
+            self.assertIn(label, text)
+
+    def test_stored_approval_with_healthy_endpoint_is_not_execution_verified(self):
+        text = self._text("Unknown", "Stored approval; live owner/AI operation NOT TESTED")
+        self.assertIn("Healthy", text)
+        self.assertIn("5 Command execution       : UNVERIFIED", text)
+        self.assertNotIn("VERIFIED;", text.replace("UNVERIFIED;", ""))
+        self.assertNotIn("Command execution       : Verified", text)
+        self.assertIn("does not prove that a command runs", text)
+
+    def test_unknown_is_not_not_executable_and_advises_no_config_change(self):
+        text = self._text("Unknown", "Stored approval; live owner/AI operation NOT TESTED")
+        self.assertIn("unverified is not the same as not executable", text)
+        self.assertIn("no change is advised", text)
+        self.assertNotIn("NOT EXECUTABLE", text)
+        self.assertNotIn("system execution configure", text)
+        self.assertIn("Next query (read-only)    : test ai-access source", text)
+
+    def test_not_ready_is_not_executable_and_names_the_next_action(self):
+        text = self._text("Not ready", "No current approved local execution account", accounts=())
+        self.assertIn("NOT EXECUTABLE", text)
+        self.assertIn("Next action               : system execution configure", text)
+        self.assertNotIn("Next query (read-only)", text)
+
+    def test_endpoint_failure_does_not_hide_the_other_layers(self):
+        broken = dict(MCP_OK, frontend_routed=False)
+        status = {"self": None, "local": None, "full": None, "admin": None, "profile_consistency": "STORED",
+                  "readiness": "Unknown", "reason": "Stored approval"}
+        with mock.patch.object(self.plane, "mcp_endpoint_status", return_value=broken), \
+                mock.patch.object(self.plane, "native_mcp_runtime_status", return_value=status), \
+                mock.patch.object(self.plane, "native_mcp_local_accounts", return_value=["aella"]), \
+                mock.patch.object(self.plane, "native_mcp_account_details", return_value=[]):
+            text = self.plane.diagnostics_mcp()
+        self.assertIn("1 Endpoint / TLS          : Critical", text)
+        self.assertIn("5 Command execution       : UNVERIFIED", text)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

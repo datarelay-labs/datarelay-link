@@ -215,6 +215,7 @@ python3 tests/test-ai-activity-empty-revisions.py
 python3 tests/test-oauth-approval-failure-guidance.py
 python3 tests/test-readonly-query-no-mutation.py
 python3 tests/test-policy-enforcement-wording.py
+python3 tests/test-mcp-verification-layers.py
 python3 tests/test-mcp-managed-host-jobs.py
 python3 tests/test-mcp-bridge-job-metrics.py
 python3 tests/test-mcp-bridge-call-budget.py

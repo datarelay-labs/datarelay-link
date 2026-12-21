@@ -9328,6 +9328,44 @@ class ControlPlane:
         lines.append("Operator settings   : see docs/SERVER_NATIVE_MCP.md; explicit local opt-in required")
         return lines
 
+    def _mcp_verification_layers(self, mcp: dict, status: dict) -> list[str]:
+        """Separate what was checked from what was only stored, and what is next to run (read-only)."""
+        routed = bool(mcp.get("frontend_routed"))
+        configured = mcp.get("public_url") != "Not configured"
+        if mcp.get("deployment_mode") == "direct":
+            endpoint = "Warning (direct mode has no public HTTPS MCP frontend)"
+        elif not routed:
+            endpoint = "Critical (/mcp is not routed by the HTTPS frontend)"
+        elif not configured:
+            endpoint = "Warning (public URL is not configured)"
+        else:
+            endpoint = "Healthy"
+        readiness = str(status.get("readiness") or "Unknown")
+        accounts = []
+        try:
+            accounts = list(self.native_mcp_local_accounts())
+        except Exception:
+            accounts = []
+        lines = ["", "MCP verification layers (each is separate)", "------------------------------------------"]
+        lines.append("1 Endpoint / TLS          : %s; reachability and certificate only" % endpoint)
+        lines.append("2 OAuth / AI Identity     : not checked here; query: show ai-identities")
+        lines.append("3 AI Access rules         : evaluated on every call; query: show ai-access")
+        if readiness == "Not ready":
+            lines.append("4 Local execution approval: NOT APPROVED (%s)" % status.get("reason"))
+            lines.append("5 Command execution       : NOT EXECUTABLE until a local execution account is approved")
+            lines.append("Next action               : system execution configure")
+        elif readiness == "Configured":
+            lines.append("4 Local execution approval: configured%s" % (" for: " + ", ".join(accounts) if accounts else ""))
+            lines.append("5 Command execution       : UNVERIFIED; this diagnostic runs no command")
+        else:
+            lines.append("4 Local execution approval: stored approval%s" % (" for: " + ", ".join(accounts) if accounts else ""))
+            lines.append("5 Command execution       : UNVERIFIED; unverified is not the same as not executable")
+            lines.append("Configuration             : no change is advised from this result")
+        lines.append("Note                      : a stored approval, a Healthy endpoint or TLS result, or exit code 0 does not prove that a command runs")
+        if readiness != "Not ready":
+            lines.append("Next query (read-only)    : test ai-access source <AI-IDENTITY> destination <TARGET> permission <PERMISSION>")
+        return lines
+
     def diagnostics_mcp(self) -> str:
         mcp = self.mcp_endpoint_status()
         lines = ["MCP diagnostics", "===============", ""]
@@ -9375,6 +9413,7 @@ class ControlPlane:
             LOG.warning("MCP TLS diagnostics unavailable (%s)", type(exc).__name__)
             lines.append("TLS details unavailable; inspect MCP TLS diagnostics.")
         lines.extend(self._native_mcp_diagnostics())
+        lines.extend(self._mcp_verification_layers(mcp, self.native_mcp_runtime_status()))
         if mcp["backend"] == "Healthy" and not mcp["remote_ready"]:
             lines.append("")
             lines.append("Backend Healthy alone does not imply MCP Remote Access = Healthy.")
