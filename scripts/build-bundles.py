@@ -37,6 +37,7 @@ files=[
  'lib/frp_pki.py',
  'lib/frp_frontend.py',
  'lib/frp_install_txn.py',
+ 'lib/frp_software_rollback.py',
  'lib/frp-server-upgrade.sh',
  'lib/frp_client_registry.py',
  'lib/frp_enrollment_lifecycle.py',
