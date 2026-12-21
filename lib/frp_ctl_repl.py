@@ -379,13 +379,15 @@ def _failure_note_reported(path: str) -> bool:
         return False
 
 
-def _drop_failure_note(path: str) -> None:
+def _drop_failure_note(path: str) -> bool:
+    """Remove the per-command failure note; True only when a note file was actually removed."""
     if not path:
-        return
+        return False
     try:
         os.unlink(path)
     except OSError:
-        pass
+        return False
+    return True
 
 
 def _needs_generic_failure_line(returncode, tokens, reported: bool = False) -> bool:

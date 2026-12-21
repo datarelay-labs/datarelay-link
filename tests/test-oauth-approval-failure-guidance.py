@@ -25,6 +25,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
@@ -213,6 +214,34 @@ class ReplFailureLine(unittest.TestCase):
             self.repl._drop_failure_note(path)
         self.assertFalse(os.path.exists(path))
         self.assertFalse(self.repl._failure_note_reported(path))
+
+    def test_note_helpers_report_whether_they_worked(self):
+        """The helpers never swallow an OS error: the caller can tell written/removed from not."""
+        path = self.repl._new_failure_note()
+        try:
+            self.assertTrue(self.repl._drop_failure_note(path))
+            self.assertFalse(self.repl._drop_failure_note(path), "already gone: nothing was removed")
+            self.assertFalse(self.repl._drop_failure_note(""))
+        finally:
+            self.repl._drop_failure_note(path)
+
+    def test_cli_note_writer_reports_written_or_not(self):
+        reported = type("Reported", (Exception,), {"failure_reported": True})()
+        unreported = Exception("plain")
+        path = self.repl._new_failure_note()
+        try:
+            with mock.patch.dict(os.environ, {NOTE_ENV: path}):
+                self.assertFalse(cli._note_reported_failure(unreported))
+                self.assertFalse(self.repl._failure_note_reported(path))
+                self.assertTrue(cli._note_reported_failure(reported))
+                self.assertTrue(self.repl._failure_note_reported(path))
+            with mock.patch.dict(os.environ, {NOTE_ENV: os.path.join(path, "no", "such", "dir")}):
+                self.assertFalse(cli._note_reported_failure(reported))
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop(NOTE_ENV, None)
+                self.assertFalse(cli._note_reported_failure(reported))
+        finally:
+            self.repl._drop_failure_note(path)
 
 
 if __name__ == "__main__":

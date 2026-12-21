@@ -338,19 +338,22 @@ def dispatch(tokens, *, root=None, plane: Optional[ControlPlane] = None, client_
         return 1
 
 
-def _note_reported_failure(exc) -> None:
+def _note_reported_failure(exc) -> bool:
     """Tell the interactive CLI that this failure already printed its own next-step guidance.
 
     The return code is unchanged; only the generic "Command failed with exit code N." block is skipped.
+    Returns True when the note was written; False when there was nothing to note or it could not be
+    written (the interactive CLI then simply prints its generic line as before).
     """
     path = os.environ.get("FRP_CTL_REPL_FAILURE_NOTE")
     if not path or not getattr(exc, "failure_reported", False):
-        return
+        return False
     try:
         with open(path, "a", encoding="utf-8") as handle:
             handle.write("1")
     except OSError:
-        pass
+        return False
+    return True
 
 
 def _dispatch(plane: ControlPlane, verb: str, tokens, client_sel):
