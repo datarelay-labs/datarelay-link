@@ -64,6 +64,36 @@ class FullControlRuntimeTests(unittest.TestCase):
         self.assertEqual(result["state"], "completed", result)
         return result
 
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'UEI local Linux identity evidence')
+    def test_uei_approved_identity_reuses_file_worker_and_fences_drift(self):
+        import copy
+        name=self.account.pw_name
+        spec={'administrative':self.account.pw_uid==0,'roots':[str(self.root)],'cwd':str(self.root)}
+        profile=full.approve_execution_profile(name,{name:spec})
+        account=full.approved_execution_account(profile)
+        self.assertEqual(account.uid,self.account.pw_uid)
+        self.assertEqual(account.gid,self.account.pw_gid)
+        self.assertEqual(account.home,self.account.pw_dir)
+        result=full.execute_account_file_action(account,'write_file',
+            {'path':str(self.root/'uei-fixture'),'content':'UEI fixture'},self.patterns)
+        self.assertEqual((self.root/'uei-fixture').read_text(),'UEI fixture')
+        self.assertEqual((self.root/'uei-fixture').stat().st_uid,account.uid)
+        self.assertEqual(result['bytes'],len('UEI fixture'))
+        changed=copy.deepcopy(profile)
+        changed['accounts'][name]['identity']['source']='f'*64
+        with self.assertRaisesRegex(full.FullControlDenied,'identity changed'):
+            full.approved_execution_account(changed)
+        actual=full._local_account_identity(name)
+        actual['groups']=sorted(set(actual['groups'])|{1234567})
+        with patch.object(full,'_local_account_identity',return_value=actual):
+            with self.assertRaisesRegex(full.FullControlDenied,'identity changed'):
+                account.launch_options()
+        with self.assertRaises(full.FullControlDenied):
+            full.approved_execution_account(profile,'not-approved')
+        if self.account.pw_uid==0:
+            with self.assertRaisesRegex(full.FullControlDenied,'Administrative'):
+                full.approve_execution_profile(name,{name:dict(spec,administrative=False)})
+
     def test_profile_diagnostics_distinguishes_gates_from_authorization(self):
         unknown = full.execution_profile_status(None)
         self.assertEqual(unknown["readiness"], "Unknown")

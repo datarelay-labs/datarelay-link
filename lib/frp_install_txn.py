@@ -285,15 +285,32 @@ def assert_restore_authority(root, dest, meta):
     The read-only rollback pre-check calls the same function as restore(), so it
     can never accept a snapshot that restore() would refuse.
 
-    This tree has no execution-approval model (no approval generation, no
-    withdrawal state), so there is nothing to compare here. A tree that adds one
-    must extend this function; until it does, refusing is the only safe answer,
-    so the check fails closed as soon as the model exists.
+    Once this server retains an execution approval record (active or withdrawn)
+    a snapshot may not
+      * carry software below the UEI security floor,
+      * erase or replace the record, or bring back a different approval
+        generation, or
+      * turn a withdrawal back into an approval.
+    A snapshot taken at the live approval state restores normally. An unreadable
+    or malformed record on either side refuses.
     """
     import frp_server_config as _cfg
-    if hasattr(_cfg, 'load_server_execution_record'):
-        raise _cfg.ConfigError(
-            'UEI_SECURITY_FLOOR: restore authority checks do not cover the execution approval model')
+    root = Path(root)
+    files_dir = Path(dest) / 'files'
+    _cfg.assert_server_execution_payload_compatible(root, files_dir)
+    if any(str(item.get('path') or '') == 'etc/drlink/config.json' for item in meta.get('present') or []):
+        try:
+            snapshot_config = json.loads((files_dir / 'etc/drlink/config.json').read_text(encoding='utf-8'))
+        except OSError as exc:
+            raise _cfg.ConfigError('snapshot config.json is unreadable: restore authority cannot be verified') from exc
+        except ValueError:
+            # A snapshot of an already damaged config carries no readable approval
+            # record. It cannot bring an approval back; it may still not erase a
+            # retained record, which assert_restore_record_compatible refuses.
+            snapshot_config = {}
+        if not isinstance(snapshot_config, dict):
+            snapshot_config = {}
+        _cfg.assert_restore_record_compatible(root, snapshot_config)
     return None
 
 

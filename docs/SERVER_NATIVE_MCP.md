@@ -50,6 +50,39 @@ Use the existing profile menu to add accounts while preserving existing scopes, 
 
 The combined setup reviews the active managed profile against its exact local file and live Bridge settings. A reviewed additive migration pins the previous account's UID, default cwd and roots; additional accounts receive separately reviewed local roots. It retains only unchanged, previously effective Server-self legacy grants via a bounded fingerprint snapshot of rule identity, destination, permission capabilities and paths. Disabled or unverified legacy rules, edited rules and new management rules require explicit account binding. New accounts never inherit the previous grant. Existing local account scopes are not expanded by migration. Unrecognized external overrides or incompatible changes are refused without overwriting the previous profile. An activation failure restores the exact prior profile and verifies the running service. The legacy singleton environment value is cleared in a multi-account profile so an older native executor cannot silently substitute the previous default.
 
+## Worked example: from the install account to a real job
+
+Two independent approvals decide which OS account an AI may use. Neither one
+replaces the other, and neither is inherited from how the software was
+installed.
+
+| Step | Who | What they do | What it does **not** do |
+| --- | --- | --- | --- |
+| 1. Install | The account that installed the Agent or Server (here `installer`) | Installs and enrolls the host. | It grants no execution permission. `installer` and the service account are never copied into the approved accounts. |
+| 2. Host-local execution approval | The host's local administrator, as root on that host | Records which existing OS accounts may run AI work: `deploy` (ordinary, the default) and `root` (administrative, approved explicitly). Every approval, replacement and withdrawal gets a fresh approval generation; a withdrawal is itself recorded and stays in force. | The server cannot write or widen this record, and an ordinary config write cannot change it. |
+| 3. Server AI Access | The Link server owner | For one AI identity, creates one complete rule: the default account is `deploy`, and `root` is listed as a selectable account for command execution. | The rule alone cannot use an account the host did not approve. |
+| 4. Real work | The AI, within one request | Job 1 (no `run_as`) runs as `deploy`. The one step that needs administrator rights is a separate job with `run_as=root`. The next job (no `run_as`) runs as `deploy` again. | Root is never the default and is never chosen after a failure. |
+
+If either approval is missing for `root` (the host did not approve it, or the AI
+Access rule does not list it), the `run_as=root` job is rejected. Nothing
+escalates automatically and nothing is retried as root. Check the effective
+accounts with `get_server` and the real user with `id -u` in each job.
+
+Restore and rollback keep the host-local approval record:
+
+- A normal software rollback or `system restore` from a snapshot or backup taken
+  at the same approval generation is not blocked.
+- A snapshot or backup cannot bring back an approval that was withdrawn or
+  replaced, cannot create an approval the host never granted, and cannot erase a
+  retained record. These are refused before any file changes.
+- Once a record exists, software below `UEI_SECURITY_FLOOR` cannot be restored
+  over it.
+
+This change ships the approval record, its protected read and write, and the
+restore and rollback checks. The operator command that records the host-local
+approval and the host-side dispatch of explicit-account jobs are separate
+changes.
+
 ## Process and output contract
 
 - `timeout_seconds`: 1–86,400; default 3,600.
