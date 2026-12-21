@@ -1458,3 +1458,7 @@ Do not perform product-state mutation, host discovery, installation, upgrade, un
 ## Pending IE/AP surface reconciliation (owner 2026-12-11)
 
 Planned only: existing Enrollment guided workflow gains optional proxy choice; Agent-only set/show/unset proxy plus status/diagnostics, unchanged update/remote-service grammar; existing Egress engine reused for scoped installation/update without public Internet Access CLI change. Reconcile actual help/catalog/menu/completion, installer and scenario mappings on implementation, not by adding unimplemented commands to the current oracle. See roadmap and Full User E2E planned extension.
+
+## UEI feature-to-surface mapping (target)
+
+Map each actual UEI capability and configuration to existing role-correct CLI/Wizard, Bundle, Discovery, Doctor and Full User/native test evidence. No separate account policy engine or per-call approval workflow. Reconcile generated catalog/schema/examples and bilingual public documentation against the exact candidate; preserve existing mappings and original scenario IDs. New execution semantics are not current installed capability until verified.

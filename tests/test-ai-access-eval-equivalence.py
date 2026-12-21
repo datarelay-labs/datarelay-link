@@ -209,6 +209,59 @@ class AiAccessEvaluationEquivalence(unittest.TestCase):
             self.plane.conn.set_trace_callback(None)
         return len(seen)
 
+    def test_policy_row_and_version_are_read_together(self):
+        seen = []
+        self.plane.conn.set_trace_callback(seen.append)
+        try:
+            result = v24.evaluate_ai_access_v24(
+                self.plane, identity="bot", destination="n02",
+                permission="host-info", _include_reference_versions=True)
+        finally:
+            self.plane.conn.set_trace_callback(None)
+        self.assertEqual(result["result"], "ALLOW")
+        reads = [sql for sql in seen if sql.startswith("SELECT") and "FROM access_policies" in sql]
+        self.assertEqual(len(reads), 1, reads)
+        self.assertEqual(result["policy_row_version"], self.plane.conn.execute(
+            "SELECT row_version FROM access_policies WHERE plane='ai'").fetchone()[0])
+
+    def test_permission_group_members_are_expanded_in_one_read(self):
+        row = self.plane.conn.execute(
+            "SELECT * FROM ai_policy_rules WHERE name='r-obj-02'").fetchone()
+        self.assertEqual(row["permission_ref_kind"], "permission_group")
+        seen = []
+        self.plane.conn.set_trace_callback(seen.append)
+        try:
+            perms = v24._ai_rule_permissions(self.plane, row)
+        finally:
+            self.plane.conn.set_trace_callback(None)
+        self.assertEqual(perms, {"command-exec", "host-info", "process-read"})
+        self.assertEqual(len(seen), 1, seen)
+
+    def test_candidate_filter_keeps_groups_and_avoids_unrelated_direct_rows(self):
+        from unittest import mock
+        p = self.plane
+        with mock.patch.object(v24, "_rule_expiry_in_effect", wraps=v24._rule_expiry_in_effect) as check:
+            got = v24.evaluate_ai_access_v24(p, identity="bot", destination="N01",
+                                             permission="command-exec", _include_reference_versions=True)
+        self.assertEqual(got["matched_rules"], ["r-obj-01"])
+        # n01 direct + two groups; the other direct rules are not materialized.
+        self.assertEqual(check.call_count, 3)
+        row = p.conn.execute("SELECT id,row_version FROM ai_policy_rules WHERE name='r-obj-01'").fetchone()
+        self.assertEqual(got["matched_rule_versions"], [{"id":row["id"],"row_version":row["row_version"]}])
+        self.assertEqual(list(v24._ai_candidate_rule_rows(p,p.get_principal("bot")["id"],
+                                                        v24.SERVER_SELF_TARGET)),[])
+
+    def test_candidate_filter_keeps_legacy_unicode_matching(self):
+        # Imported names can be outside the public naming grammar. Python
+        # lower() maps the Kelvin sign to k; SQLite NOCASE does not.
+        p = self.plane
+        p.conn.execute("UPDATE objects SET name=? WHERE name='MixedCase'", ("K",))
+        for destination in ("K", "k", "K", "not-k"):
+            kwargs = dict(identity="bot",destination=destination,permission="command-exec")
+            self.assertEqual(v24.evaluate_ai_access_v24(p,**kwargs),_reference_evaluate(p,**kwargs))
+        self.assertEqual(v24.evaluate_ai_access_v24(p,identity="bot",destination="k",
+                                                   permission="command-exec")["matched_rules"],["r-mixed"])
+
     def test_statement_count_does_not_grow_with_the_number_of_rules(self):
         kwargs = dict(identity="bot", destination="n01", permission="command-exec")
         before = self._count_statements(**kwargs)

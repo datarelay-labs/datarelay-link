@@ -1,7 +1,7 @@
 [Unit]
 Description=Data Relay Link Port Allocator
-After=network-online.target drlink-server.service
-Wants=network-online.target
+After=network-online.target drlink-server.service drlink-native-relay-prepare.service
+Wants=network-online.target drlink-native-relay-prepare.service
 
 [Service]
 ExecStartPre=/usr/bin/python3 /usr/local/lib/drlink/frp_doctor.py --require-role server
@@ -25,6 +25,9 @@ ProtectSystem=strict
 # systemd creates /run/drlink before the mount namespace, so listing it here
 # does not cause status=226/NAMESPACE and lets ExecStartPre chmod the parent.
 ReadWritePaths=/var/lib/drlink /var/log/drlink /etc/drlink /etc/frp /run/drlink
+
+# Optional, explicitly provisioned native source topology only.
+ReadWritePaths=-/run/drlink-frontend-source -/run/drlink-frontend-source-tmp
 
 [Install]
 WantedBy=multi-user.target

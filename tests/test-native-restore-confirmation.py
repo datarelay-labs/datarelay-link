@@ -8,10 +8,14 @@ from pathlib import Path
 import os
 import pty
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib"))
+
+import frp_ctl_grammar as grammar  # noqa: E402
 
 
 def extract_function(source, name):
@@ -21,7 +25,8 @@ def extract_function(source, name):
 
 
 class NativeRestoreConfirmation(unittest.TestCase):
-    def run_boundary(self, answer="", *, tty=False, preflight=0, bypass=False):
+    def run_boundary(self, answer="", *, tty=False, preflight=0, bypass=False, withdraw=False,
+                     action="restore_backup", read_fail=False, eof=False):
         source = (ROOT / "tools/frpctl").read_text()
         function = "frpctl_confirm_restore() {" + source.split(
             "frpctl_confirm_restore() {", 1)[1].split("\n}\n", 1)[0] + "\n}\n"
@@ -43,11 +48,15 @@ class NativeRestoreConfirmation(unittest.TestCase):
 frpctl_restore_preflight() { printf 'preflight\\n' >> "$CALLS"; return "$PREFLIGHT_RC"; }
 frpctl_require_server() { return 0; }
 frpctl_load_passthrough() { :; }
-frpctl_json_get() { printf '/fixture/not-an-archive'; }
+frpctl_json_get() {
+  if [[ "$2" == withdraw_execution ]]; then printf '%s' "$WITHDRAW"; else printf '/fixture/not-an-archive'; fi
+}
 frpctl_read() {
   printf '%s' "$1" >&2
+  if [[ "${READ_FAIL:-0}" == 1 ]]; then return 5; fi
   if [[ -n "${FRP_CTL_TEST_INPUT:-}" ]]; then printf y; return 0; fi
-  local answer; IFS= read -r answer || :; printf '%s' "${answer:-$2}"
+  # Like the real frpctl_read: end of input is a failure (status 1), never the default answer.
+  local answer; IFS= read -r answer || return 1; printf '%s' "${answer:-$2}"
 }
 # This invoker records arguments; it never resolves or executes any tool.
 frpctl_run() { printf 'mock-invocation:%s\\n' "$*" >> "$CALLS"; return 0; }
@@ -57,9 +66,10 @@ if [[ "$BYPASS" == 1 ]]; then _frpctl_pt=(--yes); fi
 boundary_dispatch() {
   local result='fixture'
   _FRP_CTL_RC=0
-  case restore_backup in
+  case "$ACTION" in
     restore_backup)
-""" + arm + """  esac
+""" + arm + """    *) printf 'not-restore:%s\\n' "$ACTION" >> "$CALLS" ;;
+  esac
 }
 boundary_dispatch
 dispatch_rc=$?
@@ -67,7 +77,8 @@ if [[ "$dispatch_rc" != 0 ]]; then exit "$dispatch_rc"; fi
 exit "$_FRP_CTL_RC"
 """)
             env = dict(os.environ, CALLS=str(marker), PREFLIGHT_RC=str(preflight),
-                       BYPASS="1" if bypass else "0")
+                       BYPASS="1" if bypass else "0",WITHDRAW="1" if withdraw else "0",
+                       ACTION=action, READ_FAIL="1" if read_fail else "0")
             # Test-only automation knobs must not substitute for an actual TTY.
             if bypass:
                 env.update(FRP_CTL_TEST_INPUT="y", FRP_RESTORE_YES="1",
@@ -80,7 +91,9 @@ exit "$_FRP_CTL_RC"
                                             env=env, text=True)
                     os.close(slave)
                     slave = None
-                    os.write(master, (answer + "\n").encode())
+                    # eof: type the answer (if any) and then Ctrl-D at the start of a line.
+                    payload = (answer + "\n").encode() if (answer or not eof) else b""
+                    os.write(master, payload + (b"\x04" if eof else b""))
                     stdout, stderr = proc.communicate(timeout=10)
                     result = subprocess.CompletedProcess(proc.args, proc.returncode,
                                                          stdout, stderr)
@@ -109,6 +122,14 @@ exit "$_FRP_CTL_RC"
         self.assertEqual(calls, ["preflight",
                                 "mock-invocation:frp-restore --yes /fixture/not-an-archive"])
 
+    def test_execution_withdrawal_requires_same_interactive_boundary(self):
+        result,calls=self.run_boundary("yes",tty=True,withdraw=True)
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+        self.assertEqual(calls,["preflight","mock-invocation:frp-restore --yes --withdraw-execution /fixture/not-an-archive"])
+        result,calls=self.run_boundary("yes",withdraw=True,bypass=True)
+        self.assertNotEqual(result.returncode,0)
+        self.assertEqual(calls,[])
+
     def test_actual_tty_no_and_default_cancel_without_mock_invocation(self):
         for answer in ("n", ""):
             with self.subTest(answer=answer):
@@ -129,6 +150,81 @@ exit "$_FRP_CTL_RC"
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(calls, ["preflight"])
         self.assertIn("Cancelled", result.stdout + result.stderr)
+
+    @staticmethod
+    def restore_invocations(calls):
+        """Calls that reached the (recording stub of the) restore handler."""
+        return [c for c in calls if c.startswith("mock-invocation:frp-restore")]
+
+    def test_only_an_explicit_yes_restores_and_only_once(self):
+        expected = ["preflight", "mock-invocation:frp-restore --yes /fixture/not-an-archive"]
+        for answer in ("y", "Y", "yes", "YES", "?\ny", "maybe\nyes"):
+            with self.subTest(answer=answer):
+                result, calls = self.run_boundary(answer, tty=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.restore_invocations(calls),
+                                 expected[1:], result.stdout + result.stderr)
+                self.assertEqual(calls, expected)
+
+    def test_cancel_zero_is_not_approval(self):
+        # The shared frpctl_read_abort reports a user cancel (step status 3) as 0 so wizards can
+        # `return $?`. The restore boundary must not hand that 0 to its caller as consent.
+        for answer in ("0", "?\n0", "maybe\n0"):
+            with self.subTest(answer=answer):
+                result, calls = self.run_boundary(answer, tty=True)
+                self.assertEqual(self.restore_invocations(calls), [], result.stdout + result.stderr)
+                self.assertEqual(calls, ["preflight"])
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("Cancelled", result.stdout + result.stderr)
+                self.assertIn("No changes were applied", result.stdout + result.stderr)
+
+    def test_refusal_is_not_approval(self):
+        for answer in ("n", "N", "no", "NO", "", "?\nn", "maybe\nn"):
+            with self.subTest(answer=answer):
+                result, calls = self.run_boundary(answer, tty=True)
+                self.assertEqual(self.restore_invocations(calls), [], result.stdout + result.stderr)
+                self.assertEqual(calls, ["preflight"])
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("Cancelled", result.stdout + result.stderr)
+
+    def test_end_of_input_and_read_errors_are_not_approval(self):
+        cases = (
+            ("end of input", "", {"eof": True}),
+            ("invalid answer then end of input", "maybe", {"eof": True}),
+            ("read error", "", {"read_fail": True}),
+        )
+        for label, answer, kwargs in cases:
+            with self.subTest(case=label):
+                result, calls = self.run_boundary(answer, tty=True, **kwargs)
+                self.assertEqual(self.restore_invocations(calls), [], result.stdout + result.stderr)
+                self.assertEqual(calls, ["preflight"])
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("no changes were applied",
+                              (result.stdout + result.stderr).lower())
+
+    def test_withdraw_execution_follows_the_same_cancel_and_eof_rules(self):
+        for label, answer, kwargs in (("cancel", "0", {}), ("end of input", "", {"eof": True})):
+            with self.subTest(case=label):
+                result, calls = self.run_boundary(answer, tty=True, withdraw=True, **kwargs)
+                self.assertEqual(self.restore_invocations(calls), [], result.stdout + result.stderr)
+                self.assertEqual(calls, ["preflight"])
+
+    def test_help_forms_never_reach_the_restore_handler(self):
+        # The real grammar picks the action; the real dispatcher arm runs only for restore_backup.
+        for tokens in (["--help"], ["-h"], ["?"], ["/var/tmp/x.tar.gz", "--help"]):
+            with self.subTest(tokens=tokens):
+                parsed = grammar.match(["system", "restore"] + tokens, role="server")
+                self.assertEqual(parsed.get("status"), "ok", parsed)
+                self.assertNotEqual(parsed.get("action"), "restore_backup", parsed)
+                for answer in ("y", "yes"):
+                    result, calls = self.run_boundary(answer, tty=True, action=parsed.get("action"))
+                    self.assertEqual(self.restore_invocations(calls), [])
+                    self.assertEqual(calls, ["not-restore:%s" % parsed.get("action")])
+
+    def test_grammar_routes_a_real_restore_to_the_guarded_arm(self):
+        parsed = grammar.match(["system", "restore", "/var/tmp/x.tar.gz"], role="server")
+        self.assertEqual(parsed.get("action"), "restore_backup", parsed)
+        self.assertEqual(parsed.get("path"), "/var/tmp/x.tar.gz")
 
 
 if __name__ == "__main__":

@@ -4,6 +4,13 @@ The current-main client supports Apple Silicon Macs on macOS 11 or newer. It
 uses the same enrollment API and FRP 0.71.0 pin as the Linux client. Intel Macs
 are not supported.
 
+
+## Planned native lifecycle follow-up (NRA-3/4)
+
+The [integrated NRA roadmap](DATA_RELAY_ROADMAP.md) reuses existing Unix Rust I/O helpers and improves event-driven process supervision, bounded streams, timeout/cancel, durable recovery and process-tree cleanup without changing identity, launchd/autostart, account or authorization semantics. Native Apple Silicon lifecycle and upgrade/rollback evidence is required for applicable changes; use focused regressions during development and integrate final qualification with the other NRA changes.
+
+The first-batch native Apple Silicon assets passed build/runtime tests in 49180188173; installed lifecycle remains unqualified. NRA-2B Agent communication and applicable NRA-4A file/process helper integration extend the native Agent scope while preserving macOS CA/proxy, identity, launchd, permissions, NOTE_EXIT checks and cleanup. No unconditional platform rewrite. Qualify actual native install/upgrade/rollback after the expanded batch.
+
 ## Requirements
 
 - Apple Silicon (`arm64`)
@@ -75,3 +82,7 @@ retained and must be released explicitly on the server with:
 ```bash
 unset managed-host <HOST>
 ```
+
+## UEI execution support boundary (target)
+
+Use an approved existing macOS account, preserving real HOME, groups, filesystem rights and user development configuration. Reuse existing launchd and POSIX execution runtime; verify account replacement, supplementary groups, process containment, disconnect and restart on actual Apple Silicon macOS. Do not assume Linux cgroups or qualify from Linux fixtures. Until supported and configured, deny UEI AI execution while preserving existing connectivity.

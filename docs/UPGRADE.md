@@ -3,6 +3,10 @@
 > **Status:** v2.4 development operator guide
 > **Authority:** `VERSION_POLICY.md` is normative for version, channel, tag, and provenance behavior.
 
+## Native Runtime migration/rollback (expanded NRA)
+
+The [integrated NRA roadmap](DATA_RELAY_ROADMAP.md) preserves installed identity, service reservations, trust, policy/SQLite/nonce/job state and public interfaces across the first-batch Egress/MCP/POSIX helpers and additional Egress setup, Management/Agent transport, File/Process Worker and FRP Access transport. Reuse the existing package/provenance and managed-file transaction/rollback contracts; ensure existing supported OS and mixed-version behavior, verified artifact selection and no silent downgrade after a failed native exchange. Do not alter TLS roles, identity, public ports, credential scope or Windows recovery. Grant Relay and full Windows rewrite remain conditional. Refresh native assets/package once after all admitted source changes, then verify native install/upgrade/rollback, exact-source lifecycle, security, load and acceptance. Development package `c1414072` is prior first-batch evidence, not current final qualification or installed activation.
+
 ## 1. Product and Relay Engine versions are separate
 
 ```text
@@ -158,6 +162,8 @@ release provenance
 
 A normal update must not require re-enrollment unless the release explicitly documents an incompatible migration.
 
+Server project update carries a verified Native MCP execution approval into the protected local approval record: only when the operator-applied managed profile is unmodified, its newest rollout receipt is still `applied`, the accounts still exist with the same UID and the approving AI Access rules are currently effective (enabled, unexpired, identity active). Exactly the same account set, roots, default directory and administrative intent are approved and exactly those effective rules are bound to the legacy account; nothing is inferred or widened. A present record (approved or withdrawn), missing/rolled-back/mismatched evidence, an expired or revoked grant or any conflict creates nothing and prints `EXECUTION_APPROVAL_OWNER_ACTION`; the owner then runs `sudo drlink system execution configure`. The migration is the last mutation of the update; the software-rollback snapshot of that same update may undo only the approval it created (owner-private `execution-migration.json`), never a reapproved, withdrawn or foreign generation.
+
 The planned [Rust Native Universal MCP migration](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30) additionally preserves current AI identities, credentials and revocations, pending approvals, permissions, durable job records, audit and the public MCP issuer/resource, TLS certificates and unrelated Nginx virtual hosts. Verify actual previous-artifact upgrade, restart and rollback on compatible current state; do not restore stale token or policy snapshots over new activity. Remove the obsolete Python public MCP server and selectors only after qualified parity; rollback uses the verified prior artifact, not a parallel live legacy server. Keep required data migrations and unrelated Agent/egress fallback behavior. Drain or explicitly cancel transient Server-local running jobs before service cutover; preserve the existing restart/ownership semantics (old transient job IDs are not portable). Do not replay interrupted commands or report fabricated success; record incomplete output and reconcile durable Managed Host jobs using the existing recovery contract.
 
 ## 6. Control-plane migration
@@ -215,3 +221,7 @@ Relay Engine is the pinned upstream `fatedier/frp` dependency.
 Stable publication requires the exact qualified HEAD, immutable tag, immutable artifacts, checksums, release manifest, release notes, and required E2E evidence.
 
 If product/dependency/generated release bytes change after final qualification, qualification must be repeated according to `RELEASE_CHECKLIST.md`.
+
+## UEI migration, downgrade and restore floor (target)
+
+Version negotiation and persisted state must deny incompatible or unconfigured AI execution on both Server and Agent, including an old installed executor, restored backup and supported rollback. Legacy root/SYSTEM or old admin permission alone never creates a new account grant. Preserve identities, policy and Remote/Internet Access; compare exact previous/proposed approved account state and invalidate stale grants. Drain/revoke tracked jobs before unsafe migration, verify recovery identity and never replay an uncertain command. Reject rollback/restore that cannot maintain the floor rather than silently allowing inherited privilege. Native installed upgrade/downgrade/backup/restore qualification is required before UEI activation.

@@ -484,6 +484,66 @@ def test_lock_order_control_before_resource(tmp: Path) -> None:
     print("LOCK_ORDER_PROOF=PASS")
 
 
+def test_backup_refuses_active_tls_issuance(tmp: Path) -> None:
+    root = tmp / "tls-backup"
+    seed_tree(root)
+    archive = tmp / "tls-active.tar.gz"
+    # Real flock held across the actual backup subprocess, just as an
+    # issuer holds it while the external ACME server is responding.
+    with LOCKS.ExclusiveFileLock(root / "var/lib/drlink/mcp-tls-issuance.lock", timeout=0):
+        result = run_cli(root, "frp-backup", [str(archive)], timeout=10)
+        assert result.returncode != 0, result.stdout
+        assert "TLS issuance" in result.stderr, result.stderr
+        assert not archive.exists()
+        # No long lifecycle lock is acquired while waiting for issuance.
+        with LOCKS.acquire_lifecycle_lock(root, timeout=0):
+            pass
+    result = run_cli(root, "frp-backup", [str(archive)], timeout=10)
+    assert result.returncode == 0 and archive.is_file(), result.stderr
+    print("BACKUP_TLS_ISSUANCE_EXCLUSION=PASS")
+
+
+def test_shell_tls_maintenance_interoperates(tmp: Path) -> None:
+    root = tmp / "tls-shell"
+    lock = root / LOCKS.TLS_ISSUANCE_LOCK_REL
+    lock.parent.mkdir(parents=True)
+    common = ROOT / "lib/frp-common.sh"
+    script = ('source "$1"; frp_acquire_tls_maintenance_lock "$2" || exit 42; '
+              'printf "READY\n"; read -r reply; frp_release_tls_maintenance_lock')
+    argv = ["bash", "-c", script, "tls-lock", str(common), str(lock)]
+    with LOCKS.acquire_tls_issuance_lock(root):
+        denied = subprocess.run(argv, input="done\n", capture_output=True, text=True, timeout=10)
+        assert denied.returncode == 42, denied
+        assert "TLS issuance" in denied.stderr
+    proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
+    try:
+        import select
+        assert select.select([proc.stdout], [], [], 10)[0], "shell lock readiness timeout"
+        assert proc.stdout.readline().strip() == "READY"
+        try:
+            with LOCKS.acquire_tls_issuance_lock(root):
+                raise AssertionError("Python acquired the shell-owned issuance lock")
+        except LOCKS.LockTimeout:
+            pass
+        out, err = proc.communicate("done\n", timeout=10)
+        assert proc.returncode == 0, (out, err)
+        with LOCKS.acquire_tls_issuance_lock(root):
+            pass
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate()
+    assert lock.stat().st_mode & 0o777 == 0o600
+    with LOCKS.acquire_lifecycle_lock(root):
+        try:
+            with LOCKS.acquire_tls_issuance_lock(root):
+                raise AssertionError("reverse lock order accepted")
+        except LOCKS.LockTimeout as exc:
+            assert "must precede" in str(exc)
+    print("SHELL_TLS_MAINTENANCE_EXCLUSION=PASS")
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory() as name:
         tmp = Path(name)
@@ -492,6 +552,8 @@ def main() -> int:
             test_backup_vs_real_mutations(tmp)
             test_access_interactive_toctou(tmp)
             test_lock_order_control_before_resource(tmp)
+            test_backup_refuses_active_tls_issuance(tmp)
+            test_shell_tls_maintenance_interoperates(tmp)
         finally:
             os.environ.pop("FRP_DEPLOY_TEST_ROOT", None)
             os.environ.pop("FRP_CONTROL_STATE_LOCK_TIMEOUT", None)

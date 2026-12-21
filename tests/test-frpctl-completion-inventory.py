@@ -32,7 +32,7 @@ class CompletionInventoryTests(unittest.TestCase):
             "set network-object office type cidr ": ["value"],
             "set network-object office value type ": ["type"],
             "set network-object office type cidr value 192.0.2.0/24 ": [],
-            "set service-object database ": ["type", "port"],
+            "set service-object database ": ["type", "port", "application"],
             "set service-object database type ": ["tcp", "udp", "fixed-tcp"],
             "set service-object database type tcp port ": [],
             "set remote-access office ": ["mode", "source", "destination", "service", "expires", "enabled", "disabled"],
@@ -65,8 +65,9 @@ class CompletionInventoryTests(unittest.TestCase):
             "permission-group": ["members"],
             "permission-object": ["permissions"],
             "internet-access": ["mode", "source", "destination", "service", "expires", "enabled", "disabled"],
-            "ai-access": ["source", "destination", "permission", "paths", "accounts", "default-account", "expires", "enabled", "disabled"],
-            "remote-service": ["destination", "service", "enabled", "disabled"],
+            "ai-access": ["source", "destination", "permission", "paths", "accounts", "default-account", "execution", "expires", "enabled", "disabled"],
+            "remote-service": ["destination", "service", "hostname", "publication", "application", "public-scheme", "tls",
+                               "origin-host", "origin-tls-name", "origin-trust", "enabled", "disabled"],
         }.items():
             role = "client" if resource == "remote-service" else "server"
             line = "set %s example " % resource
@@ -82,14 +83,33 @@ class CompletionInventoryTests(unittest.TestCase):
         for resource in ("internet-access",):
             self.assertEqual(GRAMMAR.completion_candidates(
                 "set %s example mode " % resource, "server", [], {}, []), ["whitelist"])
+        # After `enabled` only the documented optional web-intent fields remain.
         self.assertEqual(GRAMMAR.completion_candidates(
             "set remote-service example destination this-host service ssh enabled ",
-            "client", [], {}, []), [])
+            "client", [], {}, []),
+            ["hostname", "publication", "application", "public-scheme", "tls",
+             "origin-host", "origin-tls-name", "origin-trust"])
         line = "set remote-access example "
         rendered = GRAMMAR.format_tab_candidates(line,
             GRAMMAR.completion_candidates(line, "server", [], {}, []), "server")
         self.assertNotIn("Remote Services", rendered)
         self.assertNotIn("System", rendered)
+
+    def test_completion_fields_match_documented_cli_contract(self):
+        """Every field Tab offers for the fields added after the original inventory must
+        be documented in CLI_REFERENCE.md / AI_ACCESS_MCP.md, so a field cannot appear
+        in the grammar without its documented contract (and vice versa for the tests)."""
+        cli = (ROOT / "docs/CLI_REFERENCE.md").read_text(encoding="utf-8")
+        ai = (ROOT / "docs/AI_ACCESS_MCP.md").read_text(encoding="utf-8")
+        self.assertIn("set service-object <NAME> application <tcp|http|https>", cli)
+        for field in ("hostname", "application", "public-scheme", "tls",
+                      "origin-host", "origin-tls-name", "origin-trust", "publication fqdn"):
+            with self.subTest(field=field):
+                self.assertIn(field, cli)
+        self.assertIn("execution", ai)
+        offered = set(GRAMMAR.completion_candidates("set remote-service example ", "client", [], {}, []))
+        self.assertTrue({"hostname", "application", "public-scheme", "tls", "origin-host",
+                         "origin-tls-name", "origin-trust"} <= offered)
 
     def test_managed_host_completion(self):
         hits = GRAMMAR.completion_candidates(

@@ -456,6 +456,17 @@ if grep -q 'restart drlink-server' "$SRV/var/lib/drlink/install-actions.log"; th
   restart_n="$(grep -c 'restart drlink-server' "$SRV/var/lib/drlink/install-actions.log" || true)"
   [[ "$restart_n" -le 2 ]] || fail "too many frps restarts: $restart_n"
 fi
+# frp_server_main must hand its TLS maintenance lock back when it returns. A
+# lock fd left open by this call would block every later server operation that
+# runs in the same shell (here: the interrupted-install retry further down).
+python3 - "$SRV/var/lib/drlink/mcp-tls-issuance.lock" <<'PY' || fail "TLS maintenance lock still held after frp_server_main returned"
+import fcntl, sys
+with open(sys.argv[1], "a") as handle:
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        raise SystemExit(1)
+PY
 pass "SERVER_REINSTALL_IDEMPOTENT"
 pass "SERVER_CA_PRESERVED"
 pass "SERVER_TOKEN_PRESERVED"
@@ -567,6 +578,7 @@ unset FRP_CONTROL_PUBLIC_PORT FRP_CONTROL_LISTEN_PORT \
   FRP_ALLOCATOR_URL FRP_ALLOCATOR_PUBLIC_URL FRP_LISTEN_HOST FRP_CONTROL_BIND_ADDR \
   FRP_TRANSPORT FRP_MODE_SWITCH EXISTING_DEPLOYMENT_MODE EXISTING_ALLOCATOR_URL \
   FRP_SERVER_CONFIG FRP_PKI_DIR FRP_CONFIRM_MODE_SWITCH || true
+toml_identity_before="$(stat -c '%i:%s:%y:%z' "$S443/etc/frp/frps.toml")"
 if ! frp_server_main >"$WORKDIR/s443-re.out" 2>"$WORKDIR/s443-re.err"; then
   cat "$WORKDIR/s443-re.out" "$WORKDIR/s443-re.err" >&2
   fail "single443 reinstall"
@@ -574,6 +586,9 @@ fi
 grep -q 'proxy_ssl_name localhost;' "$S443/etc/drlink/frontend.conf" \
   || fail "reinstall lost localhost backend identity"
 [[ -f "$S443/etc/systemd/system/drlink-frontend.service" ]] || fail "reinstall dropped frontend unit"
+# A running frps is fenced by the identity of frps.toml; an identical reinstall must keep it.
+[[ "$(stat -c '%i:%s:%y:%z' "$S443/etc/frp/frps.toml")" == "$toml_identity_before" ]] \
+  || fail "idempotent reinstall replaced identical frps.toml (invalidates running frps registration authority)"
 pass "NGINX_SINGLE443_REINSTALL_IDEMPOTENT"
 unset FRP_INSTALL_HOOK_NGINX_PACKAGE_INSTALLED FRP_INSTALL_HOOK_NGINX_SERVICE_ACTIVE \
   FRP_INSTALL_HOOK_NGINX_SERVICE_ENABLED || true

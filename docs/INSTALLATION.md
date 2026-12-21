@@ -3,6 +3,9 @@
 > **Status:** v2.4 development operator guide
 > **Authority:** Product semantics are defined by `PRODUCT_MASTER.md` and the CLI Master. Release provenance rules are defined by `VERSION_POLICY.md`.
 
+
+> **Native Runtime scope update (2026-12-14):** The [expanded NRA roadmap](DATA_RELAY_ROADMAP.md) adds native Management/Agent transport and bounded helpers to the existing candidate; preserve supported OS, Server-mediated artifact/dependency flow, existing Direct/single-443 endpoint, enrollment trust and managed-file verification. Grant Relay stays on its existing management TLS path unless conditional NRA-5A is resolved without changing this contract. Additional source work precedes one integrated asset/package rebuild and actual install/update/rollback qualification. No current installation completion or new public port is inferred.
+
 ## 1. Installation model
 
 Data Relay Link has two runtime roles:
@@ -288,3 +291,7 @@ uninstall/reinstall where required by the release gate
 ```
 
 Use `RELEASE_VALIDATION.md` and the exact release checklist for candidate qualification.
+
+## UEI host setup (target; not yet supported)
+
+Enrollment and connectivity remain unchanged. Before enabling UEI execution, select one existing host OS account through the existing guided administration flow; optional alternative/admin accounts require explicit review. Do not change the Agent service account, copy Git credentials, use sudo-prefix or chown repair. Missing eligibility or mixed-version peers deny AI execution only; Doctor distinguishes installed connectivity from execution readiness. Install/repair must package the existing execution owner, launcher and native workers consistently without creating a parallel service engine. No new install command is advertised before qualification.

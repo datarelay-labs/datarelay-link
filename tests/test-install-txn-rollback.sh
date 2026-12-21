@@ -21,7 +21,7 @@ mkdir -p \
   "$TREE/var/lib/drlink/bootstrap"
 
 # Pre-cutover Direct state
-printf 'mode=direct\n' >"$TREE/etc/drlink/config.json"
+printf '{"mode":"direct"}\n' >"$TREE/etc/drlink/config.json"
 printf 'bindPort = 443\n' >"$TREE/etc/frp/frps.toml"
 printf 'token-secret\n' >"$TREE/etc/frp/server_token"
 chmod 600 "$TREE/etc/frp/server_token"
@@ -43,7 +43,7 @@ python3 "$ROOT/lib/frp_install_txn.py" snapshot --root "$TREE" --dest "$SNAP" \
   || fail "snapshot"
 
 # Mutate toward single443 mixed state
-printf 'mode=single443\n' >"$TREE/etc/drlink/config.json"
+printf '{"mode":"single443"}\n' >"$TREE/etc/drlink/config.json"
 printf 'bindPort = 7000\n' >"$TREE/etc/frp/frps.toml"
 printf 'frontend\n' >"$TREE/etc/drlink/frontend.conf"
 printf 'unit-frontend\n' >"$TREE/etc/systemd/system/drlink-frontend.service"
@@ -58,7 +58,7 @@ printf 'CA-rotated' >"$TREE/etc/drlink/pki/ca.key"
 python3 "$ROOT/lib/frp_install_txn.py" restore --root "$TREE" --dest "$SNAP" \
   || fail "restore"
 
-grep -q 'mode=direct' "$TREE/etc/drlink/config.json" || fail "config not restored"
+grep -q '"mode":"direct"' "$TREE/etc/drlink/config.json" || fail "config not restored"
 grep -q 'bindPort = 443' "$TREE/etc/frp/frps.toml" || fail "toml not restored"
 [[ ! -f "$TREE/etc/drlink/frontend.conf" ]] || fail "frontend.conf should be absent again"
 [[ ! -f "$TREE/etc/systemd/system/drlink-frontend.service" ]] || fail "frontend unit should be absent again"

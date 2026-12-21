@@ -47,6 +47,9 @@ FRP_ALLOCATOR_RUNTIME_HELPERS=(
   frp_server_config.py
   frp_version_identity.py
   frp_hostname.py
+  frp_egress_runtime.py
+  frp_policy_fingerprint.py
+  frp_state_paths.py
 )
 # Long-running Access plugin import closure (server/frp-access-plugin.py loads
 # its helpers by path, and they import each other, including lazily). The
@@ -86,6 +89,13 @@ FRP_ACCESS_RUNTIME_HELPERS=(
   frp_server_config.py
   frp_version_identity.py
   frp_hostname.py
+  drlink_agent_proxy.py
+  drlink_install_grant.py
+  drlink_install_transport.py
+  frp_egress_runtime.py
+  frp_pki.py
+  frp_policy_fingerprint.py
+  frp_state_paths.py
 )
 # Long-running Egress gateway and TCP egress import closure (shared: both
 # processes load frp_egress_control/frp_egress_runtime and the policy modules).
@@ -126,6 +136,20 @@ FRP_EGRESS_RUNTIME_HELPERS=(
   frp_server_config.py
   frp_version_identity.py
   frp_hostname.py
+  drlink_agent_proxy.py
+  drlink_install_grant.py
+  drlink_install_transport.py
+  drlink_egress_broker.py
+  drlink_egress_handoff.py
+  drlink_egress_worker.py
+  native/x86_64-unknown-linux-gnu/drlink-egress-worker
+  native/x86_64-unknown-linux-gnu/libdrlink_egress.so
+  native/x86_64-unknown-linux-gnu/runtime-build.json
+  native/aarch64-unknown-linux-gnu/drlink-egress-worker
+  native/aarch64-unknown-linux-gnu/libdrlink_egress.so
+  native/aarch64-unknown-linux-gnu/runtime-build.json
+  frp_pki.py
+  frp_state_paths.py
 )
 # Policy modules imported by the access plugin and both egress gateways. These
 # services keep the code they loaded at start, so a change to any file listed
@@ -134,6 +158,10 @@ FRP_POLICY_RUNTIME_MODULES=(
   drlink_runtime_policy.py
   drlink_control_db.py
   drlink_control_plane.py
+  drlink_transitions.py
+  drlink_references.py
+  drlink_rule_expiry.py
+  drlink_expiry_relay.py
   drlink_v24.py
   frp_policy_fingerprint.py
 )
@@ -179,6 +207,20 @@ FRP_MCP_BRIDGE_RUNTIME_HELPERS=(
   frp_public_suffix.py
   frp_version_identity.py
   frp_hostname.py
+  drlink-mcp-server
+  drlink_mcp_control.py
+  native/x86_64-unknown-linux-gnu/drlink-mcp-server
+  native/x86_64-unknown-linux-gnu/libdrlink_mcp_runtime.so
+  native/x86_64-unknown-linux-gnu/mcp-server-build.json
+  native/x86_64-unknown-linux-gnu/runtime-build.json
+  native/aarch64-unknown-linux-gnu/drlink-mcp-server
+  native/aarch64-unknown-linux-gnu/libdrlink_mcp_runtime.so
+  native/aarch64-unknown-linux-gnu/mcp-server-build.json
+  native/aarch64-unknown-linux-gnu/runtime-build.json
+  frp_egress_runtime.py
+  frp_pki.py
+  frp_policy_fingerprint.py
+  frp_state_paths.py
 )
 _FRP_UPGRADE_MUTATION_STARTED=0
 _FRP_UPGRADE_ROLLBACK_DONE=0
@@ -636,8 +678,24 @@ frp_server_upgrade_stage() {
   done < <(frp_server_upgrade_destinations "$source")
 }
 
+frp_server_upgrade_check_execution_floor() {
+  local staged="$1" floor_lib
+  # This running updater owns compatibility; the candidate is inspected only
+  # as data, not executed to decide its own eligibility.
+  floor_lib="$(dirname "$(_frp_project_files_py)")"
+  python3 - "$floor_lib" "$(frp_server_fs /)" "$staged" <<'PYFLOOR' || return 1
+import sys
+sys.path.insert(0,sys.argv[1])
+from frp_server_config import assert_server_execution_payload_compatible,ConfigError
+try:assert_server_execution_payload_compatible(sys.argv[2],sys.argv[3])
+except (ConfigError,OSError,ValueError) as exc:
+    raise SystemExit(str(exc))
+PYFLOOR
+}
+
 frp_server_upgrade_validate_staged() {
   local staged="$1" file extra=()
+  frp_server_upgrade_check_execution_floor "$staged" || return 1
   if frp_server_upgrade_is_single443; then
     extra+=(--single443)
   fi
@@ -1107,6 +1165,24 @@ frp_server_upgrade_restore_snapshot_files() {
   return 0
 }
 
+frp_server_upgrade_migrate_execution_approval() {
+  # Carry over only a verified, unexpired operator approval; never create one.
+  local snapshot="$1" py out rc=0
+  py="$(frp_server_fs /usr/local/lib/drlink/frp_server_config.py)"
+  [[ -f "$py" ]] || return 0
+  if [[ "${FRP_SERVER_UPGRADE_HOOK_FAIL:-}" == "execution-migration" ]]; then
+    echo "ERROR: simulated execution approval migration failure" >&2
+    return 1
+  fi
+  out="$(python3 "$py" migrate-execution-approval --root "$(frp_server_fs /)" --snapshot "$snapshot")" || rc=$?
+  [[ -z "$out" ]] || printf '%s\n' "$out"
+  if [[ "$rc" -eq 0 && "${FRP_SERVER_UPGRADE_HOOK_FAIL:-}" == "execution-migration-committed" ]]; then
+    echo "ERROR: simulated failure after the execution approval was committed" >&2
+    return 1
+  fi
+  return "$rc"
+}
+
 frp_server_upgrade_rollback() {
   local snapshot="$1"
   # Runtime restoration may need SQLite writes; never keep our copy guard.
@@ -1141,7 +1217,10 @@ frp_server_upgrade_rollback() {
     _FRP_UPGRADE_IN_ROLLBACK=0
     return 1
   fi
-  if ! frp_server_upgrade_verify_rollback_health; then
+  if ! frp_server_upgrade_verify_rollback_health ||
+      { [[ -n "${external_baseline:-}" && -s "$external_baseline" ]] &&
+        ! python3 "$staged/usr/local/lib/drlink/frp_frontend.py" \
+          --external-root "$(frp_server_fs /)" --external-health-verify "$external_baseline" --external-health-rollback; }; then
     echo "UPGRADE_ROLLBACK=FAIL"
     echo "RECOVERY_REQUIRED=YES"
     frp_emit_update_rollback_recovery_guidance
@@ -1593,6 +1672,7 @@ frp_server_apply_project_upgrade() {
   local source="$1" check_only="${2:-0}"
   local version_file previous target staged snapshot backups preserved_before
   local restart_frps=0 restart_alloc=0 restart_access=0 restart_egress=0 restart_tcp_egress=0 restart_frontend=0 restart_mcp=0 rel
+  local frontend_unit_changed=0
   local resolved_channel resolved_ref
   local candidate_meta target_channel target_ref
   local installed_channel installed_ref installed_bundle target_bundle
@@ -1730,7 +1810,7 @@ frp_server_apply_project_upgrade() {
     external_path="$(frp_server_fs /etc/drlink/frontend-external-vhosts.json)"
     external_live="$(frp_server_fs /etc/drlink/frontend.conf)"
     if [[ -e "$external_path" || -L "$external_path" ]] ||
-        { [[ -f "$external_live" ]] && grep -q 'DRLINK_EXTERNAL_VHOST_SHA256=' "$external_live"; }; then
+        { [[ -f "$external_live" ]] && grep -Eq 'DRLINK_EXTERNAL_VHOST_SHA256=|(^|[[:space:]])include[[:space:]]' "$external_live"; }; then
       if ! external_digest="$(python3 "$staged/usr/local/lib/drlink/frp_frontend.py" \
           --external-root "$(frp_server_fs /)" --external-intent-digest)"; then
         echo "ERROR: external frontend intent is invalid; previous frontend preserved." >&2
@@ -1769,16 +1849,34 @@ frp_server_apply_project_upgrade() {
     return 1
   fi
 
+  if ! python3 "$staged/usr/local/lib/drlink/frp_frontend.py" \
+      --external-root "$(frp_server_fs /)" --assert-web-relay-quiescent; then
+    echo "State mutation             : NO"
+    frp_emit_failure_class STAGING_FAILED
+    return 1
+  fi
+
   # Before mutation: adopt legacy shared marker into the server path when
   # unambiguous. Never inspect or clear the client marker.
   frp_txn_adopt_legacy_marker server || return 1
 
   frp_acquire_server_lock || return 1
   trap 'frp_server_upgrade_release_locks; rm -rf "'"$staged"'"' RETURN
+  frp_acquire_tls_maintenance_lock "$(frp_server_fs /var/lib/drlink/mcp-tls-issuance.lock)" || return 1
+  # Recheck under the existing lifecycle lock before snapshot/mutation.
+  frp_server_upgrade_check_execution_floor "$staged" || return 1
   backups="$(frp_server_fs /var/lib/drlink/backups)"
   snapshot="${backups}/project-update-$(date -u +%Y%m%dT%H%M%SZ)"
   FRP_INSTALL_SNAPSHOT="$snapshot"
+  local external_baseline="$snapshot/external-ingress-before.json"
   frp_server_create_snapshot "$snapshot" || return 1
+  if frp_server_upgrade_is_single443 && ! frp_server_skip_systemd; then
+    if ! (umask 077; python3 "$staged/usr/local/lib/drlink/frp_frontend.py" \
+        --external-root "$(frp_server_fs /)" --external-health-snapshot >"$external_baseline" && sync -f "$external_baseline"); then
+      echo "ERROR: external ingress baseline unavailable; no product files changed." >&2
+      return 1
+    fi
+  fi
   frp_prune_backup_dirs "$backups" "$FRP_SERVER_UPGRADE_BACKUP_KEEP" "$snapshot"
 
   frp_server_upgrade_changed "$staged" etc/systemd/system/drlink-server.service && restart_frps=1
@@ -1810,7 +1908,10 @@ frp_server_apply_project_upgrade() {
   done
   frp_server_upgrade_any_helper_changed "$staged" "${FRP_EGRESS_RUNTIME_HELPERS[@]}" && restart_tcp_egress=1
   if frp_server_upgrade_is_single443; then
-    frp_server_upgrade_changed "$staged" etc/systemd/system/drlink-frontend.service && restart_frontend=1
+    if frp_server_upgrade_changed "$staged" etc/systemd/system/drlink-frontend.service; then
+      restart_frontend=1
+      frontend_unit_changed=1
+    fi
   fi
   frp_server_upgrade_changed "$staged" etc/systemd/system/drlink-mcp-bridge.service && restart_mcp=1
   for rel in "${FRP_MCP_BRIDGE_RUNTIME_HELPERS[@]}"; do
@@ -1827,6 +1928,13 @@ frp_server_apply_project_upgrade() {
   trap 'if [[ "${_FRP_UPGRADE_ERRTRACE_WAS}" != "1" ]]; then set +E; fi; trap - ERR; frp_server_upgrade_release_locks; rm -rf "'"$staged"'"' RETURN
 
   frp_server_upgrade_acquire_db_guard || return 1
+  if ! python3 "$staged/usr/local/lib/drlink/frp_frontend.py" \
+      --external-root "$(frp_server_fs /)" --assert-web-relay-quiescent; then
+    echo "State mutation             : NO"
+    frp_emit_failure_class STAGING_FAILED
+    return 1
+  fi
+
   preserved_before="$(frp_server_upgrade_preserved_digest)"
 
   FRP_TXN_RELEASE_CHANNEL="$target_channel" \
@@ -1993,8 +2101,20 @@ frp_server_apply_project_upgrade() {
     frp_server_health_mcp_bridge || { frp_server_upgrade_rollback "$snapshot"; return 1; }
   fi
   if [[ "$restart_frontend" == "1" ]]; then
-    frp_server_restart_unit drlink-frontend || { frp_server_upgrade_rollback "$snapshot"; return 1; }
+    if [[ "$frontend_unit_changed" == "1" ]]; then
+      frp_server_restart_unit drlink-frontend || { frp_server_upgrade_rollback "$snapshot"; return 1; }
+    else
+      frp_server_reload_frontend || { frp_server_upgrade_rollback "$snapshot"; return 1; }
+    fi
     frp_server_health_frontend || { frp_server_upgrade_rollback "$snapshot"; return 1; }
+  fi
+  if [[ -s "$external_baseline" ]]; then
+    if ! python3 "$staged/usr/local/lib/drlink/frp_frontend.py" \
+        --external-root "$(frp_server_fs /)" --external-health-verify "$external_baseline"; then
+      frp_server_upgrade_rollback "$snapshot"
+      frp_emit_failure_class HEALTH_CHECK_FAILED
+      return 1
+    fi
   fi
   if [[ "$restart_frps" != "1" ]]; then
     frp_server_health_frps || { frp_server_upgrade_rollback "$snapshot"; return 1; }
@@ -2019,6 +2139,14 @@ frp_server_apply_project_upgrade() {
     echo "ERROR: simulated runtime convergence failure" >&2
     frp_server_upgrade_rollback "$snapshot"
     frp_emit_failure_class HEALTH_CHECK_FAILED
+    return 1
+  fi
+
+  # Last mutation before the version write: the approval record is the commit
+  # point and a later failure rolls back through the snapshot-owned receipt.
+  if ! frp_server_upgrade_migrate_execution_approval "$snapshot"; then
+    frp_server_upgrade_rollback "$snapshot"
+    frp_emit_failure_class EXECUTION_APPROVAL_MIGRATION_FAILED
     return 1
   fi
 

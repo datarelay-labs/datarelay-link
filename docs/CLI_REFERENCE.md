@@ -6,6 +6,9 @@
 
 This document is a compact public command reference. The Master defines exact semantics when an example here is abbreviated.
 
+
+> **Native Runtime scope update (2026-12-14):** Internal native runtime implementation is tracked by the [expanded NRA roadmap](DATA_RELAY_ROADMAP.md); no public CLI grammar, defaults, role permissions or tool semantics change as a result of that roadmap update.
+
 ## 1. Command model
 
 Inside the REPL:
@@ -616,6 +619,30 @@ Endpoint : Pending allocation
 
 After reconnect, DRLink synchronizes, allocates/activates, and transitions to `HEALTHY` only when the current runtime generation is verified. If stored state says `HEALTHY` but the active Agent generation cannot be verified, `show remote-service <NAME>` remains `DEGRADED` and explains that verification is unavailable. The operator can follow `system diagnostics`, `system synchronize`, then `show remote-service <NAME>`; a `DEGRADED` projection alone does not establish that real target traffic is down.
 
+### Implemented HSI preparation fields (development candidate)
+
+`set service-object <NAME> application <tcp|http|https>` classifies ordinary TCP Service Objects without changing their transport or publishing a new endpoint. Verified new HTTP/HTTPS presets carry explicit intent; legacy objects are not classified by name or port. Omission preserves existing ordinary TCP intent. The same optional `application` field is supported for Server Service Objects in ConfigurationBundle.
+
+`set server publication-domain <FQDN>` and `unset server publication-domain` configure the independent publication suffix in Server Settings. No DNS, TLS, existing endpoint, listener or control/bootstrap authority changes occur. FQDN default publication and Server certificate activation remain planned.
+
+`set server web-relay-pool <START> <END>` and `unset server web-relay-pool` configure an explicit, disjoint private Relay port interval (minimum four ports; no default). Existing Server Settings and status surfaces show configuration only. Canonical registry/SQLite validation rejects overlapping infrastructure, published, Fixed TCP, retained Direct and private lease reservations. Clearing or moving a pool cannot discard retained leases. No listener, service, or public endpoint is activated by this configuration. Native qualification remains pending.
+
+`system certificate remote-service import <CERT> <KEY> [CHAIN]` validates and stages one DNS SAN set in the Server-only secret store. When no Relay is retained, same-scope import atomically replaces staged material. With retained Relay ownership, it queues a nonselectable candidate without changing the selected revision. Overlapping identical SANs across distinct sets are rejected. `system certificate remote-service status` lists only public certificate metadata and staging state. `system certificate remote-service preflight` reports publication-domain wildcard coverage, deployment mode, per-assigned-FQDN certificate coverage for Server TLS termination (HTTP and passthrough are marked NOT_REQUIRED), and remaining prerequisites without DNS or listener changes. Exact SAN selection precedes wildcard; expired, invalid or ambiguous higher-priority matches fail closed rather than falling back. Use `system certificate remote-service promote <SCOPE> <REVISION> <CANDIDATE-REVISION>` to select after verified Relay retirement, or request supervised live selection on an exact ACTIVE native generation. `system certificate remote-service rollback <SCOPE> <REVISION>` similarly requests live rollback to the one retained valid prior certificate with a fresh revision, or restores it when quiescent. A live request expires after ten minutes, is bound to the current boot and native generation, and is NOT ACTIVE until all serving owners consent and the Supervisor confirms the journal and finalizes every lease. Check `status` for the current and pending revisions; an expired or changed request requires renewed operator confirmation. `system certificate remote-service discard <SCOPE> <REVISION> <CANDIDATE-REVISION>` removes the pending candidate/request while preserving the current certificate and renewal policy. All commands require confirmation and exact observed revision(s). Reimport never promotes a queued candidate. These commands use the existing Certificates menu. STAGED is not ACTIVE; no browser-trust or runtime activation claim follows from a certificate record. Confirmed `system certificate remote-service issue <FQDN> [auto-renew]` supports first issuance on a quiescent public single443 candidate. `system certificate remote-service renew <FQDN> <REVISION> [auto-renew]` may also use the exact existing native HTTP-01 vhost without replacing or reloading the frontend. It stages the newly issued material and requests supervised live selection; the current certificate stays selected until all owner consents and journal/lease finalization. The existing timer renews only opted-in exact scopes and reports pending selections separately. Expired or changed selection requests require renewed confirmation; no automatic replay. `system certificate remote-service revoke <SCOPE> <REVISION>` withdraws the local staged scope and fences current plan authority; active worker material and port reservations require supervised retirement. This is not CA revocation or secure erasure of backups. Backup/restore includes the secret tree; support output does not expose the material.
+
+### Copy-ready public connection endpoints
+
+`show managed-services`, `show managed-host <HOST> remote-services` and Python Agent Remote Service views display the public connection in its client-ready form: `ssh -p 6000 <username>@remote.isoc.ooo`, `http://remote.isoc.ooo:6001`, `https://remote.isoc.ooo:6002`, `https://xyz.remote.isoc.ooo` or `mstsc /v:remote.isoc.ooo:6004`. Replace the SSH username placeholder before running the command. Unknown or explicitly generic TCP remains host:port; unclassified legacy standard origin ports provide display-only hints, never application detection or publication defaults. FQDN uses the configured public scheme, not the origin scheme; PENDING_INGRESS remains not exposed. No configuration, policy, allocation or reachability status changes are made by the view. Windows Agent port-based Remote Service views use the same client-ready formats and cached Service Object application metadata; Windows pending FQDN views now display last-observed reserved URL and PENDING_INGRESS, separately from runtime services.
+
+### Short service commands and explicit pending FQDN (development candidate)
+
+`set remote-service portal service https publication fqdn enabled` reserves an unexposed Server hostname. Optional `hostname auto|FQDN`, `application http|https`, `public-scheme http|https` and `tls server|passthrough` select web intent. Use `show remote-service portal` or `show remote-services` for last-observed PENDING_INGRESS status; `set remote-service portal disabled` changes desired state; `unset remote-service portal` cancels the pending reservation after interactive confirmation. A current authenticated Server catalog and CAS are required for mutations. The existing Remote Service certificate preflight additionally reports read-only ingress review and blockers; REVIEWED_INTENT does not mean reachable, qualified, or active. New reservation writers require pendingWebSelectorCAS: the reviewed Service Object and resolved destination binding are checked inside the Server write transaction, including restores. Older Servers lacking the capability cannot receive new reviewed reservation writes. No active route, raw port, or automatic legacy fallback is created. For new services only, destination defaults to this-host; existing edits retain their destination. On Server, `set managed-host branch remote-service portal service https publication fqdn enabled` creates a pending reservation; `show managed-services` and `show managed-host branch remote-services` report PENDING_INGRESS, and `unset managed-host branch remote-service portal` confirms cancellation. Existing port requests still use the owning Agent queue. Explicit new Service Objects can use `set service-object web application https` (TCP/443) or `set service-object web8080 application http port 8080`; existing objects keep omitted fields. No name/port classification. For an explicitly classified web Service Object, the Agent and managed Server Wizards offer Reserve FQDN instead at Review, then show the effective unexposed web reservation before Apply. Existing pending FQDNs open directly at Review; Edit asks only for the selected field, and Apply rejects a changed publication generation or Server epoch. Inline creation remains on the legacy reviewed port path. Python Agent pending FQDN Bundle Plan/Apply/Export/Rollback source is implemented using authenticated catalog review and publication CAS; see ConfigurationBundle §11. Pending-only changes do not activate the Agent runtime. Windows Agent development source now supports the same explicit pending FQDN set/edit/show/unset commands with authenticated nonce-bound responses, Server epoch/publication CAS, retained last-observed catalog and no legacy offline queue or FRP runtime mutation. Windows guided FQDN create/edit and ConfigurationBundle test/diff/apply/export source now use the same reviewed pending intent. Existing pending FQDNs start at Review; classified new web services offer an explicit FQDN reservation. Pending-only Bundle changes do not activate FRP; mixed Python and Windows Bundles negotiate Server epoch/selector-bound port CAS and exact endpoint restoration. Unverified writes or conflicting compensation require recovery review. Windows has no local revision counter; restore an earlier exported desired-state Bundle explicitly rather than invoking a Server-only revision rollback command. Integrated regression execution, default-new-web and active ingress are still open.
+
+Pending origin options (source only): origin-host <HOST[:PORT]|none>, origin-tls-name <DNS|none>, origin-trust <SERVER-REFERENCE|none>. Set a named CA with system certificate remote-service import-origin-trust <NAME> <CA> on the Server. These fields do not activate an endpoint. Omission preserves existing intent; none clears; TLS passthrough forbids the overrides. Native qualification is deferred.
+
+### Planned HSI-5..9 web-publication extension
+
+Not installed or supported until qualified. See the [CLI Master §32.1](DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md#321-planned-hsi-59--cli-first-httphttps-publication) for the proposed action-first syntax, conditional defaults, roles, migration and certificate workflow. New confirmed HTTP/HTTPS Remote Services will use FQDN by default; existing ports and hostname aliases are preserved. Standard create keeps the current mandatory fields; publication and TLS are optional reviewed edits. Existing System → Server Settings and Certificates are the only guided Server setup locations. Current commands above remain unchanged until the same-HEAD parser/help/catalog and native acceptance are verified.
+
 ## 12. Fixed TCP
 
 Fixed TCP is a Service Object subtype.
@@ -634,7 +661,9 @@ The canonical setup command is `set mcp-server` (MCP Server Settings): Configure
 
 ### MCP Server Settings and AI Access workflow
 
-The single normative workflow is [AI_ACCESS_MCP.md](AI_ACCESS_MCP.md). Managed Hosts owns enrollment; `set mcp-server` owns the unified endpoint, TLS and local execution setup; `set ai-identity` owns verified connection and credential lifecycle; AI Access Rules own Source, Destination, Permission and direct-file paths; only This Server Rules include allowed execution accounts and a default. Managed Hosts keep existing Agent execution with centrally managed AI Access and no additional Agent configuration. System owns shared infrastructure and the local Server execution safety ceiling, not a second independent user-facing account wizard. After OAuth, guide the operator into one reviewed Access Rule flow; skipping it leaves DENY. Built-in permissions need no custom Objects/Groups. AI Access is fixed WHITELIST. Normal requests describe work, not OS accounts: MCP discovers effective accounts and defaults; AI selects an explicitly granted account only when needed. Preserve existing state, public command compatibility and fail-closed enforcement. These are target requirements pending exact-candidate implementation and E2E.
+UEI development source (Linux, pending integrated candidate qualification): `system execution [status|configure|withdraw]` uses the same local reviewed approval workflow on Server and Agent; `set mcp-server` reuses it. Status is stored approval, not a live execution test. Configure/withdraw require the installed host's interactive local administrator. For Rule intent use `set ai-access <RULE> execution host-default` or `accounts <NAME>[,NAME...] default-account <NAME>`; the forms are mutually exclusive. Explicit names require one negotiated Managed Host or server:self. A dynamic trusted group may reference its reviewed nonadministrative host defaults. Rule storage does not approve OS identity, and unqualified targets cannot use the new binding. No automatic migration of legacy Rules or accounts.
+
+The single normative workflow is [AI_ACCESS_MCP.md](AI_ACCESS_MCP.md). Managed Hosts owns enrollment; `set mcp-server` owns the unified endpoint, TLS and local execution setup; `set ai-identity` owns verified connection and credential lifecycle; AI Access Rules own Source, Destination, Permission and direct-file paths; UEI extends execution-account selection to qualified Managed Hosts: configure one existing host default locally, reuse AI Access for authorization, and optionally select another explicitly allowed account. This is the 2026-12-16 target; the Linux UEI development source now implements the local and Rule interfaces below, not a claim of installed-version or release qualification. System owns shared infrastructure and the host-local execution ceiling; reuse existing guided setup, not a separate policy system. After OAuth, guide the operator into one reviewed Access Rule flow; skipping it leaves DENY. Built-in permissions need no custom Objects/Groups. AI Access is fixed WHITELIST. Normal requests describe work, not OS accounts: MCP discovers effective accounts and defaults; AI selects an explicitly granted account only when needed. Preserve existing state, public command compatibility and fail-closed enforcement. Exact-candidate qualification and user E2E remain pending.
 
 
 ```text
@@ -730,3 +759,32 @@ implicit default-DENY-only policy model
 ```
 
 Use the Network/Service/Permission Object model, AI Identity, Remote Service, and plane-specific policy semantics defined by the Master: Remote Access supports BLACKLIST/WHITELIST; Internet Access and AI Access are WHITELIST-only and deny-by-default.
+
+### UEI disaster recovery — development source
+
+Validate an archive with `system backup validate <PATH>`. A UEI archive
+is forensic evidence, not renewed authority. When the live or archived
+state has UEI history, use `system restore <PATH> withdraw-execution`
+and review the interactive confirmation. The internal restore backend
+uses `--withdraw-execution`. Restore requires readable, quiescent
+current execution history; outstanding attempts or reservations deny.
+The existing transaction preserves the original archive and native
+receipt directory, restores network/enrollment configuration, but
+withdraws local execution approval, disables restored AI identities and
+Rules and revokes AI credentials. Automatic rollback likewise does
+not revive execution authority. Reapprove local execution and review
+central AI Access and credentials before enabling execution again.
+Database-only restore of UEI authority, recovery with missing/corrupt
+live execution history, and installed candidate qualification are not
+yet supported. No change to the public TTY confirmation requirement.
+
+**RECOVERY_REQUIRED boundary:** if current execution history is missing,
+corrupt or cannot establish quiescence, or an interrupted UEI restore
+journal is present, stop the ordinary restore/update workflow. Retain
+the pending journal, pre-restore snapshot, original archive and native
+receipts; collect current service/host execution evidence and obtain
+reviewed operator recovery. Do not delete the journal, edit the DB, or
+install an older binary to bypass the floor. Reconcile all remote
+execution attempts before enabling fresh AI Access. Automatic recovery
+of lost execution history is not qualified. Use a separately reviewed
+new-host recovery/re-enrollment plan when the old authority is unrecoverable.

@@ -97,6 +97,12 @@ jobs:
             dist/bootstrap-client.ps1 \
             install-server.sh install-client.sh SHA256SUMS release-manifest.json \
             windows/install-client.ps1 uninstall-server.sh uninstall-client.sh \
+            lib/native/x86_64-unknown-linux-gnu/drlink-egress-worker \
+            lib/native/x86_64-unknown-linux-gnu/drlink-mcp-server \
+            lib/native/x86_64-unknown-linux-gnu/mcp-server-build.json \
+            lib/native/aarch64-unknown-linux-gnu/drlink-egress-worker \
+            lib/native/aarch64-unknown-linux-gnu/drlink-mcp-server \
+            lib/native/aarch64-unknown-linux-gnu/mcp-server-build.json \
             third_party/frp/v0.71.0/QUALIFICATION.json \
             third_party/frp/v0.71.0/SHA256SUMS \
             third_party/frp/v0.71.0/LICENSE \

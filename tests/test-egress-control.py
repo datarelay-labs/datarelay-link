@@ -122,31 +122,41 @@ class EgressPolicyTests(unittest.TestCase):
         return pid, rec
 
     def test_effective_snapshot_chmod_failure_is_reported_without_secrets(self):
-        EG_SERVER.ROOT = str(self.root)
         engine = SimpleNamespace(
             snapshot=lambda: SimpleNamespace(healthy=True), generation=7
         )
-        gateway = SimpleNamespace(
-            cache=SimpleNamespace(engine=engine, path=self.state_path),
-            max_concurrent=4,
-            per_source_limit=2,
-            dns_pending_limit=3,
-            dns_worker_limit=2,
-            dns=SimpleNamespace(workers_busy=0, pending_count=0),
-        )
-        stderr = StringIO()
-        with mock.patch.object(
-            EG_SERVER.os, "chmod", side_effect=PermissionError
-        ), redirect_stderr(stderr):
-            EG_SERVER._write_effective_config("127.0.0.1", 12345, gateway)
+        # Include the runtime field added to the real GatewayState; test both
+        # relay modes rather than silently substituting a stale fixture.
+        for native_broker in (None, SimpleNamespace(
+                runtime_snapshot=lambda: {"active_sessions": 2})):
+            with self.subTest(native=native_broker is not None):
+                gateway = SimpleNamespace(
+                    cache=SimpleNamespace(engine=engine, path=self.state_path),
+                    max_concurrent=4,
+                    per_source_limit=2,
+                    dns_pending_limit=3,
+                    dns_worker_limit=2,
+                    dns=SimpleNamespace(workers_busy=0, pending_count=0),
+                    native_broker=native_broker,
+                )
+                snapshot = self.root / "run/drlink/egress/effective.json"
+                snapshot.unlink(missing_ok=True)
+                stderr = StringIO()
+                with mock.patch.object(
+                    EG_SERVER.os, "chmod", side_effect=PermissionError
+                ), redirect_stderr(stderr):
+                    EG_SERVER._write_effective_config("127.0.0.1", 12345, gateway)
 
-        snapshot = self.root / "run/drlink/egress/effective.json"
-        self.assertTrue(snapshot.is_file())
-        self.assertIn(
-            "effective snapshot permission update failed error=PermissionError",
-            stderr.getvalue(),
-        )
-        self.assertNotIn("secret", stderr.getvalue().lower())
+                self.assertTrue(snapshot.is_file(), stderr.getvalue())
+                doc = json.loads(snapshot.read_text())
+                self.assertEqual(doc["native_worker_runtime"],
+                                 native_broker.runtime_snapshot() if native_broker else None)
+                self.assertEqual(doc["policy_generation"], 7)
+                self.assertIn(
+                    "effective snapshot permission update failed error=PermissionError",
+                    stderr.getvalue(),
+                )
+                self.assertNotIn("secret", stderr.getvalue().lower())
 
     def test_simple_error_response_ignores_disconnected_client_socket(self):
         class DisconnectedSocket:
@@ -554,6 +564,7 @@ class EgressProxyFunctionalTests(unittest.TestCase):
             self.server.shutdown()
         except Exception:
             pass
+        self.server.server_close()
         try:
             self.origin.stop()
         except Exception:
@@ -1392,6 +1403,7 @@ class EgressRelayTests(unittest.TestCase):
             self.server.shutdown()
         except Exception:
             pass
+        self.server.server_close()
         try:
             self._origin_sock.close()
         except Exception:
@@ -1740,6 +1752,20 @@ class EgressHardeningFeatureTests(unittest.TestCase):
         # Recovery after real worker release.
         ips = dns.resolve_validated("hang.dns")
         self.assertEqual(ips, ["1.2.3.4"])
+
+    def test_dns_worker_start_failure_releases_reservations(self):
+        from unittest.mock import patch
+        dns = self.GW.DnsResolver(resolve_fn=lambda _: ["1.2.3.4"],
+                                  pending_limit=1, worker_limit=1)
+        with patch.object(threading.Thread, "start", side_effect=RuntimeError("fixture exhausted")):
+            with self.assertRaisesRegex(Exception, "worker unavailable"):
+                dns.resolve_validated("failed.test")
+        self.assertEqual(dns.pending_count, 0)
+        self.assertEqual(dns.workers_busy, 0)
+        self.assertFalse(dns._inflight)
+        self.assertFalse(dns._queue)
+        self.assertEqual(dns.resolve_validated("healthy.test"), ["1.2.3.4"])
+        self.assertEqual(dns.pending_count, 0)
 
     def test_dns_worker_pool_bound(self):
         gate = threading.Event()

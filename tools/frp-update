@@ -920,11 +920,13 @@ release_update_locks() {
   if [[ -n "${FRP_UPDATE_LOCK_FD:-}" ]]; then
     exec {FRP_UPDATE_LOCK_FD}>&- 2>/dev/null || true
   fi
+  frp_release_tls_maintenance_lock
   cleanup
 }
 trap release_update_locks EXIT
 
 if [[ "$UPDATE_ROLE" == server ]]; then
+  frp_acquire_tls_maintenance_lock "$(frp_path /var/lib/drlink/mcp-tls-issuance.lock)" || exit 1
   _frp_update_server_lock="$(frp_path /var/lib/drlink/server-lifecycle.lock)"
   mkdir -p "$(dirname "$_frp_update_server_lock")"
   require_cmd flock || exit 1

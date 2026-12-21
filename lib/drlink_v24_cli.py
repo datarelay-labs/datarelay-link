@@ -252,7 +252,217 @@ def _public_endpoint_host(plane: ControlPlane, stored: str = "") -> str:
     return stored or "pending"
 
 
-def _agent_authenticated_management(plane, runtime_level):
+def _connection_host(value):
+    """Accept only a host token, never executable shell or URL syntax."""
+    import ipaddress
+    import re
+
+    host = str(value or "").strip()
+    if host in ("", "-", "pending", "unconfigured"):
+        return None
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    try:
+        return str(ipaddress.ip_address(host)) if "%" not in host else None
+    except ValueError:
+        from frp_hostname import normalize_stored_public_hostname
+        try:
+            return normalize_stored_public_hostname(host)
+        except ValueError:
+            return host if re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", host) else None
+
+
+def _connection_protocol(*, service_type=None, object_type=None, application=None,
+                         object_name=None, target_port=None):
+    """Display-only classification; never changes publication or policy."""
+    if object_type is not None and object_type not in ("tcp", "fixed-tcp"):
+        return None
+    if application in ("http", "https"):
+        return application
+    if service_type in ("ssh", "http", "https", "rdp"):
+        return service_type
+    # Built-in SSH/RDP objects use generic TCP application metadata.
+    standard = {22: "ssh", 80: "http", 443: "https", 3389: "rdp"}
+    try:
+        port = int(target_port)
+    except (TypeError, ValueError):
+        return None
+    protocol = standard.get(port)
+    if protocol in ("ssh", "rdp") and str(object_name or "").casefold() == protocol:
+        return protocol
+    # Legacy unclassified TCP services have no application metadata.
+    # Standard origin ports are a presentation hint, not verified intent.
+    return protocol if application is None and object_type in (None, "tcp", "fixed-tcp") else None
+
+
+def _connection_display(host, port, protocol=None, *, pending=False):
+    if pending or port is None:
+        return "Pending allocation"
+    address = _connection_host(host)
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        return "-"
+    if not address or not 1 <= port <= 65535:
+        return "-"
+    authority = "[" + address + "]" if ":" in address else address
+    endpoint = "%s:%d" % (authority, port)
+    if protocol == "ssh":
+        return "ssh -p %d <username>@%s" % (port, address)
+    if protocol in ("http", "https"):
+        return "%s://%s" % (protocol, endpoint)
+    if protocol == "rdp":
+        return "mstsc /v:%s" % endpoint
+    return endpoint
+
+
+def _fqdn_connection_display(host, intent):
+    """Render the proposed public scheme, not the origin application."""
+    import json
+    from frp_hostname import normalize_stored_public_hostname
+    try:
+        if isinstance(intent, str):
+            intent = json.loads(intent)
+        scheme = intent["public_scheme"]
+        address = normalize_stored_public_hostname(host)
+        if scheme in ("http", "https") and address:
+            return "%s://%s" % (scheme, address)
+    except (KeyError, TypeError, ValueError):
+        return "-"
+    return "-"
+
+
+def _agent_connection_display(plane, row):
+    import json
+    catalog = plane.conn.execute(
+        "SELECT payload FROM agent_object_catalog WHERE kind='service-object' "
+        "AND name=? COLLATE NOCASE", (row["service_object"],)
+    ).fetchone()
+    if catalog:
+        try:
+            obj = json.loads(catalog["payload"])
+            if not isinstance(obj, dict):
+                obj = {}
+        except (TypeError, ValueError):
+            obj = {}
+    else:
+        local = v24.get_service_object(plane, row["service_object"])
+        obj = dict(local) if local else {}
+    protocol = _connection_protocol(object_type=obj.get("type"),
+        application=obj.get("application"), object_name=row["service_object"],
+        target_port=obj.get("port"))
+    return _connection_display(_public_endpoint_host(plane, row["endpoint_host"]),
+        row["endpoint_port"], protocol, pending=bool(row["pending_allocation"]))
+
+
+_CONNECTION_DISPLAY_NOTE = (
+    "Replace <username> with your SSH login name. Legacy unclassified TCP "
+    "standard-port hints are not application verification. "
+    "PENDING_INGRESS is a reservation view, not live ingress verification. "
+    "LEGACY_FENCED blocks new connections; existing streams may still be draining. "
+    "Status does not verify target application availability.\n"
+)
+
+
+def _read_managed_service_inventory(plane, sql, params=()):
+    from frp_frontend import port_web_inventory_admission
+    own_snapshot=not plane.conn.in_transaction
+    if own_snapshot:
+        plane.conn.execute("BEGIN")
+    try:
+        rows=plane.conn.execute(sql,params).fetchall()
+        return rows,port_web_inventory_admission(plane,rows)
+    finally:
+        if own_snapshot:
+            plane._rollback_open_transaction()
+
+
+def _show_pending_web_readiness(plane, rows):
+    """Read-only plan diagnostics, never an installed serving observation.
+
+    Use the canonical planner once for the displayed FQDN rows. An exact
+    generation match is necessary before explaining prerequisites; never
+    infer health or exposure from a reviewed plan or from a certificate.
+    """
+    selected=[r for r in rows if r["publication_mode"]=="fqdn"]
+    if not selected:
+        return
+    import frp_frontend as frontend
+    import drlink_mcp_tls as tls
+    import sqlite3
+    try:
+        plan=frontend.plan_pending_web_ingress(plane)
+        routes={r["id"]:r for r in plan["routes"]}
+    except (ControlPlaneError,tls.McpTlsError,OSError,ValueError,KeyError,TypeError,sqlite3.Error):
+        routes={}
+    sys.stdout.write("\nFQDN configuration readiness (live ingress unverified):\n")
+    for row in selected:
+        route=routes.get(row["id"])
+        if (route is None or route["owner_id"]!=row["client_id"]
+                or route["generation"]!=row["row_version"]
+                or route["hostname"]!=row["public_hostname"]):
+            detail="Review unavailable or publication changed; review again."
+        elif route["state"]=="DESIRED_DISABLED":
+            detail="Desired state disabled."
+        elif route["blockers"]:
+            # The planner's messages may contain multiline exception text;
+            # only show a bounded first line in the local operator view.
+            detail="Blocked: "+"; ".join(" ".join(str(b).split())[:240] for b in route["blockers"][:4])
+        elif route["state"]=="REVIEWED_INTENT":
+            detail="Intent reviewed; native ingress and target health not verified."
+        else:
+            detail="Pending ingress review."
+        sys.stdout.write("  %s (%s): %s\n" % (row["name"],row["public_hostname"],detail))
+
+
+class _CatalogRead:
+    """One signed Server catalog read shared by a single `show` invocation.
+
+    The result, or the exception, is remembered so the pending-reservation view
+    and the management-identity check agree and never trigger a second request.
+    """
+
+    def __init__(self, plane):
+        self._plane = plane
+        self._done = False
+        self._value = None
+        self._error = None
+
+    def __call__(self):
+        if not self._done:
+            import drlink_mgmt_sync as mgmt
+            self._done = True
+            try:
+                self._value = mgmt.fetch_server_catalog(self._plane.root)
+            except Exception as exc:
+                self._error = exc
+        if self._error is not None:
+            raise self._error
+        return self._value
+
+
+def _observe_pending_for_show(plane, read):
+    """Return (records, denied).
+
+    Only an *unavailable* Server (handled inside observe_pending_web_agent_records)
+    may fall back to the cached reservations. An authentication, TLS or malformed
+    response is a denial: the cache is NOT presented as current, nothing from the
+    error is shown, and the caller keeps the fail-closed DEGRADED projection.
+    """
+    import drlink_mgmt_sync as mgmt
+    try:
+        return v24.observe_pending_web_agent_records(plane, read_catalog=read), False
+    except mgmt.MgmtSyncError:
+        return [], True
+
+
+_PENDING_DENIED_NOTE = (
+    "Note: Server reservations could not be verified because Server management "
+    "access was refused. Run 'system diagnostics' on this Agent.\n"
+)
+
+
+def _agent_authenticated_management(plane, runtime_level, read=None):
     """One bounded signed Server catalog read before projecting Agent HEALTHY.
 
     FRP transport success is not evidence of an enrolled management identity.
@@ -266,7 +476,7 @@ def _agent_authenticated_management(plane, runtime_level):
         # Explicit local/fault-injection management mode has no remote claim.
         return None
     try:
-        catalog = mgmt.fetch_server_catalog(plane.root)
+        catalog = (read or (lambda: mgmt.fetch_server_catalog(plane.root)))()
         return (
             isinstance(catalog, dict)
             and isinstance(catalog.get('managedHosts'), list)
@@ -575,6 +785,8 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         sys.stdout.write(
             "Service Object: %s\nType : %s\nPort : %s\n" % (sobj["name"], sobj["type"], sobj["port"])
         )
+        if sobj["application"] is not None:
+            sys.stdout.write("Application : %s\n" % sobj["application"])
         return 0
     if res in ("service-groups",):
         _require_server(plane, "Service Groups")
@@ -667,14 +879,16 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             raise ControlPlaneError("Usage: show managed-services")
         # Use the same authoritative publications and status calculation as
         # the per-host view. Include disabled/reserved mappings, not releases.
-        rows = plane.conn.execute(
+        rows, legacy_admission = _read_managed_service_inventory(plane,
             "SELECT s.*, c.label AS host_label, c.hostname AS host_name, "
-            "m.status AS service_status, m.pending_allocation, m.runtime_verified "
+            "m.status AS service_status, m.pending_allocation, m.runtime_verified, "
+            "o.name AS object_name, o.type AS object_type, o.application AS object_application "
             "FROM published_services s JOIN clients c ON c.id=s.client_id "
             "LEFT JOIN remote_service_meta m ON m.service_id=s.id "
+            "LEFT JOIN service_objects o ON o.id=m.service_object_id "
             "WHERE s.released=0 ORDER BY s.public_port IS NULL, s.public_port, "
             "COALESCE(c.label,c.hostname,c.id), s.name, s.id"
-        ).fetchall()
+        )
         if not rows:
             sys.stdout.write("No Managed Services configured.\n")
             return 0
@@ -694,16 +908,27 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             cid = row["client_id"]
             if cid not in clients:
                 clients[cid] = plane.conn.execute("SELECT * FROM clients WHERE id=?", (cid,)).fetchone()
-            public = "Pending allocation" if row["pending_allocation"] or row["public_port"] is None else endpoint(host, row["public_port"])
+            protocol = _connection_protocol(service_type=row["service_type"],
+                object_type=row["object_type"], application=row["object_application"],
+                object_name=row["object_name"], target_port=row["target_port"])
+            public = _connection_display(host, row["public_port"], protocol,
+                                         pending=bool(row["pending_allocation"]))
             status = v24.inventory_remote_service_status(
                 plane, clients[cid], enabled=bool(row["enabled"]),
                 stored_status=row["service_status"] or "", runtime_verified=bool(row["runtime_verified"]),
             )
+            if row["publication_mode"] == "fqdn":
+                public = _fqdn_connection_display(row["public_hostname"], row["publication_intent_json"])
+                status = "PENDING_INGRESS"
+            elif row["id"] in legacy_admission:
+                public, status = "-", legacy_admission[row["id"]]
             table.append((public, row["host_label"] or row["host_name"] or cid[:8], row["name"], endpoint(row["target_host"], row["target_port"]), status))
         widths = [max(len(str(value[i])) for value in [columns] + table) for i in range(len(columns))]
         for line in [columns] + table:
             sys.stdout.write("  ".join(str(value).ljust(widths[i]) for i, value in enumerate(line)).rstrip() + "\n")
         sys.stdout.write("\nTotal: %d Managed Services\n" % len(table))
+        sys.stdout.write(_CONNECTION_DISPLAY_NOTE)
+        _show_pending_web_readiness(plane,rows)
         return 0
     if res in ("managed-hosts",):
         _require_server(plane, "Managed Hosts")
@@ -742,6 +967,64 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                 "Find a HOST ID: show managed-hosts\n"
                 "Inspect services: show managed-host <HOST> remote-services"
             )
+        if rest[2:4]==["remote-services","migration-candidates"]:
+            import json
+            from frp_frontend import review_managed_port_web_candidates
+            if len(rest)!=4 and (len(rest)!=6 or rest[4]!="after"):
+                raise ControlPlaneError("Usage: show managed-host <HOST> remote-services migration-candidates [after NAME]")
+            owner=plane.require_client(rest[1])["id"]
+            try:
+                result=review_managed_port_web_candidates(plane,owner,after=rest[5] if len(rest)==6 else None)
+            except (ValueError,OSError) as exc:
+                raise ControlPlaneError(str(exc)) from exc
+            sys.stdout.write(json.dumps(result,indent=2)+"\n")
+            return 0
+        if len(rest)>=6 and rest[2:4]==["remote-services","migration"] and rest[5] in ("rollback-review","rollback-status"):
+            import json,re
+            from frp_frontend import port_web_rollback_operator_review,port_web_rollback_operator_status
+            owner=plane.require_client(rest[1])["id"]
+            if (rest[5]=="rollback-review" and (len(rest)==6 or
+                    len(rest)==7 and re.fullmatch(r"[0-9]{1,5}",rest[6]) and 1<=int(rest[6])<=65535)):
+                operation=port_web_rollback_operator_review
+                kwargs={"candidate_port":int(rest[6]) if len(rest)==7 else None}
+            elif rest[5]=="rollback-status" and len(rest)==6:
+                operation=port_web_rollback_operator_status
+                kwargs={}
+            else:
+                raise ControlPlaneError("Usage: migration <NAME> rollback-review [PORT] | rollback-status")
+            try:
+                result=operation(plane,owner,rest[4],**kwargs)
+            except (ValueError,OSError) as exc:
+                raise ControlPlaneError(str(exc)) from exc
+            sys.stdout.write(json.dumps(result,indent=2)+"\n")
+            return 0
+        if len(rest) in (5,6) and rest[2:4]==["remote-services","migration"]:
+            import json
+            from frp_frontend import review_port_web_migration,_port_web_migrations,review_port_web_cutover,port_web_cutover_status
+            owner=plane.require_client(rest[1])["id"]
+            if len(rest)==6 and rest[5] in ("cutover-review","cutover-status"):
+                try:
+                    if rest[5]=="cutover-status":
+                        result=port_web_cutover_status(plane,owner,rest[4])
+                    else:
+                        record=next((m for m in _port_web_migrations(plane).values()
+                            if m["review"]["owner_id"]==owner and m["review"]["source"]["name"].casefold()==rest[4].casefold()),None)
+                        if record is None:
+                            raise ControlPlaneError("Port migration preparation unavailable")
+                        result=review_port_web_cutover(plane,record["review"]["source"]["id"])
+                except (ValueError,OSError) as exc:
+                    raise ControlPlaneError(str(exc)) from exc
+                sys.stdout.write(json.dumps(result,indent=2)+"\n")
+                return 0
+            if len(rest)==6 and rest[5]=="prepared":
+                record=next((m for m in _port_web_migrations(plane).values()
+                    if m["review"]["owner_id"]==owner and m["review"]["source"]["name"].casefold()==rest[4].casefold()),None)
+                sys.stdout.write(json.dumps(record or {"state":"NOT_PREPARED"},indent=2)+"\n")
+                return 0
+            review=review_port_web_migration(plane,owner,rest[4],
+                hostname=rest[5] if len(rest)==6 else "auto")
+            sys.stdout.write(json.dumps(review,indent=2)+"\n")
+            return 0
         syntax = "  show managed-host <HOST> [remote-services|agent|addresses]"
         if len(rest) > 3:
             raise ControlPlaneError(v24.cli_error(
@@ -760,13 +1043,16 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             ))
         client = plane.require_client(rest[1])
         if view == "remote-services":
-            services = plane.conn.execute(
-                "SELECT s.name, s.public_port, s.public_hostname, s.enabled, m.destination_name, m.status, "
-                "m.service_object_id, m.pending_allocation, m.runtime_verified "
+            services, legacy_admission = _read_managed_service_inventory(plane,
+                "SELECT s.id, s.client_id, s.row_version, s.name, s.public_port, s.public_hostname, s.enabled, s.publication_mode, "
+                "s.publication_intent_json, s.service_type, s.target_port, m.destination_name, m.status, "
+                "m.service_object_id, m.pending_allocation, m.runtime_verified, "
+                "o.name AS object_name, o.type AS object_type, o.application AS object_application "
                 "FROM published_services s LEFT JOIN remote_service_meta m ON m.service_id = s.id "
+                "LEFT JOIN service_objects o ON o.id=m.service_object_id "
                 "WHERE s.client_id = ? AND s.released = 0 ORDER BY s.name",
                 (client["id"],),
-            ).fetchall()
+            )
             if not services:
                 sys.stdout.write(
                     "No Remote Services reported for this Managed Host.\n"
@@ -776,20 +1062,13 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                 sys.stdout.write("%-18s %-14s %-10s %-24s %-32s %s\n" % (
                     "NAME", "DESTINATION", "SERVICE", "ENDPOINT", "HOSTNAME", "STATUS"))
             for s in services:
-                sobj = None
-                if s["service_object_id"]:
-                    sobj = plane.conn.execute(
-                        "SELECT name FROM service_objects WHERE id = ?", (s["service_object_id"],)
-                    ).fetchone()
-                endpoint = (
-                    "Pending allocation"
-                    if s["pending_allocation"]
-                    else (
-                        "%s:%s" % (_public_endpoint_host(plane), s["public_port"])
-                        if s["public_port"]
-                        else "-"
-                    )
-                )
+                protocol = _connection_protocol(service_type=s["service_type"],
+                    object_type=s["object_type"], application=s["object_application"],
+                    object_name=s["object_name"], target_port=s["target_port"])
+                endpoint = (_fqdn_connection_display(s["public_hostname"], s["publication_intent_json"])
+                    if s["publication_mode"] == "fqdn" else
+                    _connection_display(_public_endpoint_host(plane),
+                        s["public_port"], protocol, pending=bool(s["pending_allocation"])))
                 try:
                     verified = bool(s["runtime_verified"])
                 except (KeyError, IndexError, TypeError):
@@ -801,17 +1080,24 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                     stored_status=s["status"] or "",
                     runtime_verified=verified,
                 )
+                if s["publication_mode"] == "fqdn":
+                    status = "PENDING_INGRESS"
+                elif s["id"] in legacy_admission:
+                    endpoint, status = "-", legacy_admission[s["id"]]
                 sys.stdout.write(
                     "%-18s %-14s %-10s %-24s %-32s %s\n"
                     % (
                         s["name"],
                         s["destination_name"] or "-",
-                        sobj["name"] if sobj else "-",
+                        s["object_name"] or "-",
                         endpoint,
                         s["public_hostname"] or "-",
                         status,
                     )
                 )
+            if services:
+                sys.stdout.write(_CONNECTION_DISPLAY_NOTE)
+                _show_pending_web_readiness(plane,services)
             latest = {}
             for request in v24.managed_remote_service_requests(plane, client["id"]):
                 latest.setdefault(request["name"].lower(), request)
@@ -965,28 +1251,34 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         return _show_ai_log(plane, rest[1:])
     if res in ("remote-services",):
         _require_agent(plane)
+        read = _CatalogRead(plane)
+        pending, denied = _observe_pending_for_show(plane, read)
+        from drlink_agent_lifecycle import observe_installed_managed_ingress
+        observed=observe_installed_managed_ingress(plane.root) if pending else None
+        for record in pending:
+            _print_pending_web(record,observed=observed)
+        if denied:
+            sys.stdout.write(_PENDING_DENIED_NOTE)
+
         rows = list(
             plane.conn.execute(
                 "SELECT * FROM agent_remote_services WHERE delete_pending = 0 ORDER BY name"
             )
         )
         if not rows:
-            sys.stdout.write("No Remote Services configured.\n")
+            if not pending:
+                sys.stdout.write("No Remote Services configured.\n")
             return 0
         sys.stdout.write("%-18s %-14s %-10s %-24s %-28s %s\n" % (
             "NAME", "DESTINATION", "SERVICE", "ENDPOINT", "HOSTNAME", "STATUS"))
         runtime_level = _agent_runtime_level(plane)
         management_verified = (
-            _agent_authenticated_management(plane, runtime_level)
+            _agent_authenticated_management(plane, runtime_level, read)
             if any(row['enabled'] and str(row['status']).upper() == 'HEALTHY' for row in rows)
             else None
         )
         for row in rows:
-            endpoint = (
-                "Pending allocation"
-                if row["pending_allocation"] or row["endpoint_port"] is None
-                else "%s:%s" % (_public_endpoint_host(plane, row["endpoint_host"]), row["endpoint_port"])
-            )
+            endpoint = _agent_connection_display(plane, row)
             sys.stdout.write(
                 "%-18s %-14s %-10s %-24s %-28s %s\n"
                 % (row["name"], row["destination"], row["service_object"], endpoint,
@@ -996,24 +1288,35 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         sys.stdout.write(
             "Note: Status verifies the Agent/FRP proxy, not application availability at the target.\n"
         )
+        sys.stdout.write(_CONNECTION_DISPLAY_NOTE)
         return 0
     if res == "remote-service":
         _require_agent(plane)
         if len(rest) < 2:
             raise ControlPlaneError("Usage: show remote-service <NAME>\nFind an identifier: show remote-services")
+        read = _CatalogRead(plane)
+        records, denied = _observe_pending_for_show(plane, read)
+        pending = next((r for r in records if r["name"].casefold()==rest[1].casefold()),None)
+        if pending:
+            from drlink_agent_lifecycle import observe_installed_managed_ingress
+            _print_pending_web(pending,observed=observe_installed_managed_ingress(plane.root))
+            return 0
         row = plane.conn.execute(
             "SELECT * FROM agent_remote_services WHERE name = ? COLLATE NOCASE", (rest[1],)
         ).fetchone()
+        if (not row or row["delete_pending"]) and denied:
+            import drlink_mgmt_sync as mgmt
+            if any(r["name"].casefold() == rest[1].casefold()
+                   for r in mgmt.cached_pending_web_publications(plane)):
+                raise ControlPlaneError(v24.cli_error(
+                    "Remote Service '%s' could not be verified: Server management access was refused. "
+                    "Run 'system diagnostics' on this Agent." % rest[1]))
         if not row or row["delete_pending"]:
             raise ControlPlaneError(v24.cli_error("Remote Service '%s' was not found." % rest[1]))
-        endpoint = (
-            "Pending allocation"
-            if row["pending_allocation"] or row["endpoint_port"] is None
-            else "%s:%s" % (_public_endpoint_host(plane, row["endpoint_host"]), row["endpoint_port"])
-        )
+        endpoint = _agent_connection_display(plane, row)
         runtime_level = _agent_runtime_level(plane)
         management_verified = (
-            _agent_authenticated_management(plane, runtime_level)
+            _agent_authenticated_management(plane, runtime_level, read)
             if row['enabled'] and str(row['status']).upper() == 'HEALTHY'
             else None
         )
@@ -1032,6 +1335,8 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                 "YES" if row["enabled"] else "NO",
             )
         )
+        if endpoint.startswith("ssh "):
+            sys.stdout.write("Replace <username> with your SSH login name.\n")
         if row['enabled'] and effective_status == 'HEALTHY':
             sys.stdout.write(
                 "Verification: Current Agent/FRP proxy verified. "
@@ -1287,8 +1592,11 @@ def _show_ai_policy(plane: ControlPlane, rest: list[str]) -> int:
     lines.extend(rx.detail_lines(row["expires_at"], pad=True))
     binding = v24.ai_rule_execution(row)
     if binding:
-        lines.append("Accounts    : %s" % ", ".join(binding["accounts"]))
-        lines.append("Default account: %s" % binding["default"])
+        if binding=={"mode":"host-default"}:
+            lines.append("Execution   : host-default (approved nonadministrative account)")
+        else:
+            lines.append("Accounts    : %s" % ", ".join(binding["accounts"]))
+            lines.append("Default account: %s" % binding["default"])
         lines.append("Execution eligibility: target-local approval required")
     if pol.get("mode"):
         lines.append("Mode        : %s" % str(pol["mode"]).upper())
@@ -1419,6 +1727,28 @@ def _show_ai_log(plane: ControlPlane, args: list[str]) -> int:
     return 0
 
 
+def _print_pending_web(record,*,observed=None):
+    ready=(isinstance(observed,dict) and observed.get("ingress_state")=="INGRESS_READY"
+           and observed.get("server_epoch")==record.get("server_epoch")
+           and record["desired_enabled"] is True
+           and {"publication_id":record["id"],"generation":record["generation"]}
+                in observed.get("ready_routes",[]))
+    status=("INGRESS_READY (live Server observation; target health not verified)" if ready else
+            "PENDING_INGRESS (last observed reservation; live ingress unverified)")
+    sys.stdout.write("Remote Service: %s\nHostname: %s\nStatus: %s\n"
+                     "Publication: FQDN\nPublic Scheme: %s\nTLS Mode: %s\nDesired State: %s\n"
+                     % (record["name"],record["public_hostname"],status,record["public_scheme"],
+                        record["tls_mode"] or "-", "Enabled" if record["desired_enabled"] else "Disabled"))
+    from frp_hostname import WEB_ORIGIN_CLI_FIELDS
+    for key,label in WEB_ORIGIN_CLI_FIELDS.items():
+        if record.get(key):
+            sys.stdout.write("%s: %s\n" % (label,record[key]))
+    sys.stdout.write("%s: %s (%s)\n" %
+                     ("Endpoint" if ready else "Proposed endpoint",
+                      _fqdn_connection_display(record["public_hostname"], record),
+                      "Remote Access policy applies" if ready else "live ingress unverified"))
+
+
 def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
     if not rest:
         return None
@@ -1432,12 +1762,76 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         if len(rest) < 4:
             raise ControlPlaneError("Usage: set managed-host <HOST> remote-service <NAME>")
         host, name = rest[1], rest[3]
+        if len(rest)>4 and rest[4]=="migration":
+            import json,re
+            from drlink_control_cli import _confirm_from_stdin
+            from frp_frontend import (review_port_web_migration,prepare_port_web_migration,
+                cancel_prepared_port_web_migration,_port_web_migrations,request_port_web_cutover,
+                cancel_requested_port_web_cutover)
+            from frp_hostname import WEB_ORIGIN_CLI_FIELDS
+            owner=plane.require_client(host)["id"]
+            fields=v24.parse_kv_tokens(rest[4:],allowed={"migration","migration-review","hostname",
+                "origin-host","origin-tls-name","origin-trust"},resource="Port migration",
+                allowed_hint="migration prepare|cancel|cutover|cancel-cutover migration-review <DIGEST> [hostname FQDN|auto] [origin-host ... origin-tls-name ... origin-trust ...]")
+            operation=fields.get("migration");digest=fields.get("migration-review")
+            if operation not in ("prepare","cancel","cutover","cancel-cutover") or not isinstance(digest,str) or not re.fullmatch(r"[0-9a-f]{64}",digest):
+                raise ControlPlaneError("Migration requires prepare|cancel|cutover|cancel-cutover and exact migration-review digest")
+            try:
+                if operation=="prepare":
+                    review=review_port_web_migration(plane,owner,name,hostname=fields.get("hostname","auto"))
+                    if review["digest"]!=digest:
+                        raise ControlPlaneError("Port to FQDN review is stale; no changes applied")
+                    origin={key:fields[cli] for key,cli in WEB_ORIGIN_CLI_FIELDS.items() if cli in fields}
+                    sys.stdout.write(json.dumps({"review":review,"origin_overrides":origin},indent=2)+"\n")
+                    if not _confirm_from_stdin("Prepare exact parallel FQDN while retaining the original Port? No cutover. [y/N]:"):
+                        return 1
+                    result=prepare_port_web_migration(plane,review,origin_fields=origin)
+                elif operation in ("cutover","cancel-cutover"):
+                    if set(fields)!={"migration","migration-review"}:
+                        raise ControlPlaneError("Cutover requires only the exact review or request digest")
+                    record=next((m for m in _port_web_migrations(plane).values()
+                        if m["review"]["owner_id"]==owner and m["review"]["source"]["name"].casefold()==name.casefold()),None)
+                    if record is None:
+                        raise ControlPlaneError("Port migration preparation unavailable")
+                    sid=record["review"]["source"]["id"]
+                    if not _confirm_from_stdin("Confirm reviewed legacy admission fence request? [y/N]:" if operation=="cutover"
+                            else "Cancel unexecuted cutover request? [y/N]:"):
+                        return 1
+                    result=(request_port_web_cutover(plane,sid,digest) if operation=="cutover"
+                            else cancel_requested_port_web_cutover(plane,sid,digest))
+                else:
+                    if set(fields)!={"migration","migration-review"}:
+                        raise ControlPlaneError("Cancel requires only the exact preparation digest")
+                    record=next((m for m in _port_web_migrations(plane).values()
+                        if m["review"]["owner_id"]==owner and m["review"]["source"]["name"].casefold()==name.casefold()),None)
+                    if record is None or record["digest"]!=digest:
+                        raise ControlPlaneError("Port migration preparation changed; review again")
+                    if not _confirm_from_stdin("Withdraw the prepared FQDN after verified private Relay retirement? Keep original Port. [y/N]:"):
+                        return 1
+                    result=cancel_prepared_port_web_migration(plane,publication_id=record["review"]["source"]["id"],digest=digest)
+            except (OSError,ValueError) as exc:
+                raise ControlPlaneError(str(exc)) from exc
+            sys.stdout.write(json.dumps(result,indent=2)+"\n")
+            return 0
+        pending = v24.pending_web_managed_record(plane,plane.require_client(host)["id"],name)
         if len(rest) == 4:
             from drlink_v24_wizard import run_managed_remote_service_wizard
             return run_managed_remote_service_wizard(plane, host, name)
         kv = v24.parse_kv_tokens(
-            rest[4:], allowed={"destination", "service", "enabled", "hostname"},
-            resource="Remote Service", allowed_hint="destination, service, hostname <FQDN|none>, enabled|disabled")
+            rest[4:], allowed={"destination", "service", "enabled", "hostname","publication","application","public-scheme","tls","origin-host","origin-tls-name","origin-trust"},
+            resource="Remote Service", allowed_hint="service, destination, publication fqdn|port, hostname, application, public-scheme, tls, origin-host, origin-tls-name, origin-trust, enabled|disabled")
+        if kv.get("publication","port") not in ("port","fqdn"):
+            raise ControlPlaneError("Publication must be fqdn or port")
+        if (not pending and v24.fqdn_first_fields_eligible(kv)
+                and v24.managed_new_web_fqdn_first(plane,plane.require_client(host)["id"],name,kv.get("service"))):
+            kv["publication"] = "fqdn"
+            sys.stdout.write("Publication: FQDN (default for a new Web service; use publication port for legacy Port)\n")
+        if pending or kv.get("publication") == "fqdn":
+            result = v24.change_pending_web_managed(plane,host,name,kv)
+            _print_pending_web(result)
+            return 0
+        if set(kv) & {"application","public-scheme","tls","origin-host","origin-tls-name","origin-trust"} or kv.get("hostname") == "auto":
+            raise ControlPlaneError("Web publication fields require explicit publication fqdn")
         enabled = None if "enabled" not in kv else kv["enabled"] == "yes"
         hostname_arg = None
         if "hostname" in kv:
@@ -1548,9 +1942,9 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             return run_wizard(plane, "service-object", name)
         kv = v24.parse_kv_tokens(
             rest[2:],
-            allowed={"type", "port"},
+            allowed={"type", "port", "application"},
             resource="Service Object",
-            allowed_hint="type, port",
+            allowed_hint="type, port, application",
         )
         port = v24.validate_service_object_port(kv["port"]) if "port" in kv else None
         from drlink_control_cli import _run
@@ -1561,6 +1955,7 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             name,
             type=kv.get("type"),
             port=port,
+            application=kv.get("application"),
             oneshot=True,
         )
         if isinstance(result, dict) and result.get("cancelled"):
@@ -1720,9 +2115,9 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             return run_wizard(plane, "ai-access", name)
         kv = v24.parse_kv_tokens(
             extra,
-            allowed={"source", "destination", "permission", "paths", "accounts", "default-account", "job-timeout", "enabled", "expires"},
+            allowed={"source", "destination", "permission", "paths", "accounts", "default-account", "execution", "job-timeout", "enabled", "expires"},
             resource="AI Access",
-            allowed_hint="source, destination, permission, paths, accounts, default-account, job-timeout <seconds|inherit>, enabled|disabled, expires",
+            allowed_hint="source, destination, permission, paths, execution host-default, accounts, default-account, job-timeout <seconds|inherit>, enabled|disabled, expires",
         )
         enabled = None
         if "enabled" in kv:
@@ -1733,7 +2128,11 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         if "paths" in kv:
             paths = v24.parse_ai_paths_field(kv.get("paths"))
         execution = None
-        if "accounts" in kv or "default-account" in kv:
+        if "execution" in kv:
+            if kv["execution"]!="host-default" or "accounts" in kv or "default-account" in kv:
+                raise ControlPlaneError("Use execution host-default OR accounts and default-account. No changes were applied.")
+            execution={"mode":"host-default"}
+        elif "accounts" in kv or "default-account" in kv:
             if "accounts" not in kv or "default-account" not in kv:
                 raise ControlPlaneError("Supply accounts and default-account together. No changes were applied.")
             execution = v24.normalize_ai_execution_binding({
@@ -1793,10 +2192,26 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             return run_wizard(plane, "remote-service", name)
         kv = v24.parse_kv_tokens(
             rest[2:],
-            allowed={"destination", "service", "enabled", "hostname"},
+            allowed={"destination", "service", "enabled", "hostname", "publication", "application", "public-scheme", "tls","origin-host","origin-tls-name","origin-trust"},
             resource="Remote Service",
-            allowed_hint="destination, service, hostname <FQDN|none>, enabled|disabled",
+            allowed_hint="destination, service, publication fqdn|port, application http|https, hostname auto|FQDN|none, public-scheme http|https, tls server|passthrough, origin-host, origin-tls-name, origin-trust, enabled|disabled",
         )
+        if kv.get("publication","port") not in ("port","fqdn"):
+            raise ControlPlaneError("Publication must be fqdn or port")
+        pending = v24.resolve_agent_pending_web_for_edit(plane,name)
+        if (not pending and v24.fqdn_first_fields_eligible(kv)
+                and v24.agent_new_web_fqdn_first(plane,name,kv.get("service"))):
+            kv["publication"] = "fqdn"
+            sys.stdout.write("Publication: FQDN (default for a new Web service; use publication port for legacy Port)\n")
+        if pending or kv.get("publication") == "fqdn":
+            if kv.get("publication","fqdn") != "fqdn":
+                raise ControlPlaneError("FQDN to port migration is not implemented")
+            reviewed=(pending["server_epoch"],pending["id"],pending["generation"]) if pending else None
+            result = v24.change_pending_web_agent(plane,name,kv,reviewed=reviewed)
+            _print_pending_web(result)
+            return 0
+        if set(kv) & {"application","public-scheme","tls","origin-host","origin-tls-name","origin-trust"} or kv.get("hostname") == "auto":
+            raise ControlPlaneError("Web publication fields require explicit publication fqdn in this development candidate")
         enabled = None
         if "enabled" in kv:
             enabled = str(kv["enabled"]).lower() in ("yes", "true", "1", "enabled")
@@ -1963,6 +2378,15 @@ def handle_unset(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             from drlink_control_cli import _confirm_from_stdin
             host = plane.require_client(rest[1])
             name = v24.validate_public_name(rest[3], "Remote Service name")
+            pending = v24.pending_web_managed_record(plane,host["id"],name)
+            if pending:
+                if not _confirm_from_stdin("Cancel unexposed FQDN reservation %s (%s)? [y/N]:" %
+                                           (name,pending["public_hostname"])):
+                    sys.stdout.write("Cancelled.\nNo changes were applied.\n")
+                    return 1
+                v24.change_pending_web_managed(plane,host["id"],name,{},cancel=True,observed=pending)
+                sys.stdout.write("Pending FQDN reservation cancelled: %s\n" % name)
+                return 0
             existing = v24._managed_remote_service_definition(plane, host["id"], name)
             if existing is None:
                 raise ControlPlaneError("Remote Service not found on this Managed Host.")
@@ -1997,6 +2421,16 @@ def handle_unset(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         from drlink_control_cli import _confirm_from_stdin, _stdin_is_interactive
 
         name = v24.validate_public_name(rest[1], "Remote Service name")
+        pending = v24.resolve_agent_pending_web_for_edit(plane,name)
+        if pending:
+            if not _stdin_is_interactive():
+                raise ControlPlaneError("Cancel pending FQDN requires interactive y/N confirmation")
+            sys.stdout.write("Cancel unexposed FQDN reservation: %s (%s)\n" % (name,pending["public_hostname"]))
+            if not _confirm_from_stdin("Continue? [y/N]:"):
+                return 1
+            v24.change_pending_web_agent(plane,name,{},cancel=True,observed=pending)
+            sys.stdout.write("Pending FQDN reservation cancelled: %s\n" % name)
+            return 0
         if not plane.conn.execute(
             "SELECT 1 FROM agent_remote_services WHERE name = ? COLLATE NOCASE", (name,)
         ).fetchone():

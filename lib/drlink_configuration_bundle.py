@@ -1306,9 +1306,7 @@ def build_change_plan(
                     "mcpTls",
                     "mcp-tls",
                     "clear MCP TLS intent (secrets not purged by Bundle)",
-                    apply_fn=lambda pl: __import__("drlink_mcp_tls", fromlist=["clear_tls"]).clear_tls(
-                        pl, pl.root, purge_secrets=False
-                    ),
+                    apply_fn=lambda pl: _apply_bundle_tls_intent(pl, None),
                     security="reduced",
                 )
             )
@@ -1316,14 +1314,7 @@ def build_change_plan(
             intent = mcp_tls.bundle_intent_from_item(item)
 
             def _apply_tls(pl, intent=intent):
-                return mcp_tls.configure_intent(
-                    pl,
-                    mode=intent.get("mode"),
-                    hostname=intent.get("hostname"),
-                    contact_email=intent.get("contact_email"),
-                    acme_environment=intent.get("acme_environment"),
-                    acme_directory_url=intent.get("acme_directory_url"),
-                )
+                return _apply_bundle_tls_intent(pl,intent)
 
             plan.changes.append(
                 PlannedChange(
@@ -1858,7 +1849,44 @@ def prepare_plan(
     return plan
 
 
+def _apply_bundle_tls_intent(plane, intent):
+    """Configuration-only writer, safe on the in-memory preview connection."""
+    import drlink_mcp_tls as tls
+    def write():
+        if intent is None:
+            tls.save_state(plane,tls.default_state())
+        else:
+            tls._configure_intent(plane,mode=intent.get("mode"),
+                hostname=intent.get("hostname"),contact_email=intent.get("contact_email"),
+                acme_environment=intent.get("acme_environment"),
+                acme_directory_url=intent.get("acme_directory_url"))
+        return {"operation":"update","entity":{"type":"mcp_tls","id":"mcp-tls"}}
+    return plane._mutate("system apply TLS intent","MCP TLS intent",write,
+                         compile_runtime=False)
+
+
 def apply_change_plan(
+    plane: ControlPlane,
+    plan: ChangePlan,
+    *,
+    confirm: Optional[bool] = None,
+) -> dict:
+    # Serialize only real TLS-bearing Bundle applies before BEGIN IMMEDIATE.
+    # Preview remains pure SQLite and never owns live lifecycle/material.
+    changes=[c for c in plan.mutating_changes if c.family=="mcpTls"]
+    if not changes:
+        return _apply_change_plan(plane,plan,confirm=confirm)
+    if plane.conn.in_transaction:
+        raise BundleError("TLS Bundle apply requires autonomous transaction")
+    from frp_control_locks import acquire_lifecycle_lock, LockTimeout
+    try:
+        with acquire_lifecycle_lock(Path(plane.root or "/")):
+            return _apply_change_plan(plane,plan,confirm=confirm)
+    except LockTimeout as exc:
+        raise BundleError("TLS Bundle lifecycle busy") from exc
+
+
+def _apply_change_plan(
     plane: ControlPlane,
     plan: ChangePlan,
     *,
@@ -1921,6 +1949,10 @@ def apply_change_plan(
         return (2, family_rank.get(ch.family, 99), ch.name)
 
     ordered = sorted(plan.mutating_changes, key=_apply_order)
+    clear_tls_intent=any(ch.family=="mcpTls" and ch.op=="DELETE" for ch in ordered)
+    if clear_tls_intent:
+        import drlink_mcp_tls as tls
+        tls.preflight_bundle_tls_clear(plane.root)
 
     plane.conn.execute("BEGIN IMMEDIATE")
     try:
@@ -1938,7 +1970,7 @@ def apply_change_plan(
             for ch in ordered:
                 ch.apply_fn(plane)
         if not batch_results:
-            plane.conn.execute("ROLLBACK")
+            plane._rollback_open_transaction()
             return {
                 "status": "NO_CHANGE",
                 "revision": plan.base_revision,
@@ -1954,7 +1986,7 @@ def apply_change_plan(
             )
         ]
         if not meaningful:
-            plane.conn.execute("ROLLBACK")
+            plane._rollback_open_transaction()
             plane._audit_bundle_attempt(plan, result="NO_CHANGE", result_revision=plan.base_revision)
             return {
                 "status": "NO_CHANGE",
@@ -1994,17 +2026,19 @@ def apply_change_plan(
                 sort_keys=True,
             )[:2000],
         )
-        plane.conn.execute("COMMIT")
+        plane._commit_open_transaction()
     except ConfirmationRequired:
-        plane.conn.execute("ROLLBACK")
+        plane._rollback_open_transaction()
         raise
     except ConcurrencyError:
-        plane.conn.execute("ROLLBACK")
+        plane._rollback_open_transaction()
         raise
     except Exception:
-        plane.conn.execute("ROLLBACK")
+        plane._rollback_open_transaction()
         raise
     try:
+        if clear_tls_intent:
+            tls.converge_bundle_tls_clear(plane,plane.root)
         plane.compile_runtime()
     except Exception as exc:
         plane._mark_generation_failed(str(exc))
