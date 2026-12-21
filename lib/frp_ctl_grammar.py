@@ -924,6 +924,16 @@ def help_text(tokens, role):
     return "\n".join(lines) + "\n"
 
 
+def _current_role_label(need):
+    """Name of the role that is running when a command needs the other role."""
+    need_s = str(need or "").strip().lower()
+    if need_s == "server":
+        return "Agent Host"
+    if need_s in ("client", "agent"):
+        return "Server"
+    return "host"
+
+
 def _catalog_help_topic(tokens, role):
     """Catalog-driven 'help <topic>' for canonical resources and commands."""
     if not tokens:
@@ -938,7 +948,8 @@ def _catalog_help_topic(tokens, role):
     cmd = CATALOG.find(probe)
     if cmd is not None and len(cmd["path"]) == len(probe):
         if not CATALOG.role_allows(cmd["roles"], role):
-            return "Unknown help topic: %s\n\n%s\n" % (" ".join(probe), _ownership_error_message(probe, cmd["roles"]))
+            return "Not available on this %s: %s\n\n%s\n" % (
+                _current_role_label(cmd["roles"]), " ".join(probe), _ownership_error_message(probe, cmd["roles"]))
         return _role_command_help(cmd, role)
     # Help may name a documented positional enum (for example
     # `help set enrollment zero-touch`). Resolve the longest command prefix
@@ -960,7 +971,8 @@ def _catalog_help_topic(tokens, role):
         if valid:
             return _role_command_help(parent, role)
         if tuple(parent["path"]) == ("system", "diagnostics") and trailing[0] in ("mcp", "control-plane") and not _role_parts(role)[1]:
-            return "Unknown help topic: %s\n\n%s\n" % (" ".join(probe), _ownership_error_message(probe, "server"))
+            return "Not available on this %s: %s\n\n%s\n" % (
+                _current_role_label("server"), " ".join(probe), _ownership_error_message(probe, "server"))
     if len(probe) == 1 and CATALOG.canonical_actions(root):
         text = CATALOG.resource_help(root, role)
         if text is not None:
@@ -2115,7 +2127,54 @@ def _public_input_option_error(tokens):
     return None
 
 
+# What to run on the CURRENT role instead of a command that only exists on the other role.
+# Keys are command paths; the value is keyed by the role that is running right now.
+_ROLE_ALTERNATIVES = {
+    ("system", "synchronize"): {
+        "server": "On this Server: show managed-services (Remote Services of all Managed Hosts) "
+                  "or show managed-host <HOST> remote-services.",
+    },
+    ("system", "info"): {
+        "server": "On this Server: system status (detailed Server status) or show status.",
+    },
+    ("show", "remote-services"): {
+        "server": "On this Server the Remote Services of all Managed Hosts are called Managed Services: "
+                  "show managed-services.",
+    },
+    ("show", "remote-service"): {
+        "server": "On this Server: show managed-host <HOST> remote-services.",
+    },
+    ("show", "managed-services"): {
+        "client": "On this Agent Host, the Remote Services of this host only: show remote-services.",
+    },
+    ("show", "managed-hosts"): {
+        "client": "On this Agent Host: show status (this host) or show remote-services.",
+    },
+    ("show", "managed-host"): {
+        "client": "On this Agent Host: show status (this host).",
+    },
+}
+
+
+def _role_alternative(path, need):
+    """Alternative command line for the role that is running, or ''."""
+    need_s = str(need or "").strip().lower()
+    current = "server" if need_s in ("client", "agent") else ("client" if need_s == "server" else "")
+    if not current:
+        return ""
+    return _ROLE_ALTERNATIVES.get(tuple(path), {}).get(current, "")
+
+
 def _ownership_error_message(path, need):
+    """Wrong-role error plus the current role's alternative (when one is known)."""
+    message = _ownership_error_message_base(path, need)
+    alternative = _role_alternative(path, need)
+    if alternative and alternative not in message:
+        message = message.rstrip("\n") + "\n\n" + alternative
+    return message
+
+
+def _ownership_error_message_base(path, need):
     """Actionable wrong-role error using the canonical CLI helpers when available."""
     resource = path[1] if len(path) > 1 else (path[0] if path else "that command")
     need_s = str(need or "").strip().lower()

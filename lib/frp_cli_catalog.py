@@ -1848,7 +1848,7 @@ def commands_help(role):
         for cmd in cmds:
             lines.append("  %s" % usage_line(cmd))
         lines.append("")
-    lines.append("See also: help commands")
+    lines.append("Details for one command: help <command words>, for example: help set ai-access")
     if (role or "").strip().lower() in ("unknown", "uninstalled"):
         lines.extend(["", "Role-specific commands are unavailable until installation state is known.",
                       "Run: system diagnostics"])
@@ -1966,9 +1966,10 @@ _IMPACT_BY_PATH = {
         "running Agent is not stopped. Use system autostart enable to undo."
     ),
     ("system", "synchronize"): (
-        "Allocates pending endpoints, applies earlier requested deletes and "
-        "activates Remote Services; activation may interrupt active "
-        "connections."
+        "Allocates pending endpoints, applies earlier requested deletes (those Remote "
+        "Services are removed from this Agent Host now) and activates Remote Services; "
+        "activation may interrupt active connections. A summary of what is pending is "
+        "printed before it applies."
     ),
     ("system", "rollback"): (
         "Re-applies a prior configuration revision after validation, diff and "
@@ -2086,6 +2087,83 @@ _CONFIRM_PLAIN = {
 }
 
 
+# Decision-first lead paragraph (rendered right after the one-line summary) and
+# per-command presentation overrides.  Wording only: no command, argument or behavior changes.
+_HELP_LEAD = {
+    ("show", "managed-services"): (
+        "Managed Services are the Remote Services of ALL Managed Hosts, listed Server-wide. "
+        "For one host: show managed-host <HOST> remote-services. "
+        "On an Agent Host the same objects, for that host only, are called Remote Services: show remote-services."
+    ),
+    ("show", "remote-services"): (
+        "Lists the Remote Services of THIS Agent Host only. "
+        "On the Server the Remote Services of all Managed Hosts are called Managed Services: show managed-services."
+    ),
+    ("show", "managed-hosts"): (
+        "Lists ALL Managed Hosts enrolled with this Server, not this host alone. "
+        "For the state of this host itself: show status."
+    ),
+    ("show", "status"): (
+        "Summary of THIS host in its installed role. More detail: system status (Server only) or "
+        "system info (Agent only, connection information). All enrolled hosts: show managed-hosts (Server); "
+        "this host's services: show remote-services (Agent)."
+    ),
+    ("system", "status"): (
+        "Server only. Detailed status of THIS Server plus its read-only settings; show status is the shorter "
+        "summary. Hosts managed by this Server: show managed-hosts."
+    ),
+    ("system", "info"): (
+        "Agent only. Connection information of THIS Agent Host; show status is the status summary. "
+        "On a Server use: system status."
+    ),
+    ("set", "ai-access"): (
+        "Creates or edits ONE rule: a new name creates it, an existing name edits it. Changing the destination "
+        "REPLACES the old destination; nothing else is deleted. To switch the whole AI Access policy instead, "
+        "use set ai-access enabled|disabled, which affects every rule. Next: show ai-access, then test ai-access."
+    ),
+    ("unset", "managed-host"): (
+        "Three different actions. unset managed-host <HOST> retires the Managed Host (Server trust and inventory "
+        "are removed). unset managed-host <HOST> group <GROUP> removes only that group membership; the host, its "
+        "Remote Services and ports stay. unset managed-host <HOST> remote-service <NAME> queues deletion of one "
+        "Remote Service; the host stays enrolled."
+    ),
+    ("test", "internet-access"): (
+        "Source and service are registered names (Network Object or Group, Service Object or Group), not IP/CIDR "
+        "or protocol:port. Destination is a registered name, a literal IP address or hostname. It only prints the "
+        "policy decision: it opens no connection and changes nothing."
+    ),
+    ("system", "certificate", "remote-service", "revoke"): (
+        "Local only: withdraws the staged certificate on this Server and removes its retained private key "
+        "material. It does NOT revoke the certificate at the CA."
+    ),
+    ("system", "certificate", "remote-service", "discard"): (
+        "Removes only the retained candidate. The current certificate and its renewal are not changed; "
+        "nothing is activated or revoked."
+    ),
+    ("system", "certificate", "remote-service", "promote"): (
+        "Selects the retained candidate to become current (the activation step). A supervised live selection "
+        "is only a request until every serving owner consents; a request is not activation."
+    ),
+    ("system", "certificate", "remote-service", "rollback"): (
+        "Restores one earlier validated certificate (the activation step). A supervised live rollback is only "
+        "a request until every serving owner consents; a request is not activation."
+    ),
+}
+
+_HELP_USAGE = {
+    ("test", "internet-access"): (
+        "test internet-access source <SOURCE> destination <DESTINATION> service <SERVICE>"
+    ),
+}
+
+_RISK_PLAIN_BY_PATH = {
+    ("unset", "managed-host"): (
+        "retirement cannot be undone; the group form only changes membership and "
+        "the remote-service form queues one deletion"
+    ),
+}
+
+
 def _plain(table, token):
     text = table.get(str(token))
     return " (%s)" % text if text else ""
@@ -2093,8 +2171,11 @@ def _plain(table, token):
 
 def command_help(cmd):
     title = " ".join(cmd["path"])
-    lines = [title, "=" * len(title), "", "Usage:", "  %s" % usage_line(cmd), ""]
+    path_key = tuple(cmd["path"])
+    lines = [title, "=" * len(title), "", "Usage:", "  %s" % _HELP_USAGE.get(path_key, usage_line(cmd)), ""]
     lines.append(cmd["summary"])
+    if _HELP_LEAD.get(path_key):
+        lines.extend(["", _HELP_LEAD[path_key]])
     if cmd["detail"]:
         lines.extend(["", cmd["detail"]])
     impact = command_impact(cmd)
@@ -2146,7 +2227,10 @@ def command_help(cmd):
         lines.extend(["", "Automation options:"])
         lines.extend(_fmt_rows(rows))
     if cmd.get("risk") and cmd["risk"] != "none":
-        lines.extend(["", "Risk: %s%s" % (cmd["risk"], _plain(_RISK_PLAIN, cmd["risk"]))])
+        risk_plain = _plain(_RISK_PLAIN, cmd["risk"])
+        if path_key in _RISK_PLAIN_BY_PATH:
+            risk_plain = " (%s)" % _RISK_PLAIN_BY_PATH[path_key]
+        lines.extend(["", "Risk: %s%s" % (cmd["risk"], risk_plain)])
     if cmd.get("confirmation") and cmd["confirmation"] != "none":
         lines.extend(["", "Confirmation: %s%s" % (cmd["confirmation"], _plain(_CONFIRM_PLAIN, cmd["confirmation"]))])
     if cmd["examples"]:
