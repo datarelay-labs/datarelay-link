@@ -76,9 +76,10 @@ def _release(version_file: Path) -> dict:
 def _approval(root: Path):
     """Live execution approval identity: generation + withdrawn flag, or None.
 
-    None also means "this tree has no execution-approval model": there is then
-    nothing to compare. If the model exists, it is always consulted (and
-    install_txn.assert_restore_authority refuses until it covers the model).
+    None means this server has no approval record: there is then nothing to
+    compare. A record that exists is always consulted, and an unreadable one
+    refuses rather than reading as "none". install_txn.assert_restore_authority
+    then checks the snapshot against the same record.
     """
     import frp_server_config as _cfg
     ConfigError = _cfg.ConfigError

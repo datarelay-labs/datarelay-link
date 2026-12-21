@@ -207,26 +207,21 @@ class SoftwareRollbackTest(unittest.TestCase):
         self.assert_refused_without_change("approval generation")
         self.assertEqual(marker.exists(), True)
 
-    # -- trees without an execution approval model -------------------------------
-    @unittest.skipIf(HAS_APPROVAL, "approval model present: covered by the approval cases")
-    def test_point_and_plan_record_no_approval_without_a_model(self):
-        point = json.loads((self.fx.snap / "rollback-point.json").read_text())
-        self.assertIsNone(point["approval"])
-        self.assertIsNone(self.plan()["approval"])
+    @needs_approval
+    def test_refuses_when_the_live_approval_record_is_invalid(self):
+        # An unreadable record is never read as "no approval": rollback refuses.
+        live = self.fx.root / "etc/drlink/config.json"
+        data = json.loads(live.read_text())
+        data["server_execution_identity"]["generation"] = "not-a-generation"
+        live.write_text(json.dumps(data))
+        self.assert_refused_without_change("approval generation cannot be read")
 
-    @unittest.skipIf(HAS_APPROVAL, "approval model present: covered by the approval cases")
-    def test_refuses_fail_closed_once_an_approval_model_exists_but_authority_checks_do_not_cover_it(self):
-        # Simulates a tree that gains an execution approval model without
-        # extending install_txn.assert_restore_authority: rollback must refuse.
-        before = digest(self.fx.root)
-        with mock.patch.object(frp_server_config, "load_server_execution_record",
-                               lambda root: None, create=True):
-            with self.assertRaises(rb.RollbackRefused) as ctx:
-                self.plan()
-            self.assertIn("UEI_SECURITY_FLOOR", str(ctx.exception))
-            result = rb.rollback_apply(self.fx.root, self.fx.backups, approved=True, skip_services=True)
-            self.assertEqual(result["status"], "REFUSED")
-        self.assertEqual(digest(self.fx.root), before)
+    @needs_approval
+    def test_withdrawn_approval_of_the_same_generation_does_not_block_rollback(self):
+        # Same approval generation on both sides: a plain rollback is not blocked.
+        plan = self.plan()
+        self.assertTrue(plan["approval"]["withdrawn"])
+        self.assertEqual(plan["approval"]["generation"], self.fx.live_identity()["generation"])
 
     # -- apply ---------------------------------------------------------------
     def test_apply_returns_to_previous_release_and_preserves_state_and_approval(self):
