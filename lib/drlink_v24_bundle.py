@@ -2062,8 +2062,17 @@ def format_v24_plan(plan: V24Plan) -> str:
     # Syntax-valid does not mean the snapshot is current or safe to apply.
     # The apply path already rejects stale sourceRevision atomically; surface
     # the same mismatch to users during read-only test/diff review.
-    if (plan.base_revision is not None and plan.current_revision is not None
-            and int(plan.base_revision) != int(plan.current_revision)):
+    stale = (plan.base_revision is not None and plan.current_revision is not None
+             and int(plan.base_revision) != int(plan.current_revision))
+    lines.append("Review result: VALID (syntax and schema only; not a promise that it can be applied)")
+    if stale and not plan.no_change:
+        lines.append("Applicable   : NO - not applicable: export the latest configuration again")
+    elif stale:
+        lines.append("Applicable   : YES - the configuration changed, but a verified NO CHANGE is still allowed")
+    else:
+        lines.append("Applicable   : YES - base revision matches the current configuration")
+    lines.append("")
+    if stale:
         lines.extend([
             "WARNING: STALE_CONFIGURATION_REVISION",
             "Base revision: %s" % plan.base_revision,
