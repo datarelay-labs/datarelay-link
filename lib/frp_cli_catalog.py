@@ -1923,8 +1923,23 @@ _SET_OBJECT_IMPACT = (
 
 _IMPACT_BY_PATH = {
     ("system", "restore"): (
+        "Check the archive first with: system backup validate <FILE> (read-only). "
         "Replaces the current server state with the archive contents (a "
-        "pre-restore snapshot is taken first) and restarts services."
+        "pre-restore snapshot is taken first) and restarts services. Credentials, "
+        "access settings and the local execution approval can change to what the archive "
+        "holds; each such effect asks for confirmation."
+    ),
+    ("unset", "enrollment"): (
+        "Active enrollment (pending or bound): withdraws its approval, so the code can no longer "
+        "enroll a host; this is not deleting history. Completed, expired or revoked enrollment: "
+        "removes only the retained record. Running it again after it succeeded finds no active "
+        "enrollment and may remove the retained record instead; check with: show enrollments."
+    ),
+    ("system", "execution"): (
+        "status only reads the stored approval and does not verify that a command really runs. "
+        "configure approves the local accounts, roots and default directory for AI command "
+        "execution. withdraw removes that approval, so AI command execution stops until it is "
+        "configured again. To check real behavior, use: test ai-access (read-only)."
     ),
     ("system", "update", "product"): (
         "Replaces the installed management software and restarts services; "
@@ -2058,12 +2073,33 @@ def command_impact(cmd):
     return _IMPACT_RISK_FALLBACK.get(cmd.get("risk"), "")
 
 
+_RISK_PLAIN = {
+    "security_change": "changes access or security settings",
+    "security_widening": "can broaden access",
+    "outage": "may interrupt active connections or services",
+    "irreversible": "cannot be undone",
+    "metadata": "changes labels or descriptions only",
+}
+_CONFIRM_PLAIN = {
+    "y_n": "asks y/N before it applies",
+    "conditional_y_n": "asks y/N only when the change broadens or narrows access",
+}
+
+
+def _plain(table, token):
+    text = table.get(str(token))
+    return " (%s)" % text if text else ""
+
+
 def command_help(cmd):
     title = " ".join(cmd["path"])
     lines = [title, "=" * len(title), "", "Usage:", "  %s" % usage_line(cmd), ""]
     lines.append(cmd["summary"])
     if cmd["detail"]:
         lines.extend(["", cmd["detail"]])
+    impact = command_impact(cmd)
+    if impact:
+        lines.extend(["", "Impact: %s" % impact])
     help_args = cmd.get("help_args", cmd["args"])
     if help_args:
         rows = []
@@ -2110,16 +2146,13 @@ def command_help(cmd):
         lines.extend(["", "Automation options:"])
         lines.extend(_fmt_rows(rows))
     if cmd.get("risk") and cmd["risk"] != "none":
-        lines.extend(["", "Risk: %s" % cmd["risk"]])
+        lines.extend(["", "Risk: %s%s" % (cmd["risk"], _plain(_RISK_PLAIN, cmd["risk"]))])
     if cmd.get("confirmation") and cmd["confirmation"] != "none":
-        lines.extend(["", "Confirmation: %s" % cmd["confirmation"]])
+        lines.extend(["", "Confirmation: %s%s" % (cmd["confirmation"], _plain(_CONFIRM_PLAIN, cmd["confirmation"]))])
     if cmd["examples"]:
         lines.extend(["", "Examples:"])
         for item in cmd["examples"]:
             lines.append("  %s" % item)
-    impact = command_impact(cmd)
-    if impact:
-        lines.extend(["", "Impact: %s" % impact])
     if is_destructive(cmd):
         lines.extend(["", "This command is destructive."])
     return "\n".join(lines) + "\n"
