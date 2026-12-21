@@ -60,8 +60,10 @@ def _read_kv(path: Path) -> dict:
             key, sep, value = line.partition("=")
             if sep:
                 out[key.strip()] = value.strip()
-    except OSError:
-        pass
+    except FileNotFoundError:
+        return out
+    except OSError as exc:
+        raise RollbackRefused("cannot read %s: %s" % (path, exc))
     return out
 
 
@@ -279,32 +281,24 @@ def _host_lock_path() -> str:
 @contextlib.contextmanager
 def _exclusive(root: Path):
     """Same exclusion the upgrade takes: the host-role lock and the TLS lock."""
-    held = []
-    try:
-        paths = []
-        host = _host_lock_path()
-        if host:
-            paths.append(Path(host))
-        tls = root / "var/lib/drlink/mcp-tls-issuance.lock"
-        if tls.is_file():  # never create a state file just to lock it
-            paths.append(tls)
+    paths = []
+    host = _host_lock_path()
+    if host:
+        paths.append(Path(host))
+    tls = root / "var/lib/drlink/mcp-tls-issuance.lock"
+    if tls.is_file():  # never create a state file just to lock it
+        paths.append(tls)
+    with contextlib.ExitStack() as stack:
         for path in paths:
             if not path.exists():
                 path.parent.mkdir(parents=True, exist_ok=True)
-            handle = open(path, "a")
-            held.append(handle)
+            handle = stack.enter_context(open(path, "a"))
             try:
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError:
                 raise RollbackRefused(
                     "another server install or lifecycle operation is already running")
         yield
-    finally:
-        for handle in held:
-            try:
-                handle.close()
-            except OSError:
-                pass
 
 
 def rollback_apply(root, backups, approved=False, skip_services=None) -> dict:
@@ -351,12 +345,15 @@ def _apply_locked(root: Path, backups: Path, plan: dict, skip_services) -> dict:
         return {"status": "RECOVERED", "plan": plan, "failure": failure}
     point = dict(plan["point"], state="consumed",
                  consumed_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    result = {"status": "ROLLED_BACK", "plan": plan}
     try:
         _atomic_json(snapshot / POINT_NAME, point)
-    except OSError:
-        pass  # the installed release no longer matches `to`, so the point is unusable anyway
+    except OSError as exc:
+        # The rollback itself succeeded and the installed release no longer matches `to`, so the
+        # point cannot be reused; still tell the operator the marker was not recorded.
+        result["warning"] = "rollback point could not be marked consumed: %s" % exc
     shutil.rmtree(safety, ignore_errors=True)
-    return {"status": "ROLLED_BACK", "plan": plan}
+    return result
 
 
 def _print_plan(plan: dict) -> None:
@@ -431,6 +428,8 @@ def main(argv=None) -> int:
     if status == "ROLLED_BACK":
         print("SOFTWARE_ROLLBACK=PASS")
         print("RETURNED_TO=%s" % plan["return_ref"])
+        if result.get("warning"):
+            print("WARNING=%s" % result["warning"])
         return EXIT_OK
     if status == "REFUSED":
         print("SOFTWARE_ROLLBACK=REFUSED")

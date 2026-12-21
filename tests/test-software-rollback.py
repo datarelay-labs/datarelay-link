@@ -244,6 +244,34 @@ class SoftwareRollbackTest(unittest.TestCase):
         with self.assertRaises(rb.RollbackRefused):
             self.plan()
 
+    def test_unwritable_consumed_marker_is_reported_not_swallowed(self):
+        real = rb._atomic_json
+
+        def fail_for_point(path, data):
+            if Path(path).name == rb.POINT_NAME:
+                raise OSError("read-only snapshot store")
+            return real(path, data)
+
+        with mock.patch.object(rb, "_atomic_json", side_effect=fail_for_point):
+            result = rb.rollback_apply(self.fx.root, self.fx.backups, approved=True, skip_services=True)
+        self.assertEqual(result["status"], "ROLLED_BACK")
+        self.assertIn("read-only snapshot store", result["warning"])
+        self.assertEqual((self.fx.root / SW_REL).read_text(), "previous release\n")
+
+    def test_cli_prints_warning_when_consumed_marker_cannot_be_written(self):
+        real = rb._atomic_json
+
+        def fail_for_point(path, data):
+            if Path(path).name == rb.POINT_NAME:
+                raise OSError("read-only snapshot store")
+            return real(path, data)
+
+        with mock.patch.object(rb, "_atomic_json", side_effect=fail_for_point):
+            code, out, _ = self.run_cli(["--yes"])
+        self.assertEqual(code, 0)
+        self.assertIn("SOFTWARE_ROLLBACK=PASS", out)
+        self.assertIn("WARNING=", out)
+
     def test_check_mode_does_not_apply_even_when_not_approved(self):
         before = digest(self.fx.root)
         result = rb.rollback_apply(self.fx.root, self.fx.backups, approved=False, skip_services=True)
