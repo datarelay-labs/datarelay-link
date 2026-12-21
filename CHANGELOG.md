@@ -18,6 +18,14 @@ Unified Execution Identity supersedes the historical Server-self-only account-se
 
 ### Implemented (feature branch)
 
+- Independent software rollback (Server): `system update check-rollback` (read-only pre-check)
+  and `system update rollback` (pre-check, explicit y/N, apply) return a host to the release from
+  before its last successful product update, using the snapshot that update recorded
+  (`lib/frp_software_rollback.py`, `frp-project-update --rollback`). Refuses without any change when
+  snapshot integrity, host, security floor, configuration identity or approval generation cannot be
+  confirmed; never restores approvals, withdrawals or runtime state; recovers the running release
+  when the return fails and reports that as FAIL. Arbitrary-SHA and archive recovery, `system restore`
+  semantics and snapshot retention are unchanged.
 - Isolated HTTPS E2E environment for the Rust Native MCP server
   (`tools/operator-native-mcp-e2e-isolated.py`): own unit, loopback port, control socket and
   state root; never the live Server DB, nginx, frps or the preview unit; auto-approval,

@@ -101,6 +101,7 @@ optional usr/local/lib/drlink/data/egress-recipes/https-api.json 0644 lib/data/e
 optional usr/local/lib/drlink/data/egress-recipes/http-update.json 0644 lib/data/egress-recipes/http-update.json none
 optional usr/local/lib/drlink/data/egress-recipes/tcp-fixed.json 0644 lib/data/egress-recipes/tcp-fixed.json none
 project usr/local/lib/drlink/frp_install_txn.py 0644 lib/frp_install_txn.py python
+project usr/local/lib/drlink/frp_software_rollback.py 0644 lib/frp_software_rollback.py python
 project usr/local/lib/drlink/frp-server-upgrade.sh 0644 lib/frp-server-upgrade.sh bash
 project usr/local/lib/drlink/frp_client_registry.py 0644 lib/frp_client_registry.py python
 project usr/local/lib/drlink/frp_enrollment_lifecycle.py 0644 lib/frp_enrollment_lifecycle.py python

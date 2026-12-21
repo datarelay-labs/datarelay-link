@@ -280,13 +280,14 @@ def snapshot(root, dest, extra=None):
     return meta
 
 
-def restore(root, dest):
+def assert_restore_authority(root, dest, meta):
+    """Fail-closed execution-floor and approval-generation checks for a restore.
+
+    Shared by the ordinary restore and the read-only rollback pre-check so the
+    pre-check can never accept a snapshot that the restore would refuse.
+    """
     root = Path(root)
     dest = Path(dest)
-    meta_path = dest / 'metadata.json'
-    if not meta_path.is_file():
-        return None
-    meta = json.loads(meta_path.read_text(encoding='utf-8'))
     files_dir = dest / 'files'
     from frp_server_config import (assert_server_execution_payload_compatible,
         load_server_execution_record,server_execution_migration_required,ConfigError,
@@ -319,6 +320,18 @@ def restore(root, dest):
                     or archived.get("server_execution_identity")!=live
                     or config_rel in (meta.get("absent") or [])):
                 raise ConfigError("UEI_SECURITY_FLOOR: software rollback cannot replace local execution approval generation")
+    return owned
+
+
+def restore(root, dest):
+    root = Path(root)
+    dest = Path(dest)
+    meta_path = dest / 'metadata.json'
+    if not meta_path.is_file():
+        return None
+    meta = json.loads(meta_path.read_text(encoding='utf-8'))
+    assert_restore_authority(root, dest, meta)
+    files_dir = dest / 'files'
     for item in meta.get('present') or []:
         rel = str(item.get('path') or '')
         if not rel or _is_protected(rel):
