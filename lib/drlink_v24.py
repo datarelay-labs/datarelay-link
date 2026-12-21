@@ -1267,8 +1267,11 @@ def set_policy_enforcement(plane_db, family: str, enabled: bool, *, confirm: Opt
                 % (str(pol["mode"]).upper(), enabled_rules),
                 "after": "%s / Enforcement DISABLED / Effective result: DENY ALL"
                 % str(pol["mode"]).upper(),
-                "warning": "Disabling %s enforcement disables all access on this plane (DENY ALL)."
-                % title,
+                "warning": (
+                    "Disabling %s enforcement disables all access on this plane (DENY ALL). "
+                    "Saved Rules are kept but ignored. To turn off one Rule only, run: "
+                    "set %s-access <RULE> disabled"
+                ) % (title, plane),
             }
         else:
             impact = {
@@ -1281,7 +1284,9 @@ def set_policy_enforcement(plane_db, family: str, enabled: bool, *, confirm: Opt
                 % str(pol["mode"]).upper(),
                 "warning": (
                     "Disabling Remote Access enforcement makes every enabled Remote Service "
-                    "reachable from any network source that can reach its public endpoint."
+                    "reachable from any network source that can reach its public endpoint. "
+                    "Saved Rules are kept but ignored. To turn off one Rule only, run: "
+                    "set remote-access <RULE> disabled"
                 ),
             }
     elif enabled and current_enforcement == "disabled" and plane in ("internet", "ai"):
