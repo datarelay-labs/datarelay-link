@@ -1012,6 +1012,20 @@ def _set(plane: ControlPlane, rest, client_sel):
     raise SystemExit("Unknown set resource.")
 
 
+_MCP_WIZARD_STEP1 = (
+    "Step 1 of 2 - Endpoint and TLS (this wizard).\n"
+    "It sets the public hostname and certificate only; it does not set up command execution.\n\n"
+)
+
+_MCP_WIZARD_STEP2 = (
+    "\nStep 2 of 2 - Local command execution (not configured or verified by this wizard).\n"
+    "A valid certificate does not mean commands can run. Check each layer separately (read-only):\n"
+    "  system execution status    stored approval only; it does not run anything\n"
+    "  system diagnostics mcp     endpoint, OAuth, AI Access, approval and execution, layer by layer\n"
+    "  test ai-access             policy decision for a command request\n"
+)
+
+
 def _guide_mcp_server(plane: ControlPlane, *, io=None) -> int:
     """Review and configure shared MCP server settings; never change mode silently."""
     ask = io.ask if io is not None else input
@@ -1022,10 +1036,12 @@ def _guide_mcp_server(plane: ControlPlane, *, io=None) -> int:
         mcp_tls.require_public_frontend(plane.root)
         view = mcp_tls.status_view(plane, plane.root)
         state = mcp_tls.load_state(plane)
+        emit(_MCP_WIZARD_STEP1)
         emit(mcp_tls.format_status(view))
         if (view.get("frontend_available") and view.get("certificate") in (mcp_tls.STATUS_VALID, mcp_tls.STATUS_RENEWAL_DUE)
                 and view.get("url", "").startswith("https://")):
             emit("Existing certificate retained. Check actual connectivity with system diagnostics mcp.\n")
+            emit(_MCP_WIZARD_STEP2)
             return 0
         host = ask("MCP public hostname [%s]: " % (state.get("hostname") or "required")).strip()
         host = host or state.get("hostname") or ""
@@ -1065,6 +1081,7 @@ def _guide_mcp_server(plane: ControlPlane, *, io=None) -> int:
             sys.stderr.write("MCP intent saved, activation failed: %s\n" % exc)
             return 1
         emit(mcp_tls.format_status(mcp_tls.status_view(plane, plane.root)))
+        emit(_MCP_WIZARD_STEP2)
         return 0
     except McpTlsError as exc:
         raise SystemExit(str(exc)) from exc
