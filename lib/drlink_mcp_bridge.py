@@ -34,6 +34,7 @@ from drlink_control_db import ConnectionWriter, ControlPlaneError, resolve_root
 from drlink_control_plane import (
     clamp_claim_wait_ms,
     AI_CAPABILITIES,
+    UEI_SHORT_CAPABILITIES,
     ControlPlane,
     ai_job_spool_retention_seconds,
     path_allowed,
@@ -1589,8 +1590,6 @@ class MCPBridge:
         endpoint = str(arguments.get("endpoint") or arguments.get("host") or "")
         if endpoint == v24.SERVER_SELF_TARGET:
             return self._call_server_self(principal, name, arguments)
-        if "run_as" in arguments or "cwd" in arguments:
-            return _text_result("DENY: run_as and cwd selection are supported for server:self only; Managed Hosts use existing Agent execution", is_error=True)
         if not endpoint:
             raise ControlPlaneError("endpoint is required")
         operand = arguments.get("path") or arguments.get("command") or arguments.get("operand")
@@ -1619,6 +1618,18 @@ class MCPBridge:
                 return _text_result("DENY\nReason: ambiguous endpoint selector", is_error=True)
             resolved_id = id_rows[0]["id"]
             endpoint = id_rows[0]["name"]
+        target = self.plane.get_object(endpoint)
+        uei_client = self.plane.client_for_endpoint(target['id']) if target is not None else None
+        if uei_client is not None and uei_client['ai_execution_version'] != 0 and name != 'get_host':
+            # All negotiated operations enter this branch before the historical
+            # Server-local path evaluation or inherited-identity dispatch.
+            if name not in UEI_SHORT_CAPABILITIES or authz_operand is not None:
+                return _text_result('DENY: account-bound operation is not ready',is_error=True)
+            if resolved_id is not None and (target['id']!=resolved_id or uei_client['id']!=requested_endpoint):
+                return _text_result('DENY: endpoint changed during authorization',is_error=True)
+            return self._call_uei_operation(principal,target,uei_client,name,arguments,start)
+        if 'run_as' in arguments or 'cwd' in arguments:
+            return _text_result('DENY: account selection is unavailable for this target',is_error=True)
         decision = self._authorize(principal, endpoint, name, operand)
         if resolved_id is not None and (decision.get("endpoint_row") is None
                 or decision["endpoint_row"]["id"] != resolved_id):
@@ -1786,26 +1797,62 @@ class MCPBridge:
             return _structured_result(safe, text=json.dumps(safe, indent=2), is_error=is_error)
         return _text_result(json.dumps(safe, indent=2), is_error=is_error)
 
+    def _call_uei_operation(self, principal, target, client, capability, arguments, started):
+        """Reuse existing dispatch admission, durable queue, result and audit lifecycle."""
+        operand = arguments.get('cwd') if capability=='exec' else arguments.get('path')
+        with self._dispatch_slot(capability):
+            correlation_id = _new_correlation_id()
+            self.plane.record_ai_activity(principal=principal['name'],endpoint=target['name'],
+                capability=capability,result='DISPATCHING',operand=operand,correlation_id=correlation_id)
+            try:
+                job_id,payload = self._dispatch_endpoint(principal=principal,client_id=client['id'],
+                    endpoint_object_id=target['id'],capability=capability,arguments=arguments,
+                    patterns=[],timeout=30,correlation_id=correlation_id,account_bound=True)
+            except ControlPlaneError as exc:
+                self.plane.record_ai_activity(principal=principal['name'],endpoint=target['name'],
+                    capability=capability,result='DENY',operand=operand,correlation_id=correlation_id)
+                return _text_result('DENY: '+str(exc),is_error=True)
+            result = payload.get('result') or 'ALLOW'
+            safe = dict(payload)
+            try:
+                self.plane.record_ai_activity(principal=principal['name'],endpoint=target['name'],
+                    capability=capability,result=result,operand=operand,correlation_id=correlation_id,
+                    duration_ms=int((time.monotonic()-started)*1000))
+            except Exception as exc:
+                _log_internal_error(exc,tool=capability,correlation_id=correlation_id,job_id=job_id,
+                                    what='completion audit write failed')
+                safe.update(audit_status='failed',job_id=job_id,retryable=False)
+        if capability not in ('read_file','download_file'):
+            safe.pop('content_b64',None)
+        if capability in ('read_file','download_file','list_processes') and result=='ALLOW':
+            return _structured_result(safe,text=json.dumps(safe,indent=2))
+        return _text_result(json.dumps(safe,indent=2),is_error=result!='ALLOW')
+
     def _dispatch_endpoint(self, *, principal, client_id, endpoint_object_id, capability, arguments,
                            patterns, timeout, correlation_id, authz_valid_until=None,
-                           authz_context=None):
+                           authz_context=None, account_bound=False):
         """Dispatch through the client AI agent job path; return ``(job_id, payload)``."""
         with self._lock:
-            job_id = self.plane.enqueue_ai_job(
-                principal_id=principal["id"],
-                endpoint_object_id=endpoint_object_id,
-                client_id=client_id,
-                capability=capability,
-                arguments=arguments,
-                patterns=patterns,
-                timeout=timeout,
-                correlation_id=correlation_id,
-                authz_valid_until=authz_valid_until,
-                authz_context=authz_context,
-            )
+            if account_bound:
+                job_id = self.plane.enqueue_uei_job(principal_id=principal['id'],
+                    endpoint_object_id=endpoint_object_id,client_id=client_id,
+                    capability=capability,arguments=arguments,correlation_id=correlation_id)
+            else:
+                job_id = self.plane.enqueue_ai_job(
+                    principal_id=principal["id"],
+                    endpoint_object_id=endpoint_object_id,
+                    client_id=client_id,
+                    capability=capability,
+                    arguments=arguments,
+                    patterns=patterns,
+                    timeout=timeout,
+                    correlation_id=correlation_id,
+                    authz_valid_until=authz_valid_until,
+                    authz_context=authz_context,
+                )
         try:
             return job_id, self._await_job_result(job_id, client_id, capability, arguments,
-                                                  patterns, timeout)
+                                                  patterns, timeout,account_bound=account_bound)
         except Exception as exc:
             raise _DispatchedJobError(job_id, correlation_id) from exc
 
@@ -1829,7 +1876,7 @@ class MCPBridge:
             raise
         return {"result": "TIMEOUT", "error": "agent did not complete the job"}
 
-    def _await_job_result(self, job_id, client_id, capability, arguments, patterns, timeout):
+    def _await_job_result(self, job_id, client_id, capability, arguments, patterns, timeout, *, account_bound=False):
         """Wait for the Agent's result of an enqueued job (or time it out)."""
         if client_id in self._agents:
             wait_for = max(2.0, float(timeout) + 2.0)
@@ -1837,7 +1884,7 @@ class MCPBridge:
             wait_for = max(2.0, float(timeout) + 5.0)
             # Hermetic tests without in-process agents: keep a bounded wait so
             # real mgmt/bearer workers can claim, without a 30s+ hang on TIMEOUT.
-            if os.environ.get("DRLINK_TEST_ROOT") and os.environ.get("DRLINK_AI_TEST_LOCAL_EXEC") != "1":
+            if not account_bound and os.environ.get("DRLINK_TEST_ROOT") and os.environ.get("DRLINK_AI_TEST_LOCAL_EXEC") != "1":
                 wait_for = min(wait_for, 5.0)
         deadline = time.monotonic() + wait_for
         watcher = get_watcher(self.plane.db_file)
@@ -1898,7 +1945,7 @@ class MCPBridge:
                 return consumed
         # Unmistakable hermetic-test seam only. Production service config must
         # never set both DRLINK_AI_TEST_LOCAL_EXEC=1 and DRLINK_TEST_ROOT.
-        if os.environ.get("DRLINK_AI_TEST_LOCAL_EXEC") == "1" and os.environ.get("DRLINK_TEST_ROOT"):
+        if not account_bound and os.environ.get("DRLINK_AI_TEST_LOCAL_EXEC") == "1" and os.environ.get("DRLINK_TEST_ROOT"):
             try:
                 claimed = self.plane.claim_ai_jobs(client_id, limit=64)
             except ControlPlaneError:

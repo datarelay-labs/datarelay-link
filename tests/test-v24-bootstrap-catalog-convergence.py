@@ -46,6 +46,95 @@ class BootstrapCatalogConvergenceTests(unittest.TestCase):
         finally:
             agent.conn.execute('ROLLBACK')
 
+    def _withdraw_approval_during_apply(self, restart_side_effect):
+        state_path = Path(self.agent_tmp) / 'etc/frp/client-state.json'
+        approved = {'machine_id': MACHINE, 'generation': 'a' * 64, 'profile': {'fixture': 'approved'}}
+        withdrawn = {'machine_id': MACHINE, 'generation': 'b' * 64, 'profile': None}
+        state = json.loads(state_path.read_text())
+        state.update(frp_server_port=443, execution_identity=approved)
+        state_path.write_text(json.dumps(state))
+        (state_path.parent / 'frpc.toml').write_text(
+            'serverAddr = "203.0.113.10"\nauth.token = "fixture-token"\n')
+        agent = ControlPlane(self.agent_tmp)
+        self.addCleanup(agent.close)
+        v24.project_enrolled_services_into_agent_catalog(agent, root=self.agent_tmp)
+
+        def withdraw():
+            live = json.loads(state_path.read_text())
+            live['execution_identity'] = withdrawn
+            state_path.write_text(json.dumps(live))
+
+        with mock.patch.object(V24R, 'runtime_should_apply', return_value=True), \
+                mock.patch.object(V24R, '_current_runtime_ready', return_value=True), \
+                mock.patch.object(V24R, '_restart_frpc', side_effect=restart_side_effect):
+            result = V24R.apply_agent_runtime(
+                agent, root=self.agent_tmp, force_reapply=True, before_generation_change=withdraw)
+        return result, json.loads(state_path.read_text())['execution_identity'], withdrawn
+
+    def test_runtime_apply_keeps_approval_withdrawn_while_it_ran(self):
+        result, after, withdrawn = self._withdraw_approval_during_apply(None)
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(after, withdrawn)
+
+    def test_runtime_rollback_keeps_approval_withdrawn_while_it_ran(self):
+        result, after, withdrawn = self._withdraw_approval_during_apply(RuntimeError('fixture restart failure'))
+        self.assertFalse(result['ok'], result)
+        self.assertEqual(after, withdrawn)
+
+    def test_upgrade_recovery_snapshot_keeps_approval_withdrawn_after_it(self):
+        import drlink_mgmt_sync as mgmt
+        state_path = Path(self.agent_tmp) / 'etc/frp/client-state.json'
+        snapshot = Path(self.agent_tmp) / 'mgmt-origin-snapshot'
+        approved = {'machine_id': MACHINE, 'generation': 'a' * 64, 'profile': {'fixture': 'approved'}}
+        withdrawn = {'machine_id': MACHINE, 'generation': 'b' * 64, 'profile': None}
+        missing = object()
+
+        def write(value, **changes):
+            state = json.loads(state_path.read_text())
+            state.pop('execution_identity', None)
+            if value is not missing:
+                state['execution_identity'] = value
+            state.update(changes)
+            state_path.write_text(json.dumps(state))
+
+        for saved, live in ((approved, withdrawn), (missing, withdrawn), (approved, missing)):
+            write(saved)
+            mgmt.snapshot_mgmt_origin_state(self.agent_tmp, str(snapshot))
+            write(live, hostname='changed-after-snapshot')
+            mgmt.restore_mgmt_origin_state(self.agent_tmp, str(snapshot))
+            state = json.loads(state_path.read_text())
+            self.assertEqual(state.get('execution_identity', missing), live)
+            self.assertNotEqual(state.get('hostname'), 'changed-after-snapshot')
+            self.assertTrue(mgmt.mgmt_origin_state_matches(self.agent_tmp, str(snapshot)))
+        write(withdrawn, hostname='unrestored-drift')
+        self.assertFalse(mgmt.mgmt_origin_state_matches(self.agent_tmp, str(snapshot)))
+
+    def test_approval_writer_and_runtime_state_writer_share_one_lock(self):
+        import fcntl
+        state_path = Path(self.agent_tmp) / 'etc/frp/client-state.json'
+        held = []
+
+        def probe(path, data, **_kwargs):
+            fd = os.open(str(state_path.with_name('client-execution-approval.lock')), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held.append(False)
+            except BlockingIOError:
+                held.append(True)
+            finally:
+                os.close(fd)
+            Path(path).write_text(json.dumps(data))
+
+        def read(_root):
+            return state_path, json.loads(state_path.read_text()), MACHINE
+
+        with mock.patch.object(V24R.os, 'geteuid', return_value=0), \
+                mock.patch.object(V24R, '_read_protected_execution_state', side_effect=read), \
+                mock.patch.object(V24R, '_atomic_write_json', side_effect=probe):
+            V24R.persist_approved_agent_execution(self.agent_tmp, None, expected_generation=None)
+            V24R._write_agent_state_keeping_approval(state_path, json.loads(state_path.read_text()))
+        self.assertEqual(held, [True, True])
+
     def test_runtime_apply_lock_timeout_fails_without_activation(self):
         from frp_control_locks import LockTimeout
 

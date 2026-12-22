@@ -480,8 +480,8 @@ class ManagedHostJobTests(_JobFixture):
         """Make the Bridge see no result for one op, as if the Agent link dropped."""
         original = type(self.bridge)._await_job_result
 
-        def lost(bridge, job_id, client_id, capability, arguments, patterns, timeout):
-            result = original(bridge, job_id, client_id, capability, arguments, patterns, timeout)
+        def lost(bridge, job_id, client_id, capability, arguments, patterns, timeout, **options):
+            result = original(bridge, job_id, client_id, capability, arguments, patterns, timeout, **options)
             if arguments.get("op") == op:
                 return {"result": status, "error": "agent did not complete the job"}
             return result

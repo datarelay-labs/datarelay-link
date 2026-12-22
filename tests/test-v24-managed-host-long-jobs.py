@@ -70,6 +70,61 @@ class LongJobTests(unittest.TestCase):
         finally:
             self._tmp.cleanup()
 
+    @unittest.skipUnless(sys.platform.startswith('linux') and os.geteuid()==0,
+                         'native account/cgroup fixture requires Linux root')
+    def test_uei_native_job_supervisor(self):
+        import pwd,subprocess
+        import drlink_mcp_full_control as full
+        if not Path('/run/systemd/system').is_dir():
+            self.skipTest('native systemd unavailable')
+        candidates=[u for u in pwd.getpwall() if 1000<=u.pw_uid<60000 and Path(u.pw_dir).is_dir()]
+        if not candidates:self.skipTest('existing non-root local account unavailable')
+        user=next((u for u in candidates if u.pw_name=='aella'),candidates[0])
+        workspace=Path(self._tmp.name)/'workspace';workspace.mkdir();os.chown(workspace,user.pw_uid,user.pw_gid)
+        Path(self._tmp.name).chmod(0o711)
+        profile=full.approve_execution_profile(user.pw_name,{user.pw_name:{'administrative':False,
+            'roots':[str(workspace)],'cwd':str(workspace)}})
+        account=full.approved_execution_account(profile)
+        allowed=[True]
+        def start(key,cmd,seconds=12):
+            return self.sup.start(key,cmd,owner='p1',host_id='h1',execution_timeout=seconds,
+                account=account,cwd=str(workspace),patterns=[str(workspace)+'/**'],
+                authority={'attempt':key},authority_deadline=time.monotonic()+seconds,authority_check=lambda:allowed[0])
+        start('native-exit','printf "%s:%s" "$HOME" "$(id -u)"; printf fixture > owned; exit 7')
+        meta,out,err=drain(self.sup,'native-exit','p1')
+        self.assertEqual(meta['state'],'DONE');self.assertEqual(meta['exit_status'],7)
+        self.assertEqual(out.decode(),user.pw_dir+':'+str(user.pw_uid));self.assertEqual(err,b'')
+        self.assertEqual((workspace/'owned').stat().st_uid,user.pw_uid)
+        self.assertFalse((self.root/'native-exit'/'exit').exists())
+        receipt=json.loads((self.root/'native-exit'/'meta.json').read_text())
+        self.assertEqual(receipt['native']['account'],user.pw_name)
+        self.assertTrue(receipt['native']['invocation'])
+        self.assertEqual((self.root/'native-exit'/'meta.json').stat().st_uid,0)
+        start('native-revoke',"python3 -c 'import os,time; p=os.fork(); os.setsid() if p==0 else None; print(os.getpid(),flush=True); time.sleep(20)'")
+        pids=[];deadline=time.monotonic()+4
+        while len(pids)<2 and time.monotonic()<deadline:
+            pids=[int(x) for x in (self.root/'native-revoke'/'stdout').read_text().split()]
+            time.sleep(.05)
+        self.assertEqual(len(pids),2)
+        self.assertNotEqual(os.getsid(pids[0]),os.getsid(pids[1]))
+        allowed[0]=False
+        meta,_,_=drain(self.sup,'native-revoke','p1')
+        self.assertEqual((meta['state'],meta['reason']),('STOPPED','authority_revoked'))
+        self.assertTrue(all(not alive(pid) for pid in pids))
+        allowed[0]=True
+        start('native-recover','sleep 20')
+        deadline=time.monotonic()+4
+        while self.sup._load('native-recover')['state']=='STARTING' and time.monotonic()<deadline:time.sleep(.05)
+        self.assertEqual(self.sup._load('native-recover')['state'],'RUNNING')
+        submission=self.sup._procs['native-recover']
+        self.sup.detach()
+        self.sup=JobSupervisor(str(self.root),max_execution_seconds=60)
+        self.sup.recover()
+        result=self.sup.poll('native-recover','p1')
+        self.assertEqual(result['state'],'UNKNOWN')
+        self.assertEqual(result['reason'],'native_owner_restarted')
+        submission.wait(timeout=5)
+
     def test_pid_identity_read_failure_is_not_reported_as_missing_process(self):
         from drlink_agent_jobs import _pid_start_token
 
@@ -473,6 +528,63 @@ class ExecuteLocalDispatchTests(unittest.TestCase):
                     os.environ.pop("DRLINK_AGENT_JOBS_DIR", None)
                 else:
                     os.environ["DRLINK_AGENT_JOBS_DIR"] = old_env
+
+
+class NativeUnitObservationTests(unittest.TestCase):
+    """systemd 255 publishes a transient unit before it assigns an InvocationID.
+
+    The first observation of a just-submitted native short command can land in
+    that window: loaded, inactive/dead, no InvocationID, no cgroup. It is not a
+    running identity, so only the live local submission may treat it as pending.
+    """
+    NONCE = "a" * 32
+
+    def _supervisor(self, *, live_submission=True, proc_running=True):
+        sup = object.__new__(JobSupervisor)
+        sup._procs = {}
+        sup._native_submissions = set()
+        if live_submission:
+            sup._native_submissions.add("job-key")
+            sup._procs["job-key"] = mock.Mock(poll=mock.Mock(return_value=None if proc_running else 0))
+        return sup
+
+    def _meta(self, *, state="STARTING", invocation=None):
+        return {"job_key": "job-key", "state": state,
+                "native": {"nonce": self.NONCE, "invocation": invocation}}
+
+    def _show(self, **overrides):
+        fields = {"LoadState": "loaded", "ActiveState": "inactive", "SubState": "dead",
+                  "Description": "DataRelay UEI " + self.NONCE, "InvocationID": "", "Result": "success",
+                  "ExecMainCode": "0", "ExecMainStatus": "0", "ControlGroup": ""}
+        fields.update(overrides)
+        text = "".join("%s=%s\n" % item for item in fields.items())
+        return mock.Mock(returncode=0, stdout=text)
+
+    def _observe(self, sup, meta, shown, **kwargs):
+        with mock.patch("drlink_agent_jobs.subprocess.run", return_value=shown):
+            return sup._native_observe(meta, **kwargs)
+
+    def test_pending_unit_is_observable_only_for_the_live_starting_submission(self):
+        fields = self._observe(self._supervisor(), self._meta(), self._show(), allow_pending=True)
+        self.assertEqual(fields["InvocationID"], "")
+
+    def test_pending_unit_is_not_identity_for_recovery_or_signaling(self):
+        for sup, meta, kwargs in (
+                (self._supervisor(), self._meta(), {}),
+                (self._supervisor(live_submission=False), self._meta(), {"allow_pending": True}),
+                (self._supervisor(proc_running=False), self._meta(), {"allow_pending": True}),
+                (self._supervisor(), self._meta(state="RUNNING", invocation="b" * 32), {"allow_pending": True})):
+            with self.subTest(kwargs=kwargs, state=meta["state"]):
+                with self.assertRaises(JobError) as caught:
+                    self._observe(sup, meta, self._show(), **kwargs)
+                self.assertIn("identity cannot be confirmed", str(caught.exception))
+
+    def test_pending_state_never_covers_a_different_unit_or_a_live_cgroup(self):
+        for override in ({"Description": "DataRelay UEI " + "c" * 32}, {"ControlGroup": "/system.slice/x.service"},
+                         {"ActiveState": "active", "SubState": "running"}, {"Result": "exit-code"}):
+            with self.subTest(override=override):
+                with self.assertRaises(JobError):
+                    self._observe(self._supervisor(), self._meta(), self._show(**override), allow_pending=True)
 
 
 if __name__ == "__main__":

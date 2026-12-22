@@ -170,9 +170,9 @@ class RealManagedHostExecutorTests(unittest.TestCase):
         shutil.rmtree(self.agent_a_tmp, ignore_errors=True)
         shutil.rmtree(self.agent_b_tmp, ignore_errors=True)
 
-    def _start_mgmt_worker(self, agent_root: str):
+    def _start_mgmt_worker(self, agent_root: str, *, job_supervisor=None):
         stop = threading.Event()
-        loop = AgentLoop(agent_root=agent_root, stop_event=stop)
+        loop = AgentLoop(agent_root=agent_root, stop_event=stop, wait_ms=0,job_supervisor=job_supervisor)
         thread = threading.Thread(target=loop.run, daemon=True)
         thread.start()
         self._stops.append(stop)
@@ -239,6 +239,365 @@ class RealManagedHostExecutorTests(unittest.TestCase):
         self.assertTrue(dest.is_file())
         self.assertEqual(dest.read_text(encoding="utf-8"), "from-mcp")
         self.assertFalse(server_shadow.exists())
+
+    def test_uei_signed_report_fences_legacy_claims_without_affecting_other_hosts(self):
+        import hashlib
+        from unittest.mock import patch
+        import drlink_v24_runtime as runtime
+        job = self.plane.enqueue_ai_job(principal_id=None,endpoint_object_id='ep-a',client_id=MACHINE_A,
+            capability='exec',arguments={'command':'fixture-only'},patterns=[],timeout=30)
+        other = self.plane.enqueue_ai_job(principal_id=None,endpoint_object_id='ep-b',client_id=MACHINE_B,
+            capability='read_file',arguments={'path':str(self.agent_b_root/'AGENT_MARKER')},patterns=[],timeout=30)
+        self.plane.commit_if_autonomous()
+        # Real enrolled P-256 request, nonce-bound response HMAC and SQLite.
+        report={'version':1,'profile':None}
+        response=mgmt.claim_ai_jobs_on_server(root=self.agent_a_tmp,execution=report)
+        self.assertEqual(response,{'execution':{'version':1,'state':'not_ready'},'jobs':[]})
+        row=self.plane.conn.execute('SELECT * FROM clients WHERE id=?',(MACHINE_A,)).fetchone()
+        self.assertEqual(row['ai_execution_version'],1)
+        self.assertIsNone(row['ai_execution_profile_json'])
+        public=Path(self.agent_a_tmp,'etc/frp/client-identity.pub').read_text()
+        self.assertEqual(row['ai_execution_enrollment'],hashlib.sha256(public.encode()).hexdigest())
+        self.assertFalse(self.plane.ai_executor_ready(row))
+        self.assertEqual(self.plane.managed_host_connectivity(row),'connected')
+        import copy,pwd
+        import drlink_mcp_full_control as full
+        name=pwd.getpwuid(os.geteuid()).pw_name
+        profile=full.approve_execution_profile(name,{name:{'administrative':os.geteuid()==0,
+            'roots':[str(self.agent_a_root)],'cwd':str(self.agent_a_root)}})
+        self.assertEqual(mgmt.claim_ai_jobs_on_server(root=self.agent_a_tmp,
+            execution={'version':1,'profile':profile}),response)
+        stored=self.plane.conn.execute('SELECT ai_execution_profile_json FROM clients WHERE id=?',(MACHINE_A,)).fetchone()[0]
+        self.assertEqual(json.loads(stored),profile)
+        changed=copy.deepcopy(profile);changed['accounts'][name]['roots']=['/']
+        with self.assertRaisesRegex(Exception,'new generation'):
+            mgmt.claim_ai_jobs_on_server(root=self.agent_a_tmp,execution={'version':1,'profile':changed})
+        self.assertEqual(self.plane.conn.execute('SELECT ai_execution_profile_json FROM clients WHERE id=?',(MACHINE_A,)).fetchone()[0],stored)
+        from contextlib import closing
+        with closing(ControlPlane(self.server_tmp,read_only=True)) as reopened:
+            persisted=reopened.conn.execute('SELECT ai_execution_version,ai_execution_profile_json FROM clients WHERE id=?',(MACHINE_A,)).fetchone()
+            self.assertEqual((persisted[0],persisted[1]),(1,stored))
+        self.assertEqual(mgmt.claim_ai_jobs_on_server(root=self.agent_a_tmp,execution=report),response)
+        self.assertIsNone(self.plane.conn.execute('SELECT ai_execution_profile_json FROM clients WHERE id=?',(MACHINE_A,)).fetchone()[0])
+        with self.assertRaises(Exception):
+            mgmt.claim_ai_jobs_on_server(root=self.agent_a_tmp)
+        with self.assertRaisesRegex(Exception,'account-bound execution'):
+            self.plane.claim_ai_jobs(MACHINE_A)
+        with self.assertRaisesRegex(Exception,'account-bound execution'):
+            self.plane.claim_ai_jobs_held(MACHINE_A,wait_ms=10)
+        self.assertEqual(self.plane.get_ai_job(job)['status'],'queued')
+        self.assertEqual([j['id'] for j in mgmt.claim_ai_jobs_on_server(root=self.agent_b_tmp)['jobs']],[other])
+        # Missing/restored local approval must not undo a negotiated floor.
+        self.plane.upsert_client(MACHINE_A,label=HOST_A,hostname=HOST_A,connected=True)
+        self.assertEqual(self.plane.conn.execute('SELECT ai_execution_version FROM clients WHERE id=?',(MACHINE_A,)).fetchone()[0],1)
+        with self.assertRaises(Exception):
+            mgmt.claim_ai_jobs_on_server(root=self.agent_a_tmp)
+        loop=AgentLoop(agent_root=self.agent_a_tmp)
+        with patch.object(runtime,'load_client_state',return_value={'execution_identity':None}), \
+             patch.object(runtime,'load_approved_agent_execution',return_value=None), \
+             patch.object(mgmt,'server_claim_ai_jobs',return_value={'jobs':[{'id':job,'capability':'exec'}]}), \
+             patch('drlink_ai_agent.execute_local') as execute:
+            with self.assertRaisesRegex(Exception,'compatible account-bound claim receipt'):
+                loop.run_once()
+            execute.assert_not_called()
+        with patch.object(runtime,'load_client_state',return_value={}), \
+             patch.object(runtime,'load_approved_agent_execution',return_value=None):
+            self.assertEqual(loop.run_once(),0)
+        self.assertTrue(loop._account_bound_execution)
+
+    def test_uei_claim_and_completion_reject_a_replaced_control_db(self):
+        import hashlib,pwd,sqlite3
+        import drlink_mcp_full_control as full
+        from drlink_control_plane import ControlPlaneError
+        name=pwd.getpwuid(os.geteuid()).pw_name
+        profile=full.approve_execution_profile(name,{name:{'administrative':os.geteuid()==0,
+            'roots':[str(self.agent_a_root)],'cwd':str(self.agent_a_root)}})
+        enrollment=hashlib.sha256(b'db-identity-fixture').hexdigest()
+        self.plane.record_uei_executor(MACHINE_A,enrollment=enrollment,profile=profile,worker='file-v1')
+        self.plane.conn.execute('UPDATE ai_policy_rules SET execution_json=?,row_version=row_version+1 WHERE name=?',
+            (json.dumps({'default':name,'accounts':[name]}),'ops-'+HOST_A))
+        self.plane.commit_if_autonomous()
+        job=self.plane.enqueue_uei_job(principal_id=self.principal['id'],
+            endpoint_object_id=self.plane.get_object(HOST_A)['id'],client_id=MACHINE_A,
+            capability='write_file',arguments={'path':str(self.agent_a_root/'f'),'content':'x'})
+        def request_plane():
+            plane=ControlPlane(self.server_tmp)
+            self.addCleanup(plane.close)
+            return plane
+        def replace_db():
+            # Same cutover shape as restore: a different inode at the same path.
+            live=request_plane();staged=str(live.db_file)+'.staged'
+            target=sqlite3.connect(staged)
+            try:
+                live.conn.backup(target)
+            finally:
+                target.close()
+            live.close()
+            os.replace(staged,live.db_file)
+            for suffix in ('-wal','-shm'):
+                Path(str(live.db_file)+suffix).unlink(missing_ok=True)
+        def status():
+            return request_plane().conn.execute('SELECT status FROM ai_jobs WHERE id=?',(job,)).fetchone()[0]
+
+        stale=request_plane()
+        replace_db()
+        with self.assertRaisesRegex(ControlPlaneError,'Control DB changed during request'):
+            stale.claim_uei_jobs(MACHINE_A,enrollment=enrollment)
+        self.assertEqual(status(),'queued')
+
+        owner=request_plane()
+        claimed=owner.claim_uei_jobs(MACHINE_A,enrollment=enrollment)
+        self.assertEqual([c['id'] for c in claimed],[job])
+        replace_db()
+        with self.assertRaisesRegex(ControlPlaneError,'Control DB changed during request'):
+            owner.complete_ai_job(job,MACHINE_A,{'ok':True},claim_token=claimed[0]['claim_token'],
+                attempt_id=claimed[0]['attempt_id'],uei_enrollment=enrollment)
+        self.assertEqual(status(),'running')
+
+    @unittest.skipUnless(sys.platform.startswith('linux') and os.geteuid()==0,
+                         'protected Agent state and native account drop require root fixture')
+    def test_uei_real_file_dispatch_and_queued_authority_fence(self):
+        import copy,pwd,hashlib
+        import drlink_v24_runtime as runtime
+        import drlink_mcp_full_control as full
+        from unittest.mock import patch
+        # Only disposable test directories are prepared for the selected UID.
+        candidates=[u for u in pwd.getpwall() if 1000<=u.pw_uid<60000 and Path(u.pw_dir).is_dir()]
+        if not candidates:
+            self.skipTest('No existing nonprivileged local account with HOME')
+        account=next((u for u in candidates if u.pw_name=='aella'),candidates[0])
+        self.assertNotEqual(account.pw_uid,0)
+        Path(self.agent_a_tmp).chmod(0o711)
+        os.chown(self.agent_a_root,account.pw_uid,account.pw_gid)
+        state=Path(self.agent_a_tmp,'etc/frp/client-state.json');state.chmod(0o600)
+        profile=full.approve_execution_profile(account.pw_name,{account.pw_name:{
+            'administrative':False,'roots':[str(self.agent_a_root)],'cwd':str(self.agent_a_root)}})
+        runtime.persist_approved_agent_execution(self.agent_a_tmp,profile,expected_generation=None)
+        # Public rule writer still has legacy schema; use the reviewed future
+        # binding in this isolated DB, not an installed configuration.
+        rule=self.plane.conn.execute('SELECT id FROM ai_policy_rules WHERE name=?',('ops-'+HOST_A,)).fetchone()[0]
+        self.plane.conn.execute('UPDATE ai_policy_rules SET execution_json=?,row_version=row_version+1 WHERE id=?',
+            (json.dumps({'mode':'host-default'}),rule));self.plane.commit_if_autonomous()
+        endpoint=self.plane.get_object(HOST_A)['id']
+        report={'version':1,'profile':profile,'worker':'file-v1'}
+        self.assertEqual(mgmt.claim_ai_jobs_on_server(root=self.agent_a_tmp,execution=report),
+            {'execution':{'version':1,'state':'file_ready'},'jobs':[]})
+        def queued(path):
+            return self.plane.enqueue_uei_job(principal_id=self.principal['id'],endpoint_object_id=endpoint,
+                client_id=MACHINE_A,capability='write_file',arguments={'path':str(path),'content':'fixture'})
+        stale=queued(self.agent_a_root/'stale')
+        mgmt.claim_ai_jobs_on_server(root=self.agent_a_tmp,execution={'version':1,'profile':None})
+        self.assertEqual(mgmt.claim_ai_jobs_on_server(root=self.agent_a_tmp,execution=report)['jobs'],[])
+        self.assertEqual(self.plane.get_ai_job(stale)['status'],'expired')
+        self.assertFalse((self.agent_a_root/'stale').exists())
+        path=self.agent_a_root/'uei-owned'
+        job_id=queued(path)
+        claim=mgmt.claim_ai_jobs_on_server(root=self.agent_a_tmp,execution=report)['jobs'][0]
+        self.assertEqual(claim['id'],job_id)
+        self.assertEqual(claim['execution']['account'],account.pw_name)
+        self.assertEqual(mgmt.claim_ai_jobs_on_server(root=self.agent_a_tmp,execution=report)['jobs'],[])
+        with self.assertRaisesRegex(Exception,'exact enrolled attempt'):
+            self.plane.complete_ai_job(job_id,MACHINE_A,{},claim_token=claim['claim_token'],attempt_id=claim['attempt_id'])
+        with self.assertRaisesRegex(Exception,'exact enrolled attempt'):
+            mgmt.complete_ai_job_on_server(root=self.agent_a_tmp,job_id=job_id,result={},claim_token=claim['claim_token'])
+        loop=AgentLoop(agent_root=self.agent_a_tmp)
+        forged=copy.deepcopy(claim);forged['arguments']['path']=str(self.agent_a_root/'forged')
+        with self.assertRaisesRegex(Exception,'argument binding'):
+            loop._execute_account_bound_operation(forged)
+        self.assertFalse((self.agent_a_root/'forged').exists())
+        result=loop._execute_account_bound_operation(claim)
+        self.assertEqual(result['bytes'],7)
+        self.assertEqual(path.stat().st_uid,account.pw_uid)
+        mgmt.complete_ai_job_on_server(root=self.agent_a_tmp,job_id=job_id,result=result,
+            claim_token=claim['claim_token'],attempt_id=claim['attempt_id'])
+        self.assertEqual(self.plane.get_ai_job(job_id)['status'],'done')
+        self.assertEqual(path.read_text(),'fixture')
+        revoked_path=self.agent_a_root/'revoked-after-claim'
+        revoked=queued(revoked_path)
+        late=mgmt.claim_ai_jobs_on_server(root=self.agent_a_tmp,execution=report)['jobs'][0]
+        self.assertEqual(late['id'],revoked)
+        runtime.persist_approved_agent_execution(self.agent_a_tmp,None,expected_generation=profile['generation'])
+        with self.assertRaisesRegex(Exception,'target or approval changed'):
+            loop._execute_account_bound_operation(late)
+        self.assertFalse(revoked_path.exists())
+        mgmt.complete_ai_job_on_server(root=self.agent_a_tmp,job_id=revoked,result={'result':'DENY'},
+            claim_token=late['claim_token'],attempt_id=late['attempt_id'])
+        profile=full.approve_execution_profile(account.pw_name,{account.pw_name:{
+            'administrative':False,'roots':[str(self.agent_a_root)],'cwd':str(self.agent_a_root)}})
+        runtime.persist_approved_agent_execution(self.agent_a_tmp,profile,expected_generation=runtime.load_agent_execution_record(self.agent_a_tmp)["generation"])
+        report={'version':1,'profile':profile,'worker':'file-v1'}
+        mgmt.claim_ai_jobs_on_server(root=self.agent_a_tmp,execution=report)
+        changed_rule=queued(self.agent_a_root/'changed-rule')
+        self.plane.conn.execute('UPDATE ai_policy_rules SET row_version=row_version+1 WHERE id=?',(rule,))
+        self.plane.commit_if_autonomous()
+        self.assertEqual(mgmt.claim_ai_jobs_on_server(root=self.agent_a_tmp,execution=report)['jobs'],[])
+        self.assertEqual(self.plane.get_ai_job(changed_rule)['status'],'expired')
+        self.assertFalse((self.agent_a_root/'changed-rule').exists())
+        with self.assertRaisesRegex(Exception,'authority expired'):
+            full.execute_account_file_action(full.approved_execution_account(profile),'write_file',
+                {'path':str(self.agent_a_root/'expired-launch'),'content':'never'},
+                [str(self.agent_a_root)+'/**'],authority_deadline=time.monotonic()-1)
+        self.assertFalse((self.agent_a_root/'expired-launch').exists())
+        # Exercise the real MCP Bridge -> signed AgentLoop -> same queue ->
+        # selected-account worker -> result spool route. No local exec seam.
+        stop=self._start_mgmt_worker(self.agent_a_tmp)
+        with patch('drlink_ai_agent.execute_local',side_effect=AssertionError('legacy path')) as legacy:
+            # The Python File worker invokes its own selected-account process.
+            # A patch of the parent cannot replace it or confer UID authority.
+            result=self._call('read_file',path=str(path))
+            self.assertFalse(result.get('isError'),result)
+            result=self._call('write_file',path=str(self.agent_a_root/'bridge-owned'),content='from-bridge')
+            self.assertFalse(result.get('isError'),result)
+            self.assertEqual((self.agent_a_root/'bridge-owned').stat().st_uid,account.pw_uid)
+            self.assertFalse(self._call('list_processes').get('isError'))
+            self.assertFalse(self._call('download_file',path=str(path)).get('isError'))
+            self.assertFalse(self._call('upload_file',path=str(self.agent_a_root/'uploaded'),content='upload').get('isError'))
+            self.assertFalse(self._call('delete_file',path=str(self.agent_a_root/'uploaded')).get('isError'))
+            self.assertFalse((self.agent_a_root/'uploaded').exists())
+            self.assertTrue(self._call('exec',command='true').get('isError'))
+            self.assertTrue(self._call('write_file',path=str(self.agent_b_root/'denied'),content='no').get('isError'))
+            legacy.assert_not_called()
+        self.assertFalse((self.agent_b_root/'denied').exists())
+        if not Path('/run/systemd/system').is_dir():
+            self.skipTest('native systemd command qualification unavailable')
+        stop.set();self._threads[-1].join(timeout=10)
+        self.assertFalse(self._threads[-1].is_alive())
+        from drlink_agent_jobs import JobSupervisor
+        supervisor=JobSupervisor(str(Path(self.agent_a_tmp)/'uei-jobs'))
+        worker_stop=None
+        try:
+            self.assertTrue(supervisor.native_short_ready())
+            ready=mgmt.claim_ai_jobs_on_server(root=self.agent_a_tmp,execution={
+                'version':1,'profile':profile,'worker':'native-short-v1'})
+            self.assertEqual(ready,{'execution':{'version':1,'state':'native_short_ready'},'jobs':[]})
+            worker_stop=self._start_mgmt_worker(self.agent_a_tmp,job_supervisor=supervisor)
+            with patch('drlink_ai_agent.execute_local',side_effect=AssertionError('legacy path')) as legacy:
+                command='printf "%s:%s" "$HOME" "$(id -u)"; git init -q fixture-repo && printf fixture > command-owned; exit 7'
+                result=self._call('exec',command=command)
+                self.assertFalse(result.get('isError'),result)
+                payload=json.loads(self._text(result))
+                self.assertEqual(payload['exit_status'],7)
+                self.assertEqual(payload['stdout'],account.pw_dir+':'+str(account.pw_uid))
+                self.assertEqual((self.agent_a_root/'command-owned').stat().st_uid,account.pw_uid)
+                self.assertEqual((self.agent_a_root/'fixture-repo'/'.git').stat().st_uid,account.pw_uid)
+                self.assertTrue(self._call('exec',command='true',cwd=str(self.agent_b_root)).get('isError'))
+                self.assertTrue(self._call('exec',command='true',run_as='root').get('isError'))
+                self.assertTrue(self._call('job_start',command='true').get('isError'))
+                errors=[]
+                def withdraw():
+                    try:
+                        until=time.monotonic()+4
+                        while not (self.agent_a_root/'command-started').exists() and time.monotonic()<until:time.sleep(.05)
+                        if not (self.agent_a_root/'command-started').exists():raise AssertionError('command never started')
+                        runtime.persist_approved_agent_execution(self.agent_a_tmp,None,expected_generation=profile['generation'])
+                    except Exception as exc:errors.append(exc)
+                revoker=threading.Thread(target=withdraw);revoker.start()
+                try:
+                    result=self._call('exec',command='printf started > command-started; sleep 20; printf unexpected > after-revoke')
+                finally:revoker.join(timeout=6)
+                self.assertFalse(revoker.is_alive());self.assertEqual(errors,[])
+                self.assertTrue(result.get('isError'),result)
+                self.assertEqual(json.loads(self._text(result))['result'],'DENY')
+                self.assertFalse((self.agent_a_root/'after-revoke').exists())
+                legacy.assert_not_called()
+        finally:
+            if worker_stop is not None:
+                worker_stop.set();self._threads[-1].join(timeout=10)
+            supervisor.shutdown_children()
+
+    @unittest.skipUnless(sys.platform.startswith('linux') and os.geteuid()==0 and Path('/run/systemd/system').is_dir(),
+                         'native account commands require a root Linux fixture with systemd')
+    def test_uei_separate_jobs_normal_explicit_root_normal_need_host_and_rule(self):
+        import pwd
+        import drlink_v24_runtime as runtime
+        import drlink_mcp_full_control as full
+        import drlink_v24 as v24
+        from drlink_agent_jobs import JobSupervisor
+        candidates=[u for u in pwd.getpwall() if 1000<=u.pw_uid<60000 and Path(u.pw_dir).is_dir()]
+        if not candidates:
+            self.skipTest('No existing nonprivileged local account with HOME')
+        normal=next((u for u in candidates if u.pw_name=='aella'),candidates[0])
+        self.assertNotEqual(normal.pw_uid,0)
+        Path(self.agent_a_tmp).chmod(0o711)
+        os.chown(self.agent_a_root,normal.pw_uid,normal.pw_gid)
+        Path(self.agent_a_tmp,'etc/frp/client-state.json').chmod(0o600)
+        rule=self.plane.conn.execute('SELECT id FROM ai_policy_rules WHERE name=?',('ops-'+HOST_A,)).fetchone()[0]
+        def rule_accounts(*names):
+            binding=v24.normalize_ai_execution_binding({'default':normal.pw_name,'accounts':list(names)})
+            self.plane.conn.execute('UPDATE ai_policy_rules SET execution_json=?,row_version=row_version+1 WHERE id=?',
+                (json.dumps(binding),rule));self.plane.commit_if_autonomous()
+        def host_accounts(*names):
+            spec={'administrative':False,'roots':[str(self.agent_a_root)],'cwd':str(self.agent_a_root)}
+            accounts={n:dict(spec,administrative=(n=='root')) for n in names}
+            profile=full.approve_execution_profile(normal.pw_name,accounts)
+            current=runtime.load_agent_execution_record(self.agent_a_tmp)
+            runtime.persist_approved_agent_execution(self.agent_a_tmp,profile,
+                expected_generation=None if current is None else current['generation'])
+            return profile
+        def settled(profile):
+            # The running Agent reports the approval it holds on its next claim.
+            until=time.monotonic()+10
+            while time.monotonic()<until:
+                stored=self.plane.conn.execute('SELECT ai_execution_profile_json FROM clients WHERE id=?',(MACHINE_A,)).fetchone()[0]
+                if (stored is None)==(profile is None) and (profile is None or json.loads(stored)['generation']==profile['generation']):
+                    return
+                time.sleep(.1)
+            self.fail('Agent never reported the changed local approval')
+        def job_count():
+            return self.plane.conn.execute('SELECT COUNT(*) FROM ai_jobs').fetchone()[0]
+        def uid(**selection):
+            result=self._call('exec',command='id -u',**selection)
+            self.assertFalse(result.get('isError'),result)
+            return json.loads(self._text(result))['stdout'].strip()
+        def rejected(**selection):
+            # The command would leave a file behind if any account ever ran it.
+            marker=self.agent_a_root/'must-not-run'
+            before=job_count()
+            result=self._call('exec',command='printf x > must-not-run',**selection)
+            self.assertTrue(result.get('isError'),result)
+            self.assertEqual(job_count(),before,'a rejected request must not be queued')
+            self.assertFalse(marker.exists())
+        supervisor=JobSupervisor(str(Path(self.agent_a_tmp)/'uei-jobs'))
+        worker_stop=None
+        try:
+            self.assertTrue(supervisor.native_short_ready())
+            both=host_accounts(normal.pw_name,'root');rule_accounts(normal.pw_name,'root')
+            ready=mgmt.claim_ai_jobs_on_server(root=self.agent_a_tmp,execution={
+                'version':1,'profile':both,'worker':'native-short-v1'})
+            self.assertEqual(ready,{'execution':{'version':1,'state':'native_short_ready'},'jobs':[]})
+            worker_stop=self._start_mgmt_worker(self.agent_a_tmp,job_supervisor=supervisor)
+            # Separate jobs of one sequence: normal -> explicit root -> normal.
+            before=job_count()
+            self.assertEqual(uid(),str(normal.pw_uid))
+            self.assertEqual(uid(run_as='root'),'0')
+            self.assertEqual(uid(),str(normal.pw_uid))
+            self.assertEqual(job_count()-before,3)
+            # The host did not approve root: the Rule alone is not enough.
+            host_normal=host_accounts(normal.pw_name);settled(host_normal)
+            rejected(run_as='root')
+            self.assertEqual(uid(),str(normal.pw_uid))
+            # The host approves root again but the Rule does not list it.
+            host_both=host_accounts(normal.pw_name,'root');settled(host_both)
+            rule_accounts(normal.pw_name)
+            rejected(run_as='root')
+            self.assertEqual(uid(),str(normal.pw_uid))
+            # Both sides name root: allowed again, so the refusals were the missing side.
+            rule_accounts(normal.pw_name,'root')
+            self.assertEqual(uid(run_as='root'),'0')
+            # Withdrawal denies every account; a later approval of one account does not revive root.
+            runtime.persist_approved_agent_execution(self.agent_a_tmp,None,
+                expected_generation=runtime.load_agent_execution_record(self.agent_a_tmp)['generation'])
+            settled(None)
+            rejected();rejected(run_as='root')
+            with self.assertRaises(Exception):
+                runtime.persist_approved_agent_execution(self.agent_a_tmp,host_both,expected_generation=host_both['generation'])
+            only_normal=host_accounts(normal.pw_name);settled(only_normal)
+            self.assertEqual(uid(),str(normal.pw_uid))
+            rejected(run_as='root')
+        finally:
+            if worker_stop is not None:
+                worker_stop.set();self._threads[-1].join(timeout=10)
+            supervisor.shutdown_children()
 
     def test_host_isolation_claim(self):
         job_id = self.plane.enqueue_ai_job(

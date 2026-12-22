@@ -64,6 +64,45 @@ class FullControlRuntimeTests(unittest.TestCase):
         self.assertEqual(result["state"], "completed", result)
         return result
 
+    @unittest.skipUnless(sys.platform.startswith('linux') and os.geteuid()==0,
+                         'UEI protected native Agent state requires local root fixture')
+    def test_uei_protected_agent_approval_persistence(self):
+        import copy
+        import drlink_v24_runtime as runtime
+        from drlink_control_db import ControlPlaneError
+        path=self.root/'etc/frp/client-state.json'
+        path.parent.mkdir(parents=True)
+        initial={'machine_id':'fixture-machine','services':{'existing':{'value':1}},'schema_version':1}
+        path.write_text(json.dumps(initial));path.chmod(0o600)
+        self.assertIsNone(runtime.load_approved_agent_execution(str(self.root)))
+        spec={'administrative':True,'roots':[str(self.root)],'cwd':str(self.root)}
+        profile=full.approve_execution_profile(self.account.pw_name,{self.account.pw_name:spec})
+        runtime.persist_approved_agent_execution(str(self.root),profile,expected_generation=None)
+        self.assertEqual(runtime.load_approved_agent_execution(str(self.root)),profile)
+        self.assertEqual(json.loads(path.read_text())['services'],initial['services'])
+        self.assertEqual(path.stat().st_mode & 0o777,0o600)
+        with self.assertRaisesRegex(ControlPlaneError,'changed'):
+            runtime.persist_approved_agent_execution(str(self.root),None,expected_generation=None)
+        changed=copy.deepcopy(profile);changed['accounts'][self.account.pw_name]['roots']=['/']
+        with self.assertRaisesRegex(ControlPlaneError,'new generation'):
+            runtime.persist_approved_agent_execution(str(self.root),changed,expected_generation=profile['generation'])
+        state=json.loads(path.read_text());state['machine_id']='different';path.write_text(json.dumps(state))
+        with self.assertRaisesRegex(ControlPlaneError,'different Agent'):
+            runtime.load_approved_agent_execution(str(self.root))
+        state['machine_id']='fixture-machine';path.write_text(json.dumps(state));path.chmod(0o644)
+        with self.assertRaisesRegex(ControlPlaneError,'ownership or mode'):
+            runtime.load_approved_agent_execution(str(self.root))
+        path.chmod(0o600)
+        runtime.persist_approved_agent_execution(str(self.root),None,expected_generation=profile['generation'])
+        self.assertIsNone(runtime.load_approved_agent_execution(str(self.root)))
+        self.assertIn('execution_identity',json.loads(path.read_text()))
+        withdrawn=runtime.load_agent_execution_record(str(self.root))
+        self.assertIsNone(withdrawn['profile'])
+        self.assertNotEqual(withdrawn['generation'],profile['generation'])
+        with self.assertRaisesRegex(ControlPlaneError,'changed'):
+            runtime.persist_approved_agent_execution(str(self.root),profile,expected_generation=None)
+        self.assertEqual(json.loads(path.read_text())['services'],initial['services'])
+
     @unittest.skipUnless(sys.platform.startswith('linux'), 'UEI local Linux identity evidence')
     def test_uei_approved_identity_reuses_file_worker_and_fences_drift(self):
         import copy
@@ -556,6 +595,62 @@ class FullControlBridgeAuthorizationTests(unittest.TestCase):
             result = self.bridge.call_tool(self.principal, name, arguments)
             self.assertTrue(result.get("isError"), (name, result))
             self.assertIn("AI Access", result["content"][0]["text"])
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and os.geteuid()==0,
+                         "protected approval wizard fixture requires Linux root")
+    def test_uei_shared_local_operator_workflow(self):
+        from drlink_v24_wizard import ScriptedIO,_local_execution_review,WizardCancelled,run_local_execution_setup
+        from frp_server_config import load_server_execution_record
+        from drlink_control_db import ControlPlaneError
+        from frp_ctl_grammar import match
+        candidates=[u for u in pwd.getpwall() if 1000<=u.pw_uid<60000 and Path(u.pw_dir).is_dir()]
+        if not candidates:self.skipTest("nonroot account unavailable")
+        user=next((u for u in candidates if u.pw_name=="aella"),candidates[0])
+        config=self.root/"etc/drlink/config.json";config.parent.mkdir(parents=True)
+        config.write_text("{}");config.chmod(0o600)
+        work=tempfile.TemporaryDirectory(prefix="uei-operator-")
+        self.addCleanup(work.cleanup)
+        workspace=Path(work.name);os.chown(workspace,user.pw_uid,user.pw_gid)
+        answers=[user.pw_name,user.pw_name,"n",str(workspace),str(workspace)]
+        with self.assertRaises(WizardCancelled):
+            _local_execution_review(self.plane,ScriptedIO([*answers,"n"]),"configure")
+        self.assertIsNone(load_server_execution_record(self.root))
+        with self.assertRaises(ControlPlaneError):
+            run_local_execution_setup(self.plane,"configure",ScriptedIO([*answers,"y"]))
+        self.assertIsNone(load_server_execution_record(self.root))
+        self.assertEqual(_local_execution_review(self.plane,ScriptedIO([*answers,"y"]),"configure"),0)
+        approved=load_server_execution_record(self.root)
+        self.assertEqual(approved["profile"]["default"],user.pw_name)
+        self.assertEqual(self.plane.native_mcp_local_accounts(),[user.pw_name])
+        self.assertEqual(self.plane.native_mcp_runtime_status()["readiness"],"Unknown")
+        status=ScriptedIO([])
+        self.assertEqual(run_local_execution_setup(self.plane,"status",status),0)
+        self.assertIn("NOT TESTED","".join(status.out))
+        self.assertEqual(_local_execution_review(self.plane,ScriptedIO(["y"]),"withdraw"),0)
+        self.assertIsNone(load_server_execution_record(self.root)["profile"])
+        self.assertEqual(self.plane.native_mcp_local_accounts(),[])
+        for role in ("server","client"):
+            parsed=match(["system","execution","status"],role)
+            self.assertEqual(parsed["status"],"ok",parsed)
+            self.assertEqual(parsed["action"],"control_plane",parsed)
+        # Agent uses the identical reviewed workflow and protected writer.
+        import drlink_v24_runtime as runtime
+        from drlink_control_plane import ControlPlane
+        with tempfile.TemporaryDirectory(prefix="uei-agent-operator-") as agent:
+            path=Path(agent)/"etc/frp/client-state.json";path.parent.mkdir(parents=True)
+            path.write_text(json.dumps({"machine_id":"fixture-local-agent","services":{}}));path.chmod(0o600)
+            plane=ControlPlane(agent)
+            try:
+                self.assertEqual(_local_execution_review(plane,ScriptedIO([*answers,"y"]),"configure"),0)
+                first=runtime.load_agent_execution_record(agent)
+                self.assertEqual(first["profile"]["default"],user.pw_name)
+                self.assertEqual(_local_execution_review(plane,ScriptedIO(["y"]),"withdraw"),0)
+                withdrawn=runtime.load_agent_execution_record(agent)
+                self.assertIsNone(withdrawn["profile"])
+                self.assertNotEqual(first["generation"],withdrawn["generation"])
+                self.assertEqual(_local_execution_review(plane,ScriptedIO([*answers,"y"]),"configure"),0)
+                self.assertNotEqual(runtime.load_agent_execution_record(agent)["generation"],first["generation"])
+            finally:plane.close()
 
     def test_disabling_identity_denies_new_commands(self):
         self.authorize()
