@@ -435,9 +435,19 @@ def mgmt_origin_state_matches(root: Optional[str], dest_dir: str) -> bool:
         blob = dest / rel
         if not target.is_file() or not blob.is_file():
             return False
-        if target.read_bytes() != blob.read_bytes():
+        if target.read_bytes() != blob.read_bytes() and not (
+                target.name == "client-state.json"
+                and _state_without_approval(target) == _state_without_approval(blob)):
             return False
     return True
+
+
+def _state_without_approval(path: Path) -> Optional[dict]:
+    """Agent state minus the host approval, which a restore never rolls back."""
+    state = _load_json_dict(path)
+    if state is not None:
+        state.pop("execution_identity", None)
+    return state
 
 
 def restore_mgmt_origin_state(root: Optional[str], dest_dir: str) -> None:
@@ -455,7 +465,14 @@ def restore_mgmt_origin_state(root: Optional[str], dest_dir: str) -> None:
         blob = dest / rel
         if not blob.is_file():
             raise OSError("management-origin snapshot is missing %s" % rel)
-        _restore_bytes(target, blob.read_bytes(), int(mode_text, 8))
+        if target.name == "client-state.json":
+            from drlink_v24_runtime import _write_agent_state_keeping_approval
+
+            text = blob.read_bytes().decode("utf-8")
+            _write_agent_state_keeping_approval(target, json.loads(text), text=text)
+            os.chmod(target, int(mode_text, 8) & 0o777)
+        else:
+            _restore_bytes(target, blob.read_bytes(), int(mode_text, 8))
 
 
 def use_live_mgmt_path(root: Optional[str] = None) -> bool:

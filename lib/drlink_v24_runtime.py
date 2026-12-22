@@ -184,6 +184,38 @@ def _approved_profile_from_state(state,machine):
     return record["profile"] if record else None
 
 
+def _execution_approval_lock(path):
+    """Innermost Agent lock: held for one read-and-write of the state, nothing else."""
+    from frp_control_locks import ExclusiveFileLock
+    return ExclusiveFileLock(path.with_name('client-execution-approval.lock'))
+
+
+def _write_agent_state_keeping_approval(path, data, *, text=None):
+    """Write Agent state built from an earlier read without reviving its approval.
+
+    Only persist_approved_agent_execution changes execution_identity. A runtime
+    apply, its rollback and a snapshot restore keep the record that is on disk
+    at write time. An unreadable file holds no record.
+    ``text`` is written byte for byte when its record still matches that one.
+    """
+    key, missing = 'execution_identity', object()
+    with _execution_approval_lock(path):
+        try:
+            live = json.loads(path.read_text(encoding='utf-8')) if path.is_file() else {}
+        except ValueError:
+            live = {}
+        if data.get(key, missing) != live.get(key, missing):
+            data = dict(data)
+            data.pop(key, None)
+            if key in live:
+                data[key] = live[key]
+            text = None
+        if text is None:
+            _atomic_write_json(path, data)
+        else:
+            _atomic_write_text(path, text)
+
+
 def persist_approved_agent_execution(root, profile, *, expected_generation):
     """Existing local configuration transaction; caller owns reviewed setup.
 
@@ -197,7 +229,8 @@ def persist_approved_agent_execution(root, profile, *, expected_generation):
         raise ControlPlaneError('Execution setup requires the local operator')
     path,_,_ = _read_protected_execution_state(root)
     with ExclusiveFileLock(path.with_name('client-software-upgrade.lock')), \
-         ExclusiveFileLock(path.with_name('client-synchronize.lock')):
+         ExclusiveFileLock(path.with_name('client-synchronize.lock')), \
+         _execution_approval_lock(path):
         path,state,machine = _read_protected_execution_state(root)
         current = _approved_agent_record(state,machine)
         original = json.dumps(state,sort_keys=True,separators=(',',':'))
@@ -1299,7 +1332,7 @@ def _apply_agent_runtime_serialized(
             metadata_updated = state != new_state
             if metadata_updated:
                 artifacts_written = True
-                _atomic_write_json(prev_state_path, new_state)
+                _write_agent_state_keeping_approval(prev_state_path, new_state)
             if names is None:
                 mark_runtime_status(plane_db, ok=True)
             return {'ok': True, 'no_change': True, 'metadata_updated': metadata_updated,
@@ -1343,7 +1376,7 @@ def _apply_agent_runtime_serialized(
             plane_db.conn.execute(
                 'UPDATE agent_remote_services SET runtime_verified = 0 WHERE delete_pending = 0')
         artifacts_written = True
-        _atomic_write_json(prev_state_path, new_state)
+        _write_agent_state_keeping_approval(prev_state_path, new_state)
         _atomic_write_text(prev_toml, toml_text)
         if isolated_runtime:
             isolated_attempted = True
@@ -1416,7 +1449,7 @@ def _apply_agent_runtime_serialized(
                     ca_file=ca_file, reload_admin=hot_reload_admin)
                 validate_frpc_toml_text(safe_toml)
                 _atomic_write_text(prev_toml, safe_toml)
-                _atomic_write_json(prev_state_path, safe_state)
+                _write_agent_state_keeping_approval(prev_state_path, safe_state)
             except Exception:
                 recovery_errors.append("restrictive configuration could not be persisted")
             try:
@@ -1435,7 +1468,8 @@ def _apply_agent_runtime_serialized(
         rollback_error = ""
         try:
             if artifacts_written and backup_state is not None:
-                _atomic_write_text(prev_state_path, backup_state)
+                _write_agent_state_keeping_approval(
+                    prev_state_path, json.loads(backup_state), text=backup_state)
             if artifacts_written and backup_toml is not None:
                 _atomic_write_text(prev_toml, backup_toml)
             if isolated_attempted and backup_toml is not None:
