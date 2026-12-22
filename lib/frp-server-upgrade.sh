@@ -136,6 +136,10 @@ FRP_POLICY_RUNTIME_MODULES=(
   drlink_control_plane.py
   drlink_v24.py
   frp_policy_fingerprint.py
+  drlink_transitions.py
+  drlink_references.py
+  drlink_rule_expiry.py
+  drlink_expiry_relay.py
 )
 # Rust native MCP is the only public listener; these modules are retained for
 # the authenticated local Control Plane adapter import closure it invokes.
