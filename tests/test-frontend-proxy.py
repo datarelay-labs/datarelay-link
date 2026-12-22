@@ -1268,6 +1268,37 @@ def test_native_include_migration_and_live_sni():
             backend.server_close()
             thread.join(timeout=2)
 
+def test_native_include_supporting_declarations():
+    """A site file may bring its own rate limit or upstream; found on a running server.
+
+    Refusing them would stop every product update there. Anything that could change the
+    product's own server blocks stays refused.
+    """
+    site='server { listen 80; server_name site.example.com; location / { proxy_pass http://site; } }\n'
+    accepted=('limit_req_zone $binary_remote_addr zone=site:1m rate=10r/s;\n'
+              'limit_conn_zone $binary_remote_addr zone=conn:1m;\n'
+              'upstream site { server 127.0.0.1:18544; keepalive 4; }\n'
+              'log_format site "$remote_addr $status";\n')
+    def review(text):
+        return frp_frontend._native_external_servers(text,'/',reserved_hosts=(),frontend_port=443,
+                                                     validate_material=False)
+    hosts,tls,listeners=review(accepted+site)
+    assert (hosts,tls,listeners)==({'site.example.com'},[],{('site.example.com',80)})
+    assert frp_frontend._native_loopback_backends(accepted+site)=={18544}
+    secure=site.replace('listen 80;','listen 443 ssl; ssl_certificate /etc/a.crt; ssl_certificate_key /etc/a.key;')
+    projected=frp_frontend._project_native_http_servers({'native':accepted+secure},'127.0.0.1:8443')
+    assert accepted in projected and 'listen 127.0.0.1:8443 ssl;' in projected
+    for refused in ('server_tokens off;\n','ssl_protocols TLSv1;\n','add_header X-A b;\n',
+                    'map $http_upgrade $connection_upgrade { default close; }\n','geo $site { default x; }\n'):
+        try:
+            review(refused+site)
+        except ValueError as exc:
+            assert 'not "%s"'%refused.split()[0] in str(exc),exc
+        else:
+            fail('accepted at HTTP level: '+refused)
+    pass_('NATIVE_INCLUDE_SUPPORTING_DECLARATIONS')
+
+
 def test_native_include_stream_coexistence(stream_module=None):
     """Native Nginx test: actual legacy TLS passthrough + projected HTTPS.
 
@@ -1439,6 +1470,7 @@ def main():
     test_external_certificate_validity_and_wildcards()
     test_external_vhosts_live_and_validation()
     test_native_include_migration_and_live_sni()
+    test_native_include_supporting_declarations()
     test_native_include_stream_coexistence()
     print()
     print('FRONTEND_PROXY_TEST=PASS')

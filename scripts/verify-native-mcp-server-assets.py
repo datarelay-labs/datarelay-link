@@ -8,8 +8,8 @@ REQUIRED = {"x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"}
 CRATE = "native/drlink-mcp-server"
 SHARED = "native/drlink-mcp-runtime/src/file_ops.rs"
 #: Build inputs. The whole src tree is compared, so a new module cannot escape the check.
-INPUTS = (CRATE + "/Cargo.toml", CRATE + "/Cargo.lock", SHARED, CRATE + "/src")
-SOURCES = INPUTS[:3] + tuple(sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / CRATE / "src").rglob("*.rs")))
+SOURCE_TREE = (CRATE + "/Cargo.toml", CRATE + "/Cargo.lock", SHARED, CRATE + "/src")
+SOURCES = SOURCE_TREE[:3] + tuple(sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / CRATE / "src").rglob("*.rs")))
 def digest(path: Path) -> str: return hashlib.sha256(path.read_bytes()).hexdigest()
 def git(*args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["git", *args], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
@@ -67,9 +67,9 @@ def main() -> int:
             raise SystemExit(f"ERROR: invalid Rust MCP server build provenance: {record_path}")
         if git("merge-base", "--is-ancestor", source_head, "HEAD").returncode:
             raise SystemExit(f"ERROR: source HEAD is not an ancestor: {target}")
-        if git("diff", "--quiet", source_head, "HEAD", "--", *INPUTS).returncode:
+        if git("diff", "--quiet", source_head, "HEAD", "--", *SOURCE_TREE).returncode:
             raise SystemExit(f"ERROR: Rust MCP server source changed since build: {target}")
-        dirty = git("status", "--porcelain", "--untracked-files=all", "--", *INPUTS)
+        dirty = git("status", "--porcelain", "--untracked-files=all", "--", *SOURCE_TREE)
         if dirty.returncode != 0 or dirty.stdout:
             raise SystemExit(f"ERROR: Rust MCP server build inputs are dirty: {target}")
         verify_linux_build(record, target, source_head)

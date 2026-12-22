@@ -445,7 +445,7 @@ class FullControlRuntimeTests(unittest.TestCase):
         ], wait_ms=0)
         import fcntl
         fcntl.fcntl(self.runtime.jobs[result["job_id"]].process.stdin.fileno(),
-                    fcntl.F_SETPIPE_SZ, 4096)
+                    getattr(fcntl, "F_SETPIPE_SZ", 1031), 4096)
         remaining = data
         try:
             first = self.runtime.send(self.owner, result["job_id"], remaining.decode(), eof=True)
@@ -631,16 +631,21 @@ class FullControlBridgeAuthorizationTests(unittest.TestCase):
         unit=os.environ.get("DRLINK_UEI_SERVER_FIXTURE_UNIT")
         if not unit:
             unit="drlink-uei-server-fixture-"+uuid.uuid4().hex+".service"
+            # A file, not --pipe: SELinux on Enterprise Linux 9 refuses descriptors over D-Bus.
+            handle,log=tempfile.mkstemp(prefix="drlink-uei-server-fixture-")
+            os.close(handle)
+            self.addCleanup(os.unlink,log)
             try:
-                result=subprocess.run(["/usr/bin/systemd-run","--quiet","--wait","--pipe","--collect",
-                    "--unit="+unit,"--property=Type=notify","--property=NotifyAccess=main",
+                result=subprocess.run(["/usr/bin/systemd-run","--quiet","--wait","--collect",
+                    "--unit="+unit,"--property=StandardOutput=file:"+log,"--property=StandardError=file:"+log,"--property=Type=notify","--property=NotifyAccess=main",
                     "--property=WatchdogSec=6s","--property=TimeoutStartSec=30s",
                     "--property=TimeoutStopSec=2s","--property=LimitCORE=0","--property=Restart=no",
                     "--setenv=DRLINK_UEI_SERVER_FIXTURE_UNIT="+unit,sys.executable,"-B",__file__,
                     "FullControlBridgeAuthorizationTests.test_uei_common_native_server_bridge"],
                     capture_output=True,text=True,timeout=60)
-                self.assertEqual(result.returncode,0,result.stdout+result.stderr)
-                print(result.stdout+result.stderr,flush=True)
+                output=Path(log).read_text(encoding="utf-8",errors="replace")
+                self.assertEqual(result.returncode,0,output+result.stderr)
+                print(output+result.stderr,flush=True)
             finally:
                 subprocess.run(["/usr/bin/systemctl","stop",unit],capture_output=True,timeout=5)
             return

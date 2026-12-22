@@ -494,6 +494,11 @@ projection has a separate exact-byte digest. A modified generated projection
 is not accepted as operator intent. Isolated native stream and private Unix
 fixtures pass; installed Relay qualification remains required.
 
+Next to the server blocks a fragment may declare what they use at HTTP level:
+`limit_req_zone`, `limit_conn_zone`, `upstream`, `log_format` and
+`proxy_cache_path`. Every other HTTP-level directive is refused, because it
+could change the product's own server blocks.
+
 The renderer discovers legacy literal includes directly inside the existing
 HTTP context and persists them into schema 2 before replacing generated
 configuration. It does not modify the fragments. Other include contexts are

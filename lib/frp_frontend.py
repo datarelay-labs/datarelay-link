@@ -17885,15 +17885,19 @@ def _external_projection_span(text):
 def _native_loopback_backends(text):
     """Reserve literal local upstream ports in the existing allocator inventory."""
     ports=set()
-    def walk(nodes):
+    def walk(nodes,parent=''):
         for name,args,children,_,_ in nodes:
+            if name=='server' and parent=='upstream' and args:
+                m=re.fullmatch(r'(?:127\.0\.0\.1|localhost|\[::1\]):([0-9]+)',_nginx_literal(args[0]))
+                if m:
+                    ports.add(_require_port(int(m.group(1)),'external native backend'))
             if name in ('proxy_pass','fastcgi_pass','uwsgi_pass','scgi_pass','grpc_pass') and len(args)==1:
                 value=_nginx_literal(args[0])
                 m=re.fullmatch(r'(?:(?:https?|grpcs?)://)?(?:127\.0\.0\.1|localhost|\[::1\]):([0-9]+)(?:/.*)?',value)
                 if m:
                     ports.add(_require_port(int(m.group(1)),'external native backend'))
             if children is not None:
-                walk(children)
+                walk(children,name)
     walk(_nginx_nodes(text))
     return ports
 
@@ -17916,6 +17920,8 @@ def _project_native_http_servers(plan,listen,*,source_restore='',host_binding=''
             if body is not None:
                 assert_trust(body)
     for name,args,children,start,end in _nginx_nodes(native):
+        if name!='server':
+            continue
         listens=[n for n in children if n[0]=='listen']
         encrypted=[n for n in listens if 'ssl' in n[1][1:]]
         if not encrypted:
@@ -17989,6 +17995,11 @@ def _legacy_http_includes(root,doc):
     return list(dict.fromkeys(result))
 
 
+# Declarations that open no listener, name no host and define no variable. An
+# operator's site file needs them at HTTP level, for example its own rate limit.
+_NATIVE_HTTP_DECLARATIONS=frozenset(('limit_req_zone','limit_conn_zone','upstream','log_format','proxy_cache_path'))
+
+
 def _native_external_servers(expanded,root,*,reserved_hosts,frontend_port,validate_material=True):
     """Accept exact named HTTP/HTTPS servers; no global/default authority."""
     used=set()
@@ -17996,8 +18007,11 @@ def _native_external_servers(expanded,root,*,reserved_hosts,frontend_port,valida
     hosts=set()
     tls=[]
     for name,args,children,_,_ in _nginx_nodes(expanded):
+        if name in _NATIVE_HTTP_DECLARATIONS:
+            continue
         if name!='server' or args or children is None:
-            raise ValueError('external HTTP include must contain server blocks only')
+            raise ValueError('external HTTP include must contain server blocks and '
+                             'supporting declarations only, not "%s"'%name)
         directives={}
         for key,values,body,_,_ in children:
             if body is None:
