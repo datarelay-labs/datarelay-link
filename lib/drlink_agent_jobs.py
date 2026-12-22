@@ -47,6 +47,42 @@ _WRAPPER = ('/bin/sh -c "$1"; rc=$?; printf %s "$rc" > "$2.tmp" '
             '&& mv "$2.tmp" "$2"; exit "$rc"')
 
 
+# Runs as the selected account: it verifies its actual OS identity and the
+# latest permissible start before executing any workload.
+_NATIVE_GUARD = (
+    'import base64,json,os,sys,time; '
+    'deadline,uid,gid,groups=sys.argv[1:5]; '
+    'cwd,command,env=json.loads(base64.b64decode("".join(sys.argv[5:]))); '
+    'raw=lambda text: text.encode("utf-8","surrogateescape"); '
+    'ok=(time.monotonic()<float(deadline) and os.getuid()==int(uid) '
+    'and os.getgid()==int(gid) and sorted(set(os.getgroups())|{os.getgid()})==json.loads(groups) '
+    'and os.getcwdb()==raw(cwd)); '
+    'sys.exit(125) if not ok else os.execve(b"/bin/sh",[b"/bin/sh",b"-c",raw(command)],'
+    '{raw(k):raw(v) for k,v in env.items()})')
+_NATIVE_PAYLOAD_CHUNK = 65536
+
+
+def native_launch_argv(unit, nonce, account, groups, cwd, command, *, runtime_limit, start_deadline):
+    """systemd-run command line that works on every supported systemd (240 and newer).
+
+    Newer releases refuse --remain-after-exit together with --pipe, and releases
+    before 254 have no --expand-environment=no: their service manager would
+    replace $NAME in the arguments. RemainAfterExit is therefore set as a unit
+    property, and everything taken from the request travels encoded, so no
+    argument contains a dollar sign for the manager to expand.
+    """
+    payload = base64.b64encode(json.dumps([cwd, command, account.environment()]).encode("ascii")).decode("ascii")
+    chunks = [payload[i:i + _NATIVE_PAYLOAD_CHUNK] for i in range(0, len(payload), _NATIVE_PAYLOAD_CHUNK)]
+    return ['/usr/bin/systemd-run', '--quiet', '--no-ask-password', '--unit=' + unit,
+            '--description=DataRelay UEI ' + nonce, '--pipe', '--wait', '--property=RemainAfterExit=yes',
+            '--property=Type=exec', '--property=KillMode=control-group',
+            '--property=Delegate=no', '--property=SendSIGKILL=yes', '--property=TimeoutStopSec=1s',
+            '--property=TimeoutStartSec=1s', '--property=RuntimeMaxSec=%.3fs' % runtime_limit,
+            '--property=User=' + account.name, '--property=Group=' + str(account.gid), '--working-directory=' + cwd,
+            '/usr/bin/python3', '-I', '-c', _NATIVE_GUARD, str(start_deadline),
+            str(account.uid), str(account.gid), json.dumps(groups), *chunks]
+
+
 class JobError(Exception):
     """Operation rejected; ``code`` is a stable machine-readable reason."""
 
@@ -400,24 +436,9 @@ class JobSupervisor:
                 # No renewable long-job claim is advertised by this primitive.
                 unit=self._native_unit(meta)
                 runtime_limit=max(.001,remaining-2)
-                # The selected-account child verifies its actual OS identity
-                # and latest permissible start before executing any workload.
-                # Reserve one second each for startup and OS stop grace.
-                guard=('import os,sys,json,time; '
-                       'deadline,uid,gid,groups,cwd,command=sys.argv[1:]; '
-                       'ok=(time.monotonic()<float(deadline) and os.getuid()==int(uid) '
-                       'and os.getgid()==int(gid) and sorted(set(os.getgroups())|{os.getgid()})==json.loads(groups) '
-                       'and os.getcwd()==cwd); '
-                       'sys.exit(125) if not ok else os.execve("/bin/sh",["/bin/sh","-c",command],dict(os.environ))')
-                argv=['/usr/bin/systemd-run','--quiet','--no-ask-password','--unit='+unit,
-                    '--description=DataRelay UEI '+nonce,'--pipe','--wait','--remain-after-exit',
-                    '--expand-environment=no','--property=Type=exec','--property=KillMode=control-group',
-                    '--property=Delegate=no','--property=SendSIGKILL=yes','--property=TimeoutStopSec=1s',
-                    '--property=TimeoutStartSec=1s','--property=RuntimeMaxSec=%.3fs'%runtime_limit,
-                    '--property=User='+account.name,'--property=Group='+str(account.gid),'--working-directory='+cwd,
-                    '/usr/bin/env','-i',*[k+'='+v for k,v in account.environment().items()],
-                    '/usr/bin/python3','-I','-c',guard,str(authority_deadline-runtime_limit-1),
-                    str(account.uid),str(account.gid),json.dumps(sorted(set(options['extra_groups'])|{account.gid})),cwd,command]
+                argv=native_launch_argv(
+                    unit,nonce,account,sorted(set(options['extra_groups'])|{account.gid}),cwd,command,
+                    runtime_limit=runtime_limit,start_deadline=authority_deadline-runtime_limit-1)
                 proc=subprocess.Popen(argv,stdin=subprocess.PIPE,stdout=out,stderr=err,close_fds=True)
                 self._procs[key]=proc;self._stdin_open[key]=True;self._native_submissions.add(key)
             # Preserve STARTING until systemd reports an actual invocation.
