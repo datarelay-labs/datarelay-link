@@ -1700,16 +1700,26 @@ def _external_ai_connection(plane, name, io, provider):
         _emit(io, "OAuth exchange not verified yet. Finish in the browser and check again.")
 
 
-def _local_execution_record(plane):
-    from frp_server_config import load_server_execution_record,ConfigError
-    from drlink_v24_runtime import load_agent_execution_record
-    role=v24.detect_cli_role(plane.root)
-    try:
-        if role=="server":return role,load_server_execution_record(plane.root)
-        if role=="agent":return role,load_agent_execution_record(plane.root)
-    except (ConfigError,OSError,ValueError) as exc:
-        raise ControlPlaneError("Protected local execution approval unavailable") from exc
+def _local_execution_store(role):
+    """(load, persist, error) of the installed role; an Agent ships no Server modules."""
+    if role=="server":
+        from frp_server_config import load_server_execution_record,persist_server_execution_approval,ConfigError
+        return load_server_execution_record,persist_server_execution_approval,ConfigError
+    if role=="agent":
+        from drlink_v24_runtime import load_agent_execution_record,persist_approved_agent_execution
+        def persist(root,*,expected_generation,profile):
+            persist_approved_agent_execution(root,profile,expected_generation=expected_generation)
+        return load_agent_execution_record,persist,ControlPlaneError
     raise ControlPlaneError("Local execution setup requires one installed Server or Agent role")
+
+
+def _local_execution_record(plane):
+    role=v24.detect_cli_role(plane.root)
+    load,_persist,error=_local_execution_store(role)
+    try:
+        return role,load(plane.root)
+    except (error,OSError,ValueError) as exc:
+        raise ControlPlaneError("Protected local execution approval unavailable") from exc
 
 
 def _emit_execution_account_roles(io):
@@ -1723,9 +1733,8 @@ def _emit_execution_account_roles(io):
 def _local_execution_review(plane,io,action):
     """Shared reviewed local workflow. The public caller owns the TTY/root gate."""
     from drlink_mcp_full_control import approve_execution_profile,FullControlDenied
-    from frp_server_config import persist_server_execution_approval,ConfigError
-    from drlink_v24_runtime import persist_approved_agent_execution
     role,current=_local_execution_record(plane)
+    _load,persist,store_error=_local_execution_store(role)
     generation=current["generation"] if current else None
     old=current["profile"] if current else None
     _emit(io,"Local execution identity — "+v24.role_label(role))
@@ -1778,11 +1787,8 @@ def _local_execution_review(plane,io,action):
         profile=None if settings is None else approve_execution_profile(selected,settings)
         if settings is not None and (profile["accounts"]!=review["accounts"] or profile["default"]!=review["default"]):
             raise ControlPlaneError("Local identity changed after review. No changes were applied.")
-        if role=="server":
-            persist_server_execution_approval(plane.root,expected_generation=generation,profile=profile)
-        else:
-            persist_approved_agent_execution(plane.root,profile,expected_generation=generation)
-    except (ConfigError,FullControlDenied,OSError,ValueError) as exc:
+        persist(plane.root,expected_generation=generation,profile=profile)
+    except (store_error,FullControlDenied,OSError,ValueError) as exc:
         raise ControlPlaneError(str(exc)) from exc
     _emit(io,"Local execution approval "+("withdrawn" if action=="withdraw" else "saved")+".")
     _emit(io,"AI Access remains separate. Live OS execution: NOT TESTED.")

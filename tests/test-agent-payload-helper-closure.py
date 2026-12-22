@@ -9,7 +9,10 @@ did not notice.
 """
 import pathlib
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -37,6 +40,35 @@ class AgentPayloadHelperClosureTest(unittest.TestCase):
             'py_compile "${staged}/usr/local/lib/drlink/drlink_install_transport.py"',
             text,
         )
+
+    def test_execution_approval_workflow_runs_from_the_shipped_modules_only(self):
+        # Regression: the shared Server/Agent workflow imported the Server's
+        # frp_server_config, so `system execution` failed on every installed Agent.
+        with tempfile.TemporaryDirectory(prefix="drlink-agent-payload-") as shipped:
+            for name in AGENT_LIB_FILES:
+                source = ROOT / "lib" / name
+                if source.suffix in (".py", ".json") and "/" not in name:
+                    shutil.copy(source, shipped)
+            code = """
+import sys
+sys.path.insert(0, sys.argv[1])
+import drlink_v24_runtime as runtime, drlink_v24_wizard as wizard
+from types import SimpleNamespace
+wizard.v24.detect_cli_role = lambda root: "agent"
+runtime.load_agent_execution_record = lambda root: None
+plane = SimpleNamespace(root="/nonexistent")
+assert wizard._local_execution_review(plane, wizard.ScriptedIO([]), "status") == 0
+for action, answers in (("withdraw", ["n"]), ("configure", ["cancel"])):
+    try:
+        wizard._local_execution_review(plane, wizard.ScriptedIO(answers), action)
+    except wizard.WizardCancelled:
+        continue
+    raise AssertionError(action + " was not cancelled")
+print("AGENT_WORKFLOW_OK")
+"""
+            result = subprocess.run([sys.executable, "-I", "-c", code, shipped],
+                                    capture_output=True, text=True, timeout=120)
+        self.assertIn("AGENT_WORKFLOW_OK", result.stdout, result.stderr)
 
 
 if __name__ == "__main__":
