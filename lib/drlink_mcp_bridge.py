@@ -1809,6 +1809,26 @@ class MCPBridge:
         except Exception as exc:
             raise _DispatchedJobError(job_id, correlation_id) from exc
 
+    def _time_out_job(self, job_id):
+        """Time out an unfinished job; keep the outcome of one that finished first."""
+        try:
+            self.plane.terminalize_ai_job(job_id, "timeout")
+        except ControlPlaneError:
+            job = self.plane.get_ai_job(job_id) or {}
+            status = str(job.get("status") or "")
+            if status == "done":
+                consumed = self.plane.consume_ai_job_result(job_id)
+                if consumed is not None:
+                    return consumed
+            elif status in ("timeout", "cancelled", "expired", "recovery_required"):
+                result = job.get("result") if isinstance(job.get("result"), dict) else {}
+                return {
+                    "result": status.upper(),
+                    "error": result.get("error") or "agent did not complete the job",
+                }
+            raise
+        return {"result": "TIMEOUT", "error": "agent did not complete the job"}
+
     def _await_job_result(self, job_id, client_id, capability, arguments, patterns, timeout):
         """Wait for the Agent's result of an enqueued job (or time it out)."""
         if client_id in self._agents:
@@ -1885,8 +1905,7 @@ class MCPBridge:
                 claimed = []
             match = next((item for item in claimed if item.get("id") == job_id), None)
             if match is None:
-                self.plane.terminalize_ai_job(job_id, "timeout")
-                return {"result": "TIMEOUT", "error": "agent did not complete the job"}
+                return self._time_out_job(job_id)
             try:
                 payload = execute_local(capability, arguments, patterns=patterns, timeout=timeout)
             except ControlPlaneError as exc:
@@ -1904,8 +1923,7 @@ class MCPBridge:
                 except ControlPlaneError:
                     pass
             return payload
-        self.plane.terminalize_ai_job(job_id, "timeout")
-        return {"result": "TIMEOUT", "error": "agent did not complete the job"}
+        return self._time_out_job(job_id)
 
 
 def serve(*args, **kwargs):

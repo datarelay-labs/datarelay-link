@@ -746,7 +746,12 @@ class StatusParityTests(unittest.TestCase):
         from unittest import mock
         import drlink_v24_runtime as runtime
 
-        for platform_name in ('darwin', 'win32', 'freebsd14'):
+        # macOS has its own launchd proof; an unreadable answer fails closed.
+        with mock.patch.object(runtime.sys, 'platform', 'darwin'), \
+             mock.patch.object(runtime.subprocess, 'check_output',
+                               side_effect=OSError('launchctl unavailable')):
+            self.assertFalse(runtime._current_runtime_ready(None, 'agent-a', {}))
+        for platform_name in ('win32', 'freebsd14'):
             with self.subTest(platform=platform_name), \
                  mock.patch.object(runtime.sys, 'platform', platform_name), \
                  mock.patch.object(runtime.subprocess, 'check_output') as output:
