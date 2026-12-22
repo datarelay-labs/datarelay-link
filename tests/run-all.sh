@@ -422,6 +422,7 @@ python3 tests/test-public-help-required-operands.py
 python3 tests/test-native-restore-confirmation.py
 python3 tests/test-execution-approval-record.py
 python3 tests/test-uei-account-roles.py
+python3 tests/test-mcp-tls-renewal-schedule.py
 python3 tests/test-software-rollback.py
 python3 tests/test-software-rollback-cli.py
 ./tests/test-software-rollback-wrapper.sh

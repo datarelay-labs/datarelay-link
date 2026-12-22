@@ -9659,6 +9659,34 @@ def converge_bundle_tls_clear(plane, root=None):
     return _with_tls_lock(root,converge)
 
 
+RENEWAL_TIMER = "drlink-mcp-tls-renew.timer"
+
+
+def renewal_scheduled(root=None):
+    """Whether systemd has a next renewal run; None when that cannot be observed here."""
+    if _root(root) != Path("/") or not Path("/run/systemd/system").is_dir():
+        return None
+    try:
+        shown = subprocess.run(
+            ["systemctl", "show", RENEWAL_TIMER, "-p", "ActiveState",
+             "-p", "NextElapseUSecRealtime", "-p", "NextElapseUSecMonotonic"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=5, check=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    fields = dict(line.split("=", 1) for line in shown.splitlines() if "=" in line)
+    return fields.get("ActiveState") == "active" and (
+        bool(fields.get("NextElapseUSecRealtime"))
+        or fields.get("NextElapseUSecMonotonic", "") not in ("", "0", "infinity"))
+
+
+def _auto_renewal_text(enabled, root) -> str:
+    if not enabled:
+        return "DISABLED"
+    if renewal_scheduled(root) is False:
+        return "ENABLED, BUT NOT SCHEDULED (fix: sudo systemctl restart %s)" % RENEWAL_TIMER
+    return "ENABLED"
+
+
 def status_view(plane, root=None) -> dict:
     root = _root(root)
     state = load_state(plane)
@@ -9696,7 +9724,7 @@ def status_view(plane, root=None) -> dict:
         "issuer": state.get("issuer") or "—",
         "expires": state.get("not_after") or "—",
         "days_remaining": state.get("days_remaining"),
-        "auto_renewal": "ENABLED" if state.get("renewal_enabled") else "DISABLED",
+        "auto_renewal": _auto_renewal_text(state.get("renewal_enabled"), root),
         "fingerprint_sha256": state.get("fingerprint_sha256") or "",
         "acme_environment": state.get("acme_environment") or "",
         "cloud_compatible": cloud_compatible_for_mode(mode) if mode else None,

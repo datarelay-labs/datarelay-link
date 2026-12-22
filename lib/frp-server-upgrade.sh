@@ -1685,6 +1685,17 @@ PYCODE
 )
 
 
+frp_server_upgrade_schedule_renewal() {
+  # An enabled timer that was stopped, or has no next run, ends certificate
+  # renewal without any error. The update itself does not depend on it.
+  local timer=drlink-mcp-tls-renew.timer
+  frp_server_skip_systemd && return 0
+  frp_server_systemctl is-enabled --quiet "$timer" 2>/dev/null || return 0
+  if ! { frp_server_systemctl daemon-reload && frp_server_systemctl restart "$timer"; }; then
+    echo "WARNING: MCP certificate renewal is not scheduled. Fix: sudo systemctl restart $timer" >&2
+  fi
+}
+
 frp_server_apply_project_upgrade() {
   local source="$1" check_only="${2:-0}"
   local version_file previous target staged snapshot backups preserved_before
@@ -2125,6 +2136,7 @@ frp_server_apply_project_upgrade() {
     fi
     frp_server_health_frontend || { frp_server_upgrade_rollback "$snapshot"; return 1; }
   fi
+  frp_server_upgrade_schedule_renewal
   if [[ -s "$external_baseline" ]]; then
     if ! python3 "$staged/usr/local/lib/drlink/frp_frontend.py" \
         --external-root "$(frp_server_fs /)" --external-health-verify "$external_baseline"; then
