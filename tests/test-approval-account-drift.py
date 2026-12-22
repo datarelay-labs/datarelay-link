@@ -177,7 +177,14 @@ def _dedicated_host() -> str | None:
     return None
 
 
-@unittest.skipIf(_dedicated_host() is not None, _dedicated_host() or "")
+_LIVE_SKIP_REASON = _dedicated_host()
+if _LIVE_SKIP_REASON is not None and os.environ.get("DRLINK_REQUIRE_LIVE_ACCOUNT_TEST") == "1":
+    # The CI step that runs this file as root on an ephemeral runner sets this flag so a
+    # silent skip cannot pass for the live useradd/userdel proof.
+    raise SystemExit("live account churn test required but unavailable: " + _LIVE_SKIP_REASON)
+
+
+@unittest.skipIf(_LIVE_SKIP_REASON is not None, _LIVE_SKIP_REASON or "")
 class LiveAccountChurnTests(unittest.TestCase):
     """Real useradd/userdel on a dedicated host (never on a shared Link host)."""
 
