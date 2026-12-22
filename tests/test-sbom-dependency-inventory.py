@@ -61,9 +61,11 @@ class SbomDependencyInventory(unittest.TestCase):
         for lock in locks:
             for name, version, checksum in lock_packages(lock):
                 with self.subTest(lock=lock.parent.name, crate=name):
-                    self.assertIn(name, self.pkgs)
-                    pkg = self.pkgs[name]
-                    self.assertEqual(pkg['versionInfo'], version)
+                    # A lock can hold several versions of one crate.
+                    found = [p for p in self.doc['packages']
+                             if p['name'] == name and p['versionInfo'] == version]
+                    self.assertEqual(len(found), 1, version)
+                    pkg = found[0]
                     if checksum:
                         self.assertEqual(
                             [c['checksumValue'] for c in pkg['checksums']], [checksum])
@@ -80,7 +82,7 @@ class SbomDependencyInventory(unittest.TestCase):
             for block in text.split('[[package]]')[1:]:
                 if 'source = ' not in block and 'dependencies = [' in block:
                     own.add(re.search(r'^name = "([^"]+)"', block, re.M).group(1))
-        self.assertEqual(len(own), 2, own)
+        self.assertEqual(len(own), len(list((ROOT / 'native').glob('*/Cargo.toml'))), own)
         for crate in sorted(own):
             with self.subTest(crate=crate):
                 self.assertIn((self.pkgs[crate]['SPDXID'], 'DEPENDS_ON', libc), self.rels)

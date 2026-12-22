@@ -42,12 +42,14 @@ class CiTimingBounds(unittest.TestCase):
             tmp.unlink(missing_ok=True)
 
     def test_agent_worker_join_is_not_shorter_than_request_bound(self):
-        for name in ("test-ai-access-mcp-e2e.py", "test-mcp-public-endpoint-e2e.py"):
-            for line, value in join_timeout_overrides(TESTS / name):
+        for path in sorted(TESTS.glob("test-*.py")):
+            if path.name == Path(__file__).name:
+                continue
+            for line, value in join_timeout_overrides(path):
                 self.assertGreaterEqual(
                     value, URLLIB_BOUND,
                     "%s:%d joins AgentLoop workers for %.1fs, below the %.0fs request bound"
-                    % (name, line, value, URLLIB_BOUND),
+                    % (path.name, line, value, URLLIB_BOUND),
                 )
 
     def test_chromium_run_has_runner_headroom(self):
