@@ -1325,6 +1325,12 @@ class JobSupervisor:
                     "account":native["account"],"identity":native["identity"],
                     "fingerprint":meta["fingerprint"]}
 
+    def launch_state(self,key):
+        """State of a recorded job, or None while its start has not recorded a receipt yet."""
+        with self._lock:
+            try:return self._load(self._check_key(key)).get('state')
+            except JobError:return None
+
     def continue_native(self,binding,owner,host_id,account,identity,args,*,deadline):
         key=self._check_key(binding['job_id'])
         with self._lock:

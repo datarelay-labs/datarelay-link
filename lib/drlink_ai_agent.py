@@ -467,6 +467,14 @@ AI_AGENT_CLAIM_TIMEOUT_MARGIN_SECONDS = 10.0
 AI_AGENT_HOLD_HONOURED_FRACTION = 0.5
 
 
+#: Longest wait of a follow-up for a launch that is still in progress.
+LAUNCH_SETTLE_SECONDS = 5.0
+
+
+def _renewable_worker_name(job_id):
+    return 'drlink-renewable-attempt:%s' % job_id
+
+
 class _RunningExecutionLease:
     """Process-local lease; no persisted monotonic timestamp survives restart.
 
@@ -887,9 +895,25 @@ class AgentLoop:
         if grant['rule_expiry'] is not None:end=min(end,moment(grant['rule_expiry']))
         if not issued<=now<end:
             raise ControlPlaneError('Native continuation authority expired')
+        deadline=time.monotonic()+(end-now).total_seconds()
+        self._await_renewable_launch(binding['job_id'],args.get('job_action'),deadline)
         result=self._job_supervisor.continue_native(binding,grant['principal'],machine,name,
-            account.approved_identity,args,deadline=time.monotonic()+(end-now).total_seconds())
+            account.approved_identity,args,deadline=deadline)
         return dict(result,result='ALLOW')
+
+    def _await_renewable_launch(self,job_id,action,deadline):
+        """A follow-up can overtake the start it refers to: both are claimed separately.
+
+        Answering at once would report a job that is about to run as not found, or
+        refuse its input and stop. Wait only while this Agent is still launching it.
+        """
+        deadline=min(deadline-1,time.monotonic()+LAUNCH_SETTLE_SECONDS)
+        pending=(None,) if action=='job_poll' else (None,'STARTING')
+        while (time.monotonic()<deadline and not self.stop_event.is_set()
+               and any(worker.name==_renewable_worker_name(job_id) and worker.is_alive()
+                       for worker in self._renewable_workers)
+               and self._job_supervisor.launch_state(job_id) in pending):
+            time.sleep(.05)
 
     def _run_renewable_attempt(self,job):
         # A distinct bounded transport task keeps signed renewals flowing
@@ -916,7 +940,7 @@ class AgentLoop:
                         claim_token=job.get('claim_token'),attempt_id=job.get('attempt_id'),deadline_at=job.get('deadline_at'))
                     continue
                 worker=threading.Thread(target=self._run_renewable_attempt,args=(job,),
-                                        name='drlink-renewable-attempt',daemon=True)
+                                        name=_renewable_worker_name(job['id']),daemon=True)
                 worker.start()
                 self._renewable_workers.add(worker)
             else:

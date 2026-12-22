@@ -1446,7 +1446,9 @@ class NativeServerRuntime:
         try:
             profile = v24.normalize_approved_execution_profile(self.profile_reader())
         except (ControlPlaneError, OSError, ValueError, TypeError) as exc:
-            raise FullControlDenied("Native Server execution approval unavailable") from exc
+            raise FullControlDenied(
+                "Server execution is not approved on this Server; the owner runs "
+                "'sudo drlink system execution configure' there") from exc
         accounts = {}
         for name in profile["accounts"]:
             try:

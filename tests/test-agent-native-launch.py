@@ -22,6 +22,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 import drlink_agent_jobs as jobs  # noqa: E402
+import drlink_ai_agent as agent  # noqa: E402
 
 ME = pwd.getpwuid(os.geteuid())
 GROUPS = sorted(set(os.getgroups()) | {os.getegid()})
@@ -185,6 +186,54 @@ class NativeLaunchTests(unittest.TestCase):
         self.assertTrue(select.select([stdio.stdout], [], [], 20)[0], "no output arrived")
         with self.assertRaises(BrokenPipeError):
             stdio.stdin.write(b"late")
+
+
+class FollowUpDuringLaunchTests(unittest.TestCase):
+    """Seen on an installed Agent: a poll right after job_start answered "job not found"."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="native-follow-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / "jobs"
+        self.supervisor = jobs.JobSupervisor(str(self.root))
+        self.addCleanup(self.supervisor.detach)
+        self.loop = agent.AgentLoop.__new__(agent.AgentLoop)
+        self.loop.stop_event = threading.Event()
+        self.loop._job_supervisor = self.supervisor
+        self.loop._renewable_workers = set()
+
+    def record(self, state):
+        directory = self.root / "k"
+        directory.mkdir(exist_ok=True)
+        (directory / "meta.json").write_text('{"job_key": "k", "state": "%s"}' % state)
+
+    def launch(self, *steps):
+        def run():
+            for delay, state in steps:
+                time.sleep(delay)
+                self.record(state)
+            time.sleep(0.3)
+        worker = threading.Thread(target=run, name=agent._renewable_worker_name("k"), daemon=True)
+        worker.start()
+        self.loop._renewable_workers.add(worker)
+        self.addCleanup(worker.join, 5)
+
+    def wait(self, action, job="k"):
+        started = time.monotonic()
+        self.loop._await_renewable_launch(job, action, started + 30)
+        return time.monotonic() - started
+
+    def test_poll_waits_for_the_receipt_and_input_for_the_running_command(self):
+        self.launch((0.3, "STARTING"), (0.4, "RUNNING"))
+        self.assertGreater(self.wait("job_poll"), 0.2)
+        self.assertEqual(self.supervisor.launch_state("k"), "STARTING")
+        self.wait("job_stop")
+        self.assertEqual(self.supervisor.launch_state("k"), "RUNNING")
+
+    def test_nothing_waits_for_a_job_this_agent_is_not_launching(self):
+        self.launch((0.3, "RUNNING"))
+        self.assertLess(self.wait("job_poll", "other"), 0.2)
+        self.assertIsNone(self.supervisor.launch_state("other"))
 
 
 if __name__ == "__main__":
