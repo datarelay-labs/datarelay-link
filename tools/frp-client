@@ -146,6 +146,28 @@ EOF
   frp_client_fetch_and_upgrade "$source" "$check_only"
 }
 
+# A draft or journal is a copy of the whole state, so it also carries the host
+# execution approval as it was then. Only the local approval command changes that
+# record: Apply keeps what the live state holds now (the caller holds the worker
+# barrier that the approval writer takes too).
+frp_keep_local_execution_approval() {
+  python3 - "$1" "$2" <<'PY'
+import json, sys
+from pathlib import Path
+current, candidate = Path(sys.argv[1]), Path(sys.argv[2])
+live = json.loads(current.read_text(encoding='utf-8')) if current.is_file() else {}
+data = json.loads(candidate.read_text(encoding='utf-8'))
+key, missing = 'execution_identity', object()
+if data.get(key, missing) == live.get(key, missing):
+    raise SystemExit(0)
+if key in live:
+    data[key] = live[key]
+else:
+    data.pop(key, None)
+candidate.write_text(json.dumps(data, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+PY
+}
+
 frp_copy_state() {
   python3 - "$1" "$2" <<'PY'
 import json, sys
@@ -497,6 +519,7 @@ frp_apply_candidate_locked() {
     fi
     echo "Recovering the original pending Apply using current signed Server authority."
   fi
+  frp_keep_local_execution_approval "$current" "$candidate" || return 1
   if [[ -z "$recovery_phase" && -f "$current" ]]; then
     if [[ ! -f "$(frp_client_access_path)" ]]; then
       frp_regenerate_access_from_state || true
