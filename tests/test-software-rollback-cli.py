@@ -53,6 +53,8 @@ class SoftwareRollbackCliTest(unittest.TestCase):
             result = grammar.match(tokens, "server")
             self.assertEqual(result["status"], "error", (tokens, result))
             self.assertNotEqual(result.get("action"), "update_rollback")
+            if tokens[2] == "rollback":
+                self.assertIn("Nothing was changed", result["message"])
 
     def test_extra_words_are_not_forwarded(self):
         for tokens in (["system", "update", "rollback", "abc1234"],
@@ -63,18 +65,13 @@ class SoftwareRollbackCliTest(unittest.TestCase):
 
     def test_help_forms_never_dispatch(self):
         for tokens in (["system", "update", "rollback", "?"],
-                       ["system", "update", "check-rollback", "?"]):
+                       ["system", "update", "rollback", "--help"],
+                       ["system", "update", "check-rollback", "?"],
+                       ["system", "update", "check-rollback", "--help"]):
             result = grammar.match(tokens, "server")
             self.assertNotEqual(result.get("action"), "update_rollback", (tokens, result))
             self.assertEqual(result["status"], "ok", (tokens, result))
             self.assertEqual(result.get("action"), "context_help", (tokens, result))
-        # Commands take no --options in this tree: "--help" is rejected like any
-        # other option, and it must never reach the command.
-        for tokens in (["system", "update", "rollback", "--help"],
-                       ["system", "update", "check-rollback", "--help"]):
-            result = grammar.match(tokens, "server")
-            self.assertEqual(result["status"], "error", (tokens, result))
-            self.assertNotEqual(result.get("action"), "update_rollback", (tokens, result))
 
     def test_rollback_help_describes_pre_check_and_approval(self):
         text = grammar.match(["system", "update", "rollback", "?"], "server")["message"]

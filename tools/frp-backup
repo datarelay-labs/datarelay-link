@@ -302,10 +302,13 @@ def create_backup(root: Path, output: Path, *, secure_parent: bool) -> None:
         return
     locks = _load_locks()
     timeout = float(os.environ.get("FRP_BACKUP_LOCK_TIMEOUT", "30"))
-    with locks.acquire_control_locks(root, timeout=timeout):
-        _hold_lock_hook()
-        files = collect_files(root)
-        _stage_backup(root, output, files, secure_parent=secure_parent)
+    try:
+        with locks.acquire_maintenance_locks(root, timeout=timeout):
+            _hold_lock_hook()
+            files = collect_files(root)
+            _stage_backup(root, output, files, secure_parent=secure_parent)
+    except locks.LockTimeout as exc:
+        fail(str(exc))
 
 
 def _stage_backup(root: Path, output: Path, files: list[tuple[str, Path]], *, secure_parent: bool) -> None:

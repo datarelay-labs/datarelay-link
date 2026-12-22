@@ -63,5 +63,22 @@ class AccountRoleWording(unittest.TestCase):
                 self.assertIn(needle, text, (name, needle))
 
 
+class AccountSourceLinkTests(unittest.TestCase):
+    """Enterprise Linux 8 links nsswitch.conf into /etc/authselect; approval must still work there."""
+
+    def test_only_a_link_that_root_alone_controls_is_followed(self):
+        import os
+        import drlink_mcp_full_control as full
+        linked = Path("/etc/os-release")
+        if linked.is_symlink():
+            self.assertEqual(full._trusted_link_target(linked), linked.resolve())
+        with tempfile.TemporaryDirectory() as tmp:
+            link = Path(tmp) / "nsswitch.conf"
+            link.symlink_to("/etc/nsswitch.conf")
+            os.chmod(tmp, 0o777)
+            with self.assertRaises(full.FullControlDenied):
+                full._trusted_link_target(link)
+
+
 if __name__ == "__main__":
     unittest.main()

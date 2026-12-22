@@ -471,7 +471,7 @@ frp_u_rm_legacy_frps_unit_if_owned() {
 
 frp_u_stop_product_units() {
   local unit
-  for unit in drlink-mcp-tls-renew.timer drlink-mcp-tls-renew drlink-mcp-bridge drlink-frontend drlink-tcp-egress drlink-egress drlink-access drlink-allocator drlink-server frps frp-port-allocator frp-access-plugin frp-egress-gateway frp-frontend; do
+  for unit in drlink-mcp-tls-renew.timer drlink-mcp-tls-renew drlink-mcp-bridge drlink-frontend drlink-tcp-egress drlink-egress drlink-access drlink-allocator drlink-native-relay-prepare drlink-server frps frp-port-allocator frp-access-plugin frp-egress-gateway frp-frontend; do
     if ! frp_u_should_manage_unit "$unit"; then
       continue
     fi
@@ -496,7 +496,7 @@ frp_u_stop_product_units() {
 
 frp_u_disable_product_units() {
   local unit enabled
-  for unit in drlink-mcp-tls-renew.timer drlink-mcp-tls-renew drlink-mcp-bridge drlink-frontend drlink-tcp-egress drlink-egress drlink-access drlink-allocator drlink-server frps frp-port-allocator frp-access-plugin frp-egress-gateway frp-frontend; do
+  for unit in drlink-mcp-tls-renew.timer drlink-mcp-tls-renew drlink-mcp-bridge drlink-frontend drlink-tcp-egress drlink-egress drlink-access drlink-allocator drlink-native-relay-prepare drlink-server frps frp-port-allocator frp-access-plugin frp-egress-gateway frp-frontend; do
     if ! frp_u_should_manage_unit "$unit"; then
       continue
     fi
@@ -564,6 +564,7 @@ else
   # Fallback when the helper is already gone (partial uninstall / exotic layout).
   frp_u_rm_file "$(frp_u_path /etc/systemd/system/drlink-server.service)"
   frp_u_rm_file "$(frp_u_path /etc/systemd/system/drlink-allocator.service)"
+  frp_u_rm_file "$(frp_u_path /etc/systemd/system/drlink-native-relay-prepare.service)"
   frp_u_rm_file "$(frp_u_path /etc/systemd/system/drlink-access.service)"
   frp_u_rm_file "$(frp_u_path /etc/systemd/system/drlink-egress.service)"
   frp_u_rm_file "$(frp_u_path /etc/systemd/system/drlink-tcp-egress.service)"

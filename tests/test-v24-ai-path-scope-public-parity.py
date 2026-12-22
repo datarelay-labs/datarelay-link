@@ -136,7 +136,19 @@ class AiPathScopePublicParity(unittest.TestCase):
         settings={"DRLINK_MCP_SERVER_"+key:"1" for key in ("SELF_ENABLED","LOCAL_EXEC_ENABLED","FULL_CONTROL_ENABLED","ADMIN_ENABLED")}
         settings["DRLINK_MCP_SERVER_ALLOWED_ROOTS"]=str(self.vendor)
         settings["DRLINK_MCP_SERVER_EXEC_ACCOUNTS"]=json.dumps({name:{"uid":os.geteuid(),"cwd":str(self.vendor),"roots":[str(self.vendor)]}})
-        with patch.object(self.plane,"_native_mcp_runtime_settings",return_value=settings):
+        settings.update(DRLINK_MCP_SERVER_EXEC_USER="",DRLINK_MCP_SERVER_DEFAULT_CWD="",
+                        DRLINK_MCP_SERVER_READ_USER="")
+        import drlink_mcp_full_control as full
+        # The prior #355 diagnostic convergence requires a matching trusted
+        # stored profile as well as running settings. Keep the real parser and
+        # consistency check; substitute only the fixture's protected-file read.
+        with patch.object(self.plane,"_native_mcp_runtime_settings",return_value=settings), \
+             patch.object(full,"read_managed_profile",return_value=None):
+            rc,out,err=self._run("test","ai-access","source","bot","destination","server:self","permission","command-only")
+            self.assertEqual(rc,0,err)
+            self.assertIn("command-exec: NOT TESTED",out)
+        with patch.object(self.plane,"_native_mcp_runtime_settings",return_value=settings), \
+             patch.object(full,"read_managed_profile",return_value=settings):
             rc,out,err=self._run("test","ai-access","source","bot","destination","server:self","permission","command-only")
             self.assertEqual(rc,0,err)
             self.assertIn("Policy Result:\n  ALLOW",out)
@@ -385,7 +397,7 @@ class AiPathScopePublicParity(unittest.TestCase):
                 "roots":[str(self.vendor)],"cwd":str(self.vendor)}
         profile={"version":1,"generation":"b"*64,"default":"developer",
             "accounts":{"developer":entry("developer",1000),"other":entry("other",1001),"root":entry("root",0,True)}}
-        self.plane.record_uei_executor("a"*32,enrollment="c"*64,profile=profile,worker="native-short-v1")
+        self.plane.record_uei_executor("a"*32,enrollment="c"*64,profile=profile,worker="native-job-v1")
         def resolve(**extra):
             return v24.resolve_ai_execution_grant(self.plane,identity="bot",destination="ubuntu-prod",
                 capability="exec",operand=str(self.vendor),local_accounts=list(profile["accounts"]),

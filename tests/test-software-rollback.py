@@ -27,11 +27,6 @@ import frp_server_config  # noqa: E402
 import frp_software_rollback as rb  # noqa: E402
 
 MACHINE_ID = Path("/etc/machine-id").read_text().strip()
-# A tree without an execution-approval model has no approval generation or
-# withdrawal state to compare; the approval cases then do not apply (SKIP, not PASS).
-HAS_APPROVAL = hasattr(frp_server_config, "load_server_execution_record")
-needs_approval = unittest.skipUnless(
-    HAS_APPROVAL, "this tree has no execution approval model")
 GEN1 = "1" * 64
 GEN2 = "2" * 64
 OLD_HEAD = "a" * 40
@@ -99,8 +94,6 @@ class Fixture:
 
     def _payload(self, floor):
         for name in ("drlink_control_db.py", "drlink_mcp_control.py", "frp_frontend.py"):
-            if not (ROOT / "lib" / name).is_file():
-                continue
             text = (ROOT / "lib" / name).read_text()
             if name == "drlink_control_db.py":
                 text = text.replace("UEI_SECURITY_FLOOR = 2", "UEI_SECURITY_FLOOR = %d" % floor, 1)
@@ -108,11 +101,11 @@ class Fixture:
         write(self.root / UNIT, (ROOT / "server/drlink-mcp-bridge.service").read_text())
 
     def _config(self, generation):
-        config = {"public_host": "h.example"}
-        if HAS_APPROVAL:
-            config["server_execution_identity"] = {
-                "machine_id": MACHINE_ID, "generation": generation, "profile": None}
-        write(self.root / "etc/drlink/config.json", json.dumps(config, sort_keys=True) + "\n")
+        write(self.root / "etc/drlink/config.json", json.dumps({
+            "public_host": "h.example",
+            "server_execution_identity": {
+                "machine_id": MACHINE_ID, "generation": generation, "profile": None},
+        }, sort_keys=True) + "\n")
 
     def config_bytes(self):
         return (self.root / "etc/drlink/config.json").read_bytes()
@@ -129,10 +122,9 @@ class Fixture:
 
 class SoftwareRollbackTest(unittest.TestCase):
     def setUp(self):
-        if HAS_APPROVAL:
-            patcher = mock.patch.object(frp_server_config, "_read_server_execution_config", _fake_read_config)
-            patcher.start()
-            self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(frp_server_config, "_read_server_execution_config", _fake_read_config)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.fx = Fixture()
         self.addCleanup(self.fx.cleanup)
         self.fx.record()
@@ -181,7 +173,6 @@ class SoftwareRollbackTest(unittest.TestCase):
         write(self.fx.root / "etc/drlink/version", version_text("c" * 40, "2.4.2"))
         self.assert_refused_without_change("installed release")
 
-    @needs_approval
     def test_refuses_snapshot_below_uei_security_floor(self):
         self.fx.cleanup()
         self.fx = Fixture(floor_in_snapshot=1)
@@ -189,13 +180,11 @@ class SoftwareRollbackTest(unittest.TestCase):
         self.fx.record()
         self.assert_refused_without_change("UEI_SECURITY_FLOOR")
 
-    @needs_approval
     def test_refuses_when_approval_generation_changed_since_upgrade(self):
         self.fx._config(GEN2)  # operator withdrew / re-approved after the upgrade
         self.assert_refused_without_change("approval generation")
         self.assertEqual(self.fx.live_identity()["generation"], GEN2)
 
-    @needs_approval
     def test_refuses_when_snapshot_config_is_a_different_approval_generation(self):
         cfg = self.fx.snap / "files/etc/drlink/config.json"
         data = json.loads(cfg.read_text())
@@ -207,7 +196,6 @@ class SoftwareRollbackTest(unittest.TestCase):
         self.assert_refused_without_change("approval generation")
         self.assertEqual(marker.exists(), True)
 
-    @needs_approval
     def test_refuses_when_the_live_approval_record_is_invalid(self):
         # An unreadable record is never read as "no approval": rollback refuses.
         live = self.fx.root / "etc/drlink/config.json"
@@ -216,7 +204,6 @@ class SoftwareRollbackTest(unittest.TestCase):
         live.write_text(json.dumps(data))
         self.assert_refused_without_change("approval generation cannot be read")
 
-    @needs_approval
     def test_withdrawn_approval_of_the_same_generation_does_not_block_rollback(self):
         # Same approval generation on both sides: a plain rollback is not blocked.
         plan = self.plan()
@@ -307,7 +294,6 @@ class SoftwareRollbackTest(unittest.TestCase):
         self.assertEqual(result["status"], "CHECK")
         self.assertEqual(digest(self.fx.root), before)
 
-    @needs_approval
     def test_already_withdrawn_approval_stays_withdrawn_after_rollback(self):
         self.assertIsNone(self.fx.live_identity()["profile"])
         rb.rollback_apply(self.fx.root, self.fx.backups, approved=True, skip_services=True)
@@ -322,8 +308,7 @@ class SoftwareRollbackTest(unittest.TestCase):
         self.assertNotEqual(result["status"], "ROLLED_BACK")
         self.assertEqual((self.fx.root / SW_REL).read_text(), "current release\n")
         self.assertIn(NEW_HEAD, (self.fx.root / "etc/drlink/version").read_text())
-        if HAS_APPROVAL:
-            self.assertEqual(self.fx.live_identity()["generation"], GEN1)
+        self.assertEqual(self.fx.live_identity()["generation"], GEN1)
 
     def test_recovery_failure_reports_actual_state_and_never_success(self):
         with mock.patch.dict(os.environ, {"FRP_SOFTWARE_ROLLBACK_HOOK_FAIL": "apply,recovery"}):

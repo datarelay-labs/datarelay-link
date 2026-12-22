@@ -409,7 +409,10 @@ export FRP_ENROLLMENT_PURGE_YES=yes
 
 seed_manual 1212121212121212 expired '2026-01-01T00:00:00Z'
 seed_manual 1313131313131313 completed '2026-01-01T00:00:00Z'
-python3 "$PURGE" enrollments --older-than 30 | grep -q 'Matched records' || fail "BULK_PURGE_PREVIEW"
+# Capture first: `grep -q` closes the pipe at the first match and the purge tool, which keeps
+# printing, then dies with BrokenPipeError (exit 1 under pipefail) -- a race, not a product result.
+purge_out="$(python3 "$PURGE" enrollments --older-than 30)" || fail "BULK_PURGE_PREVIEW command"
+grep -q 'Matched records' <<<"$purge_out" || fail "BULK_PURGE_PREVIEW"
 python3 "$PURGE" enrollments --older-than 30 >/dev/null
 [[ ! -f "$TREE/var/lib/drlink/enrollments/1212121212121212.json" ]] || fail "BULK_PURGE"
 pass "BULK_PURGE"

@@ -154,6 +154,25 @@ class BackupRestoreEgressLogTests(unittest.TestCase):
             "var/log/drlink/egress/connections.jsonl",
         )
 
+    def test_remote_service_tls_secret_tree_roundtrip(self):
+        rel = "var/lib/drlink/tls/remote-service"
+        record = rel + "/" + "a" * 64 + ".json"
+        self._write_log(record, '{"private":"fixture-marker"}\n')
+        path = self.tree / record
+        path.chmod(0o600)
+        path.parent.chmod(0o700)
+        archive = self.tree / "staged-certificate.tar.gz"
+        BACKUP.create_backup(self.tree, archive, secure_parent=False)
+        self.assertIn(rel, STATE.backup_tree_roots())
+        self.assertIn(rel, STATE.restore_tree_roots())
+        path.unlink()
+        extracted = Path(self.tmp.name) / "staged-extracted"
+        RESTORE.extract_and_validate(archive, extracted)
+        RESTORE.apply_payload(self.tree, extracted, allow_hook=False)
+        self.assertEqual(path.read_text(), '{"private":"fixture-marker"}\n')
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
+
     def test_nested_archive_directories_restore(self):
         handle = "var/lib/drlink/bootstrap/handles"
         active = "var/lib/drlink/tls/mcp/active"

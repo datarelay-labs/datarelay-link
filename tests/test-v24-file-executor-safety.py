@@ -90,10 +90,22 @@ class AgentFileExecutorTests(_TempTree):
 
     def test_read_does_not_block_when_a_fifo_replaces_the_file(self):
         fifo = self.make_fifo(self.scope / "swapped.txt")
-        # Simulate the file being swapped for a FIFO after the lstat/is_file
-        # checks: the open itself must still refuse to block.
-        with patch.object(agent, "_regular_file_stat", return_value=None), \
-                patch.object(Path, "is_file", return_value=True):
+        # Simulate stale pathname metadata at the actual filesystem boundary,
+        # independent of the Agent's precheck helper names. fstat on the opened
+        # descriptor must still inspect the real FIFO, not the stale metadata.
+        regular = self.scope / "regular.txt"
+        regular.write_text("fixture")
+        regular_info = regular.stat()
+        real_stat = Path.stat
+        real_lstat = Path.lstat
+
+        def stale_stat(path, *args, **kwargs):
+            return regular_info if path == fifo else real_stat(path, *args, **kwargs)
+
+        def stale_lstat(path, *args, **kwargs):
+            return regular_info if path == fifo else real_lstat(path, *args, **kwargs)
+
+        with patch.object(Path, "stat", stale_stat), patch.object(Path, "lstat", stale_lstat):
             finished, outcome = _run_bounded(
                 lambda: agent.read_file(str(fifo), self.patterns()))
         self.assertTrue(finished, "read_file blocked on a FIFO")
@@ -173,6 +185,51 @@ class AgentFileExecutorTests(_TempTree):
                                 patterns=self.patterns(), timeout=None)
         self.assertFalse(target.exists())
 
+
+class NativeFileOpsTests(_TempTree):
+    def setUp(self):
+        super().setUp()
+        from drlink_mcp_runtime import open_native_file_ops
+        self.native = open_native_file_ops()
+        if self.native is None:
+            self.skipTest("native file ABI unavailable")
+
+    def test_descriptor_boundary_rejects_aliases_and_never_removes_foreign_temp(self):
+        outside=self.outside/"file"
+        outside.write_bytes(b"outside")
+        (self.scope/"link").symlink_to(self.outside)
+        for op in (1,2,3):
+            code,_,_=self.native.operate(op,self.scope/"link"/"file",b"new" if op==2 else b"")
+            self.assertNotEqual(code,0)
+        self.assertEqual(outside.read_bytes(),b"outside")
+        target=self.scope/"file"
+        temp=self.scope/".drlink-ai-file.tmp"
+        temp.write_bytes(b"foreign temporary")
+        code,_,_=self.native.operate(2,target,b"content")
+        self.assertNotEqual(code,0)
+        self.assertFalse(target.exists())
+        self.assertEqual(temp.read_bytes(),b"foreign temporary")
+
+    def test_native_file_receipts_and_exact_limits(self):
+        patterns=[str(self.scope)+"/**"]
+        path=self.scope/"nested"/"file"
+        content=b"x"*agent.MAX_FILE_BYTES
+        result=agent.write_file(str(path),content,patterns)
+        self.assertEqual(result,{"path":str(path),"bytes":len(content)})
+        result=agent.read_file(str(path),patterns)
+        self.assertEqual(base64.b64decode(result["content_b64"]),content)
+        self.assertFalse(result["truncated"])
+        with self.assertRaises(ControlPlaneError):
+            agent.write_file(str(path),content+b"y",patterns)
+        path.write_bytes(content+b"y")
+        with self.assertRaises(ControlPlaneError):
+            agent.read_file(str(path),patterns)
+        self.assertEqual(agent.delete_file(str(path),patterns),{"path":str(path),"deleted":True})
+        with self.assertRaises(agent.LocalFileNotFound):
+            agent.read_file(str(path),patterns)
+        with self.assertRaises(agent.LocalFileNotFound):
+            agent.delete_file(str(path),patterns)
+        self.assertFalse(path.exists())
 
 class ServerLocalExecutorTests(_TempTree):
     def setUp(self):

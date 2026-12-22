@@ -265,7 +265,7 @@ PY
   mutate_rc=${PIPESTATUS[0]}
   cat "$ROOT/tools/frp-restore" | ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" 'sudo tee /tmp/frp-restore >/dev/null && sudo chmod 755 /tmp/frp-restore'
   cat "$ROOT/tools/frp-backup" | ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" 'sudo tee /tmp/frp-backup >/dev/null && sudo chmod 755 /tmp/frp-backup'
-  ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" 'sudo python3 /tmp/frp-restore /var/lib/drlink/backups/matrix-fleet-backup.tar.gz' | tee "$OUT_ROOT/fleet-restore.txt"
+  ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" 'sudo python3 /tmp/frp-restore --yes --withdraw-execution /var/lib/drlink/backups/matrix-fleet-backup.tar.gz' | tee "$OUT_ROOT/fleet-restore.txt"
   restore_rc=${PIPESTATUS[0]}
   ssh "${SSH_OPTS[@]}" "$SERVER_ALIAS" '! sudo /usr/local/bin/drlink show network-object matrix-restore-marker >/dev/null 2>&1; sudo /usr/local/bin/drlink show managed-hosts >/dev/null'
   post_restore_rc=$?

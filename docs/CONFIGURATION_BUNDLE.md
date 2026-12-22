@@ -177,6 +177,33 @@ Duplicate-key errors report a line number without echoing supplied values.
 
 A resource with `state: absent` cannot also describe desired present-state fields.
 
+For Agent Remote Services, an optional `publication: fqdn` or `publication: port`
+identifies the kind to remove; it does not request a migration. For example,
+`name: portal`, `state: absent`, and `publication: fqdn` cancel only the exact
+reviewed pending hostname, never a Port publication with the same name. FQDN
+absence requires a fresh authenticated catalog, including when it is already
+absent. Generated Linux Agent rollback Bundles pin the original kind of each
+extra service they remove. Historical Bundles without the mode are still valid.
+
+Rollback pins the local revision from the same database snapshot as the
+configuration it compares. If that revision changes during review, start the
+rollback review again; nothing is applied and the CLI does not report a no-op
+from the stale review. A normal export may include last-observed FQDNs when the
+Server is offline, but rollback with known pending FQDNs requires the live
+authenticated catalog.
+When the Server advertises pending-FQDN support, rollback also compares the
+Agent's complete signed pending-FQDN inventory across review and apply, even
+if the first inventory was empty. A concurrent Server-side addition, withdrawal
+or edit outside the rollback batch requires a fresh review. When a late
+conflict follows an acknowledged write, existing compensation restores only
+the rollback's own verified effects; it does not remove the concurrent edit.
+Port writes in the same protected rollback require the existing signed Port
+review and an acknowledged prior binding for exact compensation.
+
+
+
+
+
 Invalid example:
 
 ```yaml
@@ -241,7 +268,7 @@ configurationBundle:
         enabled: true
 ```
 
-The target account binding defined in [AI_ACCESS_MCP.md §4.1](AI_ACCESS_MCP.md#41-canonical-execution-account-contract) must round-trip with the rule in CLI and ConfigurationBundle. Canonical YAML field for server:self account-bearing permissions (implemented storage and round-trip; target executor qualification remains required): `execution: {default: aella, accounts: [aella, ubuntu, root]}`. Root is explicit in the account list and independently locally approved; importing a Bundle never silently grants local root eligibility. Omitted `execution` on an existing rule preserves the existing binding; invalid or ambiguous defaults fail closed. This field is implemented in the candidate schema and CLI round-trip. It is not proof that the target executor can use the account. Read-only has no selectable shell account. Managed Host Rules must not contain execution bindings; retain central permission/path settings and existing Agent execution.
+The target account binding defined in [AI_ACCESS_MCP.md §4.1](AI_ACCESS_MCP.md#41-canonical-execution-account-contract) must round-trip with the rule in CLI and ConfigurationBundle. Canonical YAML field for server:self account-bearing permissions (implemented storage and round-trip; target executor qualification remains required): `execution: {default: aella, accounts: [aella, ubuntu, root]}`. Root is explicit in the account list and independently locally approved; importing a Bundle never silently grants local root eligibility. Omitted `execution` on an existing rule preserves the existing binding; invalid or ambiguous defaults fail closed. This field is implemented in the candidate schema and CLI round-trip. It is not proof that the target executor can use the account. Read-only has no selectable shell account. Historical Server-self-only schema is not the UEI target. UEI requires one versioned rule representation for qualified Managed Hosts and Server-self, including a host-default reference and optional explicit account restrictions. Bundle test/diff/apply/export must distinguish stored intent from host-local verified eligibility. Unsupported or restored old execution models fail closed; never auto-approve root/SYSTEM or import credentials. The Linux UEI development source implements the explicit and host-default forms in the existing schema and grammar; installed candidate qualification remains pending.
 
 If `paths` is omitted on an existing AI Access rule, existing path scopes are preserved. An explicit empty `paths: []` clears scopes. Missing scopes remain fail-closed for file capabilities.
 
@@ -402,9 +429,11 @@ Fixed TCP defines the destination TCP port in the Service Object. The public end
 
 An existing Remote Service cannot be edited in-place between normal TCP and Fixed TCP endpoint-pool classes.
 
-### Planned HSI-5..9 Bundle reconciliation
+**Development checkpoint:** optional Service Object `application: tcp|http|https` is implemented for ordinary TCP in Server Bundle validation, Change Plan, apply and export. Omitted metadata remains unchanged; old rows remain unclassified. Python and Windows Agent pending FQDN Bundle fields below are implemented in development source; integrated qualification remains open.
 
-Target fields, pending implementation and schema validation: optional Service Object application metadata (tcp/http/https, ordinary TCP only) and per-Remote-Service publication, hostname intent, public scheme, TLS mode, optional origin Host/TLS name/Server trust reference. The shared parser/Change Plan must enforce the same combinations/defaults as CLI Master §32.1; no parallel state store. Current Bundle version remains authoritative until schema reconciliation. Existing omitted fields preserve state; new confirmed web service defaults to FQDN, explicit port mode preserves old behavior. Preserve existing publicHostname omission and null-clear semantics; distinguish automatic allocation from explicit clear, export the assigned name and stable intent without reallocation on roundtrip. Old bundles and Agents must not silently broaden exposure or discard new intent. Publication domain and certificate material remain Server infrastructure; no private key/ACME secret in Bundle, and no cross-role atomicity promise. Test/diff is read-only and shows proposed endpoint vs actual reservation; Cancel/no-op causes no change. The following is the planned exact field mapping; it is not accepted by the current parser except existing `publicHostname`. Implement it in the shared parser/schema and managed request path, with malformed, contradictory, offline, old-client and restore regressions.
+### HSI-5..9 Bundle reconciliation
+
+Target fields, pending implementation and schema validation: optional Service Object application metadata (tcp/http/https, ordinary TCP only) and per-Remote-Service publication, hostname intent, public scheme, TLS mode, optional origin Host/TLS name/Server trust reference. The shared parser/Change Plan must enforce the same combinations/defaults as CLI Master §32.1; no parallel state store. Current Bundle version remains authoritative until schema reconciliation. Existing omitted fields preserve state; new confirmed web service defaults to FQDN, explicit port mode preserves old behavior. Preserve existing publicHostname omission and null-clear semantics; distinguish automatic allocation from explicit clear, export the assigned name and stable intent without reallocation on roundtrip. Old bundles and Agents must not silently broaden exposure or discard new intent. Publication domain and certificate material remain Server infrastructure; no private key/ACME secret in Bundle, and no cross-role atomicity promise. Test/diff is read-only and shows proposed endpoint vs actual reservation; Cancel/no-op causes no change. The field mapping below is the target contract. Python and Windows Agent pending FQDN source now supports explicit `publication: fqdn`, `application`, `hostnameIntent: auto|explicit`, `publicHostname`, `publicScheme`, and `tlsMode`. Existing port behavior is preserved. Pending origin overrides are implemented in Python and Windows source with originHost, originTlsName and originTrustRef. The Server validates newly selected named trust references at reservation; omitted values preserve intent, explicit null clears, and passthrough rejects overrides. Default-new-web and active ingress remain unimplemented; none of these additions is qualified by native execution yet. Windows native qualification remains open.
 
 | Resource | CLI field | Bundle field | Value contract |
 |---|---|---|---|
@@ -419,6 +448,27 @@ Target fields, pending implementation and schema validation: optional Service Ob
 | Remote Service | origin-trust | originTrustRef | optional Server-owned trust reference, not certificate/key bytes |
 
 Omitted fields preserve existing state on a merge; new services resolve defaults only after explicit or verified application intent. `hostnameIntent: auto` without a hostname requests allocation; with an assigned hostname in canonical export/restore, retain that exact reservation or fail on conflict. An explicit hostname must be a canonical FQDN; `hostnameIntent: none` or existing `publicHostname: null` clears the alias only where valid (not an active FQDN-only publication). Optional origin overrides clear with explicit null (CLI none). An explicit mode/scheme transition must materialize compatible dependent fields in a single reviewed Change Plan; never silently retain contradictory fields or expose a fallback endpoint. Reject unknown fields, conflicting intent, invalid enum/types, references to unapproved trust, and unsupported Agent schema before committing.
+
+Pending FQDN development example (Python and Windows Agents):
+
+```yaml
+configurationBundle:
+  context: agent
+  remoteServices:
+    - name: portal
+      publication: fqdn
+      destination: this-host
+      service: https
+      application: https
+      hostnameIntent: auto
+      publicScheme: https
+      tlsMode: passthrough
+      enabled: true
+```
+
+Test/diff reads the authenticated owner catalog without reserving a hostname or exposing a port. Apply rechecks the reviewed Server epoch and publication identity/generation; it rejects a changed review or unsupported Server. Export records the assigned canonical `publicHostname` together with its intent. The explicit export reads the live catalog when reachable; cached/revision snapshots represent last-observed reservations. Exact rollback restores desired intent and the assigned automatic hostname or fails on conflict; restoring a cancelled reservation creates a new publication identity. Acknowledged writes are compensated only under their reviewed post-write CAS; unknown outcomes or conflicts require recovery review, never an unverified success claim. Pending-only Bundle apply must not activate the Agent runtime. No cross-role atomicity or active HTTP/HTTPS route is claimed. Windows uses the same fields and explicit snapshot re-apply for restore; its existing Agent surface does not implement a local revision counter. In mixed Python and Windows Bundles, the signed catalog must advertise portPublicationEpochCAS and portPublicationSelectorCAS. Port writes are epoch/version/selector-fenced; acknowledged receipts are captured before local projection. Restoring a released port requires that exact port rather than an automatic substitute. Mixed Bundles cannot fall back to legacy offline port intent; unknown effects are not compensated as owned. Effective destination bindings are checked across pending FQDN, port and queued managed services in the Server transaction. A lost acknowledgment is not proof of ownership; compensation skips unknown effects and reports RECOVERY_REQUIRED. The compensation journal is scoped to the running apply operation, not a crash-recovery log. The negotiated pendingWebSelectorCAS contract binds Service Object identity, generation, port and application plus destination object identity/generation and resolved target to the reservation transaction. New CLI/Wizard/Bundle clients refuse a Server lacking that capability; legacy direct wire requests remain compatible. Compensation also checks the prior selector before restoring it. Existing pending FQDN Bundle replacements and cancellations additionally require pendingWebPriorSelectorCAS, preserving the original prior selector from Plan through the Server write transaction. A changed prior dependency cannot be silently adopted at Apply. Functional regression execution, native Windows acceptance and Catalog scaling measurement remain open.
+
+Canonical Python and Windows Agent exports explicitly include `publication: port` for existing Port services, including application-classified TCP objects, and `publication: fqdn` for pending FQDN reservations. A reviewed Port plan preserves its explicit mode. Historical omitted-mode Port snapshots remain readable; the new export must not be reinterpreted by a future FQDN creation default. No implicit Port/FQDN migration is authorized by export or reapply.
 
 The existing `publicHostname` field is now implemented in the Python and Windows Bundle paths, with explicit clear, omission preservation, export and affected rollback regressions. Windows persists the Server's canonical hostname, and its reconnect Catalog carries the authoritative hostname and generation. A new Unicode hostname requires live Server IDNA validation on Windows; offline Unicode intent is not silently rewritten. Existing ASCII hostname changes retain the offline publication CAS contract. Native Windows acceptance and the planned HSI-5..9 publication fields remain unqualified.
 

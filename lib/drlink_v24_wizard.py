@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from drlink_control_db import ControlPlaneError, NoOpMutation
-from drlink_control_plane import ControlPlane
+from drlink_control_plane import ControlPlane, oauth_request_failure_error
 import drlink_v24 as v24
 
 CIDR_RE = re.compile(
@@ -632,7 +632,7 @@ def _inline_permission_group(io: WizardIO, plane: ControlPlane, session: WizardS
     return name
 
 
-def _review_menu(io: WizardIO, session: WizardSession, lines: list[str]) -> str:
+def _review_menu(io: WizardIO, session: WizardSession, lines: list[str], *, offer_web=False) -> str:
     _emit(io, "")
     _emit(io, "Review")
     _emit(io, "======")
@@ -654,6 +654,8 @@ def _review_menu(io: WizardIO, session: WizardSession, lines: list[str]) -> str:
     _emit(io, "1) Apply")
     _emit(io, "2) Edit")
     _emit(io, "3) Cancel")
+    if offer_web:
+        _emit(io, "4) Reserve FQDN instead (web, not exposed)")
     _emit(io, "0) Cancel (same as 3)")
     _emit(io, "? Help")
     while True:
@@ -666,9 +668,11 @@ def _review_menu(io: WizardIO, session: WizardSession, lines: list[str]) -> str:
                     "  1  Apply the change shown above.",
                     "  2  Edit the values again.",
                     "  3  Cancel without applying.",
-                ],
+                ] + (["  4  Review an unexposed FQDN reservation instead."] if offer_web else []),
             )
             continue
+        if offer_web and raw == "4":
+            return "web"
         if raw in ("1", "apply"):
             return "apply"
         if raw in ("2", "edit"):
@@ -686,7 +690,8 @@ def _review_menu(io: WizardIO, session: WizardSession, lines: list[str]) -> str:
                 "No changes were applied.",
             )
             continue
-        _emit(io, "ERROR: Invalid selection. Type 1, 2, 3, ? for help, or 0 to cancel.")
+        _emit(io, "ERROR: Invalid selection. Type %s, ? for help, or 0 to cancel." %
+              ("1, 2, 3, 4" if offer_web else "1, 2, 3"))
 
 
 def _cancel_message() -> str:
@@ -894,7 +899,9 @@ def run_service_object_wizard(plane: ControlPlane, name: str) -> int:
                 return 0
             if action == "edit":
                 continue
-            v24.set_service_object(plane, name, type=typ, port=int(port_s), oneshot=True)
+            application = label.lower() if label in ("HTTP", "HTTPS") else ("tcp" if typ == "tcp" else None)
+            v24.set_service_object(plane, name, type=typ, port=int(port_s),
+                                   application=application, oneshot=True)
             sys.stdout.write("Service Object set: %s\n" % name)
             return 0
     except WizardCancelled:
@@ -1652,10 +1659,30 @@ def _external_ai_connection(plane, name, io, provider):
     row = plane.conn.execute(
         "SELECT r.*, p.name AS identity_name FROM ai_oauth_pending r JOIN ai_principals p ON p.id=r.principal_id WHERE r.id=?",
         (pending,)).fetchone()
-    if (row is None or row["status"] != "pending" or row["consumed_at"]
-            or plane._oauth_pending_expired(row) or row["resource"] != resource
-            or row["identity_name"].lower() not in (name.lower(), OAUTH_UNBOUND_PRINCIPAL)):
-        raise ControlPlaneError("No matching active OAuth request for this Identity and MCP endpoint. No approval was applied.")
+    if row is None:
+        reason = "not_found"
+    elif row["consumed_at"]:
+        reason = "completed"
+    elif row["status"] == "denied":
+        reason = "denied"
+    elif row["status"] == "approved":
+        reason = "already_approved"
+    elif row["status"] != "pending":
+        reason = "not_pending"
+    elif plane._oauth_pending_expired(row):
+        reason = "expired"
+    elif row["resource"] != resource:
+        reason = "wrong_endpoint"
+    elif plane.is_legacy_oauth_binding(row["client_id"], row["identity_name"]):
+        reason = "legacy"
+    elif row["identity_name"].lower() not in (name.lower(), OAUTH_UNBOUND_PRINCIPAL):
+        reason = "wrong_identity"
+    else:
+        reason = None
+    if reason:
+        raise oauth_request_failure_error(
+            reason, pending, name, action="approve",
+            bound_identity=(row["identity_name"] if reason == "wrong_identity" else None))
     # repr prevents control characters in externally supplied metadata from
     # rewriting the terminal review. Never display codes, verifiers or tokens.
     for label, value in (("AI Identity", name), ("Request ID", pending),
@@ -1707,7 +1734,12 @@ def _local_execution_store(role):
         return load_server_execution_record,persist_server_execution_approval,ConfigError
     if role=="agent":
         from drlink_v24_runtime import load_agent_execution_record,persist_approved_agent_execution
-        def persist(root,*,expected_generation,profile):
+        from drlink_mcp_full_control import approve_execution_profile
+        def persist(root,*,expected_generation,default,accounts,reviewed_profile):
+            profile=None if accounts is None else approve_execution_profile(default,accounts)
+            if profile is not None and (profile["accounts"]!=reviewed_profile["accounts"]
+                    or profile["default"]!=reviewed_profile["default"]):
+                raise ControlPlaneError("Local identity changed after review. No changes were applied.")
             persist_approved_agent_execution(root,profile,expected_generation=expected_generation)
         return load_agent_execution_record,persist,ControlPlaneError
     raise ControlPlaneError("Local execution setup requires one installed Server or Agent role")
@@ -1784,10 +1816,8 @@ def _local_execution_review(plane,io,action):
         if not _ask_yes_no(io,"Apply this local execution approval?",default=False):
             raise WizardCancelled()
     try:
-        profile=None if settings is None else approve_execution_profile(selected,settings)
-        if settings is not None and (profile["accounts"]!=review["accounts"] or profile["default"]!=review["default"]):
-            raise ControlPlaneError("Local identity changed after review. No changes were applied.")
-        persist(plane.root,expected_generation=generation,profile=profile)
+        persist(plane.root,expected_generation=generation,default=selected,accounts=settings,
+            reviewed_profile=None if settings is None else review)
     except (store_error,FullControlDenied,OSError,ValueError) as exc:
         raise ControlPlaneError(str(exc)) from exc
     _emit(io,"Local execution approval "+("withdrawn" if action=="withdraw" else "saved")+".")
@@ -1963,8 +1993,155 @@ def _remote_service_destination_error(plane: ControlPlane, value: str, names: li
     )
 
 
+def _web_object_application(plane, service, *, agent):
+    """Return classified application or ordinary TCP eligibility, never infer Web."""
+    if agent:
+        row = plane.conn.execute("SELECT payload FROM agent_object_catalog WHERE "
+                                 "kind='service-object' AND name=? COLLATE NOCASE",(service,)).fetchone()
+        if row:
+            obj = json.loads(row["payload"])
+            return (obj.get("application") or "tcp") if obj.get("type") == "tcp" else None
+    obj = v24.get_service_object(plane,service)
+    return (obj["application"] or "tcp") if obj and obj["type"] == "tcp" else None
+
+
+def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None):
+    """One shared FQDN review/edit flow. No runtime write before Apply."""
+    from frp_hostname import normalize_public_hostname, WEB_ORIGIN_FIELDS, WEB_ORIGIN_CLI_FIELDS, normalize_web_origin_fields
+    import drlink_mgmt_sync as mgmt
+    from drlink_v24_cli import _print_pending_web
+    managed = client is not None
+    if managed:
+        current = v24.pending_web_managed_record(plane,client["id"],name)
+        epoch = v24.current_server_epoch(plane)
+        catalog = mgmt.build_catalog_payload(plane,machine_id=client["id"])
+    else:
+        catalog = mgmt.fetch_server_catalog(root=plane.root)
+        epoch,records = mgmt.pending_web_catalog_records(catalog)
+        current = next((r for r in records if r["name"].casefold()==name.casefold()),None)
+        # A review/cancel must not refresh the persisted Agent projection.
+        # The existing write path checks cached and reviewed identities at Apply.
+    if initial is not None and current:
+        raise ControlPlaneError("PUBLICATION_CONFLICT: review existing FQDN instead")
+    if initial is None and not current:
+        raise ControlPlaneError("Pending FQDN no longer exists")
+    reviewed = (epoch,current["id"] if current else None,current["generation"] if current else None)
+    if current:
+        values = dict(current)
+    else:
+        objects = [r for r in catalog.get("serviceObjects",[])
+                   if str(r.get("name","")).casefold()==initial["service"].casefold()]
+        if len(objects)!=1 or objects[0].get("type")!="tcp":
+            raise ControlPlaneError("FQDN requires an ordinary TCP Service Object")
+        app=objects[0].get("application")
+        if app not in ("http","https"):
+            # Explicit per-publication override, not a change to the shared
+            # Service Object, and never a guess based on its port or name.
+            app=_ask_choice(io,"Origin application (explicit Web intent)",["http","https"])
+        values = dict(destination=initial["destination"],service=initial["service"],
+                      desired_enabled=initial["enabled"],application=app,public_scheme=app,
+                      tls_mode="server" if app=="https" else None,
+                      public_hostname=initial.get("public_hostname") or "auto",
+                      hostname_intent="explicit" if initial.get("public_hostname") else "auto")
+    original = dict(values)
+    session = WizardSession("remote-service",name,"edit" if current else "create")
+    while True:
+        session.draft = dict(values)
+        action = _review_menu(io,session,[
+            "Name        : %s" % name,
+            "Destination : %s" % values["destination"],
+            "Service     : %s" % values["service"],
+            "Publication : FQDN (PENDING_INGRESS; not exposed)",
+            "Hostname    : %s" % values["public_hostname"],
+            "Application : %s" % values["application"],
+            "Public Scheme: %s" % values["public_scheme"],
+            "TLS Mode    : %s" % (values["tls_mode"] or "-"),
+            "Enabled     : %s" % ("YES" if values["desired_enabled"] else "NO"),
+            *["%s: %s" % (WEB_ORIGIN_CLI_FIELDS[k],values[k]) for k in WEB_ORIGIN_FIELDS if values.get(k)],
+        ])
+        if action == "cancel":
+            sys.stdout.write(_cancel_message())
+            return 0
+        if action == "edit":
+            field = _ask_choice(io,"Change field",["Enabled","Destination","Service Object",
+                                "Hostname","Application","Public Scheme","TLS Mode",
+                                "Origin Host","Origin TLS Name","Origin Trust"])
+            if field == "Enabled":
+                values["desired_enabled"] = _ask_yes_no(io,"Enabled",default=values["desired_enabled"])
+            elif field == "Destination":
+                values["destination"] = _ask_text(io,"Destination",default=values["destination"])
+            elif field == "Service Object":
+                values["service"] = _ask_choice(io,"Service Object",_supported_service_object_names(plane))
+            elif field == "Hostname":
+                def validate(value):
+                    if value == "auto":
+                        return None
+                    try:
+                        if normalize_public_hostname(value):
+                            return None
+                    except ValueError as exc:
+                        return str(exc)
+                    return "Enter auto or a DNS hostname."
+                host = _ask_text(io,"Hostname (auto or FQDN)",default=values["public_hostname"],validate=validate)
+                if host != values["public_hostname"]:
+                    values["public_hostname"] = host if host=="auto" else normalize_public_hostname(host)
+                    values["hostname_intent"] = "auto" if host=="auto" else "explicit"
+            elif field == "Application":
+                values["application"] = _ask_choice(io,"Origin application",["http","https"])
+            elif field == "Public Scheme":
+                scheme = _ask_choice(io,"Public Scheme",["http","https"])
+                if scheme != values["public_scheme"]:
+                    values["public_scheme"] = scheme
+                    values["tls_mode"] = "server" if scheme=="https" else None
+            elif field in ("Origin Host","Origin TLS Name","Origin Trust"):
+                key=dict(zip(("Origin Host","Origin TLS Name","Origin Trust"),WEB_ORIGIN_FIELDS))[field]
+                values[key]=_ask_text(io,field+" (none clears)",default=values.get(key) or "none")
+            elif field == "TLS Mode":
+                if values["public_scheme"] != "https":
+                    _emit(io,"TLS Mode requires HTTPS public scheme.")
+                else:
+                    values["tls_mode"] = _ask_choice(io,"TLS Mode",["server","passthrough"] if values["application"]=="https" else ["server"])
+            continue
+        if values["tls_mode"]=="passthrough" and values["application"]!="https":
+            _emit(io,"ERROR: Passthrough requires HTTPS origin. Edit or Cancel.")
+            continue
+        try:
+            normalize_web_origin_fields({k:values[k] for k in WEB_ORIGIN_FIELDS if k in values},
+                                       application=values["application"],tls_mode=values["tls_mode"])
+        except ValueError as exc:
+            _emit(io,"ERROR: %s. Edit or Cancel." % exc)
+            continue
+        fields = {"publication":"fqdn"}
+        for key in WEB_ORIGIN_FIELDS:
+            if values.get(key)!=original.get(key):
+                fields[WEB_ORIGIN_CLI_FIELDS[key]]=values.get(key) or "none"
+        for key,field in (("destination","destination"),("service","service"),
+                          ("application","application"),("public_scheme","public-scheme"),
+                          ("tls_mode","tls"),("desired_enabled","enabled")):
+            if current is None or values[key]!=original[key]:
+                if values[key] is not None:
+                    fields[field] = ("yes" if values[key] else "no") if key=="desired_enabled" else values[key]
+        if values["application"] != original["application"]:
+            fields["public-scheme"] = values["public_scheme"]
+        if current is None or any(values[k]!=original[k] for k in ("public_hostname","hostname_intent")):
+            fields["hostname"] = values["public_hostname"]
+        selector = mgmt.pending_web_selector_review(catalog,values["destination"],values["service"])
+        if managed:
+            result = v24.change_pending_web_managed(plane,client["id"],name,fields,reviewed=reviewed,selector_review=selector)
+        else:
+            result = v24.change_pending_web_agent(plane,name,fields,reviewed=reviewed,selector_review=selector)
+        _print_pending_web(result)
+        return 0
+
+
 def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
     io = _io()
+    if v24.resolve_agent_pending_web_for_edit(plane,name):
+        try:
+            return _reviewed_web_wizard(plane,io,name)
+        except (WizardCancelled,KeyboardInterrupt,EOFError):
+            sys.stdout.write(_cancel_message())
+            return 0
     existing = plane.conn.execute(
         "SELECT * FROM agent_remote_services WHERE name = ? COLLATE NOCASE", (name,)
     ).fetchone()
@@ -1994,7 +2171,7 @@ def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
             dest = _ask_text(
                 io,
                 "Destination (this-host or registered Network Object / Managed Host)",
-                default=session.draft.get("destination") or session.before.get("Destination"),
+                default=session.draft.get("destination") or session.before.get("Destination") or "this-host",
                 validate=lambda value: _remote_service_destination_error(
                     plane, value, known_destinations
                 ),
@@ -2079,6 +2256,12 @@ def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
             hostname_review = "Public Hostname: %s" % (hostname or "-")
             if not hostname_prompted:
                 hostname_review += " (optional; select Edit to set)"
+            if (not existing and not session.inline
+                    and v24.agent_new_web_fqdn_first(plane, name, service)
+                    and _ask_choice(io, "Publication (new Web service)",
+                                    ["FQDN (default; reserved, not exposed)",
+                                     "Port (legacy, explicit)"]).startswith("FQDN")):
+                return _reviewed_web_wizard(plane,io,name,initial=session.draft)
             action = _review_menu(
                 io,
                 session,
@@ -2086,10 +2269,14 @@ def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
                     "Name        : %s" % name,
                     "Destination : %s" % dest,
                     "Service     : %s" % service,
+                    "Publication : Port",
                     hostname_review,
                     "Enabled     : %s" % ("YES" if enabled else "NO"),
                 ],
+                offer_web=not existing and not session.inline and _web_object_application(plane,service,agent=True) in ("tcp","http","https"),
             )
+            if action == "web":
+                return _reviewed_web_wizard(plane,io,name,initial=session.draft)
             if action == "cancel":
                 sys.stdout.write(_cancel_message())
                 return 0
@@ -2138,6 +2325,12 @@ def run_managed_remote_service_wizard(plane: ControlPlane, host: str, name: str)
     name = v24.validate_public_name(name, "Remote Service name")
     existing = v24._managed_remote_service_definition(plane, client["id"], name)
     io = _io()
+    if v24.pending_web_managed_record(plane,client["id"],name):
+        try:
+            return _reviewed_web_wizard(plane,io,name,client=client)
+        except (WizardCancelled,KeyboardInterrupt,EOFError):
+            sys.stdout.write(_cancel_message())
+            return 0
     session = WizardSession("remote-service", name, "edit" if existing else "create",
                             before=existing or {})
     try:
@@ -2195,15 +2388,24 @@ def run_managed_remote_service_wizard(plane: ControlPlane, host: str, name: str)
                 hostname = normalize_public_hostname_change(stored_hostname, hostname) or ""
             session.draft = {"destination": destination, "service": service, "enabled": enabled,
                              "public_hostname": hostname}
+            if (not existing and not session.inline
+                    and v24.managed_new_web_fqdn_first(plane, client["id"], name, service)
+                    and _ask_choice(io, "Publication (new Web service)",
+                                    ["FQDN (default; reserved, not exposed)",
+                                     "Port (legacy, explicit)"]).startswith("FQDN")):
+                return _reviewed_web_wizard(plane,io,name,client=client,initial=session.draft)
             action = _review_menu(io, session, [
                 "Managed Host : %s" % (client["label"] or client["id"]),
                 "Name         : %s" % name,
                 "Destination  : %s" % destination,
                 "Service      : %s" % service,
+                "Publication  : Port",
                 "Enabled      : %s" % ("YES" if enabled else "NO"),
                 "Hostname     : %s" % (hostname or "-"),
                 "Apply        : queued for owning Agent; no access policy change",
-            ])
+            ], offer_web=not existing and not session.inline and _web_object_application(plane,service,agent=False) in ("tcp","http","https"))
+            if action == "web":
+                return _reviewed_web_wizard(plane,io,name,client=client,initial=session.draft)
             if action == "cancel":
                 sys.stdout.write(_cancel_message())
                 return 0

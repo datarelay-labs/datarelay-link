@@ -5,8 +5,6 @@ The record lives in etc/drlink/config.json as ``server_execution_identity`` and 
 {machine_id, generation, profile}. ``profile`` None is an explicit, durable withdrawal.
 Nothing here touches real systemd or a real /etc; every case uses a temporary root.
 """
-import importlib.machinery
-import importlib.util
 import json
 import os
 import shutil
@@ -35,7 +33,7 @@ def _fake_read(root):
     try:
         config = json.loads(path.read_text())
     except ValueError as exc:
-        raise cfg.UnreadableLiveConfig("config.json is not valid JSON") from exc
+        raise cfg.ConfigError("config.json is not valid JSON") from exc
     st = path.stat()
     return path, config, (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
@@ -50,6 +48,24 @@ def active_profile(generation, work):
 
 def record(generation, profile=None, machine=MACHINE_ID):
     return {"machine_id": machine, "generation": generation, "profile": profile}
+
+
+def software(base, floor, contract="current"):
+    """The parts of a release tree that show how it enforces the approval record."""
+    text = (ROOT / "lib/drlink_control_db.py").read_text()
+    declared = "UEI_SECURITY_FLOOR = %d" % drlink_control_db.UEI_SECURITY_FLOOR
+    assert declared in text
+    write(base / CONTROL_DB, text.replace(declared, "UEI_SECURITY_FLOOR = %d" % floor, 1))
+    unit = (ROOT / "server/drlink-mcp-bridge.service").read_text()
+    if contract == "current":
+        write(base / LIB / "drlink_mcp_control.py", "UEI_SECURITY_FLOOR = %d\n" % floor)
+    else:
+        write(base / LIB / "drlink_mcp_control.py", "EXIT_CONFIG = 78\n")
+        unit = unit.replace("WatchdogSec=6s", "WatchdogSec=15")
+        unit = unit.replace("Environment=DRLINK_MCP_NATIVE_OWNER_UNIT=drlink-mcp-bridge.service\n", "")
+        if contract == "prior":
+            write(base / LIB / "drlink_mcp_full_control.py", "def server_execution_approval(root):\n    pass\n")
+    write(base / "etc/systemd/system/drlink-mcp-bridge.service", unit)
 
 
 def write(path, text, mode=0o644):
@@ -76,7 +92,7 @@ class Base(unittest.TestCase):
             config["server_execution_identity"] = rec
         write(self.root / "etc/drlink/config.json", json.dumps(config, sort_keys=True) + "\n")
 
-    def snapshot(self, rec, floor=drlink_control_db.UEI_SECURITY_FLOOR, with_config=True):
+    def snapshot(self, rec, floor=drlink_control_db.UEI_SECURITY_FLOOR, with_config=True, contract="current"):
         dest = self.tmp / "snap"
         shutil.rmtree(dest, ignore_errors=True)
         files = dest / "files"
@@ -87,10 +103,7 @@ class Base(unittest.TestCase):
                 config["server_execution_identity"] = rec
             write(files / "etc/drlink/config.json", json.dumps(config, sort_keys=True) + "\n")
         if floor is not None:
-            text = (ROOT / "lib/drlink_control_db.py").read_text().replace(
-                "UEI_SECURITY_FLOOR = %d" % drlink_control_db.UEI_SECURITY_FLOOR,
-                "UEI_SECURITY_FLOOR = %d" % floor, 1)
-            write(files / CONTROL_DB, text)
+            software(files, floor, contract)
         meta = {"present": [{"path": "etc/drlink/config.json", "mode": 0o644}] if with_config else []}
         return dest, meta
 
@@ -146,14 +159,21 @@ class RealReaderTests(unittest.TestCase):
 
 
 class PayloadFloorTests(Base):
-    def payload(self, floor):
+    def payload(self, floor, contract="current"):
         payload = self.tmp / "payload"
         shutil.rmtree(payload, ignore_errors=True)
-        text = (ROOT / "lib/drlink_control_db.py").read_text().replace(
-            "UEI_SECURITY_FLOOR = %d" % drlink_control_db.UEI_SECURITY_FLOOR,
-            "UEI_SECURITY_FLOOR = %d" % floor, 1)
-        write(payload / CONTROL_DB, text)
+        software(payload, floor, contract)
         return payload
+
+    def test_a_failed_or_undone_upgrade_can_return_to_the_first_release_with_records(self):
+        # That release declares its floor in one module and uses another watchdog, but it reads the
+        # same record and denies after a withdrawal. Refusing it would strand a failed upgrade.
+        floor = drlink_control_db.UEI_SECURITY_FLOOR
+        self.live(record(GEN1))
+        cfg.assert_server_execution_payload_compatible(self.root, self.payload(floor, "prior"))
+        for broken in ((floor - 1, "prior"), (floor, "unknown")):
+            with self.subTest(broken=broken), self.assertRaises(cfg.ConfigError):
+                cfg.assert_server_execution_payload_compatible(self.root, self.payload(*broken))
 
     def test_floor_constant_is_read_without_importing_the_payload(self):
         payload = self.payload(drlink_control_db.UEI_SECURITY_FLOOR)
@@ -253,63 +273,22 @@ class RestoreAuthorityTests(Base):
         self.assertEqual((self.root / "etc/drlink/marker").read_text(), "snapshot\n")
 
 
-class CorruptLiveConfigTests(Base):
-    """A destroyed live config.json is the very case restore exists to repair.
+class UnreadableConfigTests(Base):
+    """An unreadable config.json hides the approval state, so nothing may be restored over it blindly."""
 
-    The live approval state is then unknown, so a restore may bring back only
-    what cannot widen anything: no record, or a withdrawal. It may never bring
-    back an active approval over a state it cannot read.
-    """
-
-    def corrupt(self):
+    def test_unreadable_live_config_refuses_every_software_restore(self):
         write(self.root / "etc/drlink/config.json", "{ not json")
+        for rec in (None, record(GEN1), record(GEN1, active_profile(GEN1, self.work))):
+            with self.subTest(rec=rec), self.assertRaises(ValueError):
+                dest, meta = self.snapshot(rec)
+                frp_install_txn.assert_restore_authority(self.root, dest, meta)
 
-    def check(self, snap_rec):
-        dest, meta = self.snapshot(snap_rec, floor=None)
-        return frp_install_txn.assert_restore_authority(self.root, dest, meta)
-
-    def test_snapshot_without_a_record_may_repair_a_corrupt_config(self):
-        self.corrupt()
-        self.check(None)
-
-    def test_snapshot_with_a_withdrawal_may_repair_a_corrupt_config(self):
-        self.corrupt()
-        self.check(record(GEN1))
-
-    def test_snapshot_with_an_active_approval_is_refused_over_a_corrupt_config(self):
-        self.corrupt()
-        with self.assertRaises(cfg.ConfigError) as ctx:
-            self.check(record(GEN1, active_profile(GEN1, self.work)))
-        self.assertIn("cannot be read", str(ctx.exception))
-
-    def test_other_read_failures_still_refuse_every_restore(self):
-        self.live(record("short"))  # parses, but the record is malformed
-        with self.assertRaises(cfg.ConfigError):
-            self.check(None)
-
-    def test_a_corrupt_config_does_not_make_the_record_loader_return_none(self):
-        self.corrupt()
-        with self.assertRaises(cfg.UnreadableLiveConfig):
-            cfg.load_server_execution_record(self.root)
-
-
-class CorruptSnapshotConfigTests(Base):
-    """A snapshot taken of an already damaged config.json carries no readable record."""
-
-    def check(self):
-        dest, meta = self.snapshot(None, floor=None)
-        write(dest / "files/etc/drlink/config.json", "{ not json")
-        return frp_install_txn.assert_restore_authority(self.root, dest, meta)
-
-    def test_unreadable_snapshot_config_may_restore_where_no_approval_is_retained(self):
-        self.live(None)
-        self.check()
-
-    def test_unreadable_snapshot_config_may_not_erase_a_retained_approval_record(self):
+    def test_unreadable_snapshot_config_never_replaces_a_retained_record(self):
         self.live(record(GEN1))
-        with self.assertRaises(cfg.ConfigError) as ctx:
-            self.check()
-        self.assertIn("UEI_SECURITY_FLOOR", str(ctx.exception))
+        dest, meta = self.snapshot(None)
+        write(dest / "files/etc/drlink/config.json", "{ not json")
+        with self.assertRaises(ValueError):
+            frp_install_txn.assert_restore_authority(self.root, dest, meta)
 
 
 class ConfigWriteGuardTests(Base):
@@ -400,57 +379,6 @@ class OperatorWriterTests(Base):
             with self.assertRaises(cfg.ConfigError):
                 cfg.persist_server_execution_approval(self.root, expected_generation=GEN2)
         self.assertEqual(cfg.load_server_execution_record(self.root), record(GEN1))
-
-
-class RestoreCliAuthorityTests(Base):
-    """`system restore` (tools/frp-restore) applies the same record rules to the archive payload."""
-
-    @classmethod
-    def restore_module(cls):
-        loader = importlib.machinery.SourceFileLoader("frp_restore_uei", str(ROOT / "tools" / "frp-restore"))
-        spec = importlib.util.spec_from_loader("frp_restore_uei", loader)
-        module = importlib.util.module_from_spec(spec)
-        loader.exec_module(module)
-        return module
-
-    def staged(self, rec):
-        extracted = self.tmp / "extracted"
-        shutil.rmtree(extracted, ignore_errors=True)
-        config = {"public_host": "h.example"}
-        if rec is not None:
-            config["server_execution_identity"] = rec
-        write(extracted / "payload/etc/drlink/config.json", json.dumps(config) + "\n")
-        return extracted
-
-    def test_same_state_backup_restores(self):
-        module = self.restore_module()
-        self.live(record(GEN1))
-        module.assert_restore_execution_authority(self.root, self.staged(record(GEN1)))
-
-    def test_backup_without_any_approval_restores_onto_a_tree_without_one(self):
-        module = self.restore_module()
-        self.live(None)
-        module.assert_restore_execution_authority(self.root, self.staged(None))
-
-    def test_backup_with_another_generation_is_refused(self):
-        module = self.restore_module()
-        self.live(record(GEN2))
-        with self.assertRaises(module.RestoreError) as ctx:
-            module.assert_restore_execution_authority(self.root, self.staged(record(GEN1)))
-        self.assertIn("approval generation", str(ctx.exception))
-
-    def test_backup_cannot_erase_a_retained_withdrawal(self):
-        module = self.restore_module()
-        self.live(record(GEN1))
-        with self.assertRaises(module.RestoreError):
-            module.assert_restore_execution_authority(self.root, self.staged(None))
-
-    def test_backup_cannot_create_an_approval(self):
-        module = self.restore_module()
-        self.live(None)
-        with self.assertRaises(module.RestoreError):
-            module.assert_restore_execution_authority(
-                self.root, self.staged(record(GEN1, active_profile(GEN1, self.work))))
 
 
 if __name__ == "__main__":

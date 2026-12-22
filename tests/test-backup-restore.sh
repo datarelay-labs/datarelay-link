@@ -185,6 +185,16 @@ seed_state "$TREE" mutated
 printf '%s\n' '{"schema_version":1,"vhosts":[{"hostname":"changed.example.test","certificate":"/etc/cert.pem","private_key":"/etc/key.pem","backend_port":18544}]}' >"$TREE/etc/drlink/frontend-external-vhosts.json"
 printf 'stale\n' >"$TREE/etc/drlink/frontend.conf"
 RESTORE_STDOUT="$WORKDIR/restore.stdout"
+LOCAL_INTENT="$TREE/etc/drlink/frontend-external-vhosts.json"
+LOCAL_BEFORE="$(sha256sum "$LOCAL_INTENT" "$TREE/etc/drlink/frontend.conf" "$TREE/etc/drlink/config.json")"
+if python3 "$ROOT/tools/frp-restore" "$BACKUP" >"$RESTORE_STDOUT" 2>"$WORKDIR/restore-conflict.stderr"; then
+  fail "restore silently removed a local external service"
+fi
+grep -q 'restore would discard or change local external ingress' "$WORKDIR/restore-conflict.stderr" || fail "local ingress conflict diagnostic"
+[[ "$(sha256sum "$LOCAL_INTENT" "$TREE/etc/drlink/frontend.conf" "$TREE/etc/drlink/config.json")" == "$LOCAL_BEFORE" ]] || fail "local ingress conflict mutated state"
+pass "RESTORE_EXTERNAL_INTENT_LOSS_REJECTED_WITHOUT_MUTATION"
+# Explicitly retire the synthetic local service before testing exact recovery.
+printf '%s\n' '{"schema_version":1,"vhosts":[]}' >"$LOCAL_INTENT"
 python3 "$ROOT/tools/frp-restore" "$BACKUP" >"$RESTORE_STDOUT" \
   || fail "exact restore"
 grep -q '"marker":"original"' "$TREE/etc/drlink/config.json" || fail "config restore"

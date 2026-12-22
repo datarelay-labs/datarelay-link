@@ -7,6 +7,10 @@ Current project version **2.4.0** / FRP **0.71.0**
 
 Published tags are immutable.
 
+## Planned NRA integrated qualification boundary (2026-12-13)
+
+For the [integrated Native Runtime Architecture roadmap](DATA_RELAY_ROADMAP.md), use focused deterministic and affected security/contract tests while implementing NRA-0–5; after all admitted changes and consolidated audit/fix are integrated, freeze one exact candidate and run NRA-6 as one coordinated campaign. Include full affected functional regression, shared MCP/Egress load, existing 3600s soak plus planned 24h stability, native real-host lifecycle, authorization/negative tests, packaging, upgrade/rollback and public acceptance as applicable. This is not release authorization or a waiver: required scenario/role coverage, exact-source CI, two full real E2E PASS runs on the same HEAD, and requalification after relevant changes remain intact.
+
 ### User E2E execution matrix
 
 The canonical role-based real-user execution matrix is:
@@ -20,6 +24,8 @@ Appendix A of the same file retains the v2.4 operator manual runbook. It does no
 **Test environment:** Validate exclusively on authorized native Server/Agent OS hosts and actual VMs. Product deployment is native Linux/systemd Server and supported native Agent platforms. Isolated local processes and temporary ports are supporting smoke evidence only, never a substitute for mandatory installed-host acceptance.
 
 A targeted subset is valid only when the requested scope is explicitly narrowed. Final release qualification still requires the exact-HEAD double Full Real E2E passes defined later in this document.
+
+**2026-12-14 expanded inventory:** NRA-1A/2A/2B/4A/3A must be implemented and wired, conditional NRA-5A/4B disposition recorded and canonical assets/package refreshed before final integrated qualification. First-batch `c1414072` results remain exact-candidate evidence only. Targeted compile/contract/security tests during the additional source batch; consolidated tests, tuning, native OS lifecycle, mixed load/soak and actual user/client acceptance after freeze. No existing scenario, release gate, real-host requirement or independently requested E2E lane is changed. The [roadmap](DATA_RELAY_ROADMAP.md) is the single scope inventory.
 
 ## 1. Gate philosophy
 
@@ -902,3 +908,7 @@ ROCKY_9_SELINUX_ENFORCING=NOT_TESTED
 After IE/AP implementation, exercise real Zero-Touch and manual enrollment on existing supported Linux (apt/dnf/yum, AMD64/ARM64 as supported), Windows and macOS, each supported Direct/single-443 combination with no proxy, customer CONNECT proxy and Basic-authenticated proxy. A missing supported dependency must install through existing Egress while host network blocks direct external repositories. Prove actual endpoint/port and no direct fallback with packet/connection evidence; verify normal Agent management and real SSH/HTTP/HTTPS, restart, update, proxy change/removal and preserved identity/public ports. Concurrent unrelated Host behind the same NAT/proxy and ordinary apps must remain unaffected; invalid, expired, completed/revoked grant and unapproved FQDN/port must DENY, no open proxy, no credential leakage or OS-wide proxy/repo changes. Preserve native package verification. Record unsupported prerequisites and proxy restrictions explicitly. No simulated or unrun PASS.
 
 Integrate the affected criteria into the exact-source candidate gate; keep existing full real E2E requirements and historical evidence unchanged. Pending implementation and actual qualification.
+
+## UEI qualification additions (target)
+
+One integrated exact-HEAD campaign after implementation freeze: actual native OS/VM default and alternate account, HOME/Git environment and created-file owner; all command/file/process/job paths; revoked/stale/recreated account and wrong identity/attempt; disconnected expiry, detached-descendant termination and restart; mixed-version old backup and downgrade fail closed without disrupting network access; CLI/Wizard/Bundle and MCP discovery/schema parity. Record latency/resource impact and real supported-client behavior. Existing release acceptance criteria and same-HEAD Full Real/Full User E2E gates remain unchanged. Distinguish fixtures, installed native proof and NOT_RUN.

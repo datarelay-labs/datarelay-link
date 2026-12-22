@@ -27,16 +27,16 @@ def main() -> int:
     mcp_tls, ControlPlane = _load()
     root = os.environ.get("DRLINK_TEST_ROOT") or None
     plane = ControlPlane(root)
-    result = mcp_tls.renew_if_due(plane, root, reload=True)
-    if result.get("renewed"):
-        sys.stdout.write("MCP TLS renewal: renewed\n")
-        return 0
-    reason = result.get("reason") or "skipped"
-    sys.stdout.write("MCP TLS renewal: %s\n" % reason)
-    if reason == "failed":
-        # Non-zero so journal records failure, but certificate remains valid.
-        return 1
-    return 0
+    try:
+        result = mcp_tls.renew_if_due(plane, root, reload=True)
+        reason = "renewed" if result.get("renewed") else result.get("reason") or "skipped"
+        sys.stdout.write("MCP TLS renewal: %s\n" % reason)
+        web=mcp_tls.renew_remote_service_acme_if_due(plane,reload=True)
+        sys.stdout.write("Remote Service ACME renewal: renewed=%d pending=%d failed=%d deferred=%d\n" %
+                         (web["renewed"],web["pending"],web["failed"],web["deferred"]))
+        return 1 if reason=="failed" or web["failed"] else 0
+    finally:
+        plane.close()
 
 
 if __name__ == "__main__":

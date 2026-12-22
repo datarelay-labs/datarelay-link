@@ -1,0 +1,325 @@
+//! Filesystem operations on a caller-authorized absolute path, under the
+//! CURRENT OS account. No policy matching, account change, or shell.
+use std::{
+    ffi::CString,
+    fs::File,
+    io::{self, Read, Write},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+};
+
+pub const MAX_BYTES: usize = 1024 * 1024;
+pub const MAX_PATH: usize = 4096;
+pub const READ: u8 = 1;
+pub const WRITE: u8 = 2;
+pub const DELETE: u8 = 3;
+pub const DENIED: i32 = -1;
+pub const MISSING: i32 = -2;
+pub const TOO_LARGE: i32 = -3;
+pub const UNSAFE: i32 = -4;
+pub const CHANGED: i32 = -5;
+pub const HARD_LINK: i32 = -6;
+pub const UNSAFE_OVERWRITE: i32 = -7;
+
+type Result<T> = std::result::Result<T, i32>;
+
+#[cfg(target_os = "linux")]
+const SEARCH: libc::c_int = libc::O_PATH;
+#[cfg(target_os = "macos")]
+const SEARCH: libc::c_int = libc::O_SEARCH;
+
+fn err() -> i32 {
+    if io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+        MISSING
+    } else {
+        DENIED
+    }
+}
+fn name(raw: &[u8]) -> Result<CString> {
+    CString::new(raw).map_err(|_| DENIED)
+}
+fn open_at(
+    parent: RawFd,
+    leaf: &CString,
+    flags: libc::c_int,
+    mode: libc::mode_t,
+) -> Result<OwnedFd> {
+    let fd = unsafe {
+        libc::openat(
+            parent,
+            leaf.as_ptr(),
+            flags | libc::O_CLOEXEC,
+            mode as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        Err(err())
+    } else {
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+}
+fn info(fd: RawFd) -> Result<libc::stat> {
+    let mut st = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } < 0 {
+        Err(err())
+    } else {
+        Ok(st)
+    }
+}
+fn entry(parent: RawFd, leaf: &CString) -> Result<libc::stat> {
+    let mut st = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatat(parent, leaf.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } < 0 {
+        Err(err())
+    } else {
+        Ok(st)
+    }
+}
+fn regular(st: &libc::stat) -> bool {
+    st.st_mode & libc::S_IFMT == libc::S_IFREG
+}
+fn same(a: &libc::stat, b: &libc::stat) -> bool {
+    a.st_dev == b.st_dev && a.st_ino == b.st_ino
+}
+fn components(path: &[u8]) -> Result<Vec<CString>> {
+    if path.first() != Some(&b'/') || path.len() > MAX_PATH || path.last() == Some(&b'/') {
+        return Err(DENIED);
+    }
+    let mut parts = Vec::new();
+    for p in path[1..].split(|b| *b == b'/') {
+        if p.is_empty() || p == b"." || p == b".." {
+            return Err(DENIED);
+        }
+        parts.push(name(p)?);
+    }
+    if parts.is_empty() {
+        return Err(DENIED);
+    }
+    Ok(parts)
+}
+
+// Walk each actual directory without following aliases. A write may create
+// previously missing directories, as the existing authorized operation does.
+fn parent(parts: &[CString], create: bool) -> Result<OwnedFd> {
+    let flags = SEARCH | libc::O_DIRECTORY | libc::O_NOFOLLOW;
+    let mut fd = open_at(libc::AT_FDCWD, &name(b"/")?, flags, 0)?;
+    for part in &parts[..parts.len() - 1] {
+        let next = match open_at(fd.as_raw_fd(), part, flags, 0) {
+            Err(MISSING) if create => {
+                if unsafe { libc::mkdirat(fd.as_raw_fd(), part.as_ptr(), 0o777) } < 0
+                    && io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST)
+                {
+                    return Err(DENIED);
+                }
+                open_at(fd.as_raw_fd(), part, flags, 0)?
+            }
+            other => other?,
+        };
+        fd = next;
+    }
+    if create {
+        // Match the existing write's readable verified parent requirement.
+        fd = open_at(
+            fd.as_raw_fd(),
+            &name(b".")?,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+            0,
+        )?;
+    }
+    Ok(fd)
+}
+fn still_parent(parts: &[CString], fd: RawFd) -> Result<()> {
+    let current = parent(parts, false).map_err(|_| CHANGED)?;
+    if !same(&info(current.as_raw_fd())?, &info(fd)?) {
+        return Err(CHANGED);
+    }
+    Ok(())
+}
+fn check_entry(
+    fd: RawFd,
+    leaf: &CString,
+    previous: Option<&libc::stat>,
+    single: bool,
+) -> Result<()> {
+    match (previous, entry(fd, leaf)) {
+        (None, Err(MISSING)) => Ok(()),
+        (Some(old), Ok(now))
+            if same(old, &now) && regular(&now) && (!single || now.st_nlink == 1) =>
+        {
+            Ok(())
+        }
+        _ => Err(CHANGED),
+    }
+}
+struct Temp<'a> {
+    parent: RawFd,
+    leaf: &'a CString,
+    owned: bool,
+    identity: Option<libc::stat>,
+}
+impl Drop for Temp<'_> {
+    fn drop(&mut self) {
+        if self.owned {
+            // Do not remove a replacement name installed by another actor.
+            if let (Some(own), Ok(now)) = (&self.identity, entry(self.parent, self.leaf)) {
+                if same(own, &now) {
+                    unsafe {
+                        libc::unlinkat(self.parent, self.leaf.as_ptr(), 0);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub struct Output {
+    pub data: Vec<u8>,
+    pub truncated: bool,
+}
+pub fn operate(op: u8, path: &[u8], input: &[u8]) -> Result<Output> {
+    if !matches!(op, READ | WRITE | DELETE)
+        || input.len() > MAX_BYTES
+        || (op != WRITE && !input.is_empty())
+    {
+        return Err(DENIED);
+    }
+    let parts = components(path)?;
+    let dir = parent(&parts, op == WRITE)?;
+    let fd = dir.as_raw_fd();
+    let leaf = parts.last().ok_or(DENIED)?;
+    let mut output = Output {
+        data: Vec::new(),
+        truncated: false,
+    };
+    match op {
+        READ => {
+            let before = entry(fd, leaf)?;
+            if !regular(&before) {
+                return Err(UNSAFE);
+            }
+            if before.st_nlink != 1 {
+                return Err(HARD_LINK);
+            }
+            let opened = open_at(
+                fd,
+                leaf,
+                libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW,
+                0,
+            )?;
+            let st = info(opened.as_raw_fd())?;
+            if !regular(&st) {
+                return Err(UNSAFE);
+            }
+            if st.st_nlink != 1 {
+                return Err(HARD_LINK);
+            }
+            if !same(&before, &st) {
+                return Err(CHANGED);
+            }
+            if st.st_size < 0 || st.st_size as u64 > MAX_BYTES as u64 {
+                return Err(TOO_LARGE);
+            }
+            still_parent(&parts, fd)?;
+            File::from(opened)
+                .take((MAX_BYTES + 1) as u64)
+                .read_to_end(&mut output.data)
+                .map_err(|_| DENIED)?;
+            output.truncated = output.data.len() > MAX_BYTES;
+            output.data.truncate(MAX_BYTES);
+        }
+        WRITE => {
+            let previous = match entry(fd, leaf) {
+                Ok(st) if regular(&st) && st.st_nlink == 1 => Some(st),
+                Ok(_) => return Err(UNSAFE_OVERWRITE),
+                Err(MISSING) => None,
+                Err(code) => return Err(code),
+            };
+            still_parent(&parts, fd)?;
+            let tmp = name(&[b".drlink-ai-".as_slice(), leaf.as_bytes(), b".tmp"].concat())?;
+            let new = open_at(
+                fd,
+                &tmp,
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW,
+                0o600,
+            )?;
+            let mut cleanup = Temp {
+                parent: fd,
+                leaf: &tmp,
+                owned: true,
+                identity: None,
+            };
+            let mut file = File::from(new);
+            let written = info(file.as_raw_fd())?;
+            cleanup.identity = Some(written);
+            file.write_all(input).map_err(|_| DENIED)?;
+            file.sync_all().map_err(|_| DENIED)?;
+            still_parent(&parts, fd)?;
+            check_entry(fd, leaf, previous.as_ref(), true)?;
+            check_entry(fd, &tmp, Some(&written), true)?;
+            if unsafe { libc::renameat(fd, tmp.as_ptr(), fd, leaf.as_ptr()) } < 0 {
+                return Err(DENIED);
+            }
+            cleanup.owned = false;
+        }
+        DELETE => {
+            let previous = entry(fd, leaf)?;
+            // The original delete permits removing a regular hard-link
+            // name, unlike read/overwrite. No bytes are exposed by unlink.
+            if !regular(&previous) {
+                return Err(UNSAFE);
+            }
+            still_parent(&parts, fd)?;
+            check_entry(fd, leaf, Some(&previous), false)?;
+            if unsafe { libc::unlinkat(fd, leaf.as_ptr(), 0) } < 0 {
+                return Err(err());
+            }
+        }
+        _ => return Err(DENIED),
+    }
+    Ok(output)
+}
+
+// Same wire-independent implementation for the Agent's already-authorized
+// current account. No child privilege transitions occur inside this ABI.
+#[allow(dead_code)]
+#[no_mangle]
+pub unsafe extern "C" fn drlink_file_op_v1(
+    op: u8,
+    path: *const u8,
+    path_len: usize,
+    input: *const u8,
+    input_len: usize,
+    out: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+    truncated: *mut u8,
+) -> i32 {
+    if path.is_null()
+        || path_len == 0
+        || path_len > MAX_PATH
+        || input_len > MAX_BYTES
+        || (input_len != 0 && input.is_null())
+        || out_len.is_null()
+        || truncated.is_null()
+        || (op == READ && (out.is_null() || out_cap < MAX_BYTES))
+    {
+        return DENIED;
+    }
+    let input = if input_len == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(input, input_len)
+    };
+    match operate(op, std::slice::from_raw_parts(path, path_len), input) {
+        Ok(result) => {
+            if result.data.len() > out_cap {
+                return DENIED;
+            }
+            if !result.data.is_empty() {
+                std::ptr::copy_nonoverlapping(result.data.as_ptr(), out, result.data.len());
+            }
+            *out_len = result.data.len();
+            *truncated = u8::from(result.truncated);
+            0
+        }
+        Err(code) => code,
+    }
+}

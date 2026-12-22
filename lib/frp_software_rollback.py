@@ -74,18 +74,8 @@ def _release(version_file: Path) -> dict:
 
 
 def _approval(root: Path):
-    """Live execution approval identity: generation + withdrawn flag, or None.
-
-    None means this server has no approval record: there is then nothing to
-    compare. A record that exists is always consulted, and an unreadable one
-    refuses rather than reading as "none". install_txn.assert_restore_authority
-    then checks the snapshot against the same record.
-    """
-    import frp_server_config as _cfg
-    ConfigError = _cfg.ConfigError
-    load_server_execution_record = getattr(_cfg, "load_server_execution_record", None)
-    if load_server_execution_record is None:
-        return None
+    """Live execution approval identity: generation + withdrawn flag, or None."""
+    from frp_server_config import ConfigError, load_server_execution_record
     try:
         record = load_server_execution_record(root)
     except (ConfigError, OSError, ValueError) as exc:

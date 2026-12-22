@@ -1,5 +1,7 @@
 #Requires -Version 5.1
 # Internal Agent lifecycle heartbeat/synchronization worker.
+param([string]$PrivateRelayWorkspace,[string]$PrivateRelayEpoch,[string]$PrivateRelayPlanDigest,
+      [switch]$PrivateRelayRetireOnly,[switch]$PrivateRelayReviewOnly)
 $ErrorActionPreference = 'Stop'
 $toolDir = $PSScriptRoot
 $libDir = Join-Path (Split-Path -Parent $toolDir) 'lib'
@@ -14,6 +16,22 @@ foreach ($mod in @(
 }
 
 
+# Explicit isolated qualification mode only; default installed invocation is unchanged.
+if ($PrivateRelayWorkspace) {
+    try {
+        $receipt=Invoke-FrpPrivateRelayWorker -Workspace $PrivateRelayWorkspace -ServerEpoch $PrivateRelayEpoch `
+            -PlanDigest $PrivateRelayPlanDigest -RetireOnly:$PrivateRelayRetireOnly -ReviewOnly:$PrivateRelayReviewOnly
+        $receipt | ConvertTo-Json -Compress
+        exit 0
+    } catch {
+        Write-Error 'Private Relay retirement or review required.' -ErrorAction Continue
+        exit 1
+    }
+}
+if ($PrivateRelayEpoch -or $PrivateRelayPlanDigest -or $PrivateRelayRetireOnly -or $PrivateRelayReviewOnly) {
+    throw 'ERROR: explicit isolated Relay workspace required'
+}
+
 # Independent retry clocks: a failed Remote Service reconciliation must not
 # starve authenticated claims, and an AI failure must not starve lifecycle.
 $idle = 30
@@ -25,10 +43,28 @@ $nextAi = [DateTimeOffset]::MinValue
 $nextReceipt = [DateTimeOffset]::MinValue
 $lastLifecycle = 'NOT_TESTED'
 $lastAi = 'NOT_TESTED'
+# Agent process supervision: independent clock so a slow management sync cannot
+# delay restarting an unexpectedly stopped frpc. Failed restarts back off to 120s.
+$superviseInterval = 15
+$superviseBackoff = $superviseInterval
+$nextSupervise = [DateTimeOffset]::MinValue
 while ($true) {
     $now = [DateTimeOffset]::UtcNow
     $lifecycleDue = $now -ge $nextLifecycle
     $aiDue = $now -ge $nextAi
+    if ($now -ge $nextSupervise) {
+        $sup = Invoke-FrpAgentSupervisionStep
+        $now = [DateTimeOffset]::UtcNow
+        if ($sup -in @('SUPERVISION_RESTARTED','SUPERVISION_RESTART_FAILED')) {
+            $nextSupervise = $now.AddSeconds($superviseBackoff)
+            $superviseBackoff = [Math]::Min(120, $superviseBackoff * 2)
+        } else {
+            $superviseBackoff = $superviseInterval
+            $nextSupervise = $now.AddSeconds($superviseInterval)
+        }
+        $lifecycleDue = $now -ge $nextLifecycle
+        $aiDue = $now -ge $nextAi
+    }
     if (-not $lifecycleDue -and -not $aiDue) {
         Start-Sleep -Milliseconds 250
         continue

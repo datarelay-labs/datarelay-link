@@ -783,6 +783,16 @@ def case_disabled_fixed_reservation_uses_its_own_pool():
         before = env.load_state()
         try:
             allocator.reserve_remote_service_endpoint(
+                'machine-a', 'exact-restore-conflict', 'fixed-tcp', local_port=1521,
+                preserve_port=port, require_exact_port=True,
+            )
+            fail('exact restoration substituted another port')
+        except MOD.RegistrySchemaError:
+            pass
+        if env.load_state() != before:
+            fail('failed exact restoration changed registry')
+        try:
+            allocator.reserve_remote_service_endpoint(
                 'machine-a', 'normal-overflow', 'normal', enabled=False,
             )
             fail('normal pool overflow accepted')

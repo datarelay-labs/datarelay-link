@@ -26,6 +26,7 @@ SNAPSHOT_RELS = tuple(snapshot_rels())
 UNIT_NAMES = (
     'drlink-server.service',
     'drlink-allocator.service',
+    'drlink-native-relay-prepare.service',
     'drlink-access.service',
     'drlink-egress.service',
     'drlink-tcp-egress.service',
@@ -281,38 +282,46 @@ def snapshot(root, dest, extra=None):
 
 
 def assert_restore_authority(root, dest, meta):
-    """Fail-closed restore-authority check shared by restore() and the rollback pre-check.
+    """Fail-closed execution-floor and approval-generation checks for a restore.
 
-    The read-only rollback pre-check calls the same function as restore(), so it
-    can never accept a snapshot that restore() would refuse.
-
-    Once this server retains an execution approval record (active or withdrawn)
-    a snapshot may not
-      * carry software below the UEI security floor,
-      * erase or replace the record, or bring back a different approval
-        generation, or
-      * turn a withdrawal back into an approval.
-    A snapshot taken at the live approval state restores normally. An unreadable
-    or malformed record on either side refuses.
+    Shared by the ordinary restore and the read-only rollback pre-check so the
+    pre-check can never accept a snapshot that the restore would refuse.
     """
-    import frp_server_config as _cfg
     root = Path(root)
-    files_dir = Path(dest) / 'files'
-    _cfg.assert_server_execution_payload_compatible(root, files_dir)
-    if any(str(item.get('path') or '') == 'etc/drlink/config.json' for item in meta.get('present') or []):
-        try:
-            snapshot_config = json.loads((files_dir / 'etc/drlink/config.json').read_text(encoding='utf-8'))
-        except OSError as exc:
-            raise _cfg.ConfigError('snapshot config.json is unreadable: restore authority cannot be verified') from exc
-        except ValueError:
-            # A snapshot of an already damaged config carries no readable approval
-            # record. It cannot bring an approval back; it may still not erase a
-            # retained record, which assert_restore_record_compatible refuses.
-            snapshot_config = {}
-        if not isinstance(snapshot_config, dict):
-            snapshot_config = {}
-        _cfg.assert_restore_record_compatible(root, snapshot_config)
-    return None
+    dest = Path(dest)
+    files_dir = dest / 'files'
+    from frp_server_config import (assert_server_execution_payload_compatible,
+        load_server_execution_record,server_execution_migration_required,ConfigError,
+        snapshot_owns_execution_migration)
+    # Only the exact approval this snapshot's own upgrade migrated from the
+    # prior operator profile may be undone with it; any other generation
+    # (reapproval, withdrawal, foreign) keeps the floor.
+    owned=snapshot_owns_execution_migration(root,dest)
+    if not owned:
+        assert_server_execution_payload_compatible(root,files_dir)
+    # Software rollback is not execution-approval rollback. An ordinary
+    # transaction's snapshot is taken under the existing lifecycle lock;
+    # a different generation means it is not a valid authority snapshot.
+    config_rel="etc/drlink/config.json"
+    config_items=[item for item in meta.get("present") or [] if item.get("path")==config_rel]
+    snapshot_config=files_dir/config_rel
+    live_marker=server_execution_migration_required(root)
+    if live_marker or (config_items and snapshot_config.is_file()):
+        archived=None
+        if config_items and snapshot_config.is_file():
+            if snapshot_config.is_symlink():
+                raise ConfigError("Unsafe software rollback config")
+            archived=json.loads(snapshot_config.read_text(encoding="utf-8"))
+        if owned and (len(config_items)!=1 or not isinstance(archived,dict)
+                or "server_execution_identity" in archived or config_rel in (meta.get("absent") or [])):
+            raise ConfigError("UEI_SECURITY_FLOOR: migrated approval snapshot is not a pre-migration configuration")
+        if not owned and (live_marker or (isinstance(archived,dict) and "server_execution_identity" in archived)):
+            live=load_server_execution_record(root) if live_marker else None
+            if (len(config_items)!=1 or not isinstance(archived,dict)
+                    or archived.get("server_execution_identity")!=live
+                    or config_rel in (meta.get("absent") or [])):
+                raise ConfigError("UEI_SECURITY_FLOOR: software rollback cannot replace local execution approval generation")
+    return owned
 
 
 def _restore_owner(tmp, item, target):

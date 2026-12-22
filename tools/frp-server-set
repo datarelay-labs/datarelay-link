@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Set or unset optional server hostname settings.
+"""Set or unset optional server settings.
 
 Supported keys:
   hostname            — published-service access alias (public_hostname)
   bootstrap-hostname  — Zero-Touch public TLS bootstrap hostname
+  publication-domain  — suffix for new web publication intent
+  web-relay-pool      — explicit disjoint private relay port interval
   managed-job-timeout-cap — maximum Async Job deadline in seconds (1..86400)
 
-These update server hostname metadata or the Async Job deadline cap:
+These update Server metadata, the private Relay reservation pool or the Async Job deadline cap:
   - do not restart drlink-server / allocator / frontend
   - do not rotate CA, tokens, or CLIENT IDs
   - do not change remote_port reservations
@@ -16,6 +18,7 @@ These update server hostname metadata or the Async Job deadline cap:
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import sys
 sys.dont_write_bytecode = True
@@ -38,6 +41,9 @@ def _load(name, rel):
         candidates.insert(1, Path(root) / 'usr/local/lib/drlink' / rel)
     for path in candidates:
         if path.is_file():
+            # Sibling modules are part of this selected installed/source tree.
+            if str(path.parent) not in sys.path:
+                sys.path.insert(0,str(path.parent))
             spec = importlib.util.spec_from_file_location(name, str(path))
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
@@ -51,7 +57,11 @@ def usage():
         '  frp-server-set hostname <fqdn>\n'
         '  frp-server-set hostname --unset\n'
         '  frp-server-set bootstrap-hostname <fqdn>\n'
-        '  frp-server-set bootstrap-hostname --unset\n',
+        '  frp-server-set bootstrap-hostname --unset\n'
+        '  frp-server-set publication-domain <fqdn>\n'
+        '  frp-server-set publication-domain --unset\n'
+        '  frp-server-set web-relay-pool <start> <end> [--review]\n'
+        '  frp-server-set web-relay-pool --unset [--review]\n'
         '  frp-server-set managed-job-timeout-cap <1..86400>\n'
         '  frp-server-set managed-job-timeout-cap --unset\n',
         file=sys.stderr,
@@ -64,15 +74,28 @@ def main(argv):
         usage()
     key = argv[0]
     if key not in ('hostname', 'bootstrap-hostname', 'bootstrap_hostname',
-                   'managed-job-timeout-cap'):
+                   'managed-job-timeout-cap', 'publication-domain', 'web-relay-pool'):
         usage()
     normalized = ('bootstrap-hostname' if key.startswith('bootstrap') else
-                  'managed-job-timeout-cap' if key == 'managed-job-timeout-cap' else 'hostname')
+                  key if key in ('managed-job-timeout-cap', 'publication-domain', 'web-relay-pool') else 'hostname')
+    review_only=normalized=='web-relay-pool' and argv[-1]=='--review'
+    if review_only:
+        argv=argv[:-1]
+        if len(argv)<2:
+            usage()
     action = argv[1]
     unset = action in ('--unset', 'unset', '')
     hostname = ''
     timeout_cap = None
-    if not unset:
+    pool_start=pool_end=None
+    if normalized=='web-relay-pool' and not unset:
+        if len(argv)!=3 or not all(value.isascii() and value.isdecimal() for value in argv[1:]):
+            usage()
+        try:
+            pool_start,pool_end=map(int,argv[1:])
+        except ValueError:
+            fail('web-relay-pool requires two decimal port numbers')
+    elif not unset:
         if action.startswith('-'):
             usage()
         if normalized == 'managed-job-timeout-cap':
@@ -109,6 +132,10 @@ def main(argv):
                     cfg['public_host'] = str(cfg['public_ip']).strip()
             elif normalized == 'bootstrap-hostname':
                 previous = SCFG.set_bootstrap_hostname(cfg, '' if unset else hostname)
+            elif normalized == 'publication-domain':
+                previous = SCFG.set_publication_domain(cfg, '' if unset else hostname)
+            elif normalized == 'web-relay-pool':
+                previous = SCFG.set_web_relay_pool(cfg,pool_start,pool_end)
             else:
                 previous = cfg.get('managed_job_timeout_cap_seconds')
                 if unset:
@@ -119,14 +146,26 @@ def main(argv):
                 frontend = _load('frp_frontend', 'frp_frontend.py')
                 proposed = (SCFG.public_hostname(cfg) if normalized == 'hostname'
                             else SCFG.bootstrap_hostname(cfg))
-                frontend.load_external_vhosts(root, reserved_hosts=(proposed,))
-            SCFG.atomic_write_config(cfg_path, cfg)
+                frontend.external_ingress_for_root(root, reserved_hosts=(proposed,))
+            if review_only:
+                SCFG.atomic_write_config(cfg_path,cfg,review_only=True)
+            else:
+                SCFG.atomic_write_config(cfg_path,cfg)
     except LOCKS.LockTimeout:
         fail('timed out waiting for the server lifecycle lock')
     except SCFG.ConfigError as exc:
         fail(str(exc))
     except Exception as exc:
         fail(str(exc))
+
+    if review_only:
+        print(json.dumps({
+            'state':'REVIEWED_ONLY','applied':False,'live_listener_proof':'NOT_TESTED',
+            'current_pool':[previous['web_relay_port_start'],previous['web_relay_port_end']]
+                if previous else None,
+            'proposed_pool':None if unset else [pool_start,pool_end],
+        },sort_keys=True))
+        return 0
 
     try:
         AUDIT = _load('frp_audit', 'frp_audit.py')
@@ -136,6 +175,16 @@ def main(argv):
                 actor='frp-server-set',
                 details={'seconds': timeout_cap if not unset else None, 'previous': previous},
             )
+        elif normalized == 'publication-domain':
+            AUDIT.try_emit(
+                'server.publication_domain_%s' % ('unset' if unset else 'set'),
+                actor='frp-server-set',
+                details={'domain': SCFG.publication_domain(cfg), 'previous': previous},
+            )
+        elif normalized == 'web-relay-pool':
+            AUDIT.try_emit('server.web_relay_pool_%s'%('unset' if unset else 'set'),
+                actor='frp-server-set',
+                details={'start':pool_start,'end':pool_end,'previous':previous})
         else:
             if normalized == 'hostname':
                 event_set = 'server.hostname_set'
@@ -163,6 +212,18 @@ def main(argv):
         print()
         print('FRP control endpoint is unchanged: %s' % control)
         print('No services were restarted.')
+        return 0
+
+    if normalized == 'publication-domain':
+        print('Publication domain %s.' %
+              ('unset' if unset else 'set: ' + SCFG.publication_domain(cfg)))
+        print('Existing endpoints are unchanged. Shared web ingress is not enabled by this setting.')
+        print('No services were restarted. DNS remains operator-managed.')
+        return 0
+
+    if normalized == 'web-relay-pool':
+        print('Private Web Relay pool %s.'%('unset' if unset else '%d-%d'%(pool_start,pool_end)))
+        print('Reservation configuration only. No listeners or services were activated or restarted.')
         return 0
 
     if normalized == 'managed-job-timeout-cap':

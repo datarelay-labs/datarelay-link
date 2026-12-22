@@ -6,6 +6,9 @@
 > **Scope:** single and bulk compact bootstrap commands, interactive guided CLI, TLS trust, token issuance, Server/Agent target projection, generated installers, actual external-user E2E.
 > **Tracking:** [PR #305](https://github.com/datarelay-labs/datarelay-link/pull/305), [Issue #165](https://github.com/datarelay-labs/datarelay-link/issues/165). A Draft PR or machine-only PASS is not installed-product acceptance.
 
+
+> **Native Runtime scope update (2026-12-14):** The [expanded NRA roadmap](DATA_RELAY_ROADMAP.md) does not modify the compact Zero-Touch command or enrollment/installation grant trust contract. Native Management/Agent transport must preserve the current Server-mediated download, Direct/single-443 and proxy paths. Conditional Grant Relay NRA-5A cannot change TLS, grant authority, endpoint or fallback behavior. Existing acceptance remains mandatory.
+
 ## Fixed customer entry design (2026-11-24)
 
 **ZT-P0-CONTRACT-20261026 — fixed eight-character entry target (owner revision 2026-11-25).** The customer starts with one OS-native command, one HTTPS authority (FQDN or IP), and one eight-character root-path file locator. Public and private HTTPS use the same target form. No preinstalled DataRelay software, inline configuration, separate enrollment ID, fingerprint, artifact hash, or installer body in the customer command. All subsequent configuration, downloads, verification, installation, recovery and enrollment belong to the multi-stage Bootstrap; their size and count are unrestricted. Issuing the command authorizes one automatic registration by the first valid signed Agent claim. Treat the short locator as a sensitive, expiring bearer capability; it is not the downstream enrollment code. The exact templates, first-claim policy, initial-transport risk and acceptance status follow below. This is a design target, not installed-product qualification.
@@ -115,3 +118,7 @@ real-environment acceptance requirements.
 ## Disposition / known remaining work
 
 PR #305 is historical tracking for the original remediation; use the current exact Main or designated qualification candidate, not the historical PR, for new acceptance evidence. Source tests and live Server/Agent upgrades and public :6001 end-to-end acceptance remain separate. The connected DRLink MCP exposes Managed Hosts and, only when AI Access separately authorizes it, the Server itself (Server-self target, PR #237). Whether it can mutate Server-only Network Objects or perform Server deployment depends on that authorization and the execution profile in effect; record the actual capability from receipts, not from this document. A service intentionally not listening on LAN :443 must not be marked an HTTPS relay regression. Mark these outcomes `NOT_RUN`, `BLOCKED_TOOLING`, or `FAIL` from actual receipts; never PASS from a code review.
+
+## UEI enrollment compatibility (target)
+
+Zero-Touch remains connectivity enrollment, not an automatic AI execution account grant. Configure the existing default account through reviewed host setup; a missing/default/unsupported execution model fails closed for AI only. Never infer root/SYSTEM from an installer or Agent service account. Preserve the existing enrollment trust, single-command and lifecycle gates.

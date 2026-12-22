@@ -383,7 +383,7 @@
    "class": "C2",
    "expect": "ASSERT: rollback removes the engine file that did not exist before",
    "tests": [
-    "tests/windows/test-update-rollback-absent-engine.ps1"
+    "tests/retro/f14-absent-engine.ps1"
    ]
   },
   {

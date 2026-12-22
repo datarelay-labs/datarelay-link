@@ -18,6 +18,7 @@ for f in \
   "$BASE_DIR/server/migrate_token.py" \
   "$BASE_DIR/server/drlink-server.service" \
   "$BASE_DIR/server/drlink-allocator.service" \
+  "$BASE_DIR/server/drlink-native-relay-prepare.service" \
   "$BASE_DIR/server/drlink-access.service" \
   "$BASE_DIR/server/drlink-egress.service" \
   "$BASE_DIR/server/drlink-tcp-egress.service" \
@@ -1481,7 +1482,7 @@ write_server_config() {
     "$pki" \
     "${FRP_PUBLIC_HOSTNAME:-}" \
     "${FRP_BOOTSTRAP_HOSTNAME:-}" \
-    "${FRP_PUBLIC_URL_HOST:-${FRP_ENROLLMENT_PUBLIC_HOST:-}}" <<'PY'
+    "${FRP_PUBLIC_URL_HOST:-${FRP_ENROLLMENT_PUBLIC_HOST:-}}" "$BASE_DIR/lib" <<'PY' || return 1
 import json, os, sys, tempfile
 from pathlib import Path
 path = Path(sys.argv[1])
@@ -1490,14 +1491,11 @@ host = sys.argv[2]
 hostname = (sys.argv[13] if len(sys.argv) > 13 else '').strip()
 bootstrap_hostname = (sys.argv[14] if len(sys.argv) > 14 else '').strip()
 public_url_host = (sys.argv[15] if len(sys.argv) > 15 else '').strip()
-existing = {}
-if path.is_file():
-    try:
-        raw = json.loads(path.read_text(encoding='utf-8'))
-        if isinstance(raw, dict):
-            existing = raw
-    except (OSError, json.JSONDecodeError):
-        existing = {}
+sys.path.insert(0, sys.argv[16])
+from frp_server_config import load_config, preserve_reinstall_web_config, atomic_write_config
+existing = load_config(path) if path.is_file() else {}
+if path.is_symlink():
+    raise ValueError("Server configuration ownership unavailable")
 
 def _preserved(key, env_name, default):
     env_val = os.environ.get(env_name)
@@ -1561,6 +1559,16 @@ if bootstrap_hostname:
     cfg['bootstrap_hostname'] = bootstrap_hostname.lower()
 if public_url_host:
     cfg['public_url_host'] = public_url_host
+cfg = preserve_reinstall_web_config(existing,cfg)
+if path == Path('/etc/drlink/config.json'):
+    from frp_control_locks import acquire_lifecycle_lock
+    from frp_frontend import assert_web_relay_quiescent
+    with acquire_lifecycle_lock(Path('/')):
+        if path.is_file() and load_config(path)!=existing:
+            raise ValueError("Server configuration changed during reinstall review")
+        assert_web_relay_quiescent('/')
+        atomic_write_config(path,cfg)
+    raise SystemExit(0)
 payload = json.dumps(cfg, indent=2, sort_keys=True) + '\n'
 path.parent.mkdir(parents=True, exist_ok=True)
 fd, tmp = tempfile.mkstemp(prefix=path.name + '.', suffix='.tmp', dir=str(path.parent))
@@ -1596,10 +1604,9 @@ if hasattr(mod, "_reapply_config_egress_permissions"):
 PY
 }
 
-write_frps_toml() {
-  local dest="$1"
+frps_toml_content() {
   if frp_mode_is_single443; then
-    frp_atomic_write "$dest" 0600 <<EOF2
+    cat <<EOF2
 bindAddr = "${FRP_CONTROL_BIND_ADDR:-127.0.0.1}"
 bindPort = ${FRP_CONTROL_LISTEN_PORT}
 proxyBindAddr = "0.0.0.0"
@@ -1619,10 +1626,10 @@ allowPorts = [
 name = "frp-access"
 addr = "127.0.0.1:6101"
 path = "/access-auth"
-ops = ["NewUserConn"]
+ops = ["NewProxy", "CloseProxy", "NewUserConn"]
 EOF2
   else
-    frp_atomic_write "$dest" 0600 <<EOF2
+    cat <<EOF2
 bindPort = ${FRP_CONTROL_LISTEN_PORT}
 
 auth.method = "token"
@@ -1643,6 +1650,25 @@ path = "/access-auth"
 ops = ["NewUserConn"]
 EOF2
   fi
+}
+
+# The main FRPS start authority fences native registrations by the identity
+# (inode and timestamps) of frps.toml. Replacing an identical file therefore
+# invalidates a running frps without any restart signal, and every later
+# NewProxy is rejected ("main FRPS registration authority unavailable").
+# Keep the existing file when the generated content and mode already match.
+write_frps_toml() {
+  local dest="$1" tmp
+  tmp="$(mktemp)" || return 1
+  frps_toml_content >"$tmp" || { rm -f "$tmp"; return 1; }
+  if [[ -f "$dest" ]] && cmp -s "$tmp" "$dest" && [[ "$(stat -c %a "$dest" 2>/dev/null)" == 600 ]]; then
+    rm -f "$tmp"
+    return 0
+  fi
+  frp_atomic_write "$dest" 0600 <"$tmp"
+  local rc=$?
+  rm -f "$tmp"
+  return "$rc"
 }
 
 # Read-only check of the active MCP TLS intent against proposed Agent roles.
@@ -1843,6 +1869,7 @@ frp_acquire_server_lock() {
 
 frp_release_server_lock() {
   local lock
+  frp_release_tls_maintenance_lock
   if frp_server_test_mode && [[ -z "${DRLINK_HOST_ROLE_LOCK_FILE:-}" ]]; then
     return 0
   fi
@@ -1864,8 +1891,9 @@ frp_release_server_lock() {
 
 frp_server_lock_return_trap() {
   # bash RETURN traps fire for every nested function; only unlock when
-  # frp_server_main itself is returning.
-  if [[ "${FUNCNAME[0]:-}" == "frp_server_main" ]]; then
+  # frp_server_main itself is returning. This handler runs as its own function,
+  # so FUNCNAME[0] is the handler and FUNCNAME[1] is the function returning.
+  if [[ "${FUNCNAME[1]:-}" == "frp_server_main" ]]; then
     frp_release_server_lock
   fi
 }
@@ -1907,7 +1935,10 @@ frp_server_fail_after_mutation() {
   local class="$1"
   shift
   echo "ERROR: $*" >&2
-  if ! frp_server_rollback_snapshot; then
+  if ! frp_server_rollback_snapshot ||
+      { [[ -n "${external_baseline:-}" && -s "$external_baseline" ]] &&
+        ! python3 "$BASE_DIR/lib/frp_frontend.py" --external-root "$(frp_server_fs /)" \
+           --external-health-verify "$external_baseline" --external-health-rollback; }; then
     echo "UPGRADE_ROLLBACK=FAIL"
     echo "RECOVERY_REQUIRED=YES"
     echo "PENDING_MARKER_CLEARED=NO"
@@ -2413,6 +2444,19 @@ frp_server_restart_unit() {
   frp_server_note_runtime_generation "$unit"
 }
 
+frp_server_reload_frontend() {
+  if frp_server_skip_systemd; then
+    frp_server_restart_unit drlink-frontend
+    return $?
+  fi
+  if frp_server_systemctl is-active --quiet drlink-frontend; then
+    python3 "$BASE_DIR/lib/frp_frontend.py" --external-root "$(frp_server_fs /)" --reload-frontend || return 1
+    frp_server_note_runtime_generation drlink-frontend
+  else
+    frp_server_restart_unit drlink-frontend
+  fi
+}
+
 frp_server_health_frps() {
   if [[ "${FRP_INSTALL_HOOK_HEALTH_FAIL:-}" == "1" ]]; then
     echo "ERROR: simulated health check failure" >&2
@@ -2619,6 +2663,7 @@ frp_server_main() {
     return 1
   fi
   trap 'frp_server_lock_return_trap' RETURN
+  frp_acquire_tls_maintenance_lock "$(frp_server_fs /var/lib/drlink/mcp-tls-issuance.lock)" || return 1
 
   if ! frp_require_single_host_role server; then
     frp_emit_failure_class INSTALL_PRECHECK_FAILED
@@ -2692,6 +2737,19 @@ frp_server_main() {
   if [[ -f "$(frp_server_config_path)" || -s "$token_file" || -f "$registry_file" || -f "$legacy_registry" || -f "$control_db_file" ]]; then
     existing_install=1
   fi
+  if [[ "$existing_install" == 1 ]] && ! frp_server_test_mode; then
+    if ! python3 - "$BASE_DIR/lib" <<'PYGUARD'
+import sys
+sys.path.insert(0,sys.argv[1])
+from frp_frontend import assert_web_relay_quiescent
+assert_web_relay_quiescent('/')
+PYGUARD
+    then
+      frp_emit_failure_class INSTALL_PRECHECK_FAILED
+      echo "ERROR: retire existing Web Relay state before reinstall." >&2
+      return 1
+    fi
+  fi
   local previous_project
   previous_project="$(frp_read_kv_file "$version_file" PROJECT_VERSION)"
   if [[ -n "$previous_project" ]]; then
@@ -2711,6 +2769,8 @@ frp_server_main() {
   local hash_frontend_conf_before hash_unit_frontend_before
   local hash_alloc_helpers_before=() alloc_helper_rel
   local policy_module_rel hash_policy_modules_before=()
+  local access_helper_rel egress_helper_rel
+  local hash_access_helpers_before=() hash_egress_helpers_before=()
   hash_frps_before="$(frp_file_sha256 "$(frp_server_fs /usr/local/bin/frps)")"
   hash_toml_before="$(frp_file_sha256 "$frps_toml")"
   hash_unit_frps_before="$(frp_file_sha256 "$unit_frps")"
@@ -2735,6 +2795,13 @@ frp_server_main() {
   for alloc_helper_rel in frp-port-allocator.py "${FRP_ALLOCATOR_RUNTIME_HELPERS[@]}"; do
     hash_alloc_helpers_before+=("$(frp_file_sha256 "${lib_dir}/${alloc_helper_rel}")")
   done
+  # Direct reinstall must use the same import/asset closure as project-update.
+  for access_helper_rel in "${FRP_ACCESS_RUNTIME_HELPERS[@]}"; do
+    hash_access_helpers_before+=("$(frp_file_sha256 "${lib_dir}/${access_helper_rel}")")
+  done
+  for egress_helper_rel in "${FRP_EGRESS_RUNTIME_HELPERS[@]}"; do
+    hash_egress_helpers_before+=("$(frp_file_sha256 "${lib_dir}/${egress_helper_rel}")")
+  done
   hash_frontend_conf_before="$(frp_file_sha256 "$frontend_conf")"
   hash_unit_frontend_before="$(frp_file_sha256 "$unit_frontend")"
 
@@ -2742,10 +2809,28 @@ frp_server_main() {
   # this preserves ports such as 6000/6001 already used by unmanaged clients.
   ACTIVE_PORTS="$(frp_listening_tcp_ports_in_range "$FRP_PORT_START" "$FRP_PORT_END")"
 
+  if ! frp_mode_is_single443 && [[ -f "$frontend_conf" || -e "$(frp_server_fs /etc/drlink/frontend-external-vhosts.json)" ]]; then
+    local external_intent
+    external_intent="$(python3 "$BASE_DIR/lib/frp_frontend.py" --external-root "$(frp_server_fs /)" --external-intent-digest)" || return 1
+    if [[ "$external_intent" != "ABSENT" ]]; then
+      echo "ERROR: relocate operator HTTPS ingress before leaving shared frontend mode." >&2
+      return 1
+    fi
+  fi
   FRP_INSTALL_SNAPSHOT="${backups_dir}/pre-install-snapshot"
-  frp_server_create_snapshot "$FRP_INSTALL_SNAPSHOT"
+  frp_server_create_snapshot "$FRP_INSTALL_SNAPSHOT" || return 1
 
   frp_server_begin_tmp
+  local external_baseline=""
+  if frp_mode_is_single443 && ! frp_server_skip_systemd; then
+    external_baseline="$FRP_INSTALL_SNAPSHOT/external-ingress-before.json"
+    if ! (umask 077; python3 "$BASE_DIR/lib/frp_frontend.py" --external-root "$(frp_server_fs /)" \
+        --external-health-snapshot >"$external_baseline" && sync -f "$external_baseline"); then
+      frp_server_end_tmp
+      echo "ERROR: external ingress baseline unavailable; previous configuration preserved." >&2
+      return 1
+    fi
+  fi
   frp_txn_write install commit "${previous_project}" "${PROJECT_VERSION}" || return 1
 
   if ! frp_server_install_qualified_artifacts; then
@@ -2796,7 +2881,10 @@ frp_server_main() {
     return 1
   }
 
-  write_server_config
+  write_server_config || {
+    frp_server_fail_after_mutation STAGING_FAILED "retained Server publication configuration is invalid or requires Relay retirement"
+    return 1
+  }
   pki_out="$(frp_ensure_server_pki)"
   CA_FINGERPRINT=""
   PKI_ACTION=""
@@ -2964,6 +3052,9 @@ PY
     "$BASE_DIR/server/drlink-allocator.service" \
     "$unit_alloc"
   frp_write_compatible_systemd_unit \
+    "$BASE_DIR/server/drlink-native-relay-prepare.service" \
+    "$(frp_server_fs /etc/systemd/system/drlink-native-relay-prepare.service)"
+  frp_write_compatible_systemd_unit \
     "$BASE_DIR/server/drlink-access.service" \
     "$unit_access"
   frp_write_compatible_systemd_unit \
@@ -3064,6 +3155,20 @@ PY
       fi
       _policy_idx=$((_policy_idx + 1))
     done
+    local _access_idx=0 _egress_idx=0
+    for access_helper_rel in "${FRP_ACCESS_RUNTIME_HELPERS[@]}"; do
+      if [[ "$(frp_file_sha256 "${lib_dir}/${access_helper_rel}")" != "${hash_access_helpers_before[_access_idx]}" ]]; then
+        need_access_restart=1
+      fi
+      _access_idx=$((_access_idx + 1))
+    done
+    for egress_helper_rel in "${FRP_EGRESS_RUNTIME_HELPERS[@]}"; do
+      if [[ "$(frp_file_sha256 "${lib_dir}/${egress_helper_rel}")" != "${hash_egress_helpers_before[_egress_idx]}" ]]; then
+        need_egress_restart=1
+        need_tcp_egress_restart=1
+      fi
+      _egress_idx=$((_egress_idx + 1))
+    done
     if [[ "${PKI_ACTION:-}" == "reissued-server" || "${PKI_ACTION:-}" == "generated" ]]; then
       need_alloc_restart=1
       if frp_mode_is_single443; then
@@ -3145,8 +3250,13 @@ PY
     fi
   fi
   if [[ "$need_frontend_restart" == "1" ]]; then
-    if ! frp_server_restart_unit drlink-frontend; then
-      frp_server_fail_after_mutation SERVICE_START_FAILED "drlink-frontend failed to start; previous semantic configuration restored."
+    local frontend_activation=frp_server_restart_unit
+    if [[ "$existing_install" == "1" && "${FRP_MODE_SWITCH:-0}" != "1" &&
+          "$(frp_file_sha256 "$unit_frontend")" == "$hash_unit_frontend_before" ]]; then
+      frontend_activation=frp_server_reload_frontend
+    fi
+    if ! "$frontend_activation" drlink-frontend; then
+      frp_server_fail_after_mutation SERVICE_START_FAILED "drlink-frontend activation failed; previous semantic configuration restored."
       return 1
     fi
   fi
@@ -3188,6 +3298,14 @@ PY
   if frp_mode_is_single443; then
     if ! frp_server_health_frontend; then
       frp_server_fail_after_mutation HEALTH_CHECK_FAILED "verified frontend proxy health check failed; previous semantic configuration restored."
+      return 1
+    fi
+  fi
+
+  if [[ -n "$external_baseline" && -s "$external_baseline" ]]; then
+    if ! python3 "$BASE_DIR/lib/frp_frontend.py" --external-root "$(frp_server_fs /)" \
+        --external-health-verify "$external_baseline"; then
+      frp_server_fail_after_mutation HEALTH_CHECK_FAILED "external ingress regression; previous semantic configuration restored."
       return 1
     fi
   fi

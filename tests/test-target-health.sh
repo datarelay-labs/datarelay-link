@@ -245,8 +245,10 @@ live, draft = Path(sys.argv[1]), Path(sys.argv[2])
 state = json.loads(draft.read_text())
 live.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
 PY
-cp "$TOML" "$FRP_CLIENT_TEST_ROOT/etc/frp/frpc.toml"
-printf 'access\n' >"$FRP_CLIENT_TEST_ROOT/etc/frp/access-info.txt"
+# Restore is all-or-nothing (#328): a backup must hold every managed client
+# file, so the fixture needs the toml and access info next to the state.
+printf '# test frpc config\n' >"$FRP_CLIENT_TEST_ROOT/etc/frp/frpc.toml"
+printf 'test access info\n' >"$FRP_CLIENT_TEST_ROOT/etc/frp/access-info.txt"
 BACKUP="$(frp_backup_client_files)"
 python3 - "$FRP_CLIENT_TEST_ROOT/etc/frp/client-state.json" <<'PY'
 import json, sys
@@ -268,6 +270,15 @@ pass "backup/restore preserves health_check"
 rm -f "$BACKUP/frpc.toml"
 if frp_restore_client_files "$BACKUP"; then fail "incomplete backup restored"; fi
 pass "incomplete backup is refused"
+
+# An incomplete backup must still be refused rather than half-restored silently.
+PARTIAL="$BACKUP.partial"
+mkdir -p "$PARTIAL"
+cp "$BACKUP/client-state.json" "$PARTIAL/client-state.json"
+if frp_restore_client_files "$PARTIAL"; then
+  fail "restore accepted an incomplete backup"
+fi
+pass "incomplete backup restore refused"
 
 
 # TARGET probe display

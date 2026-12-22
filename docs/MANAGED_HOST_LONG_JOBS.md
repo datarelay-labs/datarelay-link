@@ -3,6 +3,19 @@
 Long-running commands on a Managed Host run as durable Agent-owned jobs instead of one
 synchronous `exec`. `exec` itself is unchanged (same schema, same 30 s behaviour).
 
+## NRA lifecycle follow-up (development candidate)
+
+The POSIX Agent supervisor now shares a per-job condition for waiting poll
+requests. Output-size changes and durable metadata transitions notify waiters;
+the existing monitor still enforces deadlines, output limits and process
+lifecycle. The public tool, cursor, timeout and ownership contracts below stay
+unchanged. Windows retains its existing Job Object executor. Actual native
+host restart, cancellation, handle and working-set qualification remains
+required; the Python and PowerShell fixture results do not establish installed
+Windows or macOS behavior.
+
+The first-batch `c1414072` also integrates Linux pidfd exit observation (older-kernel fallback), native bounded stdin/child output pump and partial-write accounting. Additional NRA-2A/2B move transport admission, held claim waiting and Agent communication into bounded native runtime; NRA-4A adds bounded file/process helpers without replacing this durable supervisor. Preserve current job IDs, identity/attempt ownership, signed claim/complete, nonce/MAC, timeout, cursors, no replay and restart metadata. Complete the [expanded roadmap](DATA_RELAY_ROADMAP.md) before integrated testing; Windows Job Object remains, full port conditional.
+
 ## MCP tools (Managed Hosts only)
 
 | Tool | Purpose | Notes |
@@ -133,3 +146,41 @@ evidence remain open. The Linux Bridge-to-Agent fixture covers command durations
 The native Windows executor explicitly returns `UNSUPPORTED` for asynchronous Managed Host job
 operations before invoking its synchronous shell executor; this prevents accidental command
 execution but does not implement Windows long-job supervision or ConPTY.
+
+## UEI durable execution identity (target)
+
+Keep the existing JobSupervisor, job IDs, timeout caps, cursors, claim/complete protocol and terminal metadata. Bind job_start to the approved local default or explicit allowed run_as and exact account identity; poll/input/stop inherit it without switch. Recheck current grants and independently bound local expiry during disconnection; the Server sweep is additional protection, not the offline authority. Account/group/default changes, revocation and expiry fence access and terminate tracked descendants through native containment. Restart verifies process start/boot, account identity, grant expiry and containment; unknown execution is quarantined and never replayed. Existing process-group cleanup and 30-second Server sweep alone do not establish detached descendant termination or offline expiry. Apply the same contract to transient Server jobs; public compatibility is retained until versioned UEI qualification.
+
+The selected UEI Linux boundary uses owner-controlled native containment and terminal receipts, not the existing shell wrapper's child-written `exit` file. The private job root stays owned by the existing management owner. The fixed OS execution limit is distinct from renewable local authorization expiry; the supervisor must enforce the latter and a native watchdog/dependency must stop owned workloads if that supervisor fails. Existing process-group signaling, PID-only recovery and an unconditional watchdog heartbeat are insufficient. Recover exact terminal state or quarantine; never replay a command after uncertain launch. See the native fixture evidence and contract in [Control Plane Architecture](CONTROL_PLANE_ARCHITECTURE.md#unified-execution-identity-uei-target).
+
+### Bounded Command source increment (UEI-3, development only)
+
+The existing signed claim endpoint and `ai_jobs` row now carry exact-attempt
+renewal sequence, expiry and sticky revocation. For negotiated short Commands,
+renewal revalidates the original complete Rule, enrolled target and approved
+account/profile; the authenticated receipt grants at most eight seconds,
+never beyond the original 30-second claim/rule deadline. The Agent subtracts
+request transit time and does not revive an expired receipt. The pre-exec
+child also checks the initial lease deadline, independently of the fixed
+OS maximum. A transient systemd unit with no InvocationID is not a running
+identity: only the exact locally owned live submission in its initial
+inactive/dead state may remain STARTING. Recovery and signaling still require
+a real matching invocation. Metadata/file/directory durability failures fence
+new admission and suppress unconfirmed receipts and their retention deletion
+in the current process. This is not a durable cross-restart security floor.
+The Linux owner watchdog is integrated in the existing Agent service source:
+Type=notify, NotifyAccess=main, a six-second systemd watchdog and BindsTo/After
+on each native workload. READY follows recovery; heartbeats follow only a
+completed authority/lifecycle scan within two seconds under the existing
+admission lock. Pending, stalled or failed checks do not refresh authority;
+expired local lease or lost owner causes containment and never re-execution.
+Native admission binds the exact owner unit, invocation and process start
+identity. The pre-exec guard rejects a replaced owner. Unbound native Agent
+Command execution is not advertised in the installed-root path. No separate
+watchdog service or job registry is introduced. The fixed systemd runtime
+ceiling remains independent of the lease. An isolated native fixture exercised
+local expiry without renewal and a deliberately blocked supervisor, including
+a descendant in a separate process session. This is not a network-loss,
+installed-service or production qualification result. Long-job integration,
+Server-self adaptation and installed/mixed-version qualification remain
+pending; the public job contract is unchanged.

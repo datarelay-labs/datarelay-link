@@ -155,6 +155,62 @@ class BundleStalePlanSafety(unittest.TestCase):
         for key in ("FRP_DEPLOY_TEST_ROOT", "DRLINK_CONFIRM"):
             os.environ.pop(key, None)
 
+    def test_export_revision_and_rows_use_same_sqlite_snapshot(self):
+        import drlink_v24_bundle as bundle
+        initial=self.plane.current_revision()
+        writer=ControlPlane(self.tmp)
+        self.addCleanup(writer.close)
+        real_revision=self.plane.current_revision
+        def race():
+            revision=real_revision()
+            v24.set_network_object(writer,"new-after-revision-read",type="ip",value="192.0.2.60",oneshot=True)
+            return revision
+        with mock.patch.object(self.plane,"current_revision",side_effect=race):
+            captured=bundle.parse_v24_bundle(export_configuration_v24(self.plane))["body"]
+        self.assertEqual(captured["sourceRevision"],initial)
+        self.assertNotIn("new-after-revision-read",[r["name"] for r in captured.get("networkObjects",[])])
+        self.assertIsNotNone(self.plane.get_object("new-after-revision-read"))
+        self.assertFalse(self.plane.conn.in_transaction)
+
+    def test_rollback_cli_refuses_concurrent_change_before_confirmation(self):
+        import drlink_v24_bundle as bundle
+        v24.set_network_object(self.plane,"office",type="ip",value="192.0.2.51",oneshot=True)
+        target_revision=self.plane.current_revision()
+        v24.set_network_object(self.plane,"office",type="ip",value="192.0.2.52",oneshot=True)
+        writer=ControlPlane(self.tmp)
+        self.addCleanup(writer.close)
+        def race(*args,**kw):
+            captured=export_configuration_v24(*args,**kw)
+            if kw.get("require_current_pending"):
+                v24.set_network_object(writer,"other-editor",type="ip",value="192.0.2.53",oneshot=True)
+            return captured
+        with mock.patch.object(bundle,"export_configuration_v24",side_effect=race), \
+                mock.patch.object(cli,"_approve_configuration_mutation") as confirm:
+            with self.assertRaisesRegex(ConcurrencyError,"REVISION_CONFLICT"):
+                cli._system_revision_rollback(self.plane,str(target_revision))
+            confirm.assert_not_called()
+        self.assertIsNotNone(self.plane.get_object("other-editor"))
+        self.assertEqual(self.plane._object_values(self.plane.get_object("office")["id"]),["192.0.2.52"])
+
+    def test_rollback_cli_cannot_report_stale_no_change(self):
+        import drlink_v24_bundle as bundle
+        v24.set_network_object(self.plane,"office",type="ip",value="192.0.2.51",oneshot=True)
+        target_revision=self.plane.current_revision()
+        writer=ControlPlane(self.tmp)
+        self.addCleanup(writer.close)
+        def race(*args,**kw):
+            captured=export_configuration_v24(*args,**kw)
+            if kw.get("require_current_pending"):
+                v24.set_network_object(writer,"later-only",type="ip",value="192.0.2.53",oneshot=True)
+            return captured
+        with mock.patch.object(bundle,"export_configuration_v24",side_effect=race), \
+                mock.patch.object(cli,"_approve_configuration_mutation") as confirm, redirect_stdout(io.StringIO()) as output:
+            with self.assertRaisesRegex(ConcurrencyError,"REVISION_CONFLICT"):
+                cli._system_revision_rollback(self.plane,str(target_revision))
+            confirm.assert_not_called()
+        self.assertNotIn("NO CHANGE",output.getvalue())
+        self.assertIsNotNone(self.plane.get_object("later-only"))
+
     def test_stale_no_change_plan_is_rejected_without_overwrite(self):
         v24.set_network_object(
             self.plane, "office", type="ip", value="198.51.100.10", oneshot=True

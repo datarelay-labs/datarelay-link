@@ -7,7 +7,9 @@ publish = false
 [lib]
 name = "drlink_egress"
 path = "src/lib.rs"
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 libc = "=0.2.191"
+
+tokio = { version = "=1.35.1", features = ["rt", "macros", "net", "time", "sync", "io-util", "signal"] }

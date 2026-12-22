@@ -1291,6 +1291,60 @@ PY
   printf '%s' "$choice"
 }
 
+frpctl_nav_import_certificate() {
+  local scope="$1" path value chain
+  local -a command=(system certificate)
+  if [[ "$scope" == "remote-service" ]]; then
+    command+=(remote-service)
+  fi
+  command+=(import)
+  path="$(frpctl_nav_prompt_id "Certificate file path (? help, 0 cancels): " true)" || return 1
+  [[ -n "$path" ]] || return 0
+  value="$(frpctl_nav_prompt_id "Private key file path (? help, 0 cancels): " true)" || return 1
+  [[ -n "$value" ]] || return 0
+  chain="$(frpctl_read_step "Optional chain file path (Enter skips, ? help, 0 cancels): " "")" || return 1
+  command+=("$path" "$value")
+  [[ -z "$chain" ]] || command+=("$chain")
+  frpctl_dispatch "${command[@]}"
+}
+
+frpctl_nav_remote_certificate() {
+  local operation="$1" id value candidate_revision answer auto_renew=""
+  local -a command=(system certificate remote-service "$operation")
+  frpctl_dispatch system certificate remote-service status || return $?
+  case "$operation" in
+    issue|renew)
+      id="$(frpctl_nav_prompt_id "Assigned HTTPS FQDN (0 cancels): " true)" || return 1
+      [[ -n "$id" ]] || return 0
+      command+=("$id")
+      read -r -p "Enable automatic renewal for this exact certificate scope? [y/N] " answer || return 1
+      if [[ "$answer" == y || "$answer" == Y || "$answer" == yes ]]; then
+        auto_renew=auto-renew
+      fi
+      if [[ "$operation" == renew ]]; then
+        value="$(frpctl_nav_prompt_id "Reviewed certificate revision (0 cancels): " true)" || return 1
+        [[ -n "$value" ]] || return 0
+        command+=("$value")
+      fi
+      [[ -z "$auto_renew" ]] || command+=("$auto_renew")
+      ;;
+    promote|discard|rollback|revoke)
+      id="$(frpctl_nav_prompt_id "Certificate scope ID (0 cancels): " true)" || return 1
+      [[ -n "$id" ]] || return 0
+      value="$(frpctl_nav_prompt_id "Reviewed current revision (0 cancels): " true)" || return 1
+      [[ -n "$value" ]] || return 0
+      command+=("$id" "$value")
+      if [[ "$operation" == promote || "$operation" == discard ]]; then
+        candidate_revision="$(frpctl_nav_prompt_id "Reviewed candidate revision (0 cancels): " true)" || return 1
+        [[ -n "$candidate_revision" ]] || return 0
+        command+=("$candidate_revision")
+      fi
+      ;;
+    *) return 1 ;;
+  esac
+  frpctl_dispatch "${command[@]}"
+}
+
 frpctl_nav_workflow() {
   local workflow="$1"
   local id path value profile
@@ -1390,17 +1444,23 @@ frpctl_nav_workflow() {
       frpctl_dispatch system diff "$id" "$value"
       ;;
     import_mcp_certificate)
-      path="$(frpctl_nav_prompt_id "Certificate file path (? help, 0 cancels): " true)" || return 1
-      [[ -n "$path" ]] || return 0
-      value="$(frpctl_nav_prompt_id "Private key file path (? help, 0 cancels): " true)" || return 1
+      frpctl_nav_import_certificate mcp
+      ;;
+    import_remote_service_certificate)
+      frpctl_nav_import_certificate remote-service
+      ;;
+    issue_remote_service_certificate) frpctl_nav_remote_certificate issue ;;
+    renew_remote_service_certificate) frpctl_nav_remote_certificate renew ;;
+    promote_remote_service_certificate) frpctl_nav_remote_certificate promote ;;
+    discard_remote_service_certificate) frpctl_nav_remote_certificate discard ;;
+    rollback_remote_service_certificate) frpctl_nav_remote_certificate rollback ;;
+    revoke_remote_service_certificate) frpctl_nav_remote_certificate revoke ;;
+    import_remote_service_origin_trust)
+      id="$(frpctl_nav_prompt_id "Origin trust reference (0 cancels): " true)" || return 1
+      [[ -n "$id" ]] || return 0
+      value="$(frpctl_nav_prompt_id "CA PEM bundle path (0 cancels): " true)" || return 1
       [[ -n "$value" ]] || return 0
-      # Empty means the certificate already contains its chain; 0 cancels.
-      profile="$(frpctl_read_step "Optional chain file path (Enter skips, ? help, 0 cancels): " "")" || return 1
-      if [[ -n "$profile" ]]; then
-        frpctl_dispatch system certificate import "$path" "$value" "$profile"
-      else
-        frpctl_dispatch system certificate import "$path" "$value"
-      fi
+      frpctl_dispatch system certificate remote-service import-origin-trust "$id" "$value"
       ;;
     create_group)
       id="$(frpctl_nav_prompt_id "Group name: ")" || return 1
@@ -1559,6 +1619,15 @@ PY
     set_bootstrap_hostname)
       value="$(frpctl_nav_prompt_id "Bootstrap hostname: ")" || return 1
       frpctl_dispatch set server bootstrap-hostname "$value" || true
+      ;;
+    set_publication_domain)
+      value="$(frpctl_nav_prompt_id "Publication domain: ")" || return 1
+      frpctl_dispatch set server publication-domain "$value" || true
+      ;;
+    set_web_relay_pool)
+      value="$(frpctl_nav_prompt_id "Private Relay start port: ")" || return 1
+      id="$(frpctl_nav_prompt_id "Private Relay end port: ")" || return 1
+      frpctl_dispatch set server web-relay-pool "$value" "$id" || true
       ;;
     restore_backup)
       path="$(frpctl_select_backup_archive)" || return 1
@@ -3445,9 +3514,9 @@ frpctl_restore_backup_dir() {
 # Read-only preflight for system restore. Prints operator summary.
 # Exit 0 = ok to confirm/continue, 2 = version mismatch / refuse, 1 = other error.
 frpctl_restore_preflight() {
-  local archive="$1"
+  local archive="$1" withdraw="${2:-0}"
   local root="${FRP_DEPLOY_TEST_ROOT:-${FRP_CTL_TEST_ROOT:-}}"
-  python3 - "$archive" "$root" "${_FRPCTL_DIR}" <<'PY'
+  python3 - "$archive" "$root" "${_FRPCTL_DIR}" "$withdraw" <<'PY'
 import json, sys, tarfile, importlib.util, os
 from pathlib import Path
 
@@ -3579,6 +3648,12 @@ if restore_mod is not None:
     tmp = None
     try:
         tmp, extracted = restore_mod.validate_to_temp(archive, require_semantic=True)
+        withdraw=sys.argv[4]=="1"
+        restore_mod.assert_port_restore_floor(root,extracted)
+        if restore_mod.assert_execution_restore_floor(root,extracted,withdraw=withdraw):
+            restore_mod._assert_execution_quiescent(root)
+            print("Execution recovery: local approval will be withdrawn; restored AI identities and Rules disabled; AI credentials revoked. Reapproval and new credentials required.")
+            print()
         impact = restore_mod.calculate_restore_access_security_impact(root, extracted)
         if impact:
             print("Access security impact")
@@ -3703,15 +3778,15 @@ PY
 }
 
 frpctl_confirm_restore() {
-  local archive="$1"
-  local ans=""
+  local archive="$1" withdraw="${2:-0}"
+  local ans="" read_rc=0
   if [[ ! -t 0 ]]; then
     echo "ERROR: restore requires interactive TTY confirmation." >&2
     echo "Run interactively and answer y." >&2
     echo "No changes were applied." >&2
     return 1
   fi
-  frpctl_restore_preflight "$archive"
+  frpctl_restore_preflight "$archive" "$withdraw"
   local rc=$?
   if [[ "$rc" -eq 2 ]]; then
     return 2
@@ -3721,7 +3796,17 @@ frpctl_confirm_restore() {
   fi
   # Test-input spools and internal passthrough flags cannot supply operator
   # consent for the public interactive-only restore workflow.
-  ans="$(FRP_CTL_TEST_INPUT= frpctl_read_step "Continue with restore? [y/N]: " "N")" || { frpctl_read_abort $?; return $?; }
+  # frpctl_read_abort reports a user cancel as status 0 so wizards can `return $?`.
+  # Here status 0 means "approved", so never return the abort helper's status:
+  # cancel (read status 3) -> 3, end of input / read error -> 1. Only y/yes returns 0.
+  ans="$(FRP_CTL_TEST_INPUT= frpctl_read_step "Continue with restore? [y/N]: " "N")" || {
+    read_rc=$?
+    frpctl_read_abort "$read_rc" || true
+    if [[ "$read_rc" -eq 3 ]]; then
+      return 3
+    fi
+    return 1
+  }
   case "$(printf '%s' "$ans" | tr '[:upper:]' '[:lower:]')" in
     y|yes) return 0 ;;
     *)
@@ -4611,6 +4696,30 @@ frpctl_dispatch_canonical() {
       frpctl_require_server || return 1
       frpctl_invoke frp-server-set bootstrap-hostname --unset
       ;;
+    set_server_publication_domain)
+      frpctl_require_server || return 1
+      frpctl_invoke frp-server-set publication-domain "$(frpctl_json_get "$result" value)"
+      ;;
+    unset_server_publication_domain)
+      frpctl_require_server || return 1
+      frpctl_invoke frp-server-set publication-domain --unset
+      ;;
+    set_server_web_relay_pool)
+      frpctl_require_server || return 1
+      frpctl_invoke frp-server-set web-relay-pool "$(frpctl_json_get "$result" start)" "$(frpctl_json_get "$result" end)"
+      ;;
+    unset_server_web_relay_pool)
+      frpctl_require_server || return 1
+      frpctl_invoke frp-server-set web-relay-pool --unset
+      ;;
+    review_server_web_relay_pool)
+      frpctl_require_server || return 1
+      frpctl_invoke frp-server-set web-relay-pool "$(frpctl_json_get "$result" start)" "$(frpctl_json_get "$result" end)" --review
+      ;;
+    review_unset_server_web_relay_pool)
+      frpctl_require_server || return 1
+      frpctl_invoke frp-server-set web-relay-pool --unset --review
+      ;;
     set_service)
       frpctl_require_client || return 1
       frpctl_invoke frp-client set-service \
@@ -4966,11 +5075,12 @@ frpctl_dispatch_canonical() {
       frpctl_require_server || return 1
       frpctl_load_passthrough "$result"
       _restore_path="$(frpctl_json_get "$result" path)"
+      _restore_withdraw="$(frpctl_json_get "$result" withdraw_execution)"
       _restore_rc=0
       # Capture with `cmd || rc=$?` — plain `rc=$?` after a failing call is
       # lost under `set -e`, and a non-zero `return` here is swallowed by the
       # canonical dispatcher which only exports `_FRP_CTL_RC`.
-      frpctl_confirm_restore "$_restore_path" || _restore_rc=$?
+      frpctl_confirm_restore "$_restore_path" "$_restore_withdraw" || _restore_rc=$?
       if [[ "$_restore_rc" -eq 3 ]]; then
         return 0
       fi
@@ -4981,7 +5091,11 @@ frpctl_dispatch_canonical() {
       # Product-owned interactive confirmation already completed. Pass --yes so
       # frp-restore's authoritative security-impact gate does not double-prompt;
       # it still recalculates against live state immediately before cutover.
-      frpctl_run frp-restore --yes "$_restore_path"
+      if [[ "$_restore_withdraw" == "1" ]]; then
+        frpctl_run frp-restore --yes --withdraw-execution "$_restore_path"
+      else
+        frpctl_run frp-restore --yes "$_restore_path"
+      fi
       ;;
     doctor)
       if ! type frp_doctor_main >/dev/null 2>&1; then

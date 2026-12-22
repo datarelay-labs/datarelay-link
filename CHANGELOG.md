@@ -6,15 +6,24 @@ Released tags/artifacts are immutable. Historical source is never rewritten to m
 
 ## [Unreleased]
 
+### Planned — UEI P0 (owner 2026-12-16)
+
+Unified Execution Identity supersedes the historical Server-self-only account-selection target for future qualified Managed Hosts. UEI-1 design/doc reconciliation is in progress; no runtime changes or new supported capability are claimed. See the roadmap. Existing version and qualification gates are unchanged.
+
+### Native Runtime roadmap expansion (development only)
+
+- The first-batch Rust Egress/MCP/POSIX runtime development package `c1414072` is preserved as exact-source evidence.
+- The [NRA roadmap](docs/DATA_RELAY_ROADMAP.md) now includes five outstanding native implementation areas (Egress setup, Management API, Agent communication, File/Process Worker and FRP Access transport); conditional Grant/Windows scope remains bounded. No implementation, deployment or release completion is claimed by this documentation update.
+- Implement the added inventory as one batch before consolidated qualification and tuning; public contracts and single Python authority unchanged.
+
 ### Implemented (feature branch)
 
 - Independent software rollback (Server): `system update check-rollback` (read-only pre-check)
   and `system update rollback` (pre-check, explicit y/N, apply) return a host to the release from
   before its last successful product update, using the snapshot that update recorded
   (`lib/frp_software_rollback.py`, `frp-project-update --rollback`). Refuses without any change when
-  snapshot integrity, host or configuration identity cannot be confirmed; fails closed instead of
-  restoring if an execution approval model is present that the restore authority checks do not
-  cover (UEI_SECURITY_FLOOR); never restores approvals, withdrawals or runtime state; recovers the running release
+  snapshot integrity, host, security floor, configuration identity or approval generation cannot be
+  confirmed; never restores approvals, withdrawals or runtime state; recovers the running release
   when the return fails and reports that as FAIL. Arbitrary-SHA and archive recovery, `system restore`
   semantics and snapshot retention are unchanged.
 - Isolated HTTPS E2E environment for the Rust Native MCP server

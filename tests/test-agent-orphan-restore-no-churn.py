@@ -47,6 +47,9 @@ SCHEMA = (
     " destination_client_id TEXT, enabled INTEGER, status TEXT, reason TEXT,"
     " runtime_verified INTEGER, endpoint_port INTEGER, pending_allocation INTEGER,"
     " delete_pending INTEGER, enrollment_seed INTEGER, updated_at TEXT);"
+    # Same shape as the control-plane schema (lib/drlink_control_db.py): the sticky
+    # Port-retirement guard read by agent_port_web_executions() lives here.
+    "CREATE TABLE system_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
 )
 
 

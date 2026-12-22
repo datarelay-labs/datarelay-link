@@ -1,135 +1,119 @@
-//! systemd readiness and liveness for the MCP service.
-//!
-//! This process answers public requests, but a separate Python authority runs
-//! the commands and ends the ones whose grant was withdrawn. READY is sent only
-//! after that authority answered, and WATCHDOG only while its grant sweep keeps
-//! completing. When it hangs, the notifications stop and systemd replaces the
-//! whole service, including every command it still runs.
+//! Main-process systemd notification, derived only from fresh completed
+//! control-adapter supervisor scans. No execution/policy authority here.
+use crate::control_transport::ControlTransport;
 use serde_json::Value;
-use std::env;
-use std::os::unix::net::UnixDatagram;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
-use tokio::time::{sleep, timeout};
-
-const PROBE_INTERVAL: Duration = Duration::from_secs(1);
-const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-const READY_ATTEMPTS: u32 = 15;
-const REPLY_MAX: u64 = 4096;
+use std::{env, os::unix::net::UnixDatagram, time::{Duration, Instant}};
+#[cfg(target_os = "linux")]
+use std::os::linux::net::SocketAddrExt;
 
 pub struct OwnerWatchdog {
+    unit: String,
+    invocation: String,
     address: String,
-    watchdog: bool,
-}
-
-fn watchdog_requested(usec: Option<&str>, pid: Option<&str>, own_pid: u32) -> bool {
-    usec.and_then(|value| value.parse::<u64>().ok()).unwrap_or(0) > 0
-        && pid.map_or(true, |value| value.parse::<u32>() == Ok(own_pid))
-}
-
-fn sweep_is_current(reply: &Value) -> bool {
-    reply.get("ok") == Some(&Value::Bool(true)) && reply.get("current") == Some(&Value::Bool(true))
+    sequence: u64,
+    last: Instant,
 }
 
 impl OwnerWatchdog {
-    /// `None` when systemd did not ask for notifications (tests, manual runs).
-    pub fn from_environment() -> Option<Self> {
-        let address = env::var("NOTIFY_SOCKET")
-            .ok()
-            .filter(|value| value.starts_with('/') || value.starts_with('@'))?;
-        let watchdog = watchdog_requested(
-            env::var("WATCHDOG_USEC").ok().as_deref(),
-            env::var("WATCHDOG_PID").ok().as_deref(),
-            std::process::id(),
-        );
-        Some(Self { address, watchdog })
-    }
-
-    fn notify(&self, message: &[u8]) -> Result<(), String> {
-        let failed = |_| "cannot notify systemd".to_string();
-        let socket = UnixDatagram::unbound().map_err(failed)?;
-        socket.set_write_timeout(Some(Duration::from_millis(500))).map_err(failed)?;
-        #[cfg(target_os = "linux")]
-        if let Some(name) = self.address.strip_prefix('@') {
-            use std::os::linux::net::SocketAddrExt;
-            let address = std::os::unix::net::SocketAddr::from_abstract_name(name).map_err(failed)?;
-            return socket.send_to_addr(message, &address).map(|_| ()).map_err(failed);
-        }
-        socket.send_to(message, &self.address).map(|_| ()).map_err(failed)
-    }
-
-    /// Report readiness once the authority behind the bound listener answers.
-    pub async fn ready(&self, control: &Path) -> Result<(), String> {
-        for _ in 0..READY_ATTEMPTS {
-            if probe(control).await {
-                let message: &[u8] = if self.watchdog { b"READY=1\nWATCHDOG=1" } else { b"READY=1" };
-                return self.notify(message);
-            }
-            sleep(PROBE_INTERVAL).await;
-        }
-        Err("the MCP control authority did not confirm its grant sweep".to_string())
-    }
-
-    /// Never returns: a stalled authority is ended by systemd, not by this loop.
-    pub async fn maintain(self, control: PathBuf) {
-        let mut stalled = false;
-        loop {
-            sleep(PROBE_INTERVAL).await;
-            if !self.watchdog {
-                continue;
-            }
-            let current = probe(&control).await;
-            if current {
-                if let Err(error) = self.notify(b"WATCHDOG=1") {
-                    eprintln!("DRLink MCP watchdog: {error}");
+    pub fn from_environment() -> Result<Option<Self>, String> {
+        let unit = match env::var("DRLINK_MCP_NATIVE_OWNER_UNIT") {
+            Ok(value) if !value.is_empty() => value,
+            Err(env::VarError::NotPresent) => {
+                if env::var_os("WATCHDOG_USEC").is_some() {
+                    return Err("watchdog configured without native owner".into());
                 }
-            } else if !stalled {
-                eprintln!("DRLink MCP watchdog: the control authority stopped confirming its grant sweep; systemd restarts the service if this continues");
+                return Ok(None);
             }
-            stalled = !current;
+            _ => return Err("invalid native owner selection".into()),
+        };
+        let invocation = env::var("INVOCATION_ID").unwrap_or_default();
+        let address = env::var("NOTIFY_SOCKET").unwrap_or_default();
+        let pid = std::process::id().to_string();
+        if !unit.ends_with(".service") || !unit.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.@-".contains(&b))
+            || invocation.len()!=32 || !invocation.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || !(address.starts_with('/') || address.starts_with('@')) || address.len()>107
+            || env::var("WATCHDOG_USEC").as_deref()!=Ok("6000000")
+            || env::var("WATCHDOG_PID").unwrap_or(pid.clone())!=pid {
+            return Err("native systemd watchdog context invalid".into());
         }
+        Ok(Some(Self {unit, invocation, address, sequence:0, last:Instant::now()}))
+    }
+
+    pub fn unit(&self) -> &str { &self.unit }
+
+    fn accept(&mut self, reply: &Value) -> bool {
+        let Some(proof)=reply.get("proof") else {return false};
+        let Some(sequence)=proof.get("sequence").and_then(Value::as_u64) else {return false};
+        if reply.get("ok").and_then(Value::as_bool)!=Some(true)
+            || sequence<=self.sequence
+            || proof.get("owner_pid").and_then(Value::as_u64)!=Some(std::process::id() as u64)
+            || proof.get("invocation").and_then(Value::as_str)!=Some(self.invocation.as_str())
+            || !matches!(proof.get("age_ms").and_then(Value::as_u64),Some(0..=1500)) {
+            return false;
+        }
+        self.sequence=sequence;
+        true
+    }
+
+    fn notify(&mut self, payload: &[u8]) -> Result<(),String> {
+        let sock=UnixDatagram::unbound().map_err(|_| "cannot open systemd notification socket")?;
+        sock.set_write_timeout(Some(Duration::from_millis(200)))
+            .map_err(|_| "cannot bound systemd notification")?;
+        let sent=if let Some(name)=self.address.strip_prefix('@') {
+            #[cfg(target_os = "linux")]
+            { let addr=std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes())
+                .map_err(|_| "invalid abstract notification socket")?;
+              sock.send_to_addr(payload,&addr) }
+            #[cfg(not(target_os = "linux"))]
+            { let _=name; return Err("native watchdog requires Linux".into()); }
+        } else {sock.send_to(payload,&self.address)};
+        if sent.ok()!=Some(payload.len()) {return Err("systemd notification failed".into());}
+        self.last=Instant::now();
+        Ok(())
+    }
+
+    pub async fn activate(&mut self, control:&ControlTransport, child_pid:u32)->Result<(),String>{
+        if child_pid==0 {return Err("control adapter PID unavailable".into());}
+        let start=Instant::now();
+        while start.elapsed()<Duration::from_secs(4) {
+            if let Ok(reply)=control.owner_sweep(child_pid).await {
+                if self.accept(&reply) {return self.notify(b"READY=1\nWATCHDOG=1");}
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Err("no verified completed native owner sweep at startup".into())
     }
 }
 
-async fn probe(control: &Path) -> bool {
-    let exchange = async {
-        let mut stream = UnixStream::connect(control).await.ok()?;
-        stream.write_all(b"{\"op\":\"owner_sweep\"}\n").await.ok()?;
-        let mut line = String::new();
-        BufReader::new(stream).take(REPLY_MAX).read_line(&mut line).await.ok()?;
-        serde_json::from_str::<Value>(&line).ok()
-    };
-    matches!(timeout(PROBE_TIMEOUT, exchange).await, Ok(Some(reply)) if sweep_is_current(&reply))
+pub async fn maintain(owner:Option<OwnerWatchdog>,control:&ControlTransport,child_pid:u32)->Result<(),String>{
+    let Some(mut owner)=owner else {return std::future::pending().await};
+    loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // Never resurrect an owner after losing its notification budget.
+        if owner.last.elapsed()>=Duration::from_secs(4) {return Err("native owner sweep deadline expired".into());}
+        if let Ok(reply)=control.owner_sweep(child_pid).await {
+            if owner.last.elapsed()>=Duration::from_secs(4) {return Err("native owner sweep deadline expired".into());}
+            if owner.accept(&reply) {owner.notify(b"WATCHDOG=1")?;}
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
-
     #[test]
-    fn watchdog_belongs_to_this_process_only() {
-        assert!(watchdog_requested(Some("15000000"), None, 7));
-        assert!(watchdog_requested(Some("15000000"), Some("7"), 7));
-        assert!(!watchdog_requested(Some("15000000"), Some("8"), 7));
-        assert!(!watchdog_requested(Some("0"), None, 7));
-        assert!(!watchdog_requested(Some("soon"), None, 7));
-        assert!(!watchdog_requested(None, None, 7));
-    }
-
-    #[test]
-    fn only_an_explicit_current_sweep_counts() {
-        assert!(sweep_is_current(&json!({"ok": true, "current": true})));
-        for reply in [
-            json!({"ok": true, "current": false}),
-            json!({"ok": true}),
-            json!({"ok": false, "current": true}),
-            json!({"ok": "true", "current": "true"}),
-            json!(null),
-        ] {
-            assert!(!sweep_is_current(&reply), "{reply}");
-        }
+    fn only_advancing_fresh_same_invocation_proof_is_accepted(){
+        let mut owner=OwnerWatchdog{unit:"fixture.service".into(),invocation:"a".repeat(32),
+            address:"/unused".into(),sequence:0,last:Instant::now()};
+        let proof=|seq,age,pid,invocation:&str| serde_json::json!({"ok":true,"proof":{
+            "sequence":seq,"age_ms":age,"owner_pid":pid,"invocation":invocation}});
+        let pid=std::process::id();
+        let invocation="a".repeat(32);
+        assert!(owner.accept(&proof(1,0,pid,&invocation)));
+        assert!(!owner.accept(&proof(1,0,pid,&invocation)));
+        assert!(!owner.accept(&proof(2,1501,pid,&invocation)));
+        assert!(!owner.accept(&proof(2,0,pid+1,&invocation)));
+        assert!(!owner.accept(&proof(2,0,pid,&"b".repeat(32))));
+        assert!(owner.accept(&proof(2,1,pid,&invocation)));
     }
 }

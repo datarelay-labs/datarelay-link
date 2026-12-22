@@ -50,6 +50,12 @@ try {
         $r = Run-Cli $legacy
         Assert-FrpTrue ($r.Rc -ne 0) ('legacy path rejected: ' + ($legacy -join ' '))
     }
+    # The extended positional grammar must reach the FQDN capability check;
+    # an older fixture Server must never receive a legacy port allocation.
+    $web = Run-Cli @('set','remote-service','portal','destination','this-host','service','https','publication','fqdn','application','https','hostname','auto','public-scheme','https','tls','passthrough','enabled')
+    Assert-FrpTrue ($web.Rc -ne 0 -and $web.Out -match 'does not support pending FQDN') 'full FQDN grammar and older Server fail closed'
+    $extra = Run-Cli @('show','remote-service','portal','x','x','x','x','x','x','x')
+    Assert-FrpTrue ($extra.Rc -ne 0) 'extended arguments rejected for unrelated commands'
     $empty = Run-Cli @('show','remote-services')
     Assert-FrpEqual 0 $empty.Rc 'empty remote-services exit'
     Assert-FrpTrue ($empty.Out -match 'No Remote Services configured') 'empty state explicit'
@@ -62,7 +68,7 @@ try {
     $show = Run-Cli @('show','remote-service','ssh-access')
     Assert-FrpEqual 0 $show.Rc 'show remote-service exit'
     Assert-FrpTrue ($show.Out -match 'Service\s+: ssh') 'show service object'
-    Assert-FrpTrue ($show.Out -match 'Endpoint\s+: fixture\.example\.test:6001') 'show allocated endpoint'
+    Assert-FrpTrue ($show.Out -match 'Endpoint\s+: ssh -p 6001 <username>@fixture\.example\.test') 'show allocated SSH endpoint'
 
     $disable = Run-Cli @('set','remote-service','ssh-access','disabled')
     if ($disable.Rc -ne 0) { Write-Host $disable.Out }
@@ -90,7 +96,7 @@ try {
     $migrated = Run-Cli @('show','remote-service','legacy-http')
     Assert-FrpEqual 0 $migrated.Rc 'migrated Remote Service visible'
     Assert-FrpTrue ($migrated.Out -match 'Service\s+: http') 'legacy preset mapped to Service Object'
-    Assert-FrpTrue ($migrated.Out -match 'Endpoint\s+: fixture\.example\.test:6022') 'legacy endpoint preserved'
+    Assert-FrpTrue ($migrated.Out -match 'Endpoint\s+: http://fixture\.example\.test:6022') 'legacy endpoint preserved'
 
     # Explicit bootstrap LAN targets retain their canonical Network Object.
     $catalog.networkObjects = @(@{name='enrolled-target-fixture';type='host';values=@('198.51.100.42')})
@@ -108,7 +114,7 @@ try {
     Assert-FrpEqual 0 $lanSync.Rc 'legacy LAN synchronize exits 0'
     $lan = Run-Cli @('show','remote-service','legacy-lan')
     Assert-FrpTrue ($lan.Out -match 'Destination\s+: enrolled-target-fixture') 'bootstrap LAN canonical target retained'
-    Assert-FrpTrue ($lan.Out -match 'Endpoint\s+: fixture\.example\.test:6023') 'bootstrap LAN endpoint preserved'
+    Assert-FrpTrue ($lan.Out -match 'Endpoint\s+: http://fixture\.example\.test:6023') 'bootstrap LAN endpoint preserved'
 
     $export = Join-Path $tmp 'agent.yaml'
     $er = Run-Cli @('system','export','configuration',$export)
@@ -179,7 +185,7 @@ configurationBundle:
     Assert-FrpTrue (-not (Test-Path -LiteralPath $pendingDeletePath)) 'pending delete queue cleared'
     $online = Run-Cli @('show','remote-service','offline-web')
     Assert-FrpEqual 0 $online.Rc 'reconnected Remote Service exists'
-    Assert-FrpTrue ($online.Out -match 'Endpoint\s+: fixture\.example\.test:6001') 'reconnect allocates endpoint'
+    Assert-FrpTrue ($online.Out -match 'Endpoint\s+: https://fixture\.example\.test:6001') 'reconnect allocates endpoint'
 
     $unset = Run-Cli @('unset','remote-service','ssh-access')
     Assert-FrpEqual 0 $unset.Rc 'unset remote-service exit'

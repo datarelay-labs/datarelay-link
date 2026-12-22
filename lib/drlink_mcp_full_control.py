@@ -16,15 +16,17 @@ import hashlib
 import json
 import logging
 import os
+import platform
+import stat
 from pathlib import Path
 import pwd
 import re
+import stat
 import secrets
 import select
 import signal
 import socket
 import socketserver
-import stat
 import struct
 import subprocess
 import sys
@@ -35,10 +37,11 @@ from typing import Any
 LIBRARY = Path(__file__).resolve().parent
 if str(LIBRARY) not in sys.path:
     sys.path.insert(0, str(LIBRARY))
-from drlink_ai_agent import LocalFileNotFound, execute_local
+from drlink_ai_agent import (LocalFileNotFound, execute_local, prepare_native_file_path,
+                             decode_file_content, native_file_result, process_list_result)
 
 _LOG = logging.getLogger(__name__)
-from drlink_control_plane import path_allowed
+from drlink_control_plane import path_allowed, ControlPlaneError
 from drlink_mcp_runtime import (
     capture_process,
     drain_process,
@@ -48,13 +51,13 @@ from drlink_mcp_runtime import (
     native_output_new,
     native_output_page,
     native_process_io_available,
+    open_native_file_ops,
+    record_file_worker_path,
 )
 
 WINDOW = 1024 * 1024
 PAGE = 65536
 MAX_JOBS = 32
-#: A grant sweep runs every 0.5 s; past this age the service is no longer enforcing withdrawals.
-SWEEP_STALE_SECONDS = 5
 FILE_ACTIONS = frozenset({"read_file", "write_file", "delete_file", "upload_file", "download_file", "list_processes"})
 
 
@@ -124,6 +127,16 @@ def identity_digest(value: dict) -> str:
                                      ensure_ascii=True).encode("ascii")).hexdigest()
 
 
+def _trusted_link_target(path: Path) -> Path:
+    """Follow a link only root can redirect: authselect links nsswitch.conf on Enterprise Linux 8."""
+    target = path.resolve(strict=True)
+    for directory in {*path.parents, *target.parents}:
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise FullControlDenied("Local execution account source is not trusted")
+    return target
+
+
 def _local_account_source():
     # Linux local account database only. File metadata is used to prove that the
     # databases are trusted and did not change while one identity was resolved; it is
@@ -136,6 +149,8 @@ def _local_account_source():
         path = Path("/etc") / name
         try:
             info = path.lstat()
+            if name == "nsswitch.conf" and stat.S_ISLNK(info.st_mode):
+                info = _trusted_link_target(path).lstat()
         except OSError as exc:
             raise FullControlDenied("Local execution account source unavailable") from exc
         if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
@@ -246,7 +261,7 @@ def _local_account_identity(name: str, *, legacy_source: bool = False) -> dict:
             "source": identity_digest(after) if legacy_source else evidence}
 
 
-def approve_execution_profile(default: str, accounts: dict) -> dict:
+def approve_execution_profile(default: str, accounts: dict, *, generation: str | None = None) -> dict:
     """Create a versioned approval record for an already reviewed local setup.
 
     Internal operator-side contract, not a public MCP method. Persistence and
@@ -283,7 +298,7 @@ def approve_execution_profile(default: str, accounts: dict) -> dict:
         selected[name] = {"identity": evidence, "administrative": spec['administrative'],
                           "roots": roots, "cwd": cwd}
     try:
-        return v24.normalize_approved_execution_profile({"version":1,"generation":secrets.token_hex(32),
+        return v24.normalize_approved_execution_profile({"version":1,"generation":generation or secrets.token_hex(32),
                                                          "default":default,"accounts":selected})
     except ControlPlaneError as exc:
         raise FullControlDenied(str(exc)) from exc
@@ -307,6 +322,193 @@ def approved_execution_account(profile: dict, name: str | None = None) -> Accoun
     account.launch_options()
     allowed_cwd(spec['cwd'],[root.rstrip('/')+'/**' for root in spec['roots']],account)
     return account
+
+
+PROFILE_PREFIX = "DRLINK_MCP_SERVER_"
+PROFILE_KEYS = frozenset(PROFILE_PREFIX + key for key in (
+    "SELF_ENABLED", "LOCAL_EXEC_ENABLED", "FULL_CONTROL_ENABLED", "ADMIN_ENABLED",
+    "ALLOWED_ROOTS", "EXEC_USER", "DEFAULT_CWD", "EXEC_ACCOUNTS", "READ_USER",
+    "LEGACY_ACCOUNT", "LEGACY_RULE_IDS")) | {"DRLINK_MCP_OAUTH_OPERATOR_IDENTITY"}
+PROFILE_JSON_KEYS = {PROFILE_PREFIX + "EXEC_ACCOUNTS", PROFILE_PREFIX + "LEGACY_RULE_IDS"}
+PROFILE_DROPIN = "etc/systemd/system/drlink-mcp-bridge.service.d/zz-native-full-control.conf"
+
+
+def _strict_profile_json(value):
+    def pairs(items):
+        result = {}
+        for key, item in items:
+            if key in result:
+                raise ValueError("duplicate profile JSON key")
+            result[key] = item
+        return result
+    def invalid_constant(_value):
+        raise ValueError("non-JSON profile constant")
+    try:
+        return json.loads(value, object_pairs_hook=pairs, parse_constant=invalid_constant)
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise FullControlDenied("Invalid or duplicate execution profile JSON") from exc
+
+
+def canonical_profile_environment(values):
+    """Normalize JSON object ordering/spacing, never account scope or list order."""
+    result = {}
+    for key, value in values.items():
+        if key not in PROFILE_KEYS or not isinstance(value, str):
+            raise FullControlDenied("Unexpected execution profile setting")
+        if key in PROFILE_JSON_KEYS:
+            result[key] = json.dumps(_strict_profile_json(value), sort_keys=True,
+                                     separators=(",", ":"), ensure_ascii=True)
+        else:
+            result[key] = value
+    return result
+
+
+def running_profile_environment_values(raw: bytes) -> dict:
+    """Extract only exact allowlisted byte keys; reject malformed managed values."""
+    if len(raw) > 1024 * 1024:
+        raise FullControlDenied("Running execution profile exceeds size limit")
+    allowed = {key.encode("ascii"): key for key in PROFILE_KEYS}
+    values = {}
+    for item in raw.split(b"\0"):
+        key, sep, value = item.partition(b"=")
+        if not sep or key not in allowed:
+            continue
+        name = allowed[key]
+        if name in values:
+            raise FullControlDenied("Duplicate running execution profile setting")
+        try:
+            values[name] = value.decode("utf-8")
+        except UnicodeError as exc:
+            raise FullControlDenied("Invalid running execution profile encoding") from exc
+    return values
+
+
+def managed_profile_environment(raw: bytes) -> dict:
+    """Read the product-generated systemd subset, not arbitrary unit syntax.
+
+    Only a single Service section and unique allowlisted Environment assignments
+    are accepted. No reset, continuation, expansion, other directives or
+    last-wins duplicate handling. Values retain exact whitespace and ordering
+    where these affect execution semantics.
+    """
+    if len(raw) > 1024 * 1024:
+        raise FullControlDenied("Execution profile exceeds size limit")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeError as exc:
+        raise FullControlDenied("Invalid execution profile encoding") from exc
+    if any(ord(c) < 32 and c not in "\t\r\n" or ord(c) == 127 for c in text):
+        raise FullControlDenied("Invalid execution profile characters")
+    values = {}
+    section = False
+    for line in text.split("\n"):
+        line = line.strip(" \t\r")
+        if not line or line.startswith(("#", ";")):
+            # systemd joins continued lines before interpreting comments.
+            if line.endswith("\\"):
+                raise FullControlDenied("Unsupported execution profile continuation")
+            continue
+        if line == "[Service]" and not section:
+            section = True
+            continue
+        match = re.fullmatch(r"Environment[ \t]*=[ \t]*(.+)", line)
+        if not section or not match:
+            raise FullControlDenied("Unexpected execution profile directive")
+        word = match.group(1)
+        if word.startswith('"'):
+            if not re.fullmatch(r'"(?:[^"\\\r\n]|\\["\\])*"', word):
+                raise FullControlDenied("Unsupported execution profile quoting")
+            word = re.sub(r'\\(["\\])', r'\1', word[1:-1])
+        elif word.startswith("'"):
+            if not re.fullmatch(r"'[^'\\\r\n]*'", word):
+                raise FullControlDenied("Unsupported execution profile quoting")
+            word = word[1:-1]
+        elif not re.fullmatch(r'[^\s"\x27\\]+', word):
+            raise FullControlDenied("Unsupported execution profile assignment")
+        # systemd specifier expansion: only escaped literal percent is accepted.
+        if "%" in word.replace("%%", ""):
+            raise FullControlDenied("Unsupported execution profile specifier")
+        key, sep, value = word.replace("%%", "%").partition("=")
+        if not sep or key not in PROFILE_KEYS or key in values:
+            raise FullControlDenied("Unexpected or duplicate execution profile setting")
+        values[key] = value
+    if not section or not values:
+        raise FullControlDenied("Missing execution profile settings")
+    return canonical_profile_environment(values)
+
+
+def read_managed_profile(root="/"):
+    """Read a trusted regular profile, including its parent directory chain."""
+    base = Path(root or "/")
+    target = base / PROFILE_DROPIN
+    current = base
+    for part in Path(PROFILE_DROPIN).parts:
+        current = current / part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            return None
+        if info.st_uid != 0 or info.st_mode & 0o022:
+            raise FullControlDenied("Unsafe execution profile ownership or mode")
+        if current == target:
+            if not stat.S_ISREG(info.st_mode):
+                raise FullControlDenied("Execution profile is not a regular file")
+        elif not stat.S_ISDIR(info.st_mode):
+            raise FullControlDenied("Unsafe execution profile directory")
+    with target.open("rb") as stream:
+        return managed_profile_environment(stream.read(1024 * 1024 + 1))
+
+
+def validate_managed_full_control_environment(values):
+    """Validate the supported singleton/multi-account managed field contract."""
+    values = canonical_profile_environment(values)
+    p = PROFILE_PREFIX
+    if any(values.get(p+key) != "1" for key in
+           ("SELF_ENABLED","LOCAL_EXEC_ENABLED","FULL_CONTROL_ENABLED")):
+        raise FullControlDenied("Managed execution profile gates are invalid")
+    if values.get(p+"ADMIN_ENABLED") not in ("0","1"):
+        raise FullControlDenied("Invalid managed administrator gate")
+    if not values.get(p+"ALLOWED_ROOTS"):
+        raise FullControlDenied("Missing managed roots")
+    entries = _profile_accounts(values)
+    if p+"EXEC_ACCOUNTS" in values:
+        if values.get(p+"EXEC_USER") != "" or values.get(p+"DEFAULT_CWD") != "" or p+"READ_USER" not in values:
+            raise FullControlDenied("Conflicting singleton and multi-account profile settings")
+        if (p+"LEGACY_ACCOUNT" in values) != (p+"LEGACY_RULE_IDS" in values):
+            raise FullControlDenied("Incomplete legacy account binding")
+        if values.get(p+"LEGACY_ACCOUNT") and values[p+"LEGACY_ACCOUNT"] not in entries:
+            raise FullControlDenied("Legacy execution account is unavailable")
+        legacy_execution_rule_ids(values)
+        reader = values[p+"READ_USER"]
+        if reader and reader not in entries:
+            raise FullControlDenied("Read-only execution account is unavailable")
+    else:
+        if any(p+key in values for key in ("READ_USER","LEGACY_ACCOUNT","LEGACY_RULE_IDS")):
+            raise FullControlDenied("Unexpected singleton account binding")
+        if values.get(p+"DEFAULT_CWD") != values[p+"ALLOWED_ROOTS"].split(os.pathsep)[0]:
+            raise FullControlDenied("Invalid singleton default directory")
+    identity = values.get("DRLINK_MCP_OAUTH_OPERATOR_IDENTITY")
+    if identity is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}",identity):
+        raise FullControlDenied("Invalid managed approval identity")
+    return values
+
+
+def managed_profile_consistency(values, root="/"):
+    """Read-only diagnostic shared with operator migration semantics."""
+    try:
+        stored = read_managed_profile(root)
+        if stored is None:
+            if values is not None and values.get(PROFILE_PREFIX+"FULL_CONTROL_ENABLED") == "1":
+                return "MISMATCH", "Running full-control profile has no managed settings file"
+            return "NOT_CONFIGURED", "No managed full-control profile"
+        stored = validate_managed_full_control_environment(stored)
+        if values is None:
+            return "UNVERIFIED", "Managed profile present; running Bridge environment unavailable"
+        if stored != canonical_profile_environment(values):
+            return "MISMATCH", "Stored execution profile differs from running Bridge"
+        return "MATCH", "Stored and running execution settings match"
+    except (FullControlDenied, OSError, UnicodeError, ValueError):
+        return "INVALID", "Managed execution profile is invalid or cannot be read safely"
 
 
 def execution_profile_status(settings: dict | None) -> dict:
@@ -369,7 +571,7 @@ def _profile_accounts(settings) -> dict:
             raise FullControlDenied("Native execution account is not configured")
         return {name: {"uid": None, "cwd": settings.get("DRLINK_MCP_SERVER_DEFAULT_CWD") or None}}
     try:
-        entries = json.loads(raw)
+        entries = _strict_profile_json(raw)
     except (ValueError, TypeError):
         raise FullControlDenied("Invalid local execution account profile") from None
     if not isinstance(entries, dict) or not entries or len(entries) > 128:
@@ -387,42 +589,6 @@ def _profile_accounts(settings) -> dict:
     return entries
 
 
-def server_execution_approval(root) -> dict | None:
-    """This Server's live approval record, or None when none was ever recorded.
-
-    Once recorded it is the complete execution-account authority: the service
-    environment can neither add an account nor outlive a withdrawal. root None
-    is a library fixture without an installed Server.
-    """
-    if root is None:
-        return None
-    from frp_server_config import load_server_execution_record, ConfigError
-    try:
-        record = load_server_execution_record(root)
-    except (ConfigError, OSError, ValueError) as exc:
-        raise FullControlDenied("Local execution approval cannot be verified") from exc
-    if record is not None and record["profile"] is None:
-        raise FullControlDenied("Local execution approval was withdrawn on this Server")
-    return record
-
-
-def execution_authority(root=None) -> tuple[dict[str, Account], dict]:
-    """Launchable accounts and the matching grant-resolver arguments."""
-    record = server_execution_approval(root)
-    if record is None:
-        accounts = eligible_accounts()
-        return accounts, {"legacy_account": legacy_execution_account(),
-                          "legacy_rule_ids": legacy_execution_rule_ids(),
-                          "reader_account": reader_execution_account(accounts)}
-    accounts = {}
-    for name in record["profile"]["accounts"]:
-        try:
-            accounts[name] = approved_execution_account(record["profile"], name)
-        except (FullControlDenied, OSError) as exc:
-            _LOG.debug("approved execution account unavailable (%s)", type(exc).__name__)
-    return accounts, {"approved_profile": record["profile"]}
-
-
 def legacy_execution_account(settings=None) -> str | None:
     settings = os.environ if settings is None else settings
     if "DRLINK_MCP_SERVER_EXEC_ACCOUNTS" in settings:
@@ -437,7 +603,7 @@ def legacy_execution_rule_ids(settings=None) -> dict[str, str] | None:
     if "DRLINK_MCP_SERVER_EXEC_ACCOUNTS" not in settings:
         return None
     try:
-        ids = json.loads(settings.get("DRLINK_MCP_SERVER_LEGACY_RULE_IDS", "{}") or "{}")
+        ids = _strict_profile_json(settings.get("DRLINK_MCP_SERVER_LEGACY_RULE_IDS", "{}") or "{}")
         if (not isinstance(ids, dict) or len(ids) > 256 or
                 any(not isinstance(key, str) or not key or not isinstance(value, str)
                     or (value and (len(value) != 64 or any(c not in "0123456789abcdef" for c in value)))
@@ -448,10 +614,7 @@ def legacy_execution_rule_ids(settings=None) -> dict[str, str] | None:
         raise FullControlDenied("Invalid migrated execution rule scope") from None
 
 
-def configured_account(name: str | None = None, *, settings=None, root=None) -> Account:
-    record = server_execution_approval(root)
-    if record is not None:
-        return approved_execution_account(record["profile"], name)
+def configured_account(name: str | None = None, *, settings=None) -> Account:
     settings = os.environ if settings is None else settings
     required = ("DRLINK_MCP_SERVER_SELF_ENABLED", "DRLINK_MCP_SERVER_LOCAL_EXEC_ENABLED",
                 "DRLINK_MCP_SERVER_FULL_CONTROL_ENABLED")
@@ -688,26 +851,16 @@ class FullControlRuntime:
         self.native_process_io = native_process_io_available()
         self._monitor_stop = threading.Event()
         self._monitor_thread = None
-        self._swept = time.monotonic()
-
-    def sweep_is_current(self) -> bool:
-        """False when the sweep that ends jobs after a withdrawal has stopped completing."""
-        monitor = self._monitor_thread
-        if monitor is None:
-            return True  # No job was ever started, so there is nothing to sweep.
-        return monitor.is_alive() and time.monotonic() - self._swept < SWEEP_STALE_SECONDS
 
     def _policy_plane(self):
         from drlink_control_plane import ControlPlane
         return ControlPlane(self.policy_root, read_only=True)
 
-    def _current_grant(self, plane, owner, account, cwd, grant_rule):
+    @staticmethod
+    def _current_grant(plane, owner, account, cwd, grant_rule):
         import drlink_v24 as v24
-        accounts, authority = execution_authority(self.policy_root)
-        if not grant_rule or accounts.get(account.name) != account:
+        if not grant_rule or configured_account(account.name) != account:
             return None
-        # A running job keeps its exact account; reader selection is per request.
-        authority.pop("reader_account", None)
         principal = plane.conn.execute("SELECT name FROM ai_principals WHERE id=?", (owner,)).fetchone()
         if principal is None:
             return None
@@ -720,13 +873,18 @@ class FullControlRuntime:
             plane, identity=principal["name"], principal_id=owner,
             destination=v24.SERVER_SELF_TARGET, capability="exec",
             local_accounts=[account.name], run_as=account.name, operand=cwd,
-            rule_id=grant_rule, validate_operand=validate, **authority)
+            legacy_account=legacy_execution_account(), legacy_rule_ids=legacy_execution_rule_ids(),
+            rule_id=grant_rule, validate_operand=validate)
         return result if result["action"] == "ALLOW" else None
 
     def _check_grant(self, owner, account, cwd, grant_rule, patterns=None):
         if self.policy_root is None:
             return True
         try:
+            from frp_server_config import server_legacy_execution_disabled
+            from drlink_control_db import execution_maintenance_pending
+            if execution_maintenance_pending(self.policy_root) or server_legacy_execution_disabled(self.policy_root):
+                return False
             plane = self._policy_plane()
             try:
                 grant = self._current_grant(plane, owner, account, cwd, grant_rule)
@@ -743,10 +901,13 @@ class FullControlRuntime:
             with self.lock:
                 jobs = [job for job in self.jobs.values() if not job.revoked and not job.done.is_set()]
             if not jobs:
-                self._swept = time.monotonic()
                 continue
             denied = []
             try:
+                from frp_server_config import server_legacy_execution_disabled
+                from drlink_control_db import execution_maintenance_pending
+                if execution_maintenance_pending(self.policy_root) or server_legacy_execution_disabled(self.policy_root):
+                    raise FullControlDenied("Native execution migration requires legacy job revocation")
                 plane = self._policy_plane()
                 try:
                     for job in jobs:
@@ -764,11 +925,9 @@ class FullControlRuntime:
                     self.revoke(job.owner, job.identifier)
                 except FullControlDenied:
                     pass
-            self._swept = time.monotonic()
 
     def _ensure_monitor(self):
         if self.policy_root is not None and self._monitor_thread is None:
-            self._swept = time.monotonic()
             self._monitor_thread = threading.Thread(target=self._monitor_grants,
                 name="drlink-native-job-grants", daemon=True)
             self._monitor_thread.start()
@@ -799,7 +958,7 @@ class FullControlRuntime:
             if job.revoked:
                 raise FullControlDenied("AI Access: job grant revoked")
         try:
-            account = configured_account(job.account.name, root=self.policy_root)
+            account = configured_account(job.account.name)
             if job.account != account:
                 raise FullControlDenied("Job execution profile changed")
         except (FullControlDenied, OSError):
@@ -881,7 +1040,7 @@ class FullControlRuntime:
 
     def start(self, owner: str, args: dict, patterns: list[str], *, git: bool = False,
               account_name: str | None = None, grant_rule: str | None = None) -> dict:
-        account = configured_account(account_name, root=self.policy_root)
+        account = configured_account(account_name)
         if not owner:
             raise FullControlDenied("Authenticated AI identity is required")
         cwd = allowed_cwd(args["cwd"] if "cwd" in args else default_cwd(account), patterns, account)
@@ -1008,25 +1167,141 @@ class FullControlRuntime:
             job.done.wait(3)
 
 
-def execute_file_action(action: str, arguments: dict, patterns: list[str],
-                        *, account_name: str | None = None, root=None) -> dict:
-    """Reuse the Agent operation implementation in the selected OS-account child."""
-    return execute_account_file_action(configured_account(account_name, root=root), action, arguments, patterns)
+_FILE_WORKER_VERIFIED = None
+_FILE_WORKER_VERIFY_LOCK = threading.Lock()
+
+
+def _trusted_worker_stat(path):
+    # Only the existing service/operator-owned native binary can be executed
+    # under a configured account. No request-supplied executable path.
+    st = path.lstat()
+    if (not stat.S_ISREG(st.st_mode) or not st.st_mode & 0o111
+            or st.st_mode & 0o022 or st.st_uid not in (0, os.geteuid())):
+        raise FullControlDenied("Unsafe Native file worker artifact")
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _native_file_worker():
+    global _FILE_WORKER_VERIFIED
+    # The installed Linux Server binary is already a managed asset. Select
+    # new worker mode only when the matching companion ABI is present.
+    if not sys.platform.startswith("linux") or open_native_file_ops() is None:
+        return None
+    machine = platform.machine().lower()
+    target = {"x86_64":"x86_64-unknown-linux-gnu","amd64":"x86_64-unknown-linux-gnu",
+              "aarch64":"aarch64-unknown-linux-gnu","arm64":"aarch64-unknown-linux-gnu"}.get(machine)
+    if target is None:
+        raise FullControlDenied("Unsupported Native file worker target")
+    # Existing source-test binary selector, usable only in a test root.
+    # Installed production selection has no external path override.
+    explicit = os.environ.get("DRLINK_MCP_SERVER_BINARY") if os.environ.get("DRLINK_TEST_ROOT") else None
+    binary = Path(explicit) if explicit else LIBRARY/"native"/target/"drlink-mcp-server"
+    if not binary.is_absolute():
+        raise FullControlDenied("Native file worker path must be absolute")
+    try:
+        fingerprint = _trusted_worker_stat(binary)
+        if explicit:
+            return binary
+        for directory in (binary.parent, binary.parent.parent, LIBRARY):
+            directory_stat = directory.lstat()
+            if (not stat.S_ISDIR(directory_stat.st_mode) or directory_stat.st_mode & 0o022
+                    or directory_stat.st_uid not in (0,os.geteuid())):
+                raise FullControlDenied("Unsafe Native file worker directory")
+        record = binary.with_name("mcp-server-build.json")
+        record_stat = record.lstat()
+        if (not stat.S_ISREG(record_stat.st_mode) or record_stat.st_mode & 0o022
+                or record_stat.st_uid not in (0,os.geteuid())):
+            raise FullControlDenied("Unsafe Native file worker provenance")
+        cache_key = (str(binary), fingerprint, record_stat.st_ino,
+                     record_stat.st_mtime_ns, record_stat.st_ctime_ns)
+        with _FILE_WORKER_VERIFY_LOCK:
+            if _FILE_WORKER_VERIFIED != cache_key:
+                metadata = json.loads(record.read_text(encoding="utf-8"))
+                sources = metadata.get("sources",{})
+                required = ("native/drlink-mcp-server/src/file_worker.rs",
+                            "native/drlink-mcp-runtime/src/file_ops.rs")
+                if (metadata.get("target") != target or not all(sources.get(p) for p in required)
+                        or hashlib.sha256(binary.read_bytes()).hexdigest() != metadata.get("binary")
+                        or _trusted_worker_stat(binary) != fingerprint):
+                    raise FullControlDenied("Native file worker provenance mismatch")
+                _FILE_WORKER_VERIFIED = cache_key
+        return binary
+    except (OSError, ValueError, AttributeError, TypeError) as exc:
+        raise FullControlDenied("Native file worker unavailable or unverified") from exc
 
 
 def _worker_time_left(timeout, authority_deadline):
     if authority_deadline is None:
         return timeout
-    remaining = min(timeout, authority_deadline - time.monotonic())
-    if remaining <= 0:
-        raise FullControlDenied("Native file operation authority expired")
+    remaining=min(timeout,authority_deadline-time.monotonic())
+    if remaining<=0:
+        raise FullControlDenied('Native file operation authority expired')
     return remaining
+
+
+def _capture_file_worker(argv, account, encoded, timeout=35, authority_deadline=None):
+    options=account.launch_options()
+    timeout=_worker_time_left(timeout,authority_deadline)
+    proc = subprocess.Popen(argv,cwd="/",env=account.environment(),
+                            stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                            start_new_session=True,close_fds=True,**options)
+    native = capture_process(proc,input_data=encoded,timeout_seconds=timeout,
+                             stdout_limit=2*WINDOW,stderr_limit=0)
+    if native is not None:
+        if native["timed_out"]:
+            raise FullControlDenied("Native file operation timed out")
+        raw = native["stdout"]
+        truncated = native["stdout_truncated"]
+    else:
+        try:
+            raw,_ = proc.communicate(encoded,timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid,signal.SIGKILL)
+            proc.communicate()
+            raise FullControlDenied("Native file operation timed out") from None
+        truncated = len(raw)>2*WINDOW
+    if proc.returncode:
+        raise FullControlDenied("Native file worker failed")
+    return raw,truncated
+
+
+def _execute_native_file_action(binary, action, arguments, patterns, account, timeout=35, authority_deadline=None):
+    try:
+        if action == "list_processes":
+            # Same ps columns/locale and five-second timeout; no Python
+            # interpreter child merely to launch ps and slice the first 200 lines.
+            raw,truncated = _capture_file_worker(["ps","-eo","pid,user,comm"],account,b"",min(5,timeout),authority_deadline)
+            return process_list_result(raw, truncated, encoding="utf-8")
+        target = prepare_native_file_path(action,arguments.get("path") or "",patterns)
+        allowed_path(str(target),patterns,account)
+        content = decode_file_content(arguments) if action in ("write_file","upload_file") else b""
+        path = os.fsencode(target)
+        if not path or len(path)>4096 or len(content)>WINDOW:
+            raise FullControlDenied("Native file request too large")
+        op = 1 if action in ("read_file","download_file") else 2 if action in ("write_file","upload_file") else 3
+        frame = b"DRF1"+struct.pack("!BII",op,len(path),len(content))+path+content
+        raw,overflow = _capture_file_worker([str(binary),"--file-worker-v1"],account,frame,timeout,authority_deadline)
+        if overflow or len(raw)<9 or raw[:4]!=b"DRF1" or raw[8]>1 or len(raw)>9+WINDOW:
+            raise FullControlDenied("Invalid Native worker response")
+        code = struct.unpack("!i",raw[4:8])[0]
+        if (code or op!=1) and (raw[8] or len(raw)!=9):
+            raise FullControlDenied("Invalid Native worker response")
+        return native_file_result(action,target,content,code,raw[9:],bool(raw[8]))
+    except LocalFileNotFound:
+        raise FullControlFileNotFound("File does not exist") from None
+    except (ControlPlaneError, OSError, ValueError) as exc:
+        raise FullControlDenied("Native file operation denied by account or path policy") from exc
+
+
+def execute_file_action(action: str, arguments: dict, patterns: list[str],
+                        *, account_name: str | None = None) -> dict:
+    """Reuse the Agent operation implementation in the selected OS-account child."""
+    return execute_account_file_action(configured_account(account_name), action, arguments, patterns)
 
 
 def execute_account_file_action(account: Account, action: str, arguments: dict, patterns: list[str], *, timeout=35, authority_deadline=None) -> dict:
     """Shared account-scoped File/Process Worker; account is executor-owned."""
-    options = account.launch_options()
-    timeout = _worker_time_left(timeout, authority_deadline)
+    account.launch_options()
     if action not in FILE_ACTIONS:
         raise FullControlDenied("Unknown Native file/process action")
     if not isinstance(arguments, dict):
@@ -1039,6 +1314,31 @@ def execute_account_file_action(account: Account, action: str, arguments: dict, 
     encoded = json.dumps(request).encode("utf-8")
     if len(encoded) > 2 * WINDOW:
         raise FullControlDenied("Native file request too large")
+    # Preserve the old child-side policy evaluation for rule aliases whose
+    # realpath may differ by OS account. Canonical rules can safely use the
+    # one parent decision + the child's descriptor/no-follow checks.
+    canonical_rules = all(
+        os.path.realpath(prefix) == os.path.abspath(prefix)
+        for prefix in (str(rule or "").removesuffix("/**").rstrip("/") or "/"
+                       for rule in patterns)
+    )
+    compatible = action == "list_processes" or canonical_rules
+    try:
+        binary = _native_file_worker() if compatible else None
+    except Exception:
+        record_file_worker_path("rejected")
+        raise
+    if binary is not None:
+        record_file_worker_path("direct_ps" if action == "list_processes" else "native_binary")
+        return _execute_native_file_action(binary,action,arguments,patterns,account,timeout,authority_deadline)
+    if not compatible:
+        record_file_worker_path("python_account_alias")
+    elif os.environ.get("DRLINK_MCP_RUNTIME", "auto").strip().lower() == "python":
+        record_file_worker_path("python_explicit")
+    else:
+        record_file_worker_path("python_unavailable")
+    options=account.launch_options()
+    timeout=_worker_time_left(timeout,authority_deadline)
     proc = subprocess.Popen([sys.executable, "-I", str(Path(__file__).resolve()), "--file-worker"],
                             cwd="/", env=account.environment(), stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -1119,6 +1419,227 @@ def _peer_is_service_user(connection: socket.socket) -> bool:
     except (OSError, AttributeError, struct.error):
         return False
     return uid == os.geteuid()
+
+
+class NativeServerRuntime:
+    """Server-self adapter for the existing durable account-bound JobSupervisor.
+
+    The installed authority must explicitly supply its protected local approval
+    reader and verified owner watchdog. No command, account, lease or profile
+    supplied by MCP can select this runtime or create an approval.
+    """
+    host_id = "server:self"
+
+    def __init__(self, *, supervisor, profile_reader, policy_root):
+        if not callable(profile_reader) or not policy_root:
+            raise FullControlDenied("Native Server execution authority unavailable")
+        self.supervisor = supervisor
+        self.profile_reader = profile_reader
+        self.policy_root = policy_root
+
+    def profile_snapshot(self):
+        import drlink_v24 as v24
+        if (not self.supervisor.owner_watchdog_ready() or
+                any(os.environ.get("DRLINK_MCP_SERVER_"+key,"1")!="1" for key in
+                    ("SELF_ENABLED","LOCAL_EXEC_ENABLED","FULL_CONTROL_ENABLED"))):
+            raise FullControlDenied("Native Server execution owner or profile unavailable")
+        try:
+            profile = v24.normalize_approved_execution_profile(self.profile_reader())
+        except (ControlPlaneError, OSError, ValueError, TypeError) as exc:
+            raise FullControlDenied("Native Server execution approval unavailable") from exc
+        accounts = {}
+        for name in profile["accounts"]:
+            try:
+                account = approved_execution_account(profile,name)
+                # Native approval explicitly carries administrative intent;
+                # absent legacy flags create no grant. Honor explicit legacy
+                # disable as an additional ceiling without requiring a drop-in.
+                if account.uid==0 and (not account.approved_administrative
+                        or os.environ.get("DRLINK_MCP_SERVER_ADMIN_ENABLED","1")!="1"):
+                    continue
+                accounts[name] = account
+            except (FullControlDenied,OSError) as exc:
+                _LOG.debug('Approved native account excluded from current snapshot: %s',type(exc).__name__)
+        return profile,accounts
+
+    def _grant(self, owner, account, profile, rule_id, capability, operand):
+        import drlink_v24 as v24
+        from drlink_control_plane import ControlPlane
+        if not owner or not rule_id:
+            raise FullControlDenied("Native Server execution grant unavailable")
+        plane = ControlPlane(self.policy_root,read_only=True)
+        try:
+            principal = plane.conn.execute("SELECT name FROM ai_principals WHERE id=?",(owner,)).fetchone()
+            if principal is None:
+                raise FullControlDenied("Native Server execution identity changed")
+            def validate(_name,patterns,value):
+                try:
+                    if capability=="exec":
+                        return allowed_cwd(value,patterns,account)==operand
+                    if capability!="list_processes":
+                        allowed_path(value,patterns,account)
+                    return True
+                except (FullControlDenied,OSError,ValueError,TypeError):
+                    return False
+            grant = v24.resolve_ai_execution_grant(plane,identity=principal["name"],principal_id=owner,
+                destination=self.host_id,capability=capability,local_accounts=[account.name],
+                run_as=account.name,operand=operand,rule_id=rule_id,
+                approved_profile=profile,validate_operand=validate)
+            if grant["action"]!="ALLOW":
+                raise FullControlDenied("AI Access: Native Server execution grant revoked")
+            return grant
+        finally:
+            plane.close()
+
+    @staticmethod
+    def _evidence(grant):
+        return {"rule_id":grant["winner"]["id"],"rule_version":grant["winner"]["row_version"],
+                "patterns":list(grant["patterns"]),"execution_identity":grant["execution_identity"]}
+
+    def _binding(self,owner,account_name,rule_id,capability,operand,grant_evidence):
+        profile,accounts=self.profile_snapshot()
+        account=accounts.get(account_name)
+        if account is None or not isinstance(grant_evidence,dict):
+            raise FullControlDenied("Approved Native Server account unavailable")
+        grant=self._grant(owner,account,profile,rule_id,capability,operand)
+        if self._evidence(grant)!=self._evidence(grant_evidence):
+            raise FullControlDenied("AI Access: Native Server grant changed before launch")
+        return account,{"version":1,"kind":"server-self","account":account.name,
+            "uid":account.uid,"identity":account.approved_identity,"profile_digest":identity_digest(profile),
+            "capability":capability,"operand":operand,**self._evidence(grant)}
+
+    def _current(self,owner,binding):
+        try:
+            profile,accounts=self.profile_snapshot()
+            account=accounts.get(binding["account"])
+            if (account is None or binding.get("version")!=1 or binding.get("kind")!="server-self"
+                    or account.uid!=binding["uid"] or account.approved_identity!=binding["identity"]
+                    or identity_digest(profile)!=binding["profile_digest"]):
+                return False
+            grant=self._grant(owner,account,profile,binding["rule_id"],binding["capability"],binding["operand"])
+            return all(binding[key]==value for key,value in self._evidence(grant).items())
+        except (FullControlDenied,ControlPlaneError,OSError,ValueError,TypeError,KeyError):
+            return False
+
+    def _supervisor_call(self,method,*args,**kwargs):
+        from drlink_agent_jobs import JobError
+        try:
+            return getattr(self.supervisor,method)(*args,**kwargs)
+        except JobError as exc:
+            raise FullControlDenied(str(exc)) from exc
+
+    def _record(self,owner,identifier,*,current=True):
+        record=self._supervisor_call("native_binding",identifier,owner,self.host_id)
+        binding=record["authority"]
+        if (binding.get("kind")!="server-self" or binding.get("capability")!="exec"
+                or binding.get("job_id")!=identifier
+                or record["account"]!=binding.get("account") or record["identity"]!=binding.get("identity")):
+            raise FullControlDenied("Native Server job binding unavailable")
+        if current and not self._current(owner,binding):
+            # The owner sweep independently fences the process even if this
+            # request cannot stop a pending or uncertain submission.
+            raise FullControlDenied("AI Access: Native Server job grant revoked")
+        return record
+
+    def grant_context(self,owner,identifier):
+        binding=self._record(owner,identifier)["authority"]
+        return {"cwd":binding["operand"],"account":binding["account"],"uid":binding["uid"],
+                "rule_id":binding["rule_id"]}
+
+    def context(self,owner,identifier):
+        return self.grant_context(owner,identifier)["cwd"]
+
+    def revoke(self,owner,identifier):
+        self._record(owner,identifier,current=False)
+        self._supervisor_call("stop",identifier,owner)
+
+    def start(self,owner,args,patterns,*,git=False,account_name=None,grant_rule=None,grant_evidence=None):
+        account,binding=self._binding(owner,account_name,grant_rule,"exec",args["cwd"],grant_evidence)
+        cwd=allowed_cwd(args["cwd"],patterns,account)
+        if cwd!=binding["operand"] or list(patterns)!=binding["patterns"]:
+            raise FullControlDenied("Native Server command scope changed")
+        argv=args.get("argv")
+        command=args.get("command")
+        if command is not None:
+            if argv is not None or not isinstance(command,str) or not command.strip() or "\x00" in command or git:
+                raise FullControlDenied("Supply one shell command or one argv array")
+        elif (not isinstance(argv,list) or not argv or any(not isinstance(arg,str) for arg in argv)
+                or (git and Path(argv[0]).name!="git")):
+            raise FullControlDenied("Invalid native command argv")
+        timeout=_integer(args.get("timeout_seconds"),3600,86400)
+        wait_ms=_integer(args.get("wait_ms"),1000,5000)
+        if timeout<=2:
+            raise FullControlDenied("Native process timeout must include startup and stop budget")
+        now=time.monotonic()
+        deadline=now+timeout
+        identifier="sj_"+secrets.token_hex(16)
+        binding["job_id"]=identifier
+        self._supervisor_call("reap_expired")
+        # Local current policy is the authority; no synthetic remote signature
+        # or renewable credential is minted. The owner sweep and OS hard ceiling
+        # independently contain stalled/revoked jobs.
+        self._supervisor_call("start",identifier,command,owner=owner,host_id=self.host_id,
+            execution_timeout=timeout,retention_ttl=600,account=account,cwd=cwd,patterns=patterns,
+            authority=binding,authority_deadline=deadline,authority_check=lambda:self._current(owner,binding),
+            launch_deadline=min(deadline,now+8),renewable=True,native_argv=argv)
+        return self.poll(owner,identifier,wait_ms=wait_ms)
+
+    @staticmethod
+    def _page(page):
+        raw=base64.b64decode(page["data_b64"],validate=True)
+        return {"text":raw.decode("utf-8","replace"),"data_b64":page["data_b64"],
+                "next_cursor":page["next_cursor"],"total_bytes":page["size"],
+                "truncated_before":page["truncated_before"],"cursor_was_evicted":False}
+
+    def poll(self,owner,identifier,*,stdout_cursor=0,stderr_cursor=0,wait_ms=0):
+        record=self._record(owner,identifier)
+        result=self._supervisor_call("poll",identifier,owner,
+            stdout_cursor=_integer(stdout_cursor,0,2**63-1),
+            stderr_cursor=_integer(stderr_cursor,0,2**63-1),wait_ms=_integer(wait_ms,0,5000))
+        self._record(owner,identifier)
+        binding=record["authority"]
+        active=result["state"] in ("STARTING","RUNNING")
+        exit_status=result["exit_status"]
+        if exit_status is None and result.get("signal") is not None:
+            exit_status=-result["signal"]
+        incomplete=result["state"] in ("UNKNOWN","OUTPUT_LIMIT")
+        return {"job_id":identifier,"state":"running" if active else "completed",
+            "exit_status":exit_status,"timed_out":result["state"]=="TIMEOUT",
+            "output_complete":not active and not incomplete,
+            "error":result["reason"] if incomplete else None,
+            "stdout":self._page(result["stdout"]),"stderr":self._page(result["stderr"]),
+            "execution_user":binding["account"],"cwd":binding["operand"],
+            "fingerprint":record["fingerprint"][:16],
+            "duration_ms":max(0,int(((result["finished_at"] or time.time())-result["started_at"])*1000))}
+
+    def send(self,owner,identifier,data,*,eof=False):
+        record=self._record(owner,identifier)
+        if not isinstance(data,str) or not isinstance(eof,bool) or len(data.encode("utf-8"))>PAGE:
+            raise FullControlDenied("Invalid bounded process input")
+        raw=data.encode("utf-8")
+        # The common supervisor accepts the whole request or fences uncertain
+        # partial input. Do not invite retry after an unconfirmed receipt.
+        result=self._supervisor_call("continue_native",record["authority"],owner,self.host_id,
+            record["account"],record["identity"],{"job_action":"job_input",
+            "data_b64":base64.b64encode(raw).decode("ascii"),"eof":eof},
+            deadline=time.monotonic()+5)
+        return {"job_id":identifier,"accepted_bytes":len(raw),"input_closed":not result["stdin_open"]}
+
+    def stop(self,owner,identifier):
+        self._record(owner,identifier)
+        self._supervisor_call("stop",identifier,owner)
+        return self.poll(owner,identifier)
+
+    def file_action(self,owner,action,arguments,patterns,*,account_name,grant_rule,grant_evidence):
+        operand=arguments.get("path") or None
+        account,binding=self._binding(owner,account_name,grant_rule,action,operand,grant_evidence)
+        if list(patterns)!=binding["patterns"] or not self._current(owner,binding):
+            raise FullControlDenied("AI Access: Native Server file/process grant changed")
+        return execute_account_file_action(account,action,arguments,patterns,timeout=30,
+                                           authority_deadline=time.monotonic()+30)
+
+    def close(self):
+        self.supervisor.shutdown_children()
 
 
 class _FullControlHandler(socketserver.StreamRequestHandler):

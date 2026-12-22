@@ -33,7 +33,7 @@ from drlink_control_db import (
     runtime_dir,
     utc_now_iso,
 )
-from drlink_control_plane import ControlPlane, coherent_read
+from drlink_control_plane import ControlPlane, RequestSpoolMaintenance, coherent_read
 import drlink_transitions as _transitions
 
 DECISION_ALLOW = "ALLOW"
@@ -107,8 +107,12 @@ def root_from_cfg(cfg: Optional[dict] = None) -> Optional[str]:
     return None
 
 
-def open_plane(cfg: Optional[dict] = None, root: Optional[str] = None) -> ControlPlane:
-    return ControlPlane(root or root_from_cfg(cfg))
+def open_plane(cfg: Optional[dict] = None, root: Optional[str] = None, *,
+               spool_maintenance: Optional[RequestSpoolMaintenance] = None) -> ControlPlane:
+    resolved = root or root_from_cfg(cfg)
+    if spool_maintenance is None:
+        return ControlPlane(resolved)
+    return ControlPlane(resolved, spool_maintenance=spool_maintenance)
 
 
 @coherent_read
@@ -243,7 +247,11 @@ def build_proxy_map(plane: ControlPlane) -> dict[str, dict]:
             "public_port": svc["public_port"],
             "client_label": label,
             "hostname": hostname,
-            "enabled": bool(svc["enabled"]),
+            # The legacy/public TCP policy lane must never grant FQDN intent.
+            # A future qualified internal lane needs an explicit admission
+            # contract; a generic enabled bit is not that contract.
+            "enabled": bool(svc["enabled"]) and not (
+                "publication_mode" in svc.keys() and svc["publication_mode"] == "fqdn"),
             "target_mode": svc["target_mode"],
             "target_host": svc["target_host"],
             "target_port": int(svc["target_port"] or 0),
@@ -323,6 +331,10 @@ def authorize_remote(
     proxy_name: str,
     source_ip: str,
     validated_revision: Optional[int] = None,
+    expected_fixture_binding: Optional[dict] = None,
+    expected_relay_binding: Optional[dict] = None,
+    verified_public_relay_lease: Optional[dict] = None,
+    restart_callback: Optional[tuple] = None,
 ) -> dict:
     """Authorize an inbound NewUserConn using canonical Remote Access rules.
 
@@ -359,22 +371,135 @@ def authorize_remote(
         result["reason"] = REASON_GENERATION_MISMATCH if gen["mismatch"] else REASON_DB_UNAVAILABLE
         return result
 
+    restart_publication=None
     try:
-        mapped = build_proxy_map(plane).get(proxy_name)
+        # The sticky hold still dominates ordinary maps. Only a current
+        # installed callback from the exact selected native process may
+        # establish a candidate binding for the canonical policy evaluator.
+        from frp_frontend import port_rollback_candidate_fenced,current_restart_serving_publication
+        if port_rollback_candidate_fenced(plane,proxy_name):
+            if (not isinstance(restart_callback,tuple) or len(restart_callback)!=2
+                    or expected_relay_binding is not None or expected_fixture_binding is not None
+                    or verified_public_relay_lease is not None):
+                result["reason"]="PORT_ROLLBACK_CANDIDATE_NOT_ACTIVE"
+                return result
+            content,connection=restart_callback
+            if parse_remote_addr(content.get("remote_addr"))!=result["source_ip"]:
+                raise ValueError("restart serving callback source changed")
+            restart_publication=current_restart_serving_publication(plane,proxy_name,content,connection)
+            candidates=[v for v in build_proxy_map(plane).values() if v["published_id"]==restart_publication]
+            if not candidates or not all(item==candidates[0] for item in candidates) or not candidates[0]["enabled"]:
+                raise ValueError("restart serving canonical policy projection changed")
+            mapped=candidates[0]
+        else:
+            mapped = build_proxy_map(plane).get(proxy_name)
     except ControlPlaneError as exc:
         result["reason"] = str(exc)
+        return result
+    except (ValueError,TypeError,KeyError,OSError,RuntimeError,AttributeError):
+        result["reason"]=REASON_AUTHORIZATION_ERROR
         return result
 
     if mapped is None:
         result["reason"] = REASON_UNMAPPED_PROXY
         return result
 
+    public_web_admitted=False
+    if verified_public_relay_lease is not None and expected_relay_binding is None:
+        result["reason"]="RELAY_SESSION_BINDING_MISMATCH"
+        return result
+    if expected_relay_binding is not None:
+        # A private native callback carries an additional exact route binding.
+        # It is never an activation grant. Keep pending FQDN deny in the common
+        # map and use the same canonical Remote Access evaluator.
+        try:
+            from drlink_upgrade_reconcile import resolve_authoritative_remote_target
+            from drlink_mgmt_sync import pending_web_service_review, pending_web_destination_review
+            binding=expected_relay_binding
+            if expected_fixture_binding is not None or not isinstance(binding,dict):
+                raise ValueError("ambiguous relay scope")
+            if verified_public_relay_lease is not None:
+                from frp_frontend import web_relay_policy_route
+                binding=web_relay_policy_route(verified_public_relay_lease,binding)
+            publication=plane.conn.execute(
+                "SELECT * FROM published_services WHERE id=? AND released=0",
+                (mapped["published_id"],)).fetchone()
+            epoch=plane.conn.execute("SELECT epoch FROM server_epoch WHERE id=1").fetchone()
+            # A parallel Port migration can enter only through the exact
+            # installed public lease proof, not through an ordinary callback
+            # or a qualification binding. The legacy policy lane is unchanged.
+            parallel=False
+            if publication is not None and publication["publication_mode"]=="port":
+                from frp_frontend import _port_web_migrations
+                parallel=(verified_public_relay_lease is not None
+                          and publication["id"] in _port_web_migrations(plane))
+            if (publication is None or (not parallel and (
+                    publication["publication_mode"]!="fqdn" or publication["public_port"] is not None))
+                    or epoch is None
+                    or binding.get("server_epoch")!=epoch[0]
+                    or binding.get("publication_id")!=mapped["published_id"]
+                    or binding.get("generation")!=int(publication["row_version"])
+                    or binding.get("owner_id")!=mapped["client_id"]
+                    or binding.get("proxy_name")!=proxy_name
+                    or any(binding.get(k)!=mapped[k] for k in ("target_mode","target_host","target_port"))):
+                raise ValueError("relay route binding mismatch")
+            obj=plane.conn.execute("SELECT name FROM service_objects WHERE id=?",
+                                   (mapped["service_object_id"],)).fetchone()
+            if obj is None:
+                raise ValueError("relay Service Object unavailable")
+            target=resolve_authoritative_remote_target(plane,destination=mapped["destination_name"],
+                owner_client_id=mapped["client_id"],service_name=obj[0])
+            review={"service":pending_web_service_review(target["service_object"]),
+                    "destination":pending_web_destination_review(plane,mapped["client_id"],
+                        mapped["destination_name"],resolved=target)}
+            from frp_frontend import _web_ingress_digest
+            if _web_ingress_digest(review)!=binding.get("selector_digest"):
+                raise ValueError("relay selector changed")
+            if verified_public_relay_lease is not None:
+                from frp_frontend import assert_current_public_web_admission
+                public_web_admitted=assert_current_public_web_admission(
+                    plane,binding,verified_public_relay_lease) is True
+                if not public_web_admitted:
+                    raise ValueError("public Web activation proof unavailable")
+        except Exception:
+            result["reason"]="RELAY_SESSION_BINDING_MISMATCH"
+            return result
+
+    if expected_fixture_binding is not None:
+        # Additional restriction only; never grants a pending service or
+        # replaces canonical ordered Remote Access evaluation.
+        row = plane.conn.execute("SELECT row_version FROM published_services WHERE id=?",
+                                 (mapped["published_id"],)).fetchone()
+        epoch = plane.conn.execute("SELECT epoch FROM server_epoch WHERE id=1").fetchone()
+        if (not isinstance(expected_fixture_binding,dict)
+                or mapped["published_id"] != expected_fixture_binding.get("publication_id")
+                or mapped["client_id"] != expected_fixture_binding.get("owner_id")
+                or proxy_name != expected_fixture_binding.get("proxy_name")
+                or row is None or int(row[0]) != expected_fixture_binding.get("generation")
+                or epoch is None or epoch[0] != expected_fixture_binding.get("server_epoch")
+                or mapped["target_mode"] != expected_fixture_binding.get("target_mode")
+                or mapped["target_host"] != expected_fixture_binding.get("target_host")
+                or mapped["target_port"] != expected_fixture_binding.get("target_port")
+                or (mapped["public_port"] is not None and mapped["public_port"] != expected_fixture_binding.get("relay_port"))):
+            result["reason"] = "RELAY_FIXTURE_BINDING_MISMATCH"
+            return result
+
     result["client_id"] = mapped["client_id"]
     result["service_id"] = mapped["service_id"]
     result["public_port"] = mapped.get("public_port")
     result["client_label"] = mapped.get("client_label") or None
 
-    if not mapped.get("enabled", True):
+    if not public_web_admitted:
+        try:
+            from frp_frontend import port_web_legacy_fenced
+            if restart_publication!=mapped["published_id"] and port_web_legacy_fenced(plane,mapped["published_id"]):
+                result["reason"]="PORT_MIGRATION_LEGACY_FENCED"
+                return result
+        except (ValueError,TypeError,KeyError):
+            result["reason"]=REASON_AUTHORIZATION_ERROR
+            return result
+
+    if not mapped.get("enabled", True) and not public_web_admitted:
         result["reason"] = REASON_SERVICE_DISABLED
         return result
 
@@ -545,6 +670,7 @@ def authorize_fixed_tcp(
     source_ip: str,
     validated_revision: Optional[int] = None,
     admitted: bool = False,
+    candidate_ips: Optional[list[str]] = None,
 ) -> dict:
     gen = generation_status(plane, "internet", validated_revision=validated_revision)
     result = {
@@ -557,6 +683,7 @@ def authorize_fixed_tcp(
         "hostname": None,
         "port": None,
         "relay_name": None,
+        "authorized_candidates": [],
     }
     if not gen["healthy"]:
         result["reason"] = REASON_GENERATION_MISMATCH if gen["mismatch"] else REASON_DB_UNAVAILABLE
@@ -613,9 +740,11 @@ def authorize_fixed_tcp(
         hostname=result["hostname"],
         port=result["port"],
         protocol="tcp",
+        candidate_ips=candidate_ips,
         validated_revision=validated_revision,
         admitted=admitted,
     )
+    result["authorized_candidates"] = list(policy.get("authorized_candidates") or [])
     result["decision"] = policy["decision"]
     result["reason"] = policy["reason"]
     result["policy_generation"] = policy.get("policy_generation")
