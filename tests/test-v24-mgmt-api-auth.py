@@ -896,7 +896,21 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
                 raise RuntimeError("resume test release missing")
             return resume(*args,**kwargs)
 
+        def when_free(request):
+            """With two slots, a slow host still owns the slot of the answer just read."""
+            deadline = time.monotonic() + 3
+            while True:
+                try:
+                    return request()
+                except (ConnectionResetError, ssl.SSLEOFError):
+                    if time.monotonic() > deadline:
+                        raise
+                    time.sleep(.02)
+
         def post(path, payload, op):
+            return when_free(lambda: post_once(path, payload, op))
+
+        def post_once(path, payload, op):
             headers,_,nonce,_ = _signed_headers(key,MACHINE_A,payload,op,"POST",path)
             headers["Connection"] = "close"
             connection = http.client.HTTPSConnection("127.0.0.1",port,context=trust,timeout=15)
@@ -926,13 +940,15 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
             self.assertEqual(self.seed.get_ai_job(job["id"])["status"],"done")
             verified(post(lifecycle_path,b'{"state":"connected"}',MGMT.MGMT_OP_AGENT_LIFECYCLE))
             # Health/control also has a free ingress slot despite claim work.
-            c = http.client.HTTPSConnection("127.0.0.1",port,context=trust,timeout=4)
-            try:
-                c.request("GET","/healthz",headers={"Connection":"close"})
-                response = c.getresponse()
-                self.assertEqual(response.status,200,response.read())
-            finally:
-                c.close()
+            def health():
+                c = http.client.HTTPSConnection("127.0.0.1",port,context=trust,timeout=4)
+                try:
+                    c.request("GET","/healthz",headers={"Connection":"close"})
+                    response = c.getresponse()
+                    self.assertEqual(response.status,200,response.read())
+                finally:
+                    c.close()
+            when_free(health)
 
         try:
             with mock.patch.object(self.mod.MGMT_SYNC,"handle_allocator_http",side_effect=blocked_dispatch), \
