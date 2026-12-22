@@ -456,6 +456,100 @@ class RealManagedHostExecutorTests(unittest.TestCase):
                 worker_stop.set();self._threads[-1].join(timeout=10)
             supervisor.shutdown_children()
 
+    @unittest.skipUnless(sys.platform.startswith('linux') and os.geteuid()==0 and Path('/run/systemd/system').is_dir(),
+                         'native account commands require a root Linux fixture with systemd')
+    def test_uei_separate_jobs_normal_explicit_root_normal_need_host_and_rule(self):
+        import pwd
+        import drlink_v24_runtime as runtime
+        import drlink_mcp_full_control as full
+        import drlink_v24 as v24
+        from drlink_agent_jobs import JobSupervisor
+        candidates=[u for u in pwd.getpwall() if 1000<=u.pw_uid<60000 and Path(u.pw_dir).is_dir()]
+        if not candidates:
+            self.skipTest('No existing nonprivileged local account with HOME')
+        normal=next((u for u in candidates if u.pw_name=='aella'),candidates[0])
+        self.assertNotEqual(normal.pw_uid,0)
+        Path(self.agent_a_tmp).chmod(0o711)
+        os.chown(self.agent_a_root,normal.pw_uid,normal.pw_gid)
+        Path(self.agent_a_tmp,'etc/frp/client-state.json').chmod(0o600)
+        rule=self.plane.conn.execute('SELECT id FROM ai_policy_rules WHERE name=?',('ops-'+HOST_A,)).fetchone()[0]
+        def rule_accounts(*names):
+            binding=v24.normalize_ai_execution_binding({'default':normal.pw_name,'accounts':list(names)})
+            self.plane.conn.execute('UPDATE ai_policy_rules SET execution_json=?,row_version=row_version+1 WHERE id=?',
+                (json.dumps(binding),rule));self.plane.commit_if_autonomous()
+        def host_accounts(*names):
+            spec={'administrative':False,'roots':[str(self.agent_a_root)],'cwd':str(self.agent_a_root)}
+            accounts={n:dict(spec,administrative=(n=='root')) for n in names}
+            profile=full.approve_execution_profile(normal.pw_name,accounts)
+            current=runtime.load_agent_execution_record(self.agent_a_tmp)
+            runtime.persist_approved_agent_execution(self.agent_a_tmp,profile,
+                expected_generation=None if current is None else current['generation'])
+            return profile
+        def settled(profile):
+            # The running Agent reports the approval it holds on its next claim.
+            until=time.monotonic()+10
+            while time.monotonic()<until:
+                stored=self.plane.conn.execute('SELECT ai_execution_profile_json FROM clients WHERE id=?',(MACHINE_A,)).fetchone()[0]
+                if (stored is None)==(profile is None) and (profile is None or json.loads(stored)['generation']==profile['generation']):
+                    return
+                time.sleep(.1)
+            self.fail('Agent never reported the changed local approval')
+        def job_count():
+            return self.plane.conn.execute('SELECT COUNT(*) FROM ai_jobs').fetchone()[0]
+        def uid(**selection):
+            result=self._call('exec',command='id -u',**selection)
+            self.assertFalse(result.get('isError'),result)
+            return json.loads(self._text(result))['stdout'].strip()
+        def rejected(**selection):
+            # The command would leave a file behind if any account ever ran it.
+            marker=self.agent_a_root/'must-not-run'
+            before=job_count()
+            result=self._call('exec',command='printf x > must-not-run',**selection)
+            self.assertTrue(result.get('isError'),result)
+            self.assertEqual(job_count(),before,'a rejected request must not be queued')
+            self.assertFalse(marker.exists())
+        supervisor=JobSupervisor(str(Path(self.agent_a_tmp)/'uei-jobs'))
+        worker_stop=None
+        try:
+            self.assertTrue(supervisor.native_short_ready())
+            both=host_accounts(normal.pw_name,'root');rule_accounts(normal.pw_name,'root')
+            ready=mgmt.claim_ai_jobs_on_server(root=self.agent_a_tmp,execution={
+                'version':1,'profile':both,'worker':'native-short-v1'})
+            self.assertEqual(ready,{'execution':{'version':1,'state':'native_short_ready'},'jobs':[]})
+            worker_stop=self._start_mgmt_worker(self.agent_a_tmp,job_supervisor=supervisor)
+            # Separate jobs of one sequence: normal -> explicit root -> normal.
+            before=job_count()
+            self.assertEqual(uid(),str(normal.pw_uid))
+            self.assertEqual(uid(run_as='root'),'0')
+            self.assertEqual(uid(),str(normal.pw_uid))
+            self.assertEqual(job_count()-before,3)
+            # The host did not approve root: the Rule alone is not enough.
+            host_normal=host_accounts(normal.pw_name);settled(host_normal)
+            rejected(run_as='root')
+            self.assertEqual(uid(),str(normal.pw_uid))
+            # The host approves root again but the Rule does not list it.
+            host_both=host_accounts(normal.pw_name,'root');settled(host_both)
+            rule_accounts(normal.pw_name)
+            rejected(run_as='root')
+            self.assertEqual(uid(),str(normal.pw_uid))
+            # Both sides name root: allowed again, so the refusals were the missing side.
+            rule_accounts(normal.pw_name,'root')
+            self.assertEqual(uid(run_as='root'),'0')
+            # Withdrawal denies every account; a later approval of one account does not revive root.
+            runtime.persist_approved_agent_execution(self.agent_a_tmp,None,
+                expected_generation=runtime.load_agent_execution_record(self.agent_a_tmp)['generation'])
+            settled(None)
+            rejected();rejected(run_as='root')
+            with self.assertRaises(Exception):
+                runtime.persist_approved_agent_execution(self.agent_a_tmp,host_both,expected_generation=host_both['generation'])
+            only_normal=host_accounts(normal.pw_name);settled(only_normal)
+            self.assertEqual(uid(),str(normal.pw_uid))
+            rejected(run_as='root')
+        finally:
+            if worker_stop is not None:
+                worker_stop.set();self._threads[-1].join(timeout=10)
+            supervisor.shutdown_children()
+
     def test_host_isolation_claim(self):
         job_id = self.plane.enqueue_ai_job(
             principal_id=None,

@@ -385,7 +385,7 @@ class AiPathScopePublicParity(unittest.TestCase):
                 "roots":[str(self.vendor)],"cwd":str(self.vendor)}
         profile={"version":1,"generation":"b"*64,"default":"developer",
             "accounts":{"developer":entry("developer",1000),"other":entry("other",1001),"root":entry("root",0,True)}}
-        self.plane.record_uei_executor("a"*32,enrollment="c"*64,profile=profile,worker="native-job-v1")
+        self.plane.record_uei_executor("a"*32,enrollment="c"*64,profile=profile,worker="native-short-v1")
         def resolve(**extra):
             return v24.resolve_ai_execution_grant(self.plane,identity="bot",destination="ubuntu-prod",
                 capability="exec",operand=str(self.vendor),local_accounts=list(profile["accounts"]),
