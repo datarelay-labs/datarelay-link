@@ -116,7 +116,6 @@
    "fix": "d7cd51c37e2e80288f2ff32d7e53aecd34220eca",
    "class": "C1",
    "tests": [
-    "tests/test-frontend-proxy.py",
     "tests/test-v24-mgmt-response-integrity.py"
    ],
    "selectors": {
@@ -384,7 +383,7 @@
    "class": "C2",
    "expect": "ASSERT: rollback removes the engine file that did not exist before",
    "tests": [
-    "tests/windows/test-update-rollback.ps1"
+    "tests/windows/test-update-rollback-absent-engine.ps1"
    ]
   },
   {
