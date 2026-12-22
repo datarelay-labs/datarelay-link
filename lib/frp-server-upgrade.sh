@@ -1056,6 +1056,23 @@ raise SystemExit(1)
 PY
 }
 
+# Seal the pre-update snapshot as the single software rollback point.  A failure
+# here never fails the update: it only means `system update rollback` will find
+# no rollback point on this host.
+frp_server_upgrade_record_rollback_point() {
+  local snapshot="$1" py root
+  if [[ -n "${BASE_DIR:-}" && -f "$BASE_DIR/lib/frp_software_rollback.py" ]]; then
+    py="$BASE_DIR/lib/frp_software_rollback.py"
+  else
+    py="$(frp_server_fs /usr/local/lib/drlink/frp_software_rollback.py)"
+  fi
+  root="${FRP_SERVER_TEST_ROOT:-/}"
+  if [[ ! -f "$py" ]] || ! python3 "$py" record-point --root "$root" --snapshot "$snapshot" >/dev/null 2>&1; then
+    echo "WARNING: no software rollback point was recorded for this update; system update rollback will not be available for it. The update itself completed." >&2
+  fi
+  return 0
+}
+
 frp_server_upgrade_restore_snapshot_files() {
   # Prior-stable v2.3 snapshots contain legacy supervisor names. For those
   # snapshots restore the captured service generation atomically; the txn helper
@@ -2052,6 +2069,7 @@ frp_server_apply_project_upgrade() {
     frp_emit_failure_class FILE_COMMIT_FAILED
     return 1
   fi
+  frp_server_upgrade_record_rollback_point "$snapshot"
   _FRP_UPGRADE_MUTATION_STARTED=0
   frp_txn_clear server
   FRP_INSTALL_SNAPSHOT=""

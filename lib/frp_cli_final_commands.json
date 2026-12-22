@@ -882,6 +882,61 @@
   {
     "path": [
       "system",
+      "update",
+      "check-rollback"
+    ],
+    "roles": "server",
+    "category": "System",
+    "summary": "Check whether the previous software release can be restored",
+    "detail": "Read-only. Shows the running release, the previous release this host can return to, the snapshot taken by the last successful product update, the services that would be restarted, and the configuration and state scope. Nothing is stopped or changed. Run it before system update rollback.",
+    "examples": [
+      "system update check-rollback"
+    ],
+    "args": [],
+    "tail": "flags",
+    "internal": [
+      "update",
+      "check-rollback"
+    ],
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "system",
+      "update",
+      "rollback"
+    ],
+    "roles": "server",
+    "category": "System",
+    "summary": "Return to the software release from before the last product update",
+    "detail": "Returns this host to the previous software release, using only the snapshot made by the last successful product update on this host. It shows the same pre-check as system update check-rollback and asks y/N before anything is stopped. The check refuses when the snapshot, host, security floor, configuration identity or approval generation cannot be confirmed, and then nothing is changed. Approvals, withdrawals, enrollments and other runtime state are never restored, so a withdrawn permission stays withdrawn. If the return fails, the running release is recovered and the result is reported as a failure. This is not a restore from a backup file: use system restore for that.",
+    "examples": [
+      "system update check-rollback",
+      "system update rollback"
+    ],
+    "args": [],
+    "tail": "flags",
+    "internal": [
+      "update",
+      "rollback"
+    ],
+    "aliases": [],
+    "destructive": true,
+    "hidden": false,
+    "risk": "outage",
+    "confirmation": "y_n",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "system",
       "diagnostics"
     ],
     "roles": "any",

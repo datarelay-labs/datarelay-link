@@ -279,6 +279,24 @@ def snapshot(root, dest, extra=None):
     return meta
 
 
+def assert_restore_authority(root, dest, meta):
+    """Fail-closed restore-authority check shared by restore() and the rollback pre-check.
+
+    The read-only rollback pre-check calls the same function as restore(), so it
+    can never accept a snapshot that restore() would refuse.
+
+    This tree has no execution-approval model (no approval generation, no
+    withdrawal state), so there is nothing to compare here. A tree that adds one
+    must extend this function; until it does, refusing is the only safe answer,
+    so the check fails closed as soon as the model exists.
+    """
+    import frp_server_config as _cfg
+    if hasattr(_cfg, 'load_server_execution_record'):
+        raise _cfg.ConfigError(
+            'UEI_SECURITY_FLOOR: restore authority checks do not cover the execution approval model')
+    return None
+
+
 def restore(root, dest):
     root = Path(root)
     dest = Path(dest)
@@ -286,6 +304,7 @@ def restore(root, dest):
     if not meta_path.is_file():
         return None
     meta = json.loads(meta_path.read_text(encoding='utf-8'))
+    assert_restore_authority(root, dest, meta)
     files_dir = dest / 'files'
     for item in meta.get('present') or []:
         rel = str(item.get('path') or '')

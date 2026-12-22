@@ -437,9 +437,29 @@ system certificate preflight
 system update product
 system update engine
 system update check-engine
+system update check-rollback
+system update rollback
 system support-bundle
 system uninstall
 ```
+
+Software rollback (Server only) returns a host to the release it ran before its
+last successful `system update product`. `system update check-rollback` is read-only
+and prints the running release, the return release, the snapshot, the services that
+would restart, and the configuration and state scope. `system update rollback`
+prints the same pre-check, then asks `y/N`; anything other than `y`, including EOF,
+changes nothing. Before any service is stopped it confirms the snapshot integrity,
+host identity, and configuration and state compatibility; if any of them cannot be
+confirmed it refuses and changes nothing. Where the product carries an execution
+approval model, the restore authority checks must cover it and the approval generation
+must be unchanged since the update, otherwise the command refuses (UEI_SECURITY_FLOOR).
+Approvals, withdrawals, enrollments and other runtime state are
+never restored, so an older snapshot cannot revive a withdrawn permission. If the
+return fails the running release is recovered and the command reports FAIL (exit 3);
+if recovery also fails it reports the actual state and exits 4. The rollback point is
+single-use and covers only the immediately preceding successful update: it is not an
+arbitrary-version or archive recovery, it does not change `system restore`, and it is
+different from `system rollback <REVISION>`, which rolls back configuration.
 
 Restore validates the archive before offering live replacement confirmation.
 Backups contain private identity and PKI material; restrict access and store them
