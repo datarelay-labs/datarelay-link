@@ -59,6 +59,10 @@ AI_JOB_SPOOL_RETENTION_MIN_SECONDS = 60
 AI_JOB_SPOOL_RETENTION_MAX_SECONDS = 365 * 24 * 60 * 60
 
 
+# How long a completion waits for a concurrent consumer to commit 'consumed'.
+AI_JOB_PUBLISH_SETTLE_SECONDS = 2.0
+
+
 def ai_job_spool_retention_seconds() -> int:
     raw = os.environ.get("DRLINK_AI_JOB_SPOOL_RETENTION_SECONDS", "").strip()
     if not raw:
@@ -7384,19 +7388,10 @@ class ControlPlane:
             try:
                 os.replace(str(staged), str(final))
             except FileNotFoundError:
-                if not self._ai_job_spool_file_matches(final, output_size, output_sha256):
-                    # Recovery may have published and a second ControlPlane
-                    # may already have consumed those verified bytes. In that
-                    # case completion remains successful: the committed job
-                    # and its output lifecycle both reached a valid terminal
-                    # state despite this process losing the stage pathname.
-                    current = self.conn.execute(
-                        "SELECT output_state,output_stage_name FROM ai_jobs WHERE id=?",
-                        (job_id,),
-                    ).fetchone()
-                    if not current or current["output_state"] != "consumed" \
-                            or current["output_stage_name"] is not None:
-                        raise
+                if not self._ai_job_published_elsewhere(
+                    job_id, output_stage_name, final, output_size, output_sha256
+                ):
+                    raise
             self._fsync_directory(final.parent)
         elif staged is not None:
             staged.unlink()
@@ -7406,6 +7401,29 @@ class ControlPlane:
                 "AI_RESULT_SPOOL_OUTPUT_EXPIRED size_bytes=%d job_id=%s",
                 output_size, job_id,
             )
+
+    def _ai_job_published_elsewhere(self, job_id, stage_name, final, size, sha256) -> bool:
+        """True once a second ControlPlane is known to have published this stage.
+
+        Recovery may publish the committed stage and a consumer may read it before
+        this process does. The consumer unlinks the file first and commits
+        'consumed' after, so for a moment neither the file nor that state exists:
+        give the row a bounded time to settle before reporting a lost stage.
+        """
+        deadline = time.monotonic() + AI_JOB_PUBLISH_SETTLE_SECONDS
+        while True:
+            if self._ai_job_spool_file_matches(final, size, sha256):
+                return True
+            current = self.conn.execute(
+                "SELECT output_state,output_stage_name FROM ai_jobs WHERE id=?", (job_id,),
+            ).fetchone()
+            if (current is None or current["output_state"] not in ("available", "consumed")):
+                return False
+            if current["output_stage_name"] != stage_name:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.02)
 
     def get_ai_job(self, job_id: str) -> Optional[dict]:
         row = self.conn.execute("SELECT * FROM ai_jobs WHERE id = ?", (job_id,)).fetchone()

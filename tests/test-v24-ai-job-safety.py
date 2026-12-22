@@ -597,6 +597,74 @@ class AiJobSafetyTests(unittest.TestCase):
         finally:
             competing.close()
 
+    def _complete_while_consumer_holds_the_bytes(self, *, clear_stage_name):
+        """Publish on a second plane, unlink the final file, commit 'consumed' late."""
+        import threading
+        import drlink_control_plane as cp
+
+        job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
+        claimed = self.plane.claim_ai_jobs(MACHINE_A, limit=1)[0]
+        final = self.plane._ai_job_spool_path(job_id)
+        real_replace = os.replace
+        late = []
+
+        def commit_consumed():
+            consumer = ControlPlane(self.server_tmp)
+            try:
+                with consumer.batch():
+                    consumer.conn.execute(
+                        "UPDATE ai_jobs SET output_state='consumed',output_stage_name=NULL WHERE id=?",
+                        (job_id,))
+            finally:
+                consumer.close()
+
+        def consumer_wins(source, destination):
+            real_replace(source, final)
+            if clear_stage_name:
+                with self.plane.batch():
+                    self.plane.conn.execute(
+                        "UPDATE ai_jobs SET output_stage_name=NULL WHERE id=?", (job_id,))
+            final.unlink()
+            late.append(threading.Timer(0.2, commit_consumed))
+            late[0].start()
+            return real_replace(source, destination)
+
+        try:
+            with mock.patch.object(cp.os, "replace", side_effect=consumer_wins):
+                self.plane.complete_ai_job(
+                    job_id, MACHINE_A, {"stdout": "delivered"},
+                    claim_token=claimed["claim_token"], attempt_id=claimed["attempt_id"],
+                )
+        finally:
+            for timer in late:
+                timer.join()
+        self.assertEqual(self.plane.get_ai_job(job_id)["output_state"], "consumed")
+
+    def test_complete_succeeds_while_a_consumer_has_unlinked_but_not_committed(self):
+        self._complete_while_consumer_holds_the_bytes(clear_stage_name=True)
+
+    def test_complete_waits_for_a_consumer_that_still_shows_the_stage_name(self):
+        self._complete_while_consumer_holds_the_bytes(clear_stage_name=False)
+
+    def test_complete_still_reports_a_stage_nobody_published(self):
+        import drlink_control_plane as cp
+
+        job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
+        claimed = self.plane.claim_ai_jobs(MACHINE_A, limit=1)[0]
+        real_replace = os.replace
+
+        def lose_stage(source, destination):
+            os.unlink(source)
+            return real_replace(source, destination)
+
+        with mock.patch.object(cp, "AI_JOB_PUBLISH_SETTLE_SECONDS", 0.1), \
+                mock.patch.object(cp.os, "replace", side_effect=lose_stage), \
+                self.assertRaises(FileNotFoundError):
+            self.plane.complete_ai_job(
+                job_id, MACHINE_A, {"stdout": "lost"},
+                claim_token=claimed["claim_token"], attempt_id=claimed["attempt_id"],
+            )
+
     def test_two_planes_recover_same_stage_and_consume_repeatedly(self):
         """Repeated competing recoveries are idempotent across DB connections."""
         import concurrent.futures
