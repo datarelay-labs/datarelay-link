@@ -621,6 +621,30 @@ def _load_allocator_validator():
     return None
 
 
+def assert_restore_execution_authority(root: Path, extracted: Path) -> None:
+    """Refuse a backup whose config.json would change the server execution approval.
+
+    The backup may carry the same approval state this server holds. It may not
+    create an approval, erase a retained record, bring back another approval
+    generation, or turn a withdrawal back into an approval. Runs before any
+    confirmation prompt, snapshot or mutation.
+    """
+    server_config = _load_module("frp_server_config", "frp_server_config.py")
+    if server_config is None:
+        raise RestoreError("execution approval validator unavailable; restore cannot be authorized")
+    cfg_path = extracted / "payload" / "etc/drlink/config.json"
+    try:
+        staged = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RestoreError("staged config.json is invalid") from exc
+    if not isinstance(staged, dict):
+        raise RestoreError("staged config.json must be an object")
+    try:
+        server_config.assert_restore_record_compatible(root, staged)
+    except ValueError as exc:
+        raise RestoreError("execution approval check refused the restore: %s" % exc) from exc
+
+
 def validate_staged_control_payload(extracted: Path) -> None:
     """Semantic preflight on staged backup payload before replacing live files."""
     payload = extracted / "payload"
@@ -1583,6 +1607,7 @@ def main() -> int:
             candidate_temp, candidate = validate_to_temp(archive, require_semantic=True)
             manifest = json.loads((candidate / "manifest.json").read_text(encoding="utf-8"))
             assert_same_version_restore(root, manifest)
+            assert_restore_execution_authority(root, candidate)
             validate_restore_external_frontend(root, candidate)
             # Read-only validate: report security impact but never mutate / confirm.
             try:
@@ -1640,6 +1665,9 @@ def main() -> int:
         lock_cm = locks.acquire_control_locks(root, timeout=timeout)
         lock_cm.__enter__()
         try:
+            # The execution approval is not the operator's to restore from a file:
+            # refuse before any prompt, snapshot or mutation.
+            assert_restore_execution_authority(root, candidate)
             # Recalculate against live authoritative state immediately before cutover.
             # Cancel / missing confirmation must not create snapshots or mutate state.
             gate = enforce_restore_access_security_impact(
