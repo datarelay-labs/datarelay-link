@@ -435,9 +435,19 @@ def mgmt_origin_state_matches(root: Optional[str], dest_dir: str) -> bool:
         blob = dest / rel
         if not target.is_file() or not blob.is_file():
             return False
-        if target.read_bytes() != blob.read_bytes():
+        if target.read_bytes() != blob.read_bytes() and not (
+                target.name == "client-state.json"
+                and _state_without_approval(target) == _state_without_approval(blob)):
             return False
     return True
+
+
+def _state_without_approval(path: Path) -> Optional[dict]:
+    """Agent state minus the host approval, which a restore never rolls back."""
+    state = _load_json_dict(path)
+    if state is not None:
+        state.pop("execution_identity", None)
+    return state
 
 
 def restore_mgmt_origin_state(root: Optional[str], dest_dir: str) -> None:
@@ -455,7 +465,14 @@ def restore_mgmt_origin_state(root: Optional[str], dest_dir: str) -> None:
         blob = dest / rel
         if not blob.is_file():
             raise OSError("management-origin snapshot is missing %s" % rel)
-        _restore_bytes(target, blob.read_bytes(), int(mode_text, 8))
+        if target.name == "client-state.json":
+            from drlink_v24_runtime import _write_agent_state_keeping_approval
+
+            text = blob.read_bytes().decode("utf-8")
+            _write_agent_state_keeping_approval(target, json.loads(text), text=text)
+            os.chmod(target, int(mode_text, 8) & 0o777)
+        else:
+            _restore_bytes(target, blob.read_bytes(), int(mode_text, 8))
 
 
 def use_live_mgmt_path(root: Optional[str] = None) -> bool:
@@ -616,7 +633,8 @@ def _load_response_mac(root: Optional[str] = None) -> str:
 
 
 def _verify_response_mac(
-    data: dict, root: Optional[str] = None, *, request_nonce: Optional[str] = None
+    data: dict, root: Optional[str] = None, *, request_nonce: Optional[str] = None,
+    require_key: bool = False
 ) -> dict:
     """Authenticate a management response and bind it to the request that produced it.
 
@@ -627,7 +645,7 @@ def _verify_response_mac(
     """
     mac = _load_response_mac(root)
     if not mac:
-        if os.environ.get("DRLINK_TEST_ROOT"):
+        if not require_key and os.environ.get("DRLINK_TEST_ROOT"):
             data.pop("response_hmac", None)
             data.pop("request_nonce", None)
             return data
@@ -709,6 +727,12 @@ def _request_json(
     root: Optional[str] = None,
     timeout: float = 8.0,
 ) -> dict:
+    parsed_url = urlparse(url)
+    path = parsed_url.path
+    uei_claim = (method.upper() == 'POST' and path == '/v1/ai-jobs/claim'
+                 and isinstance(body,dict) and 'execution' in body)
+    if uei_claim and not _load_response_mac(root):
+        raise MgmtSyncError('Account-bound execution requires an enrolled response key')
     payload = b""
     if body is not None:
         payload = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -819,7 +843,8 @@ def _request_json(
             % str(data.get("error")).strip()
         )
     try:
-        return _verify_response_mac(data, root=root, request_nonce=headers.get("X-Mgmt-Nonce"))
+        return _verify_response_mac(data, root=root, request_nonce=headers.get("X-Mgmt-Nonce"),
+                                    **({"require_key":True} if uei_claim else {}))
     except MgmtSyncError as exc:
         if mutating:
             raise MgmtAmbiguousWriteError(
@@ -1116,7 +1141,7 @@ CLAIM_HOLD_TIMEOUT_MARGIN_SECONDS = 10.0
 
 
 def claim_ai_jobs_on_server(
-    *, root: Optional[str] = None, limit: int = 4, wait_ms: int = 0
+    *, root: Optional[str] = None, limit: int = 4, wait_ms: int = 0, execution=None
 ) -> dict:
     """Claim queued AI jobs for this enrolled Managed Host via management auth.
 
@@ -1132,18 +1157,32 @@ def claim_ai_jobs_on_server(
             "No changes were applied."
         )
     body = {"limit": int(limit)}
+    if execution is not None:
+        body['execution'] = _normalize_uei_claim_report(execution)
     timeout = 8.0
     hold = max(0, min(int(wait_ms or 0), CLAIM_HOLD_MAX_MS))
     if hold:
         body["wait_ms"] = hold
         timeout = hold / 1000.0 + CLAIM_HOLD_TIMEOUT_MARGIN_SECONDS
-    return _request_json(
+    result = _request_json(
         "POST",
         base + "/v1/ai-jobs/claim",
         body,
         root=root,
         timeout=timeout,
     )
+    if execution is not None:
+        # A compatible receipt is necessary even if an old Server returns
+        # an authenticated response. Never execute its unbound jobs.
+        receipt = result.get('execution') if isinstance(result,dict) else None
+        expected = {'file-v1':'file_ready','native-short-v1':'native_short_ready'}.get(execution.get('worker'),'not_ready') if execution.get('profile') is not None else 'not_ready'
+        if (not isinstance(receipt,dict) or set(receipt)!={'version','state'}
+                or type(receipt['version']) is not int or receipt['version']!=1
+                or receipt['state']!=expected or not isinstance(result.get('jobs'),list)
+                or len(result['jobs'])>1 or (expected=='not_ready' and result['jobs'])
+                or any(not isinstance(job,dict) or not isinstance(job.get('execution'),dict) for job in result['jobs'])):
+            raise MgmtSyncError('Server has no compatible account-bound claim receipt')
+    return result
 
 
 def complete_ai_job_on_server(
@@ -2340,10 +2379,41 @@ def server_report_agent_lifecycle(plane, auth: MgmtAuthContext, body: dict) -> d
     }
 
 
-def server_claim_ai_jobs(plane, auth: MgmtAuthContext, body: dict) -> dict:
+DEFERRED_CLAIM = object()
+
+
+def _normalize_uei_claim_report(report):
+    if (not isinstance(report,dict) or set(report) not in ({'version','profile'},{'version','profile','worker'})
+            or type(report['version']) is not int or report['version']!=1
+            or ('worker' in report and report['worker'] not in ('file-v1','native-short-v1'))):
+        raise MgmtSyncError('Unsupported account-bound execution protocol')
+    profile = report['profile']
+    return {'version':1,'profile':None if profile is None else v24.normalize_approved_execution_profile(profile),
+            **({'worker':report['worker']} if 'worker' in report else {})}
+
+
+def server_claim_ai_jobs(plane, auth: MgmtAuthContext, body: dict, defer_claim=None):
     """Claim queued AI jobs for the authenticated Managed Host identity only."""
     machine_id = auth.machine_id
     _require_managed_host(plane, machine_id)
+    if 'execution' in (body or {}):
+        # The existing signature/nonce authenticates this request, and the
+        # existing response MAC binds the receipt. Record the protocol floor
+        # before any legacy queue access (including deferred/bearer claims).
+        _require_response_key(auth)
+        public = auth.client.get('mgmt_pubkey')
+        if not isinstance(public,str) or not public:
+            raise MgmtAuthError('Account-bound execution requires enrolled management identity')
+        report = _normalize_uei_claim_report(body['execution'])
+        enrollment=hashlib.sha256(public.encode('utf-8')).hexdigest()
+        worker=report.get('worker') if report['profile'] is not None else None
+        with plane.batch():
+            plane.record_uei_executor(machine_id,enrollment=enrollment,profile=report['profile'],worker=worker)
+            if worker in ('file-v1','native-short-v1'):
+                jobs=plane.claim_uei_jobs(machine_id,enrollment=enrollment)
+                return {'execution':{'version':1,'state':'native_short_ready' if worker=='native-short-v1' else 'file_ready'},'jobs':jobs}
+        return {'execution':{'version':1,'state':'not_ready'},'jobs':[]}
+    plane.assert_legacy_ai_claim_allowed(machine_id)
     platform = (body or {}).get("platform", "posix")
     if platform not in ("posix", "windows"):
         raise MgmtSyncError("unsupported AI executor platform")
@@ -2370,12 +2440,14 @@ def server_complete_ai_job(plane, auth: MgmtAuthContext, body: dict) -> dict:
         raise MgmtSyncError("AI job result must be an object")
     claim_token = (body or {}).get("claim_token")
     attempt_id = (body or {}).get("attempt_id")
+    public = auth.client.get('mgmt_pubkey')
     plane.complete_ai_job(
         job_id,
         machine_id,
         result,
         claim_token=claim_token,
         attempt_id=attempt_id,
+        uei_enrollment=hashlib.sha256(public.encode('utf-8')).hexdigest() if isinstance(public,str) and public else None,
     )
     return {"ok": True}
 

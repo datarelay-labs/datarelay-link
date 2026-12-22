@@ -58,6 +58,7 @@ python3 tests/test-mcp-bridge-call-budget.py
 DRLINK_MCP_RUNTIME=rust \
 DRLINK_MCP_NATIVE_LIBRARY="$ROOT/native/drlink-mcp-runtime/target/release/libdrlink_mcp_runtime.so" \
 python3 tests/test-mcp-server-full-control.py
+python3 tests/test-approval-account-drift.py
 DRLINK_MCP_RUNTIME=rust \
 DRLINK_MCP_NATIVE_LIBRARY="$ROOT/native/drlink-mcp-runtime/target/release/libdrlink_mcp_runtime.so" \
 python3 tests/test-mcp-server-local-executor.py
@@ -162,6 +163,7 @@ python3 tests/test-enrollment-retention-recovery-guidance.py
 python3 tests/test-public-help-required-operands.py
 python3 tests/test-native-restore-confirmation.py
 python3 tests/test-execution-approval-record.py
+python3 tests/test-uei-account-roles.py
 python3 tests/test-software-rollback.py
 python3 tests/test-software-rollback-cli.py
 ./tests/test-software-rollback-wrapper.sh

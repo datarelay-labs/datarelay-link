@@ -227,6 +227,7 @@ python3 tests/test-umcp-python-server-retired.py
 python3 tests/test-umcp-oauth-adapter.py
 python3 tests/test-umcp-rust-server.py
 python3 tests/test-mcp-server-full-control.py
+python3 tests/test-approval-account-drift.py
 python3 tests/test-mcp-full-control-rollout.py
 python3 tests/test-mcp-native-domain.py
 python3 tests/test-mcp-native-letsencrypt-preflight.py
@@ -381,6 +382,7 @@ python3 tests/test-enrollment-retention-recovery-guidance.py
 python3 tests/test-public-help-required-operands.py
 python3 tests/test-native-restore-confirmation.py
 python3 tests/test-execution-approval-record.py
+python3 tests/test-uei-account-roles.py
 python3 tests/test-software-rollback.py
 python3 tests/test-software-rollback-cli.py
 ./tests/test-software-rollback-wrapper.sh

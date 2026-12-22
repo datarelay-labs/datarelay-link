@@ -180,6 +180,9 @@ AI_CAPABILITIES = (
     "list_processes",
 )
 FILE_CAPABILITIES = frozenset({"read_file", "write_file", "delete_file", "upload_file", "download_file"})
+UEI_FILE_CAPABILITIES = FILE_CAPABILITIES | {"list_processes"}
+UEI_SHORT_CAPABILITIES = UEI_FILE_CAPABILITIES | {"exec"}
+UEI_WORKERS = frozenset({"file-v1", "native-short-v1"})
 AI_MUTATING_CAPABILITIES = frozenset({"exec", "write_file", "delete_file", "upload_file"})
 AI_TERMINAL_JOB_STATUSES = frozenset(
     {"done", "timeout", "cancelled", "expired", "recovery_required"}
@@ -6277,6 +6280,10 @@ class ControlPlane:
         """
         if not self._managed_host_admitted(client):
             return False
+        # A UEI profile report alone is not qualified execution readiness.
+        # The account-bound claim and native lifecycle will supply this gate.
+        if "ai_execution_version" in client.keys() and client["ai_execution_version"] != 0:
+            return False
         last_seen = client["last_seen"] if "last_seen" in client.keys() else None
         return managed_host_liveness_fresh(last_seen)
 
@@ -6412,14 +6419,137 @@ class ControlPlane:
         )
         self.commit_if_autonomous()
 
+    def record_uei_executor(self, client_id: str, *, enrollment: str, profile, worker=None) -> None:
+        """Called only after existing signed Management API authentication.
+
+        Persist the non-widening protocol floor and reported profile together.
+        A report is not an execution grant. A newer unsupported version must
+        never be interpreted as the historical inherited-account executor.
+        """
+        import drlink_v24 as v24
+        if not isinstance(enrollment,str) or not re.fullmatch(r'[0-9a-f]{64}',enrollment):
+            raise ControlPlaneError('Invalid execution enrollment binding')
+        if worker is not None and worker not in UEI_WORKERS:
+            raise ControlPlaneError('Unsupported account-bound worker')
+        worker = worker if profile is not None else None
+        encoded = None if profile is None else json.dumps(
+            v24.normalize_approved_execution_profile(profile),sort_keys=True,separators=(',',':'))
+        if encoded is not None and len(encoded.encode('utf-8'))>256*1024:
+            raise ControlPlaneError('Execution approval exceeds supported size')
+        with self.batch():
+            self.assert_ai_job_claimant(client_id)
+            row = self.conn.execute('SELECT ai_execution_version,ai_execution_profile_json,ai_execution_enrollment,ai_execution_worker FROM clients WHERE id=?',(client_id,)).fetchone()
+            if row['ai_execution_version'] not in (0,1):
+                raise ControlPlaneError('Unsupported persisted execution protocol')
+            prior = row['ai_execution_profile_json']
+            if prior is not None and encoded is not None and row['ai_execution_enrollment']==enrollment:
+                old = v24.normalize_approved_execution_profile(json.loads(prior))
+                new = v24.normalize_approved_execution_profile(json.loads(encoded))
+                if old['generation']==new['generation'] and old!=new:
+                    raise ControlPlaneError('Execution approval changed without a new generation')
+            if (row['ai_execution_version'],row['ai_execution_profile_json'],row['ai_execution_enrollment'],row['ai_execution_worker'])!=(1,encoded,enrollment,worker):
+                self.conn.execute('UPDATE clients SET ai_execution_version=1,ai_execution_profile_json=?,ai_execution_enrollment=?,ai_execution_worker=?,ai_execution_epoch=ai_execution_epoch+1 WHERE id=?',
+                                  (encoded,enrollment,worker,client_id))
+
+    def _uei_job_authority(self, principal_id, endpoint_object_id, client_id, capability, arguments):
+        """One complete current rule and exact target profile, in the owner's SQL snapshot."""
+        import drlink_v24 as v24
+        import drlink_rule_expiry as expiry
+        if capability not in UEI_SHORT_CAPABILITIES or not isinstance(arguments,dict):
+            raise ControlPlaneError('Account-bound operation is not supported')
+        allowed = {'endpoint','host','run_as'} | ({'path'} if capability in FILE_CAPABILITIES else set())
+        if capability in ('write_file','upload_file'):
+            allowed |= {'content','encoding'}
+        if capability=='exec':
+            allowed |= {'command','cwd'}
+            command=arguments.get('command')
+            if (not isinstance(command,str) or not command.strip() or '\x00' in command
+                    or len(command.encode('utf-8'))>64*1024
+                    or ('cwd' in arguments and not isinstance(arguments['cwd'],str))):
+                raise ControlPlaneError('Invalid account-bound command')
+        if set(arguments)-allowed or ('run_as' in arguments and not isinstance(arguments['run_as'],str)):
+            raise ControlPlaneError('Invalid account-bound operation arguments')
+        self.assert_ai_job_claimant(client_id)
+        client = self.conn.execute('SELECT * FROM clients WHERE id=?',(client_id,)).fetchone()
+        endpoint = self.conn.execute('SELECT * FROM objects WHERE id=?',(endpoint_object_id,)).fetchone()
+        principal = self.conn.execute('SELECT * FROM ai_principals WHERE id=?',(principal_id,)).fetchone()
+        bound = self.client_for_endpoint(endpoint_object_id)
+        if (not principal or not endpoint or endpoint['type']!='managed_endpoint' or endpoint['origin']!='managed'
+                or endpoint['status']=='orphaned' or not bound or bound['id']!=client_id
+                or not managed_host_liveness_fresh(client['last_seen'])
+                or client['ai_execution_version']!=1 or client['ai_execution_worker'] not in UEI_WORKERS
+                or (capability=='exec' and client['ai_execution_worker']!='native-short-v1')
+                or not client['ai_execution_profile_json'] or not client['ai_execution_enrollment']
+                or not self._managed_host_admitted(client)):
+            raise ControlPlaneError('Account-bound execution not ready')
+        profile = v24.normalize_approved_execution_profile(json.loads(client['ai_execution_profile_json']))
+        operand = arguments.get('path') if capability in FILE_CAPABILITIES else arguments.get('cwd') if capability=='exec' else None
+        grant = v24.resolve_ai_execution_grant(self,identity=principal['name'],principal_id=principal_id,
+            destination=endpoint['name'],capability=capability,operand=operand,run_as=arguments.get('run_as'),
+            local_accounts=list(profile['accounts']),approved_profile=profile)
+        if grant['action']!='ALLOW':
+            raise ControlPlaneError('No complete account-bound AI Access grant')
+        rule = self.conn.execute('SELECT * FROM ai_policy_rules WHERE id=?',(grant['winner']['id'],)).fetchone()
+        policy = self.conn.execute("SELECT row_version FROM access_policies WHERE plane='ai'").fetchone()
+        if not rule or not policy:
+            raise ControlPlaneError('Account-bound rule disappeared')
+        refs = v24.ai_authorization_references(self,{'principal_row':principal,'endpoint_row':endpoint,
+            'authorization_policy_row_version':policy['row_version'],'matched_rules':[rule['name']],
+            'matched_rule_versions':[{'id':rule['id'],'row_version':rule['row_version']}]})
+        return {'version':1,'principal':principal_id,'endpoint':endpoint_object_id,'client':client_id,
+            'enrollment':client['ai_execution_enrollment'],'epoch':client['ai_execution_epoch'],
+            'account':grant['account'],'identity':grant['execution_identity'],'rule':grant['winner'],
+            'references':refs,'capability':capability,'operand':operand,'patterns':grant['patterns'],
+            'arguments_digest':hashlib.sha256(json.dumps(arguments,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode('ascii')).hexdigest(),
+            'rule_expiry':expiry.row_expires_at(rule)}
+
+    def enqueue_uei_job(self, *, principal_id, endpoint_object_id, client_id, capability, arguments, correlation_id=None):
+        with self.batch():
+            grant = self._uei_job_authority(principal_id,endpoint_object_id,client_id,capability,arguments)
+            job_id = self.enqueue_ai_job(principal_id=principal_id,endpoint_object_id=endpoint_object_id,
+                client_id=client_id,capability=capability,arguments=arguments,patterns=grant['patterns'],timeout=30,
+                correlation_id=correlation_id,authz_valid_until=grant['rule_expiry'],
+                authz_context={'operand':grant['operand'],'references':grant['references'],'execution':grant})
+        return job_id
+
+    def _assert_request_db_identity(self) -> None:
+        """Refuse account-bound claim or completion on a replaced Control DB.
+
+        Restore can swap the file while a request plane is open; that plane still
+        reads and writes the unlinked database. Caller-injected and read-only
+        planes keep their own ownership rules.
+        """
+        if (not self._injected_conn and not self._read_only
+                and (self._db_ident is None or self._db_file_ident() != self._db_ident)):
+            raise ControlPlaneError('Control DB changed during request')
+
+    def claim_uei_jobs(self,client_id,*,enrollment):
+        self._assert_request_db_identity()
+        ensure_ai_jobs_safety_schema_once(self.conn)
+        with self.batch():
+            self._assert_request_db_identity()
+            return self._claim_ai_jobs_in_batch(client_id,1,uei_enrollment=enrollment)
+
+    def assert_legacy_ai_claim_allowed(self, client_id: str) -> None:
+        row = self.conn.execute('SELECT ai_execution_version FROM clients WHERE id=?',(client_id,)).fetchone()
+        if row is None or row['ai_execution_version']!=0:
+            raise ControlPlaneError('Compatible account-bound execution is required')
+
     def claim_ai_jobs(self, client_id: str, limit: int = 4) -> list[dict]:
         ensure_ai_jobs_safety_schema_once(self.conn)
         self._maybe_sweep_ai_job_result_spools()
+        self.assert_legacy_ai_claim_allowed(client_id)
         with self.batch():
             return self._claim_ai_jobs_in_batch(client_id, limit)
 
-    def _claim_ai_jobs_in_batch(self, client_id: str, limit: int = 4) -> list[dict]:
+    def _claim_ai_jobs_in_batch(self, client_id: str, limit: int = 4, *, uei_enrollment=None) -> list[dict]:
         self.assert_ai_job_claimant(client_id)
+        if uei_enrollment is None:
+            self.assert_legacy_ai_claim_allowed(client_id)
+        else:
+            client = self.conn.execute("SELECT * FROM clients WHERE id=?",(client_id,)).fetchone()
+            if client["ai_execution_version"]!=1 or client["ai_execution_enrollment"]!=uei_enrollment or client["ai_execution_worker"] not in UEI_WORKERS:
+                raise ControlPlaneError("Account-bound claim is not ready")
         self.refresh_managed_host_liveness(client_id)
         now = utc_now_iso()
         self._terminalize_expired_queued_ai_jobs(client_id=client_id, now=now)
@@ -6496,7 +6626,24 @@ class ControlPlane:
                     updates={"updated_at": now, "result_json": json.dumps({"error": "Stored AI job authorization snapshot is invalid"})},
                 )
                 continue
-            lapse = self._queued_ai_job_authorization_lapse(row, payload)
+            execution = authz.get('execution') if isinstance(authz,dict) else None
+            if uei_enrollment is not None or execution is not None:
+                try:
+                    if uei_enrollment is None or not isinstance(execution,dict) or snapshot_version!=1:
+                        raise ControlPlaneError('Account-bound queued grant required')
+                    current = self._uei_job_authority(row['principal_id'],row['endpoint_object_id'],client_id,
+                        row['capability'],payload.get('arguments'))
+                    if (execution!=current or current['enrollment']!=uei_enrollment
+                            or payload.get('patterns')!=current['patterns'] or authz['operand']!=current['operand']
+                            or authz['references']!=current['references'] or payload.get('authz_valid_until')!=current['rule_expiry']
+                            or not row['deadline_at'] or row['deadline_at']!=payload.get('deadline_at')
+                            or row['timeout_seconds']!=30 or payload.get('timeout')!=30):
+                        raise ControlPlaneError('Account-bound queued grant changed')
+                    lapse = None
+                except (ControlPlaneError,ValueError,TypeError,KeyError):
+                    lapse = 'Account-bound queued grant missing or changed'
+            else:
+                lapse = self._queued_ai_job_authorization_lapse(row, payload)
             if lapse is not None:
                 # The grant that admitted this job no longer holds (Rule removed, disabled, changed,
                 # expired, or the AI Identity was disabled): fail closed, never start it.
@@ -6544,6 +6691,9 @@ class ControlPlane:
                          "claimed_at": now, "updated_at": now,
                          "queue_ms": max(0, _epoch_ms() - int(row["enqueued_ms"] or 0))},
             )
+            if execution is not None:
+                execution = dict(execution,job_id=row['id'],attempt_id=attempt_id,claim_token=claim_token,
+                    deadline_at=row['deadline_at'],issued_at=now)
             claimed.append(
                     {
                         "id": row["id"],
@@ -6554,6 +6704,7 @@ class ControlPlane:
                         "deadline_at": row["deadline_at"] or payload.get("deadline_at"),
                         "claim_token": claim_token,
                         "attempt_id": attempt_id,
+                        **({'execution':execution} if execution is not None else {}),
                     }
                 )
         self.commit_if_autonomous()
@@ -7100,6 +7251,7 @@ class ControlPlane:
         *,
         claim_token: Optional[str] = None,
         attempt_id: Optional[str] = None,
+        uei_enrollment: Optional[str] = None,
     ) -> None:
         ensure_ai_jobs_safety_schema_once(self.conn)
         self.assert_ai_job_claimant(client_id)
@@ -7125,6 +7277,14 @@ class ControlPlane:
         ):
             raise ControlPlaneError("AI job claim token mismatch")
         expected_attempt = str(row["attempt_id"] or "")
+        context = payload.get('authz') or {}
+        execution = context.get('execution') if isinstance(context,dict) else None
+        if execution is not None:
+            if (not isinstance(execution,dict) or not uei_enrollment
+                    or execution.get('enrollment')!=uei_enrollment or not attempt_id
+                    or not expected_attempt):
+                raise ControlPlaneError('Account-bound completion requires exact enrolled attempt')
+            self._assert_request_db_identity()
         if attempt_id is not None:
             provided_attempt = str(attempt_id or "")
             if expected_attempt and not secrets.compare_digest(
@@ -7158,8 +7318,10 @@ class ControlPlane:
         )
         try:
             with self.batch():
+                if execution is not None:
+                    self._assert_request_db_identity()
                 current = self.conn.execute(
-                    "SELECT status,client_id,claim_token FROM ai_jobs WHERE id=?",
+                    "SELECT status,client_id,claim_token,attempt_id,payload_json FROM ai_jobs WHERE id=?",
                     (job_id,),
                 ).fetchone()
                 if current is None:
@@ -7173,6 +7335,11 @@ class ControlPlane:
                     expected_token.encode("utf-8"),
                 ):
                     raise ControlPlaneError("AI job claim token mismatch")
+                if execution is not None:
+                    enrolled = self.conn.execute('SELECT ai_execution_enrollment FROM clients WHERE id=?',(client_id,)).fetchone()
+                    if (not enrolled or enrolled[0]!=uei_enrollment or current['attempt_id']!=expected_attempt
+                            or current['payload_json']!=row['payload_json']):
+                        raise ControlPlaneError('Account-bound completion identity changed')
                 if output_state == "available":
                     usage = self.conn.execute(
                         "SELECT COALESCE(SUM(output_size),0),COUNT(*) FROM ai_jobs "
@@ -8212,9 +8379,50 @@ class ControlPlane:
             pass
         return None
 
+    def _native_mcp_approved_snapshot(self):
+        """Return the local approval record and currently resolvable accounts,
+        not a claim that the live MCP owner or an AI grant is ready."""
+        from frp_server_config import load_server_execution_record,ConfigError
+        import drlink_mcp_full_control as full
+        from pathlib import Path
+        path=Path(self.root or "/")/"etc/drlink/config.json"
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return None,{}
+        try:
+            record=load_server_execution_record(self.root)
+            if record is None:return None,{}
+            accounts={}
+            if record and record["profile"]:
+                for name in record["profile"]["accounts"]:
+                    try:accounts[name]=full.approved_execution_account(record["profile"],name)
+                    except (full.FullControlDenied,OSError) as exc:
+                        LOG.debug("approved execution account unavailable (%s)",type(exc).__name__)
+                        continue
+            return record,accounts
+        except (ConfigError,OSError,ValueError,ControlPlaneError):
+            # An invalid record must not be mistaken for legacy eligibility.
+            return {"profile":None,"invalid":True},{}
+
     def native_mcp_runtime_status(self) -> dict:
-        from drlink_mcp_full_control import execution_profile_status
-        return execution_profile_status(self._native_mcp_runtime_settings())
+        settings=self._native_mcp_runtime_settings()
+        record,accounts=self._native_mcp_approved_snapshot()
+        if record is None:
+            from drlink_mcp_full_control import execution_profile_status
+            return execution_profile_status(settings)
+        status={"self":None,"local":None,"full":None,"admin":None,
+            "profile_consistency":"INVALID" if record.get("invalid") else "STORED",
+            "profile_reason":"Protected local execution approval",
+            "readiness":"Unknown" if accounts else "Not ready",
+            "reason":"Stored approval; live owner/AI operation NOT TESTED" if accounts else
+                     "No current approved local execution account"}
+        if settings is not None:
+            for key,suffix in (("self","SELF_ENABLED"),("local","LOCAL_EXEC_ENABLED"),
+                               ("full","FULL_CONTROL_ENABLED"),("admin","ADMIN_ENABLED")):
+                raw=settings.get("DRLINK_MCP_SERVER_"+suffix)
+                status[key]=None if raw is None else raw=="1"
+        return status
 
     def _native_mcp_verified_accounts(self, settings):
         """Use the executor's own account and cwd validation for operator choices."""
@@ -8229,6 +8437,11 @@ class ControlPlane:
     def native_mcp_configured_profile(self) -> dict:
         """Operator repair hint only, never an authorization or readiness claim."""
         import drlink_mcp_full_control as full
+        record,accounts=self._native_mcp_approved_snapshot()
+        if record is not None:
+            profile=record.get("profile")
+            return {"accounts":sorted(accounts),"roots":sorted({root for account in accounts.values() for root in account.roots}),
+                    "reader":next((name for name,account in accounts.items() if not account.approved_administrative),None)} if profile else {}
         settings = self._native_mcp_runtime_settings()
         if not settings:
             return {}
@@ -8241,10 +8454,18 @@ class ControlPlane:
                 "reader":settings.get("DRLINK_MCP_SERVER_READ_USER") or None}
 
     def native_mcp_local_accounts(self) -> list[str]:
+        record,accounts=self._native_mcp_approved_snapshot()
+        if record is not None:return sorted(accounts)
         return sorted(self._native_mcp_verified_accounts(self._native_mcp_runtime_settings()))
 
     def native_mcp_reader_account(self) -> str | None:
         import drlink_mcp_full_control as full
+        record,accounts=self._native_mcp_approved_snapshot()
+        if record is not None:
+            if not record.get("profile"):return None
+            default=record["profile"]["default"]
+            return next((name for name in [default,*sorted(accounts)]
+                if name in accounts and accounts[name].uid!=0 and not accounts[name].approved_administrative),None)
         settings = self._native_mcp_runtime_settings()
         accounts = self._native_mcp_verified_accounts(settings)
         return full.reader_execution_account(accounts, settings) if accounts else None
@@ -8254,7 +8475,8 @@ class ControlPlane:
 
     def native_mcp_account_details(self) -> list[dict]:
         import drlink_mcp_full_control as full
-        accounts = self._native_mcp_verified_accounts(self._native_mcp_runtime_settings())
+        record,accounts=self._native_mcp_approved_snapshot()
+        if record is None:accounts=self._native_mcp_verified_accounts(self._native_mcp_runtime_settings())
         return [{"account":name,"uid":account.uid,
                  "cwd":full.default_cwd(account),"roots":list(account.roots)}
                 for name,account in sorted(accounts.items())]
@@ -8264,6 +8486,8 @@ class ControlPlane:
         import drlink_v24 as v24
         import drlink_mcp_full_control as full
         settings = self._native_mcp_runtime_settings()
+        record,_approved = self._native_mcp_approved_snapshot()
+        status = self.native_mcp_runtime_status() if record is not None else None
         atoms = v24.expand_permissions(self, permission) if (
             v24.get_permission_object(self, permission) or v24.get_permission_group(self, permission)) else {permission}
         result = []
@@ -8273,6 +8497,9 @@ class ControlPlane:
                 state = ("DENY" if not allowed else "NOT TESTED" if settings is None else
                     "CONFIGURED" if settings.get("DRLINK_MCP_SERVER_SELF_ENABLED")=="1" else "DENY")
                 result.append({"permission":atom,"result":state,"reason":"Server-self endpoint; live call not tested"})
+                continue
+            if record is not None:
+                result.append({"permission":atom,"result":"NOT TESTED","reason":status["reason"]})
                 continue
             if settings is None:
                 result.append({"permission":atom,"result":"NOT TESTED","reason":"Running Bridge configuration not verified"})

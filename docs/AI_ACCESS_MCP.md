@@ -224,6 +224,10 @@ For each native Server operation, resolve target and current identity, then choo
 
 **Paths:** direct file operations enforce rule scopes and OS permissions; native Server operations additionally enforce its approved local path ceilings; all files is `/**` in policy and `/` as an OS root. Full management defaults to full direct-file paths only with explicit review; narrower custom paths remain possible. Initial cwd is not a shell sandbox. For native Server commands, omitted cwd selects the Server-approved per-account default (normally its accessible HOME); if no safe approved default exists return a diagnostic, never guess or fall back to root. Explicit invalid/out-of-scope cwd fails. A filesystem-wide grant may resolve legitimate existing directory aliases to their canonical cwd; scoped file operations retain traversal/symlink protections. For a general shell, the actual account's OS authority applies regardless of direct-file paths.
 
+**Execution account selection:** an explicitly reviewed host-default reference selects only the host's approved nonadministrative default; an explicit account binding authorizes only the approved choices for the selected target. Optional alternatives and administrators are separately allowed, never inferred from the host's service account or ordinary host-default reference. Dynamic group selection resolves each host independently. A host default change invalidates old grants; subsequent ordinary requests use the newly reviewed default only if a complete Rule authorizes it. No automatic administrator selection or legacy inherited-identity migration. Existing Server-self explicit bindings retain their verified semantics.
+
+**Three different accounts (never conflate them):** (1) the *installer account* is the OS account that ran the Agent installer; it only installs and never decides what an AI may use. (2) the *host-approved account* is chosen on the host itself with `system execution configure` and is the complete set of accounts that host will ever launch for a remote job. (3) the *AI-Access-allowed account* is what a Rule's `accounts`/`default-account` (or `execution host-default`) permits for one AI Identity on one target. A job runs only when the account is in both (2) and (3). The default is a normal nonadministrative account. `root` is used only when both the host approval and the AI Access Rule explicitly list it, and only in its own separate job. Missing approval or a missing Rule choice is a denial: no automatic escalation, and no retry as another account.
+
 **Discovery and normal use:** `get_server` exposes the requesting identity's effective native execution context. Managed Host discovery retains existing host information and readiness, not OS account selection. Unsupported targets/capabilities report unsupported, not false READY. Native Server MCP command, Git and applicable file/process calls take optional `run_as`; native command cwd is optional. Default is used when omitted; AI tool descriptions direct development/Git to the project-owning approved account and system changes to explicitly approved root only when appropriate to user intent. Never auto-escalate on permission failure. No need to reconnect OAuth after an ordinary policy edit.
 
 **Operator verification:** the native policy test separates Policy Result, configured per-capability execution grants, and Live OS execution (NOT TESTED until a real authenticated operation). Show the chosen identity/target/account, effective paths, local executor readiness and actual command/file checks appropriate to the permission. Separate local executor self-test from real authenticated remote MCP checks; never claim remote PASS from local tests. Provide machine-readable denial codes identifying authentication, policy, account, cwd, file scope, OS permission or unavailable target, with only authorized recovery information. Audit the resolved account/UID, identity, target, rule/revision, tool and result without tokens or sensitive file contents.
@@ -358,3 +362,20 @@ Release qualification must retain real interoperability evidence for every host 
 ### Upgrade data retention
 
 Pre-v2.4 capability/action records are not an effective authorization source and are retained for recovery and audit. The current CLI shows their count separately; it never lists them as active rules, completes their names or edits/deletes them through the current rule command. Recreate an explicitly reviewed current rule only when needed. Existing canonical rules and saved credentials remain unchanged. No old allow/deny order is automatically translated into a broader WHITELIST grant.
+
+
+### UEI local setup and Rule intent — source checkpoint
+
+The Linux development source exposes `system execution [status|configure|withdraw]`
+on Server and Agent Host; the existing Server MCP setup calls the same reviewed
+workflow. Status reports stored approval, not runtime qualification. A local
+administrator chooses existing accounts, roots, default cwd and explicit
+administrative intent, then reviews and confirms. Withdrawal retains a
+generation marker. No user account, OS permissions or central AI Access Rule
+are automatically created. The Rule CLI supports `execution host-default` or
+paired `accounts` and `default-account`; Wizard and ConfigurationBundle use
+the same stored forms. Host-default cannot select an administrator or an
+alternate. Explicit names for a remote target require one negotiated host
+with reported approval. Unqualified legacy execution cannot consume the
+new bound Rule. Legacy unbound Rules are not automatically migrated.
+No installed-product or non-Linux qualification is implied.

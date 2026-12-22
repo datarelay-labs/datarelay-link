@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""The three UEI accounts must never be conflated in screens, CLI help or docs.
+
+installer account  = OS account that ran the Agent installer (installs only)
+host-approved      = accounts the host's local administrator approved
+AI-Access-allowed  = accounts a Rule allows one AI Identity to use on a target
+A job needs the account in both of the last two; root only when both list it.
+"""
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib"))
+
+
+def _catalog_entry(path):
+    data = json.loads((ROOT / "lib" / "frp_cli_final_commands.json").read_text(encoding="utf-8"))
+    stack = [data]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            if item.get("path") == path:
+                return item
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    raise AssertionError("catalog entry missing: %r" % (path,))
+
+
+class AccountRoleWording(unittest.TestCase):
+    def test_system_execution_screen_separates_the_three_accounts(self):
+        import drlink_v24_wizard as wizard
+        from drlink_control_plane import ControlPlane
+        io = wizard.ScriptedIO([])
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(wizard, "_local_execution_record", return_value=("server", None)):
+            plane = ControlPlane(directory)
+            try:
+                self.assertEqual(wizard.run_local_execution_setup(plane, "status", io), 0)
+            finally:
+                plane.close()
+        text = "".join(io.out)
+        for needle in ("Installer account", "Host-approved accounts", "AI Access allowed accounts"):
+            self.assertIn(needle, text)
+        self.assertIn("root only when both", text)
+        self.assertIn("never escalates", text)
+
+    def test_system_execution_help_names_the_three_accounts(self):
+        entry = _catalog_entry(["system", "execution"])
+        detail = entry["detail"].lower()
+        for needle in ("installer account", "host-approved", "ai access", "root"):
+            self.assertIn(needle, detail)
+
+    def test_docs_define_the_three_accounts_once_each(self):
+        for name in ("AI_ACCESS_MCP.md", "CLI_REFERENCE.md"):
+            text = (ROOT / "docs" / name).read_text(encoding="utf-8")
+            for needle in ("installer account", "host-approved account", "AI-Access-allowed account",
+                           "no automatic escalation"):
+                self.assertIn(needle, text, (name, needle))
+
+
+if __name__ == "__main__":
+    unittest.main()

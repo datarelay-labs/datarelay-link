@@ -45,6 +45,7 @@ AGENT_LIB_FILES: tuple[str, ...] = (
     "frp_infrastructure_ports.py",
     "drlink_qualified_artifacts.py",
     "drlink_ai_agent.py",
+    "drlink_mcp_full_control.py",
     "drlink_agent_jobs.py",
     "drlink_agent_lifecycle.py",
     "drlink_control_db.py",
@@ -77,6 +78,8 @@ AGENT_LIB_FILES: tuple[str, ...] = (
 # Subset used for live lineage proof. A mismatch here is a release blocker
 # even if SOURCE_HEAD metadata claims the current commit.
 AGENT_CRITICAL_LINEAGE_FILES: tuple[str, ...] = (
+    "drlink_ai_agent.py",
+    "drlink_mcp_full_control.py",
     "drlink_control_cli.py",
     "drlink_agent_lifecycle.py",
     "drlink_v24.py",
