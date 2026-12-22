@@ -438,7 +438,8 @@ class AgentLoop:
                     if self._job_supervisor is not None and self._job_supervisor.native_short_ready():
                         worker='native-short-v1'
                 except (OSError,JobError,RuntimeError):
-                    pass
+                    # Without proven native readiness only file operations are offered.
+                    worker='file-v1'
             payload = mgmt.claim_ai_jobs_on_server(
                 root=self.agent_root, limit=1, wait_ms=0,
                 execution={'version':1,'profile':profile,'worker':worker},

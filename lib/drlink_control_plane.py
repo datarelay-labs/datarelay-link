@@ -8381,7 +8381,9 @@ class ControlPlane:
             if record and record["profile"]:
                 for name in record["profile"]["accounts"]:
                     try:accounts[name]=full.approved_execution_account(record["profile"],name)
-                    except (full.FullControlDenied,OSError):continue
+                    except (full.FullControlDenied,OSError) as exc:
+                        LOG.debug("approved execution account unavailable (%s)",type(exc).__name__)
+                        continue
             return record,accounts
         except (ConfigError,OSError,ValueError,ControlPlaneError):
             # An invalid record must not be mistaken for legacy eligibility.
