@@ -40,6 +40,7 @@ $tests = @(
     'test-partial-resume.ps1',
     'test-pending-enroll-recovery.ps1',
     'test-update-rollback.ps1',
+    'test-update-rollback-absent-engine.ps1',
     'test-engine-staging.ps1',
     'test-pid-ownership.ps1',
     'test-acl-fail-closed.ps1',
