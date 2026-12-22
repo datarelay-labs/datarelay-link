@@ -315,7 +315,7 @@ class RealManagedHostExecutorTests(unittest.TestCase):
         enrollment=hashlib.sha256(b'db-identity-fixture').hexdigest()
         self.plane.record_uei_executor(MACHINE_A,enrollment=enrollment,profile=profile,worker='file-v1')
         self.plane.conn.execute('UPDATE ai_policy_rules SET execution_json=?,row_version=row_version+1 WHERE name=?',
-            (json.dumps({'mode':'host-default'}),'ops-'+HOST_A))
+            (json.dumps({'default':name,'accounts':[name]}),'ops-'+HOST_A))
         self.plane.commit_if_autonomous()
         job=self.plane.enqueue_uei_job(principal_id=self.principal['id'],
             endpoint_object_id=self.plane.get_object(HOST_A)['id'],client_id=MACHINE_A,
