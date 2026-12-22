@@ -3,7 +3,7 @@
   "project_version": "2.4.0",
   "frp_version": "0.71.0",
   "channel": "development",
-  "git_ref": "6d14d79bf4f5371850e9905953fb9e5b30229d4a",
+  "git_ref": "92a74ecdda22900ac2962a500e1599e2257a748e",
   "owner": "datarelay-labs",
   "repo": "datarelay-link",
   "https_raw_base": "https://raw.githubusercontent.com/datarelay-labs/datarelay-link",
@@ -76,7 +76,7 @@
     "bootstrap-server.sh": {
       "path": "dist/bootstrap-server.sh",
       "url_path": "dist/bootstrap-server.sh",
-      "sha256": "ff321050b9e8b1e95970c3c2cde05a10e2bef1078bccc1f5e76a2dac2a5c2510"
+      "sha256": "6d196727268adfd53a6a726e0f2685c8d2488051296395667cac4fbab9769f77"
     },
     "uninstall-client.sh": {
       "path": "dist/uninstall-client.sh",
@@ -91,17 +91,17 @@
     "bootstrap-server-online.sh": {
       "path": "dist/bootstrap-server-online.sh",
       "url_path": "dist/bootstrap-server-online.sh",
-      "sha256": "4a4cba5da18d0d248f682e10c3941dec8d6ece5439c7cfd28b738a66b7e2d5f4"
+      "sha256": "82a88968d5364ea60da59f0893f43c900071faf6aecc605df26fa719797f3ccb"
     },
     "bootstrap-server-core.tar": {
       "path": "dist/bootstrap-server-core.tar",
       "url_path": "dist/bootstrap-server-core.tar",
-      "sha256": "a38ecba63529b4a5e0213f9f5b9a6e32198c1745de965a85a6aa2b783e8b6e9f"
+      "sha256": "b828712b39ecff7084380cede8de9fed6a19d214f8953c8ec91f36d858c350cc"
     }
   },
-  "source_head": "6d14d79bf4f5371850e9905953fb9e5b30229d4a",
+  "source_head": "92a74ecdda22900ac2962a500e1599e2257a748e",
   "features": {
     "mcp_included": true
   },
-  "immutable_source_ref": "6d14d79bf4f5371850e9905953fb9e5b30229d4a"
+  "immutable_source_ref": "92a74ecdda22900ac2962a500e1599e2257a748e"
 }
