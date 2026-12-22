@@ -3,7 +3,7 @@
   "project_version": "2.4.0",
   "frp_version": "0.71.0",
   "channel": "development",
-  "git_ref": "d7bd0555422a919669e9490cb885282dc6c7e768",
+  "git_ref": "45f72a0447db371f6471792213ddea2f0386e078",
   "owner": "datarelay-labs",
   "repo": "datarelay-link",
   "https_raw_base": "https://raw.githubusercontent.com/datarelay-labs/datarelay-link",
@@ -66,17 +66,17 @@
     "bootstrap-client.sh": {
       "path": "dist/bootstrap-client.sh",
       "url_path": "dist/bootstrap-client.sh",
-      "sha256": "92e9b7977f67280dbf57ea0320e7d07ac714342b5b11d25dddf8f4964d87200d"
+      "sha256": "2264301fc24ecf5c8cc13c61c0228108aaac13fd9896b8f11e1ac72864691d04"
     },
     "bootstrap-client.ps1": {
       "path": "dist/bootstrap-client.ps1",
       "url_path": "dist/bootstrap-client.ps1",
-      "sha256": "d49b2633405db75b0ad2ef7024ba57cc3c2fe5bff1264663df101c021d4429fe"
+      "sha256": "0ae4c4d92e42846434d78757c71503a1e627052984fedda5bdfe5f7c69c183dc"
     },
     "bootstrap-server.sh": {
       "path": "dist/bootstrap-server.sh",
       "url_path": "dist/bootstrap-server.sh",
-      "sha256": "7887bc548e98fce03d762db7a26bef7c0527233ad5c40067e602b123f3c88da9"
+      "sha256": "ab7f2597c55d4e001a712f5d9c1a17b74460fb621d5da9a4710a11c689997da4"
     },
     "uninstall-client.sh": {
       "path": "dist/uninstall-client.sh",
@@ -91,17 +91,17 @@
     "bootstrap-server-online.sh": {
       "path": "dist/bootstrap-server-online.sh",
       "url_path": "dist/bootstrap-server-online.sh",
-      "sha256": "e13a45bc6c46ab7a098d25b845f3f0b8a8c8a564610808b586077b81c94601ba"
+      "sha256": "78c97fa6beede41948f85a8f8362f1cc050a9f3d435c3d8f728f39a3b4c7d880"
     },
     "bootstrap-server-core.tar": {
       "path": "dist/bootstrap-server-core.tar",
       "url_path": "dist/bootstrap-server-core.tar",
-      "sha256": "e89e7df63214f59c8335a591dde2ff519356effdb07592fc82f421d6097045e9"
+      "sha256": "ad70f749f242578cbba0f4bd155b15ae37e4564c165374ee1666c89e99067857"
     }
   },
-  "source_head": "d7bd0555422a919669e9490cb885282dc6c7e768",
+  "source_head": "45f72a0447db371f6471792213ddea2f0386e078",
   "features": {
     "mcp_included": true
   },
-  "immutable_source_ref": "d7bd0555422a919669e9490cb885282dc6c7e768"
+  "immutable_source_ref": "45f72a0447db371f6471792213ddea2f0386e078"
 }
