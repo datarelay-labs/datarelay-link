@@ -25,6 +25,9 @@ import signal
 import subprocess
 import threading
 import time
+import uuid
+import stat
+import sys
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -42,6 +45,47 @@ KILL_GRACE_SECONDS = 1.0
 
 _WRAPPER = ('/bin/sh -c "$1"; rc=$?; printf %s "$rc" > "$2.tmp" '
             '&& mv "$2.tmp" "$2"; exit "$rc"')
+
+
+# Runs as the selected account: it verifies its actual OS identity and the
+# latest permissible start before executing any workload.
+_NATIVE_GUARD = (
+    'import base64,json,os,sys,time; '
+    'deadline,uid,gid,groups=sys.argv[1:5]; '
+    'cwd,command,env=json.loads(base64.b64decode("".join(sys.argv[5:]))); '
+    'raw=lambda text: text.encode("utf-8","surrogateescape"); '
+    'ok=(time.monotonic()<float(deadline) and os.getuid()==int(uid) '
+    'and os.getgid()==int(gid) and sorted(set(os.getgroups())|{os.getgid()})==json.loads(groups) '
+    'and os.getcwdb()==raw(cwd)); '
+    'sys.exit(125) if not ok else os.execve(b"/bin/sh",[b"/bin/sh",b"-c",raw(command)],'
+    '{raw(k):raw(v) for k,v in env.items()})')
+_NATIVE_PAYLOAD_CHUNK = 65536
+
+
+def native_launch_argv(unit, nonce, account, groups, cwd, command, output_dir, *, runtime_limit, start_deadline):
+    """systemd-run command line that works on every supported systemd (240 and newer).
+
+    Releases before 254 have no --expand-environment=no: their service manager
+    would replace $NAME in the arguments. Everything taken from the request
+    therefore travels encoded, so no argument contains a dollar sign.
+
+    The service manager opens the output files itself. With --pipe they would
+    travel over D-Bus as descriptors, which SELinux refuses on Enterprise Linux
+    ("Connection reset by peer"). RemainAfterExit is a unit property because newer
+    releases refuse the --remain-after-exit option together with --wait.
+    """
+    payload = base64.b64encode(json.dumps([cwd, command, account.environment()]).encode("ascii")).decode("ascii")
+    chunks = [payload[i:i + _NATIVE_PAYLOAD_CHUNK] for i in range(0, len(payload), _NATIVE_PAYLOAD_CHUNK)]
+    return ['/usr/bin/systemd-run', '--quiet', '--no-ask-password', '--unit=' + unit,
+            '--description=DataRelay UEI ' + nonce, '--wait', '--property=RemainAfterExit=yes',
+            '--property=StandardInput=null', '--property=StandardOutput=file:%s/stdout' % output_dir,
+            '--property=StandardError=file:%s/stderr' % output_dir,
+            '--property=Type=exec', '--property=KillMode=control-group',
+            '--property=Delegate=no', '--property=SendSIGKILL=yes', '--property=TimeoutStopSec=1s',
+            '--property=TimeoutStartSec=1s', '--property=RuntimeMaxSec=%.3fs' % runtime_limit,
+            '--property=User=' + account.name, '--property=Group=' + str(account.gid), '--working-directory=' + cwd,
+            '/usr/bin/python3', '-I', '-c', _NATIVE_GUARD, str(start_deadline),
+            str(account.uid), str(account.gid), json.dumps(groups), *chunks]
 
 
 class JobError(Exception):
@@ -149,7 +193,9 @@ class JobSupervisor:
     def __init__(self, root: str, *, max_concurrent: int = 8, max_per_owner: Optional[int] = None,
                  output_limit: int = 1024 * 1024, page_limit: int = 64 * 1024,
                  max_execution_seconds: int = 24 * 3600, monitor_interval: float = 0.1):
-        self.root = Path(root)
+        self.root = Path(root).absolute()
+        if self.root.is_symlink():
+            raise JobError("configuration","Job state root cannot be a symbolic link")
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(self.root, 0o700)
         self.max_concurrent = int(max_concurrent)
@@ -160,6 +206,8 @@ class JobSupervisor:
         self._lock = threading.RLock()
         self._procs: Dict[str, subprocess.Popen] = {}
         self._stdin_open: Dict[str, bool] = {}
+        self._native_authorities = {}
+        self._native_submissions = set()
         self._stop_evt = threading.Event()
         self._interval = monitor_interval
         self.monitor_errors = 0
@@ -186,7 +234,8 @@ class JobSupervisor:
             json.dump(meta, fh, sort_keys=True)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(str(tmp), str(path))
+        from frp_control_locks import durable_replace
+        durable_replace(tmp, path)
 
     @staticmethod
     def _check_key(key) -> str:
@@ -203,7 +252,8 @@ class JobSupervisor:
 
     # ---- start -------------------------------------------------------
     def start(self, job_key, command, *, owner, host_id, execution_timeout,
-              retention_ttl: int = DEFAULT_RETENTION_TTL) -> dict:
+              retention_ttl: int = DEFAULT_RETENTION_TTL, account=None, cwd=None, patterns=None,
+              authority=None, authority_deadline=None, authority_check=None) -> dict:
         key = self._check_key(job_key)
         if not isinstance(owner, str) or not owner or not isinstance(host_id, str) or not host_id:
             raise JobError("invalid", "owner and host are required")
@@ -217,11 +267,25 @@ class JobSupervisor:
                 or not 1 <= retention_ttl <= MAX_RETENTION_TTL):
             raise JobError("invalid", "retention_ttl out of range")
         fingerprint = hashlib.sha256(("%s\0%s" % (owner, command)).encode("utf-8")).hexdigest()
+        native = account is not None
+        if native:
+            from drlink_mcp_full_control import allowed_cwd, identity_digest
+            if (os.geteuid()!=0 or not sys.platform.startswith('linux') or not account.approved_identity
+                    or not isinstance(authority,dict) or not callable(authority_check)
+                    or not isinstance(authority_deadline,(int,float)) or isinstance(authority_deadline,bool)
+                    or not 0 < authority_deadline-time.monotonic() <= 30):
+                raise JobError('forbidden','Qualified short native execution authority required')
+            self._assert_native_root()
+            cwd=allowed_cwd(cwd,patterns,account)
+            account.launch_options()
+            fingerprint=identity_digest({'request':fingerprint,'authority':authority,'cwd':cwd,
+                                        'account':account.name,'identity':account.approved_identity})
         with self._lock:
             jdir = self._dir(key)
             if jdir.exists():
                 meta = self._load(key)
-                if meta.get("owner") != owner or meta.get("fingerprint") != fingerprint:
+                if (meta.get("owner") != owner or meta.get("fingerprint") != fingerprint
+                        or bool(meta.get("native")) != native):
                     raise JobError("conflict", "job key already used for a different request")
                 self._refresh(key)
                 return self._public(self._load(key))
@@ -231,6 +295,11 @@ class JobSupervisor:
             if sum(1 for m in active if m.get("owner") == owner) >= self.max_per_owner:
                 raise JobError("quota", "principal job concurrency limit reached")
             os.mkdir(str(jdir), 0o700)
+            if native:
+                # Preserve launch intent even on ambiguous submission; never
+                # delete its durable record and invite replay.
+                return self._spawn_native(key,command,owner,host_id,execution_timeout,
+                    retention_ttl,fingerprint,account,cwd,authority,authority_deadline,authority_check)
             try:
                 return self._spawn(key, command, owner, host_id, execution_timeout,
                                    retention_ttl, fingerprint)
@@ -264,6 +333,201 @@ class JobSupervisor:
         self._stdin_open[key] = True
         self._save(meta)
         return self._public(meta)
+
+    def _assert_native_root(self):
+        # The management owner, not the execution account, owns receipts.
+        for directory in (self.root, *self.root.parents):
+            st=directory.lstat()
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid!=0 or st.st_mode & 0o022:
+                # A sticky root-owned /tmp is allowed only for isolated roots;
+                # its root-owned child cannot be renamed by the selected UID.
+                if not (directory==Path('/tmp') and st.st_uid==0 and st.st_mode & stat.S_ISVTX):
+                    raise JobError('forbidden','Unsafe native job state directory')
+
+    def native_short_ready(self):
+        if os.geteuid()!=0 or not sys.platform.startswith('linux'):
+            return False
+        try:
+            self._assert_native_root()
+            return (Path('/run/systemd/system').is_dir() and Path('/sys/fs/cgroup/cgroup.controllers').is_file()
+                    and Path('/usr/bin/systemd-run').is_file() and Path('/usr/bin/systemctl').is_file()
+                    and not self._stop_evt.is_set() and self._monitor.is_alive())
+        except (OSError,JobError):
+            return False
+
+    @staticmethod
+    def _native_unit(meta):
+        native=meta.get('native') or {}
+        nonce=native.get('nonce')
+        if not isinstance(nonce,str) or not re.fullmatch('[0-9a-f]{32}',nonce):
+            raise JobError('recovery_required','Invalid native job ownership record')
+        return 'drlink-uei-job-'+nonce+'.service'
+
+    def _native_observe(self,meta,*,allow_pending=False):
+        unit=self._native_unit(meta)
+        try:
+            result=subprocess.run(['/usr/bin/systemctl','show',unit,'--no-pager',
+                '-p','LoadState,ActiveState,SubState,Description,InvocationID,Result,ExecMainCode,ExecMainStatus,ControlGroup'],
+                capture_output=True,text=True,timeout=3,check=False)
+            fields=dict(line.split('=',1) for line in result.stdout.splitlines() if '=' in line)
+        except (OSError,subprocess.SubprocessError,ValueError) as exc:
+            raise JobError('recovery_required','Native job observation unavailable') from exc
+        if fields.get('LoadState')=='not-found':
+            return None
+        native=meta['native']
+        # systemd may publish a transient unit before assigning InvocationID.
+        # That is not a running identity, absence or terminal evidence; only
+        # the live, locally owned submission may observe this exact state.
+        # Recovery, signaling and cleanup still require a real invocation.
+        key=meta['job_key'];proc=self._procs.get(key)
+        if (allow_pending and meta['state']=='STARTING' and native.get('invocation') is None
+                and key in self._native_submissions and proc is not None and proc.poll() is None
+                and result.returncode==0 and fields.get('LoadState')=='loaded'
+                and fields.get('Description')=='DataRelay UEI '+native['nonce']
+                and fields.get('ActiveState')=='inactive' and fields.get('SubState')=='dead'
+                and fields.get('InvocationID')=='' and fields.get('ControlGroup')==''
+                and fields.get('Result')=='success' and fields.get('ExecMainCode')=='0'
+                and fields.get('ExecMainStatus')=='0'):
+            return fields
+        if (result.returncode or fields.get('LoadState')!='loaded'
+                or fields.get('Description')!='DataRelay UEI '+native['nonce']
+                or not re.fullmatch('[0-9a-f]{32}',fields.get('InvocationID',''))
+                or (native.get('invocation') and native['invocation']!=fields['InvocationID'])):
+            raise JobError('recovery_required','Native job identity cannot be confirmed')
+        return fields
+
+    def _native_stop(self,meta,observed):
+        if observed is None:
+            return
+        unit=self._native_unit(meta)
+        # Never signal a raw PID or an unrelated unit; compare exact owner
+        # nonce and invocation before requesting cgroup-wide stop.
+        current=self._native_observe(meta)
+        if current is None:return
+        if current['InvocationID']!=observed['InvocationID']:
+            raise JobError('recovery_required','Native job invocation changed')
+        try:
+            subprocess.run(['/usr/bin/systemctl','stop',unit],check=True,capture_output=True,timeout=5)
+        except (OSError,subprocess.SubprocessError) as exc:
+            raise JobError('recovery_required','Native cgroup stop unconfirmed') from exc
+        current=self._native_observe(meta)
+        if current is not None and (current['ActiveState'] not in ('inactive','failed') or current.get('ControlGroup')):
+            raise JobError('recovery_required','Native cgroup termination unconfirmed')
+
+    def _spawn_native(self,key,command,owner,host_id,execution_timeout,retention_ttl,fingerprint,
+                      account,cwd,authority,authority_deadline,authority_check):
+        from frp_control_locks import fsync_dir
+        fsync_dir(self.root)
+        started=_now();nonce=uuid.uuid4().hex
+        meta={'job_key':key,'owner':owner,'host_id':host_id,'state':'STARTING','fingerprint':fingerprint,
+              'pid':None,'pgid':None,'pid_start_ticks':None,'started_at':started,
+              'deadline_at':started+min(execution_timeout,max(0,authority_deadline-time.monotonic())),
+              'retention_ttl':retention_ttl,'finished_at':None,'exit_status':None,'signal':None,'reason':None,
+              'stop_requested':False,'input_total':0,'stdin_open':False,
+              'native':{'nonce':nonce,'invocation':None,'boot':Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+                        'account':account.name,'identity':account.approved_identity,'authority':authority}}
+        self._save(meta)
+        self._native_authorities[key]=(authority_deadline,authority_check)
+        jdir=self._dir(key)
+        try:
+            with open(jdir/'stdout','xb') as out,open(jdir/'stderr','xb') as err:
+                os.fchmod(out.fileno(),0o600);os.fchmod(err.fileno(),0o600)
+                options=account.launch_options()
+                remaining=min(execution_timeout,authority_deadline-time.monotonic())
+                if remaining<=2 or not authority_check():
+                    raise JobError('forbidden','Native execution authority expired or revoked')
+                # A fixed OS ceiling is independent of Agent connectivity. The
+                # owner also checks the absolute monotonic authority deadline.
+                # No renewable long-job claim is advertised by this primitive.
+                unit=self._native_unit(meta)
+                runtime_limit=max(.001,remaining-2)
+                argv=native_launch_argv(
+                    unit,nonce,account,sorted(set(options['extra_groups'])|{account.gid}),cwd,command,jdir,
+                    runtime_limit=runtime_limit,start_deadline=authority_deadline-runtime_limit-1)
+                # out and err only receive launch errors of systemd-run itself.
+                proc=subprocess.Popen(argv,stdin=subprocess.DEVNULL,stdout=out,stderr=err,close_fds=True)
+                self._procs[key]=proc;self._native_submissions.add(key)
+            # Preserve STARTING until systemd reports an actual invocation.
+            return self._public(self._refresh(key))
+        except BaseException:
+            # Never erase an uncertain native launch. Monitor/recovery fences
+            # it and an independent OS maximum bounds a submitted unit.
+            self._native_authorities.pop(key,None)
+            raise
+
+    def _native_finish(self,meta,state,*,exit_status=None,sig=None,reason=None,observed=None):
+        self._native_stop(meta,observed)
+        key=meta['job_key'];proc=self._procs.get(key)
+        self._close_stdin(key)
+        if proc is not None:
+            try:proc.wait(timeout=3)
+            except subprocess.TimeoutExpired as exc:
+                raise JobError('recovery_required','Native submission outcome unconfirmed') from exc
+            self._procs.pop(key,None)
+        self._native_authorities.pop(key,None)
+        self._native_submissions.discard(key)
+        self._truncate_outputs(key)
+        meta.update(state=state,exit_status=exit_status,signal=sig,reason=reason,finished_at=_now(),stdin_open=False)
+        self._save(meta)
+        # Only release an exact failed unit after the owner terminal receipt
+        # is durable. Never clear unrelated unit failure state.
+        self._cleanup_native_unit(meta)
+        return meta
+
+    def _cleanup_native_unit(self,meta):
+        try:
+            current=self._native_observe(meta)
+            if current is not None and current['ActiveState']=='failed' and not current.get('ControlGroup'):
+                subprocess.run(['/usr/bin/systemctl','reset-failed',self._native_unit(meta)],
+                               check=True,capture_output=True,timeout=3)
+        except (JobError,OSError,subprocess.SubprocessError):
+            # A durable receipt remains authoritative. Retry on recovery or
+            # retention sweep; never substitute a different unit by name.
+            _LOG.warning('Native terminal unit cleanup unconfirmed')
+
+    def _refresh_native(self,meta):
+        key=meta['job_key'];native=meta['native'];proc=self._procs.get(key)
+        if native['boot']!=Path('/proc/sys/kernel/random/boot_id').read_text().strip():
+            return self._native_finish(meta,'UNKNOWN',reason='boot_changed')
+        observed=self._native_observe(meta,allow_pending=True)
+        if observed is not None and observed['InvocationID']=='':
+            # Submitted but not yet assigned an invocation: not absence and
+            # not a running identity. Keep STARTING.
+            return meta
+        if observed is None:
+            if proc is not None and proc.poll() is None:
+                # A pending systemd-run submission is not proof of absence.
+                return meta
+            return self._native_finish(meta,'UNKNOWN',reason='native_outcome_unconfirmed')
+        if not native['invocation']:
+            native['invocation']=observed['InvocationID'];meta['state']='RUNNING';self._save(meta)
+        if observed['ActiveState'] in ('failed','inactive') or observed.get('SubState')=='exited':
+            code=observed.get('ExecMainCode');status=observed.get('ExecMainStatus');result=observed.get('Result')
+            if result=='timeout':return self._native_finish(meta,'TIMEOUT',reason='native_execution_deadline',observed=observed)
+            if code=='1' and status is not None and status.isdecimal():
+                # 125 is the selected-account pre-exec guard rejection;
+                # systemd also uses 200+ for setup failures. These overlap
+                # with possible shell exit codes: preserve the actual status
+                # but do not claim the workload executed in ambiguous cases.
+                if int(status)==125 or int(status)>=200:
+                    return self._native_finish(meta,'UNKNOWN',exit_status=int(status),reason='native_launch_or_exit_unconfirmed',observed=observed)
+                return self._native_finish(meta,'DONE',exit_status=int(status),observed=observed)
+            if code in ('2','3') and status is not None and status.isdecimal():
+                return self._native_finish(meta,'DONE',sig=int(status),observed=observed)
+            return self._native_finish(meta,'UNKNOWN',reason='native_exit_unconfirmed',observed=observed)
+        authority=self._native_authorities.get(key)
+        if authority is None or proc is None:
+            return self._native_finish(meta,'UNKNOWN',reason='native_owner_restarted',observed=observed)
+        deadline,check=authority
+        if time.monotonic()>=deadline:
+            return self._native_finish(meta,'TIMEOUT',reason='authority_expired',observed=observed)
+        try:valid=check()
+        except Exception:valid=False
+        if not valid:
+            return self._native_finish(meta,'STOPPED',reason='authority_revoked',observed=observed)
+        if any((self._dir(key)/name).stat().st_size>self.output_limit for name in ('stdout','stderr')):
+            return self._native_finish(meta,'OUTPUT_LIMIT',reason='output_limit',observed=observed)
+        return meta
 
     # ---- state machine -----------------------------------------------
     def _all_meta(self) -> list:
@@ -381,6 +645,8 @@ class JobSupervisor:
                 return {}
             if meta["state"] not in ACTIVE_STATES:
                 return meta
+            if meta.get("native"):
+                return self._refresh_native(meta)
             pgid = meta["pgid"]
             for name in ("stdout", "stderr"):
                 try:
@@ -510,6 +776,8 @@ class JobSupervisor:
                 return self._public(meta)
             meta["stop_requested"] = True
             self._save(meta)
+            if meta.get("native"):
+                return self._public(self._native_finish(meta,"STOPPED",reason="stop_requested",observed=self._native_observe(meta)))
             grace = max(0.0, min(float(grace_seconds), 30.0))
             sig = self._terminate_tree(meta["pgid"], grace)
             self._truncate_outputs(key)
@@ -522,8 +790,14 @@ class JobSupervisor:
         with self._lock:
             for meta in self._all_meta():
                 if meta.get("state") not in ACTIVE_STATES:
+                    if meta.get('native') and meta['native']['boot']==Path('/proc/sys/kernel/random/boot_id').read_text().strip():
+                        self._cleanup_native_unit(meta)
                     continue
                 key = meta["job_key"]
+                if meta.get("native"):
+                    result=self._refresh_native(meta)
+                    (completed if result["state"]=="DONE" else unknown).append(key)
+                    continue
                 try:
                     token = _pid_start_token(meta["pid"])
                 except (OSError, ValueError) as exc:
@@ -553,6 +827,8 @@ class JobSupervisor:
                 if meta.get("state") in ACTIVE_STATES or not meta.get("finished_at"):
                     continue
                 if meta["finished_at"] + meta["retention_ttl"] <= now:
+                    if meta.get('native') and meta['native']['boot']==Path('/proc/sys/kernel/random/boot_id').read_text().strip():
+                        self._cleanup_native_unit(meta)
                     shutil.rmtree(str(self._dir(meta["job_key"])), ignore_errors=True)
                     removed.append(meta["job_key"])
         return sorted(removed)
@@ -566,6 +842,8 @@ class JobSupervisor:
             for key in list(self._procs):
                 self._close_stdin(key)
             self._procs.clear()
+            self._native_authorities.clear()
+            self._native_submissions.clear()
 
     def shutdown_children(self) -> None:
         """Kill every still-active job of this root (tests/service shutdown) and stop monitoring."""
@@ -582,12 +860,20 @@ class JobSupervisor:
                 _LOG.error("job shutdown could not enumerate persisted metadata")
             for meta in persisted:
                 if meta.get("state") in ACTIVE_STATES:
-                    _signal_group(meta["pgid"], signal.SIGKILL)
+                    if meta.get("native"):
+                        self._native_finish(meta,"UNKNOWN",reason="owner_shutdown",observed=self._native_observe(meta))
+                    else:
+                        _signal_group(meta["pgid"], signal.SIGKILL)
             remaining = {}
             for key, proc in list(self._procs.items()):
                 # The persisted record may be unreadable; the locally created
                 # process group is still authoritative for this supervisor.
-                _signal_group(proc.pid, signal.SIGKILL)
+                if key in self._native_submissions:
+                    # The submission process is not the workload cgroup.
+                    # If state was unreadable, the OS hard ceiling still applies.
+                    proc.kill()
+                else:
+                    _signal_group(proc.pid, signal.SIGKILL)
                 try:
                     self._close_stdin(key)
                 except JobError:

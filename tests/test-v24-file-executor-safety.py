@@ -92,7 +92,7 @@ class AgentFileExecutorTests(_TempTree):
         fifo = self.make_fifo(self.scope / "swapped.txt")
         # Simulate the file being swapped for a FIFO after the lstat/is_file
         # checks: the open itself must still refuse to block.
-        with patch.object(agent, "_is_unsafe_file", return_value=False), \
+        with patch.object(agent, "_regular_file_stat", return_value=None), \
                 patch.object(Path, "is_file", return_value=True):
             finished, outcome = _run_bounded(
                 lambda: agent.read_file(str(fifo), self.patterns()))

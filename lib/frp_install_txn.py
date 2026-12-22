@@ -263,7 +263,8 @@ def snapshot(root, dest, extra=None):
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(str(src), str(target))
             os.chmod(target, _mode(src))
-            present.append({'path': rel, 'mode': _mode(src)})
+            owner = src.stat()
+            present.append({'path': rel, 'mode': _mode(src), 'uid': owner.st_uid, 'gid': owner.st_gid})
         else:
             absent.append(rel)
     meta = {
@@ -279,6 +280,60 @@ def snapshot(root, dest, extra=None):
     return meta
 
 
+def assert_restore_authority(root, dest, meta):
+    """Fail-closed restore-authority check shared by restore() and the rollback pre-check.
+
+    The read-only rollback pre-check calls the same function as restore(), so it
+    can never accept a snapshot that restore() would refuse.
+
+    Once this server retains an execution approval record (active or withdrawn)
+    a snapshot may not
+      * carry software below the UEI security floor,
+      * erase or replace the record, or bring back a different approval
+        generation, or
+      * turn a withdrawal back into an approval.
+    A snapshot taken at the live approval state restores normally. An unreadable
+    or malformed record on either side refuses.
+    """
+    import frp_server_config as _cfg
+    root = Path(root)
+    files_dir = Path(dest) / 'files'
+    _cfg.assert_server_execution_payload_compatible(root, files_dir)
+    if any(str(item.get('path') or '') == 'etc/drlink/config.json' for item in meta.get('present') or []):
+        try:
+            snapshot_config = json.loads((files_dir / 'etc/drlink/config.json').read_text(encoding='utf-8'))
+        except OSError as exc:
+            raise _cfg.ConfigError('snapshot config.json is unreadable: restore authority cannot be verified') from exc
+        except ValueError:
+            # A snapshot of an already damaged config carries no readable approval
+            # record. It cannot bring an approval back; it may still not erase a
+            # retained record, which assert_restore_record_compatible refuses.
+            snapshot_config = {}
+        if not isinstance(snapshot_config, dict):
+            snapshot_config = {}
+        _cfg.assert_restore_record_compatible(root, snapshot_config)
+    return None
+
+
+def _restore_owner(tmp, item, target):
+    """Give a restored file its recorded owner; service accounts read some files by group.
+
+    A snapshot from a release that did not record ownership keeps the owner of
+    the file it replaces.
+    """
+    uid, gid = item.get('uid'), item.get('gid')
+    if uid is None or gid is None:
+        if not target.is_file():
+            return
+        live = target.stat()
+        uid, gid = live.st_uid, live.st_gid
+    try:
+        os.chown(tmp, int(uid), int(gid))
+    except PermissionError:
+        if os.geteuid() == 0:
+            raise
+
+
 def restore(root, dest):
     root = Path(root)
     dest = Path(dest)
@@ -286,6 +341,7 @@ def restore(root, dest):
     if not meta_path.is_file():
         return None
     meta = json.loads(meta_path.read_text(encoding='utf-8'))
+    assert_restore_authority(root, dest, meta)
     files_dir = dest / 'files'
     for item in meta.get('present') or []:
         rel = str(item.get('path') or '')
@@ -299,6 +355,7 @@ def restore(root, dest):
         tmp = target.with_name(target.name + '.restore.tmp')
         shutil.copy2(str(src), str(tmp))
         mode = int(item.get('mode') or _mode(src))
+        _restore_owner(tmp, item, target)
         os.chmod(tmp, mode)
         tmp.replace(target)
     for rel in meta.get('absent') or []:

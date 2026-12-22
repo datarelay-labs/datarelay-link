@@ -245,6 +245,8 @@ live, draft = Path(sys.argv[1]), Path(sys.argv[2])
 state = json.loads(draft.read_text())
 live.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
 PY
+cp "$TOML" "$FRP_CLIENT_TEST_ROOT/etc/frp/frpc.toml"
+printf 'access\n' >"$FRP_CLIENT_TEST_ROOT/etc/frp/access-info.txt"
 BACKUP="$(frp_backup_client_files)"
 python3 - "$FRP_CLIENT_TEST_ROOT/etc/frp/client-state.json" <<'PY'
 import json, sys
@@ -263,6 +265,9 @@ assert state["services"]["plain"]["health_check"]["path"] == "/healthz"
 print("ok")
 PY
 pass "backup/restore preserves health_check"
+rm -f "$BACKUP/frpc.toml"
+if frp_restore_client_files "$BACKUP"; then fail "incomplete backup restored"; fi
+pass "incomplete backup is refused"
 
 
 # TARGET probe display

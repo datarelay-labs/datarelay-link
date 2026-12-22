@@ -20,6 +20,9 @@ use tokio::net::{TcpListener, UnixStream};
 use tokio::process::{Child, Command};
 use tokio::time::sleep;
 
+mod owner_watchdog;
+use owner_watchdog::OwnerWatchdog;
+
 const MCP_VERSION: &str = "2026-07-28";
 const HANDSHAKE_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 const SERVER_INFO_META: &str = "io.modelcontextprotocol/serverInfo";
@@ -1361,6 +1364,10 @@ async fn run_control_adapter(socket: &PathBuf) -> Result<Child, String> {
     if let Ok(root) = env::var("DRLINK_MCP_ROOT") {
         command.arg("--root").arg(root);
     }
+    // Only this process reports to systemd; the authority and its jobs must not.
+    for name in ["NOTIFY_SOCKET", "WATCHDOG_USEC", "WATCHDOG_PID"] {
+        command.env_remove(name);
+    }
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1436,8 +1443,25 @@ async fn main() {
         remove_owned_control_socket(&socket, socket_identity);
         std::process::exit(1);
     }
+    let supervised = async {
+        let listener = bind_listener(&listen, port).await?;
+        let owner = OwnerWatchdog::from_environment();
+        if let Some(owner) = &owner {
+            owner.ready(&socket).await?;
+        }
+        let liveness = async {
+            match owner {
+                Some(owner) => owner.maintain(socket.clone()).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            result = serve(listener, socket.clone(), public_base) => result,
+            () = liveness => Err("liveness reporting stopped".to_string()),
+        }
+    };
     let server_result = tokio::select! {
-        result = serve(&listen, port, socket.clone(), public_base) => result,
+        result = supervised => result,
         status = child.wait() => Err(match status {
             Ok(status) => format!("local control adapter exited unexpectedly ({status})"),
             Err(_) => "local control adapter could not be monitored".to_string(),
@@ -1453,18 +1477,16 @@ async fn main() {
     remove_owned_control_socket(&socket, socket_identity);
 }
 
-async fn serve(
-    listen: &str,
-    port: u16,
-    socket: PathBuf,
-    public_base: String,
-) -> Result<(), String> {
+async fn bind_listener(listen: &str, port: u16) -> Result<TcpListener, String> {
     let address: SocketAddr = format!("{}:{}", listen, port)
         .parse()
         .map_err(|_| "invalid listen address".to_string())?;
-    let listener = TcpListener::bind(address)
+    TcpListener::bind(address)
         .await
-        .map_err(|_| "cannot bind MCP listener".to_string())?;
+        .map_err(|_| "cannot bind MCP listener".to_string())
+}
+
+async fn serve(listener: TcpListener, socket: PathBuf, public_base: String) -> Result<(), String> {
     let state = AppState {
         control_socket: socket,
         public_base,

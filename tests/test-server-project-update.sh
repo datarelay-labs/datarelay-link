@@ -1055,6 +1055,36 @@ if grep -q 'server_name external.example.test;' "$EXT/etc/drlink/frontend.conf";
 fi
 pass "PROJECT_UPDATE_EXTERNAL_VHOST_TWO_UPGRADES_AND_INVALID_ROLLBACK"
 
+# Other HTTPS sites that an operator added by hand (one include line) must stay
+# online across an update; an include that cannot be kept stops the update first.
+INC="$WORKDIR/operator-include"
+setup_tree "$INC"
+seed_stale_oauth_runtime "$INC"
+printf 'map $uri $operator_site { default 1; }\n' >"$INC/operator-sites.conf"
+python3 - "$INC/etc/drlink/frontend.conf" "$INC/operator-sites.conf" <<'PYINC'
+import sys
+from pathlib import Path
+conf = Path(sys.argv[1]); text = conf.read_text().rstrip()
+assert text.endswith('}')
+conf.write_text(text[:-1] + '\n    include %s;\n}\n' % sys.argv[2])
+PYINC
+mv "$INC/operator-sites.conf" "$INC/operator-sites.moved"
+INC_HASH="$(sha "$INC/etc/drlink/frontend.conf")"
+INC_LIB_HASH="$(sha "$INC/usr/local/lib/drlink/drlink_mcp_bridge.py")"
+if run_local "$INC" --check >"$WORKDIR/inc-check.out" 2>&1; then fail "missing operator include accepted by --check"; fi
+if run_local "$INC" >"$WORKDIR/inc-missing.out" 2>&1; then fail "missing operator include accepted"; fi
+grep -q 'operator-sites.conf is unavailable' "$WORKDIR/inc-missing.out" || fail "missing include not named"
+grep -q 'State mutation *: NO' "$WORKDIR/inc-missing.out" || fail "missing include refused after mutation"
+[[ "$(sha "$INC/etc/drlink/frontend.conf")" == "$INC_HASH" ]] || fail "refused update changed frontend"
+[[ "$(sha "$INC/usr/local/lib/drlink/drlink_mcp_bridge.py")" == "$INC_LIB_HASH" ]] || fail "refused update changed product files"
+mv "$INC/operator-sites.moved" "$INC/operator-sites.conf"
+run_local "$INC" >"$WORKDIR/inc.out" 2>&1 || fail "update with operator include"
+[[ "$(sha "$INC/etc/drlink/frontend.conf")" != "$INC_HASH" ]] || fail "frontend was not regenerated"
+[[ "$(grep -cF "include $INC/operator-sites.conf;" "$INC/etc/drlink/frontend.conf")" == 1 ]] || fail "operator include lost"
+assert_oauth_continue_live "$INC/etc/drlink/frontend.conf" || fail "regenerated frontend is stale"
+run_local "$INC" --check >"$WORKDIR/inc-again.out" 2>&1 || fail "second check with operator include"
+pass "PROJECT_UPDATE_OPERATOR_INCLUDE_PRESERVED_OR_REFUSED"
+
 RB_OAUTH="$WORKDIR/oauth-runtime-rollback"
 setup_tree "$RB_OAUTH"
 seed_stale_oauth_runtime "$RB_OAUTH"
@@ -1155,6 +1185,20 @@ INSTALLED_BUNDLE="$(sed -n 's/^BUNDLE_SHA256=//p' "$IDENT/etc/drlink/version" | 
 [[ "$(state_digest "$IDENT")" == "$IDENT_STATE" ]] || fail "local-source identity apply changed protected state"
 grep -q 'Agent Host re-enrollment: NOT REQUIRED' "$WORKDIR/local-id-apply.out" || fail "local-source identity re-enroll"
 pass "LOCAL_SOURCE_CHECK_APPLY_IDENTITY_PARITY"
+
+# A successful upgrade seals its snapshot as the rollback point of that upgrade.
+RB_SNAP="$(find "$IDENT/var/lib/drlink/backups" -mindepth 1 -maxdepth 1 -type d -name 'project-update-*' | sort | tail -1)"
+[[ -n "$RB_SNAP" && -f "$RB_SNAP/rollback-point.json" ]] || fail "successful upgrade recorded no rollback point"
+python3 - "$RB_SNAP/rollback-point.json" "$IDENT/etc/drlink/version" <<'PYRB' || fail "rollback point does not describe the upgrade"
+import json, sys
+point = json.load(open(sys.argv[1]))
+assert point["state"] == "available", point["state"]
+assert point["to"]["ref"] and point["to"]["ref"] != point["from"]["ref"], point
+installed = dict(l.split("=", 1) for l in open(sys.argv[2]).read().splitlines() if "=" in l)
+assert point["to"]["version"] == installed.get("PROJECT_VERSION", point["to"]["version"]), point
+PYRB
+[[ -f "$IDENT/usr/local/lib/drlink/frp_software_rollback.py" ]] || fail "rollback module was not installed"
+pass "UPGRADE_RECORDS_ROLLBACK_POINT"
 
 IDENT_VER="$(sha "$IDENT/etc/drlink/version")"
 IDENT_BACKUPS="$(find "$IDENT/var/lib/drlink/backups" -mindepth 1 -maxdepth 1 -type d | wc -l)"

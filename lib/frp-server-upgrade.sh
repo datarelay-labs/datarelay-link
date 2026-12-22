@@ -86,6 +86,9 @@ FRP_ACCESS_RUNTIME_HELPERS=(
   frp_server_config.py
   frp_version_identity.py
   frp_hostname.py
+  drlink_agent_proxy.py
+  drlink_install_grant.py
+  drlink_install_transport.py
 )
 # Long-running Egress gateway and TCP egress import closure (shared: both
 # processes load frp_egress_control/frp_egress_runtime and the policy modules).
@@ -126,6 +129,9 @@ FRP_EGRESS_RUNTIME_HELPERS=(
   frp_server_config.py
   frp_version_identity.py
   frp_hostname.py
+  drlink_agent_proxy.py
+  drlink_install_grant.py
+  drlink_install_transport.py
 )
 # Policy modules imported by the access plugin and both egress gateways. These
 # services keep the code they loaded at start, so a change to any file listed
@@ -136,10 +142,20 @@ FRP_POLICY_RUNTIME_MODULES=(
   drlink_control_plane.py
   drlink_v24.py
   frp_policy_fingerprint.py
+  drlink_transitions.py
+  drlink_references.py
+  drlink_rule_expiry.py
+  drlink_expiry_relay.py
 )
 # Rust native MCP is the only public listener; these modules are retained for
 # the authenticated local Control Plane adapter import closure it invokes.
 FRP_MCP_BRIDGE_RUNTIME_HELPERS=(
+  drlink-mcp-server
+  native/x86_64-unknown-linux-gnu/drlink-mcp-server
+  native/x86_64-unknown-linux-gnu/libdrlink_mcp_runtime.so
+  native/aarch64-unknown-linux-gnu/drlink-mcp-server
+  native/aarch64-unknown-linux-gnu/libdrlink_mcp_runtime.so
+  drlink_mcp_control.py
   drlink_mcp_bridge.py
   drlink_mcp_server_executor.py
   drlink_mcp_full_control.py
@@ -1046,6 +1062,23 @@ raise SystemExit(1)
 PY
 }
 
+# Seal the pre-update snapshot as the single software rollback point.  A failure
+# here never fails the update: it only means `system update rollback` will find
+# no rollback point on this host.
+frp_server_upgrade_record_rollback_point() {
+  local snapshot="$1" py root
+  if [[ -n "${BASE_DIR:-}" && -f "$BASE_DIR/lib/frp_software_rollback.py" ]]; then
+    py="$BASE_DIR/lib/frp_software_rollback.py"
+  else
+    py="$(frp_server_fs /usr/local/lib/drlink/frp_software_rollback.py)"
+  fi
+  root="${FRP_SERVER_TEST_ROOT:-/}"
+  if [[ ! -f "$py" ]] || ! python3 "$py" record-point --root "$root" --snapshot "$snapshot" >/dev/null 2>&1; then
+    echo "WARNING: no software rollback point was recorded for this update; system update rollback will not be available for it. The update itself completed." >&2
+  fi
+  return 0
+}
+
 frp_server_upgrade_restore_snapshot_files() {
   # Prior-stable v2.3 snapshots contain legacy supervisor names. For those
   # snapshots restore the captured service generation atomically; the txn helper
@@ -1730,7 +1763,8 @@ frp_server_apply_project_upgrade() {
     external_path="$(frp_server_fs /etc/drlink/frontend-external-vhosts.json)"
     external_live="$(frp_server_fs /etc/drlink/frontend.conf)"
     if [[ -e "$external_path" || -L "$external_path" ]] ||
-        { [[ -f "$external_live" ]] && grep -q 'DRLINK_EXTERNAL_VHOST_SHA256=' "$external_live"; }; then
+        { [[ -f "$external_live" ]] &&
+          grep -qE 'DRLINK_EXTERNAL_VHOST_SHA256=|^[[:space:]]*include[[:space:]]' "$external_live"; }; then
       if ! external_digest="$(python3 "$staged/usr/local/lib/drlink/frp_frontend.py" \
           --external-root "$(frp_server_fs /)" --external-intent-digest)"; then
         echo "ERROR: external frontend intent is invalid; previous frontend preserved." >&2
@@ -2042,6 +2076,7 @@ frp_server_apply_project_upgrade() {
     frp_emit_failure_class FILE_COMMIT_FAILED
     return 1
   fi
+  frp_server_upgrade_record_rollback_point "$snapshot"
   _FRP_UPGRADE_MUTATION_STARTED=0
   frp_txn_clear server
   FRP_INSTALL_SNAPSHOT=""

@@ -437,9 +437,29 @@ system certificate preflight
 system update product
 system update engine
 system update check-engine
+system update check-rollback
+system update rollback
 system support-bundle
 system uninstall
 ```
+
+Software rollback (Server only) returns a host to the release it ran before its
+last successful `system update product`. `system update check-rollback` is read-only
+and prints the running release, the return release, the snapshot, the services that
+would restart, and the configuration and state scope. `system update rollback`
+prints the same pre-check, then asks `y/N`; anything other than `y`, including EOF,
+changes nothing. Before any service is stopped it confirms the snapshot integrity,
+host identity, and configuration and state compatibility; if any of them cannot be
+confirmed it refuses and changes nothing. Where the product carries an execution
+approval model, the restore authority checks must cover it and the approval generation
+must be unchanged since the update, otherwise the command refuses (UEI_SECURITY_FLOOR).
+Approvals, withdrawals, enrollments and other runtime state are
+never restored, so an older snapshot cannot revive a withdrawn permission. If the
+return fails the running release is recovered and the command reports FAIL (exit 3);
+if recovery also fails it reports the actual state and exits 4. The rollback point is
+single-use and covers only the immediately preceding successful update: it is not an
+arbitrary-version or archive recovery, it does not change `system restore`, and it is
+different from `system rollback <REVISION>`, which rolls back configuration.
 
 Restore validates the archive before offering live replacement confirmation.
 Backups contain private identity and PKI material; restrict access and store them
@@ -616,6 +636,10 @@ Endpoint : Pending allocation
 
 After reconnect, DRLink synchronizes, allocates/activates, and transitions to `HEALTHY` only when the current runtime generation is verified. If stored state says `HEALTHY` but the active Agent generation cannot be verified, `show remote-service <NAME>` remains `DEGRADED` and explains that verification is unavailable. The operator can follow `system diagnostics`, `system synchronize`, then `show remote-service <NAME>`; a `DEGRADED` projection alone does not establish that real target traffic is down.
 
+### Planned HSI-5..9 web-publication extension
+
+Not installed or supported until qualified. See the [CLI Master §32.1](DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md#321-planned-hsi-59--cli-first-httphttps-publication) for the proposed action-first syntax, conditional defaults, roles, migration and certificate workflow. New confirmed HTTP/HTTPS Remote Services will use FQDN by default; existing ports and hostname aliases are preserved. Standard create keeps the current mandatory fields; publication and TLS are optional reviewed edits. Existing System → Server Settings and Certificates are the only guided Server setup locations. Current commands above remain unchanged until the same-HEAD parser/help/catalog and native acceptance are verified.
+
 ## 12. Fixed TCP
 
 Fixed TCP is a Service Object subtype.
@@ -633,6 +657,10 @@ An existing Remote Service cannot change in place across standard TCP and Fixed 
 The canonical setup command is `set mcp-server` (MCP Server Settings): Configure MCP Server connectivity and execution. Authentication is managed by `set ai-identity`; authorization is managed by `set ai-access`.
 
 ### MCP Server Settings and AI Access workflow
+
+Local execution approval (Linux): `system execution [status|configure|withdraw]` uses the same local reviewed approval workflow on Server and Agent; `set mcp-server` reuses it. Status is stored approval, not a live execution test. Configure/withdraw require the installed host's interactive local administrator. On the Server the stored approval takes effect immediately for `server:self`: once one is recorded it is the only source of execution accounts, a withdrawal denies new requests and ends running jobs, and `DRLINK_MCP_SERVER_*` service settings apply only while no approval was ever recorded. For Rule intent use `set ai-access <RULE> execution host-default` or `accounts <NAME>[,NAME...] default-account <NAME>`; the forms are mutually exclusive. Explicit names require one negotiated Managed Host or server:self. A dynamic trusted group may reference its reviewed nonadministrative host defaults. Rule storage does not approve OS identity, and unqualified targets cannot use the new binding. No automatic migration of legacy Rules or accounts.
+
+**Three different accounts (never conflate them):** (1) the *installer account* is the OS account that ran the Agent installer; it only installs and never decides what an AI may use. (2) the *host-approved account* is chosen on the host itself with `system execution configure` and is the complete set of accounts that host will ever launch for a remote job. (3) the *AI-Access-allowed account* is what a Rule's `accounts`/`default-account` (or `execution host-default`) permits for one AI Identity on one target. A job runs only when the account is in both (2) and (3). The default is a normal nonadministrative account. `root` is used only when both the host approval and the AI Access Rule explicitly list it, and only in its own separate job. Missing approval or a missing Rule choice is a denial: no automatic escalation, and no retry as another account.
 
 The single normative workflow is [AI_ACCESS_MCP.md](AI_ACCESS_MCP.md). Managed Hosts owns enrollment; `set mcp-server` owns the unified endpoint, TLS and local execution setup; `set ai-identity` owns verified connection and credential lifecycle; AI Access Rules own Source, Destination, Permission and direct-file paths; only This Server Rules include allowed execution accounts and a default. Managed Hosts keep existing Agent execution with centrally managed AI Access and no additional Agent configuration. System owns shared infrastructure and the local Server execution safety ceiling, not a second independent user-facing account wizard. After OAuth, guide the operator into one reviewed Access Rule flow; skipping it leaves DENY. Built-in permissions need no custom Objects/Groups. AI Access is fixed WHITELIST. Normal requests describe work, not OS accounts: MCP discovers effective accounts and defaults; AI selects an explicitly granted account only when needed. Preserve existing state, public command compatibility and fail-closed enforcement. These are target requirements pending exact-candidate implementation and E2E.
 

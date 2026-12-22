@@ -379,7 +379,9 @@ An optional `publicHostname` is a canonical fully qualified DNS name. It must
 be unique among active Server Remote Services; DNS and the backend TLS
 certificate are operator-managed. The Server allocated port remains in use.
 Omitting the field preserves an existing assignment; set it to `null` to clear
-it.
+it (an empty string is the legacy equivalent). Ordinary merge omission remains
+a no-op. Exact Agent revision rollback materializes an unset alias from a
+canonical historical snapshot as an explicit clear.
 
 Supported:
 
@@ -399,6 +401,26 @@ CIDR or multi-target Network Group destination
 Fixed TCP defines the destination TCP port in the Service Object. The public endpoint port is allocated separately from the Fixed TCP endpoint pool.
 
 An existing Remote Service cannot be edited in-place between normal TCP and Fixed TCP endpoint-pool classes.
+
+### Planned HSI-5..9 Bundle reconciliation
+
+Target fields, pending implementation and schema validation: optional Service Object application metadata (tcp/http/https, ordinary TCP only) and per-Remote-Service publication, hostname intent, public scheme, TLS mode, optional origin Host/TLS name/Server trust reference. The shared parser/Change Plan must enforce the same combinations/defaults as CLI Master §32.1; no parallel state store. Current Bundle version remains authoritative until schema reconciliation. Existing omitted fields preserve state; new confirmed web service defaults to FQDN, explicit port mode preserves old behavior. Preserve existing publicHostname omission and null-clear semantics; distinguish automatic allocation from explicit clear, export the assigned name and stable intent without reallocation on roundtrip. Old bundles and Agents must not silently broaden exposure or discard new intent. Publication domain and certificate material remain Server infrastructure; no private key/ACME secret in Bundle, and no cross-role atomicity promise. Test/diff is read-only and shows proposed endpoint vs actual reservation; Cancel/no-op causes no change. The following is the planned exact field mapping; it is not accepted by the current parser except existing `publicHostname`. Implement it in the shared parser/schema and managed request path, with malformed, contradictory, offline, old-client and restore regressions.
+
+| Resource | CLI field | Bundle field | Value contract |
+|---|---|---|---|
+| Service Object | application | application | tcp/http/https; ordinary TCP only; omitted legacy metadata remains unspecified |
+| Remote Service | application | application | tcp/http/https; explicit override, persisted effective intent |
+| Remote Service | publication | publication | fqdn/port |
+| Remote Service | hostname | hostnameIntent, publicHostname | auto/explicit/none plus assigned canonical FQDN; existing publicHostname-only form remains legacy alias edit |
+| Remote Service | public-scheme | publicScheme | http/https, for FQDN web publications |
+| Remote Service | tls | tlsMode | server/passthrough; no TLS mode for HTTP or legacy port-only semantics |
+| Remote Service | origin-host | originHost | optional validated origin HTTP Host |
+| Remote Service | origin-tls-name | originTlsName | optional verified origin TLS DNS name |
+| Remote Service | origin-trust | originTrustRef | optional Server-owned trust reference, not certificate/key bytes |
+
+Omitted fields preserve existing state on a merge; new services resolve defaults only after explicit or verified application intent. `hostnameIntent: auto` without a hostname requests allocation; with an assigned hostname in canonical export/restore, retain that exact reservation or fail on conflict. An explicit hostname must be a canonical FQDN; `hostnameIntent: none` or existing `publicHostname: null` clears the alias only where valid (not an active FQDN-only publication). Optional origin overrides clear with explicit null (CLI none). An explicit mode/scheme transition must materialize compatible dependent fields in a single reviewed Change Plan; never silently retain contradictory fields or expose a fallback endpoint. Reject unknown fields, conflicting intent, invalid enum/types, references to unapproved trust, and unsupported Agent schema before committing.
+
+The existing `publicHostname` field is now implemented in the Python and Windows Bundle paths, with explicit clear, omission preservation, export and affected rollback regressions. Windows persists the Server's canonical hostname, and its reconnect Catalog carries the authoritative hostname and generation. A new Unicode hostname requires live Server IDNA validation on Windows; offline Unicode intent is not silently rewritten. Existing ASCII hostname changes retain the offline publication CAS contract. Native Windows acceptance and the planned HSI-5..9 publication fields remain unqualified.
 
 ## 12. Agent operation while the Server is unavailable
 
@@ -659,3 +681,7 @@ direct runtime JSON editing
 ## 24. Authority rule
 
 When this document conflicts with the current CLI Master or actual canonical v2.4 parser contract, the conflict must be fixed here. Do not revive legacy development schemas or intermediate public nouns as an alternate supported ConfigurationBundle format.
+
+## Target account-binding shape
+
+Preserve the existing `execution: {default: NAME, accounts: [...]}` representation for explicit target-account choices. A new explicit `execution: {mode: host-default}` form is the form for a rule referencing the reviewed nonadministrative host default. It is distinct from a missing legacy field and cannot authorize an alternate or administrator. These two forms are mutually exclusive; reject unknown keys, null, ambiguous defaults and mixed shapes. Each target resolves its own approved default; explicit target account names do not become cross-host identities. Existing rule edits preserve omitted execution intent only if destination and authority stay valid; retargeting needs a complete review. Export, test, diff and apply must round-trip the selected representation and report verified readiness separately from stored intent. Import or restore never creates local OS eligibility. Strict validation, plan/apply and export implement this shape. Explicit names require server:self or one negotiated Managed Host with a reported approved profile; host-default intent never grants a local account. No local approval records or credentials are imported.

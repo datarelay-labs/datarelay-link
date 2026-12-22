@@ -45,12 +45,16 @@ jobs:
             exit 1
           fi
           echo "DRLINK_MCP_SDK_PYTHON=$SDK_PY" >> "$GITHUB_ENV"
+      # Both the fast PR gate and the full suite build the native MCP server.
       - name: Install pinned Rust runtime toolchain
-        if: github.event_name == 'pull_request'
         run: rustup toolchain install 1.75.0 --profile minimal --no-self-update
       - name: Fast deterministic PR gate
         if: github.event_name == 'pull_request'
         run: bash tests/run-fast-pr.sh
+      - name: Live OS-account churn on the ephemeral runner (root)
+        # Creates and deletes real local accounts. Runs only on this disposable hosted
+        # runner, never on a shared Link host; the test refuses to run where Link is installed.
+        run: sudo -E env "PATH=$PATH" GITHUB_ACTIONS=true DRLINK_REQUIRE_LIVE_ACCOUNT_TEST=1 python3 tests/test-approval-account-drift.py -v
       - name: Full local regression suite
         if: github.event_name != 'pull_request'
         run: ./tests/run-all.sh

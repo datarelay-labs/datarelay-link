@@ -597,6 +597,74 @@ class AiJobSafetyTests(unittest.TestCase):
         finally:
             competing.close()
 
+    def _complete_while_consumer_holds_the_bytes(self, *, clear_stage_name):
+        """Publish on a second plane, unlink the final file, commit 'consumed' late."""
+        import threading
+        import drlink_control_plane as cp
+
+        job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
+        claimed = self.plane.claim_ai_jobs(MACHINE_A, limit=1)[0]
+        final = self.plane._ai_job_spool_path(job_id)
+        real_replace = os.replace
+        late = []
+
+        def commit_consumed():
+            consumer = ControlPlane(self.server_tmp)
+            try:
+                with consumer.batch():
+                    consumer.conn.execute(
+                        "UPDATE ai_jobs SET output_state='consumed',output_stage_name=NULL WHERE id=?",
+                        (job_id,))
+            finally:
+                consumer.close()
+
+        def consumer_wins(source, destination):
+            real_replace(source, final)
+            if clear_stage_name:
+                with self.plane.batch():
+                    self.plane.conn.execute(
+                        "UPDATE ai_jobs SET output_stage_name=NULL WHERE id=?", (job_id,))
+            final.unlink()
+            late.append(threading.Timer(0.2, commit_consumed))
+            late[0].start()
+            return real_replace(source, destination)
+
+        try:
+            with mock.patch.object(cp.os, "replace", side_effect=consumer_wins):
+                self.plane.complete_ai_job(
+                    job_id, MACHINE_A, {"stdout": "delivered"},
+                    claim_token=claimed["claim_token"], attempt_id=claimed["attempt_id"],
+                )
+        finally:
+            for timer in late:
+                timer.join()
+        self.assertEqual(self.plane.get_ai_job(job_id)["output_state"], "consumed")
+
+    def test_complete_succeeds_while_a_consumer_has_unlinked_but_not_committed(self):
+        self._complete_while_consumer_holds_the_bytes(clear_stage_name=True)
+
+    def test_complete_waits_for_a_consumer_that_still_shows_the_stage_name(self):
+        self._complete_while_consumer_holds_the_bytes(clear_stage_name=False)
+
+    def test_complete_still_reports_a_stage_nobody_published(self):
+        import drlink_control_plane as cp
+
+        job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)
+        claimed = self.plane.claim_ai_jobs(MACHINE_A, limit=1)[0]
+        real_replace = os.replace
+
+        def lose_stage(source, destination):
+            os.unlink(source)
+            return real_replace(source, destination)
+
+        with mock.patch.object(cp, "AI_JOB_PUBLISH_SETTLE_SECONDS", 0.1), \
+                mock.patch.object(cp.os, "replace", side_effect=lose_stage), \
+                self.assertRaises(FileNotFoundError):
+            self.plane.complete_ai_job(
+                job_id, MACHINE_A, {"stdout": "lost"},
+                claim_token=claimed["claim_token"], attempt_id=claimed["attempt_id"],
+            )
+
     def test_two_planes_recover_same_stage_and_consume_repeatedly(self):
         """Repeated competing recoveries are idempotent across DB connections."""
         import concurrent.futures
@@ -686,35 +754,14 @@ class AiJobSafetyTests(unittest.TestCase):
             list(self.plane._ai_job_spool_path(job_id).parent.glob(job_id + ".*.tmp")), []
         )
 
-    def test_bridge_serve_refuses_invalid_spool_retention_before_listening(self):
+    # Startup validation of the retention setting: tests/test-mcp-startup-config.py.
+    def test_retired_python_transport_refuses_to_serve(self):
         import drlink_mcp_bridge as bridge_mod
 
-        for value in ("invalid", "0", "-1", str(366 * 24 * 60 * 60)):
-            for workers in (1, 2):
-                with self.subTest(value=value, workers=workers), mock.patch.dict(
-                    os.environ, {"DRLINK_AI_JOB_SPOOL_RETENTION_SECONDS": value}
-                ), mock.patch.object(bridge_mod, "ThreadingHTTPServer") as httpd, mock.patch.object(
-                    bridge_mod, "_supervise"
-                ) as supervise, mock.patch.object(bridge_mod, "MCPBridge") as bridge_cls:
-                    with self.assertRaisesRegex(
-                        ControlPlaneError, "DRLINK_AI_JOB_SPOOL_RETENTION_SECONDS"
-                    ):
-                        bridge_mod.serve("127.0.0.1", 0, root=self.server_tmp, workers=workers)
-                    httpd.assert_not_called()
-                    supervise.assert_not_called()
-                    bridge_cls.assert_not_called()
-
-    def test_bridge_main_reports_invalid_spool_retention_as_configuration_error(self):
-        import drlink_mcp_bridge as bridge_mod
-
-        with mock.patch.dict(
-            os.environ, {"DRLINK_AI_JOB_SPOOL_RETENTION_SECONDS": "abc"}
-        ), mock.patch.object(bridge_mod, "ThreadingHTTPServer") as httpd:
-            with self.assertRaises(SystemExit) as raised:
-                bridge_mod.main(["--listen", "127.0.0.1", "--port", "0", "--workers", "1"])
-        self.assertIn("configuration error", str(raised.exception))
-        self.assertIn("DRLINK_AI_JOB_SPOOL_RETENTION_SECONDS", str(raised.exception))
-        httpd.assert_not_called()
+        with self.assertRaisesRegex(RuntimeError, "retired"):
+            bridge_mod.serve("127.0.0.1", 0, root=self.server_tmp)
+        with self.assertRaisesRegex(SystemExit, "retired"):
+            bridge_mod.main(["--listen", "127.0.0.1", "--port", "0"])
 
     def test_invalid_retention_setting_does_not_turn_legacy_rows_into_output_lost(self):
         job_id = self._enqueue_with_timeout(MACHINE_A, "read_file", 60)

@@ -509,6 +509,71 @@ def external_reserved_roles(root):
     return hosts, ports
 
 
+FRONTEND_CONF_REL = 'etc/drlink/frontend.conf'
+OPERATOR_INCLUDE_MARKER = '# Operator-managed include, preserved by DRLink.'
+_OPERATOR_INCLUDE = re.compile(r'include\s+(\S+)\s*;')
+
+
+def load_operator_includes(root='/'):
+    """Return the include files an operator added to the installed frontend.
+
+    The generator never emits an include, so every one found in the live
+    configuration belongs to the operator (for example other HTTPS sites that
+    share TCP/443). Every re-render replaces the whole file; dropping the line
+    would take those sites offline. Only a plain absolute file at http level is
+    carried over. Anything else is refused before the live file is replaced.
+    """
+    base = Path(root).absolute()
+    try:
+        text = (base / FRONTEND_CONF_REL).read_text(encoding='utf-8')
+    except FileNotFoundError:
+        return ()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError('installed frontend configuration cannot be read') from exc
+    blocks, found = [], []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith('#'):
+            continue
+        if line.startswith('include') and line[7:8] in ('', ' ', '\t'):
+            match = _OPERATOR_INCLUDE.fullmatch(line.split('#', 1)[0].strip())
+            path = match.group(1) if match else ''
+            if blocks != ['http'] or not _EXTERNAL_PATH.fullmatch(path) or '..' in path.split('/'):
+                raise ValueError(
+                    'unsupported include in %s: "%s". Use one absolute file path without '
+                    'wildcards, directly inside the http block' % ('/' + FRONTEND_CONF_REL, line))
+            if path not in found:
+                found.append(path)
+        elif line.endswith('{'):
+            blocks.append(line[:-1].strip())
+        elif line == '}' and blocks:
+            blocks.pop()
+    for path in found:
+        validate_operator_include(path, trusted=base == Path('/'))
+    return tuple(found)
+
+
+def validate_operator_include(path, *, trusted=True):
+    """Require an existing file that only root can change (production roots)."""
+    try:
+        resolved = Path(path).resolve(strict=True)
+        info = resolved.stat()
+        safe = stat.S_ISREG(info.st_mode)
+        if trusted:
+            safe = safe and info.st_uid == 0 and not info.st_mode & 0o022
+            for ancestor in set(Path(path).parents) | set(resolved.parents):
+                parent = ancestor.stat()
+                safe = safe and parent.st_uid == 0 and not parent.st_mode & 0o022
+    except OSError as exc:
+        raise ValueError('frontend include %s is unavailable' % path) from exc
+    if not safe:
+        raise ValueError('frontend include %s must be a root-owned file that others cannot write' % path)
+
+
+def operator_include_block(paths):
+    return ''.join('\n    %s\n    include %s;\n' % (OPERATOR_INCLUDE_MARKER, path) for path in paths)
+
+
 def external_vhost_digest(entries):
     if not entries:
         return 'ABSENT'
@@ -609,6 +674,12 @@ def render_nginx_conf(
         external = external_vhost_blocks(entries, frontend_port)
         if entries:
             external = '\n    # DRLINK_EXTERNAL_VHOST_SHA256=' + external_vhost_digest(entries) + '\n' + external
+        operator_includes = load_operator_includes(external_root)
+        if operator_includes and service_sni_routes:
+            raise ValueError(
+                'frontend include %s cannot be combined with shared-443 Remote Service hostnames: '
+                'both need TCP/443' % operator_includes[0])
+        external += operator_include_block(operator_includes)
 
     routes = {}
     for raw_name, raw_port in (service_sni_routes or {}).items():
@@ -1046,6 +1117,7 @@ def main(argv=None):
             args.external_root, reserved_hosts=roles[0], reserved_ports=roles[1])
         validate_external_mcp_authority(entries, args.external_root)
         validate_external_vhost_material(entries, args.external_root)
+        load_operator_includes(args.external_root)
         print(external_vhost_digest(entries))
         return
     if args.verify_proxy:

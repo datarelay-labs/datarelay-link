@@ -18,11 +18,13 @@ import logging
 import os
 from pathlib import Path
 import pwd
+import re
 import secrets
 import select
 import signal
 import socket
 import socketserver
+import stat
 import struct
 import subprocess
 import sys
@@ -51,6 +53,8 @@ from drlink_mcp_runtime import (
 WINDOW = 1024 * 1024
 PAGE = 65536
 MAX_JOBS = 32
+#: A grant sweep runs every 0.5 s; past this age the service is no longer enforcing withdrawals.
+SWEEP_STALE_SECONDS = 5
 FILE_ACTIONS = frozenset({"read_file", "write_file", "delete_file", "upload_file", "download_file", "list_processes"})
 
 
@@ -78,8 +82,28 @@ class Account:
     home: str
     roots: tuple[str, ...]
     default_directory: str | None = None
+    approved_identity: str | None = None
+    approved_administrative: bool = False
 
     def launch_options(self) -> dict:
+        if self.approved_identity is not None:
+            identity = _local_account_identity(self.name)
+            if identity_digest(identity) != self.approved_identity:
+                # Approvals recorded before account-scoped evidence bound the raw
+                # passwd/group/nsswitch file metadata. Accept such a record only while
+                # that exact legacy evidence still matches; any drift stays denied.
+                legacy = _local_account_identity(self.name, legacy_source=True)
+                if identity_digest(legacy) == self.approved_identity:
+                    identity = legacy
+            if (identity_digest(identity) != self.approved_identity or
+                    identity['uid'] != self.uid or identity['gid'] != self.gid or
+                    identity['home'] != self.home or
+                    (identity['uid'] == 0 and not self.approved_administrative)):
+                raise FullControlDenied("Approved execution account identity changed")
+            if os.geteuid() != 0 and set(os.getgroups()) | {os.getegid()} != set(identity['groups']):
+                raise FullControlDenied("Current process groups differ from approved execution account")
+            if os.geteuid() == 0:
+                return {"user": self.uid, "group": self.gid, "extra_groups": identity['groups']}
         if os.geteuid() == 0:
             return {"user": self.uid, "group": self.gid,
                     "extra_groups": os.getgrouplist(self.name, self.gid)}
@@ -92,6 +116,197 @@ class Account:
         return {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
                 "HOME": self.home, "USER": self.name, "LOGNAME": self.name,
                 "LANG": "C.UTF-8", "SHELL": "/bin/sh", "GIT_TERMINAL_PROMPT": "0"}
+
+
+def identity_digest(value: dict) -> str:
+    """Canonical identity evidence, not a credential or authentication token."""
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
+                                     ensure_ascii=True).encode("ascii")).hexdigest()
+
+
+def _local_account_source():
+    # Linux local account database only. File metadata is used to prove that the
+    # databases are trusted and did not change while one identity was resolved; it is
+    # NOT part of the persisted approval evidence (see _account_evidence). Never read
+    # shadow/passwords.
+    if not sys.platform.startswith("linux"):
+        raise FullControlDenied("Local execution identity provider is not qualified")
+    result = {}
+    for name in ("passwd", "group", "nsswitch.conf"):
+        path = Path("/etc") / name
+        try:
+            info = path.lstat()
+        except OSError as exc:
+            raise FullControlDenied("Local execution account source unavailable") from exc
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise FullControlDenied("Local execution account source is not trusted")
+        result[name] = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+    return result
+
+
+def _home_identity(path: str) -> list:
+    """Home directory lifecycle evidence: device, inode, owner and inode generation.
+
+    The inode generation (FS_IOC_GETVERSION) changes when a freed inode number is reused,
+    so deleting an account with its home and recreating it cannot look identical even if
+    the allocator hands back the same inode number. Filesystems without the ioctl record
+    None, which still binds device, inode and owner.
+    """
+    info = os.stat(path)
+    generation = None
+    try:
+        import fcntl
+        request = 0x80007601 | (struct.calcsize("l") << 16)
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            generation = struct.unpack("l", fcntl.ioctl(fd, request, bytes(struct.calcsize("l"))))[0]
+        finally:
+            os.close(fd)
+    except (ImportError, OSError, struct.error):
+        generation = None
+    return [info.st_dev, info.st_ino, info.st_uid, generation]
+
+
+def _account_evidence(name: str, passwd_text: str, group_text: str, nss_text: str,
+                      home_identity: list) -> str:
+    """Digest only the local records that define one approved account.
+
+    Creating or deleting an unrelated local account rewrites /etc/passwd and /etc/group
+    but changes none of the inputs below, so it must not revoke this approval. Any change
+    to this account's own passwd record, its primary or supplementary group membership,
+    the NSS provider order for passwd/group/initgroups, or the identity of its home
+    directory changes the digest. Deleting and recreating the account is denied while it is
+    absent and, once recreated, whenever the recreated record or home directory differs.
+    The password field and GECOS are never read into the evidence.
+    """
+    own = []
+    for line in passwd_text.splitlines():
+        fields = line.split(":")
+        if fields and fields[0] == name:
+            if len(fields) != 7:
+                raise FullControlDenied("Execution account provider is not qualified")
+            own.append([fields[0], fields[2], fields[3], fields[5], fields[6]])
+    if len(own) != 1:
+        raise FullControlDenied("Execution account provider is not qualified")
+    gid = own[0][2]
+    groups = []
+    for line in group_text.splitlines():
+        fields = line.split(":")
+        if len(fields) != 4:
+            continue
+        members = [member for member in fields[3].split(",") if member]
+        if fields[2] == gid or name in members:
+            groups.append([fields[0], fields[2]])
+    nss = []
+    for line in nss_text.splitlines():
+        line = line.split("#", 1)[0].strip()
+        key, sep, value = line.partition(":")
+        if sep and key.strip() in ("passwd", "group", "initgroups"):
+            nss.append([key.strip(), " ".join(value.split())])
+    return identity_digest({"version": 2, "passwd": own[0], "groups": sorted(groups),
+                            "nss": sorted(nss), "home": home_identity})
+
+
+def _local_account_identity(name: str, *, legacy_source: bool = False) -> dict:
+    """Resolve actual local POSIX identity under one observed account-source snapshot."""
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}[$]?", name):
+        raise FullControlDenied("Invalid execution account name")
+    before = _local_account_source()
+    try:
+        entry = pwd.getpwnam(name)
+        groups = sorted(set(os.getgrouplist(name, entry.pw_gid)) | {entry.pw_gid})
+        # An NSS-provided name alone is not proof of local-account continuity.
+        # Restrict this implementation to the local passwd record, never read
+        # the password field into the persisted identity or disclose it.
+        with open('/etc/passwd', encoding='utf-8') as source:
+            passwd_text = source.read()
+        records = [line.rstrip('\n').split(':') for line in passwd_text.splitlines()
+                   if line.split(':', 1)[0] == name]
+        if len(records) != 1 or len(records[0]) != 7:
+            raise FullControlDenied("Execution account provider is not qualified")
+        local = records[0]
+        if (local[0], int(local[2]), int(local[3]), local[5], local[6]) != (
+                entry.pw_name, entry.pw_uid, entry.pw_gid, entry.pw_dir, entry.pw_shell):
+            raise FullControlDenied("Local execution account identity is ambiguous")
+        if not Path(entry.pw_dir).is_absolute() or not Path(entry.pw_dir).is_dir():
+            raise FullControlDenied("Execution account home is unavailable")
+        with open('/etc/group', encoding='utf-8') as source:
+            group_text = source.read()
+        with open('/etc/nsswitch.conf', encoding='utf-8') as source:
+            nss_text = source.read()
+        evidence = _account_evidence(name, passwd_text, group_text, nss_text,
+                                     _home_identity(entry.pw_dir))
+    except (KeyError, OSError, ValueError, UnicodeError) as exc:
+        raise FullControlDenied("Local execution account identity unavailable") from exc
+    after = _local_account_source()
+    if before != after:
+        raise FullControlDenied("Local execution account source changed during resolution")
+    return {"name": name, "uid": entry.pw_uid, "gid": entry.pw_gid,
+            "home": entry.pw_dir, "groups": groups, "shell": entry.pw_shell,
+            "source": identity_digest(after) if legacy_source else evidence}
+
+
+def approve_execution_profile(default: str, accounts: dict) -> dict:
+    """Create a versioned approval record for an already reviewed local setup.
+
+    Internal operator-side contract, not a public MCP method. Persistence and
+    replacement are owned by the existing local configuration transaction.
+    Never infer an account from the service identity.
+    """
+    import drlink_v24 as v24
+    if (not isinstance(default, str) or not isinstance(accounts, dict) or not accounts
+            or len(accounts) > 128 or default not in accounts):
+        raise FullControlDenied("Review one approved default execution account")
+    selected = {}
+    for name, spec in accounts.items():
+        if (not isinstance(spec, dict) or set(spec) != {'administrative', 'roots', 'cwd'} or
+                type(spec['administrative']) is not bool or not isinstance(spec['roots'], list) or
+                not spec['roots'] or not isinstance(spec['cwd'], str)):
+            raise FullControlDenied("Invalid reviewed execution account settings")
+        evidence = _local_account_identity(name)
+        if evidence['uid'] == 0 and not spec['administrative']:
+            raise FullControlDenied("Administrative account requires explicit approval")
+        try:
+            roots = sorted(set(str(Path(root).resolve(strict=True)) for root in spec['roots']
+                               if isinstance(root, str) and Path(root).is_absolute()))
+            if len(roots) != len(set(spec['roots'])) or not all(Path(root).is_dir() for root in roots):
+                raise FullControlDenied("Invalid local execution roots")
+            if not Path(spec['cwd']).is_absolute():
+                raise FullControlDenied("An absolute default directory is required")
+            cwd = str(Path(spec['cwd']).resolve(strict=True))
+            account = Account(name,evidence['uid'],evidence['gid'],evidence['home'],tuple(roots),cwd,
+                              identity_digest(evidence),spec['administrative'])
+            allowed_cwd(cwd,[root.rstrip('/')+'/**' for root in roots],account)
+            account.launch_options()
+        except (OSError, TypeError, ValueError) as exc:
+            raise FullControlDenied("Invalid reviewed execution account directories") from exc
+        selected[name] = {"identity": evidence, "administrative": spec['administrative'],
+                          "roots": roots, "cwd": cwd}
+    try:
+        return v24.normalize_approved_execution_profile({"version":1,"generation":secrets.token_hex(32),
+                                                         "default":default,"accounts":selected})
+    except ControlPlaneError as exc:
+        raise FullControlDenied(str(exc)) from exc
+
+
+def approved_execution_account(profile: dict, name: str | None = None) -> Account:
+    """Resolve an immutable reviewed approval, rejecting current identity drift."""
+    import drlink_v24 as v24
+    try:
+        profile = v24.normalize_approved_execution_profile(profile)
+    except ControlPlaneError as exc:
+        raise FullControlDenied(str(exc)) from exc
+    name = profile['default'] if name is None else name
+    if not isinstance(name, str) or name not in profile['accounts']:
+        raise FullControlDenied("Execution account not locally approved")
+    spec = profile['accounts'][name]
+    evidence = spec['identity']
+    account = Account(name,evidence['uid'],evidence['gid'],evidence['home'],tuple(spec['roots']),
+                      spec['cwd'],identity_digest(evidence),spec['administrative'])
+    # Both resolution and the actual launch boundary re-observe identity.
+    account.launch_options()
+    allowed_cwd(spec['cwd'],[root.rstrip('/')+'/**' for root in spec['roots']],account)
+    return account
 
 
 def execution_profile_status(settings: dict | None) -> dict:
@@ -172,6 +387,42 @@ def _profile_accounts(settings) -> dict:
     return entries
 
 
+def server_execution_approval(root) -> dict | None:
+    """This Server's live approval record, or None when none was ever recorded.
+
+    Once recorded it is the complete execution-account authority: the service
+    environment can neither add an account nor outlive a withdrawal. root None
+    is a library fixture without an installed Server.
+    """
+    if root is None:
+        return None
+    from frp_server_config import load_server_execution_record, ConfigError
+    try:
+        record = load_server_execution_record(root)
+    except (ConfigError, OSError, ValueError) as exc:
+        raise FullControlDenied("Local execution approval cannot be verified") from exc
+    if record is not None and record["profile"] is None:
+        raise FullControlDenied("Local execution approval was withdrawn on this Server")
+    return record
+
+
+def execution_authority(root=None) -> tuple[dict[str, Account], dict]:
+    """Launchable accounts and the matching grant-resolver arguments."""
+    record = server_execution_approval(root)
+    if record is None:
+        accounts = eligible_accounts()
+        return accounts, {"legacy_account": legacy_execution_account(),
+                          "legacy_rule_ids": legacy_execution_rule_ids(),
+                          "reader_account": reader_execution_account(accounts)}
+    accounts = {}
+    for name in record["profile"]["accounts"]:
+        try:
+            accounts[name] = approved_execution_account(record["profile"], name)
+        except (FullControlDenied, OSError) as exc:
+            _LOG.debug("approved execution account unavailable (%s)", type(exc).__name__)
+    return accounts, {"approved_profile": record["profile"]}
+
+
 def legacy_execution_account(settings=None) -> str | None:
     settings = os.environ if settings is None else settings
     if "DRLINK_MCP_SERVER_EXEC_ACCOUNTS" in settings:
@@ -197,7 +448,10 @@ def legacy_execution_rule_ids(settings=None) -> dict[str, str] | None:
         raise FullControlDenied("Invalid migrated execution rule scope") from None
 
 
-def configured_account(name: str | None = None, *, settings=None) -> Account:
+def configured_account(name: str | None = None, *, settings=None, root=None) -> Account:
+    record = server_execution_approval(root)
+    if record is not None:
+        return approved_execution_account(record["profile"], name)
     settings = os.environ if settings is None else settings
     required = ("DRLINK_MCP_SERVER_SELF_ENABLED", "DRLINK_MCP_SERVER_LOCAL_EXEC_ENABLED",
                 "DRLINK_MCP_SERVER_FULL_CONTROL_ENABLED")
@@ -434,16 +688,26 @@ class FullControlRuntime:
         self.native_process_io = native_process_io_available()
         self._monitor_stop = threading.Event()
         self._monitor_thread = None
+        self._swept = time.monotonic()
+
+    def sweep_is_current(self) -> bool:
+        """False when the sweep that ends jobs after a withdrawal has stopped completing."""
+        monitor = self._monitor_thread
+        if monitor is None:
+            return True  # No job was ever started, so there is nothing to sweep.
+        return monitor.is_alive() and time.monotonic() - self._swept < SWEEP_STALE_SECONDS
 
     def _policy_plane(self):
         from drlink_control_plane import ControlPlane
         return ControlPlane(self.policy_root, read_only=True)
 
-    @staticmethod
-    def _current_grant(plane, owner, account, cwd, grant_rule):
+    def _current_grant(self, plane, owner, account, cwd, grant_rule):
         import drlink_v24 as v24
-        if not grant_rule or configured_account(account.name) != account:
+        accounts, authority = execution_authority(self.policy_root)
+        if not grant_rule or accounts.get(account.name) != account:
             return None
+        # A running job keeps its exact account; reader selection is per request.
+        authority.pop("reader_account", None)
         principal = plane.conn.execute("SELECT name FROM ai_principals WHERE id=?", (owner,)).fetchone()
         if principal is None:
             return None
@@ -456,8 +720,7 @@ class FullControlRuntime:
             plane, identity=principal["name"], principal_id=owner,
             destination=v24.SERVER_SELF_TARGET, capability="exec",
             local_accounts=[account.name], run_as=account.name, operand=cwd,
-            legacy_account=legacy_execution_account(), legacy_rule_ids=legacy_execution_rule_ids(),
-            rule_id=grant_rule, validate_operand=validate)
+            rule_id=grant_rule, validate_operand=validate, **authority)
         return result if result["action"] == "ALLOW" else None
 
     def _check_grant(self, owner, account, cwd, grant_rule, patterns=None):
@@ -480,6 +743,7 @@ class FullControlRuntime:
             with self.lock:
                 jobs = [job for job in self.jobs.values() if not job.revoked and not job.done.is_set()]
             if not jobs:
+                self._swept = time.monotonic()
                 continue
             denied = []
             try:
@@ -500,9 +764,11 @@ class FullControlRuntime:
                     self.revoke(job.owner, job.identifier)
                 except FullControlDenied:
                     pass
+            self._swept = time.monotonic()
 
     def _ensure_monitor(self):
         if self.policy_root is not None and self._monitor_thread is None:
+            self._swept = time.monotonic()
             self._monitor_thread = threading.Thread(target=self._monitor_grants,
                 name="drlink-native-job-grants", daemon=True)
             self._monitor_thread.start()
@@ -533,7 +799,7 @@ class FullControlRuntime:
             if job.revoked:
                 raise FullControlDenied("AI Access: job grant revoked")
         try:
-            account = configured_account(job.account.name)
+            account = configured_account(job.account.name, root=self.policy_root)
             if job.account != account:
                 raise FullControlDenied("Job execution profile changed")
         except (FullControlDenied, OSError):
@@ -615,7 +881,7 @@ class FullControlRuntime:
 
     def start(self, owner: str, args: dict, patterns: list[str], *, git: bool = False,
               account_name: str | None = None, grant_rule: str | None = None) -> dict:
-        account = configured_account(account_name)
+        account = configured_account(account_name, root=self.policy_root)
         if not owner:
             raise FullControlDenied("Authenticated AI identity is required")
         cwd = allowed_cwd(args["cwd"] if "cwd" in args else default_cwd(account), patterns, account)
@@ -743,9 +1009,24 @@ class FullControlRuntime:
 
 
 def execute_file_action(action: str, arguments: dict, patterns: list[str],
-                        *, account_name: str | None = None) -> dict:
+                        *, account_name: str | None = None, root=None) -> dict:
     """Reuse the Agent operation implementation in the selected OS-account child."""
-    account = configured_account(account_name)
+    return execute_account_file_action(configured_account(account_name, root=root), action, arguments, patterns)
+
+
+def _worker_time_left(timeout, authority_deadline):
+    if authority_deadline is None:
+        return timeout
+    remaining = min(timeout, authority_deadline - time.monotonic())
+    if remaining <= 0:
+        raise FullControlDenied("Native file operation authority expired")
+    return remaining
+
+
+def execute_account_file_action(account: Account, action: str, arguments: dict, patterns: list[str], *, timeout=35, authority_deadline=None) -> dict:
+    """Shared account-scoped File/Process Worker; account is executor-owned."""
+    options = account.launch_options()
+    timeout = _worker_time_left(timeout, authority_deadline)
     if action not in FILE_ACTIONS:
         raise FullControlDenied("Unknown Native file/process action")
     if not isinstance(arguments, dict):
@@ -761,9 +1042,9 @@ def execute_file_action(action: str, arguments: dict, patterns: list[str],
     proc = subprocess.Popen([sys.executable, "-I", str(Path(__file__).resolve()), "--file-worker"],
                             cwd="/", env=account.environment(), stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            start_new_session=True, close_fds=True, **account.launch_options())
+                            start_new_session=True, close_fds=True, **options)
     native = capture_process(
-        proc, input_data=encoded, timeout_seconds=35,
+        proc, input_data=encoded, timeout_seconds=timeout,
         stdout_limit=2 * WINDOW, stderr_limit=0,
     )
     if native is not None:
@@ -774,7 +1055,7 @@ def execute_file_action(action: str, arguments: dict, patterns: list[str],
             raise FullControlDenied("Native file worker response too large")
     else:
         try:
-            raw, _ = proc.communicate(encoded, timeout=35)
+            raw, _ = proc.communicate(encoded, timeout=timeout)
         except subprocess.TimeoutExpired:
             os.killpg(proc.pid, signal.SIGKILL)
             proc.communicate()

@@ -41,7 +41,9 @@ from pathlib import Path
 output, target, rust_info, linker, linker_version, source_head = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6]
 root = Path.cwd()
 def digest(path): return hashlib.sha256((root / path).read_bytes()).hexdigest()
-source = ["native/drlink-mcp-server/Cargo.toml", "native/drlink-mcp-server/Cargo.lock", "native/drlink-mcp-server/src/main.rs"]
+crate = "native/drlink-mcp-server"
+source = [crate + "/Cargo.toml", crate + "/Cargo.lock"] + sorted(
+    path.relative_to(root).as_posix() for path in (root / crate / "src").rglob("*.rs"))
 payload = {
     "schema": 1,
     "source_head": source_head,

@@ -64,6 +64,75 @@ class FullControlRuntimeTests(unittest.TestCase):
         self.assertEqual(result["state"], "completed", result)
         return result
 
+    @unittest.skipUnless(sys.platform.startswith('linux') and os.geteuid()==0,
+                         'UEI protected native Agent state requires local root fixture')
+    def test_uei_protected_agent_approval_persistence(self):
+        import copy
+        import drlink_v24_runtime as runtime
+        from drlink_control_db import ControlPlaneError
+        path=self.root/'etc/frp/client-state.json'
+        path.parent.mkdir(parents=True)
+        initial={'machine_id':'fixture-machine','services':{'existing':{'value':1}},'schema_version':1}
+        path.write_text(json.dumps(initial));path.chmod(0o600)
+        self.assertIsNone(runtime.load_approved_agent_execution(str(self.root)))
+        spec={'administrative':True,'roots':[str(self.root)],'cwd':str(self.root)}
+        profile=full.approve_execution_profile(self.account.pw_name,{self.account.pw_name:spec})
+        runtime.persist_approved_agent_execution(str(self.root),profile,expected_generation=None)
+        self.assertEqual(runtime.load_approved_agent_execution(str(self.root)),profile)
+        self.assertEqual(json.loads(path.read_text())['services'],initial['services'])
+        self.assertEqual(path.stat().st_mode & 0o777,0o600)
+        with self.assertRaisesRegex(ControlPlaneError,'changed'):
+            runtime.persist_approved_agent_execution(str(self.root),None,expected_generation=None)
+        changed=copy.deepcopy(profile);changed['accounts'][self.account.pw_name]['roots']=['/']
+        with self.assertRaisesRegex(ControlPlaneError,'new generation'):
+            runtime.persist_approved_agent_execution(str(self.root),changed,expected_generation=profile['generation'])
+        state=json.loads(path.read_text());state['machine_id']='different';path.write_text(json.dumps(state))
+        with self.assertRaisesRegex(ControlPlaneError,'different Agent'):
+            runtime.load_approved_agent_execution(str(self.root))
+        state['machine_id']='fixture-machine';path.write_text(json.dumps(state));path.chmod(0o644)
+        with self.assertRaisesRegex(ControlPlaneError,'ownership or mode'):
+            runtime.load_approved_agent_execution(str(self.root))
+        path.chmod(0o600)
+        runtime.persist_approved_agent_execution(str(self.root),None,expected_generation=profile['generation'])
+        self.assertIsNone(runtime.load_approved_agent_execution(str(self.root)))
+        self.assertIn('execution_identity',json.loads(path.read_text()))
+        withdrawn=runtime.load_agent_execution_record(str(self.root))
+        self.assertIsNone(withdrawn['profile'])
+        self.assertNotEqual(withdrawn['generation'],profile['generation'])
+        with self.assertRaisesRegex(ControlPlaneError,'changed'):
+            runtime.persist_approved_agent_execution(str(self.root),profile,expected_generation=None)
+        self.assertEqual(json.loads(path.read_text())['services'],initial['services'])
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'UEI local Linux identity evidence')
+    def test_uei_approved_identity_reuses_file_worker_and_fences_drift(self):
+        import copy
+        name=self.account.pw_name
+        spec={'administrative':self.account.pw_uid==0,'roots':[str(self.root)],'cwd':str(self.root)}
+        profile=full.approve_execution_profile(name,{name:spec})
+        account=full.approved_execution_account(profile)
+        self.assertEqual(account.uid,self.account.pw_uid)
+        self.assertEqual(account.gid,self.account.pw_gid)
+        self.assertEqual(account.home,self.account.pw_dir)
+        result=full.execute_account_file_action(account,'write_file',
+            {'path':str(self.root/'uei-fixture'),'content':'UEI fixture'},self.patterns)
+        self.assertEqual((self.root/'uei-fixture').read_text(),'UEI fixture')
+        self.assertEqual((self.root/'uei-fixture').stat().st_uid,account.uid)
+        self.assertEqual(result['bytes'],len('UEI fixture'))
+        changed=copy.deepcopy(profile)
+        changed['accounts'][name]['identity']['source']='f'*64
+        with self.assertRaisesRegex(full.FullControlDenied,'identity changed'):
+            full.approved_execution_account(changed)
+        actual=full._local_account_identity(name)
+        actual['groups']=sorted(set(actual['groups'])|{1234567})
+        with patch.object(full,'_local_account_identity',return_value=actual):
+            with self.assertRaisesRegex(full.FullControlDenied,'identity changed'):
+                account.launch_options()
+        with self.assertRaises(full.FullControlDenied):
+            full.approved_execution_account(profile,'not-approved')
+        if self.account.pw_uid==0:
+            with self.assertRaisesRegex(full.FullControlDenied,'Administrative'):
+                full.approve_execution_profile(name,{name:dict(spec,administrative=False)})
+
     def test_profile_diagnostics_distinguishes_gates_from_authorization(self):
         unknown = full.execution_profile_status(None)
         self.assertEqual(unknown["readiness"], "Unknown")
@@ -526,6 +595,171 @@ class FullControlBridgeAuthorizationTests(unittest.TestCase):
             result = self.bridge.call_tool(self.principal, name, arguments)
             self.assertTrue(result.get("isError"), (name, result))
             self.assertIn("AI Access", result["content"][0]["text"])
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and os.geteuid()==0,
+                         "protected approval wizard fixture requires Linux root")
+    def test_uei_shared_local_operator_workflow(self):
+        from drlink_v24_wizard import ScriptedIO,_local_execution_review,WizardCancelled,run_local_execution_setup
+        from frp_server_config import load_server_execution_record
+        from drlink_control_db import ControlPlaneError
+        from frp_ctl_grammar import match
+        candidates=[u for u in pwd.getpwall() if 1000<=u.pw_uid<60000 and Path(u.pw_dir).is_dir()]
+        if not candidates:self.skipTest("nonroot account unavailable")
+        user=next((u for u in candidates if u.pw_name=="aella"),candidates[0])
+        config=self.root/"etc/drlink/config.json";config.parent.mkdir(parents=True)
+        config.write_text("{}");config.chmod(0o600)
+        work=tempfile.TemporaryDirectory(prefix="uei-operator-")
+        self.addCleanup(work.cleanup)
+        workspace=Path(work.name);os.chown(workspace,user.pw_uid,user.pw_gid)
+        answers=[user.pw_name,user.pw_name,"n",str(workspace),str(workspace)]
+        with self.assertRaises(WizardCancelled):
+            _local_execution_review(self.plane,ScriptedIO([*answers,"n"]),"configure")
+        self.assertIsNone(load_server_execution_record(self.root))
+        with self.assertRaises(ControlPlaneError):
+            run_local_execution_setup(self.plane,"configure",ScriptedIO([*answers,"y"]))
+        self.assertIsNone(load_server_execution_record(self.root))
+        self.assertEqual(_local_execution_review(self.plane,ScriptedIO([*answers,"y"]),"configure"),0)
+        approved=load_server_execution_record(self.root)
+        self.assertEqual(approved["profile"]["default"],user.pw_name)
+        self.assertEqual(self.plane.native_mcp_local_accounts(),[user.pw_name])
+        self.assertEqual(self.plane.native_mcp_runtime_status()["readiness"],"Unknown")
+        status=ScriptedIO([])
+        self.assertEqual(run_local_execution_setup(self.plane,"status",status),0)
+        self.assertIn("NOT TESTED","".join(status.out))
+        self.assertEqual(_local_execution_review(self.plane,ScriptedIO(["y"]),"withdraw"),0)
+        self.assertIsNone(load_server_execution_record(self.root)["profile"])
+        self.assertEqual(self.plane.native_mcp_local_accounts(),[])
+        for role in ("server","client"):
+            parsed=match(["system","execution","status"],role)
+            self.assertEqual(parsed["status"],"ok",parsed)
+            self.assertEqual(parsed["action"],"control_plane",parsed)
+        # Agent uses the identical reviewed workflow and protected writer.
+        import drlink_v24_runtime as runtime
+        from drlink_control_plane import ControlPlane
+        with tempfile.TemporaryDirectory(prefix="uei-agent-operator-") as agent:
+            path=Path(agent)/"etc/frp/client-state.json";path.parent.mkdir(parents=True)
+            path.write_text(json.dumps({"machine_id":"fixture-local-agent","services":{}}));path.chmod(0o600)
+            plane=ControlPlane(agent)
+            try:
+                self.assertEqual(_local_execution_review(plane,ScriptedIO([*answers,"y"]),"configure"),0)
+                first=runtime.load_agent_execution_record(agent)
+                self.assertEqual(first["profile"]["default"],user.pw_name)
+                self.assertEqual(_local_execution_review(plane,ScriptedIO(["y"]),"withdraw"),0)
+                withdrawn=runtime.load_agent_execution_record(agent)
+                self.assertIsNone(withdrawn["profile"])
+                self.assertNotEqual(first["generation"],withdrawn["generation"])
+                self.assertEqual(_local_execution_review(plane,ScriptedIO([*answers,"y"]),"configure"),0)
+                self.assertNotEqual(runtime.load_agent_execution_record(agent)["generation"],first["generation"])
+            finally:plane.close()
+
+    def record_approval(self, *names, withdrawn=False):
+        """Store a real approval record the way the local operator writer lays it out."""
+        import secrets
+        generation = secrets.token_hex(32)
+        profile = None
+        if not withdrawn:
+            settings = {name: {"administrative": pwd.getpwnam(name).pw_uid == 0,
+                               "roots": [str(self.root)], "cwd": str(self.root)} for name in names}
+            # The real writer runs as root and can launch any account; this fixture
+            # may not. Evidence stays genuine, only that launch probe is skipped.
+            with patch.object(full.Account, "launch_options", return_value={}):
+                profile = full.approve_execution_profile(names[0], settings)
+            profile = dict(profile, generation=generation)
+            if os.geteuid() != 0:
+                # A CI login may carry fewer supplementary groups than its account.
+                groups = patch.object(os, "getgroups", return_value=full._local_account_identity(
+                    pwd.getpwuid(os.geteuid()).pw_name)["groups"])
+                groups.start()
+                self.addCleanup(groups.stop)
+        config = self.root / "etc/drlink/config.json"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(json.dumps({"server_execution_identity": {
+            "machine_id": Path("/etc/machine-id").read_text().strip(),
+            "generation": generation, "profile": profile}}))
+        config.chmod(0o600)
+
+    def bind(self, *names):
+        self.cli("set", "ai-access", "fixture-server", "accounts", ",".join(names),
+                 "default-account", names[0])
+
+    def touch(self, name, **options):
+        return self.bridge.call_tool(self.principal, "server_run", {
+            "cwd": str(self.root), "argv": ["touch", str(self.root / name)], **options})
+
+    def test_withdrawn_approval_overrides_the_service_environment(self):
+        self.authorize()
+        self.assertFalse(self.touch("before").get("isError"))
+        self.record_approval(withdrawn=True)
+        denied = self.touch("after")
+        self.assertTrue(denied.get("isError"), denied)
+        self.assertIn("withdrawn", denied["content"][0]["text"])
+        self.assertFalse((self.root / "after").exists())
+        path = str(self.root / "file-after")
+        for name, arguments in (("server_write_file", {"path": path, "content": "x"}),
+                                ("server_read_file", {"path": str(self.root / "before")}),
+                                ("exec", {"endpoint": "server:self", "command": "true"})):
+            result = self.bridge.call_tool(self.principal, name, arguments)
+            self.assertTrue(result.get("isError"), (name, result))
+        self.assertFalse(Path(path).exists())
+        context = self.bridge.call_tool(self.principal, "get_server", {})
+        self.assertFalse(context["structuredContent"]["execution_context"]["command_authorized"])
+
+    def test_withdrawn_approval_also_closes_the_restricted_executor(self):
+        self.authorize()
+        self.record_approval(withdrawn=True)
+        with patch.dict(os.environ, {"DRLINK_MCP_SERVER_FULL_CONTROL_ENABLED": "0"}):
+            result = self.bridge.call_tool(self.principal, "server_read_file",
+                                           {"path": str(self.root / "etc/drlink/config.json")})
+        self.assertTrue(result.get("isError"), result)
+        self.assertIn("withdrawn", result["content"][0]["text"])
+
+    def test_withdrawal_terminates_a_running_job(self):
+        self.authorize()
+        me = pwd.getpwuid(os.geteuid()).pw_name
+        self.record_approval(me)
+        self.bind(me)
+        started = self.bridge.call_tool(self.principal, "server_run", {
+            "cwd": str(self.root), "argv": ["sleep", "30"], "wait_ms": 0})
+        self.assertFalse(started.get("isError"), started)
+        job = self.bridge._native_full.jobs[started["structuredContent"]["job_id"]]
+        self.record_approval(withdrawn=True)
+        self.assertTrue(job.done.wait(8), "the running job survived the withdrawal")
+        polled = self.bridge.call_tool(self.principal, "server_job_poll", {"job_id": job.identifier})
+        self.assertTrue(polled.get("isError"), polled)
+
+    def test_recorded_approval_is_sufficient_without_environment_opt_in(self):
+        self.authorize()
+        me = pwd.getpwuid(os.geteuid())
+        self.record_approval(me.pw_name)
+        for flag in ("SELF_ENABLED", "LOCAL_EXEC_ENABLED", "FULL_CONTROL_ENABLED",
+                     "EXEC_USER", "ALLOWED_ROOTS", "DEFAULT_CWD", "ADMIN_ENABLED"):
+            os.environ.pop("DRLINK_MCP_SERVER_" + flag, None)
+        # A Rule that names no account never inherits the approval.
+        self.assertTrue(self.touch("unbound").get("isError"))
+        self.bind(me.pw_name)
+        result = self.bridge.call_tool(self.principal, "server_exec", {"command": "id -u"})
+        self.assertFalse(result.get("isError"), result)
+        self.assertEqual(result["structuredContent"]["stdout"]["text"].strip(), str(me.pw_uid))
+        context = self.bridge.call_tool(self.principal, "get_server", {})
+        self.assertEqual(context["structuredContent"]["execution_context"]["default_account"], me.pw_name)
+        denied = self.touch("other-account", run_as="daemon")
+        self.assertTrue(denied.get("isError"), denied)
+        self.assertFalse((self.root / "unbound").exists())
+        self.assertFalse((self.root / "other-account").exists())
+
+    def test_environment_account_outside_the_approval_is_denied(self):
+        self.authorize()
+        self.record_approval("daemon")
+        self.assertTrue(self.touch("env-account").get("isError"))
+        self.assertFalse((self.root / "env-account").exists())
+
+    def test_unverifiable_approval_fails_closed(self):
+        self.authorize()
+        self.record_approval(pwd.getpwuid(os.geteuid()).pw_name)
+        (self.root / "etc/drlink/config.json").chmod(0o666)
+        denied = self.touch("unverified")
+        self.assertTrue(denied.get("isError"), denied)
+        self.assertIn("cannot be verified", denied["content"][0]["text"])
 
     def test_disabling_identity_denies_new_commands(self):
         self.authorize()

@@ -96,8 +96,10 @@ interpret that error as proof that no earlier response was delivered.
 
 Spool limits are 4 MiB per result, 1 GiB total and 4,096 available results. Unconsumed output
 expires after seven days by default. `DRLINK_AI_JOB_SPOOL_RETENTION_SECONDS` may set a retention
-from 60 seconds through one year; malformed or out-of-range values are rejected. The Bridge refuses to start (exit with a configuration error, before
-any worker is forked or port opened) when the value is invalid, instead of failing at the first job completion. A Control Plane
+from 60 seconds through one year; malformed or out-of-range values are rejected. The MCP service checks the value before it opens
+a port: when it is invalid, `drlink-mcp-bridge` exits with status 78, the journal (`journalctl -u drlink-mcp-bridge`) states the
+accepted range and the fix, and systemd does not restart it until the setting is corrected. A software update on a Server with an
+invalid value fails its MCP health check and rolls back; correct the setting first. A Control Plane
 opened with an invalid value skips startup recovery and leaves existing results unchanged. A result rejected by a size/capacity bound or expired by retention is
 recorded as `output_expired`; it is never silently truncated. Orphan stage files are swept at
 startup, at most once per minute during claims, and from the Bridge's existing periodic job sweep,

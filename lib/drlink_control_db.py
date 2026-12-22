@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import itertools
 import os
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -22,6 +23,30 @@ DEFAULT_DB_REL = "var/lib/drlink/drlink.db"
 BUSY_TIMEOUT_MS = 5000
 READ_BUSY_TIMEOUT_MS = 500
 _CONNECTION_WRITER_SAVEPOINT_IDS = itertools.count(1)
+
+# Floor of the unified execution identity (UEI) security model. Once a host has
+# retained a server execution approval record (active or withdrawn), software
+# below this floor can no longer be restored over it: older code would not
+# enforce the record and could re-open a withdrawn permission.
+UEI_SECURITY_FLOOR = 2
+_UEI_FLOOR_RE = re.compile(rb"^UEI_SECURITY_FLOOR\s*=\s*([0-9]{1,6})\s*(?:#.*)?$", re.MULTILINE)
+
+
+def payload_floor_constant(path) -> int:
+    """UEI_SECURITY_FLOOR declared by a (not yet installed) payload copy of this module.
+
+    The payload is parsed as text and never imported, so a restore candidate
+    cannot execute code to prove its own floor. A missing, unreadable or
+    undeclared floor is 0, which is below every real floor.
+    """
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return 0
+    found = _UEI_FLOOR_RE.findall(data)
+    if len(found) != 1:
+        return 0
+    return int(found[0])
 
 
 class ConnectionWriter:
@@ -417,6 +442,11 @@ CREATE TABLE clients (
   agent_heartbeat_at TEXT,
   agent_lifecycle_state TEXT NOT NULL DEFAULT 'legacy',
   ai_executor_platform TEXT NOT NULL DEFAULT 'posix',
+  ai_execution_version INTEGER NOT NULL DEFAULT 0,
+  ai_execution_profile_json TEXT,
+  ai_execution_enrollment TEXT,
+  ai_execution_worker TEXT,
+  ai_execution_epoch INTEGER NOT NULL DEFAULT 0,
   row_version INTEGER NOT NULL DEFAULT 1,
   created_revision INTEGER,
   updated_revision INTEGER,
@@ -1206,6 +1236,13 @@ def ensure_agent_lifecycle_schema(conn: sqlite3.Connection) -> None:
             )
         if "ai_executor_platform" not in cols:
             conn.execute("ALTER TABLE clients ADD COLUMN ai_executor_platform TEXT NOT NULL DEFAULT 'posix'")
+        for column, definition in (("ai_execution_version","INTEGER NOT NULL DEFAULT 0"),
+                                   ("ai_execution_profile_json","TEXT"),
+                                   ("ai_execution_enrollment","TEXT"),
+                                   ("ai_execution_worker","TEXT"),
+                                   ("ai_execution_epoch","INTEGER NOT NULL DEFAULT 0")):
+            if column not in cols:
+                conn.execute("ALTER TABLE clients ADD COLUMN " + column + " " + definition)
 
 
 def initialize(conn: sqlite3.Connection) -> None:

@@ -209,11 +209,8 @@ class OperationalUxClosureTests(unittest.TestCase):
 
     def test_pretag_upgrade_url_uses_source_ref(self):
         text = (ROOT / "install-client.sh").read_text(encoding="utf-8")
-        self.assertIn("frp_client_installed_source_ref", text)
-        self.assertNotIn(
-            'v${PROJECT_VERSION}/dist/bootstrap-client.sh | sudo bash -s -- --upgrade',
-            text,
-        )
+        # Enrolled Agents are never pointed at an external installer URL.
+        self.assertNotIn("bootstrap-client.sh | sudo bash -s -- --upgrade", text)
 
     def test_partial_install_installs_management_before_runtime(self):
         text = (ROOT / "install-client.sh").read_text(encoding="utf-8")

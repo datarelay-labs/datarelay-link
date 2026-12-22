@@ -225,8 +225,13 @@ python3 tests/test-mcp-server-local-executor.py
 python3 tests/test-umcp-python-baseline.py
 python3 tests/test-umcp-python-server-retired.py
 python3 tests/test-umcp-oauth-adapter.py
+python3 scripts/verify-native-mcp-server-assets.py
+cargo +1.75.0 build --release --locked --manifest-path native/drlink-mcp-server/Cargo.toml
 python3 tests/test-umcp-rust-server.py
+python3 tests/test-mcp-owner-watchdog.py
+python3 tests/test-agent-native-launch.py
 python3 tests/test-mcp-server-full-control.py
+python3 tests/test-approval-account-drift.py
 python3 tests/test-mcp-full-control-rollout.py
 python3 tests/test-mcp-native-domain.py
 python3 tests/test-mcp-native-letsencrypt-preflight.py
@@ -380,6 +385,11 @@ python3 tests/test-agent-status-policy-generation.py
 python3 tests/test-enrollment-retention-recovery-guidance.py
 python3 tests/test-public-help-required-operands.py
 python3 tests/test-native-restore-confirmation.py
+python3 tests/test-execution-approval-record.py
+python3 tests/test-uei-account-roles.py
+python3 tests/test-software-rollback.py
+python3 tests/test-software-rollback-cli.py
+./tests/test-software-rollback-wrapper.sh
 python3 tests/test-native-public-consent.py
 python3 tests/test-enrollment-public-guidance.py
 python3 tests/test-release-attest-binding.py
@@ -466,6 +476,8 @@ python3 tests/test-v24-managed-host-retirement.py
 python3 tests/test-v24-user-lifecycle-ux.py
 python3 tests/test-v24-ai-auth-convergence.py
 python3 tests/test-v24-ai-job-safety.py
+python3 tests/test-mcp-job-timeout-race.py
+python3 tests/test-mcp-startup-config.py
 python3 tests/test-v24-managed-host-liveness.py
 python3 tests/test-v24-ai-jobs-json1-independence.py
 python3 tests/test-v24-authoritative-connectivity-convergence.py

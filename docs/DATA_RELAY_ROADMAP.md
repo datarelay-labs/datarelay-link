@@ -675,6 +675,22 @@ These additions should reuse, not replace, the v2.4 identity/Object/policy/datab
 
 **Delivery / acceptance:** UX-02 → UX-03 → UX-06; only missing work, no repeated completed tests. Before implementation align affected existing CLI Master, reference and scenario contracts with the minimal design. Use focused regressions, then applicable canonical Surface Reconciliation / Full User E2E and exact-HEAD CI under AGENTS.md; preserve existing release/production authorization boundaries. No new release designation or stable claim. Record remaining blockers with evidence. Do not invent a separate roadmap or broaden scope.
 
+### HSI-5..9 — FQDN-first HTTP/HTTPS publication (owner direction 2026-12-14, PLANNED)
+
+Canonical intake: [roadmap #45](https://github.com/datarelay-labs/datarelay-link/issues/45), [HSI scope #302](https://github.com/datarelay-labs/datarelay-link/issues/302#issuecomment-7691669315), [UX-W01..W18](https://github.com/datarelay-labs/datarelay-link/issues/302#issuecomment-7691811041). The existing SNI passthrough is not new work; actual FQDN/SNI qualification remains outstanding. This is an independent design preparation, not a replacement of ACTIVE NRA, a release designation, or implementation evidence.
+
+- [ ] HSI-5: CLI-first contract and unambiguous web intent, stable FQDN default on new web services, explicit port mode, legacy preservation.
+- [ ] HSI-6: shared HTTP Host ingress, correct existing access enforcement.
+- [ ] HSI-7: Server TLS termination, verified HTTPS origin, passthrough, scoped certificate import/rotation and automatic ACME follow-on.
+- [ ] HSI-8: lifecycle, compatibility, managed requests, enrollment, Bundle, Direct/single443 and recovery.
+- [ ] HSI-9: 18 user journeys and applicable exact-candidate acceptance, real-browser and performance qualification.
+
+Architecture: reuse FRP and project-owned Nginx. Compare FRP vhost vs existing frontend on real source-IP policy, TLS coexistence and measured overhead before binding ingress implementation. No new proxy engine. Keep current native/Go/C data paths; Python is control-plane orchestration only. Prefer Rust if a materially new measured hot path is unavoidable, per Engineering System DESIGN; no speculative rewrite. Pangolin informs self-hosted central ingress, Cloudflare informs independent origin scheme/Host/SNI/trust, ngrok informs minimal CLI, FRP provides native vhost alternative, Caddy informs certificate lifecycle. No competitor PoC or performance claim.
+
+Current evidence: direct native FRP HTTPS callback preserves source; native HTTP vhost alone is not policy-equivalent. Local Nginx/FRP TCP transport with source binding passed existing policy allow/deny for both HTTP and HTTPS, but nonlocal routing/capabilities and actual Direct/single443 control coexistence remain unqualified. Exact CLI/Bundle field mapping is planned in CLI Master and ConfigurationBundle. Python Agent Bundle explicit-null hostname clear and exact rollback to unset hostname are corrected by affected regressions; Windows Bundle hostname import/export, explicit clear, compensation and offline synchronization are implemented and covered by focused regressions, including the authenticated Server Catalog projection. Native Windows and full publication acceptance remain open. Do not enable FQDN defaults until the full ingress boundary is proven.
+
+Sequence: CLI Master contract and state model first; prove ingress topology and policy using isolated native test roles; implement in admitted HSI lane after reconciling overlapping NRA/control changes. No existing candidate repin or shared-host changes. Preserve established Full User E2E contracts; incorporate the HSI-specific criteria in the canonical test inventory with the implementation, without claiming current 116-ID PASS from new design text.
+
 ## 19. Stable non-goals
 
 Data Relay Link is not being expanded into:

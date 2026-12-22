@@ -426,8 +426,8 @@ def _validate_remote_service_item(item: dict) -> dict:
     if not isinstance(svc, str) or not svc.strip():
         _bundle_error("Remote Service '%s' is missing required field 'service'." % name)
     if "publicHostname" in item:
-        if not isinstance(item["publicHostname"], str):
-            _bundle_error("Remote Service '%s': public hostname must be a string" % name)
+        if item["publicHostname"] is not None and not isinstance(item["publicHostname"], str):
+            _bundle_error("Remote Service '%s': public hostname must be a string or null" % name)
     out = {
         "name": name,
         "destination": dest.strip(),
@@ -436,7 +436,9 @@ def _validate_remote_service_item(item: dict) -> dict:
     if "enabled" in item:
         out["enabled"] = _parse_bool_field(item.get("enabled"))
     if "publicHostname" in item:
-        out["publicHostname"] = item["publicHostname"]
+        # Omission preserves the stored alias; explicit YAML null is the
+        # documented clear operation, equivalent to the legacy empty string.
+        out["publicHostname"] = "" if item["publicHostname"] is None else item["publicHostname"]
     return out
 
 
@@ -503,10 +505,8 @@ def _validate_access_rule(item: dict, *, family: str) -> dict:
                 _bundle_error("Rule '%s': job_timeout_seconds must be null or an integer from 1 to 86400." % name)
             out["job_timeout_seconds"] = cap
         if "execution" in item:
-            if out["destination"] != v24.SERVER_SELF_TARGET:
-                _bundle_error("Rule '%s': execution accounts apply only to server:self. Managed Hosts use central AI Access." % name)
             try:
-                out["execution"] = v24.normalize_ai_execution_binding(item["execution"])
+                out["execution"] = v24.normalize_uei_execution_binding(item["execution"])
             except ControlPlaneError as exc:
                 _bundle_error("Rule '%s': %s" % (name, exc))
         if "paths" in item:
@@ -2433,6 +2433,12 @@ def build_v24_rollback_bundle(plane: ControlPlane, target_text: str) -> str:
             body[key] = target_items + extras
 
     if context == "agent":
+        # Canonical historical Agent snapshots omit an unset public hostname.
+        # Materialize it only for rollback (exact state), not normal merge
+        # Bundles. Never add a present-state field to an absent record.
+        for item in body.get("remoteServices") or []:
+            if isinstance(item, dict) and str(item.get("state") or "").strip().lower() != "absent":
+                item.setdefault("publicHostname", None)
         reconcile_named_list("remoteServices")
     else:
         for key in (

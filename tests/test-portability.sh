@@ -309,7 +309,7 @@ grep -q 'frp_write_compatible_systemd_unit' "$ROOT/install-server.sh" || fail "s
 pass "SERVER_INSTALL_LAYOUT"
 pass "CLIENT_INSTALL_LAYOUT"
 
-grep -qE 'bootstrap-client\.sh \| sudo bash -s -- --upgrade|bash -s -- --upgrade|bootstrap-client\.sh --upgrade' \
+grep -qE '^[[:space:]]+--upgrade[[:space:]]+Upgrade ' \
   "$ROOT/install-client.sh" \
   || fail "upgrade path documented"
 grep -q 'Enrollment Code : NOT REQUIRED' "$ROOT/tests/test-client-upgrade.sh" \

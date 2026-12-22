@@ -65,7 +65,7 @@ class CompletionInventoryTests(unittest.TestCase):
             "permission-group": ["members"],
             "permission-object": ["permissions"],
             "internet-access": ["mode", "source", "destination", "service", "expires", "enabled", "disabled"],
-            "ai-access": ["source", "destination", "permission", "paths", "accounts", "default-account", "expires", "enabled", "disabled"],
+            "ai-access": ["source", "destination", "permission", "paths", "accounts", "default-account", "execution", "expires", "enabled", "disabled"],
             "remote-service": ["destination", "service", "enabled", "disabled"],
         }.items():
             role = "client" if resource == "remote-service" else "server"
