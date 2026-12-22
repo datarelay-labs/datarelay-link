@@ -90,6 +90,18 @@ class RestartClosureTests(unittest.TestCase):
     def test_mcp_bridge_restarts_for_its_whole_import_closure(self):
         self._assert_covered("lib/drlink_mcp_bridge.py", "FRP_MCP_BRIDGE_RUNTIME_HELPERS")
 
+    def test_mcp_service_restarts_for_its_adapter_launcher_and_native_server(self):
+        self._assert_covered("lib/drlink_mcp_control.py", "FRP_MCP_BRIDGE_RUNTIME_HELPERS")
+        have = shell_array(self.text, "FRP_MCP_BRIDGE_RUNTIME_HELPERS")
+        self.assertIn("drlink_mcp_control.py", have)
+        manifest = (ROOT / "lib/server-project-files.manifest").read_text(encoding="utf-8")
+        for rel in ["drlink-mcp-server"] + [
+                "native/%s/%s" % (target, name)
+                for target in ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
+                for name in ("drlink-mcp-server", "libdrlink_mcp_runtime.so")]:
+            self.assertIn(" usr/local/lib/drlink/%s " % rel, manifest)
+            self.assertIn(rel, have)
+
     def test_named_audit_gaps_are_restart_triggers(self):
         # A-09 / IA-18: the exact gaps the independent audit named.
         access = shell_array(self.text, "FRP_ACCESS_RUNTIME_HELPERS")

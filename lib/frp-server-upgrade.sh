@@ -150,6 +150,12 @@ FRP_POLICY_RUNTIME_MODULES=(
 # Rust native MCP is the only public listener; these modules are retained for
 # the authenticated local Control Plane adapter import closure it invokes.
 FRP_MCP_BRIDGE_RUNTIME_HELPERS=(
+  drlink-mcp-server
+  native/x86_64-unknown-linux-gnu/drlink-mcp-server
+  native/x86_64-unknown-linux-gnu/libdrlink_mcp_runtime.so
+  native/aarch64-unknown-linux-gnu/drlink-mcp-server
+  native/aarch64-unknown-linux-gnu/libdrlink_mcp_runtime.so
+  drlink_mcp_control.py
   drlink_mcp_bridge.py
   drlink_mcp_server_executor.py
   drlink_mcp_full_control.py
