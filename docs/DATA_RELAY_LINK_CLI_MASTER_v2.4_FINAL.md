@@ -1617,6 +1617,54 @@ The Agent Host accepts `this-host` or a registered Network Object / supported Ma
 
 ---
 
+## 32.1 Planned HSI-5..9 — CLI-first HTTP/HTTPS publication
+
+This section is a **future contract**, not current command availability. Current installed help and the existing command sections remain authoritative until implementation and Surface Reconciliation on the same candidate. The goal is portless HTTP/HTTPS FQDNs without extra routine setup, while preserving the Remote Service, Object and policy mental model. No new top-level commands or menus. The detailed acceptance journeys are [UX-W01..W18](https://github.com/datarelay-labs/datarelay-link/issues/302#issuecomment-7691811041).
+
+### Operator journey and scope
+
+Server: System → Server Settings → Publication Domain, once. System → Certificates → Remote Service scope, once (or renew/import later). Existing MCP/Management certificate intent and bootstrap authority stay separate. No automatic public DNS/firewall changes, no Agent certificate/key copying. A missing prerequisite is a visible readiness issue, not a reason to alter other services.
+
+Agent: Remote Services → Create Remote Service → Destination → Service Object → Enabled → Review → Apply. Server: Managed Hosts → Manage Host → Remote Service, with the same common draft, review and optional edits; Server Apply queues the typed request, owning Agent applies it. Routine paths do not ask for publication mode, FQDN or TLS if defaults are valid. Before/After review includes the proposed scheme, endpoint, TLS mode, public exposure and relevant readiness; Edit chooses only one field, Back preserves the draft, Cancel has no side effects, no-op Apply writes no revision. Server review labels pending allocation as proposed, not assigned. LAN destinations reuse the existing registered Network Object / Managed Host resolution. Preserve the current role and inline Object authority rules; do not silently create a Server-owned object on the Agent.
+
+### Explicit intent and compatibility
+
+The existing persisted Service Object types are tcp/udp/fixed-tcp; HTTP/HTTPS are UI presets, not existing schema types. Source at 93224ea7 seeds random IDs for stock names, without durable preset provenance. A name or port, including tcp/443 or tcp/80, is not proof of web intent. Target: add optional application metadata to ordinary TCP Service Objects (tcp/http/https); fresh HTTP/HTTPS presets persist metadata, Custom TCP defaults tcp. Legacy objects without verified provenance remain unspecified; never rewrite existing publications or infer web intent from name/port. A legacy object used for a new web publication can be explicitly classified in the existing reviewed Service Object or Remote Service advanced field; no extra prompt for new verified presets. Existing object references retain policy type/port semantics. Existing Remote Services keep their effective origin/publication intent unless explicitly edited; changing a referenced object's application metadata cannot silently publish them as web services.
+
+Proposed one-shot additions, scoped to existing command families (no aliases):
+~~~text
+set server publication-domain remote.isoc.ooo
+set service-object web8080 type tcp port 8080 application http
+set remote-service portal destination this-host service web8080 enabled
+set remote-service portal public-scheme https tls server
+set remote-service portal publication fqdn hostname app.example.com
+set remote-service portal publication port
+set managed-host branch remote-service portal destination this-host service web8080 enabled
+system certificate remote-service status
+system certificate remote-service preflight
+system certificate remote-service import <CERT> <KEY> [CHAIN]
+system certificate remote-service issue
+system certificate remote-service renew
+~~~
+Unqualified legacy system certificate verbs retain MCP behavior. Purpose selection belongs inside the existing Certificates menu; no separate certificate resource menu. Automatic issue/renew qualification is separate from the manual import path. The grammar must be reconciled with the actual public parser/catalog, Tab and help for Linux/macOS/Windows before implementation. The additive per-service origin override is `application tcp|http|https` (same token as the Service Object metadata; different resource scope). A new service inherits the selected Object's verified metadata, an explicit per-service override wins, and a saved effective intent is preserved on unrelated edits. An existing service changes publication only by an explicit reviewed publication/application edit. Complete new-service one-shot still requires destination, service and enabled/disabled. Existing edits omit unchanged fields. Optional explicit fields: application tcp/http/https (origin intent for ordinary TCP), publication fqdn/port, hostname auto/FQDN/none, public-scheme http/https, tls server/passthrough; advanced origin overrides are optional: `origin-host <HOST|none>`, `origin-tls-name <DNS-NAME|none>`, and `origin-trust <SERVER-TRUST-REF|none>`. Use the exact mapping in [ConfigurationBundle §11](CONFIGURATION_BUNDLE.md#11-remote-service-rules); the same tokens and validation apply to the reviewed Agent and managed Server paths. These proposed commands are not yet implemented. Invalid combinations return a specific error without mutation. Do not turn a new direct command into an interactive wizard.
+
+| Selected intent | Default new endpoint | TLS default |
+|---|---|---|
+| HTTP origin | HTTP FQDN, TCP/80 | none |
+| HTTPS origin | HTTPS FQDN, TCP/443 | Server termination only with a covering certificate; otherwise explicit passthrough or pending readiness |
+| HTTP origin, public-scheme https | HTTPS FQDN, TCP/443 | Server termination; verified Server cert required |
+| HTTPS origin, explicit passthrough | HTTPS FQDN, TCP/443 | unchanged origin TLS |
+| SSH/RDP/Custom TCP/Fixed TCP | Existing allocated-port path | no web questions |
+| Legacy unclassified TCP | Existing allocated-port path | no implicit classification |
+
+For explicit port mode, use existing transport semantics; FQDN alias with port remains supported and no Server termination is implied. HTTP public with HTTPS origin is an explicit advanced re-encrypted-backend case only. No TLS passthrough to an HTTP origin. No plaintext or allocated-port fallback if FQDN is unready. Explicit hostname none retains clear-alias meaning: incompatible with FQDN mode unless the same reviewed change chooses port mode; auto means Server allocates, never an alias-clear. A new FQDN-only service must not expose an unintended raw port; migration keeps previous exposure only if explicitly reviewed. Preserve an existing auto-assigned hostname on rename/reconnect/reboot; allocation is serialized by Server, case/IDNA normalized, reserves once at Apply, never changes another service. Reject explicit conflict and reserved infrastructure names. Use deterministic bounded suffix on auto collision, with immutable service/owner identity as fallback. Do not convert Direct into single443 silently.
+
+### Error and state contract
+
+Status separates intended endpoint, DNS observed/not tested, certificate coverage and trust, frontend/listener readiness, owning Agent/tunnel verification, target verification and policy for the specified source. Only verified runtime can be HEALTHY under the existing status contract; queued managed request remains PENDING/APPLIED/FAILED independently of runtime. Missing DNS/suffix/certificate/listener should produce exact next action (Server setting, certificate status/renew, diagnostics), no unsupported topology claim. Existing valid unreachable services remain DEGRADED; impossible syntax or contradictory intent rejects atomically. An Agent with an older catalog may preserve existing state; new unsupported explicit fields fail clearly rather than being discarded. No secret in CLI status, help, logs, exported Bundle or enrollment command.
+
+Zero-Touch/manual enrollment service selection follows the same publication intent/defaults at issuance and claim; a preexisting issued ticket must not change endpoint or gain exposure after upgrade. Preserve short entry command, Agent identity, authenticated lifecycle and existing policy decisions. Bulk management-only enrollment is unchanged. Include these enrollment cases in W01/W03/W10. Native Windows/macOS use the same public contract; no second publication implementation semantics.
+
 # 33. Relay Host Remote Service
 
 If the destination is not the current Agent Host, the current Agent Host acts as the Relay Host.

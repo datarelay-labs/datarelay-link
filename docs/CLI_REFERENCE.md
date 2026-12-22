@@ -636,6 +636,10 @@ Endpoint : Pending allocation
 
 After reconnect, DRLink synchronizes, allocates/activates, and transitions to `HEALTHY` only when the current runtime generation is verified. If stored state says `HEALTHY` but the active Agent generation cannot be verified, `show remote-service <NAME>` remains `DEGRADED` and explains that verification is unavailable. The operator can follow `system diagnostics`, `system synchronize`, then `show remote-service <NAME>`; a `DEGRADED` projection alone does not establish that real target traffic is down.
 
+### Planned HSI-5..9 web-publication extension
+
+Not installed or supported until qualified. See the [CLI Master §32.1](DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md#321-planned-hsi-59--cli-first-httphttps-publication) for the proposed action-first syntax, conditional defaults, roles, migration and certificate workflow. New confirmed HTTP/HTTPS Remote Services will use FQDN by default; existing ports and hostname aliases are preserved. Standard create keeps the current mandatory fields; publication and TLS are optional reviewed edits. Existing System → Server Settings and Certificates are the only guided Server setup locations. Current commands above remain unchanged until the same-HEAD parser/help/catalog and native acceptance are verified.
+
 ## 12. Fixed TCP
 
 Fixed TCP is a Service Object subtype.
