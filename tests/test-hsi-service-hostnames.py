@@ -32,6 +32,11 @@ OWNER_A = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 OWNER_B = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 
 
+# A retired worker that no live process can match: on a freshly booted host a
+# kernel thread can have the low PID and start tick that were used here before.
+RETIRED_WORKER = (124, "4300000000000")
+
+
 class HsiServiceHostnames(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="drlink-hsi-hostname-")
@@ -3883,10 +3888,10 @@ class HsiServiceHostnames(unittest.TestCase):
                                         state=real.load_registry()
                                         def choose():
                                             return f._write_last_route_selection(self.plane,hold,cfg,state,review,
-                                                {lid:receipt},native_proof,active,[(124,"43")])
+                                                {lid:receipt},native_proof,active,[RETIRED_WORKER])
                                         with self.assertRaisesRegex(ValueError,"every serving owner"):
                                             f._write_last_route_selection(self.plane,hold,cfg,state,review,
-                                                {},native_proof,active,[(124,"43")])
+                                                {},native_proof,active,[RETIRED_WORKER])
                                         selected=choose()
                                         self.assertEqual(selected["state"],"LAST_ROUTE_DRAINING")
                                         self.assertEqual(f.pending_last_route_publication(self.plane),(hold,selected))
@@ -3965,7 +3970,7 @@ class HsiServiceHostnames(unittest.TestCase):
                                 recovery={"version":1,"state":"COLD_RETIRED","activation":"NOT_ACTIVE",
                                     "publication_id":sid,"hold_digest":hold["digest"],"native_intent":native,
                                     "sql_preparation_digest":None,"journal_commit":None,
-                                    "resource_digests":["1"*64,"2"*64],"workers":{boot:[[124,"43"]]},
+                                    "resource_digests":["1"*64,"2"*64],"workers":{boot:[list(RETIRED_WORKER)]},
                                     "cold_frontend":cold}
                                 recovery["digest"]=f._web_ingress_digest(recovery)
                                 owner.generation.render_candidate=mock.Mock(return_value=(b"cold",{}))

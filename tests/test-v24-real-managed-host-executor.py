@@ -407,6 +407,38 @@ class RealManagedHostExecutorTests(unittest.TestCase):
                 self.assertEqual(resume(),(200,{'jobs':[],'execution':ready}))
                 self.assertNotEqual(self.plane.get_ai_job(queued)['status'],'running')
 
+    def test_uei_refusal_names_the_owner_steps_only_to_an_identity_of_this_host(self):
+        """After an upgrade every command answered only "Account-bound execution not ready"."""
+        import pwd
+        import drlink_mcp_full_control as full
+        host="'sudo drlink system execution configure' on this Managed Host"
+        rule="'sudo drlink set ai-access ops-%s execution host-default' on the Server"%HOST_A
+        report=lambda profile:mgmt.claim_ai_jobs_on_server(root=self.agent_a_tmp,
+            execution={'version':1,'profile':profile,**({'worker':'native-job-v1'} if profile else {})})
+        def refused(tool='exec',principal=None):
+            result=self.bridge.call_tool(principal or self.principal,tool,
+                dict(endpoint=HOST_A,command='true') if tool!='read_file' else dict(endpoint=HOST_A,path='/etc/hostname'))
+            self.assertTrue(result['isError'])
+            return self._text(result)
+        report(None)
+        for tool in ('exec','job_start','read_file'):
+            with self.subTest(tool=tool):
+                text=refused(tool)
+                self.assertIn('Account-bound execution not ready',text)
+                self.assertIn(host,text)
+        self.assertIn(rule,refused())
+        user=pwd.getpwuid(os.geteuid())
+        report(full.approve_execution_profile(user.pw_name,{user.pw_name:{
+            'administrative':True,'roots':[str(self.agent_a_root)],'cwd':str(self.agent_a_root)}}))
+        text=refused()
+        self.assertIn(rule,text)
+        self.assertNotIn(host,text)
+        self.plane.set_ai_principal('stranger',enabled=True)
+        _verify(self.plane,'stranger')
+        report(None)
+        text=refused(principal=self.plane.get_principal('stranger'))
+        self.assertNotIn('sudo',text)
+
     @unittest.skipUnless(sys.platform.startswith('linux') and os.geteuid()==0,
                          'protected Agent state and native account drop require root fixture')
     def test_uei_real_file_dispatch_and_queued_authority_fence(self):

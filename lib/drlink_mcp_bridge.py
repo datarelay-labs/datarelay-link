@@ -19,6 +19,7 @@ import logging
 import os
 import re
 import sqlite3
+import shlex
 import threading
 import time
 import traceback
@@ -34,6 +35,7 @@ from drlink_control_db import ConnectionWriter, ControlPlaneError, resolve_root
 from drlink_control_plane import (
     clamp_claim_wait_ms,
     AI_CAPABILITIES,
+    FILE_CAPABILITIES,
     UEI_SHORT_CAPABILITIES,
     ControlPlane,
     ai_job_spool_retention_seconds,
@@ -1370,7 +1372,7 @@ class MCPBridge:
                     self.plane.record_ai_activity(principal=principal['name'],endpoint=target['name'],
                         capability='exec',result='DISPATCHING',operand='job_start',correlation_id=correlation_id)
         except ControlPlaneError as exc:
-            return _text_result('DENY: '+str(exc),is_error=True)
+            return self._uei_refusal(principal,target,client,'exec',exc)
         # Queue admission is not proof of a running process; do not wait for
         # the command's terminal completion and never replay the original job.
         return _text_result(json.dumps({'job_id':job_id,'state':'STARTING','delivery':'queued'},indent=2))
@@ -1960,6 +1962,32 @@ class MCPBridge:
             return _structured_result(safe, text=json.dumps(safe, indent=2), is_error=is_error)
         return _text_result(json.dumps(safe, indent=2), is_error=is_error)
 
+    def _uei_refusal(self, principal, target, client, capability, exc):
+        """Name the missing owner step to an identity that may see this host.
+
+        An upgrade keeps older Rules and hosts, but account-bound execution also
+        needs a local approval on the host and an account in the Rule.
+        """
+        def allowed(cap):
+            # Only a Rule without an account can match a path or command here.
+            operand = '/' if cap in FILE_CAPABILITIES else None
+            try:
+                return self._authorize(principal, target['name'], cap, operand)
+            except ControlPlaneError:
+                return {}
+        text = 'DENY: ' + str(exc)
+        steps = []
+        if not client['ai_execution_profile_json'] and any(
+                allowed(cap).get('action') == 'ALLOW' for cap in ('list_hosts', 'get_host')):
+            steps.append("run 'sudo drlink system execution configure' on this Managed Host")
+        rule = allowed(capability)
+        if rule.get('action') == 'ALLOW':
+            steps.append("run 'sudo drlink set ai-access %s execution host-default' on the Server"
+                         % shlex.quote(str(self._rule_name(rule))))
+        if steps:
+            text += '. The owner must first ' + ' and '.join(steps)
+        return _text_result(text, is_error=True)
+
     def _call_uei_operation(self, principal, target, client, capability, arguments, started):
         """Reuse existing dispatch admission, durable queue, result and audit lifecycle."""
         operand = arguments.get('cwd') if capability=='exec' else arguments.get('path')
@@ -1974,7 +2002,7 @@ class MCPBridge:
             except ControlPlaneError as exc:
                 self.plane.record_ai_activity(principal=principal['name'],endpoint=target['name'],
                     capability=capability,result='DENY',operand=operand,correlation_id=correlation_id)
-                return _text_result('DENY: '+str(exc),is_error=True)
+                return self._uei_refusal(principal,target,client,capability,exc)
             result = payload.get('result') or 'ALLOW'
             safe = dict(payload)
             try:
