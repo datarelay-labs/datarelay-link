@@ -62,19 +62,24 @@ _NATIVE_GUARD = (
 _NATIVE_PAYLOAD_CHUNK = 65536
 
 
-def native_launch_argv(unit, nonce, account, groups, cwd, command, *, runtime_limit, start_deadline):
+def native_launch_argv(unit, nonce, account, groups, cwd, command, output_dir, *, runtime_limit, start_deadline):
     """systemd-run command line that works on every supported systemd (240 and newer).
 
-    Newer releases refuse --remain-after-exit together with --pipe, and releases
-    before 254 have no --expand-environment=no: their service manager would
-    replace $NAME in the arguments. RemainAfterExit is therefore set as a unit
-    property, and everything taken from the request travels encoded, so no
-    argument contains a dollar sign for the manager to expand.
+    Releases before 254 have no --expand-environment=no: their service manager
+    would replace $NAME in the arguments. Everything taken from the request
+    therefore travels encoded, so no argument contains a dollar sign.
+
+    The service manager opens the output files itself. With --pipe they would
+    travel over D-Bus as descriptors, which SELinux refuses on Enterprise Linux
+    ("Connection reset by peer"). RemainAfterExit is a unit property because newer
+    releases refuse the --remain-after-exit option together with --wait.
     """
     payload = base64.b64encode(json.dumps([cwd, command, account.environment()]).encode("ascii")).decode("ascii")
     chunks = [payload[i:i + _NATIVE_PAYLOAD_CHUNK] for i in range(0, len(payload), _NATIVE_PAYLOAD_CHUNK)]
     return ['/usr/bin/systemd-run', '--quiet', '--no-ask-password', '--unit=' + unit,
-            '--description=DataRelay UEI ' + nonce, '--pipe', '--wait', '--property=RemainAfterExit=yes',
+            '--description=DataRelay UEI ' + nonce, '--wait', '--property=RemainAfterExit=yes',
+            '--property=StandardInput=null', '--property=StandardOutput=file:%s/stdout' % output_dir,
+            '--property=StandardError=file:%s/stderr' % output_dir,
             '--property=Type=exec', '--property=KillMode=control-group',
             '--property=Delegate=no', '--property=SendSIGKILL=yes', '--property=TimeoutStopSec=1s',
             '--property=TimeoutStartSec=1s', '--property=RuntimeMaxSec=%.3fs' % runtime_limit,
@@ -437,12 +442,12 @@ class JobSupervisor:
                 unit=self._native_unit(meta)
                 runtime_limit=max(.001,remaining-2)
                 argv=native_launch_argv(
-                    unit,nonce,account,sorted(set(options['extra_groups'])|{account.gid}),cwd,command,
+                    unit,nonce,account,sorted(set(options['extra_groups'])|{account.gid}),cwd,command,jdir,
                     runtime_limit=runtime_limit,start_deadline=authority_deadline-runtime_limit-1)
-                proc=subprocess.Popen(argv,stdin=subprocess.PIPE,stdout=out,stderr=err,close_fds=True)
-                self._procs[key]=proc;self._stdin_open[key]=True;self._native_submissions.add(key)
+                # out and err only receive launch errors of systemd-run itself.
+                proc=subprocess.Popen(argv,stdin=subprocess.DEVNULL,stdout=out,stderr=err,close_fds=True)
+                self._procs[key]=proc;self._native_submissions.add(key)
             # Preserve STARTING until systemd reports an actual invocation.
-            meta['stdin_open']=True;self._save(meta)
             return self._public(self._refresh(key))
         except BaseException:
             # Never erase an uncertain native launch. Monitor/recovery fences

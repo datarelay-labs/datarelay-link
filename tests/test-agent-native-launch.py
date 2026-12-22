@@ -2,7 +2,8 @@
 """An approved Managed Host command reaches the shell unchanged on every supported systemd.
 
 Found on Rocky Linux 9 (systemd 252): the launcher used an option that only exists from
-systemd 254, so every command failed. Newer releases refuse another option pair it used.
+systemd 254, so every command failed. Its output descriptors also travelled over D-Bus, which SELinux
+refuses there. Newer releases refuse another option pair it used.
 """
 import json
 import os
@@ -31,6 +32,7 @@ def account(**environment):
 def argv(command, cwd, *, who=None, groups=None, start_deadline=None):
     return jobs.native_launch_argv(
         "drlink-uei-job-x.service", "0" * 32, who or account(), GROUPS if groups is None else groups, cwd, command,
+        "/var/lib/drlink/agent-jobs/k",
         runtime_limit=30, start_deadline=time.monotonic() + 30 if start_deadline is None else start_deadline)
 
 
@@ -55,9 +57,15 @@ class NativeLaunchTests(unittest.TestCase):
         line = argv("true", self.cwd)
         options = line[1:line.index("/usr/bin/python3")]
         names = {option.split("=", 1)[0] for option in options}
-        self.assertEqual(names, {"--quiet", "--no-ask-password", "--unit", "--description", "--pipe", "--wait",
+        self.assertEqual(names, {"--quiet", "--no-ask-password", "--unit", "--description", "--wait",
                                  "--property", "--working-directory"})
         self.assertIn("--property=RemainAfterExit=yes", options)
+
+    def test_service_manager_opens_the_output_files_itself(self):
+        line = argv("true", self.cwd)
+        self.assertIn("--property=StandardInput=null", line)
+        self.assertIn("--property=StandardOutput=file:/var/lib/drlink/agent-jobs/k/stdout", line)
+        self.assertIn("--property=StandardError=file:/var/lib/drlink/agent-jobs/k/stderr", line)
 
     def test_no_argument_offers_the_service_manager_a_variable(self):
         line = argv("echo $HOME ${PATH} $$ $1", self.cwd, who=account(HOME="/srv/$odd"))
