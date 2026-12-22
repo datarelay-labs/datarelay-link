@@ -234,6 +234,40 @@ class SoftwareRollbackTest(unittest.TestCase):
         self.assertEqual(self.fx.config_bytes(), config_before)
         self.assertEqual((self.fx.root / "var/lib/drlink/access-control.json").read_bytes(), access_before)
 
+    def _owner_calls(self, mutate_meta=None):
+        """Restore as root would; return {relative path: (uid, gid)} set before each replace."""
+        meta_path = self.fx.snap / "metadata.json"
+        meta = json.loads(meta_path.read_text())
+        for item in meta["present"]:
+            if item["path"] == "etc/drlink/config.json":
+                item.update(uid=0, gid=4242)
+            if mutate_meta:
+                mutate_meta(item)
+        meta_path.write_text(json.dumps(meta))
+        calls = {}
+        def chown(path, uid, gid):
+            name = str(Path(path).relative_to(self.fx.root))
+            self.assertTrue(name.endswith(".restore.tmp"), "ownership must be right before the file goes live")
+            calls[name[:-len(".restore.tmp")]] = (uid, gid)
+        with mock.patch.object(frp_install_txn.os, "chown", chown):
+            frp_install_txn.restore(self.fx.root, self.fx.snap)
+        return calls
+
+    def test_restore_keeps_the_owner_and_group_a_service_account_needs(self):
+        # Without the group, drlink-egress cannot read config.json and denies all Internet Access.
+        self.assertEqual(self._owner_calls()["etc/drlink/config.json"], (0, 4242))
+
+    def test_snapshot_records_owner_and_group(self):
+        meta = json.loads((self.fx.snap / "metadata.json").read_text())
+        config = self.fx.root / "etc/drlink/config.json"
+        item = next(i for i in meta["present"] if i["path"] == "etc/drlink/config.json")
+        self.assertEqual((item["uid"], item["gid"]), (config.stat().st_uid, config.stat().st_gid))
+
+    def test_older_snapshot_without_owner_keeps_the_live_owner(self):
+        live = (self.fx.root / "etc/drlink/config.json").stat()
+        calls = self._owner_calls(lambda item: (item.pop("uid", None), item.pop("gid", None)))
+        self.assertEqual(calls["etc/drlink/config.json"], (live.st_uid, live.st_gid))
+
     def test_rollback_point_is_single_use(self):
         rb.rollback_apply(self.fx.root, self.fx.backups, approved=True, skip_services=True)
         with self.assertRaises(rb.RollbackRefused):

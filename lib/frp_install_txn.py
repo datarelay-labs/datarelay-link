@@ -263,7 +263,8 @@ def snapshot(root, dest, extra=None):
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(str(src), str(target))
             os.chmod(target, _mode(src))
-            present.append({'path': rel, 'mode': _mode(src)})
+            owner = src.stat()
+            present.append({'path': rel, 'mode': _mode(src), 'uid': owner.st_uid, 'gid': owner.st_gid})
         else:
             absent.append(rel)
     meta = {
@@ -314,6 +315,25 @@ def assert_restore_authority(root, dest, meta):
     return None
 
 
+def _restore_owner(tmp, item, target):
+    """Give a restored file its recorded owner; service accounts read some files by group.
+
+    A snapshot from a release that did not record ownership keeps the owner of
+    the file it replaces.
+    """
+    uid, gid = item.get('uid'), item.get('gid')
+    if uid is None or gid is None:
+        if not target.is_file():
+            return
+        live = target.stat()
+        uid, gid = live.st_uid, live.st_gid
+    try:
+        os.chown(tmp, int(uid), int(gid))
+    except PermissionError:
+        if os.geteuid() == 0:
+            raise
+
+
 def restore(root, dest):
     root = Path(root)
     dest = Path(dest)
@@ -335,6 +355,7 @@ def restore(root, dest):
         tmp = target.with_name(target.name + '.restore.tmp')
         shutil.copy2(str(src), str(tmp))
         mode = int(item.get('mode') or _mode(src))
+        _restore_owner(tmp, item, target)
         os.chmod(tmp, mode)
         tmp.replace(target)
     for rel in meta.get('absent') or []:
