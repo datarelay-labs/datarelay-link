@@ -6512,9 +6512,22 @@ class ControlPlane:
                 authz_context={'operand':grant['operand'],'references':grant['references'],'execution':grant})
         return job_id
 
+    def _assert_request_db_identity(self) -> None:
+        """Refuse account-bound claim or completion on a replaced Control DB.
+
+        Restore can swap the file while a request plane is open; that plane still
+        reads and writes the unlinked database. Caller-injected and read-only
+        planes keep their own ownership rules.
+        """
+        if (not self._injected_conn and not self._read_only
+                and (self._db_ident is None or self._db_file_ident() != self._db_ident)):
+            raise ControlPlaneError('Control DB changed during request')
+
     def claim_uei_jobs(self,client_id,*,enrollment):
+        self._assert_request_db_identity()
         ensure_ai_jobs_safety_schema_once(self.conn)
         with self.batch():
+            self._assert_request_db_identity()
             return self._claim_ai_jobs_in_batch(client_id,1,uei_enrollment=enrollment)
 
     def assert_legacy_ai_claim_allowed(self, client_id: str) -> None:
@@ -7271,6 +7284,7 @@ class ControlPlane:
                     or execution.get('enrollment')!=uei_enrollment or not attempt_id
                     or not expected_attempt):
                 raise ControlPlaneError('Account-bound completion requires exact enrolled attempt')
+            self._assert_request_db_identity()
         if attempt_id is not None:
             provided_attempt = str(attempt_id or "")
             if expected_attempt and not secrets.compare_digest(
@@ -7304,6 +7318,8 @@ class ControlPlane:
         )
         try:
             with self.batch():
+                if execution is not None:
+                    self._assert_request_db_identity()
                 current = self.conn.execute(
                     "SELECT status,client_id,claim_token,attempt_id,payload_json FROM ai_jobs WHERE id=?",
                     (job_id,),

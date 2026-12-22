@@ -305,6 +305,55 @@ class RealManagedHostExecutorTests(unittest.TestCase):
             self.assertEqual(loop.run_once(),0)
         self.assertTrue(loop._account_bound_execution)
 
+    def test_uei_claim_and_completion_reject_a_replaced_control_db(self):
+        import hashlib,pwd,sqlite3
+        import drlink_mcp_full_control as full
+        from drlink_control_plane import ControlPlaneError
+        name=pwd.getpwuid(os.geteuid()).pw_name
+        profile=full.approve_execution_profile(name,{name:{'administrative':os.geteuid()==0,
+            'roots':[str(self.agent_a_root)],'cwd':str(self.agent_a_root)}})
+        enrollment=hashlib.sha256(b'db-identity-fixture').hexdigest()
+        self.plane.record_uei_executor(MACHINE_A,enrollment=enrollment,profile=profile,worker='file-v1')
+        self.plane.conn.execute('UPDATE ai_policy_rules SET execution_json=?,row_version=row_version+1 WHERE name=?',
+            (json.dumps({'mode':'host-default'}),'ops-'+HOST_A))
+        self.plane.commit_if_autonomous()
+        job=self.plane.enqueue_uei_job(principal_id=self.principal['id'],
+            endpoint_object_id=self.plane.get_object(HOST_A)['id'],client_id=MACHINE_A,
+            capability='write_file',arguments={'path':str(self.agent_a_root/'f'),'content':'x'})
+        def request_plane():
+            plane=ControlPlane(self.server_tmp)
+            self.addCleanup(plane.close)
+            return plane
+        def replace_db():
+            # Same cutover shape as restore: a different inode at the same path.
+            live=request_plane();staged=str(live.db_file)+'.staged'
+            target=sqlite3.connect(staged)
+            try:
+                live.conn.backup(target)
+            finally:
+                target.close()
+            live.close()
+            os.replace(staged,live.db_file)
+            for suffix in ('-wal','-shm'):
+                Path(str(live.db_file)+suffix).unlink(missing_ok=True)
+        def status():
+            return request_plane().conn.execute('SELECT status FROM ai_jobs WHERE id=?',(job,)).fetchone()[0]
+
+        stale=request_plane()
+        replace_db()
+        with self.assertRaisesRegex(ControlPlaneError,'Control DB changed during request'):
+            stale.claim_uei_jobs(MACHINE_A,enrollment=enrollment)
+        self.assertEqual(status(),'queued')
+
+        owner=request_plane()
+        claimed=owner.claim_uei_jobs(MACHINE_A,enrollment=enrollment)
+        self.assertEqual([c['id'] for c in claimed],[job])
+        replace_db()
+        with self.assertRaisesRegex(ControlPlaneError,'Control DB changed during request'):
+            owner.complete_ai_job(job,MACHINE_A,{'ok':True},claim_token=claimed[0]['claim_token'],
+                attempt_id=claimed[0]['attempt_id'],uei_enrollment=enrollment)
+        self.assertEqual(status(),'running')
+
     @unittest.skipUnless(sys.platform.startswith('linux') and os.geteuid()==0,
                          'protected Agent state and native account drop require root fixture')
     def test_uei_real_file_dispatch_and_queued_authority_fence(self):
