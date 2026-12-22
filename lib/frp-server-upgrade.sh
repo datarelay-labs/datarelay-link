@@ -86,6 +86,9 @@ FRP_ACCESS_RUNTIME_HELPERS=(
   frp_server_config.py
   frp_version_identity.py
   frp_hostname.py
+  drlink_agent_proxy.py
+  drlink_install_grant.py
+  drlink_install_transport.py
 )
 # Long-running Egress gateway and TCP egress import closure (shared: both
 # processes load frp_egress_control/frp_egress_runtime and the policy modules).
@@ -126,6 +129,9 @@ FRP_EGRESS_RUNTIME_HELPERS=(
   frp_server_config.py
   frp_version_identity.py
   frp_hostname.py
+  drlink_agent_proxy.py
+  drlink_install_grant.py
+  drlink_install_transport.py
 )
 # Policy modules imported by the access plugin and both egress gateways. These
 # services keep the code they loaded at start, so a change to any file listed
