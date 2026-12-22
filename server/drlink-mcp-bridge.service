@@ -12,6 +12,8 @@ Environment=DRLINK_MCP_PORT=6103
 Environment=DRLINK_MCP_CONTROL_SOCKET=/run/drlink/mcp-control.sock
 Restart=on-failure
 RestartSec=2
+# 78: invalid configuration. Restarting cannot fix it; the journal has the fix.
+RestartPreventExitStatus=78
 User=root
 Group=root
 NoNewPrivileges=true

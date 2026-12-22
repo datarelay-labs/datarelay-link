@@ -65,7 +65,8 @@ def ai_job_spool_retention_seconds() -> int:
         return AI_JOB_SPOOL_RETENTION_SECONDS
     if not raw.isdecimal():
         raise ControlPlaneError("DRLINK_AI_JOB_SPOOL_RETENTION_SECONDS must be an integer")
-    value = int(raw)
+    # Longer digit strings are out of range and may exceed int()'s own digit limit.
+    value = int(raw) if len(raw) <= 20 else AI_JOB_SPOOL_RETENTION_MAX_SECONDS + 1
     if not AI_JOB_SPOOL_RETENTION_MIN_SECONDS <= value <= AI_JOB_SPOOL_RETENTION_MAX_SECONDS:
         raise ControlPlaneError(
             "DRLINK_AI_JOB_SPOOL_RETENTION_SECONDS must be between %d and %d"

@@ -686,6 +686,7 @@ class AiJobSafetyTests(unittest.TestCase):
             list(self.plane._ai_job_spool_path(job_id).parent.glob(job_id + ".*.tmp")), []
         )
 
+    # Startup validation of the retention setting: tests/test-mcp-startup-config.py.
     def test_retired_python_transport_refuses_to_serve(self):
         import drlink_mcp_bridge as bridge_mod
 

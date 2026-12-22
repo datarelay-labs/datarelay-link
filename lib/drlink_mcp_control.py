@@ -22,8 +22,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import drlink_mcp_bridge as bridge_module  # noqa: E402
 from drlink_control_db import ControlPlaneError  # noqa: E402
+from drlink_control_plane import (  # noqa: E402
+    AI_JOB_SPOOL_RETENTION_MAX_SECONDS,
+    AI_JOB_SPOOL_RETENTION_MIN_SECONDS,
+    ai_job_spool_retention_seconds,
+)
 
 MAX_FRAME = 2 * 1024 * 1024
+#: sysexits EX_CONFIG; the systemd unit does not restart the service on it.
+EXIT_CONFIG = 78
 
 
 class ControlError(Exception):
@@ -286,11 +293,36 @@ def serve_control_socket(path: str, root: str | None = None) -> None:
         bridge.close()
 
 
+def configuration_error() -> str | None:
+    """Return operator guidance when the service environment is invalid."""
+    try:
+        ai_job_spool_retention_seconds()
+    except ControlPlaneError as exc:
+        return (
+            "ERROR: MCP configuration: %s\n"
+            "Fix: set DRLINK_AI_JOB_SPOOL_RETENTION_SECONDS to whole seconds between %d and %d, or remove it "
+            "to keep results for the default 7 days (sudo systemctl edit drlink-mcp-bridge), then run: "
+            "sudo systemctl restart drlink-mcp-bridge\n"
+            "Stored job results were not changed."
+            % (exc, AI_JOB_SPOOL_RETENTION_MIN_SECONDS, AI_JOB_SPOOL_RETENTION_MAX_SECONDS)
+        )
+    return None
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Private Data Relay Link MCP control adapter")
-    parser.add_argument("--socket", required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--socket")
+    mode.add_argument("--check-config", action="store_true",
+                      help="validate the service environment and exit without serving")
     parser.add_argument("--root")
     args = parser.parse_args(argv)
+    problem = configuration_error()
+    if problem is not None:
+        print(problem, file=sys.stderr)
+        return EXIT_CONFIG
+    if args.check_config:
+        return 0
     serve_control_socket(args.socket, args.root)
     return 0
 
