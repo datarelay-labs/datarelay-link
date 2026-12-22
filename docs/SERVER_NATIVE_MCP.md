@@ -106,6 +106,9 @@ changes.
   use the OS service manager for persistent services. Inherited output pipes
   are closed with bounded reader cleanup and `output_complete=false` if
   a detached process keeps them open.
+- The Bridge unit runs under a 15-second systemd watchdog. The service reports itself alive only
+  while the sweep that ends jobs after a withdrawal keeps completing. If that sweep hangs, systemd
+  replaces the service, and the commands it was running end with it.
 - A Bridge restart ends its in-memory Server-local job registry and managed running jobs.
   Old transient job IDs are not portable across restarts. Preserve durable Managed Host job records and audit; drain or cancel affected transient jobs before upgrade, and never automatically replay an interrupted command.
 

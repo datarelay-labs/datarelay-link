@@ -53,6 +53,8 @@ from drlink_mcp_runtime import (
 WINDOW = 1024 * 1024
 PAGE = 65536
 MAX_JOBS = 32
+#: A grant sweep runs every 0.5 s; past this age the service is no longer enforcing withdrawals.
+SWEEP_STALE_SECONDS = 5
 FILE_ACTIONS = frozenset({"read_file", "write_file", "delete_file", "upload_file", "download_file", "list_processes"})
 
 
@@ -686,6 +688,14 @@ class FullControlRuntime:
         self.native_process_io = native_process_io_available()
         self._monitor_stop = threading.Event()
         self._monitor_thread = None
+        self._swept = time.monotonic()
+
+    def sweep_is_current(self) -> bool:
+        """False when the sweep that ends jobs after a withdrawal has stopped completing."""
+        monitor = self._monitor_thread
+        if monitor is None:
+            return True  # No job was ever started, so there is nothing to sweep.
+        return monitor.is_alive() and time.monotonic() - self._swept < SWEEP_STALE_SECONDS
 
     def _policy_plane(self):
         from drlink_control_plane import ControlPlane
@@ -733,6 +743,7 @@ class FullControlRuntime:
             with self.lock:
                 jobs = [job for job in self.jobs.values() if not job.revoked and not job.done.is_set()]
             if not jobs:
+                self._swept = time.monotonic()
                 continue
             denied = []
             try:
@@ -753,9 +764,11 @@ class FullControlRuntime:
                     self.revoke(job.owner, job.identifier)
                 except FullControlDenied:
                     pass
+            self._swept = time.monotonic()
 
     def _ensure_monitor(self):
         if self.policy_root is not None and self._monitor_thread is None:
+            self._swept = time.monotonic()
             self._monitor_thread = threading.Thread(target=self._monitor_grants,
                 name="drlink-native-job-grants", daemon=True)
             self._monitor_thread.start()

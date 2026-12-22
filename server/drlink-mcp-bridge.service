@@ -5,11 +5,20 @@ Wants=drlink-server.service
 
 [Service]
 ExecStartPre=/usr/bin/python3 /usr/local/lib/drlink/frp_doctor.py --require-role server
-Type=simple
+# Ready once the control authority answers. The watchdog replaces a hung service,
+# with the commands it runs, so a withdrawal cannot stay unenforced.
+Type=notify
+NotifyAccess=main
+WatchdogSec=15
+TimeoutStopSec=15
+# Private and recreated on every start: a socket left by a killed process must
+# not block the restart.
+RuntimeDirectory=drlink-mcp-control
+RuntimeDirectoryMode=0700
 ExecStart=/usr/local/lib/drlink/drlink-mcp-server
 Environment=DRLINK_MCP_LISTEN=127.0.0.1
 Environment=DRLINK_MCP_PORT=6103
-Environment=DRLINK_MCP_CONTROL_SOCKET=/run/drlink/mcp-control.sock
+Environment=DRLINK_MCP_CONTROL_SOCKET=/run/drlink-mcp-control/mcp-control.sock
 Restart=on-failure
 RestartSec=2
 # 78: invalid configuration. Restarting cannot fix it; the journal has the fix.

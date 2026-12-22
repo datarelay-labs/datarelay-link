@@ -37,12 +37,20 @@ class ControlError(Exception):
     pass
 
 
-def _peer_uid(connection: socket.socket) -> int:
+def _peer_identity(connection: socket.socket) -> tuple[int, int]:
     if not hasattr(socket, "SO_PEERCRED"):
         raise ControlError("peer credentials are unavailable on this platform")
     raw = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
-    _pid, uid, _gid = __import__("struct").unpack("3i", raw)
-    return uid
+    pid, uid, _gid = __import__("struct").unpack("3i", raw)
+    return pid, uid
+
+
+def owner_sweep(bridge, peer_pid: int) -> dict:
+    """Tell the native service, and only it, whether withdrawals are still being enforced."""
+    if peer_pid != os.getppid():
+        return {"ok": False, "kind": "invalid_request"}
+    runtime = getattr(bridge, "_native_full", None)
+    return {"ok": True, "current": runtime is None or runtime.sweep_is_current()}
 
 
 def invoke_tool(bridge, principal, name: str, arguments: dict) -> dict:
@@ -240,7 +248,8 @@ def serve_control_socket(path: str, root: str | None = None) -> None:
     class Handler(socketserver.StreamRequestHandler):
         def handle(self):
             try:
-                if _peer_uid(self.request) != os.geteuid():
+                peer_pid, peer_uid = _peer_identity(self.request)
+                if peer_uid != os.geteuid():
                     return
                 raw = self.rfile.readline(MAX_FRAME + 1)
                 if len(raw) > MAX_FRAME or not raw.endswith(b"\n"):
@@ -248,6 +257,9 @@ def serve_control_socket(path: str, root: str | None = None) -> None:
                 request = json.loads(raw.decode("utf-8"))
                 if not isinstance(request, dict):
                     response = {"ok": False, "kind": "invalid_request"}
+                elif request.get("op") == "owner_sweep":
+                    # No database access: a slow query must not look like a dead sweep.
+                    response = owner_sweep(bridge, peer_pid)
                 else:
                     scope = getattr(bridge.plane, "request_scope", None)
                     if scope is None:
