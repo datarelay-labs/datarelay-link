@@ -1,16 +1,17 @@
 {
-  "binary": "739d9e4cf7f716007ccacdcbef1cd2f070f8661c29da3dea8635962003d04deb",
-  "build_script": "7d94c9c60f11e3689ae7b470a3f1550b3fb0fabe1abc6c6c2c880a79c6af66ed",
+  "binary": "da5ea1489a36a9b74c1a4bbca773f5dcdb4d44c3006aa1239c5e9d531d6e3028",
+  "build_script": "218c5c6aaa2f9bee6fa032ede3b32c5353406aa11f88b8fbd2e8dadede7d40b5",
   "cargo_lock": "931426c8f9531a12eb7c45ccf9f2da6f0340fe0585dfa47f7d85be8725e0c998",
   "linker": "cc",
   "linker_version": "cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
   "rustc": "1.75.0",
   "schema": 1,
-  "source_head": "dd63c1c12ffd8b92bd950ac6ed4a06dbdcc0cb23",
+  "source_head": "9bb53c94bf9b47112155a24652440386a5f4de67",
   "sources": {
     "native/drlink-mcp-server/Cargo.lock": "931426c8f9531a12eb7c45ccf9f2da6f0340fe0585dfa47f7d85be8725e0c998",
     "native/drlink-mcp-server/Cargo.toml": "706f223ffca8c32d083942929713326ba906193ee0fbdb876ff3cfb6c593a194",
-    "native/drlink-mcp-server/src/main.rs": "9147720cc580a38e58541efdab94e392308a6161348b56e01e19560ebed2844c"
+    "native/drlink-mcp-server/src/main.rs": "d9f4eedc763532ee730e5ebb18fe920b2796d79f4c48c912db7f3e2311cf3c98",
+    "native/drlink-mcp-server/src/owner_watchdog.rs": "4b942c4cdb2a9fa11e89b5b3bf49d6abef62652a7ee5fad001c49cb4cd8fb4fb"
   },
   "target": "x86_64-unknown-linux-gnu"
 }
