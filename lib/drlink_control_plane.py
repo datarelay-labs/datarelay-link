@@ -6926,7 +6926,19 @@ class ControlPlane:
         return True
 
     def ai_executor_status(self, client) -> str:
-        return "ready" if self.ai_executor_ready(client) else "not_ready"
+        ready = self.ai_executor_ready(client) or self._account_bound_executor_ready(client)
+        return "ready" if ready else "not_ready"
+
+    def _account_bound_executor_ready(self, client) -> bool:
+        """Display only: the host conditions every account-bound admission checks again."""
+        from drlink_control_db import execution_maintenance_pending
+        if client is None or "ai_execution_version" not in client.keys():
+            return False
+        return (client["ai_execution_version"] == 1 and client["ai_execution_worker"] in UEI_WORKERS
+                and bool(client["ai_execution_profile_json"]) and bool(client["ai_execution_enrollment"])
+                and self._managed_host_admitted(client)
+                and managed_host_liveness_fresh(client["last_seen"])
+                and not execution_maintenance_pending(self.root))
 
     def refresh_managed_host_liveness(self, client_id: str) -> bool:
         """Record signed management activity on the AI-executor clock only.

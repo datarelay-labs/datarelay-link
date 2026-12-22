@@ -353,6 +353,60 @@ class RealManagedHostExecutorTests(unittest.TestCase):
         self.assertFalse(late.valid())
         with self.assertRaisesRegex(Exception,'expired'):late.renew()
 
+    def test_uei_claim_is_held_and_ends_when_the_agent_reports_another_approval(self):
+        """Installed Agents asked every 2-3 s, so each command waited for the next request."""
+        import pwd
+        import drlink_mcp_full_control as full
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        user=pwd.getpwuid(os.geteuid())
+        settings={user.pw_name:{'administrative':True,'roots':[str(self.agent_a_root)],'cwd':str(self.agent_a_root)}}
+        profile=full.approve_execution_profile(user.pw_name,settings)
+        rule=self.plane.conn.execute('SELECT id FROM ai_policy_rules WHERE name=?',('ops-'+HOST_A,)).fetchone()[0]
+        self.plane.conn.execute('UPDATE ai_policy_rules SET execution_json=?,row_version=row_version+1 WHERE id=?',
+            (json.dumps({'default':user.pw_name,'accounts':[user.pw_name]}),rule));self.plane.commit_if_autonomous()
+        public=Path(self.agent_a_tmp,'etc/frp/client-identity.pub').read_text(encoding='utf-8')
+        auth=SimpleNamespace(machine_id=MACHINE_A,client={'mgmt_pubkey':public})
+        report={'version':1,'profile':profile,'worker':'native-short-v1'}
+        parked=[]
+        def defer(plane,auth,limit,hold,execution=None):
+            self.assertFalse(plane.conn.in_transaction)
+            parked.append((limit,hold,execution));return True
+        def enqueue():
+            return self.plane.enqueue_uei_job(principal_id=self.principal['id'],
+                endpoint_object_id=self.plane.get_object(HOST_A)['id'],client_id=MACHINE_A,
+                capability='exec',arguments={'command':'true'})
+        with patch.object(mgmt,'_require_response_key'), \
+             patch.object(mgmt,'_with_response_mac',side_effect=lambda payload,auth:payload):
+            claim=lambda **body:mgmt.server_claim_ai_jobs(self.plane,auth,dict(body,limit=1),defer_claim=defer)
+            ready={'version':1,'state':'native_short_ready'}
+            self.assertEqual(claim(execution=report),{'execution':ready,'jobs':[]})
+            self.assertEqual(parked,[])
+            self.assertIs(claim(execution=report,wait_ms=10000),mgmt.DEFERRED_CLAIM)
+            limit,hold,execution=parked.pop()
+            self.assertEqual((limit,hold),(1,10.0))
+            resume=lambda expired=False:mgmt.resume_deferred_ai_claim(
+                self.plane,auth,limit,expired,execution=execution)
+            self.assertIsNone(resume())
+            self.assertEqual(resume(True),(200,{'jobs':[],'execution':ready}))
+            job=enqueue()
+            code,payload=resume()
+            self.assertEqual((code,payload['execution'],[row['id'] for row in payload['jobs']]),(200,ready,[job]))
+            self.assertIn('execution',payload['jobs'][0])
+            # A job that is already waiting is answered without parking.
+            waiting=enqueue()
+            self.assertEqual(claim(execution=report,wait_ms=10000)['jobs'][0]['id'],waiting)
+            self.assertEqual(parked,[])
+            # The older parked claim takes nothing once the approval changed or ended.
+            for current in ({'version':1,'profile':full.approve_execution_profile(user.pw_name,settings),
+                             'worker':'native-short-v1'},{'version':1,'profile':None}):
+                claim(execution=report)
+                queued=enqueue()
+                self.plane.record_uei_executor(MACHINE_A,enrollment=execution['enrollment'],
+                    profile=current['profile'],worker=current.get('worker'))
+                self.assertEqual(resume(),(200,{'jobs':[],'execution':ready}))
+                self.assertNotEqual(self.plane.get_ai_job(queued)['status'],'running')
+
     @unittest.skipUnless(sys.platform.startswith('linux') and os.geteuid()==0,
                          'protected Agent state and native account drop require root fixture')
     def test_uei_real_file_dispatch_and_queued_authority_fence(self):

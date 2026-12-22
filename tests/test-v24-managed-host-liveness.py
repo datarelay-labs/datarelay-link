@@ -181,6 +181,30 @@ class ManagedHostLivenessTests(unittest.TestCase):
         self.assertIn(OTHER, listed)
         self.assertIn("%s  %-24s  %-24s  connected" % (OTHER, "other-host", "other"), listed)
 
+    def test_account_bound_executor_is_shown_ready_without_opening_legacy_dispatch(self):
+        """An approved Agent ran commands while list_hosts kept saying not_ready."""
+        def bind(**changes):
+            values = dict(ai_execution_version=1, ai_execution_worker="native-job-v1",
+                          ai_execution_profile_json="{}", ai_execution_enrollment="e" * 64)
+            values.update(changes)
+            self.plane.conn.execute(
+                "UPDATE clients SET %s WHERE id=?" % ",".join("%s=?" % key for key in values),
+                (*values.values(), OTHER))
+            self.plane.commit_if_autonomous()
+            return self._client(OTHER)
+
+        row = bind()
+        self.assertEqual(self.plane.ai_executor_status(row), "ready")
+        self.assertFalse(self.plane.ai_executor_ready(row))
+        self.assertFalse(self.plane.client_effectively_connected(row))
+        for changes in ({"ai_execution_profile_json": None}, {"ai_execution_worker": None},
+                        {"last_seen": STALE_SEEN}, {"connected": 0}):
+            with self.subTest(changes=changes):
+                self.assertEqual(self.plane.ai_executor_status(bind(**changes)), "not_ready")
+                self.plane.conn.execute("UPDATE clients SET connected=1,last_seen=? WHERE id=?",
+                                        (row["last_seen"], OTHER))
+                self.plane.commit_if_autonomous()
+
     def test_agent_heartbeat_is_separate_from_ai_liveness_and_expires(self):
         self.plane.conn.execute(
             "UPDATE clients SET agent_lifecycle_state = 'connected', agent_heartbeat_at = ? "

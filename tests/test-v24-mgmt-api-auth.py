@@ -686,6 +686,30 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
         with mock.patch("drlink_control_db.connect_read_only",side_effect=OSError("fixture")):
             self.assertFalse(task._idle_probe())
 
+    def test_deferred_claim_ends_without_a_job_once_the_agent_connection_closed(self):
+        """A restarted Agent left its parked claim behind, which took the next job for nobody."""
+        import socket
+        from types import SimpleNamespace
+        from unittest import mock
+        near, far = socket.socketpair()
+        self.addCleanup(near.close)
+        self.addCleanup(far.close)
+        handler = SimpleNamespace(server=SimpleNamespace(native_deferred=None),
+                                  send_json=mock.Mock(), request=near)
+        task = self.mod.DeferredAllocatorClaim(handler, self.allocator, self.seed,
+                                               SimpleNamespace(machine_id=MACHINE_A), 1, 25)
+        task._first_step = False
+        self.assertGreater(task.step(), 0)
+        job = self.seed.enqueue_ai_job(principal_id=None, endpoint_object_id=None,
+            client_id=MACHINE_A, capability="read_file", arguments={"path": "/fixture"},
+            patterns=["/fixture"], timeout=30)
+        far.close()
+        with mock.patch.object(self.mod, "_open_control_plane") as opened:
+            self.assertIsNone(task.step())
+            opened.assert_not_called()
+        handler.send_json.assert_not_called()
+        self.assertEqual(self.seed.get_ai_job(job)["status"], "queued")
+
     def test_deferred_claim_rejects_replaced_db_even_at_same_path(self):
         from types import SimpleNamespace
         from unittest import mock

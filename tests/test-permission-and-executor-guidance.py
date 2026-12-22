@@ -44,7 +44,7 @@ class PermissionNotFound(unittest.TestCase):
 class ExecutorReadiness(unittest.TestCase):
     def test_unknown_profile_points_at_read_only_mcp_diagnostics(self):
         stage = executor_stage("Unknown")
-        self.assertEqual(stage.state, diag.FAILED)
+        self.assertEqual(stage.state, diag.NOT_TESTED)
         self.assertIn("not verified", stage.detail)
         self.assertEqual(stage.action, "system diagnostics mcp")
 

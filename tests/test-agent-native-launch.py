@@ -195,8 +195,11 @@ class FollowUpDuringLaunchTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory(prefix="native-follow-")
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name) / "jobs"
-        self.supervisor = jobs.JobSupervisor(str(self.root))
-        self.addCleanup(self.supervisor.detach)
+        self.root.mkdir()
+        # Only the recorded state matters here, not the monitor of a real supervisor.
+        self.supervisor = jobs.JobSupervisor.__new__(jobs.JobSupervisor)
+        self.supervisor.root = self.root
+        self.supervisor._lock = threading.RLock()
         self.loop = agent.AgentLoop.__new__(agent.AgentLoop)
         self.loop.stop_event = threading.Event()
         self.loop._job_supervisor = self.supervisor

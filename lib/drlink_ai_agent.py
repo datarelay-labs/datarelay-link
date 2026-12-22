@@ -455,6 +455,8 @@ AI_AGENT_BUSY_POLL_SECONDS = 0.05
 # empty claim for this long and answer the moment a job is queued. Idle load
 # becomes about fleet_size / 25 requests per second instead of fleet_size / 2.
 AI_AGENT_CLAIM_WAIT_MS = 25000
+#: Hold of an account-bound claim: 100 idle Agents stay within 10 requests per second.
+UEI_CLAIM_WAIT_MS = 10000
 # The library default stays 0 (a plain poll) so existing callers and tests are
 # unchanged; the production entry point below opts in.
 DEFAULT_CLAIM_WAIT_MS = 0
@@ -572,6 +574,7 @@ class AgentLoop:
             raise ValueError("AgentLoop requires bearer token or agent_root")
         chosen = DEFAULT_CLAIM_WAIT_MS if wait_ms is None else wait_ms
         self.wait_ms = max(0, min(int(chosen or 0), AI_AGENT_CLAIM_WAIT_MS))
+        self._claim_hold_ms = None  # hold of the last account-bound claim
 
     def _claim(self) -> list:
         if self.agent_root:
@@ -614,8 +617,11 @@ class AgentLoop:
                     # Explicitly advertise only the approved file worker
                     # when the native command owner cannot be verified.
                     worker='file-v1'
+            # A change of the local approval reaches the Server with the next
+            # claim, so this hold is short, and without an approval there is none.
+            self._claim_hold_ms = 0 if profile is None else min(self.wait_ms, UEI_CLAIM_WAIT_MS)
             payload = mgmt.claim_ai_jobs_on_server(
-                root=self.agent_root, limit=1, wait_ms=0,
+                root=self.agent_root, limit=1, wait_ms=self._claim_hold_ms,
                 execution={'version':1,'profile':profile,'worker':worker},
             )
             states={'file-v1':'file_ready','native-short-v1':'native_short_ready',
@@ -1016,10 +1022,11 @@ class AgentLoop:
             # queued and otherwise waits for work, so no pause is needed between
             # batches (it only delays queued jobs).
             return 0.0 if self.wait_ms else AI_AGENT_BUSY_POLL_SECONDS
+        hold_ms = self.wait_ms if self._claim_hold_ms is None else self._claim_hold_ms
         if (
-            self.wait_ms
+            hold_ms
             and not failed
-            and claim_seconds >= (self.wait_ms / 1000.0) * AI_AGENT_HOLD_HONOURED_FRACTION
+            and claim_seconds >= (hold_ms / 1000.0) * AI_AGENT_HOLD_HONOURED_FRACTION
         ):
             # The Server held the claim for (about) the whole wait: ask again at once.
             return 0.0

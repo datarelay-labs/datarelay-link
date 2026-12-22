@@ -14,6 +14,7 @@ import json
 import os
 import re
 import secrets
+import select
 import socket
 import ssl
 import stat
@@ -4906,8 +4907,10 @@ class DeferredAllocatorClaim:
     registry lock is held while waiting. The original signed admission
     and nonce are never replayed.
     """
-    def __init__(self, handler, allocator, plane, auth, limit, hold):
+    def __init__(self, handler, allocator, plane, auth, limit, hold, execution=None):
         self.handler = handler
+        # Carried only by an account-bound claim, so that its resume checks it again.
+        self._resume_options = {} if execution is None else {'execution': execution}
         self.allocator = allocator
         self.db_file = Path(plane.db_file)
         self.db_identity = plane._db_ident
@@ -4979,9 +4982,23 @@ class DeferredAllocatorClaim:
         except (OSError, sqlite3.Error, ControlPlaneError):
             return False
 
+    def _agent_gone(self):
+        """True once the Agent closed this connection, for example by restarting.
+
+        A job claimed for a closed connection reaches nobody and only times out,
+        so the wait must end without a claim. Only the hang-up state is read; the
+        TLS stream is left alone.
+        """
+        try:
+            poller = select.poll()
+            poller.register(self.handler.request, getattr(select, 'POLLRDHUP', 0x2000))
+            return bool(poller.poll(0))
+        except (AttributeError, OSError, TypeError, ValueError):
+            return False  # No hang-up report on this platform: wait as before.
+
     def step(self):
         with self._lock:
-            if self._closed:
+            if self._closed or self._agent_gone():
                 return None
             first = self._first_step
             self._first_step = False
@@ -5002,7 +5019,8 @@ class DeferredAllocatorClaim:
                         result = (503, api_error('control plane changed', 'SERVER_MUTATION_FAILED'))
                     else:
                         result = MGMT_SYNC.resume_deferred_ai_claim(
-                            plane, self.auth, self.limit, time.monotonic() >= self.deadline)
+                            plane, self.auth, self.limit, time.monotonic() >= self.deadline,
+                            **self._resume_options)
                 finally:
                     _close_control_plane(plane, 'deferred management claim')
             if result is None:
@@ -5058,8 +5076,8 @@ def make_handler(allocator,*,native_source_observer=None):
         def _finish_deferred(self):
             super().finish()
 
-        def _defer_claim(self, plane, auth, limit, hold):
-            task = DeferredAllocatorClaim(self, allocator, plane, auth, limit, hold)
+        def _defer_claim(self, plane, auth, limit, hold, execution=None):
+            task = DeferredAllocatorClaim(self, allocator, plane, auth, limit, hold, execution)
             return task.register()
 
         def log_message(self, fmt, *args):

@@ -4223,6 +4223,7 @@ def server_report_agent_lifecycle(plane, auth: MgmtAuthContext, body: dict) -> d
 
 
 DEFERRED_CLAIM = object()
+UEI_WORKER_STATES = {'file-v1':'file_ready','native-short-v1':'native_short_ready','native-job-v1':'native_job_ready'}
 
 
 def _normalize_uei_claim_report(report):
@@ -4261,11 +4262,15 @@ def server_claim_ai_jobs(plane, auth: MgmtAuthContext, body: dict, defer_claim=N
         worker=report.get('worker') if report['profile'] is not None else None
         with plane.batch():
             plane.record_uei_executor(machine_id,enrollment=enrollment,profile=report['profile'],worker=worker)
-            states={'file-v1':'file_ready','native-short-v1':'native_short_ready','native-job-v1':'native_job_ready'}
-            if worker in states:
-                jobs=plane.claim_uei_jobs(machine_id,enrollment=enrollment)
-                return {'execution':{'version':1,'state':states[worker]},'jobs':jobs}
-        return {'execution':{'version':1,'state':'not_ready'},'jobs':[]}
+            if worker not in UEI_WORKER_STATES:
+                return {'execution':{'version':1,'state':'not_ready'},'jobs':[]}
+            jobs=plane.claim_uei_jobs(machine_id,enrollment=enrollment)
+        if not jobs and defer_claim is not None and (body or {}).get('wait_ms'):
+            from drlink_control_plane import clamp_claim_wait_ms
+            hold=clamp_claim_wait_ms(body['wait_ms'])/1000.0
+            if hold>0 and defer_claim(plane,auth,1,hold,execution={'enrollment':enrollment,'report':report}):
+                return DEFERRED_CLAIM
+        return {'execution':{'version':1,'state':UEI_WORKER_STATES[worker]},'jobs':jobs}
     plane.assert_legacy_ai_claim_allowed(machine_id)
     platform = (body or {}).get("platform", "posix")
     if platform not in ("posix", "windows"):
@@ -4287,24 +4292,49 @@ def server_claim_ai_jobs(plane, auth: MgmtAuthContext, body: dict, defer_claim=N
     return {"jobs": jobs}
 
 
-def resume_deferred_ai_claim(plane, auth, limit, expired):
+def _uei_report_current(plane, machine_id, execution):
+    """The Agent has not reported another approval since this claim was parked."""
+    row = plane.conn.execute('SELECT * FROM clients WHERE id=?', (machine_id,)).fetchone()
+    report = execution['report']
+    try:
+        return bool(row and row['ai_execution_version'] == 1
+                    and row['ai_execution_enrollment'] == execution['enrollment']
+                    and row['ai_execution_worker'] == report['worker']
+                    and json.loads(row['ai_execution_profile_json'] or 'null') == report['profile'])
+    except ValueError:
+        return False
+
+
+def resume_deferred_ai_claim(plane, auth, limit, expired, execution=None):
     """Continue an already admitted claim, never re-consume its nonce.
 
     The current DB decides whether work is queued, and the existing claim
     operation rechecks claimant trust, policy and attempt ownership. Return
     None to wait again. Only the admitted request's response key is used.
+    ``execution`` is the account-bound report that the parked claim made. A
+    newer report (a withdrawal, a changed approval) ends the wait unanswered
+    by work: the parked claim must not take a job under the older approval.
     """
+    def answer(jobs):
+        payload = {"jobs": jobs}
+        if execution is not None:
+            payload['execution'] = {'version': 1, 'state': UEI_WORKER_STATES[execution['report']['worker']]}
+        return 200, _with_response_mac(payload, auth)
+
     try:
+        if execution is not None and not _uei_report_current(plane, auth.machine_id, execution):
+            return answer([])
         queued = plane.conn.execute(
             "SELECT 1 FROM ai_jobs WHERE status = 'queued' AND client_id = ? LIMIT 1",
             (auth.machine_id,),
         ).fetchone()
         if queued is not None:
-            jobs = plane.claim_ai_jobs(auth.machine_id, limit)
+            jobs = (plane.claim_ai_jobs(auth.machine_id, limit) if execution is None
+                    else plane.claim_uei_jobs(auth.machine_id, enrollment=execution['enrollment']))
             if jobs:
-                return 200, _with_response_mac({"jobs": jobs}, auth)
+                return answer(jobs)
         if expired:
-            return 200, _with_response_mac({"jobs": []}, auth)
+            return answer([])
         return None
     except MgmtUnavailableError as exc:
         return 503, {"error": str(exc), "error_class": "SERVER_BUSY"}
