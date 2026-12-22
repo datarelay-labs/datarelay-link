@@ -652,6 +652,115 @@ class FullControlBridgeAuthorizationTests(unittest.TestCase):
                 self.assertNotEqual(runtime.load_agent_execution_record(agent)["generation"],first["generation"])
             finally:plane.close()
 
+    def record_approval(self, *names, withdrawn=False):
+        """Store a real approval record the way the local operator writer lays it out."""
+        import secrets
+        generation = secrets.token_hex(32)
+        profile = None
+        if not withdrawn:
+            settings = {name: {"administrative": pwd.getpwnam(name).pw_uid == 0,
+                               "roots": [str(self.root)], "cwd": str(self.root)} for name in names}
+            # The real writer runs as root and can launch any account; this fixture
+            # may not. Evidence stays genuine, only that launch probe is skipped.
+            with patch.object(full.Account, "launch_options", return_value={}):
+                profile = full.approve_execution_profile(names[0], settings)
+            profile = dict(profile, generation=generation)
+            if os.geteuid() != 0:
+                # A CI login may carry fewer supplementary groups than its account.
+                groups = patch.object(os, "getgroups", return_value=full._local_account_identity(
+                    pwd.getpwuid(os.geteuid()).pw_name)["groups"])
+                groups.start()
+                self.addCleanup(groups.stop)
+        config = self.root / "etc/drlink/config.json"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(json.dumps({"server_execution_identity": {
+            "machine_id": Path("/etc/machine-id").read_text().strip(),
+            "generation": generation, "profile": profile}}))
+        config.chmod(0o600)
+
+    def bind(self, *names):
+        self.cli("set", "ai-access", "fixture-server", "accounts", ",".join(names),
+                 "default-account", names[0])
+
+    def touch(self, name, **options):
+        return self.bridge.call_tool(self.principal, "server_run", {
+            "cwd": str(self.root), "argv": ["touch", str(self.root / name)], **options})
+
+    def test_withdrawn_approval_overrides_the_service_environment(self):
+        self.authorize()
+        self.assertFalse(self.touch("before").get("isError"))
+        self.record_approval(withdrawn=True)
+        denied = self.touch("after")
+        self.assertTrue(denied.get("isError"), denied)
+        self.assertIn("withdrawn", denied["content"][0]["text"])
+        self.assertFalse((self.root / "after").exists())
+        path = str(self.root / "file-after")
+        for name, arguments in (("server_write_file", {"path": path, "content": "x"}),
+                                ("server_read_file", {"path": str(self.root / "before")}),
+                                ("exec", {"endpoint": "server:self", "command": "true"})):
+            result = self.bridge.call_tool(self.principal, name, arguments)
+            self.assertTrue(result.get("isError"), (name, result))
+        self.assertFalse(Path(path).exists())
+        context = self.bridge.call_tool(self.principal, "get_server", {})
+        self.assertFalse(context["structuredContent"]["execution_context"]["command_authorized"])
+
+    def test_withdrawn_approval_also_closes_the_restricted_executor(self):
+        self.authorize()
+        self.record_approval(withdrawn=True)
+        with patch.dict(os.environ, {"DRLINK_MCP_SERVER_FULL_CONTROL_ENABLED": "0"}):
+            result = self.bridge.call_tool(self.principal, "server_read_file",
+                                           {"path": str(self.root / "etc/drlink/config.json")})
+        self.assertTrue(result.get("isError"), result)
+        self.assertIn("withdrawn", result["content"][0]["text"])
+
+    def test_withdrawal_terminates_a_running_job(self):
+        self.authorize()
+        me = pwd.getpwuid(os.geteuid()).pw_name
+        self.record_approval(me)
+        self.bind(me)
+        started = self.bridge.call_tool(self.principal, "server_run", {
+            "cwd": str(self.root), "argv": ["sleep", "30"], "wait_ms": 0})
+        self.assertFalse(started.get("isError"), started)
+        job = self.bridge._native_full.jobs[started["structuredContent"]["job_id"]]
+        self.record_approval(withdrawn=True)
+        self.assertTrue(job.done.wait(8), "the running job survived the withdrawal")
+        polled = self.bridge.call_tool(self.principal, "server_job_poll", {"job_id": job.identifier})
+        self.assertTrue(polled.get("isError"), polled)
+
+    def test_recorded_approval_is_sufficient_without_environment_opt_in(self):
+        self.authorize()
+        me = pwd.getpwuid(os.geteuid())
+        self.record_approval(me.pw_name)
+        for flag in ("SELF_ENABLED", "LOCAL_EXEC_ENABLED", "FULL_CONTROL_ENABLED",
+                     "EXEC_USER", "ALLOWED_ROOTS", "DEFAULT_CWD", "ADMIN_ENABLED"):
+            os.environ.pop("DRLINK_MCP_SERVER_" + flag, None)
+        # A Rule that names no account never inherits the approval.
+        self.assertTrue(self.touch("unbound").get("isError"))
+        self.bind(me.pw_name)
+        result = self.bridge.call_tool(self.principal, "server_exec", {"command": "id -u"})
+        self.assertFalse(result.get("isError"), result)
+        self.assertEqual(result["structuredContent"]["stdout"]["text"].strip(), str(me.pw_uid))
+        context = self.bridge.call_tool(self.principal, "get_server", {})
+        self.assertEqual(context["structuredContent"]["execution_context"]["default_account"], me.pw_name)
+        denied = self.touch("other-account", run_as="daemon")
+        self.assertTrue(denied.get("isError"), denied)
+        self.assertFalse((self.root / "unbound").exists())
+        self.assertFalse((self.root / "other-account").exists())
+
+    def test_environment_account_outside_the_approval_is_denied(self):
+        self.authorize()
+        self.record_approval("daemon")
+        self.assertTrue(self.touch("env-account").get("isError"))
+        self.assertFalse((self.root / "env-account").exists())
+
+    def test_unverifiable_approval_fails_closed(self):
+        self.authorize()
+        self.record_approval(pwd.getpwuid(os.geteuid()).pw_name)
+        (self.root / "etc/drlink/config.json").chmod(0o666)
+        denied = self.touch("unverified")
+        self.assertTrue(denied.get("isError"), denied)
+        self.assertIn("cannot be verified", denied["content"][0]["text"])
+
     def test_disabling_identity_denies_new_commands(self):
         self.authorize()
         self.plane.set_ai_principal(self.principal["name"], enabled=False)

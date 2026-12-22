@@ -954,7 +954,8 @@ class MCPBridge:
     def _call_server_full(self, principal, name: str, arguments: dict) -> dict:
         """Authenticated, operator-selected general administration on this Server.
 
-        The execution account comes only from local service configuration.
+        The execution account comes only from this Server's local approval
+        record or, where none was ever recorded, from service configuration.
         All process-control calls re-evaluate AI Access and job ownership;
         authentication never substitutes for command or file permission.
         """
@@ -978,7 +979,7 @@ class MCPBridge:
             owner = str(principal["id"] or "")
             runtime = self._full_control_runtime(full)
             operation = aliases.get(name, name)
-            accounts = full.eligible_accounts()
+            accounts, authority = full.execution_authority(self.root)
             requested = arguments.get("run_as")
             if "run_as" in arguments and (not isinstance(requested, str) or not requested):
                 raise full.FullControlDenied("Invalid execution account")
@@ -1015,8 +1016,7 @@ class MCPBridge:
             decision = v24.resolve_ai_execution_grant(
                 self.plane, identity=principal["name"], principal_id=str(principal["id"]),
                 destination=target, capability=capability, operand=operand, run_as=requested, local_accounts=accounts,
-                legacy_account=full.legacy_execution_account(), legacy_rule_ids=full.legacy_execution_rule_ids(), rule_id=grant_rule,
-                validate_operand=validate_operand, reader_account=full.reader_execution_account(accounts))
+                rule_id=grant_rule, validate_operand=validate_operand, **authority)
             if decision["action"] != "ALLOW":
                 if job_context is not None:
                     runtime.revoke(owner, arguments["job_id"])
@@ -1052,7 +1052,7 @@ class MCPBridge:
             else:
                 options = dict(arguments)
                 options.pop("run_as", None)
-                payload = full.execute_file_action(operation, options, patterns, account_name=account.name)
+                payload = full.execute_file_action(operation, options, patterns, account_name=account.name, root=self.root)
             result = "ALLOW"
         except full.FullControlFileNotFound:
             result = "NOT_FOUND"
@@ -1080,7 +1080,9 @@ class MCPBridge:
                   "note":"Command discovery only. File/process permissions are evaluated separately.",
                   "os_access_verified":False}
         try:
-            accounts = full.eligible_accounts()
+            accounts, authority = full.execution_authority(self.root)
+            # Discovery reports command accounts only, never the read-only reader.
+            authority.pop("reader_account", None)
             def validate(account_name, patterns, value):
                 try:
                     full.allowed_cwd(full.default_cwd(accounts[account_name]), patterns, accounts[account_name])
@@ -1090,8 +1092,8 @@ class MCPBridge:
             def resolve(requested=None):
                 return v24.resolve_ai_execution_grant(
                     self.plane, identity=principal["name"], principal_id=str(principal["id"]),
-                    destination=target, capability="exec", run_as=requested, local_accounts=accounts, legacy_account=full.legacy_execution_account(), legacy_rule_ids=full.legacy_execution_rule_ids(),
-                    validate_operand=validate)
+                    destination=target, capability="exec", run_as=requested, local_accounts=accounts,
+                    validate_operand=validate, **authority)
             choices = []
             for name, account in accounts.items():
                 grant = resolve(name)
@@ -1115,9 +1117,19 @@ class MCPBridge:
         except (full.FullControlDenied, OSError, ValueError, TypeError, KeyError, ControlPlaneError):
             return denied
 
+    def _server_approval_state(self) -> str:
+        """none | active | denied for this Server's local execution approval."""
+        import drlink_mcp_full_control as full
+        try:
+            return "none" if full.server_execution_approval(self.root) is None else "active"
+        except full.FullControlDenied:
+            return "denied"
+
     def _call_server_self(self, principal, name: str, arguments: dict) -> dict:
         """Server-target policy is independent of enrolled Managed Host identity."""
-        if (os.environ.get("DRLINK_MCP_SERVER_FULL_CONTROL_ENABLED") == "1"
+        approval = self._server_approval_state()
+        # A recorded approval governs every executor, including the restricted one.
+        if ((os.environ.get("DRLINK_MCP_SERVER_FULL_CONTROL_ENABLED") == "1" or approval != "none")
                 and name not in ("get_server", "get_system_info")):
             return self._call_server_full(principal, name, arguments)
         if "run_as" in arguments:
@@ -1143,7 +1155,7 @@ class MCPBridge:
         payload = None
 
         # A caller cannot impersonate a Server by providing a managed endpoint name.
-        if os.environ.get("DRLINK_MCP_SERVER_SELF_ENABLED") == "1" and canonical:
+        if (os.environ.get("DRLINK_MCP_SERVER_SELF_ENABLED") == "1" or approval == "active") and canonical:
             decision = self._authorize(principal, target, canonical, operand or None)
             if decision["action"] == "ALLOW":
                 if name in ("get_server", "get_system_info"):

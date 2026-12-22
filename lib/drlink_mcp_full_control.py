@@ -385,6 +385,42 @@ def _profile_accounts(settings) -> dict:
     return entries
 
 
+def server_execution_approval(root) -> dict | None:
+    """This Server's live approval record, or None when none was ever recorded.
+
+    Once recorded it is the complete execution-account authority: the service
+    environment can neither add an account nor outlive a withdrawal. root None
+    is a library fixture without an installed Server.
+    """
+    if root is None:
+        return None
+    from frp_server_config import load_server_execution_record, ConfigError
+    try:
+        record = load_server_execution_record(root)
+    except (ConfigError, OSError, ValueError) as exc:
+        raise FullControlDenied("Local execution approval cannot be verified") from exc
+    if record is not None and record["profile"] is None:
+        raise FullControlDenied("Local execution approval was withdrawn on this Server")
+    return record
+
+
+def execution_authority(root=None) -> tuple[dict[str, Account], dict]:
+    """Launchable accounts and the matching grant-resolver arguments."""
+    record = server_execution_approval(root)
+    if record is None:
+        accounts = eligible_accounts()
+        return accounts, {"legacy_account": legacy_execution_account(),
+                          "legacy_rule_ids": legacy_execution_rule_ids(),
+                          "reader_account": reader_execution_account(accounts)}
+    accounts = {}
+    for name in record["profile"]["accounts"]:
+        try:
+            accounts[name] = approved_execution_account(record["profile"], name)
+        except (FullControlDenied, OSError) as exc:
+            _LOG.debug("approved execution account unavailable (%s)", type(exc).__name__)
+    return accounts, {"approved_profile": record["profile"]}
+
+
 def legacy_execution_account(settings=None) -> str | None:
     settings = os.environ if settings is None else settings
     if "DRLINK_MCP_SERVER_EXEC_ACCOUNTS" in settings:
@@ -410,7 +446,10 @@ def legacy_execution_rule_ids(settings=None) -> dict[str, str] | None:
         raise FullControlDenied("Invalid migrated execution rule scope") from None
 
 
-def configured_account(name: str | None = None, *, settings=None) -> Account:
+def configured_account(name: str | None = None, *, settings=None, root=None) -> Account:
+    record = server_execution_approval(root)
+    if record is not None:
+        return approved_execution_account(record["profile"], name)
     settings = os.environ if settings is None else settings
     required = ("DRLINK_MCP_SERVER_SELF_ENABLED", "DRLINK_MCP_SERVER_LOCAL_EXEC_ENABLED",
                 "DRLINK_MCP_SERVER_FULL_CONTROL_ENABLED")
@@ -652,11 +691,13 @@ class FullControlRuntime:
         from drlink_control_plane import ControlPlane
         return ControlPlane(self.policy_root, read_only=True)
 
-    @staticmethod
-    def _current_grant(plane, owner, account, cwd, grant_rule):
+    def _current_grant(self, plane, owner, account, cwd, grant_rule):
         import drlink_v24 as v24
-        if not grant_rule or configured_account(account.name) != account:
+        accounts, authority = execution_authority(self.policy_root)
+        if not grant_rule or accounts.get(account.name) != account:
             return None
+        # A running job keeps its exact account; reader selection is per request.
+        authority.pop("reader_account", None)
         principal = plane.conn.execute("SELECT name FROM ai_principals WHERE id=?", (owner,)).fetchone()
         if principal is None:
             return None
@@ -669,8 +710,7 @@ class FullControlRuntime:
             plane, identity=principal["name"], principal_id=owner,
             destination=v24.SERVER_SELF_TARGET, capability="exec",
             local_accounts=[account.name], run_as=account.name, operand=cwd,
-            legacy_account=legacy_execution_account(), legacy_rule_ids=legacy_execution_rule_ids(),
-            rule_id=grant_rule, validate_operand=validate)
+            rule_id=grant_rule, validate_operand=validate, **authority)
         return result if result["action"] == "ALLOW" else None
 
     def _check_grant(self, owner, account, cwd, grant_rule, patterns=None):
@@ -746,7 +786,7 @@ class FullControlRuntime:
             if job.revoked:
                 raise FullControlDenied("AI Access: job grant revoked")
         try:
-            account = configured_account(job.account.name)
+            account = configured_account(job.account.name, root=self.policy_root)
             if job.account != account:
                 raise FullControlDenied("Job execution profile changed")
         except (FullControlDenied, OSError):
@@ -828,7 +868,7 @@ class FullControlRuntime:
 
     def start(self, owner: str, args: dict, patterns: list[str], *, git: bool = False,
               account_name: str | None = None, grant_rule: str | None = None) -> dict:
-        account = configured_account(account_name)
+        account = configured_account(account_name, root=self.policy_root)
         if not owner:
             raise FullControlDenied("Authenticated AI identity is required")
         cwd = allowed_cwd(args["cwd"] if "cwd" in args else default_cwd(account), patterns, account)
@@ -956,9 +996,9 @@ class FullControlRuntime:
 
 
 def execute_file_action(action: str, arguments: dict, patterns: list[str],
-                        *, account_name: str | None = None) -> dict:
+                        *, account_name: str | None = None, root=None) -> dict:
     """Reuse the Agent operation implementation in the selected OS-account child."""
-    return execute_account_file_action(configured_account(account_name), action, arguments, patterns)
+    return execute_account_file_action(configured_account(account_name, root=root), action, arguments, patterns)
 
 
 def _worker_time_left(timeout, authority_deadline):
