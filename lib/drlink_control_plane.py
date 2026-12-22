@@ -8358,7 +8358,7 @@ class ControlPlane:
     def _native_mcp_approved_snapshot(self):
         """Return the local approval record and currently resolvable accounts,
         not a claim that the live MCP owner or an AI grant is ready."""
-        from frp_server_config import load_server_execution_record,server_execution_migration_required,ConfigError
+        from frp_server_config import load_server_execution_record,ConfigError
         import drlink_mcp_full_control as full
         from pathlib import Path
         path=Path(self.root or "/")/"etc/drlink/config.json"
@@ -8367,8 +8367,8 @@ class ControlPlane:
         except FileNotFoundError:
             return None,{}
         try:
-            if not server_execution_migration_required(self.root):return None,{}
             record=load_server_execution_record(self.root)
+            if record is None:return None,{}
             accounts={}
             if record and record["profile"]:
                 for name in record["profile"]["accounts"]:
