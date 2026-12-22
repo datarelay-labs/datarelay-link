@@ -322,7 +322,7 @@ class JobSupervisor:
             raise JobError('recovery_required','Invalid native job ownership record')
         return 'drlink-uei-job-'+nonce+'.service'
 
-    def _native_observe(self,meta):
+    def _native_observe(self,meta,*,allow_pending=False):
         unit=self._native_unit(meta)
         try:
             result=subprocess.run(['/usr/bin/systemctl','show',unit,'--no-pager',
@@ -334,6 +334,20 @@ class JobSupervisor:
         if fields.get('LoadState')=='not-found':
             return None
         native=meta['native']
+        # systemd may publish a transient unit before assigning InvocationID.
+        # That is not a running identity, absence or terminal evidence; only
+        # the live, locally owned submission may observe this exact state.
+        # Recovery, signaling and cleanup still require a real invocation.
+        key=meta['job_key'];proc=self._procs.get(key)
+        if (allow_pending and meta['state']=='STARTING' and native.get('invocation') is None
+                and key in self._native_submissions and proc is not None and proc.poll() is None
+                and result.returncode==0 and fields.get('LoadState')=='loaded'
+                and fields.get('Description')=='DataRelay UEI '+native['nonce']
+                and fields.get('ActiveState')=='inactive' and fields.get('SubState')=='dead'
+                and fields.get('InvocationID')=='' and fields.get('ControlGroup')==''
+                and fields.get('Result')=='success' and fields.get('ExecMainCode')=='0'
+                and fields.get('ExecMainStatus')=='0'):
+            return fields
         if (result.returncode or fields.get('LoadState')!='loaded'
                 or fields.get('Description')!='DataRelay UEI '+native['nonce']
                 or not re.fullmatch('[0-9a-f]{32}',fields.get('InvocationID',''))
@@ -449,7 +463,11 @@ class JobSupervisor:
         key=meta['job_key'];native=meta['native'];proc=self._procs.get(key)
         if native['boot']!=Path('/proc/sys/kernel/random/boot_id').read_text().strip():
             return self._native_finish(meta,'UNKNOWN',reason='boot_changed')
-        observed=self._native_observe(meta)
+        observed=self._native_observe(meta,allow_pending=True)
+        if observed is not None and observed['InvocationID']=='':
+            # Submitted but not yet assigned an invocation: not absence and
+            # not a running identity. Keep STARTING.
+            return meta
         if observed is None:
             if proc is not None and proc.poll() is None:
                 # A pending systemd-run submission is not proof of absence.

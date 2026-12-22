@@ -6513,10 +6513,8 @@ class ControlPlane:
         return job_id
 
     def claim_uei_jobs(self,client_id,*,enrollment):
-        self._assert_request_db_identity()
         ensure_ai_jobs_safety_schema_once(self.conn)
         with self.batch():
-            self._assert_request_db_identity()
             return self._claim_ai_jobs_in_batch(client_id,1,uei_enrollment=enrollment)
 
     def assert_legacy_ai_claim_allowed(self, client_id: str) -> None:

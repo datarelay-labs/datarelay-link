@@ -530,5 +530,62 @@ class ExecuteLocalDispatchTests(unittest.TestCase):
                     os.environ["DRLINK_AGENT_JOBS_DIR"] = old_env
 
 
+class NativeUnitObservationTests(unittest.TestCase):
+    """systemd 255 publishes a transient unit before it assigns an InvocationID.
+
+    The first observation of a just-submitted native short command can land in
+    that window: loaded, inactive/dead, no InvocationID, no cgroup. It is not a
+    running identity, so only the live local submission may treat it as pending.
+    """
+    NONCE = "a" * 32
+
+    def _supervisor(self, *, live_submission=True, proc_running=True):
+        sup = object.__new__(JobSupervisor)
+        sup._procs = {}
+        sup._native_submissions = set()
+        if live_submission:
+            sup._native_submissions.add("job-key")
+            sup._procs["job-key"] = mock.Mock(poll=mock.Mock(return_value=None if proc_running else 0))
+        return sup
+
+    def _meta(self, *, state="STARTING", invocation=None):
+        return {"job_key": "job-key", "state": state,
+                "native": {"nonce": self.NONCE, "invocation": invocation}}
+
+    def _show(self, **overrides):
+        fields = {"LoadState": "loaded", "ActiveState": "inactive", "SubState": "dead",
+                  "Description": "DataRelay UEI " + self.NONCE, "InvocationID": "", "Result": "success",
+                  "ExecMainCode": "0", "ExecMainStatus": "0", "ControlGroup": ""}
+        fields.update(overrides)
+        text = "".join("%s=%s\n" % item for item in fields.items())
+        return mock.Mock(returncode=0, stdout=text)
+
+    def _observe(self, sup, meta, shown, **kwargs):
+        with mock.patch("drlink_agent_jobs.subprocess.run", return_value=shown):
+            return sup._native_observe(meta, **kwargs)
+
+    def test_pending_unit_is_observable_only_for_the_live_starting_submission(self):
+        fields = self._observe(self._supervisor(), self._meta(), self._show(), allow_pending=True)
+        self.assertEqual(fields["InvocationID"], "")
+
+    def test_pending_unit_is_not_identity_for_recovery_or_signaling(self):
+        for sup, meta, kwargs in (
+                (self._supervisor(), self._meta(), {}),
+                (self._supervisor(live_submission=False), self._meta(), {"allow_pending": True}),
+                (self._supervisor(proc_running=False), self._meta(), {"allow_pending": True}),
+                (self._supervisor(), self._meta(state="RUNNING", invocation="b" * 32), {"allow_pending": True})):
+            with self.subTest(kwargs=kwargs, state=meta["state"]):
+                with self.assertRaises(JobError) as caught:
+                    self._observe(sup, meta, self._show(), **kwargs)
+                self.assertIn("identity cannot be confirmed", str(caught.exception))
+
+    def test_pending_state_never_covers_a_different_unit_or_a_live_cgroup(self):
+        for override in ({"Description": "DataRelay UEI " + "c" * 32}, {"ControlGroup": "/system.slice/x.service"},
+                         {"ActiveState": "active", "SubState": "running"}, {"Result": "exit-code"}):
+            with self.subTest(override=override):
+                with self.assertRaises(JobError):
+                    self._observe(self._supervisor(), self._meta(), self._show(**override), allow_pending=True)
+
+
 if __name__ == "__main__":
     unittest.main()
