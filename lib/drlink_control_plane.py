@@ -44,6 +44,8 @@ from drlink_control_db import (
     ensure_ai_jobs_safety_schema_once,
     integrity_check,
     open_control_db,
+    control_db_receipt,
+    open_unchanged_control_db,
     open_control_db_readonly,
     pragma_snapshot,
     runtime_dir,
@@ -663,6 +665,28 @@ class RequestSpoolMaintenance:
         self._lock = threading.Lock()
         self._identity = None
         self._last = None
+        self._checked = None  # (path, receipt, time) of the last complete open
+
+    def open_connection(self, root, path):
+        """A connection of its own for one request.
+
+        A complete open reads the whole database (integrity check, schema
+        repair). Doing that for every Agent request cost more than the request
+        itself on a large database. The service repeats it once per interval
+        and whenever the file or its schema changed.
+        """
+        with self._lock:
+            checked = self._checked
+        if (checked is not None and checked[0] == str(path)
+                and time.monotonic() - checked[2] < self.INTERVAL_SECONDS):
+            conn = open_unchanged_control_db(path, checked[1])
+            if conn is not None:
+                return conn
+        started = time.monotonic()
+        conn = open_control_db(root)
+        with self._lock:
+            self._checked = (str(path), control_db_receipt(path, conn), started)
+        return conn
 
     def maintain(self, plane):
         # Do not take the service maintenance lock from inside a write
@@ -719,7 +743,8 @@ class ControlPlane:
         self.conn = conn or (
             open_control_db_readonly(root, path=self.db_file)
             if self._read_only
-            else open_control_db(root)
+            else open_control_db(root) if spool_maintenance is None
+            else spool_maintenance.open_connection(root, self.db_file)
         )
         self._db_ident = self._db_file_ident()
         self._primary_batch_state = _BatchState()

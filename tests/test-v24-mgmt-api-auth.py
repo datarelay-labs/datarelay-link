@@ -148,6 +148,53 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
         self.assertTrue(self.allocator._ai_init_gate.acquire(blocking=False))
         self.allocator._ai_init_gate.release()
 
+    def test_complete_db_check_runs_per_interval_and_change_not_per_request(self):
+        """Every Agent request read the whole database: 0.7 s of CPU each on a 200 MB one."""
+        import shutil
+        from unittest import mock
+        import drlink_control_db as db
+        schedule = self.allocator._request_spool_maintenance
+        opened = []
+
+        def request():
+            plane = self.allocator.open_ai_request_plane()
+            self.assertIsNotNone(plane)
+            opened.append(plane)
+            return plane
+
+        try:
+            with mock.patch.object(db, "integrity_check", wraps=db.integrity_check) as check:
+                first, second = request(), request()
+                self.assertEqual(check.call_count, 1)
+                self.assertIsNot(first.conn, second.conn)
+                self.assertEqual(second.conn.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+                self.assertEqual(second.conn.execute("PRAGMA synchronous").fetchone()[0], 2)
+                path, receipt, started = schedule._checked
+                schedule._checked = path, receipt, started - schedule.INTERVAL_SECONDS - 1
+                request()
+                self.assertEqual(check.call_count, 2)
+                self.seed.conn.execute("CREATE TABLE fixture_change(id INTEGER)")
+                self.seed.conn.execute("DROP TABLE fixture_change")
+                request()
+                self.assertEqual(check.call_count, 3)
+                # A restored database is another file at the same path.
+                self.seed.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                while opened:
+                    opened.pop().close()
+                copy = self.seed.db_file.with_name("restored.db")
+                shutil.copy2(self.seed.db_file, copy)
+                os.replace(copy, self.seed.db_file)
+                request()
+                self.assertEqual(check.call_count, 4)
+                # A complete check that fails still refuses the request.
+                schedule._checked = None
+                check.side_effect = db.DatabaseCorruptError("fixture")
+                self.assertIsNone(self.allocator.open_ai_request_plane())
+                self.assertIsNone(schedule._checked)
+        finally:
+            for plane in opened:
+                plane.close()
+
     def test_request_spool_schedule_does_not_share_db_connections(self):
         from unittest import mock
         from drlink_control_plane import ControlPlane

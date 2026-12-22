@@ -1621,6 +1621,38 @@ def open_control_db(root: Optional[str] = None, *, create: bool = True) -> sqlit
     return conn
 
 
+def open_unchanged_control_db(path: Path, checked) -> Optional[sqlite3.Connection]:
+    """A worker connection to a DB that ``control_db_receipt`` describes, or None.
+
+    The receipt names the exact file and schema of a connection that passed the
+    complete open. Anything else (a replaced file, a changed schema) needs that
+    complete open again.
+    """
+    identity, cookie = checked
+    if cookie is None or _file_identity(path) != identity:
+        return None
+    conn = connect_worker(path=path)
+    with _connection_setup(conn):
+        if _schema_cookie(conn) == cookie and _file_identity(path) == identity:
+            setattr(conn, _AI_JOBS_SCHEMA_MARK, cookie)
+            return conn
+    conn.close()
+    return None
+
+
+def control_db_receipt(path: Path, conn: sqlite3.Connection):
+    """File identity and schema of a completely opened, committed Control DB."""
+    return _file_identity(path), getattr(conn, _AI_JOBS_SCHEMA_MARK, None)
+
+
+def _file_identity(path: Path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return st.st_dev, st.st_ino
+
+
 def open_control_db_readonly(
     root: Optional[str] = None, *, path: Optional[Path] = None
 ) -> sqlite3.Connection:
