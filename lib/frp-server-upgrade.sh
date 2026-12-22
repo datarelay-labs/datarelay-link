@@ -1763,7 +1763,8 @@ frp_server_apply_project_upgrade() {
     external_path="$(frp_server_fs /etc/drlink/frontend-external-vhosts.json)"
     external_live="$(frp_server_fs /etc/drlink/frontend.conf)"
     if [[ -e "$external_path" || -L "$external_path" ]] ||
-        { [[ -f "$external_live" ]] && grep -q 'DRLINK_EXTERNAL_VHOST_SHA256=' "$external_live"; }; then
+        { [[ -f "$external_live" ]] &&
+          grep -qE 'DRLINK_EXTERNAL_VHOST_SHA256=|^[[:space:]]*include[[:space:]]' "$external_live"; }; then
       if ! external_digest="$(python3 "$staged/usr/local/lib/drlink/frp_frontend.py" \
           --external-root "$(frp_server_fs /)" --external-intent-digest)"; then
         echo "ERROR: external frontend intent is invalid; previous frontend preserved." >&2

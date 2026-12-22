@@ -1005,6 +1005,104 @@ def test_external_vhosts_live_and_validation():
             thread.join(timeout=2)
 
 
+def test_operator_includes_survive_every_rerender():
+    """A hand-added include (other HTTPS sites on 443) outlives upgrade and TLS renewal."""
+    import drlink_mcp_tls
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        host, site = 'relay.example.test', 'site.example.test'
+        pki = frp_pki.ensure_pki(str(base / 'etc/drlink/pki'), host)
+        site_pki = frp_pki.ensure_pki(str(base / 'site-pki'), site)
+        port = free_port()
+        (base / 'etc/drlink/config.json').write_text(json.dumps({
+            'deployment_mode': 'single443', 'public_host': host, 'frp_control_public_port': port,
+            'frp_control_listen_port': 7000, 'allocator_listen_port': 6099,
+            'port_start': 6000, 'port_end': 6098}))
+        temp = base / 'var/lib/drlink/nginx'
+        for name in ('body', 'proxy', 'fastcgi', 'uwsgi', 'scgi'):
+            (temp / name).mkdir(parents=True, exist_ok=True)
+        (base / 'run/drlink/frontend').mkdir(parents=True)
+        dest = base / 'etc/drlink/frontend.conf'
+
+        def render(**extra):
+            return frp_frontend.render_nginx_conf(
+                public_host=host, frontend_port=port, allocator_listen_port=6099,
+                control_listen_port=7000, ca_cert=pki['ca_crt'], server_cert=pki['server_crt'],
+                server_key=pki['server_key'], pid_path=str(base / 'run/drlink/frontend/nginx.pid'),
+                temp_root=str(temp), external_root=base, **extra)
+
+        def refused(text, wanted, **extra):
+            dest.write_text(text)
+            try:
+                render(**extra)
+            except ValueError as exc:
+                assert wanted in str(exc), exc
+            else:
+                fail('unsafe include accepted', wanted)
+
+        # Same shape as a production site file: http-level zone, own certificate, static reply.
+        vhosts = base / 'sites/vhosts.conf'
+        vhosts.parent.mkdir()
+        nested = base / 'sites/nested.conf'
+        nested.write_text('limit_req_zone $binary_remote_addr zone=site_limit:1m rate=10r/s;\n')
+        vhosts.write_text(
+            'include %s;\nserver {\n    listen %d ssl;\n    server_name %s;\n'
+            '    ssl_certificate %s;\n    ssl_certificate_key %s;\n'
+            '    limit_req zone=site_limit burst=30 nodelay;\n'
+            '    location / { return 200 "site-ok"; }\n}\n'
+            % (nested, port, site, site_pki['server_crt'], site_pki['server_key']))
+        clean = render()
+        assert 'include' not in clean, 'the generator must not emit includes of its own'
+        line = '    include %s;\n' % vhosts
+        cut = clean.rindex('}')
+        by_hand = clean[:cut] + '\n' + line + clean[cut:]
+        dest.write_text(by_hand)
+        first = render()
+        assert first.count('include %s;' % vhosts) == 1
+        dest.write_text(first)
+        assert render() == first, 'a preserved include must not be duplicated or drift'
+        dest.write_text(clean)
+        assert render() == clean, 'a removed include must stay removed'
+
+        refused(by_hand.replace(str(vhosts), str(base / 'sites/*.conf')), 'unsupported include')
+        refused(by_hand.replace(str(vhosts), 'sites/vhosts.conf'), 'unsupported include')
+        refused(by_hand.replace(str(vhosts), str(base / 'sites/../sites/vhosts.conf')), 'unsupported include')
+        refused(by_hand.replace(str(vhosts), str(base / 'sites/gone.conf')), 'unavailable')
+        refused(clean.replace('        location / {', line + '        location / {', 1), 'unsupported include')
+        refused(by_hand, 'shared-443', service_sni_routes={'app.example.test': 6005})
+        dest.write_text(by_hand.replace(str(vhosts), str(base / 'sites/gone.conf')))
+        try:
+            frp_frontend.main(['--external-root', str(base), '--external-intent-digest'])
+        except ValueError:
+            pass
+        else:
+            fail('upgrade precheck accepted a missing include')
+        pass_('OPERATOR_INCLUDE_PRESERVED_OR_REFUSED')
+
+        if not nginx_bin():
+            print('SKIP OPERATOR_INCLUDE_LIVE: nginx unavailable')
+            return
+        dest.write_text(by_hand)
+        drlink_mcp_tls.refresh_frontend_config(base)
+        assert dest.read_text() == first, 'certificate renewal dropped the operator include'
+        proc = subprocess.Popen([nginx_bin(), '-c', str(dest)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                result = frp_doctor.https_loopback_get(site, port, '/', site_pki['ca_crt'], timeout=1)
+                if result.get('ok'):
+                    break
+                time.sleep(0.05)
+            else:
+                fail('operator site unavailable after re-render', result)
+            assert result['body'] == b'site-ok'
+            pass_('OPERATOR_INCLUDE_LIVE_AFTER_TLS_RERENDER')
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=5)
+
+
 def main():
     test_backend_identity_ip_and_dns()
     test_502_html_is_not_a_ca()
@@ -1013,6 +1111,7 @@ def main():
     test_live_management_routes_through_frontend()
     test_external_certificate_validity_and_wildcards()
     test_external_vhosts_live_and_validation()
+    test_operator_includes_survive_every_rerender()
     print()
     print('FRONTEND_PROXY_TEST=PASS')
 

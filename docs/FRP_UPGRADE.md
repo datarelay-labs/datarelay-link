@@ -446,8 +446,8 @@ when no public MCP certificate is currently served. Retained active certificate
 metadata remains reserved until its associated material is explicitly retired.
 Unsetting a public/bootstrap alias remains available for recovery. The backend
 is HTTP on loopback only and may not use reserved DRLink ports or pools.
-No arbitrary nginx directives, include files, listener overrides or
-default-server selections are supported. Root-controlled certificate/key
+The JSON accepts no arbitrary nginx directives, listener overrides or
+default-server selections. Root-controlled certificate/key
 paths (including Certbot live symlinks) must exist; external private keys
 remain root-only. Before activating a rendered frontend, the certificate
 must have a matching DNS SAN (a conventional single-label certificate
@@ -455,6 +455,22 @@ wildcard is accepted), be within its validity period, and match its private
 key. This opt-in identity check requires python3-cryptography. Back up the external application's certificates and backend
 separately. DRLink does not issue/renew external certificates or manage that
 application's lifecycle.
+
+Sites the JSON cannot describe (static files, their own access rules) may stay
+in a separate nginx file. Add one line directly inside the `http` block of
+`/etc/drlink/frontend.conf`:
+
+```nginx
+    include /etc/example/sites.conf;
+```
+
+Product updates, reconfiguration, hostname changes and MCP certificate renewal
+regenerate the rest of the file and keep this line. The path must be absolute,
+without wildcards, and name an existing root-owned file that others cannot
+write. When the file is missing or unsafe, or the include sits anywhere else,
+the update check and the update stop before changing anything. Other manual
+edits to `frontend.conf` are still replaced. An include cannot be combined with
+shared-443 Remote Service hostnames.
 
 During migration, translate the existing external vhost into this JSON
 contract and preserve a private backup of the old generated config. Do not
