@@ -225,6 +225,7 @@ python3 tests/test-mcp-server-local-executor.py
 python3 tests/test-umcp-python-baseline.py
 python3 tests/test-umcp-python-server-retired.py
 python3 tests/test-umcp-oauth-adapter.py
+python3 scripts/verify-native-mcp-server-assets.py
 cargo +1.75.0 build --release --locked --manifest-path native/drlink-mcp-server/Cargo.toml
 python3 tests/test-umcp-rust-server.py
 python3 tests/test-mcp-server-full-control.py
