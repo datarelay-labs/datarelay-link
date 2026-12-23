@@ -1193,7 +1193,7 @@ coexist_http_cleanup() {
 
 scenario_coexistence_direct() {
   discover_client_identity || return 1
-  run_server codir-00-preflight "sudo /usr/local/bin/drlink system certificate remote-service preflight | tee /tmp/coexist-direct-preflight.json; python3 -c \"import json;t=json.load(open('/tmp/coexist-direct-preflight.json'))['topology_readiness'];print('TOPOLOGY',t['state'],t.get('conflict'));assert t['state']=='DIRECT_SHARED_FRONTEND_UNAVAILABLE' and t.get('conflict')=='FRPS_OWNS_443'\"" || return 1
+  run_server codir-00-preflight "! sudo /usr/local/bin/drlink set server web-publishing enabled > /tmp/coexist-direct-web.txt 2>&1; cat /tmp/coexist-direct-web.txt; grep -q 'requires the single443 deployment mode' /tmp/coexist-direct-web.txt" || return 1
   note "DIRECT_SHARED_FRONTEND_COEXISTENCE=GAP product reports DIRECT_SHARED_FRONTEND_UNAVAILABLE/FRPS_OWNS_443; not counted as coexistence"
   run_server codir-01-listeners "sudo ss -ltnp | grep -E ':(443|6099) '; sudo python3 -c \"import json;c=json.load(open('/etc/drlink/config.json'));assert c['deployment_mode']=='direct';print('MODE',c['deployment_mode'],c.get('frp_control_public_port'))\"" || return 1
   coexist_http_fixture || return 1

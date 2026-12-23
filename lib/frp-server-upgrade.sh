@@ -50,6 +50,11 @@ FRP_ALLOCATOR_RUNTIME_HELPERS=(
   frp_egress_runtime.py
   frp_policy_fingerprint.py
   frp_state_paths.py
+  drlink_web_agent.py
+  drlink_web_authority.py
+  drlink_web_files.py
+  drlink_web_manager.py
+  drlink_web_publication.py
 )
 # Long-running Access plugin import closure (server/frp-access-plugin.py loads
 # its helpers by path, and they import each other, including lazily). The
@@ -96,6 +101,11 @@ FRP_ACCESS_RUNTIME_HELPERS=(
   frp_pki.py
   frp_policy_fingerprint.py
   frp_state_paths.py
+  drlink_web_agent.py
+  drlink_web_authority.py
+  drlink_web_files.py
+  drlink_web_manager.py
+  drlink_web_publication.py
 )
 # Long-running Egress gateway and TCP egress import closure (shared: both
 # processes load frp_egress_control/frp_egress_runtime and the policy modules).
@@ -150,6 +160,11 @@ FRP_EGRESS_RUNTIME_HELPERS=(
   native/aarch64-unknown-linux-gnu/runtime-build.json
   frp_pki.py
   frp_state_paths.py
+  drlink_web_agent.py
+  drlink_web_authority.py
+  drlink_web_files.py
+  drlink_web_manager.py
+  drlink_web_publication.py
 )
 # Policy modules imported by the access plugin and both egress gateways. These
 # services keep the code they loaded at start, so a change to any file listed
@@ -221,6 +236,11 @@ FRP_MCP_BRIDGE_RUNTIME_HELPERS=(
   frp_pki.py
   frp_policy_fingerprint.py
   frp_state_paths.py
+  drlink_web_agent.py
+  drlink_web_authority.py
+  drlink_web_files.py
+  drlink_web_manager.py
+  drlink_web_publication.py
 )
 FRP_RELAY_RUNTIME_FILES=(
   etc/systemd/system/drlink-relay.service

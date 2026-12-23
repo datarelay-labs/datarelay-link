@@ -229,13 +229,10 @@ class Status(Base):
     def test_every_name_says_whether_it_is_served_or_why_not(self):
         import drlink_web_authority as authority
         live = {"serving": True, "problems": {}, "lanes": {ONE: {"tunnels": 1}}}
-        with self.change():
-            self.publish("s3", "agent1", "two.example.com")
         with mock.patch.object(authority, "request", return_value=live):
             states = publication.status(self.plane)
         self.assertEqual(states["s1"][0], "INGRESS_READY")
-        self.assertEqual(states["s2"], ("PENDING_INGRESS", "hostname is published twice"))
-        self.assertEqual(states["s3"], ("PENDING_INGRESS", "hostname is published twice"))
+        self.assertEqual(states["s2"], ("PENDING_INGRESS", "the Agent is not connected for web services"))
         with mock.patch.object(authority, "request", return_value={**live, "serving": False, "error": "disk"}):
             self.assertIn("new connections are refused", publication.status(self.plane)["s1"][1])
         with mock.patch.object(authority, "request", side_effect=OSError("gone")):

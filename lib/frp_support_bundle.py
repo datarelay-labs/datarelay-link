@@ -448,7 +448,11 @@ class BundleBuilder:
             "drlink-egress",
             "drlink-tcp-egress",
             "drlink-frontend",
+            "drlink-relay",
+            "drlink-web-authority",
+            "drlink-web-manager",
             "drlink-client",
+            "drlink-web-client",
         ]
         if shutil.which("systemctl") and os.environ.get("FRP_SKIP_SYSTEMD") != "1":
             for unit in units:
@@ -784,7 +788,11 @@ class BundleBuilder:
                 "drlink-egress",
                 "drlink-tcp-egress",
                 "drlink-client",
+                "drlink-web-client",
                 "drlink-frontend",
+                "drlink-relay",
+                "drlink-web-authority",
+                "drlink-web-manager",
                 "frps",
                 "frpc",
             )
@@ -872,7 +880,7 @@ class BundleBuilder:
             for line in out.splitlines():
                 if re.search(
                     r"\b(frps|frpc|drlink-server|drlink-allocator|drlink-access|"
-                    r"drlink-egress|drlink-tcp-egress|drlink-client|drlink-frontend|frp-access|"
+                    r"drlink-egress|drlink-tcp-egress|drlink-client|drlink-frontend|drlink-relay|drlink-web|frp-access|"
                     r"frp-egress-gateway)\b",
                     line,
                 ):

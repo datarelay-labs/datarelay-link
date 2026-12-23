@@ -225,3 +225,13 @@ If product/dependency/generated release bytes change after final qualification, 
 ## UEI migration, downgrade and restore floor (target)
 
 Version negotiation and persisted state must deny incompatible or unconfigured AI execution on both Server and Agent, including an old installed executor, restored backup and supported rollback. Legacy root/SYSTEM or old admin permission alone never creates a new account grant. Preserve identities, policy and Remote/Internet Access; compare exact previous/proposed approved account state and invalidate stale grants. Drain/revoke tracked jobs before unsafe migration, verify recovery identity and never replay an uncertain command. Reject rollback/restore that cannot maintain the floor rather than silently allowing inherited privilege. Native installed upgrade/downgrade/backup/restore qualification is required before UEI activation.
+
+## Services without root
+
+This release creates the system accounts that [SECURITY.md](SECURITY.md#accounts-of-the-server-and-agent-services)
+lists and restarts the affected services once. Port connections through FRPS end at that restart and Agents
+reconnect by themselves. A rollback puts the previous units back; the accounts stay and are unused.
+
+While web publishing is enabled, an update restarts the authority and the manager and leaves the relay running unless
+its program changed, so published connections stay. Replacing the software by a version that does not know web
+publishing is refused until `set server web-publishing disabled`.

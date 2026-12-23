@@ -10,12 +10,10 @@ from pathlib import Path
 def write_file(path: Path, data, mode=0o600, group=None):
     """Replace a file so that readers see the old content or the new, never part of it."""
     data = data.encode() if isinstance(data, str) else data
-    try:
+    if path.is_file() and not path.is_symlink():
         info = path.lstat()
         if path.read_bytes() == data and info.st_mode & 0o7777 == mode and (group is None or info.st_gid == group):
             return False
-    except FileNotFoundError:
-        pass
     fd, temporary = tempfile.mkstemp(prefix=".new-", dir=str(path.parent))
     try:
         with os.fdopen(fd, "wb") as stream:

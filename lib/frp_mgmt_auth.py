@@ -371,22 +371,13 @@ def _canonicalize_pubkey_text(text):
         raise ValueError('private key material is not allowed')
     if not text.startswith('-----BEGIN PUBLIC KEY-----'):
         raise ValueError('public key must be a PUBLIC KEY PEM')
-    fd, tmp_in = tempfile.mkstemp(prefix='frp-pubkey.', suffix='.pem')
-    os.close(fd)
-    try:
-        os.chmod(tmp_in, 0o600)
-        Path(tmp_in).write_text(text, encoding='utf-8')
-        out = _run_openssl(['pkey', '-pubin', '-in', tmp_in, '-pubout'])
-        canon = out.decode('utf-8').replace('\r\n', '\n')
-        if not canon.endswith('\n'):
-            canon += '\n'
-        _assert_p256_public(tmp_in)
-        return canon
-    finally:
-        try:
-            os.unlink(tmp_in)
-        except OSError:
-            pass
+    with tempfile.TemporaryDirectory(prefix='frp-pubkey.') as work:
+        path = Path(work) / 'key.pem'
+        path.write_text(text, encoding='utf-8')
+        out = _run_openssl(['pkey', '-pubin', '-in', str(path), '-pubout'])
+        _assert_p256_public(path)
+    canon = out.decode('utf-8').replace('\r\n', '\n')
+    return canon if canon.endswith('\n') else canon + '\n'
 
 
 def _assert_p256_public(pub_path):
@@ -406,17 +397,10 @@ def pubkey_der(pem):
 
 @functools.lru_cache(maxsize=1024)
 def _pubkey_der_text(canon):
-    fd, tmp_in = tempfile.mkstemp(prefix='frp-pubkey.', suffix='.pem')
-    os.close(fd)
-    try:
-        os.chmod(tmp_in, 0o600)
-        Path(tmp_in).write_text(canon, encoding='utf-8')
-        return _run_openssl(['pkey', '-pubin', '-in', tmp_in, '-outform', 'DER'])
-    finally:
-        try:
-            os.unlink(tmp_in)
-        except OSError:
-            pass
+    with tempfile.TemporaryDirectory(prefix='frp-pubkey.') as work:
+        path = Path(work) / 'key.pem'
+        path.write_text(canon, encoding='utf-8')
+        return _run_openssl(['pkey', '-pubin', '-in', str(path), '-outform', 'DER'])
 
 
 def pubkey_fingerprint(pem):

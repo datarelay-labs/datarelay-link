@@ -4723,11 +4723,7 @@ class ControlPlane:
                 values = self._object_values(obj["id"])
             else:
                 continue
-            for value in values:
-                try:
-                    networks.add(str(ipaddress.ip_network(value, strict=False)))
-                except ValueError:
-                    continue
+            networks.update(net for net in map(_network_text, values) if net)
         return networks
 
     def _published_for_destination(self, dest_ip: str, proto: str, port: int, dest_obj: Optional[sqlite3.Row]) -> Optional[dict]:
@@ -10164,94 +10160,30 @@ def _require_write_transaction(conn, what: str) -> None:
             "%s requires a caller-owned write transaction." % what)
 
 
-def port_web_meta_insert(conn, key: str, value: str) -> int:
-    _require_write_transaction(conn, "system_meta insert")
-    return conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?)", (key, value)).rowcount
+def _network_text(value) -> Optional[str]:
+    """Canonical network of a stored address value; None for one that is not an address (a hostname)."""
+    try:
+        return str(ipaddress.ip_network(value, strict=False))
+    except ValueError:
+        return None
 
 
-def port_web_meta_upsert(conn, key: str, value: str) -> int:
-    _require_write_transaction(conn, "system_meta upsert")
-    return conn.execute(
-        "INSERT INTO system_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        (key, value)).rowcount
-
-
-def port_web_meta_delete(conn, key: str) -> int:
-    _require_write_transaction(conn, "system_meta delete")
-    return conn.execute("DELETE FROM system_meta WHERE key=?", (key,)).rowcount
-
-
-def port_web_meta_swap(conn, key: str, value: str, expected: str) -> int:
-    """Compare-and-swap one system_meta value."""
-    _require_write_transaction(conn, "system_meta swap")
-    return conn.execute("UPDATE system_meta SET value=? WHERE key=? AND value=?",
-                        (value, key, expected)).rowcount
-
-
-def port_reservation_release(conn, public_port, client_id, service_id, service_name) -> int:
-    _require_write_transaction(conn, "Port reservation release")
-    return conn.execute(
-        "UPDATE port_reservations SET released=1 WHERE public_port=? AND client_id=? "
-        "AND service_id=? AND service_name=? AND released=0",
-        (public_port, client_id, service_id, service_name)).rowcount
-
-
-def port_reservation_reclaim(conn, public_port, client_id, service_id, service_name, created_at) -> int:
-    """Claim a released Port number; an unreleased claim is left untouched (rowcount 0)."""
-    _require_write_transaction(conn, "Port reservation claim")
-    return conn.execute(
-        "INSERT INTO port_reservations(public_port,client_id,service_id,service_name,released,created_at) "
-        "VALUES(?,?,?,?,0,?) ON CONFLICT(public_port) DO UPDATE SET client_id=excluded.client_id,"
-        "service_id=excluded.service_id,service_name=excluded.service_name,released=0,created_at=excluded.created_at "
-        "WHERE port_reservations.released=1",
-        (public_port, client_id, service_id, service_name, created_at)).rowcount
-
-
-def published_service_port_to_hostname(conn, service_id, client_id, expected_version, public_port,
-                                       hostname, intent_json, updated_at) -> int:
-    """Disable an enabled Port publication and re-point it at a hostname (version + 1)."""
-    _require_write_transaction(conn, "published service Port-to-hostname")
-    return conn.execute(
-        "UPDATE published_services SET service_type='tcp',publication_mode='fqdn',public_port=NULL,"
-        "public_hostname=?,publication_intent_json=?,enabled=0,row_version=row_version+1,updated_at=? "
-        "WHERE id=? AND client_id=? AND row_version=? AND released=0 AND publication_mode='port' "
-        "AND public_port=? AND enabled=1",
-        (hostname, intent_json, updated_at, service_id, client_id, expected_version, public_port)).rowcount
-
-
-def published_service_restore_hostname(conn, service_id, client_id, expected_version, public_port,
-                                       service_type, publication_mode, hostname, intent_json,
-                                       row_version, updated_at) -> int:
-    """Write the exact reviewed hostname publication over the enabled Port publication."""
-    _require_write_transaction(conn, "published service hostname restore")
-    return conn.execute(
-        "UPDATE published_services SET service_type=?,publication_mode=?,public_port=NULL,"
-        "public_hostname=?,publication_intent_json=?,enabled=0,row_version=?,updated_at=? "
-        "WHERE id=? AND client_id=? AND row_version=? AND released=0 AND publication_mode='port' "
-        "AND public_port=? AND enabled=1",
-        (service_type, publication_mode, hostname, intent_json, row_version, updated_at,
-         service_id, client_id, expected_version, public_port)).rowcount
-
-
-def published_service_project_port(conn, service_id, client_id, name, expected_version, service_type,
-                                   public_port, row_version, *, from_hostname_only=False) -> int:
-    """Project a disabled Port publication at `row_version` (CAS on expected_version)."""
-    _require_write_transaction(conn, "published service Port projection")
-    guard = " AND publication_mode='fqdn' AND enabled=0 AND public_port IS NULL" if from_hostname_only else ""
-    return conn.execute(
-        "UPDATE published_services SET service_type=?,publication_mode='port',"
-        "public_port=?,public_hostname=NULL,publication_intent_json=NULL,enabled=0,row_version=? "
-        "WHERE id=? AND client_id=? AND name=? AND row_version=? AND released=0" + guard,
-        (service_type, public_port, row_version, service_id, client_id, name, expected_version)).rowcount
-
-
-def published_service_set_serving(conn, service_id, client_id, row_version, public_port, *, enabled: bool) -> int:
-    """Flip enabled for the exact disabled/enabled Port publication generation."""
-    _require_write_transaction(conn, "published service serving flag")
-    return conn.execute(
-        "UPDATE published_services SET enabled=? WHERE id=? AND client_id=? AND row_version=? "
-        "AND enabled=? AND released=0 AND publication_mode='port' AND public_port=?",
-        (1 if enabled else 0, service_id, client_id, row_version, 0 if enabled else 1, public_port)).rowcount
+def published_service_port_to_hostname(conn, service_id, *, hostname, intent, move_key) -> None:
+    """Give up the Port of a publication that also has a hostname; the row keeps its identity."""
+    _require_write_transaction(conn, "published service Port to hostname")
+    if conn.execute(
+            "UPDATE published_services SET publication_mode='fqdn', service_type='tcp', public_port=NULL, enabled=0, "
+            "public_hostname=?, publication_intent_json=?, row_version=row_version+1, "
+            "updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') "
+            "WHERE id=? AND released=0 AND publication_mode='port'", (hostname, intent, service_id)).rowcount != 1:
+        raise ControlPlaneError("Remote Service changed while its Port was being released")
+    if conn.execute("UPDATE remote_service_meta SET delete_pending=0 WHERE service_id=?", (service_id,)).rowcount != 1:
+        raise ControlPlaneError("Remote Service has no runtime record")
+    if remote_service_meta_transition(conn, service_id, status="DEGRADED", pending_allocation=1, runtime_verified=0,
+                                      reason="") != 1:
+        raise ControlPlaneError("Remote Service state cannot change now")
+    if conn.execute("DELETE FROM system_meta WHERE key=?", (move_key,)).rowcount != 1:
+        raise ControlPlaneError("The move of this Remote Service is no longer recorded")
 
 
 def remote_service_meta_transition(conn, service_id, *, status, pending_allocation, runtime_verified, reason) -> int:

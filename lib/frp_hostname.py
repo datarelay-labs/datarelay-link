@@ -139,6 +139,14 @@ def _origin_dns_name(value):
     return value
 
 
+def _is_address(value):
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return True
+
+
 def normalize_web_origin_fields(values, *, application, tls_mode):
     """Validate explicit origin overrides, never change the relay destination.
 
@@ -160,11 +168,7 @@ def normalize_web_origin_fields(values, *, application, tls_mode):
         elif key=="origin_tls_name":
             _origin_dns_name(value)
             # Agents validate this too and have no Server PKI module.
-            try:
-                ipaddress.ip_address(value)
-            except ValueError:
-                pass
-            else:
+            if _is_address(value):
                 raise ValueError("origin TLS name must be a DNS name")
         else:
             if value.startswith("["):

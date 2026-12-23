@@ -1604,7 +1604,7 @@ def _certificates_in_use(plane, records):
         try:
             selected = mcp_tls._select_remote_service_certificate_from_records(entry["hostname"], records)
         except mcp_tls.McpTlsError:
-            continue
+            selected = None     # status of the name says why it has none
         if selected is not None:
             in_use.add(selected["scope_id"])
     return [dict(record, activation="ACTIVE") if record["scope_id"] in in_use else record for record in records]

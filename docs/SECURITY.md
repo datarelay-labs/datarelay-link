@@ -561,3 +561,27 @@ Managed Host Group AI Access uses the current authoritative server inventory and
 Separate authenticated AI identity, approved execution account and Agent management identity. A complete AI Access rule and current host-local eligibility are jointly necessary; fail closed on missing/default ambiguity, replay, account replacement/group drift, revocation, local expiry and incompatible peers. Protect management keys/state from ordinary account processes, sanitize environment and inherited descriptors, revalidate the exact account before every operation and native launch. Contain tracked descendants across disconnect/restart using verified native OS facilities; process-group-only cleanup is not proof for detached children. An explicitly approved administrator or OS-granted escalation can control the host and Link itself: no claim of isolation from OS administrators. Direct-file restrictions do not constrain general shell. Preserve deny on incompatible restore/downgrade; do not widen old root grants. [Architecture](CONTROL_PLANE_ARCHITECTURE.md#unified-execution-identity-uei-target) is a design candidate, not a qualified security boundary.
 
 UEI selects the existing privileged management owner with an account-scoped native launch boundary, not a new cross-UID privileged RPC service. Existing same-UID IPC remains private. Protect owner-owned job and terminal receipt state from selected account code; fail closed on lost authority or unsupported lifecycle. Linux process-group-only termination is insufficient for detached children; the selected target is native nondelegated cgroup containment plus local grant expiry and owner failure watchdog. These primitives were tested in isolated native fixtures, not the installed UEI implementation. POSIX identity continuity is limited by observable OS/provider evidence; uncertain identity requires reapproval. Actual OS administrators can control Link; no guarantee against OS-authorized escalation.
+
+## Accounts of the Server and Agent services
+
+A program that reads what the network sends does not run as root:
+
+| Program | Account | May read | May write |
+|---|---|---|---|
+| FRPS (`drlink-server`) | `drlink-frps` | its own copy of `frps.toml` and token | nothing |
+| Access plugin (`drlink-access`) | `drlink-access` | configuration, Control DB | its connection log |
+| Internet gateways | `drlink-egress` | configuration, Control DB | its connection log |
+| MCP server (network part) | `drlink-mcp-net` | the local control socket | nothing |
+| nginx workers with web publishing | `drlink-frontend` | nothing | its sockets |
+| `drlink-relay`, `drlink-web-authority`, `drlink-web-lane@ID` | one each | see [Web publishing](CONTROL_PLANE_ARCHITECTURE.md#web-publishing-by-hostname) | the relay its connection log |
+| Agent frpc, `drlink-web-client` | `drlink-frpc`, `drlink-web` | their own configuration | nothing |
+
+Group `drlink-state` gives read access to the configuration and the Control DB. Nothing is writable through it.
+
+These keep the root identity, because their work needs it: the allocator (it shares the Control DB with root's own
+commands; its capabilities are limited to file ownership and access), the web manager, the MCP control authority and
+the Agent workers that run approved commands as the approved accounts. None of them except the allocator accepts a
+network connection, and the allocator is reached through nginx only.
+
+Systemd before 232 (Amazon Linux 2) has no file system protection for services. The accounts above apply there too;
+the capability to bind TCP/443 is then given to the FRPS program file.

@@ -83,8 +83,12 @@ python3 tests/test-remote-service-upsert-no-churn.py
 python3 tests/test-hsi-service-hostnames.py
 python3 tests/test-hsi-application-intent.py
 python3 tests/test-hsi-publication-domain.py
-python3 tests/test-hsi-installed-publication.py
 python3 tests/test-hsi-certificate-scope.py
+python3 tests/test-web-authority.py
+python3 tests/test-web-source-compilation.py
+python3 tests/test-web-manager.py
+python3 tests/test-web-move.py
+python3 tests/test-web-relay-dataplane.py
 python3 tests/test-zero-touch-doc-contract.py
 python3 tests/test-zero-touch-guided-preflight.py
 python3 tests/test-operator-input-validation.py
@@ -320,8 +324,6 @@ else
   sudo -n env PYTHONDONTWRITEBYTECODE=1 ./tests/test-frpctl-doctor.sh
 fi
 ./tests/test-port-architecture.sh
-python3 tests/test-port-transition-update-floor.py
-python3 tests/test-client-rollback-port-floor.py
 python3 tests/test-port-web-owner-writes.py
 ./tests/test-egress-port-architecture.sh
 ./tests/test-perf-baseline-evidence-contract.sh

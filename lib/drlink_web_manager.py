@@ -430,6 +430,8 @@ ops = ["Login", "NewProxy", "NewUserConn"]
             return result
         if op == "certificate":
             return self.certificate(message.get("owner"), message.get("csr"))
+        if op == "status":
+            return {"ok": True, "problems": self.problems}
         return {"ok": False, "error": "unknown request"}
 
     def _stamp(self):
@@ -617,7 +619,8 @@ def serve(manager, listener, stop, db_watcher=None):
                 continue
             try:
                 conn, _ = listener.accept()
-            except OSError:
+            except OSError as exc:
+                LOG.warning("local request not accepted: %s", exc)
                 continue
             with conn:
                 try:

@@ -125,7 +125,7 @@ for name in ("installer-url", "windows-installer-url"):
         for prefix in ([verb, "server"], [verb]):
             if g.match(prefix + [name] + extra, role="server").get("status") == "ok":
                 raise SystemExit("retired installer override accepted")
-assert set(g.completion_candidates("set server ", "server", [], {}, [])) == {"public-hostname", "bootstrap-hostname", "publication-domain", "web-relay-pool"}
+assert set(g.completion_candidates("set server ", "server", [], {}, [])) == {"public-hostname", "bootstrap-hostname", "publication-domain", "web-publishing"}
 
 server_unset = c.find(["unset", "server"], role="server")
 server_unset_values = tuple((server_unset or {}).get("args", ({},))[0].get("complete") or ())

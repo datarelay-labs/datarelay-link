@@ -299,7 +299,8 @@ def serve(authority, listener, uids, stop, interval=0.1):
         if listener in ready:
             try:
                 conn, _ = listener.accept()
-            except OSError:
+            except OSError as exc:
+                LOG.warning("management request not accepted: %s", exc)
                 continue
             with conn:
                 try:

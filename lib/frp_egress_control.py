@@ -320,11 +320,10 @@ def _share(path: Path, gid: int, mode: int) -> None:
     named ACL would not be copied.
     """
     info = path.lstat()
-    has_acl = False
     try:
         has_acl = "system.posix_acl_access" in os.listxattr(path, follow_symlinks=False)
     except (AttributeError, OSError):
-        pass
+        has_acl = False         # no extended attributes, so no ACL either
     if not has_acl and (info.st_uid, info.st_gid, info.st_mode & 0o7777) == (0, gid, mode):
         return
     os.chown(path, 0, gid)
@@ -439,9 +438,9 @@ def _reapply_state_group(shared_gid, egress_gid, *, directories, config_path, co
     for path, gid, mode in wanted:
         try:
             _share(path, gid, mode)
-        except FileNotFoundError:
-            continue  # a -wal or -shm file that was just removed
         except OSError as exc:
+            if not path.exists():
+                continue        # a -wal or -shm file that was just removed
             sys.stderr.write("[drlink] access for unprivileged services not granted path=%s error=%s\n" % (path, exc))
 
 

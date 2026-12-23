@@ -1093,12 +1093,6 @@ def _request_json(
         raise
 
 
-
-
-_CERTIFICATE_SUCCESSOR_FIELDS=frozenset(('certificate_review_digest','lease_set_digest',
-    'successor_plan_digest','candidate_sha256'))
-
-
 def fetch_server_catalog(root: Optional[str] = None) -> dict:
     base = resolve_mgmt_base_url(root)
     if not base:

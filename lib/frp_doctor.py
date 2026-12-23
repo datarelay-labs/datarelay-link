@@ -2076,6 +2076,35 @@ def check_access_control(report, paths, facts, cfg, registry_state):
         )
 
 
+def check_web_publishing(report, paths, cfg):
+    """Can published hostnames admit anybody, and would a change reach them?"""
+    if cfg.get('web_publishing') is not True:
+        return
+    recovery = 'inspect: systemctl status drlink-relay drlink-web-authority drlink-web-manager'
+    if paths.p('/') != Path('/'):
+        report.add('web_publishing', NOT_TESTED, 'web publishing was not tested', 'not the running system', '', 'runtime')
+        return
+    import drlink_web_authority
+    import drlink_web_manager
+    try:
+        state = drlink_web_authority.request('status', timeout=10)
+        problem = None if state.get('serving') else str(state.get('error') or 'the relay is not connected')
+    except (OSError, ValueError) as exc:
+        state, problem = {}, 'the authorization service does not answer (%s)' % exc
+    if problem:
+        report.add('web_publishing', FAIL, 'published hostnames accept no new connection', redact(problem), recovery, 'runtime')
+    else:
+        lanes = state.get('lanes') or {}
+        report.add('web_publishing', PASS, 'published hostnames are authorized against the current Control DB',
+                   'agents=%d connected=%d' % (len(lanes), sum(1 for lane in lanes.values() if lane.get('tunnels'))), '', 'runtime')
+    try:
+        drlink_web_manager.request({'op': 'status'}, timeout=30)
+        report.add('web_manager', PASS, 'drlink-web-manager answers', '', '', 'runtime')
+    except (OSError, ValueError) as exc:
+        report.add('web_manager', WARN, 'changes to published hostnames wait; current ones keep working',
+                   'drlink-web-manager does not answer (%s)' % exc, recovery, 'runtime')
+
+
 def check_unit(report, facts, unit, check_id, label):
     systemd_usable = bool(facts.get('systemd_usable'))
     units = facts.get('units') or {}
@@ -3261,6 +3290,7 @@ def check_server(report, paths, facts, skip_network):
     else:
         report.add('allocator_python', PASS, 'allocator Python is present', '', '', 'installation')
 
+    check_web_publishing(report, paths, cfg or {})
     frps_state = check_unit(report, facts, 'frps', 'frps_service', 'drlink-server.service')
     alloc_state = check_unit(report, facts, 'drlink-allocator', 'allocator_service', 'drlink-allocator.service')
     if cfg:

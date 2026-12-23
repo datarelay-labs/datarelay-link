@@ -169,19 +169,15 @@ def _moving_row(plane, client_id, name):
 
 def complete_move(plane, sid) -> bool:
     """Inside the transaction that removes the Port: the same publication lives on by name."""
+    from drlink_control_plane import published_service_port_to_hostname
+
     record = moving(plane).get(sid)
     if record is None or record["state"] != "FINISHING":
         return False
     enabled = bool(plane.conn.execute("SELECT enabled FROM published_services WHERE id=?", (sid,)).fetchone()[0])
-    plane.conn.execute(
-        "UPDATE published_services SET publication_mode='fqdn', service_type='tcp', public_port=NULL, enabled=0, "
-        "public_hostname=?, publication_intent_json=?, row_version=row_version+1, "
-        "updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id=?",
-        (record["hostname"], json.dumps({**record["intent"], "desired_enabled": enabled}, sort_keys=True,
-                                        separators=(",", ":")), sid))
-    plane.conn.execute("UPDATE remote_service_meta SET pending_allocation=1, runtime_verified=0, delete_pending=0, "
-                       "status='DEGRADED', reason='' WHERE service_id=?", (sid,))
-    plane.conn.execute("DELETE FROM system_meta WHERE key=?", (MIGRATION_KEY + sid,))
+    published_service_port_to_hostname(
+        plane.conn, sid, hostname=record["hostname"], move_key=MIGRATION_KEY + sid,
+        intent=json.dumps({**record["intent"], "desired_enabled": enabled}, sort_keys=True, separators=(",", ":")))
     return True
 
 
@@ -211,7 +207,7 @@ def status(plane) -> dict:
         try:
             problems = json.loads((root / BASE / "problems.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            pass
+            problems = {}       # the authority below still says what it knows
         import drlink_web_authority
         try:
             live = drlink_web_authority.request("status", timeout=10)
@@ -381,7 +377,7 @@ def compile_views(plane, root=None, idle=3600) -> tuple:
         try:
             lane = read_lane(directory / name)
         except FileNotFoundError:
-            continue
+            lane = {}           # removed since the listing
         # A lane made for other Server state gives nobody access.
         if lane.get("server_epoch") == epoch and lane["lane"] == lane_id(lane["owner"]):
             lanes[lane["owner"]] = lane

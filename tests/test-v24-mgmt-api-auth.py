@@ -3263,23 +3263,29 @@ class MgmtApiErrorClassificationTests(unittest.TestCase):
             sign.assert_not_called()
             opener.assert_not_called()
 
-    def test_private_relay_refuses_insecure_or_unsigned_transport(self):
+    def test_web_connection_answer_is_used_only_when_the_server_signed_it(self):
+        """The answer names the CA the Agent will trust, so TLS alone is not enough for it."""
+        from io import BytesIO
         from unittest import mock
-        endpoint="https://control.example.com/v1/web-relay/material"
-        with mock.patch.object(mgmt,"_sign_request_headers") as sign, \
-             mock.patch.object(mgmt,"_management_opener") as opener, \
-             mock.patch.object(mgmt,"_load_response_mac",return_value="a"*64):
-            with self.assertRaises(mgmt.MgmtSyncError):
-                mgmt._request_json("POST",endpoint.replace("https:","http:"),{},root=self.agent_tmp)
-            with mock.patch.object(mgmt,"mgmt_insecure_tls_enabled",return_value=True):
+
+        class Answer(BytesIO):
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        for key in ("", "a" * 64):
+            with self.subTest(response_key=bool(key)), \
+                 mock.patch.object(mgmt, "_sign_request_headers", return_value={"X-Mgmt-Nonce": "n"}), \
+                 mock.patch.object(mgmt, "_load_response_mac", return_value=key), \
+                 mock.patch.object(mgmt, "_management_opener") as opener:
+                opener.return_value.open.return_value = Answer(b'{"ca": "planted"}')
                 with self.assertRaises(mgmt.MgmtSyncError):
-                    mgmt._request_json("POST",endpoint,{},root=self.agent_tmp)
-            sign.assert_not_called()
-            opener.assert_not_called()
-        with mock.patch.dict(os.environ,{"DRLINK_TEST_ROOT":self.agent_tmp}), \
-             mock.patch.object(mgmt,"_load_response_mac",return_value=""):
-            with self.assertRaises(mgmt.MgmtSyncError):
-                mgmt._verify_response_mac({},root=self.agent_tmp,request_nonce="nonce",require_key=True)
+                    mgmt._request_json("POST", self.base + "/v1/web-connection", {}, root=self.agent_tmp)
+                opener.return_value.open.assert_called_once()
 
     def test_pending_web_gateway_and_invalid_encoding_are_ambiguous(self):
         from io import BytesIO

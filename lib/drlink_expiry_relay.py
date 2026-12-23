@@ -111,12 +111,7 @@ def start(root: Optional[str] = None) -> Optional[_Server]:
     """Serve the enforcement accounts of this host. Never keeps the caller from starting."""
     import pwd
 
-    uids = set()
-    for name in ACCOUNTS:
-        try:
-            uids.add(pwd.getpwnam(name).pw_uid)
-        except KeyError:
-            continue
+    uids = {account.pw_uid for account in pwd.getpwall() if account.pw_name in ACCOUNTS}
     if not uids or not os.path.isdir(os.path.dirname(socket_path(root))):
         return None
     try:

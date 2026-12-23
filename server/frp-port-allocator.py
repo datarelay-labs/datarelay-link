@@ -5793,6 +5793,25 @@ def make_allocator_server(allocator, host, port, context):
     return server
 
 
+def watch_database_integrity(root, interval=3600.0):
+    """Access decisions verify only the tables that they use. Damage in the others
+    (history, audit) would go unnoticed, so management looks at all of them hourly."""
+    def look():
+        while True:
+            time.sleep(interval)
+            try:
+                plane = RP.ControlPlane(root, read_only=True)
+                try:
+                    problem = None if plane.status().get('db_healthy') else 'the integrity check failed'
+                finally:
+                    plane.close()
+            except Exception as exc:
+                problem = str(exc) or type(exc).__name__
+            if problem:
+                print('ERROR: Control DB: %s. Run: sudo drlink system doctor' % problem, flush=True)
+    threading.Thread(target=look, name='drlink-db-integrity', daemon=True).start()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--config', required=True)
@@ -5838,8 +5857,11 @@ def main():
     try:
         server.enable_native_ingress()
         server.enable_native_deferred()
-        import drlink_expiry_relay
-        drlink_expiry_relay.start()
+        if RP is not None:
+            import drlink_expiry_relay
+            root = RP.root_from_cfg(allocator.cfg)
+            drlink_expiry_relay.start(root)
+            watch_database_integrity(root)
         print(f'FRP allocator listening on https://{host}:{port}', flush=True)
         server.serve_forever()
     finally:
