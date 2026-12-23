@@ -306,6 +306,7 @@ python3 tests/test-v30-agent-origin-authority.py
 python3 tests/test-v30-contract-freeze.py
 python3 tests/test-v30-agent-intent-fail-closed.py
 python3 tests/test-package-import-closure.py
+python3 tests/test-v30-offline-upgrade-preflight.py
 python3 tests/test-tmp-worktree-cleanup.py
 python3 tests/test-v30-rollout-waves.py
 python3 tests/test-v30-host-admission-runtime.py
