@@ -2135,10 +2135,6 @@ frp_server_apply_project_upgrade() {
       frp_wait_unit_active drlink-tcp-egress || { frp_server_upgrade_rollback "$snapshot"; return 1; }
     fi
   fi
-  if [[ "$restart_frps" == "1" ]]; then
-    frp_server_restart_unit drlink-server || { frp_server_upgrade_rollback "$snapshot"; return 1; }
-    frp_server_health_frps || { frp_server_upgrade_rollback "$snapshot"; return 1; }
-  fi
   if [[ "$restart_alloc" == "1" ]]; then
     frp_server_restart_unit drlink-allocator || { frp_server_upgrade_rollback "$snapshot"; return 1; }
     frp_server_health_allocator "$(frp_server_upgrade_allocator_port)" ||
@@ -2148,12 +2144,20 @@ frp_server_apply_project_upgrade() {
     frp_server_restart_unit drlink-mcp-bridge || { frp_server_upgrade_rollback "$snapshot"; return 1; }
     frp_server_health_mcp_bridge || { frp_server_upgrade_rollback "$snapshot"; return 1; }
   fi
+  # Agent connections pass the frontend and end in FRPS. Restarting both back to
+  # back, last, makes the Agents reconnect once instead of twice.
   if [[ "$restart_frontend" == "1" ]]; then
     if [[ "$frontend_unit_changed" == "1" ]]; then
       frp_server_restart_unit drlink-frontend || { frp_server_upgrade_rollback "$snapshot"; return 1; }
     else
       frp_server_reload_frontend || { frp_server_upgrade_rollback "$snapshot"; return 1; }
     fi
+  fi
+  if [[ "$restart_frps" == "1" ]]; then
+    frp_server_restart_unit drlink-server || { frp_server_upgrade_rollback "$snapshot"; return 1; }
+    frp_server_health_frps || { frp_server_upgrade_rollback "$snapshot"; return 1; }
+  fi
+  if [[ "$restart_frontend" == "1" ]]; then
     frp_server_health_frontend || { frp_server_upgrade_rollback "$snapshot"; return 1; }
   fi
   if ! frp_server_converge_web ${converge_web[@]+"${converge_web[@]}"}; then

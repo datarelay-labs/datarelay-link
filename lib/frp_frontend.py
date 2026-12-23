@@ -663,6 +663,16 @@ def _nginx_shape(nodes):
             for name,args,children,_,_ in nodes]
 
 
+def _is_web_publishing_server(body):
+    """A generated server in front of the web relay: it uses only this product's sockets."""
+    listens=[values[0] for k,values,inner,_,_ in body if k=='listen' and inner is None and values]
+    if listens and set(listens)=={'unix:'+WEB_FRONTEND_RUNTIME+'/web-tls.sock'}:
+        return True
+    targets=[values for k,_,inner,_,_ in body if k=='location' and inner is not None
+             for directive,values,child,_,_ in inner if directive=='proxy_pass' and child is None]
+    return bool(targets) and all(values==['http://unix:'+WEB_RELAY_RUNTIME+'/http.sock:'] for values in targets)
+
+
 def _review_inline_http_servers(text,nodes,*,projection=None):
     """Refuse to discard an unregistered inline HTTP virtual host.
 
@@ -697,6 +707,8 @@ def _review_inline_http_servers(text,nodes,*,projection=None):
             elif ('# HTTP-01 only:' in preceding
                     and ('^~','/.well-known/acme-challenge/') in locations):
                 role='acme'
+            if _is_web_publishing_server(body):
+                continue
             if role:
                 if role in owned or not names or (role!='acme' and len(names)!=1):
                     raise ValueError('ambiguous existing product HTTP authority; preserve prior frontend')

@@ -190,6 +190,13 @@ class Manager(Base):
         self.assertIn("server_name *.example.com;", text)
         self.assertIn("if ($host != $ssl_server_name) { return 421; }", text)
         self.assertIn("ssl_reject_handshake on;", text)
+        # The next generation, and the check after a reload, know these servers as their own.
+        whole = "http {\n" + text + "}\n"
+        frontend._review_inline_http_servers(whole, frontend._nginx_nodes(whole))
+        foreign = whole.replace("http://unix:/run/drlink-relay/http.sock:", "http://127.0.0.1:8080", 1)
+        with self.assertRaisesRegex(ValueError, "unmanaged inline HTTP virtual host"):
+            frontend._review_inline_http_servers(foreign.replace(frontend.WEB_FRONTEND_RUNTIME, "/run/other"),
+                                                 frontend._nginx_nodes(foreign.replace(frontend.WEB_FRONTEND_RUNTIME, "/run/other")))
         for word in ("one.example.com", "two.example.com", self.lane_record(ONE)["address"], "10.0.0.0"):
             self.assertNotIn(word, text)
         with self.change():
