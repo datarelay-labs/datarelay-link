@@ -1,18 +1,30 @@
 #!/usr/bin/env python3
 """AP-1: owner-selected customer proxy in the Zero-Touch entry and Bootstrap.
 
-Pure renderer checks: no ticket is issued and no Agent is installed.
+Renderer checks, and the login step run by a real bash on a terminal against a real
+CONNECT proxy: no ticket is issued and no Agent is installed.
 """
 from __future__ import annotations
 
+import os
+import pty
 import re
+import select
+import socket
+import subprocess
 import sys
+import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
+sys.path.insert(0, str(ROOT / "tests"))
+
+import drlink_agent_proxy as agent_proxy  # noqa: E402
 import frp_zero_touch as zt  # noqa: E402
 
 AUTHORITY = "remote.xdr.ooo"
@@ -98,6 +110,144 @@ class BootstrapScript(unittest.TestCase):
             entry_locator=LOCATOR, ca_pem=CA_PEM)
         self.assertNotIn("DRLINK_CUSTOMER_PROXY", plain)
         self.assertNotIn("WebProxy", plain)
+
+
+class ProxyLogin(unittest.TestCase):
+    """A proxy that wants a login: asked for on the Agent Host, never in an argument."""
+
+    PASSWORD = "p@ss: w/%\"'$(id)\u00e9"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        target = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(target.close)
+        self.allocator = "https://127.0.0.1:%d" % target.getsockname()[1]
+
+        def answer():  # not TLS: the CONNECT result is all that matters
+            while True:
+                try:
+                    target.accept()[0].close()
+                except OSError:
+                    return
+        threading.Thread(target=answer, daemon=True).start()
+
+    def proxy(self, auth):
+        port = socket.create_server(("127.0.0.1", 0))
+        number = port.getsockname()[1]
+        port.close()
+        self.log = self.tmp / "proxy.log"
+        server = subprocess.Popen(
+            [sys.executable, str(ROOT / "tests/connect_proxy_fixture.py"), "--listen",
+             "127.0.0.1:%d" % number, "--log", str(self.log)] + (["--auth", auth] if auth else []),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(server.wait)
+        self.addCleanup(server.kill)
+        for _ in range(100):
+            try:
+                socket.create_connection(("127.0.0.1", number), 1).close()
+                break
+            except OSError:
+                time.sleep(0.05)
+        return "http://127.0.0.1:%d" % number
+
+    def run_login(self, endpoint, answers, terminal=True):
+        """Run the step the way ``curl | sudo bash`` does: the script is standard input."""
+        script = ("set -euo pipefail\n" + zt._entry_posix_proxy(endpoint, self.allocator)
+                  + '\nprintf "%s" "$DRLINK_CUSTOMER_PROXY" > "$OUT"\n'
+                  + '[[ "$https_proxy" == "$DRLINK_CUSTOMER_PROXY" && "$HTTP_PROXY" == "$https_proxy" ]]\n')
+        out = self.tmp / "out"
+        env = dict(os.environ, OUT=str(out), NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
+        if not terminal:
+            done = subprocess.run(["setsid", "bash"], input=script, env=env, text=True,
+                                  capture_output=True, timeout=60)
+            return done.returncode, done.stdout + done.stderr, out
+        read, write = os.pipe()
+        pid, master = pty.fork()
+        if pid == 0:
+            os.dup2(read, 0)
+            os.close(write)
+            os.execvpe("bash", ["bash"], env)
+        os.close(read)
+        os.write(write, script.encode())
+        os.close(write)
+        text, answers, deadline = "", list(answers), time.time() + 60
+        while time.time() < deadline:
+            if select.select([master], [], [], 0.2)[0]:
+                try:
+                    data = os.read(master, 4096)
+                except OSError:
+                    break
+                if not data:
+                    break
+                text += data.decode("utf-8", "replace")
+            if answers and text.rstrip().endswith(answers[0][0]):
+                time.sleep(0.1)
+                os.write(master, answers.pop(0)[1].encode() + b"\n")
+                text += "\n"
+        os.close(master)
+        return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), text, out
+
+    ASK = ("Proxy user name:", "Proxy password:")
+
+    def test_no_login_wanted_none_asked(self):
+        endpoint = self.proxy(None)
+        code, text, out = self.run_login(endpoint, [])
+        self.assertEqual((code, out.read_text()), (0, endpoint), text)
+        self.assertNotIn("user name", text)
+
+    def test_login_is_asked_for_and_used(self):
+        endpoint = self.proxy("kim:" + self.PASSWORD)
+        code, text, out = self.run_login(endpoint, [
+            (self.ASK[0], "kim"), (self.ASK[1], "wrong"),
+            (self.ASK[0], "kim"), (self.ASK[1], self.PASSWORD)])
+        self.assertEqual(code, 0, text)
+        self.assertNotIn(self.PASSWORD, text)
+        # The rest of the installation reads the same value, special characters and all.
+        got = agent_proxy.parse_proxy_url(out.read_text())
+        self.assertEqual((got.username, got.password, got.endpoint), ("kim", self.PASSWORD, endpoint))
+        self.assertTrue(self.log.read_text().strip().splitlines()[-1].split(" ", 2)[-1].count("OK CONNECT"))
+
+    def test_three_wrong_logins_stop_the_installation(self):
+        endpoint = self.proxy("kim:right")
+        code, text, out = self.run_login(endpoint, [(self.ASK[0], "kim"), (self.ASK[1], "wrong")] * 3)
+        self.assertNotEqual(code, 0)
+        self.assertIn("refused the user name or password (407)", text)
+        self.assertFalse(out.exists())
+
+    def test_without_a_terminal_the_reason_is_given(self):
+        code, text, out = self.run_login(self.proxy("kim:right"), [], terminal=False)
+        self.assertNotEqual(code, 0)
+        self.assertIn("(407), and there is no terminal", text)
+        self.assertFalse(out.exists())
+
+    def test_the_agent_keeps_the_login_bootstrap_got(self):
+        env = dict(os.environ, DRLINK_CUSTOMER_PROXY="http://kim:p%40ss@proxy.example:8080")
+        helper = [sys.executable, str(ROOT / "lib/drlink_agent_proxy.py")]
+        for step in (["candidate", "--from-bootstrap"], ["activate"], ["finish"]):
+            subprocess.run(helper + step[:1] + ["--dir", str(self.tmp)] + step[1:], env=env, check=True,
+                           stdout=subprocess.DEVNULL)
+        stored = agent_proxy._read_store(self.tmp / agent_proxy.STORE_NAME)
+        self.assertEqual((stored.username, stored.password), ("kim", "p@ss"))
+        self.assertEqual((self.tmp / agent_proxy.STORE_NAME).stat().st_mode & 0o777, 0o600)
+
+    def test_windows_asks_too_and_puts_everything_back(self):
+        script = zt.render_short_url_windows_bootstrap_script(
+            "https://%s" % AUTHORITY, CA, None, INSTALLER,
+            entry_locator=LOCATOR, ca_pem=CA_PEM, customer_proxy=PROXY)
+        self.assertIn("Read-Host 'Proxy password' -AsSecureString", script)
+        self.assertNotIn("-x ", script)
+        cleanup = script[script.index("} finally {"):]
+        for text in ("$savedProxyEnv.Keys", "DefaultWebProxy = $savedWebProxy"):
+            self.assertIn(text, cleanup)
+
+    def test_operator_is_told_what_to_do_and_no_password_goes_into_the_command(self):
+        for name in ("linux", "macos", "windows"):
+            text = "\n".join(zt.entry_proxy_login_help(name))
+            self.assertIn("-U <user name>", text)
+            self.assertIn("Never put the password in the command", text)
+            self.assertEqual("sudo -v" in text, name != "windows")
 
 
 class ServerRecord(unittest.TestCase):

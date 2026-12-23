@@ -150,6 +150,7 @@ function New-FrpWebToml {
         ('transport.tls.certFile = "{0}"' -f (Escape-FrpTomlString (Get-FrpWebPath 'client.pem')))
         ('transport.tls.keyFile = "{0}"' -f (Escape-FrpTomlString (Get-FrpWebPath 'client.pem')))
         ('transport.tls.trustedCaFile = "{0}"' -f (Escape-FrpTomlString (Get-FrpWebPath 'ca.pem')))
+        Get-FrpCustomerProxyTomlLine
         'webServer.addr = "127.0.0.1"'
         ('webServer.port = {0}' -f [int]$State.admin_port)
         'webServer.user = "drlink"'
@@ -254,7 +255,11 @@ function Update-FrpWebConnection {
     $state = Read-FrpWebState
     $renew = (Get-FrpWebCertificateDaysLeft) -lt $script:FrpWebRenewBeforeDays
     $running = Test-FrpWebProcessRunning
-    if ($state -and $state.digest -ceq $Digest -and -not $renew -and $running) { return 'CURRENT' }
+    # How frpc reaches the Server is read when it starts, so another proxy means another start.
+    $proxy = Read-FrpCustomerProxy
+    $route = $(if ($null -ne $proxy) { [string]$proxy.Url } else { '' })
+    $known = $(if ($state -and (Test-FrpObjectHasProperty -Object $state -Name 'route')) { [string]$state.route } else { '' })
+    if ($state -and $state.digest -ceq $Digest -and $known -ceq $route -and -not $renew -and $running) { return 'CURRENT' }
     Initialize-FrpWebDirectory
     $new = $null
     if ($renew) { $new = New-FrpWebKey }
@@ -277,7 +282,7 @@ function Update-FrpWebConnection {
         $new = $null
     }
     $null = Write-FrpWebFile -Name 'ca.pem' -Text ([string]$connection.ca_pem)
-    $restart = $another -or -not $running
+    $restart = $another -or -not $running -or $known -cne $route
     foreach ($key in @('server_host', 'server_port', 'tls_name')) {
         if ($state -and [string]$state.$key -cne [string]$connection.$key) { $restart = $true }
     }
@@ -285,7 +290,7 @@ function Update-FrpWebConnection {
         admin_port = $(if ($state -and -not $restart) { [int]$state.admin_port } else { Get-FrpWebFreePort })
         admin_password = $(if ($state) { [string]$state.admin_password } else { (New-FrpNonce).Substring(0, 48) })
         identity = [string]$connection.identity; server_host = [string]$connection.server_host
-        server_port = [int]$connection.server_port; tls_name = [string]$connection.tls_name; digest = ''
+        server_port = [int]$connection.server_port; tls_name = [string]$connection.tls_name; route = $route; digest = ''
     }
     # An empty digest marks an update that frpc may not have been told of.
     $unfinished = $state -and -not $state.digest

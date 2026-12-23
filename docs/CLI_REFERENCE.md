@@ -582,11 +582,19 @@ set remote-service internal-db-postgres destination internal-db service postgres
 
 The current Agent Host is the Relay Host.
 
-### Planned Agent customer proxy extension (owner 2026-12-11)
+### Customer proxy
 
-The existing Server `set enrollment zero-touch` / manual enrollment workflow gains one optional customer proxy choice (default none, explicit URL). No new Server command. The no-proxy fixed command remains unchanged; proxy-selected entry adds only native curl/curl.exe proxy option as specified in [Zero-Touch contract](ZERO_TOUCH_REGRESSION_CONTROL.md). Use actual configured authority/port; no password in generated command. The same setting is retained locally across install/update and applied to management and FRP control.
+The Server wizard `set enrollment zero-touch` asks for an optional customer proxy (default: none). An
+address it cannot use is refused at once and asked for again. The printed command then differs only by
+the downloader's own proxy option, and never holds a login.
 
-Planned Agent-only commands (not installed until implementation/qualification):
+When the proxy asks for a user name and password (error 407), the person at the Agent Host:
+
+1. runs `sudo -v` first (Linux and macOS), so that only one password is asked for at a time;
+2. adds `-U <user name>` after the proxy address in the command; curl asks for the password;
+3. types the user name and password once more when the installation asks.
+
+The login is stored on that host only. After installation, on Linux, macOS and Windows alike:
 
 ```text
 set proxy <URL>
@@ -594,7 +602,10 @@ show proxy
 unset proxy
 ```
 
-`set proxy` supports guided safe local authentication input when necessary; validate the route and apply to that Agent only, preserving identity/ports and recovering prior configuration on failed activation. `show proxy` and `show status` mask credentials; Agent status and reachability checks use the saved proxy when configured and fail closed if that setting is unreadable. Diagnostics report proxy failure without secrets. `unset proxy` explicitly restores direct connection. Existing restart, synchronize, update product/engine and remote-service commands retain their grammar. No OS-wide proxy or general Internet Access rule changes. Installation downloads use existing Egress engine with a short-lived enrollment/update grant automatically. See roadmap IE/AP.
+The setting covers the management connection, updates and FRP of this Agent, and nothing else on the
+host. Identity and public ports stay the same. An unreadable setting stops requests; it never becomes a
+direct connection. Installation downloads use the Server's Internet Access engine with a short-lived
+grant.
 
 ## 11. Remote Service contract
 

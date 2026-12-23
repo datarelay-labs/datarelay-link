@@ -47,6 +47,7 @@ function New-FrpClientToml {
         [void]$lines.Add('transport.protocol = "wss"')
         [void]$lines.Add(('transport.tls.trustedCaFile = "{0}"' -f (Escape-FrpTomlString $TrustedCaFile)))
     }
+    foreach ($line in @(Get-FrpCustomerProxyTomlLine)) { [void]$lines.Add($line) }
 
     # Runtime log. Every failure path tells the operator to read this file, so
     # frpc must actually write it. maxDays bounds retention (frpc rotates and

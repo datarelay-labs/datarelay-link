@@ -128,9 +128,18 @@ grep -qx "transport.proxyURL = \"http://127.0.0.1:$OK_PORT\"" "$D/frpc.toml" || 
 [[ ! -e "$D/agent-proxy.json.candidate" ]] || fail "installer left a candidate"
 pass "installer persists the carried proxy"
 
-# 10. A credential-bearing or malformed carried proxy fails closed.
+# 10. A login that Bootstrap asked for on this host is kept, readable by the owner only;
+#     a malformed proxy fails closed.
+DL="$WORKDIR/install-login"; mkdir -p "$DL"
+SEEN="$( ( DRLINK_CUSTOMER_PROXY="http://alice:s3%40cret@127.0.0.1:8080" frp_client_persist_customer_proxy "$DL" ) 2>&1 )" \
+  || fail "login from Bootstrap refused"
+[[ "$SEEN" != *cret* ]] || fail "login printed"
+[[ "$(python3 -c 'import os,stat,sys;print(oct(stat.S_IMODE(os.stat(sys.argv[1]).st_mode)))' "$DL/agent-proxy.json")" == 0o600 ]] \
+  || fail "login store mode"
+grep -q 'alice:s3%40cret@127.0.0.1:8080' "$DL/agent-proxy.json" || fail "login not kept"
+pass "installer keeps the login Bootstrap asked for"
 D2="$WORKDIR/install-bad"; mkdir -p "$D2"
-for bad in "http://alice:s3cret@127.0.0.1:8080" "https://127.0.0.1:8080" "127.0.0.1:8080"; do
+for bad in "https://127.0.0.1:8080" "http://127.0.0.1" "127.0.0.1:8080"; do
   if ( DRLINK_CUSTOMER_PROXY="$bad" frp_client_persist_customer_proxy "$D2" >/dev/null 2>&1 ); then
     fail "carried proxy accepted: $bad"
   fi

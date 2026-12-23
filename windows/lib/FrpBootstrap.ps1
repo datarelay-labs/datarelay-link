@@ -1837,6 +1837,8 @@ function Invoke-FrpZeroTouch {
         # single-use Bootstrap Ticket.
         Initialize-FrpDirectories
         Protect-FrpExecutionTree
+        # The proxy of this command, before the first request; an earlier attempt's does not remain.
+        Write-FrpCustomerProxy -Proxy $(if ($env:DRLINK_CUSTOMER_PROXY) { ConvertTo-FrpCustomerProxy -Url $env:DRLINK_CUSTOMER_PROXY })
         $machineId = Get-FrpOrCreateClientId
         if (-not $Hostname) {
             $Hostname = $env:COMPUTERNAME

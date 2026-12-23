@@ -73,9 +73,18 @@ Pinned allocator CA verification and hostname/IP SAN checks both apply on the .N
 - A Remote Service becomes `HEALTHY` only after the owned current `frpc.exe` process logs a successful proxy start in its current Server connection and the Server acknowledges the same endpoint through the signed status API. Old log entries, a replaced process/configuration, failed integrity verification, or a mismatched endpoint cannot establish health. Stable lifecycle heartbeats report status without restarting active Remote Services.
 - Server-managed Remote Service requests (`set managed-host <HOST> remote-service ...`) arrive in the signed lifecycle response and are applied by the lifecycle worker under the same client lock as local edits, through the ordinary `set`/`unset remote-service` operations. A request whose expected definition no longer matches the local one is rejected as `CONFLICT`, a request that was started but not recorded is reported `INTERRUPTED` and never retried, and the public endpoint, service ID, access policy and local settings are preserved. Results (`APPLIED` or `FAILED`) are reported on the next signed lifecycle exchange without raw error text.
 
-### Planned customer proxy support (IE/AP)
+### Customer proxy
 
-Use the Server-generated short command; if a proxy was selected, the native curl.exe downloader receives its proxy option from the first request. Credentials are entered safely on the local Host. The Agent retains the setting only for its DRLink installer/update, management and FRP control; no machine-wide proxy change. Required downloads use existing Server Egress with a scoped grant; existing Server-local artifacts and verification unchanged. See [Zero-Touch](ZERO_TOUCH_REGRESSION_CONTROL.md) and [CLI Reference](CLI_REFERENCE.md). Pending native Windows qualification.
+`drlink set proxy <http://host:port>`, `drlink show proxy` and `drlink unset proxy` are the same as on
+the Linux and macOS Agent (see [CLI Reference](CLI_REFERENCE.md)). The Agent uses the proxy for the
+management connection, updates and both `frpc` connections. The setting is `state\agent-proxy.json`,
+readable by SYSTEM and administrators only; no Windows, user or service proxy setting is read or
+changed. A setting that cannot be read stops the Agent's requests instead of making them direct. A
+change is checked against the proxy first and is undone when the Remote Services do not come back.
+
+During installation the proxy comes with the Server-issued command. When it asks for a user name and
+password, add `-U <user name>` after the proxy address; `curl.exe` asks for the password, and the
+installation asks once more.
 
 ## Windows native AI executor (candidate)
 

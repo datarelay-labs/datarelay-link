@@ -292,9 +292,9 @@ with `sudo drlink unset managed-host <HOST>` before issuing a new one-time comma
 The Server intentionally returns the same invalid-ticket error for every cause;
 this hint does not identify the cause.
 
-## Planned installation/Agent proxy diagnostics (IE/AP)
+## Installation or Agent behind a customer proxy
 
-Use existing `show status` and `system diagnostics` after implementation. Distinguish initial downloader/proxy connection or 407 authentication failure, CONNECT destination/port denial, TLS trust failure, expired installation grant, repository DENY/unavailability, and FRP TCP/WSS rejection. Report selected route and endpoint without credentials. Do not advise global proxy changes, direct Internet fallback or disabled TLS verification. For a 443-only proxy, check the existing single-443 deployment and configured hostname; do not change Server mode automatically. Use planned Agent `show proxy`, `set proxy <URL>`, `unset proxy`; no re-enrollment for a proxy change. See roadmap and Deployment Modes. Not yet supported.
+`curl: (56) ... 407` from the installation command means that the proxy asks for a user name and password: run `sudo -v` (not on Windows), add `-U <user name>` after the proxy address and run it again. Use `show status` and `system diagnostics` afterwards. Distinguish initial downloader/proxy connection or 407 authentication failure, CONNECT destination/port denial, TLS trust failure, expired installation grant, repository DENY/unavailability, and FRP TCP/WSS rejection. Report selected route and endpoint without credentials. Do not advise global proxy changes, direct Internet fallback or disabled TLS verification. For a 443-only proxy, check the existing single-443 deployment and configured hostname; do not change Server mode automatically. Use `show proxy`, `set proxy <URL>` and `unset proxy` on the Agent; a proxy change needs no re-enrollment.
 
 ## Planned Rust Native Universal MCP diagnostics
 

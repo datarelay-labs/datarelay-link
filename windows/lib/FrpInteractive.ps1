@@ -10,7 +10,7 @@ function Get-FrpInteractivePaths {
         'set remote-service <NAME> service <SERVICE>',
         'set remote-service <NAME> destination <DEST>',
         'set remote-service <NAME> enabled', 'set remote-service <NAME> disabled',
-        'unset remote-service <NAME>', 'test configuration <FILE>',
+        'unset remote-service <NAME>', 'show proxy', 'set proxy <URL>', 'unset proxy', 'test configuration <FILE>',
         'system info', 'system version', 'system pause', 'system resume', 'system restart',
         'system synchronize', 'system autostart', 'system autostart enable', 'system autostart disable',
         'system update product', 'system update engine', 'system diagnostics', 'system support-bundle',

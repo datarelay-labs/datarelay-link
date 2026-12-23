@@ -200,6 +200,7 @@ switch -Regex ($cmdLower) {
             'status' { Assert-FrpNoTrailingAfterSubcommand; $Command = 'status' }
             'agent' { Assert-FrpNoTrailingAfterSubcommand; $Command = 'show-agent' }
             'remote-services' { Assert-FrpNoTrailingAfterSubcommand; $Command = 'v24-list' }
+            'proxy' { Assert-FrpNoTrailingAfterSubcommand; $Command = 'proxy-show' }
             'remote-service' {
                 if (-not $Id) { $Command = 'help-remote-service' }
                 elseif ($Id -eq '?') { Assert-FrpNoTrailingAfterId; $Command = 'help-remote-service' }
@@ -212,6 +213,7 @@ switch -Regex ($cmdLower) {
                 Write-Host 'Use: drlink show agent'
                 Write-Host 'Use: drlink show remote-services'
                 Write-Host 'Use: drlink show remote-service <NAME>'
+                Write-Host 'Use: drlink show proxy'
                 exit 2
             }
         }
@@ -219,10 +221,16 @@ switch -Regex ($cmdLower) {
     }
     '^set$' {
         if ($subLower -in @('', '?')) { Assert-FrpNoTrailingAfterSubcommand; $Command = 'help-set'; $normalized = $true; break }
+        if ($subLower -eq 'proxy') {
+            Assert-FrpNoTrailingAfterId
+            if (-not $Id -or $Id -eq '?') { Write-Host 'Usage: set proxy <http://host:port>'; exit $(if ($Id) { 0 } else { 2 }) }
+            $Command = 'proxy-set'; $normalized = $true; break
+        }
         if ($subLower -ne 'remote-service') {
             Exit-FrpServerOwnedAccessPolicy -Resource $subLower
             Write-Host ("ERROR: unknown set resource: {0}" -f $SubCommand)
             Write-Host 'Use: set remote-service <NAME> ...'
+            Write-Host 'Use: set proxy <http://host:port>'
             exit 2
         }
         if (-not $Id) { $Command = 'help-remote-service'; $normalized = $true; break }
@@ -233,10 +241,12 @@ switch -Regex ($cmdLower) {
     }
     '^unset$' {
         if ($subLower -in @('', '?')) { Assert-FrpNoTrailingAfterSubcommand; $Command = 'help-unset'; $normalized = $true; break }
+        if ($subLower -eq 'proxy') { Assert-FrpNoTrailingAfterSubcommand; $Command = 'proxy-unset'; $normalized = $true; break }
         if ($subLower -ne 'remote-service') {
             Exit-FrpServerOwnedAccessPolicy -Resource $subLower
             Write-Host ("ERROR: unknown unset resource: {0}" -f $SubCommand)
             Write-Host 'Use: unset remote-service <NAME>'
+            Write-Host 'Use: unset proxy'
             exit 2
         }
         if (-not $Id) { $Command = 'help-remote-service'; $normalized = $true; break }
@@ -375,7 +385,7 @@ function Import-FrpWindowsModules {
     }
     foreach ($mod in @(
             'FrpPaths.ps1', 'FrpLock.ps1', 'FrpCrypto.ps1', 'FrpTls.ps1', 'FrpState.ps1', 'FrpDraft.ps1',
-            'FrpConfig.ps1', 'FrpProcess.ps1', 'FrpShim.ps1', 'FrpAutostart.ps1', 'FrpWeb.ps1', 'FrpBootstrap.ps1', 'FrpV24.ps1', 'FrpAiExecutor.ps1', 'FrpInteractive.ps1'
+            'FrpConfig.ps1', 'FrpProcess.ps1', 'FrpShim.ps1', 'FrpAutostart.ps1', 'FrpCustomerProxy.ps1', 'FrpWeb.ps1', 'FrpBootstrap.ps1', 'FrpV24.ps1', 'FrpAiExecutor.ps1', 'FrpInteractive.ps1'
         )) {
         . (Join-Path $libDir $mod)
     }
@@ -397,6 +407,7 @@ show
   show agent
   show remote-services
   show remote-service <NAME>
+  show proxy
 
 set
   set remote-service <NAME> destination <DEST|this-host> service <SERVICE> enabled|disabled
@@ -406,9 +417,13 @@ set
     Optional fields: destination, application http|https, hostname auto|NAME|FQDN,
     public-scheme http|https, tls server|passthrough
     origin-host HOST[:PORT]|none, origin-tls-name DNS|none, origin-trust REF|none
+  set proxy <http://host:port>
+    The customer HTTP CONNECT proxy between this Agent and its Server. A user name and
+    password are asked for, never typed in the command.
 
 unset
   unset remote-service <NAME>
+  unset proxy
 
 test
   test configuration <file|->
@@ -443,9 +458,9 @@ Type "<command> ?" for contextual discovery.
 function Show-FrpClientContextHelp {
     param([string]$Area)
     switch ($Area) {
-        'show' { Write-Host 'Available: status, agent, remote-services, remote-service <NAME>' }
-        'set' { Write-Host 'Available: remote-service <NAME> destination <DEST|this-host> service <SERVICE> enabled|disabled' }
-        'unset' { Write-Host 'Available: remote-service <NAME>  (interactive y/N)' }
+        'show' { Write-Host 'Available: status, agent, remote-services, remote-service <NAME>, proxy' }
+        'set' { Write-Host 'Available: remote-service <NAME> destination <DEST|this-host> service <SERVICE> enabled|disabled; proxy <http://host:port>' }
+        'unset' { Write-Host 'Available: remote-service <NAME>  (interactive y/N), proxy' }
         'test' { Write-Host 'Available: configuration <file|->' }
         'system' { Write-Host 'Available: info, pause, resume, restart, autostart, synchronize, update, diagnostics, support-bundle, version, export, diff, apply, uninstall' }
         'remote-service' {
@@ -1530,6 +1545,9 @@ switch ($Command) {
     'menu' { Invoke-FrpInteractiveMenu -Entry $PSCommandPath; exit 0 }
     'exit' { exit 0 }
     'show-agent' { exit (Show-FrpV24Agent) }
+    'proxy-show' { exit (Invoke-FrpCustomerProxyCommand -Action show) }
+    'proxy-set' { exit (Invoke-FrpCustomerProxyCommand -Action set -Url $Id) }
+    'proxy-unset' { exit (Invoke-FrpCustomerProxyCommand -Action unset) }
     'v24-list' { exit (Show-FrpV24RemoteServices) }
     'v24-show' { exit (Show-FrpV24RemoteService -Name $Id) }
     'v24-set' {

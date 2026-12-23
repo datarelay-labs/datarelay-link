@@ -200,9 +200,11 @@ The root and `show status` must identify the role as `Agent Host`.
 Diagnostics, support-bundle human output, menus, help, and errors use the same
 `Agent Host` label. `show agent` is a required read-only Agent Host command.
 
-### Planned minimal proxy UX (2026-12-11)
+### Customer proxy
 
-Existing Enrollment guided menu: optional customer Proxy (default No), URL if Yes; generated command adds downloader proxy option only for selected Agent. Existing deployment mode is read, not changed. Agent Host only: `set proxy <URL>`, `show proxy`, `unset proxy`; use existing verbs, completion, guided authentication, status/diagnostics and lifecycle paths. Mask credentials. No new Server-wide Proxy menu, Internet Access policy wizard, download management menu, or additional proxy product. Preserve default Zero-Touch form. This is a pending roadmap contract; update actual command catalog/help/menu/test oracles only with implementing source.
+Server: one optional question in the existing enrollment wizard. Agent Host only: `set proxy <URL>`,
+`show proxy`, `unset proxy`, in the existing help, completion and lifecycle paths. A login is asked for
+on the Agent Host and never shown. There is no Server-wide proxy menu.
 
 ## 7. Canonical terminology
 

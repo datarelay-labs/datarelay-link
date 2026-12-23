@@ -120,14 +120,17 @@ def run_session(answers_after_confirm, label):
         os.kill(pid, 9)
         raise SystemExit("%s: no initial prompt: %r" % (label, buf[-400:]))
 
-    # Guided Zero-Touch: Linux -> name -> blank note -> blank customer proxy
-    # (Direct) -> SSH only -> default port
+    # Guided Zero-Touch: Linux -> name -> blank note -> refused, then blank customer
+    # proxy (Direct) -> SSH only -> default port
     send(b"set enrollment zero-touch\n")
     steps = [
         (b"Platform", b"1\n"),
         (b"Managed Host name:", b"pty-confirm\n"),
         (b"Description", b"\n"),
-        (b"Customer proxy URL", b"\n"),
+        # A refused address is asked again at once, not after every other question.
+        (b"Customer proxy URL", b"http://user:word@proxy.example:3128\n"),
+        (b"must not contain credentials", b"proxy.example\n"),
+        (b"Only a plain http://", b"\n"),
         (b"SSH only", b"1\n"),
         (b"SSH port", b"\n"),
     ]

@@ -2123,6 +2123,28 @@ else:
 PY
 }
 
+frpctl_zt_validate_proxy() {
+  # Prints the normalized proxy address (blank: Direct); stderr + rc=1 on failure.
+  # Without the helper beside this file, frp-create-client still refuses a bad one.
+  local value="$1" helper
+  if ! helper="$(frpctl_lib_candidate frp_zero_touch.py)"; then
+    printf '%s' "$value"
+    return 0
+  fi
+  python3 -B - "$helper" "$value" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]).resolve().parent))
+import frp_zero_touch
+try:
+    print(frp_zero_touch.entry_proxy(sys.argv[2]))
+except ValueError as exc:
+    message = str(exc).rstrip(".")
+    print("ERROR: %s. Leave it blank for a direct connection." % message, file=sys.stderr)
+    raise SystemExit(1)
+PY
+}
+
 # Preserve nested cancellation until the outer Zero-Touch workflow.
 frpctl_zt_nested_abort() {
   local rc="${1:-1}"
@@ -2158,9 +2180,12 @@ frpctl_zt_prompt_client_identification() {
   note="$(frpctl_read_step "Description [optional]: " "")" || { frpctl_zt_nested_abort $?; return $?; }
   note="${note#"${note%%[![:space:]]*}"}"
   note="${note%"${note##*[![:space:]]}"}"
-  proxy="$(frpctl_read_step "Customer proxy URL [optional, http://host:port]: " "")" || { frpctl_zt_nested_abort $?; return $?; }
-  proxy="${proxy#"${proxy%%[![:space:]]*}"}"
-  proxy="${proxy%"${proxy##*[![:space:]]}"}"
+  while true; do
+    proxy="$(frpctl_read_step "Customer proxy URL [optional, http://host:port]: " "")" || { frpctl_zt_nested_abort $?; return $?; }
+    if proxy="$(frpctl_zt_validate_proxy "$proxy")"; then
+      break
+    fi
+  done
   _FRP_ZT_CLIENT_NAME="$name"
   _FRP_ZT_NOTE="$note"
   _FRP_ZT_PROXY="$proxy"

@@ -6,7 +6,7 @@ $libDir = Join-Path (Split-Path -Parent $toolDir) 'lib'
 foreach ($mod in @(
     'FrpPaths.ps1', 'FrpLock.ps1', 'FrpCrypto.ps1', 'FrpTls.ps1',
     'FrpState.ps1', 'FrpDraft.ps1', 'FrpConfig.ps1', 'FrpProcess.ps1',
-    'FrpShim.ps1', 'FrpAutostart.ps1', 'FrpWeb.ps1', 'FrpBootstrap.ps1', 'FrpV24.ps1', 'FrpAiExecutor.ps1'
+    'FrpShim.ps1', 'FrpAutostart.ps1', 'FrpCustomerProxy.ps1', 'FrpWeb.ps1', 'FrpBootstrap.ps1', 'FrpV24.ps1', 'FrpAiExecutor.ps1'
 )) {
     $path = Join-Path $libDir $mod
     if (-not (Test-Path -LiteralPath $path)) { throw "ERROR: missing module $path" }

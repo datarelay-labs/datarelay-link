@@ -194,9 +194,9 @@ Remote Access permits the request
 
 A policy result of ALLOW does not imply that the target service is reachable.
 
-### Planned customer proxy transport (IE/AP)
+### Agent behind a customer proxy
 
-The optional per-Agent proxy affects only outbound DRLink management/control and installer/update connections, not the Agent-to-target LAN/localhost connection or operator-to-published endpoint. Existing Remote Service creation, policy, port allocation and SSH/HTTP/HTTPS connection commands are unchanged. Test direct and proxy Agents concurrently on the same Server, and preserve endpoint reservations across proxy changes/restart/update. Pending FRP TCP/WSS proxy qualification.
+The optional per-Agent proxy affects only outbound DRLink management/control and installer/update connections, not the Agent-to-target LAN/localhost connection or operator-to-published endpoint. Existing Remote Service creation, policy, port allocation and SSH/HTTP/HTTPS connection commands are unchanged. Public endpoints stay the same when the proxy of an Agent changes.
 
 ## 12. Troubleshooting
 

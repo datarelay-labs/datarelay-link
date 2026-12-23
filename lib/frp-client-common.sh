@@ -501,8 +501,9 @@ frp_allocator_curl() {
     # Zero-Touch supplies this explicit first hop before the protected Agent
     # proxy store exists. Override generic bypass lists so installer traffic
     # cannot silently dial the management origin directly.
-    curl --silent --show-error --cacert "$dest" \
-      --proxy "$DRLINK_CUSTOMER_PROXY" --noproxy "" "$@"
+    # From the environment, not --proxy: the address may hold a password.
+    https_proxy="$DRLINK_CUSTOMER_PROXY" curl --silent --show-error --cacert "$dest" \
+      --noproxy "" "$@"
   else
     curl --silent --show-error --cacert "$dest" "$@"
   fi
@@ -6049,11 +6050,11 @@ frp_client_proxy_activate() {
 
 frp_client_persist_customer_proxy() {
   # Record an owner-approved customer proxy carried by Bootstrap/installer.
-  # The URL is credential-free; it applies to this Agent only.
-  local dir="$1" url="${DRLINK_CUSTOMER_PROXY:-}" py
-  [[ -n "$url" ]] || return 0
+  # It applies to this Agent only. A login that Bootstrap asked for comes with it.
+  local dir="$1" py
+  [[ -n "${DRLINK_CUSTOMER_PROXY:-}" ]] || return 0
   py="$(frp_client_proxy_helper)" || return 1
-  python3 "$py" candidate --dir "$dir" "$url" >/dev/null || return 1
+  python3 "$py" candidate --dir "$dir" --from-bootstrap >/dev/null || return 1
   python3 "$py" activate --dir "$dir" || return 1
   python3 "$py" finish --dir "$dir" || true
   echo "Customer proxy recorded for this Agent only."

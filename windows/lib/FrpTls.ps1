@@ -88,7 +88,8 @@ function Get-FrpCaCertificate {
             return $true
         }
 
-        if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
+        # curl.exe would need a proxy password in its arguments.
+        if ($null -eq (Read-FrpCustomerProxy) -and (Get-Command curl.exe -ErrorAction SilentlyContinue)) {
             $tmp = [System.IO.Path]::GetTempFileName()
             try {
                 $p = Start-Process -FilePath 'curl.exe' -ArgumentList @(
@@ -105,6 +106,7 @@ function Get-FrpCaCertificate {
         } else {
             # .NET WebClient / HttpWebRequest with temporary callback
             $req = [System.Net.HttpWebRequest]::Create($caUrl)
+            Set-FrpRequestCustomerProxy -Request $req
             $req.Method = 'GET'
             $req.Timeout = 30000
             $req.ReadWriteTimeout = 30000
@@ -585,7 +587,7 @@ function Invoke-FrpHttpsJson {
     # default. Opt into curl only with FRP_WINDOWS_FORCE_CURL=1.
     $forceDotNetHttp = ($env:FRP_WINDOWS_FORCE_DOTNET_HTTP -eq '1')
     $forceCurl = ($env:FRP_WINDOWS_FORCE_CURL -eq '1')
-    $useCurl = (-not $forceDotNetHttp) -and $forceCurl -and (Get-Command curl.exe -ErrorAction SilentlyContinue)
+    $useCurl = (-not $forceDotNetHttp) -and $forceCurl -and $null -eq (Read-FrpCustomerProxy) -and (Get-Command curl.exe -ErrorAction SilentlyContinue)
     if ($useCurl) {
         $tmpBody = $null
         $tmpResp = [System.IO.Path]::GetTempFileName()
@@ -629,6 +631,7 @@ function Invoke-FrpHttpsJson {
     try {
         [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $pin.Callback
         $req = [System.Net.HttpWebRequest]::Create($Url)
+        Set-FrpRequestCustomerProxy -Request $req
         $req.Method = $Method.ToUpperInvariant()
         $req.ContentType = 'application/json'
         $req.Timeout = $TimeoutSec * 1000
@@ -698,6 +701,7 @@ function Invoke-FrpHttpsDownload {
     try {
         [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $pin.Callback
         $req = [System.Net.HttpWebRequest]::Create($Url)
+        Set-FrpRequestCustomerProxy -Request $req
         $req.Method = 'GET'
         $req.Timeout = $TimeoutSec * 1000
         $req.ReadWriteTimeout = $TimeoutSec * 1000
