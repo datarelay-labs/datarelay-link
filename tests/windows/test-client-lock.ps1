@@ -11,6 +11,7 @@ try {
 } catch { }
 
 $procs = @()
+$env:FRP_CLIENT_LOCK_WAIT_SECONDS = '1'
 try {
     $id = New-FrpEcdsaIdentity
     Save-FrpIdentityKey -PrivatePem $id.PrivatePem | Out-Null
@@ -88,6 +89,18 @@ if (`$ok) { Start-Sleep -Seconds 300 }
     $holder.Kill()
     $holder.WaitForExit()
     foreach ($p in $procs) { if (-not $p.HasExited) { $p.Kill() } ; $p.WaitForExit() }
+
+    # A round of the background worker is short; a command waits for its end instead of failing.
+    Set-Content -LiteralPath $childFile -Value ($childCode -replace 'Seconds 300', 'Seconds 5')
+    $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$childFile`""
+    $round = [System.Diagnostics.Process]::Start($psi)
+    $procs += $round
+    Assert-FrpEqual 'LOCK=True' $round.StandardOutput.ReadLine() 'another process holds the lock for a moment'
+    $env:FRP_CLIENT_LOCK_WAIT_SECONDS = '60'
+    Assert-FrpTrue (Enter-FrpClientLock) 'the command goes on when the other operation has ended'
+    Exit-FrpClientLock
+    $env:FRP_CLIENT_LOCK_WAIT_SECONDS = '1'
+    $round.WaitForExit()
     Assert-FrpTrue (Enter-FrpClientLock) 'lock is acquirable after the owner was killed'
     Exit-FrpClientLock
 

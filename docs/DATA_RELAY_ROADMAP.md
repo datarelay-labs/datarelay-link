@@ -816,7 +816,7 @@ These additions should reuse, not replace, the v2.4 identity/Object/policy/datab
 
 **Integrated compatibility fixes (PR #352):** Python and Windows Agent Bundle explicit hostname clear, exact rollback, import/export and offline synchronization, including authenticated Server Catalog projection. Native Windows acceptance remains open. Future HSI publication design remains in its independent PR.
 
-### HSI-5..9 — FQDN-first HTTP/HTTPS publication (owner direction 2026-12-14, PLANNED)
+### HSI-5..9 — FQDN-first HTTP/HTTPS publication (owner direction 2026-12-14; implemented in PR #370, acceptance by the owner outstanding)
 
 Canonical intake: [roadmap #45](https://github.com/datarelay-labs/datarelay-link/issues/45), [HSI scope #302](https://github.com/datarelay-labs/datarelay-link/issues/302#issuecomment-7691669315), [UX-W01..W18](https://github.com/datarelay-labs/datarelay-link/issues/302#issuecomment-7691811041). The existing SNI passthrough is not new work; actual FQDN/SNI qualification remains outstanding. This is an independent design preparation, not a replacement of ACTIVE NRA, a release designation, or implementation evidence.
 
@@ -830,6 +830,16 @@ Canonical intake: [roadmap #45](https://github.com/datarelay-labs/datarelay-link
 Architecture: reuse FRP and project-owned Nginx. Compare FRP vhost vs existing frontend on real source-IP policy, TLS coexistence and measured overhead before binding ingress implementation. No new proxy engine. Keep current native/Go/C data paths; Python is control-plane orchestration only. Prefer Rust if a materially new measured hot path is unavoidable, per Engineering System DESIGN; no speculative rewrite. Pangolin informs self-hosted central ingress, Cloudflare informs independent origin scheme/Host/SNI/trust, ngrok informs minimal CLI, FRP provides native vhost alternative, Caddy informs certificate lifecycle. No competitor PoC or performance claim.
 
 Current evidence: direct native FRP HTTPS callback preserves source; native HTTP vhost alone is not policy-equivalent. Local Nginx/FRP TCP transport with source binding passed existing policy allow/deny for both HTTP and HTTPS, but nonlocal routing/capabilities and actual Direct/single443 control coexistence remain unqualified. Exact CLI/Bundle field mapping is planned in CLI Master and ConfigurationBundle. Python Agent Bundle explicit-null hostname clear and exact rollback to unset hostname are corrected by affected regressions; Windows Bundle hostname import/export, explicit clear, compensation and offline synchronization are implemented and covered by focused regressions, including the authenticated Server Catalog projection. Native Windows and full publication acceptance remain open. Do not enable FQDN defaults until the full ingress boundary is proven.
+
+**Names, DNS and certificates (owner directives 2026-12-23), implemented in PR #370:**
+
+- [x] New web services are published by hostname on Linux, macOS and Windows Agents, on the Server, in the Wizard and in the Bundle; `hostname` never turns one into a Port service.
+- [x] Automatic names `<Managed Host>-<Remote Service>.<publication-domain>`, numbered when in use, checked against this Server's reservations, operator virtual hosts and DNS; stable across renames.
+- [x] One wildcard DNS record; its text and its live state in Server Settings and diagnostics. Address records are never changed.
+- [x] Published names are checked from outside. Only a verified name replaces an older one or lets a move release its Port.
+- [x] A certificate of exactly one name decides alone; a wildcard never stands in for a withdrawn, expired or damaged one.
+- [x] Automatic wildcard certificate by DNS-01 through the Cloudflare API, in the existing issuance, storage, renewal and backup. Other providers implement the same small interface.
+- [x] The web connection of macOS and Windows Agents.
 
 **Superseding design (2026-12-23, owner decision):** the web data path is Nginx → `drlink-relay` (Rust, non-root) → one private FRPS lane per Agent → FRPC. Nginx configuration no longer depends on the services, no request needs the management process, and a new connection is refused whenever the current authorization cannot be verified. The Python web relay, the per-service relay leases, the certificate review/promotion steps and the Port transition journal described in the checkpoints below were removed; those checkpoints are history. Current design: [CONTROL_PLANE_ARCHITECTURE.md](CONTROL_PLANE_ARCHITECTURE.md), "Web publishing by hostname".
 

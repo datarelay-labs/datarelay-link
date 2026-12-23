@@ -93,6 +93,26 @@ class Manager(Base):
         for path in (self.base / "ca").iterdir():
             self.assertEqual(path.stat().st_mode & 0o777, 0o600, path)
 
+    def test_a_change_that_is_stored_during_an_update_is_not_overlooked(self):
+        self.manager.tick()
+        real = self.manager.agents
+
+        def late(*args):
+            result = real(*args)
+            if not self.conn.execute("SELECT 1 FROM published_services WHERE id='s3'").fetchone():
+                with self.change():
+                    self.publish("s3", "agent1", "three.example.com")
+            return result
+        with self.change():
+            self.conn.execute("UPDATE published_services SET released=1 WHERE id='s2'")
+        with mock.patch.object(self.manager, "agents", side_effect=late):
+            self.manager.tick()
+        self.assertNotIn("s3", self.lane_record(ONE)["ports"])
+        self.manager.tick()
+        self.assertIn("s3", self.lane_record(ONE)["ports"])
+        with mock.patch.object(self.manager, "reconcile", side_effect=AssertionError("nothing has changed")):
+            self.manager.tick()
+
     def test_the_relay_expects_an_agent_before_the_agent_is_told_to_connect(self):
         self.refusal = "relay is away"
         with self.assertRaisesRegex(manager_module.WebManagerError, "stored"):
@@ -188,7 +208,7 @@ class Manager(Base):
         self.manager.reconcile()
         settings = publication.frontend_settings(self.root, self.manager.config())
         text = frontend._web_publishing_servers({**settings, "ipv6": True, "http6": True}, self.root, http_port=80)
-        self.assertIn("server_name *.example.com;", text)
+        self.assertIn(r"server_name ~^[^.]+\.example\.com$;", text)
         self.assertIn("if ($host != $ssl_server_name) { return 421; }", text)
         self.assertIn("ssl_reject_handshake on;", text)
         # The next generation, and the check after a reload, know these servers as their own.
@@ -342,6 +362,64 @@ class Agent(Base):
         self.assertEqual(self.units[-1], "disable")
         self.assertEqual(self.follow(), "NONE")
 
+    def test_it_stops_and_starts_with_the_agent(self):
+        from drlink_agent_lifecycle import set_lifecycle_intent
+        self.follow()
+        agent, asked = str(self.root / "agent"), len(self.requests)
+        set_lifecycle_intent("paused", root=agent)
+        self.assertTrue(self.connection.paused(True))
+        self.assertFalse(self.active)
+        self.assertEqual(self.follow(), "PAUSED", "a heartbeat that was under way does not start it again")
+        self.assertFalse(self.active)
+        set_lifecycle_intent("running", root=agent)
+        self.connection.paused(False)
+        self.assertTrue(self.active, "without asking the Server")
+        self.assertEqual(len(self.requests), asked)
+        self.assertEqual(self.follow(), "CURRENT")
+
+    def test_macos_runs_it_as_a_job_with_its_own_account(self):
+        import plistlib
+        calls, loaded = [], [False]
+
+        def run(*command, check=True):
+            calls.append(command)
+            if command[:2] == ("launchctl", "print"):
+                return loaded[0]
+            if command[1] in ("bootstrap", "bootout"):
+                loaded[0] = command[1] == "bootstrap"
+            return True
+        root = self.root / "mac"
+        with mock.patch.dict(os.environ, {"FRP_MACOS_STATE_ROOT": ""}):
+            service = agent_module.Launchd(root, run=run)
+        (root / "Library/LaunchDaemons").mkdir(parents=True)
+        state = root / "Library/Application Support/drlink"
+        (state / "bin").mkdir(parents=True)
+        (state / "bin/frpc").write_text("one")
+        own = root / "Library/Application Support/drlink-web"
+        service.gid = os.getgid
+        connection = agent_module.Connection(root, service=service, request=self.management, admin=self.admin)
+        current = publication.agent_connection(self.root, "agent1")["digest"]
+        self.assertEqual(connection.bring_up_to_date(current), "UPDATED")
+        job = plistlib.loads(service.plist.read_bytes())
+        self.assertEqual(job["ProgramArguments"], [str(own / "frpc"), "-c", str(own / "frpc.toml")],
+                         "nothing that it needs is in the directory of the Agent, which is closed to its account")
+        self.assertEqual((job["UserName"], job["KeepAlive"], job["RunAtLoad"]), ("_drlinkweb", True, True))
+        text = (own / "frpc.toml").read_text()
+        self.assertIn('trustedCaFile = "%s/ca.pem"' % own, text)
+        self.assertIn("log.maxDays = 3", text)
+        self.assertEqual(connection.bring_up_to_date(current), "CURRENT")
+        (state / "bin/new").write_text("two")
+        (state / "bin/new").replace(state / "bin/frpc")
+        self.assertEqual(connection.bring_up_to_date(current), "UPDATED", "an updated frpc is used here too")
+        self.assertEqual((own / "frpc").read_text(), "two")
+        self.assertEqual(connection.bring_up_to_date(current), "CURRENT")
+        connection.paused(True)
+        self.assertFalse(loaded[0] or service.plist.exists())
+        connection.paused(False)
+        self.assertTrue(loaded[0] and service.plist.exists())
+        self.assertEqual(connection.bring_up_to_date(None), "REMOVED")
+        self.assertFalse(loaded[0] or service.plist.exists() or connection.dir.exists())
+
     def test_an_interrupted_update_is_done_again(self):
         self.follow()
         with self.change():
@@ -377,12 +455,18 @@ class Agent(Base):
                 mock.patch.object(agent_module.time, "sleep", side_effect=naps.append), \
                 mock.patch.object(self.connection, "running", side_effect=lambda: answers.pop(0)):
             ask = self.connection.request
-            for publishing, runs, found, slept in ((True, [{}, {"agent1-x": False}, {"agent1-x": True}], True, 2),
-                                                   (False, [{}], False, 0)):
+            name = ask({})["connection"]["services"][0]["name"]
+            for publishing, runs, found, slept in ((True, [{}, {name: False}, {name: True}], True, 2), (False, [{}], False, 0)):
                 answers[:], naps[:] = runs, []
                 self.connection.request = lambda body: {**ask(body), "publishing": publishing}
-                self.assertEqual(agent_module.publish_now("-x"), found)
+                self.assertEqual(agent_module.publish_now(name[-3:]), found)
                 self.assertEqual((len(naps), answers), (slept, []))
+            # The Server still prepares another name of the same service: the old one being up is not the end.
+            answers[:], naps[:] = [{name: True}] * 2, []
+            self.connection.request = lambda body: {**ask(body), "publishing": True,
+                                                    "preparing": ["agent1-other"] + ([] if naps else ["n2-" + name])}
+            self.assertTrue(agent_module.publish_now(name[-3:]))
+            self.assertEqual((len(naps), answers), (1, []))
 
     def test_only_a_p256_key_of_an_agent_with_a_connection_is_signed(self):
         rsa = openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=x", "-keyout", "/dev/null")

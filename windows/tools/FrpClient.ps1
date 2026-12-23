@@ -375,7 +375,7 @@ function Import-FrpWindowsModules {
     }
     foreach ($mod in @(
             'FrpPaths.ps1', 'FrpLock.ps1', 'FrpCrypto.ps1', 'FrpTls.ps1', 'FrpState.ps1', 'FrpDraft.ps1',
-            'FrpConfig.ps1', 'FrpProcess.ps1', 'FrpShim.ps1', 'FrpAutostart.ps1', 'FrpBootstrap.ps1', 'FrpV24.ps1', 'FrpAiExecutor.ps1', 'FrpInteractive.ps1'
+            'FrpConfig.ps1', 'FrpProcess.ps1', 'FrpShim.ps1', 'FrpAutostart.ps1', 'FrpWeb.ps1', 'FrpBootstrap.ps1', 'FrpV24.ps1', 'FrpAiExecutor.ps1', 'FrpInteractive.ps1'
         )) {
         . (Join-Path $libDir $mod)
     }
@@ -401,8 +401,10 @@ show
 set
   set remote-service <NAME> destination <DEST|this-host> service <SERVICE> enabled|disabled
   set remote-service <NAME> service <SERVICE> publication fqdn enabled|disabled
-    Optional FQDN fields: destination, application http|https, hostname auto|FQDN,
-    public-scheme http|https, tls server|passthrough (pending, not exposed)
+    A new web service (Service Object with application http|https) is published by hostname
+    unless publication port is given.
+    Optional fields: destination, application http|https, hostname auto|NAME|FQDN,
+    public-scheme http|https, tls server|passthrough
     origin-host HOST[:PORT]|none, origin-tls-name DNS|none, origin-trust REF|none
 
 unset
@@ -452,8 +454,8 @@ function Show-FrpClientContextHelp {
             Write-Host '  show remote-service <NAME>'
             Write-Host '  set remote-service <NAME> destination <DEST|this-host> service <SERVICE> enabled|disabled'
             Write-Host '  set remote-service <NAME> service <SERVICE> publication fqdn enabled|disabled'
-            Write-Host '  FQDN fields: destination, application http|https, hostname auto|FQDN, public-scheme http|https, tls server|passthrough, origin-host, origin-tls-name, origin-trust'
-            Write-Host '  Pending FQDNs require a live authenticated Server and are not exposed.'
+            Write-Host '  FQDN fields: destination, application http|https, hostname auto|NAME|FQDN, public-scheme http|https, tls server|passthrough, origin-host, origin-tls-name, origin-trust'
+            Write-Host '  A new web service is published by hostname unless publication port is given. The Server must answer.'
             Write-Host '  unset remote-service <NAME>'
         }
         'workflows' {
@@ -939,6 +941,8 @@ function Invoke-FrpClientUpdate {
             Stop-FrpClient | Out-Null
             if ((Get-FrpClientStatus).Running) { throw 'ERROR: existing FRP process did not stop' }
         }
+        # Windows cannot replace a program that runs. The lifecycle worker starts it again.
+        Stop-FrpWebProcess
         $replacementStarted = $true
         Copy-Item -LiteralPath $candidate -Destination (Get-FrpFrpcPath) -Force -ErrorAction Stop
         if ((Get-FrpSha256HexOfFile -Path (Get-FrpFrpcPath)) -cne $candidateDigest) { throw 'ERROR: installed engine digest mismatch' }
@@ -963,6 +967,10 @@ function Invoke-FrpClientUpdate {
             }
         }
         Remove-Item -LiteralPath $journalPath -Force -ErrorAction Stop
+        if ($before.RuntimeIntent -ne 'paused') {
+            try { Set-FrpWebConnectionPaused $false }
+            catch { Write-Host ('WARNING: the connection for published hostnames has not started yet; the Agent tries again: {0}' -f $_.Exception.Message) }
+        }
         Write-Host 'FRP engine update complete (identity and port reservations preserved).'
         return 0
     } catch {
@@ -976,6 +984,7 @@ function Invoke-FrpClientUpdate {
             if ($replacementStarted) {
                 if ((Get-FrpClientStatus).Running) { Stop-FrpClient | Out-Null }
                 if ((Get-FrpClientStatus).Running) { throw 'ERROR: replacement still running' }
+                Stop-FrpWebProcess
                 foreach ($name in @('frpc.exe','version')) {
                     $dest = $snapshotMap[$name]
                     if ($hashes[$name]) {
@@ -1096,6 +1105,7 @@ function Invoke-FrpClientUninstallLocked {
     try {
         Uninstall-FrpAutostartTask | Out-Null
         Uninstall-FrpLifecycleTask | Out-Null
+        $null = Invoke-FrpWithWebLock { Remove-FrpWebConnection }
     } catch {
         Write-Host ("ERROR: failed to remove product scheduled task: {0}" -f $_.Exception.Message)
         Write-Host 'ERROR: leaving product files in place so task state can be recovered. Uninstall did not complete.'
@@ -1529,6 +1539,11 @@ switch ($Command) {
                 if ($observedWeb -and $script:V24Publication -eq 'port') {
                     throw 'ERROR: pending FQDN to port migration requires separate review'
                 }
+                if (-not $observedWeb -and -not $script:V24Publication -and $script:V24Service -and $null -ne $script:V24Enabled -and
+                    (Test-FrpV24NewWebFqdnFirst -Name $Id -Service $script:V24Service -Fields $script:V24WebFields)) {
+                    $script:V24Publication = 'fqdn'
+                    Write-Host 'Publication: FQDN (default for a new Web service; use publication port for legacy Port)'
+                }
                 if ($script:V24Publication -eq 'fqdn' -or $observedWeb) {
                     $fields = @{} + $script:V24WebFields
                     if ($script:V24Destination) { $fields['destination'] = $script:V24Destination }
@@ -1538,12 +1553,16 @@ switch ($Command) {
                     if ($observedWeb) {
                         $reviewed=@{epoch=$observedWeb.server_epoch;version=(Get-FrpV24PendingWebVersion -Record $observedWeb)}
                     }
-                    return (Invoke-FrpV24PendingWebChange -Name $Id -Fields $fields -Reviewed $reviewed)
-                }
-                if ($script:V24WebFields.Count -gt 0) {
-                    throw 'ERROR: web publication fields require publication fqdn or an observed pending FQDN'
+                    return (Invoke-FrpV24PendingWebChange -Name $Id -Fields $fields -Reviewed $reviewed -Connect)
                 }
                 $args = @{ Name = $Id }
+                $webFields = @($script:V24WebFields.Keys)
+                if ($webFields.Count -eq 1 -and $webFields[0] -eq 'hostname' -and $script:V24WebFields['hostname'] -ine 'auto') {
+                    # A Port service may have a DNS name of its own; none removes it.
+                    $args['PublicHostname'] = $(if ($script:V24WebFields['hostname'] -in @('none','off','clear')) { '' } else { $script:V24WebFields['hostname'] })
+                } elseif ($webFields.Count -gt 0) {
+                    throw 'ERROR: web publication fields require publication fqdn or an observed pending FQDN'
+                }
                 if ($script:V24Destination) { $args['Destination'] = $script:V24Destination }
                 if ($script:V24Service) { $args['Service'] = $script:V24Service }
                 if ($null -ne $script:V24Enabled) { $args['Enabled'] = $script:V24Enabled }
@@ -1615,6 +1634,8 @@ switch ($Command) {
                 exit 1
             }
             Start-FrpClient -Force:$Force | Out-Null
+            try { Set-FrpWebConnectionPaused $false }
+            catch { Write-Host ('WARNING: the connection for published hostnames has not started yet; the Agent tries again: {0}' -f $_.Exception.Message) }
             Write-Host 'Agent Host resumed.'
             Write-Host 'Runtime    : active'
             Write-Host 'Autostart  : enabled'
@@ -1632,6 +1653,7 @@ switch ($Command) {
             $lifecycleOn = Test-FrpAutostartTaskExists -TaskName (Get-FrpLifecycleTaskName)
             if (-not $st.Running -and -not $autoOn -and -not $lifecycleOn) {
                 Set-FrpClientRuntimeIntent -Intent paused
+                Set-FrpWebConnectionPaused $true
                 Write-Host 'Agent Host is already paused.'
                 Write-Host 'Runtime is stopped and autostart is disabled.'
                 exit 0
@@ -1641,11 +1663,12 @@ switch ($Command) {
             try {
                 Uninstall-FrpAutostartTask | Out-Null
                 Uninstall-FrpLifecycleTask | Out-Null
+                Set-FrpClientRuntimeIntent -Intent paused
+                Set-FrpWebConnectionPaused $true
             } catch {
                 Write-Host $_.Exception.Message
                 exit 1
             }
-            Set-FrpClientRuntimeIntent -Intent paused
             Write-Host 'Agent Host paused.'
             Write-Host 'Runtime    : stopped'
             Write-Host 'Autostart  : disabled'

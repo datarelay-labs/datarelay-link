@@ -95,6 +95,10 @@ project usr/local/lib/drlink/drlink_web_authority.py 0644 lib/drlink_web_authori
 project usr/local/lib/drlink/drlink_web_manager.py 0644 lib/drlink_web_manager.py python
 project usr/local/lib/drlink/drlink_web_agent.py 0644 lib/drlink_web_agent.py python
 project usr/local/lib/drlink/drlink_web_files.py 0644 lib/drlink_web_files.py python
+project usr/local/lib/drlink/drlink_dns.py 0644 lib/drlink_dns.py python
+project usr/local/lib/drlink/drlink_dns01.py 0644 lib/drlink_dns01.py python
+project usr/local/lib/drlink/drlink_web_check.py 0644 lib/drlink_web_check.py python
+project usr/local/lib/drlink/drlink_web_names.py 0644 lib/drlink_web_names.py python
 project usr/local/lib/drlink/drlink-relay-launch 0755 server/drlink-relay-launch none
 project usr/local/lib/drlink/drlink-frontend.cil 0644 server/drlink-frontend.cil none
 project usr/local/lib/drlink/drlink_mcp_tls_renew.py 0755 lib/drlink_mcp_tls_renew.py python

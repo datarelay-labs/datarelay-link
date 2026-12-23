@@ -67,7 +67,7 @@ class HsiServiceHostnames(unittest.TestCase):
                 destination="this-host",service="http",enabled=True,**kwargs)
         a=reserve(OWNER_A,"portal")
         b=reserve(OWNER_B,"portal")
-        self.assertEqual(a["public_hostname"],"portal.web.example.com")
+        self.assertEqual(a["public_hostname"],"one-portal.web.example.com")
         self.assertNotEqual(a["public_hostname"],b["public_hostname"])
         self.assertTrue(b["public_hostname"].endswith(".web.example.com"))
         self.assertEqual(a["application"],"http")
@@ -760,14 +760,14 @@ class HsiServiceHostnames(unittest.TestCase):
                 set_wizard_io(None)
             return "".join(out)
         before=self.plane.current_revision()
-        text=run(["","https","","none","2","4","3"])
-        self.assertIn("Publication : FQDN (PENDING_INGRESS",text)
+        text=run(["","https","","1","3"])
+        self.assertIn("Publication : FQDN",text)
         self.assertEqual(self.plane.current_revision(),before)
-        text=run(["","https","","none","2","4","1"])
+        text=run(["","https","","1","1"])
         self.assertIn("TLS Mode    : server",text)
         row=v24.pending_web_managed_record(self.plane,OWNER_A,"portal")
         self.assertEqual(row["destination"],"this-host")
-        self.assertEqual(row["public_hostname"],"portal.web.example.com")
+        self.assertEqual(row["public_hostname"],"one-portal.web.example.com")
         text=run(["2","1","n","1"])
         self.assertEqual(text.count("Change field"),1)
         self.assertFalse(v24.pending_web_managed_record(self.plane,OWNER_A,"portal")["desired_enabled"])
@@ -811,7 +811,7 @@ class HsiServiceHostnames(unittest.TestCase):
         self.assertIn("Origin application (explicit Web intent)",text)
         self.assertEqual(self.plane.current_revision(),before)
         text=run(["","custom-web","","none","4","https","3"])
-        self.assertIn("PENDING_INGRESS",text)
+        self.assertIn("Publication : FQDN",text)
         self.assertEqual(self.plane.current_revision(),before)
         text=run(["","custom-web","","none","4","https","1"])
         row=v24.pending_web_managed_record(self.plane,OWNER_A,"custom")
@@ -868,7 +868,7 @@ class HsiServiceHostnames(unittest.TestCase):
             self.assertEqual(cli.handle_set(self.plane,["managed-host",OWNER_A,
                 "remote-service","portal","service","https","enabled"]),0)
         record=v24.pending_web_managed_record(self.plane,OWNER_A,"portal")
-        self.assertEqual(record["public_hostname"],"portal.web.example.com")
+        self.assertEqual(record["public_hostname"],"one-portal.web.example.com")
         self.assertIn("default for a new Web service",out.getvalue())
         self.assertIsNone(self.plane.conn.execute(
             "SELECT 1 FROM managed_remote_service_requests WHERE name='portal'").fetchone())
@@ -899,14 +899,17 @@ class HsiServiceHostnames(unittest.TestCase):
         self.assertFalse(v24.catalog_new_web_fqdn_first(None,"https"))
         self._fqdn_first_environment(domain=False)
         self.assertNotIn("pendingWebFqdnFirst",mgmt.build_catalog_payload(self.plane,machine_id=OWNER_A))
-        # Bare new-service requests only; any explicit field keeps legacy semantics.
+        # A hostname or Web field does not turn a Web service into a Port service.
         eligible=v24.fqdn_first_fields_eligible
         self.assertTrue(eligible({"service":"https","enabled":"yes"}))
         self.assertTrue(eligible({"service":"https","enabled":"yes","destination":"this-host"}))
         self.assertFalse(eligible({"service":"https"}))
         self.assertFalse(eligible({"service":"https","enabled":"yes","publication":"port"}))
-        self.assertFalse(eligible({"service":"https","enabled":"yes","hostname":"a.example.com"}))
-        self.assertFalse(eligible({"service":"https","enabled":"yes","tls":"server"}))
+        self.assertTrue(eligible({"service":"https","enabled":"yes","hostname":"a.example.com"}))
+        self.assertTrue(eligible({"service":"https","enabled":"yes","hostname":"auto"}))
+        self.assertFalse(eligible({"service":"https","enabled":"yes","hostname":"none"}))
+        self.assertTrue(eligible({"service":"https","enabled":"yes","tls":"server"}))
+        self.assertFalse(eligible({"service":"https","enabled":"yes","hostname":"a.example.com","publication":"port"}))
         # Agent: an existing Port definition or a Server-owned name never takes the default.
         self.assertTrue(v24.agent_new_web_fqdn_first(self.plane,"fresh","https",catalog=catalog_domain(self,mgmt)))
         self.plane.conn.execute("INSERT INTO agent_remote_services(name,destination,service_object,enabled,updated_at)"
@@ -916,6 +919,11 @@ class HsiServiceHostnames(unittest.TestCase):
         self.assertFalse(v24.agent_new_web_fqdn_first(self.plane,"Served","https",catalog=owned))
         with mock.patch.object(mgmt,"fetch_server_catalog",side_effect=mgmt.MgmtUnavailableError("offline")):
             self.assertFalse(v24.agent_new_web_fqdn_first(self.plane,"fresh","https"))
+            # Known as a Web service: refused rather than given a Port nobody asked for.
+            self.plane.conn.execute("INSERT INTO agent_object_catalog(kind,name,payload,synced_at) VALUES("
+                "'service-object','https','{\"type\":\"tcp\",\"application\":\"https\"}','now')")
+            with self.assertRaisesRegex(ControlPlaneError,"publication port"):
+                v24.agent_new_web_fqdn_first(self.plane,"fresh","https")
 
     def test_agent_pending_web_wizard_cancel_is_read_only(self):
         from drlink_v24_wizard import ScriptedIO,_reviewed_web_wizard

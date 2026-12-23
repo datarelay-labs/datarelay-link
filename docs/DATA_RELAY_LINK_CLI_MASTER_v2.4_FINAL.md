@@ -1627,50 +1627,130 @@ The Agent Host accepts `this-host` or a registered Network Object / supported Ma
 ### Server, once
 
 ```text
-set server publication-domain web.example.com
-system certificate remote-service import /path/fullchain.pem /path/privkey.pem
+set server publication-domain remote.example.com
 set server web-publishing enabled review
 set server web-publishing enabled
+system certificate remote-service wildcard set cloudflare
 ```
 
-Enabling needs the `single443` deployment, the nginx stream module and systemd 239 or newer. TCP/443 is shared
-with the existing services. TCP/80 is used for plain HTTP names, redirects and HTTP-01 when no other program holds
-it; otherwise names are served by HTTPS only and the command says so. Existing Port services keep their endpoints.
-`set server web-publishing disabled` ends the connections of published names and keeps their settings.
+`set server publication-domain` prints the one DNS record that all names need and what DNS answers now:
 
-DNS and firewalls are not changed. Point `*.web.example.com` (or each name) at the Server.
+```text
+*.remote.example.com.  A  203.0.113.10
+```
+
+The administrator makes that record once. The product never changes an address record. `system diagnostics` checks
+the record, the certificate and every published name again at any time.
+
+Enabling needs the `single443` deployment, the nginx stream module with `ssl_preread` and systemd 239 or newer.
+TCP/443 is shared with the existing services. TCP/80 is used for plain HTTP names, redirects and HTTP-01 when no
+other program holds it; otherwise names are served by HTTPS only and the command says so. Existing Port services keep
+their endpoints. `set server web-publishing disabled` ends the connections of published names and keeps their settings.
 
 ### Publish
 
 ```text
 set service-object web8080 type tcp port 8080 application http
-set remote-service portal destination this-host service web8080 publication fqdn enabled
-set remote-service portal hostname app.example.com
-set managed-host branch remote-service portal service web8080 publication fqdn enabled
+set remote-service portal service web8080 enabled
+set remote-service portal hostname shop
+set remote-service portal hostname app.example.org
+set remote-service portal hostname auto
+set managed-host branch remote-service portal service web8080 enabled
 show managed-host branch remote-services
 ```
 
-`hostname auto` (the default) takes a free name below the publication domain. `public-scheme http|https`,
-`tls server|passthrough`, `origin-host`, `origin-tls-name` and `origin-trust` are optional. An HTTPS target needs
-a CA stored with `system certificate remote-service import-origin-trust <NAME> <CA>`; its certificate is verified
-against exactly that CA and name.
+A **new** Remote Service whose Service Object says `application http` or `https` is published by hostname. This is the
+same on Linux, macOS and Windows Agents, on the Server, in the Wizard and in a ConfigurationBundle.
+`publication port` asks for a Port instead. Services that exist, Service Objects without an application, and other TCP
+services keep their Port. A `hostname` on a new web service never turns it into a Port service. When the Server does
+not answer, a new web service is refused instead of being given a Port that nobody asked for.
 
-Status is `INGRESS_READY` when new visitors are admitted, otherwise `PENDING_INGRESS` with the reason. Rules are the
-ordinary Remote Access Rules.
+`public-scheme http|https`, `tls server|passthrough`, `origin-host`, `origin-tls-name` and `origin-trust` are optional.
+An HTTPS target needs a CA stored with `system certificate remote-service import-origin-trust <NAME> <CA>`; its
+certificate is verified against exactly that CA and name.
+
+### The name
+
+| `hostname` | Result |
+|---|---|
+| left out, or `auto` | `<Managed Host name>-<Remote Service name>.<publication-domain>` |
+| `shop` (one label) | `shop.<publication-domain>` |
+| `app.example.org` | exactly this name |
+
+- Automatic names are lower case; other characters become a hyphen; a label has at most 63 characters. `linux114` and
+  `web` give `linux114-web.remote.example.com`. A name in use gets `-2`, `-3` and so on.
+- In use means: another Remote Service, a name that is being replaced, a name or service of this Server, an operator's
+  own nginx virtual host, or a DNS record of its own that points to another server. A record for `www` elsewhere is
+  never taken over automatically. An operator may still choose such a name and is told what to correct.
+- The Server alone gives names, inside the transaction that stores them. Two requests at the same time get two names.
+- A name that was given stays. Renaming the Managed Host or the Remote Service, or another service that ends, changes
+  no existing URL.
+- The Wizard shows the name before anything is applied, and `Edit` changes it. The service ID, the Rules, the Agent
+  connection and the target do not depend on the name.
+
+### What the status means
+
+| Status | Meaning |
+|---|---|
+| `INGRESS_READY` | a check from outside, by the public name, has reached the service |
+| `UNVERIFIED` | the Server admits visitors and the Agent is connected, but the name was not confirmed from outside |
+| `PENDING_INGRESS` | the Server does not serve the name yet; it shows why |
+| `DISABLED` | the owner has switched the service off |
+
+The line `From outside` tells the result of that check. It follows DNS, connects, compares the certificate and asks for an
+answer:
+
+| From outside | Meaning |
+|---|---|
+| verified from DNS to the service | visitors can use it; only now the address is shown as `Endpoint` |
+| DNS is not set / DNS points elsewhere / DNS does not answer | the DNS record is missing, wrong or cannot be read |
+| not reachable | the public port does not lead to this Server |
+| TLS fails | the certificate that visitors get is not the one for this name |
+| not confirmed | the Rules do not allow this Server itself; one visit from an allowed address confirms the name |
+| the service does not answer | the way is right; the target is not |
+
+A name whose DNS is wrong affects no other name, Agent or Port.
+
+### Change the name
+
+`set remote-service <NAME> hostname <NAME|FQDN|auto>` keeps the old hostname in service, with all its connections, until
+the new one is verified from outside. Then the old one is withdrawn. Setting the old name again takes the change back.
+Until then the old name stays reserved. Nothing else is restarted.
 
 ### Move a Port service to a hostname
 
 ```text
-set managed-host <HOST> remote-service <NAME> move start hostname auto
+set managed-host <HOST> remote-service <NAME> move start [hostname <NAME|FQDN|auto>]
 show managed-host <HOST> remote-services moves
 set managed-host <HOST> remote-service <NAME> move finish
 set managed-host <HOST> remote-service <NAME> move cancel
 ```
 
-After `start` both the Port and the hostname work. `finish` releases the Port once the Agent has removed it; the
-hostname keeps its connections. `cancel` withdraws the hostname and leaves the Port as it was.
+After `start` both the Port and the hostname work. `finish` is refused until the hostname is verified from outside; it
+then releases the Port once the Agent has removed it, and the hostname keeps its connections. `cancel` withdraws the
+hostname and leaves the Port as it was, also after a `finish` that the Agent has not received yet.
 
 ### Certificates
+
+One wildcard certificate for all names, obtained and renewed automatically:
+
+```text
+system certificate remote-service wildcard set cloudflare [staging]
+system certificate remote-service wildcard status
+system certificate remote-service wildcard check
+system certificate remote-service wildcard renew
+system certificate remote-service wildcard remove
+```
+
+`set` asks for a Cloudflare API token without echo, or reads one line from standard input. The token is never an
+argument. It needs **Zone > Zone > Read** and **Zone > DNS > Edit**, for this one zone. The token is tried with one
+temporary record before it is stored. The Server proves the domain with a TXT record at `_acme-challenge`, which it
+removes again; it touches no other record. `staging` uses the test authority, whose certificates browsers do not trust.
+The certificate is renewed 30 days before it ends. A failure keeps the present certificate, is shown by `status` with
+its cause, and is tried again after 5 minutes, 15 minutes, 1 hour, 4 hours and then daily, or when the provider's limit
+ends. `remove` forgets the token; the certificate stays in use until it ends.
+
+Certificates for single names, and other certificate authorities:
 
 ```text
 system certificate remote-service status
@@ -1681,9 +1761,13 @@ system certificate remote-service rollback <SCOPE> <REVISION>
 system certificate remote-service revoke <SCOPE> <REVISION>
 ```
 
-An exact name is preferred over a wildcard. Import, renewal and rollback take effect at once and keep existing
-connections. The previous certificate of a scope stays available for `rollback`. `revoke` stops using a certificate
-here and removes its key; it does not revoke it at the CA.
+- A certificate for exactly one name comes before a wildcard. When it is expired, withdrawn or damaged, the name is
+  refused; a wildcard does not stand in for it.
+- A wildcard covers one label: `*.remote.example.com` covers `a.remote.example.com`, not `a.b.remote.example.com`.
+- A name that nobody published, a name of another Agent, and a Host that differs from the TLS name are refused.
+- Import, renewal and rollback take effect at once and keep existing connections. `revoke` stops using a certificate
+  here and removes its key; it does not revoke it at the CA.
+- `issue` uses HTTP-01, so TCP/80 must reach this Server.
 
 # 33. Relay Host Remote Service
 

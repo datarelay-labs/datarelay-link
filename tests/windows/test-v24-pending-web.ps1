@@ -19,6 +19,7 @@ try {
     function Test-FrpIsEnrolled { return $true }
     function Get-FrpV24RemoteRecord { return $null }
     function Get-FrpV24PendingDeletes { return @() }
+    function Publish-FrpWebNow { }     # covered by test-web-connection.ps1
     function Update-FrpV24Runtime { throw 'pending FQDN must not activate runtime' }
     function Save-FrpV24ServiceMap { throw 'pending FQDN must not write FRP desired state' }
     function Get-CatalogFixture {
@@ -112,7 +113,7 @@ try {
     Assert-FrpEqual $writesBefore $script:writes 'discovery is read-only'
     $reviewed=@{epoch=$found.server_epoch;version=(Get-FrpV24PendingWebVersion -Record $found)}
     $display=Format-FrpV24PendingWebRecord -Row $observed
-    Assert-FrpTrue ($display -match 'PENDING_INGRESS' -and $display -match 'not active' -and $display -notmatch 'HEALTHY') 'pending display never claims route availability'
+    Assert-FrpTrue ($display -match 'PENDING_INGRESS' -and $display -match 'not verified from outside yet' -and $display -notmatch 'HEALTHY') 'pending display never claims route availability'
     Assert-FrpEqual 0 (Invoke-FrpV24PendingWebChange -Name portal -Fields @{enabled=$false} -Reviewed $reviewed -Quiet) 'patch pending desired state'
     Assert-FrpTrue (-not $script:pending.desired_enabled) 'disabled intent persisted'
     Assert-FrpEqual 'passthrough' $script:pending.tls_mode 'unrelated edit preserves TLS'
@@ -265,5 +266,36 @@ configurationBundle:
     Assert-FrpEqual 0 (Invoke-FrpV24PendingWebChange -Name portal -Fields @{
         tls_mode='passthrough';origin_host='none';origin_tls_name='none';origin_trust_ref='none'} -Quiet) 'explicit clear before passthrough'
     Assert-FrpEqual 0 (Get-FrpV24OriginFields -Record $script:pending).Count 'origin fields cleared'
+    # A new Web service is published by hostname, by the same rule as on the other platforms.
+    $catalog=Get-CatalogFixture
+    foreach ($field in @('pendingWebFqdnFirst','pendingWebNames')) {$catalog | Add-Member -NotePropertyName $field -NotePropertyValue 1}
+    $catalog.serviceObjects+=[pscustomobject]@{id='service-ssh';generation=1;name='ssh';type='tcp';port=22;application='ssh'}
+    Assert-FrpTrue (Test-FrpV24NewWebFqdnFirst -Name fresh -Service https -Catalog $catalog) 'a new Web service gets a hostname'
+    Assert-FrpTrue (Test-FrpV24NewWebFqdnFirst -Name fresh -Service https -Fields @{hostname='shop'} -Catalog $catalog) 'so does one with a chosen name'
+    Assert-FrpTrue (-not (Test-FrpV24NewWebFqdnFirst -Name fresh -Service https -Fields @{hostname='none'} -Catalog $catalog)) 'hostname none asks for a Port'
+    Assert-FrpTrue (-not (Test-FrpV24NewWebFqdnFirst -Name fresh -Service ssh -Catalog $catalog)) 'other services keep a Port'
+    Assert-FrpTrue (-not (Test-FrpV24NewWebFqdnFirst -Name fresh -Service https -Catalog (Get-CatalogFixture))) 'an older Server keeps its Port default'
+    foreach ($case in @(@('name: fresh, service: https, enabled: true',$true),@('name: fresh, service: https, enabled: true, publicHostname: shop',$true),
+            @('name: fresh, service: https, enabled: true, publicHostname: null',$false),@('name: fresh, service: https, enabled: true, publication: port',$false),
+            @('name: fresh, service: ssh, enabled: true',$false),@('name: fresh, service: https, state: absent, enabled: true',$false))) {
+        $item=[ordered]@{state='present'}
+        foreach ($pair in ($case[0] -split ', ')) {$key,$value=$pair -split ': '; $item[$key]=if ($value -ceq 'null') {$null} elseif ($value -ceq 'true') {$true} else {$value}}
+        Assert-FrpEqual $case[1] (Test-FrpV24BundleNewWebItem -Item ([pscustomobject]$item) -Catalog $catalog) ('Bundle item: '+$case[0])
+    }
+    Save-FrpV24CatalogCache -Catalog (Get-CatalogFixture)
+    $script:offline=$true
+    $refused=''
+    try {$null=Test-FrpV24NewWebFqdnFirst -Name fresh -Service https} catch {$refused=$_.Exception.Message}
+    $script:offline=$false
+    Assert-FrpTrue ($refused -match 'The Server does not answer' -and $refused -match 'No changes were applied') 'no silent Port while the Server is away'
+    # The state is what is known of it from outside, not that the Agent is connected.
+    $row=ConvertFrom-FrpJson -Json (Get-FrpCanonicalJson $script:pending)
+    $row.desired_enabled=$true
+    $row | Add-Member -NotePropertyName external -NotePropertyValue ([pscustomobject]@{state='TLS_FAILED';detail='x';advice='y'})
+    Assert-FrpTrue ((Format-FrpV24PendingWebRecord -Row $row -Running (Get-FrpWebRunningNames)) -match 'State       : PENDING_INGRESS') 'no connection yet'
+    function Test-FrpWebServiceRunning { return $true }
+    Assert-FrpTrue ((Format-FrpV24PendingWebRecord -Row $row) -match 'State       : UNVERIFIED' ) 'a name with a TLS error is not shown as ready'
+    $row.external=[pscustomobject]@{state='VERIFIED';detail='';advice=''}
+    Assert-FrpTrue ((Format-FrpV24PendingWebRecord -Row $row) -match 'State       : INGRESS_READY' ) 'a verified name is'
     Write-FrpTestPass 'test-v24-pending-web'
 } finally { Remove-FrpWindowsTestRoot }

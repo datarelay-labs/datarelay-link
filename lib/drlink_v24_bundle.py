@@ -489,16 +489,18 @@ def _new_web_fqdn_first_item(plane, item, catalog):
     if catalog is None or not isinstance(item.get("name"), str):
         return False
     fields = {k: v for k, v in item.items() if k != "name"}
+    if "publicHostname" in fields:      # YAML null clears a Port service's hostname
+        fields["hostname"] = fields.pop("publicHostname") or "none"
     if str(fields.get("state") or "").strip().lower() == "present":
         fields.pop("state")
     if not v24.fqdn_first_fields_eligible(fields):
         return False
-    return v24.agent_new_web_fqdn_first(plane, item["name"].strip(), fields["service"], catalog=catalog)
+    return v24.agent_new_web_fqdn_first(plane, item["name"].strip(), fields["service"], catalog=catalog, fields=fields)
 
 
 def _prepare_pending_web_change(plane, item, current, catalog):
     """Create a reviewed, pending-only change; no live mutation during planning."""
-    from frp_hostname import normalize_public_hostname
+    from frp_hostname import normalize_requested_hostname
     item = _require_mapping(item, "remoteServices entry")
     name = v24.validate_public_name(_require_name(item, "Remote Service"), "Remote Service name")
     _reject_unknown_keys(item, WEB_SERVICE_KEYS, "Remote Service '%s'" % name)
@@ -561,21 +563,30 @@ def _prepare_pending_web_change(plane, item, current, catalog):
     except ValueError as exc:
         _bundle_error("Remote Service '%s': %s" % (name,exc))
     intent = item.get("hostnameIntent",
-                      "explicit" if "publicHostname" in item else prior.get("hostname_intent", "auto"))
+                      "explicit" if "publicHostname" in item and str(item["publicHostname"]).strip().casefold() != "auto"
+                      else "auto" if "publicHostname" in item else prior.get("hostname_intent", "auto"))
     if intent not in ("auto","explicit"):
         _bundle_error("Remote Service '%s': pending FQDN requires auto or explicit hostname intent" % name)
     hostname = item.get("publicHostname")
-    if "publicHostname" not in item and intent == prior.get("hostname_intent"):
+    named = "publicHostname" in item
+    if named and str(hostname).strip().casefold() == "auto":
+        # The same as leaving the name out: the Server chooses it.
+        if intent != "auto":
+            _bundle_error("Remote Service '%s': publicHostname auto needs hostnameIntent auto" % name)
+        hostname, named = None, False
+    if not named and intent == prior.get("hostname_intent"):
         hostname = prior.get("public_hostname")
     try:
         if hostname is not None:
             if not isinstance(hostname, str) or not hostname.strip():
                 raise ValueError("publicHostname must be a DNS name")
-            canonical = normalize_public_hostname(hostname)
+            canonical = normalize_requested_hostname(hostname, catalog.get("pendingWebDomain") or None)
+            if "." not in canonical:
+                raise ValueError("publicHostname %s needs a Server with a publication-domain" % hostname)
             if not canonical or (intent == "auto" and canonical != hostname):
                 raise ValueError("assigned automatic FQDN must be canonical")
             hostname = canonical
-        elif "publicHostname" in item or intent == "explicit":
+        elif named or intent == "explicit":
             raise ValueError("pending FQDN cannot clear its hostname")
         if intent == "auto" and hostname and (type(catalog.get("pendingWebAssignedHostname")) is not int
                                                 or catalog["pendingWebAssignedHostname"] != 1):
@@ -2463,24 +2474,16 @@ def apply_v24_plan(
             # revision or the complete new revision and its active generation.
             plane._commit_open_transaction()
         except ConfirmationRequired:
-            plane._rollback_open_transaction()
-            if runtime_checkpoint is not None:
-                plane._rollback_precommit_runtime(runtime_checkpoint)
+            plane._rollback_precommit_runtime(runtime_checkpoint)
             raise
         except ConcurrencyError:
-            plane._rollback_open_transaction()
-            if runtime_checkpoint is not None:
-                plane._rollback_precommit_runtime(runtime_checkpoint)
+            plane._rollback_precommit_runtime(runtime_checkpoint)
             raise
         except ControlPlaneError:
-            plane._rollback_open_transaction()
-            if runtime_checkpoint is not None:
-                plane._rollback_precommit_runtime(runtime_checkpoint)
+            plane._rollback_precommit_runtime(runtime_checkpoint)
             raise
         except Exception as exc:
-            plane._rollback_open_transaction()
-            if runtime_checkpoint is not None:
-                plane._rollback_precommit_runtime(runtime_checkpoint)
+            plane._rollback_precommit_runtime(runtime_checkpoint)
             if isinstance(exc, sqlite3.IntegrityError) and "foreign key" in str(exc).lower():
                 raise ControlPlaneError(
                     "ERROR:\nCannot apply this change because a referenced dependency still exists.\n\n"

@@ -34,6 +34,15 @@ def main() -> int:
         web=mcp_tls.renew_remote_service_acme_if_due(plane)
         sys.stdout.write("Remote Service ACME renewal: renewed=%d failed=%d deferred=%d\n" %
                          (web["renewed"],web["failed"],web["deferred"]))
+        try:
+            mcp_tls.clear_left_dns_records(root)
+            if mcp_tls.wildcard_missing(root):
+                mcp_tls.obtain_wildcard(plane)
+                web["renewed"]+=1
+                sys.stdout.write("Wildcard certificate obtained.\n")
+        except (OSError,ValueError,mcp_tls.McpTlsError) as exc:
+            web["failed"]+=getattr(exc,"failure_class","")!="TLS_LOCK_TIMEOUT"
+            sys.stdout.write("Wildcard certificate: %s\n" % exc)
         if web["renewed"]:
             import drlink_web_manager
             drlink_web_manager.sync(root)

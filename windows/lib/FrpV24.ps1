@@ -27,10 +27,7 @@ function Get-FrpV24MgmtOperation {
     if ($m -eq 'GET' -and $Path -eq '/v1/catalog') { return 'catalog.read' }
     if ($m -eq 'POST' -and $Path -in @('/v1/remote-services','/v1/web-publications')) { return 'remote-service.set' }
     if ($m -eq 'POST' -and $Path -eq '/v1/remote-services-status') { return 'remote-service.status' }
-    if ($m -eq 'POST' -and $Path -match '^/v1/web-relay/(review|session|material|status|revoke)$') {
-        if ($Path.EndsWith('/session')) { return 'web-relay.reserve' }
-        return ('web-relay.' + ($Path -split '/')[-1])
-    }
+    if ($m -eq 'POST' -and $Path -eq '/v1/web-connection') { return 'web.connection' }
     if ($m -eq 'POST' -and $Path -eq '/v1/agent-lifecycle') { return 'agent.lifecycle' }
     if ($m -eq 'POST' -and $Path -eq '/v1/ai-jobs/claim') { return 'ai-job.claim' }
     if ($m -eq 'POST' -and $Path -eq '/v1/ai-jobs/complete') { return 'ai-job.complete' }
@@ -86,10 +83,10 @@ function Invoke-FrpV24MgmtRequest {
     $aiJob = $op -in @('ai-job.claim', 'ai-job.complete')
     $webWrite = $Path -match '^/v1/web-publications(?:/|$)'
     $epochWrite = Test-FrpObjectHasProperty -Object $Body -Name 'expected_server_epoch'
-    $relayWrite = $Path -match '^/v1/web-relay/(review|session|material|status|revoke)$'
-    $boundWrite = $webWrite -or $epochWrite -or $relayWrite
+    $webConnection = $op -eq 'web.connection'
+    $boundWrite = $webWrite -or $epochWrite -or $webConnection
     # A job response must never use the unsigned local fixture adapter.
-    if (-not $aiJob -and -not $relayWrite) {
+    if (-not $aiJob -and -not $webConnection) {
         $fixture = Get-FrpV24FixtureResponse -Method $Method -Path $Path -Body $Body
         if ($null -ne $fixture) {
             if ($boundWrite) { throw 'ERROR: versioned publication requires a dedicated signed protocol fixture' }
@@ -99,13 +96,6 @@ function Invoke-FrpV24MgmtRequest {
     if (-not (Test-FrpIsEnrolled)) { throw 'ERROR: Agent is not enrolled' }
     $base = Get-FrpV24MgmtBaseUrl
     if (-not $base) { throw 'ERROR: Server management URL is not configured' }
-    if ($relayWrite) {
-        $origin = [Uri]$base
-        if (-not $origin.IsAbsoluteUri -or $origin.Scheme -ne 'https' -or $origin.UserInfo -or
-            $origin.AbsolutePath -ne '/' -or $origin.Query -or $origin.Fragment) {
-            throw 'ERROR: private Relay requires exact verified HTTPS origin'
-        }
-    }
     $state = Read-FrpClientState
     $machineId = [string]$state.machine_id
     if (-not $machineId) { throw 'ERROR: management identity is incomplete' }
@@ -128,9 +118,7 @@ function Invoke-FrpV24MgmtRequest {
     $wireBody = $bodyText
     if ($Method -eq 'GET') { $wireBody = $null }
     if ($boundWrite -and -not (Read-FrpIdentityMac)) { throw 'ERROR: pending FQDN requires enrolled response key' }
-    $transportArgs=@{}
-    if ($relayWrite) { $transportArgs.PrivateRelay=$true }
-    $raw = Invoke-FrpHttpsJson -Method $Method -Url $url -Body $wireBody -Headers $headers -TimeoutSec $TimeoutSec @transportArgs
+    $raw = Invoke-FrpHttpsJson -Method $Method -Url $url -Body $wireBody -Headers $headers -TimeoutSec $TimeoutSec
     if (-not $raw) {
         if ($aiJob) { throw 'ERROR: missing signed AI job response' }
         if ($boundWrite) { throw 'ERROR: missing signed versioned publication response' }
@@ -138,7 +126,6 @@ function Invoke-FrpV24MgmtRequest {
     }
     $data = ConvertFrom-FrpJson -Json $raw
     if ($data.error) {
-        if ($relayWrite) { throw 'ERROR: private Relay request rejected; reconcile the lease' }
         throw ('ERROR: Server management request failed: {0}' -f [string]$data.error)
     }
     $props = @($data.PSObject.Properties.Name)
@@ -173,183 +160,6 @@ function Invoke-FrpV24MgmtRequest {
     }
     if ($webCatalog) { @(Get-FrpV24PendingWebRecords -Catalog $data) | Out-Null }
     return $data
-}
-
-function Assert-FrpRelayFields {
-    param($Object,[string[]]$Fields)
-    $names=if ($Object -is [System.Collections.IDictionary]) { @($Object.Keys) } else { @($Object.PSObject.Properties.Name) }
-    if ($null -eq $Object -or @($names).Count -ne $Fields.Count) {
-        throw 'ERROR: private Relay response fields differ from contract'
-    }
-    foreach ($field in $Fields) {
-        if (@($names) -cnotcontains $field) {
-            throw 'ERROR: private Relay response fields differ from contract'
-        }
-    }
-}
-function Test-FrpRelayPort {
-    param($Value,[int]$Minimum=1)
-    return (($Value -is [int] -or $Value -is [long]) -and $Value -ge $Minimum -and $Value -le 65535)
-}
-function Test-FrpRelayDns {
-    param($Name)
-    if ($Name -isnot [string] -or $Name.Length -gt 253 -or $Name -cnotmatch '^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$') { return $false }
-    $labels=$Name.Split('.')
-    if ($labels.Count -lt 2) { return $false }
-    foreach($label in $labels) {
-        if ($label -cnotmatch '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$') { return $false }
-    }
-    return $labels[-1] -cmatch '[a-z]'
-}
-function Get-FrpRelayControlTlsName {
-    param([string]$LeaseId,$ControlHost)
-    # An address is dialed as is; its private lanes then use a fixed SNI suffix.
-    if ($LeaseId -cnotmatch '^[0-9a-f]{32}$' -or $ControlHost -isnot [string]) { return $null }
-    $suffix=$ControlHost
-    $address=$null
-    if ([System.Net.IPAddress]::TryParse($ControlHost,[ref]$address)) {
-        if ($address.ToString() -cne $ControlHost) { return $null }
-        $suffix='control.drlink.internal'
-    }
-    if (-not (Test-FrpRelayDns $suffix)) { return $null }
-    return 'drlink-relay-'+$LeaseId+'.'+$suffix
-}
-function Assert-FrpRelayLease {
-    param($Lease,[string]$Owner,[string]$Epoch,[switch]$AllowExpired)
-    Assert-FrpRelayFields $Lease @('lease_id','state','expires_at','server_epoch','owner_id','scope_digest','control_endpoint')
-    $now=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-    if ($Lease.state -cne 'NOT_ACTIVE' -or $Lease.owner_id -cne $Owner -or $Owner -cnotmatch '^[0-9a-f]{32}$' -or
-        $Lease.server_epoch -cne $Epoch -or -not $Epoch -or $Lease.lease_id -isnot [string] -or
-        $Lease.lease_id -cnotmatch '^[0-9a-f]{32}$' -or $Lease.scope_digest -isnot [string] -or
-        $Lease.scope_digest -cnotmatch '^[0-9a-f]{64}$' -or
-        ($Lease.expires_at -isnot [int] -and $Lease.expires_at -isnot [long]) -or
-        $Lease.expires_at -gt ($now+3600) -or (-not $AllowExpired -and $Lease.expires_at -le $now)) {
-        throw 'ERROR: private Relay lease scope differs from signed reservation'
-    }
-    $endpoint=$Lease.control_endpoint
-    Assert-FrpRelayFields $endpoint @('control_host','control_port','control_tls_name','review_digest')
-    $controlTlsName=Get-FrpRelayControlTlsName $Lease.lease_id $endpoint.control_host
-    if (-not $controlTlsName -or -not (Test-FrpRelayDns $endpoint.control_tls_name) -or
-        -not (Test-FrpRelayPort $endpoint.control_port) -or
-        $endpoint.control_tls_name -cne $controlTlsName -or
-        $endpoint.review_digest -isnot [string] -or $endpoint.review_digest -cnotmatch '^[0-9a-f]{64}$') {
-        throw 'ERROR: invalid private Relay control endpoint'
-    }
-}
-function Request-FrpPrivateRelayReview {
-    $owner=[string](Read-FrpClientState).machine_id
-    $reply=Invoke-FrpV24MgmtRequest -Method POST -Path '/v1/web-relay/review' -Body @{protocol_version=1}
-    Assert-FrpRelayFields $reply @('protocol_version','owner_id','server_epoch','plan_digest','state','activation','route_count','retained_lease')
-    if (-not (Test-FrpV24PositiveInteger $reply.protocol_version) -or $reply.protocol_version -ne 1 -or
-        $owner -cnotmatch '^[0-9a-f]{32}$' -or $reply.owner_id -cne $owner -or
-        $reply.server_epoch -isnot [string] -or -not $reply.server_epoch -or
-        $reply.plan_digest -isnot [string] -or $reply.plan_digest -cnotmatch '^[0-9a-f]{64}$' -or
-        $reply.state -cnotin @('REVIEWED_INTENT','NOT_READY','RETIRE_REQUIRED') -or
-        $reply.activation -cne 'NOT_ACTIVE' -or ($reply.route_count -isnot [int] -and $reply.route_count -isnot [long]) -or
-        $reply.route_count -lt 0 -or $reply.route_count -gt 256 -or
-        ($reply.state -ceq 'REVIEWED_INTENT' -and $reply.route_count -eq 0)) {
-        throw 'ERROR: private Relay review differs from owner scope'
-    }
-    if ($reply.state -ceq 'RETIRE_REQUIRED') {
-        Assert-FrpRetainedRelayLease $reply.retained_lease $owner
-    } elseif ($null -ne $reply.retained_lease) { throw 'ERROR: unexpected retained Relay lease' }
-    return $reply
-}
-function Assert-FrpRetainedRelayLease {
-    param($Lease,[string]$Owner)
-    Assert-FrpRelayFields $Lease @('lease_id','owner_id','server_epoch','scope_digest','expires_at')
-    if ($Owner -cnotmatch '^[0-9a-f]{32}$' -or $Lease.owner_id -cne $Owner -or
-        $Lease.lease_id -isnot [string] -or $Lease.lease_id -cnotmatch '^[0-9a-f]{32}$' -or
-        $Lease.scope_digest -isnot [string] -or $Lease.scope_digest -cnotmatch '^[0-9a-f]{64}$' -or
-        $Lease.server_epoch -isnot [string] -or -not $Lease.server_epoch -or
-        -not (Test-FrpV24PositiveInteger $Lease.expires_at)) {
-        throw 'ERROR: retained Relay lease scope invalid'
-    }
-}
-function Request-FrpPrivateRelayLease {
-    param([string]$ServerEpoch,[string]$PlanDigest)
-    if (-not $ServerEpoch -or $PlanDigest -cnotmatch '^[0-9a-f]{64}$') { throw 'ERROR: reviewed Relay plan required' }
-    $owner=[string](Read-FrpClientState).machine_id
-    $lease=Invoke-FrpV24MgmtRequest -Method POST -Path '/v1/web-relay/session' -Body @{
-        protocol_version=1;server_epoch=$ServerEpoch;plan_digest=$PlanDigest}
-    Assert-FrpRelayLease $lease $owner $ServerEpoch
-    return $lease
-}
-function Assert-FrpRelayConnection {
-    param($Connection,$Endpoint)
-    Assert-FrpRelayFields $Connection @('control_host','control_port','control_tls_name','routes')
-    foreach($k in @('control_host','control_port','control_tls_name')) {
-        if ($Connection.$k -cne $Endpoint.$k) { throw 'ERROR: private Relay connection differs from reservation' }
-    }
-    if (-not (Test-FrpRelayPort $Connection.control_port) -or
-        $Connection.routes -isnot [System.Collections.IList] -or $Connection.routes.Count -lt 1 -or $Connection.routes.Count -gt 256) {
-        throw 'ERROR: invalid private Relay route count or port'
-    }
-    $names=@{}; $ports=@{}
-    foreach($route in $Connection.routes) {
-        Assert-FrpRelayFields $route @('proxy_name','target_host','target_port','relay_port')
-        if ($route.proxy_name -isnot [string] -or $route.proxy_name -cnotmatch '^[A-Za-z0-9._-]{1,128}$' -or
-            $route.target_host -isnot [string] -or $route.target_host -cnotmatch '^[A-Za-z0-9._:\[\]-]+$' -or
-            -not (Test-FrpRelayPort $route.target_port) -or -not (Test-FrpRelayPort $route.relay_port 1025) -or
-            $names.ContainsKey($route.proxy_name) -or $ports.ContainsKey([int]$route.relay_port)) {
-            throw 'ERROR: invalid or duplicate private Relay route'
-        }
-        $names[$route.proxy_name]=$true; $ports[[int]$route.relay_port]=$true
-    }
-}
-function Request-FrpPrivateRelayMaterial {
-    param($Lease)
-    $owner=[string](Read-FrpClientState).machine_id
-    Assert-FrpRelayLease $Lease $owner $Lease.server_epoch
-    $key=New-FrpEcdsaIdentity
-    try {
-        $csr=[FrpCryptoNative]::RelayCsr($key.PrivatePem,$owner,$Lease.lease_id)
-        $reply=Invoke-FrpV24MgmtRequest -Method POST -Path '/v1/web-relay/material' -Body @{
-            protocol_version=1;lease_id=$Lease.lease_id;server_epoch=$Lease.server_epoch;
-            scope_digest=$Lease.scope_digest;csr_pem=$csr;control_review_digest=$Lease.control_endpoint.review_digest}
-        Assert-FrpRelayFields $reply @('protocol_version','lease_id','owner_id','server_epoch','scope_digest',
-            'expires_at','control_tls_name','token','certificate','peer_ca','certificate_issuer','connection')
-        foreach($k in @('lease_id','owner_id','server_epoch','scope_digest','expires_at')) {
-            if ($reply.$k -cne $Lease.$k) { throw 'ERROR: private Relay material scope changed' }
-        }
-        if (-not (Test-FrpV24PositiveInteger $reply.protocol_version) -or $reply.protocol_version -ne 1 -or
-            ($reply.expires_at -isnot [int] -and $reply.expires_at -isnot [long]) -or
-            $reply.control_tls_name -cne $Lease.control_endpoint.control_tls_name -or
-            $reply.token -isnot [string] -or $reply.token -cnotmatch '^[0-9a-f]{64}$') {
-            throw 'ERROR: private Relay material scope changed'
-        }
-        Assert-FrpRelayConnection $reply.connection $Lease.control_endpoint
-        [FrpCryptoNative]::ValidateRelayMaterial($key.PrivatePem,$owner,$Lease.lease_id,[long]$Lease.expires_at,
-            $reply.certificate,$reply.certificate_issuer,$reply.peer_ca)
-        return @{token=$reply.token;certificate=$reply.certificate;peer_ca=$reply.peer_ca;
-                 private_key=$key.PrivatePem;connection=$reply.connection}
-    } catch {
-        # Never retry an ambiguous material delivery or disclose response text.
-        throw 'ERROR: private Relay material unavailable; retire or reconcile the lease'
-    } finally { $key=$null }
-}
-function Request-FrpPrivateRelayAction {
-    param($Lease,[ValidateSet('status','revoke')][string]$Action)
-    $owner=[string](Read-FrpClientState).machine_id
-    if (Test-FrpObjectHasProperty -Object $Lease -Name 'control_endpoint') {
-        Assert-FrpRelayLease $Lease $owner $Lease.server_epoch -AllowExpired
-    } else {
-        Assert-FrpRetainedRelayLease $Lease $owner
-    }
-    $reply=Invoke-FrpV24MgmtRequest -Method POST -Path ('/v1/web-relay/'+$Action) -Body @{
-        protocol_version=1;lease_id=$Lease.lease_id;server_epoch=$Lease.server_epoch;scope_digest=$Lease.scope_digest}
-    Assert-FrpRelayFields $reply @('lease_id','owner_id','server_epoch','scope_digest','expires_at','phase',
-        'authority_current','runtime_claimed','activation')
-    foreach($k in @('lease_id','owner_id','server_epoch','scope_digest','expires_at')) {
-        if ($reply.$k -cne $Lease.$k) { throw 'ERROR: private Relay status scope changed' }
-    }
-    if ($reply.authority_current -isnot [bool] -or $reply.runtime_claimed -isnot [bool] -or
-        $reply.phase -cnotin @('RESERVED','RETIRING') -or $reply.activation -cne 'NOT_ACTIVE' -or
-        ($reply.phase -ceq 'RETIRING' -and $reply.authority_current) -or
-        ($Action -ceq 'revoke' -and $reply.phase -cne 'RETIRING')) {
-        throw 'ERROR: private Relay status scope changed'
-    }
-    return $reply
 }
 
 function Get-FrpV24CatalogCachePath {
@@ -1345,17 +1155,50 @@ function Format-FrpV24RemoteRecord {
     elseif ($Item.pending_publication) { $lines += '  Publication : Pending Server acknowledgment' }
     return ($lines -join [Environment]::NewLine)
 }
+function Format-FrpV24OutsideCheck {
+    # The same words as drlink_web_check.describe.
+    param($Result)
+    if (-not $Result) { return 'not checked yet' }
+    $words=@{VERIFIED='verified from DNS to the service';NOT_READY='not ready';DNS_NOT_SET='DNS is not set';
+        DNS_ELSEWHERE='DNS points elsewhere';DNS_UNKNOWN='DNS does not answer';UNREACHABLE='not reachable';
+        TLS_FAILED='TLS fails';NOT_ALLOWED='not confirmed';SERVICE_FAILED='the service does not answer'}
+    $text=if ($words.ContainsKey([string]$Result.state)) {$words[[string]$Result.state]} else {'not checked'}
+    if ($Result.state -cne 'VERIFIED') { if ($Result.detail) { $text+=' - '+$Result.detail } }
+    elseif ((Test-FrpObjectHasProperty -Object $Result -Name 'trusted') -and $Result.trusted -eq $false) {
+        $text+='; the certificate is not from a public authority'
+    }
+    $age=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()-[long]$Result.checked_at
+    if ($age -gt 900) { $text+=' (no recent check)' }
+    return $text
+}
+
 function Format-FrpV24PendingWebRecord {
-    param($Row)
+    param($Row,$Running=@())
     $origin=Get-FrpV24OriginFields -Record $Row
+    $outside=if (Test-FrpObjectHasProperty -Object $Row -Name 'external') {$Row.external} else {$null}
+    $dns=if (Test-FrpObjectHasProperty -Object $Row -Name 'dns') {$Row.dns} else {$null}
+    $ready=[bool]$Row.desired_enabled -and (Test-FrpWebServiceRunning -Name $Row.name -Running $Running)
+    $verified=$ready -and -not $dns -and $outside -and $outside.state -ceq 'VERIFIED'
+    $advice=if ($dns) {$dns.advice} elseif ($outside) {$outside.advice} else {$null}
     return (@(
         ('Remote Service: {0}' -f $Row.name)
         ('  Destination : {0}' -f $Row.destination)
         ('  Service     : {0}' -f $Row.service)
-        ('  State       : PENDING_INGRESS (last observed; not exposed)')
-        ('  Desired     : {0}' -f $(if ($Row.desired_enabled) {'enabled'} else {'disabled'}))
-        ('  Publication : FQDN ({0})' -f $Row.hostname_intent)
-        ('  Reserved URL: {0}://{1} (not active)' -f $Row.public_scheme,$Row.public_hostname)
+        ('  State       : {0}' -f $(if (-not $Row.desired_enabled) {'DISABLED'}
+            elseif ($verified) {'INGRESS_READY (visitors reach the name; target health not verified)'}
+            elseif ($ready) {'UNVERIFIED (connected for this hostname; not confirmed from outside yet)'}
+            else {'PENDING_INGRESS (reserved; the Server shows why it is not published)'}))
+        ('  Publication : FQDN ({0})' -f $(if ($Row.hostname_intent -ceq 'auto') {'automatic name'} else {'chosen name'}))
+        ('  {0}: {1}://{2} ({3})' -f $(if ($verified) {'Endpoint    '} else {'Proposed URL'}),$Row.public_scheme,$Row.public_hostname,
+            $(if ($verified) {'Remote Access policy applies'} else {'not verified from outside yet'}))
+        if ($Row.desired_enabled) {
+            if ($dns) {('  DNS         : {0}' -f $dns.detail)} else {('  From outside: {0}' -f (Format-FrpV24OutsideCheck $outside))}
+            if ($advice) {('  To do       : {0}' -f $advice)}
+        }
+        if ((Test-FrpObjectHasProperty -Object $Row -Name 'previous_hostname') -and $Row.previous_hostname) {
+            ('  Replaces    : {0} keeps working until the new hostname is verified; then it is withdrawn.' -f $Row.previous_hostname)
+            ('                To keep it: set remote-service {0} hostname {1}' -f $Row.name,$Row.previous_hostname)
+        } else {('  Change name : set remote-service {0} hostname <NAME|FQDN|auto>' -f $Row.name)}
         ('  Application : {0}' -f $Row.application)
         ('  TLS Mode    : {0}' -f $(if ($Row.tls_mode) {$Row.tls_mode} else {'none'}))
         foreach ($key in (Get-FrpV24OriginFieldNames)) {
@@ -1374,8 +1217,9 @@ function Show-FrpV24RemoteServices {
     if ($map.Count -eq 0 -and $pending.Count -eq 0) {
         Write-Host 'No Remote Services configured.'
     }
+    $running = @(if ($pending.Count) { Get-FrpWebRunningNames })
     foreach ($row in $pending) {
-        Write-Host (Format-FrpV24PendingWebRecord -Row $row)
+        Write-Host (Format-FrpV24PendingWebRecord -Row $row -Running $running)
         Write-Host ''
         if ($map.Contains([string]$row.name)) { Write-Host 'WARNING: conflicting legacy local state; review before changing publication.' }
     }
@@ -1402,7 +1246,7 @@ function Show-FrpV24RemoteService {
     $catalog = Read-FrpV24DisplayCatalog
     $pending = Get-FrpV24PendingWebRecord -Name $Name -Catalog (Get-FrpV24ObservedWebCatalog) -AllowRetained
     if ($pending) {
-        Write-Host (Format-FrpV24PendingWebRecord -Row $pending)
+        Write-Host (Format-FrpV24PendingWebRecord -Row $pending -Running (Get-FrpWebRunningNames))
         if ($item) { Write-Host 'WARNING: conflicting legacy local state; review before changing publication.' }
         return 0
     }
@@ -1633,9 +1477,11 @@ function Set-FrpV24PublicationConflict {
 # Local schema validation for a DNS alias; the Server remains authoritative
 # for reservation conflicts and canonical acknowledged identity.
 function ConvertTo-FrpV24StoredHostname {
-    param([AllowNull()][AllowEmptyString()][string]$Value)
+    # With Domain, one label such as portal means portal.<Domain>, as on the Server.
+    param([AllowNull()][AllowEmptyString()][string]$Value,[AllowNull()][AllowEmptyString()][string]$Domain)
     $name = ([string]$Value).Trim().TrimEnd('.').ToLowerInvariant()
     if (-not $name) { return '' }
+    if ($Domain -and -not $name.Contains('.')) { $name = "$name.$Domain" }
     # Unicode input must reach the Server unchanged: its IDNA contract
     # differs from platform-dependent .NET IDNA (F012). Preview may retain
     # raw intent, but only the authoritative Server can canonicalize it.
@@ -1658,13 +1504,14 @@ function ConvertTo-FrpV24StoredHostname {
 
 function ConvertTo-FrpV24PublicHostnameChange {
     param([AllowNull()][AllowEmptyString()][string]$Stored,
-          [AllowNull()][AllowEmptyString()][string]$Candidate)
+          [AllowNull()][AllowEmptyString()][string]$Candidate,
+          [AllowNull()][AllowEmptyString()][string]$Domain)
     $previous = [string]$Stored
     $invalidPrevious = $false
     try { $previous = ConvertTo-FrpV24StoredHostname -Value $Stored }
     catch { $invalidPrevious = $true }
     if ($invalidPrevious -and $Candidate -ceq $Stored) { return $previous }
-    $name = ConvertTo-FrpV24StoredHostname -Value $Candidate
+    $name = ConvertTo-FrpV24StoredHostname -Value $Candidate -Domain $Domain
     if ($name -ceq $previous) { return $previous }
     if ($name -match '\.(localhost|local|test|invalid|onion)\z') {
         throw 'ERROR: public hostname uses a reserved DNS suffix'
@@ -1754,6 +1601,47 @@ function Test-FrpV24OriginFieldsEqual {
     return ((Get-FrpCanonicalJson $actual) -ceq (Get-FrpCanonicalJson $wanted))
 }
 
+function Test-FrpV24NewWebFqdnFirst {
+    <#
+    .SYNOPSIS
+      A new service whose Service Object says http or https is published by hostname, when the
+      authenticated Server confirms that it can. The same rule as agent_new_web_fqdn_first.
+    #>
+    param([Parameter(Mandatory=$true)][string]$Name,[Parameter(Mandatory=$true)][string]$Service,$Fields=@{},$Catalog=$null)
+    if ($Fields.Contains('hostname') -and [string]$Fields['hostname'] -ieq 'none') { return $false }
+    if (Get-FrpV24RemoteRecord -Name $Name) { return $false }
+    if ($null -eq $Catalog) {
+        try { $Catalog=Get-FrpV24Catalog -ReadOnly -RequireLive }
+        catch {
+            if (-not (Test-FrpV24OfflineEligibleError -Message $_.Exception.Message)) { return $false }
+            $known=Read-FrpV24DisplayCatalog
+            if ($known -and @($known.serviceObjects | Where-Object { $_ -and $_.name -ieq $Service -and $_.type -ceq 'tcp' -and
+                    $_.application -cin @('http','https') }).Count -gt 0) {
+                throw ('ERROR: The Server does not answer, and it names Web services. Run the command again when it does, ' +
+                    'or add publication port. No changes were applied.')
+            }
+            return $false
+        }
+    }
+    if (@($Catalog.ownedRemoteServices | Where-Object { $_ -and $_.name -ieq $Name }).Count -gt 0) { return $false }
+    # An explicit name needs no publication domain on the Server; naming a service does.
+    $support=if ($Fields.Count) {'pendingWebNames'} else {'pendingWebFqdnFirst'}
+    foreach ($field in @('pendingWebPublicationCAS',$support)) {
+        if (-not (Test-FrpObjectHasProperty -Object $Catalog -Name $field) -or -not (Test-FrpV24PositiveInteger $Catalog.$field) -or
+            $Catalog.$field -ne 1) { return $false }
+    }
+    $objects=@($Catalog.serviceObjects | Where-Object { $_ -and $_.name -ieq $Service })
+    return ($objects.Count -eq 1 -and $objects[0].type -ceq 'tcp' -and $objects[0].application -cin @('http','https'))
+}
+
+function Get-FrpV24WebNamePreview {
+    # The name the Server would give now; nothing is taken. $null when this Server cannot say.
+    param([Parameter(Mandatory=$true)][string]$Name,[string]$Hostname='auto',$Catalog)
+    if (-not (Test-FrpObjectHasProperty -Object $Catalog -Name 'pendingWebNames') -or $Catalog.pendingWebNames -ne 1) { return $null }
+    return (Invoke-FrpV24MgmtRequest -Method POST -Path '/v1/web-publications' `
+        -Body @{protocol_version=1;preview=@{name=$Name;hostname=$Hostname}})
+}
+
 function New-FrpV24PendingWebBody {
     param([string]$Name,$Fields,$Catalog,$Current,$Version,[string]$Epoch)
     $body = [ordered]@{protocol_version=1;expected_publication_version=$Version;expected_server_epoch=$Epoch}
@@ -1783,7 +1671,14 @@ function New-FrpV24PendingWebBody {
     if ($hostname -isnot [string] -or -not $hostname.Trim() -or $hostname -ceq 'none') {
         throw 'ERROR: FQDN publication requires hostname auto or DNS name'
     }
-    if ($hostname -cne 'auto') { $hostname = ConvertTo-FrpV24PublicHostnameChange -Stored '' -Candidate $hostname }
+    if ($hostname -ieq 'auto') { $hostname = 'auto' }
+    else {
+        $domain = if (Test-FrpObjectHasProperty -Object $catalog -Name 'pendingWebDomain') {[string]$catalog.pendingWebDomain} else {''}
+        if (-not $domain -and -not $hostname.Contains('.')) {
+            throw ('ERROR: hostname {0} needs a Server with a publication-domain; give a full DNS name instead' -f $hostname)
+        }
+        $hostname = ConvertTo-FrpV24PublicHostnameChange -Stored '' -Candidate $hostname -Domain $domain
+    }
     if ($Fields.Contains('assigned_hostname')) {
         $assigned = $Fields.assigned_hostname
         if ($hostname -cne 'auto' -or -not (Test-FrpV24PositiveInteger $catalog.pendingWebAssignedHostname) -or
@@ -1872,7 +1767,7 @@ function Invoke-FrpV24PendingWebChange {
     # Caller holds the existing Windows Agent client lock. Never write FRP
     # state or enter the legacy offline queue for a pending web reservation.
     param([Parameter(Mandatory=$true)][string]$Name,$Fields=@{},[switch]$Cancel,
-          [switch]$NoConfirm,$Reviewed=$null,[switch]$Quiet,$Effects=$null)
+          [switch]$NoConfirm,$Reviewed=$null,[switch]$Quiet,$Effects=$null,[switch]$Connect)
     if (-not (Test-FrpIsEnrolled)) { throw 'ERROR: Agent is not enrolled' }
     Assert-FrpV24EngineTransactionClear
     if ($Name -notmatch '^[A-Za-z][A-Za-z0-9._-]*\z') { throw 'ERROR: invalid Remote Service name' }
@@ -2001,7 +1896,13 @@ function Invoke-FrpV24PendingWebChange {
     if ($Reviewed -and (Test-FrpObjectHasProperty -Object $Reviewed -Name 'appliedVersion')) { $Reviewed.appliedVersion=$expected }
     if (-not $Quiet) {
         if ($Cancel) { Write-Host ('Cancelled pending FQDN {0}.' -f $Name) }
-        else { Write-Host (Format-FrpV24PendingWebRecord -Row $projected) }
+        else {
+            if ($Connect) { Publish-FrpWebNow -Name $(if ($projected.desired_enabled) {$Name} else {''}) }
+            if ((Test-FrpObjectHasProperty -Object $ack -Name 'dns') -and $ack.dns) {
+                $projected | Add-Member -NotePropertyName dns -NotePropertyValue $ack.dns -Force
+            }
+            Write-Host (Format-FrpV24PendingWebRecord -Row $projected -Running (Get-FrpWebRunningNames))
+        }
     }
     return 0
 }
@@ -2843,6 +2744,19 @@ function Test-FrpV24BundleWebIntent {
         Where-Object { Test-FrpObjectHasProperty -Object $Item -Name $_ }).Count -gt 0)
 }
 
+function Test-FrpV24BundleNewWebItem {
+    # A new item that leaves the publication to its Service Object, as on the command line.
+    param($Item,$Catalog)
+    if ((Test-FrpObjectHasProperty -Object $Item -Name 'publication') -or $Item.state -ceq 'absent' -or -not $Item.service -or
+        -not (Test-FrpObjectHasProperty -Object $Item -Name 'enabled')) { return $false }
+    $fields=@{}
+    if (Test-FrpObjectHasProperty -Object $Item -Name 'publicHostname') {
+        if (-not $Item.publicHostname) { return $false }       # null clears a Port service's hostname
+        $fields['hostname']=[string]$Item.publicHostname
+    }
+    return (Test-FrpV24NewWebFqdnFirst -Name ([string]$Item.name) -Service ([string]$Item.service) -Fields $fields -Catalog $Catalog)
+}
+
 function New-FrpV24PendingWebBundleChange {
     param($Item,$Catalog,$Current)
     $name=[string]$Item.name
@@ -2879,7 +2793,7 @@ function New-FrpV24PendingWebBundleChange {
         if (Test-FrpObjectHasProperty -Object $Item -Name $pair[0]) { $fields[$pair[1]]=$Item.($pair[0]) }
     }
     if (-not $Current -and -not $fields.Contains('enabled')) { $fields['enabled']=$true }
-    $hasHost=Test-FrpObjectHasProperty -Object $Item -Name 'publicHostname'
+    $hasHost=(Test-FrpObjectHasProperty -Object $Item -Name 'publicHostname') -and [string]$Item.publicHostname -ine 'auto'
     $intent=if (Test-FrpObjectHasProperty -Object $Item -Name 'hostnameIntent') {$Item.hostnameIntent}
             elseif ($hasHost) {'explicit'} elseif ($Current) {$Current.hostname_intent} else {'auto'}
     if ($hasHost -and -not $Item.publicHostname) { throw 'ERROR: pending FQDN cannot clear its hostname' }
@@ -2926,12 +2840,21 @@ function Get-FrpV24BundlePlan {
             Get-FrpV24PendingWebRecord -Name ([string]$_.name) -Catalog $catalog })
         if ($matches.Count) { $catalog=Get-FrpV24Catalog -ReadOnly -RequireLive }
     }
+    $liveCatalog=$requireLive
     $changes = New-Object System.Collections.ArrayList
     foreach ($item in @($Bundle.remoteServices)) {
         $name = [string]$item.name
         $observed=Get-FrpV24PendingWebRecord -Name $name -Catalog $cached -AllowRetained
         $current=Get-FrpV24PendingWebRecord -Name $name -Catalog $catalog
         $explicit=Test-FrpV24BundleWebIntent -Item $item
+        if (-not $current -and -not $explicit -and -not $observed -and (Test-FrpV24BundleNewWebItem -Item $item -Catalog $catalog)) {
+            if (-not $liveCatalog) {
+                # A name is reserved only against live, authenticated Server state.
+                $catalog=Get-FrpV24Catalog -ReadOnly -RequireLive; $liveCatalog=$true
+                $current=Get-FrpV24PendingWebRecord -Name $name -Catalog $catalog
+            }
+            $explicit=$true
+        }
         if ($current -or $explicit -or $observed) {
             if ($current -and -not $explicit -and -not $observed -and $item.state -cne 'absent') {
                 throw 'ERROR: newly observed pending FQDN; explicitly select publication fqdn or synchronize and review'

@@ -21,14 +21,13 @@ import secrets
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 LOG = logging.getLogger("drlink.web.agent")
-UNIT = "drlink-web-client.service"
-GROUP = "drlink-web"
 RENEW_BEFORE_SECONDS = 20 * 86400
 
 
@@ -37,26 +36,142 @@ class WebConnectionError(Exception):
 
 
 def supported() -> bool:
-    return os.name == "posix" and Path("/run/systemd/system").is_dir()
+    return sys.platform == "darwin" or os.name == "posix" and Path("/run/systemd/system").is_dir()
+
+
+def _run(*command, check=True):
+    done = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60, check=False)
+    if check and done.returncode:
+        raise WebConnectionError("%s: %s" % (" ".join(command[:3]), done.stdout.decode("utf-8", "replace").strip()[-300:]))
+    return done.returncode == 0
+
+
+class Systemd:
+    """Runs frpc as a unit. The unit file and the account come with the Agent."""
+
+    unit, account = "drlink-web-client.service", "drlink-web"
+    logging = 'log.to = "console"\n'
+
+    def __init__(self, root, systemctl=None):
+        self.dir, self.lock = root / "var/lib/drlink-web", root / "var/lib/drlink/web-agent.lock"
+        self.frpc = root / "usr/local/bin/frpc"
+        self.systemctl = systemctl or (lambda *args, check=True: _run("systemctl", *args, check=check))
+
+    def gid(self):
+        import grp
+
+        try:
+            return grp.getgrnam(self.account).gr_gid
+        except KeyError as exc:
+            raise WebConnectionError("system group %s is missing; run the Agent update again" % self.account) from exc
+
+    def running(self):
+        return self.systemctl("is-active", "--quiet", self.unit, check=False)
+
+    def start(self):
+        self.systemctl("enable", self.unit)
+        self.systemctl("restart", self.unit)
+
+    def stop(self):
+        self.systemctl("disable", "--now", self.unit, check=False)
+
+
+class Launchd:
+    """The same on macOS, where this module also makes the job and its account."""
+
+    label, account = "com.datarelay.drlink.web", "_drlinkweb"
+
+    def __init__(self, root, run=_run, daemons="Library/LaunchDaemons"):
+        from drlink_control_db import macos_agent_state_root
+
+        base = macos_agent_state_root(root)
+        # Beside the Agent's own directory: that one is closed to every account but root.
+        self.dir, self.lock, self.frpc = base.with_name(base.name + "-web"), base / "state/web-agent.lock", base / "bin/frpc"
+        self.plist, self.run = root / daemons / (self.label + ".plist"), run
+        # launchd neither keeps nor rotates output; frpc does that itself.
+        self.logging = "log.to = %s\nlog.maxDays = 3\n" % json.dumps(str(self.dir / "log/frpc.log"))
+
+    def gid(self):
+        import grp
+
+        for _ in range(20):
+            try:
+                return grp.getgrnam(self.account).gr_gid
+            except KeyError:
+                self._make_account()
+                time.sleep(0.5)     # the directory service takes a moment to know it
+        raise WebConnectionError("the account %s cannot be created" % self.account)
+
+    def _make_account(self):
+        import grp
+        import pwd
+
+        taken = {p.pw_uid for p in pwd.getpwall()} | {g.gr_gid for g in grp.getgrall()}
+        number = next((n for n in range(499, 400, -1) if n not in taken), None)
+        if number is None:
+            raise WebConnectionError("no system account number is free")
+        group, user = "/Groups/" + self.account, "/Users/" + self.account
+        # The group comes last: it is what tells that the account is complete.
+        for record, values in ((user, {"UniqueID": number, "PrimaryGroupID": number, "UserShell": "/usr/bin/false",
+                                       "NFSHomeDirectory": "/var/empty", "RealName": "Data Relay Link web connection",
+                                       "IsHidden": 1, "Password": "*"}),
+                               (group, {"RealName": "Data Relay Link web connection", "Password": "*",
+                                        "PrimaryGroupID": number})):
+            if not self.run("dscl", ".", "-read", record, "RecordName", check=False):
+                self.run("dscl", ".", "-create", record)
+            for key, value in values.items():
+                self.run("dscl", ".", "-create", record, key, str(value))
+
+    def running(self):
+        return self.run("launchctl", "print", "system/" + self.label, check=False)
+
+    def start(self):
+        import plistlib
+
+        from drlink_web_files import write_file
+
+        program = self.dir / "frpc"
+        if not (program.exists() and program.samefile(self.frpc)):
+            program.unlink(missing_ok=True)
+            os.link(self.frpc, program)
+        log = self.dir / "log"
+        log.mkdir(exist_ok=True)
+        os.chown(log, -1, self.gid())
+        os.chmod(log, 0o770)
+        write_file(self.plist, plistlib.dumps({
+            "Label": self.label, "ProgramArguments": [str(program), "-c", str(self.dir / "frpc.toml")],
+            "UserName": self.account, "GroupName": self.account, "InitGroups": False, "RunAtLoad": True, "KeepAlive": True,
+            "ThrottleInterval": 5, "ProcessType": "Background", "WorkingDirectory": "/",
+            "SoftResourceLimits": {"NumberOfFiles": 65536}, "HardResourceLimits": {"NumberOfFiles": 65536}}), 0o644)
+        self._unload()
+        self.run("launchctl", "enable", "system/" + self.label)
+        for attempt in range(10):       # launchd may still be ending the previous one
+            if self.run("launchctl", "bootstrap", "system", str(self.plist), check=attempt == 9):
+                return
+            time.sleep(1)
+
+    def _unload(self):
+        self.run("launchctl", "bootout", "system/" + self.label, check=False)
+        for _ in range(20):
+            if not self.running():
+                return
+            time.sleep(0.5)
+
+    def stop(self):
+        self._unload()
+        self.plist.unlink(missing_ok=True)
 
 
 class Connection:
-    def __init__(self, root=None, systemctl=None, request=None, admin=None):
+    def __init__(self, root=None, systemctl=None, request=None, admin=None, service=None):
         self.root = Path(root or "/")
         self.installed = self.root == Path("/")
-        self.dir = self.root / "var/lib/drlink-web"
-        self.systemctl = systemctl or self._systemctl
+        self.service = service or (Launchd(self.root) if sys.platform == "darwin" and not systemctl else Systemd(self.root, systemctl))
+        self.dir = self.service.dir
         self.request = request or self._request
         self.admin = admin or self._admin
 
     # -- system ------------------------------------------------------------
-    @staticmethod
-    def _systemctl(*args, check=True):
-        done = subprocess.run(["systemctl", *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60, check=False)
-        if check and done.returncode:
-            raise WebConnectionError("systemctl %s: %s" % (" ".join(args), done.stdout.decode("utf-8", "replace").strip()[-300:]))
-        return done.returncode == 0
-
     def _request(self, body):
         import drlink_mgmt_sync as mgmt
 
@@ -80,14 +195,7 @@ class Connection:
             conn.close()
 
     def _gid(self):
-        if not self.installed:
-            return None
-        import grp
-
-        try:
-            return grp.getgrnam(GROUP).gr_gid
-        except KeyError as exc:
-            raise WebConnectionError("system group %s is missing; run the Agent update again" % GROUP) from exc
+        return self.service.gid() if self.installed else None
 
     def _write(self, name, data, mode=0o640):
         from drlink_web_files import write_file
@@ -127,8 +235,10 @@ class Connection:
         with tempfile.TemporaryDirectory(dir=str(self.dir)) as work:
             conf = Path(work) / "c"
             conf.write_text("[req]\ndistinguished_name=dn\n[dn]\n")
-            self._openssl("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-sha256",
-                          "-config", conf, "-subj", "/CN=drlink-agent", "-keyout", Path(work) / "k", "-out", Path(work) / "r")
+            # These forms mean the same to every OpenSSL and to the LibreSSL of macOS.
+            self._openssl("ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", Path(work) / "k")
+            self._openssl("req", "-new", "-key", Path(work) / "k", "-sha256", "-config", conf, "-subj", "/CN=drlink-agent",
+                          "-out", Path(work) / "r")
             return (Path(work) / "k").read_text(), (Path(work) / "r").read_text()
 
     def _route(self) -> str:
@@ -138,15 +248,22 @@ class Connection:
         return "".join(line + "\n" for line in drlink_agent_proxy.frpc_transport_lines(
             drlink_agent_proxy.load_proxy(None if self.installed else str(self.root))))
 
+    def _program(self) -> str:
+        """Changes with the frpc binary that the Agent has installed."""
+        try:
+            info = self.service.frpc.stat()
+        except FileNotFoundError:
+            return ""
+        return "%d-%d-%d" % (info.st_ino, info.st_size, info.st_mtime_ns)
+
     # -- applying ----------------------------------------------------------
     def config(self, connection, state) -> str:
-        path = "/var/lib/drlink-web" if self.installed else str(self.dir)
+        path = str(self.dir)
         text = """# Generated. This Agent's private web connection.
 serverAddr = %s
 serverPort = %d
 loginFailExit = false
-log.to = "console"
-log.level = "warn"
+%slog.level = "warn"
 transport.tls.enable = true
 transport.tls.serverName = %s
 transport.tls.certFile = "%s/client.pem"
@@ -156,7 +273,7 @@ webServer.addr = "127.0.0.1"
 webServer.port = %d
 webServer.user = "drlink"
 webServer.password = %s
-""" % (json.dumps(connection["server_host"]), connection["server_port"], json.dumps(connection["tls_name"]),
+""" % (json.dumps(connection["server_host"]), connection["server_port"], self.service.logging, json.dumps(connection["tls_name"]),
             path, path, path, state["admin_port"], json.dumps(state["admin_password"]))
         text += self._route()
         for service in connection["services"]:
@@ -172,7 +289,7 @@ webServer.password = %s
 
     def remove(self):
         if self.dir.exists():
-            self.systemctl("disable", "--now", UNIT, check=False)
+            self.service.stop()
             shutil.rmtree(self.dir)
             return True
         return False
@@ -183,16 +300,21 @@ webServer.password = %s
 
         if digest is None and not self.dir.exists():
             return "NONE"
-        (self.root / "var/lib/drlink").mkdir(parents=True, exist_ok=True)
-        with ExclusiveFileLock(self.root / "var/lib/drlink/web-agent.lock", timeout=60):
+        self.service.lock.parent.mkdir(parents=True, exist_ok=True)
+        with ExclusiveFileLock(self.service.lock, timeout=60):
             if digest is None:
                 self.remove()
                 return "REMOVED"
+            from drlink_agent_lifecycle import load_lifecycle_intent
+
+            if load_lifecycle_intent(None if self.installed else str(self.root)) == "paused":
+                return "PAUSED"
             state, left = self.state(), self.certificate_ends()
             renew = left is None or left < RENEW_BEFORE_SECONDS
-            running = self.systemctl("is-active", "--quiet", UNIT, check=False)
+            running = self.service.running()
             route = hashlib.sha256(self._route().encode()).hexdigest()
-            moved = not state or state.get("route") != route
+            program = self._program()
+            moved = not state or (state.get("route"), state.get("program")) != (route, program)
             if state and state["digest"] == digest and not renew and not moved and running:
                 return "CURRENT"
             self._directory()
@@ -222,7 +344,7 @@ webServer.password = %s
                 state[k] != connection[k] for k in ("server_host", "server_port", "tls_name"))
             previous = state
             state = {"admin_port": state["admin_port"] if state and not restart else self._free_port(),
-                     "admin_password": state["admin_password"] if state else secrets.token_hex(24), "route": route,
+                     "admin_password": state["admin_password"] if state else secrets.token_hex(24), "route": route, "program": program,
                      **{k: connection[k] for k in ("identity", "server_host", "server_port", "tls_name")}}
             # An empty digest marks an update that frpc may not have been told of.
             unfinished = bool(previous) and previous["digest"] == ""
@@ -230,12 +352,24 @@ webServer.password = %s
                 self._write("state.json", json.dumps({**previous, "digest": ""}), 0o600)
             reload = self._write("frpc.toml", self.config(connection, state)) or unfinished
             if restart:
-                self.systemctl("enable", UNIT)
-                self.systemctl("restart", UNIT)
+                self.service.start()
             elif reload:
                 self.admin(state, "/api/reload")
             self._write("state.json", json.dumps({**state, "digest": connection["digest"]}), 0o600)
             return "UPDATED"
+
+    def paused(self, pause) -> bool:
+        """Stop with the Agent, or start again with what is stored; the Server need not answer for that."""
+        from frp_control_locks import ExclusiveFileLock
+
+        if self.state() is None:
+            return False
+        with ExclusiveFileLock(self.service.lock, timeout=60):
+            if pause:
+                self.service.stop()
+            elif not self.service.running():
+                self.service.start()
+        return True
 
     def running(self) -> dict:
         """Published runtime names whose tunnel is up now."""
@@ -258,7 +392,7 @@ def follow(digest, root=None) -> str:
 def publish_now(suffix=None, seconds=20.0) -> bool:
     """After a change made on this Agent: follow the Server at once.
 
-    With ``suffix``, wait until the runtime name that ends with it is up. There
+    With ``suffix``, wait until the runtime names that end with it are up. There
     is nothing to wait for while the Server does not publish hostnames.
     """
     if not supported():
@@ -268,12 +402,20 @@ def publish_now(suffix=None, seconds=20.0) -> bool:
         answer = connection.request({})
         current = answer.get("connection")
         connection.bring_up_to_date(current["digest"] if current else None)
-        if suffix is None or any(up and name.endswith(suffix) for name, up in connection.running().items()):
+        # A name that replaces another has a runtime name of its own beside the old one.
+        wanted = [s["name"] for s in (current or {}).get("services", ()) if suffix and s["name"].endswith(suffix)]
+        coming = [name for name in answer.get("preparing") or () if suffix and name.endswith(suffix)]
+        up = connection.running()
+        if suffix is None or wanted and not coming and all(up.get(name) for name in wanted):
             return True
         if not answer.get("publishing") or time.monotonic() >= until:
             return False
         time.sleep(1)
 
 
-if __name__ == "__main__":  # the Agent's way to its Server has changed
-    publish_now()
+if __name__ == "__main__":
+    if sys.argv[1:] in (["pause"], ["resume"]):
+        if supported():
+            Connection().paused(sys.argv[1] == "pause")
+    else:       # the Agent's way to its Server has changed
+        publish_now()

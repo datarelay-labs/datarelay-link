@@ -255,6 +255,35 @@ class ScopeTests(unittest.TestCase):
 
 
 
+    def test_a_wildcard_never_stands_in_for_the_name_s_own_certificate(self):
+        wild = {"scope_id": "w", "state": "STAGED", "sans": ["*.example.com"], "days_remaining": 60}
+        own = {"scope_id": "o", "state": "STAGED", "sans": ["www.example.com"], "days_remaining": 5}
+        select = tls._select_remote_service_certificate_from_records
+        self.assertEqual(select("www.example.com", [wild, own])["scope_id"], "o")
+        self.assertEqual(select("app.example.com", [wild, own])["scope_id"], "w")
+        for state, failure in (("REVOKED", "CERT_REVOKED"), ("EXPIRED", "CERT_EXPIRED"), ("INVALID", "INVALID_CERT")):
+            records = [wild, {**own, "state": state}]
+            with self.assertRaises(tls.McpTlsError) as caught:
+                select("www.example.com", records)
+            self.assertEqual(caught.exception.failure_class, failure)
+            self.assertEqual(select("app.example.com", records)["scope_id"], "w", "other names go on")
+            self.assertEqual(tls.remote_service_certificate_names(records), ({"w": ["*.example.com"]}, ["www.example.com"]))
+        # A record that cannot even tell its names might be the exact one.
+        with self.assertRaises(tls.McpTlsError):
+            select("app.example.com", [wild, {"scope_id": "?", "state": "INVALID"}])
+        self.assertEqual(select("www.example.com", [own, {"scope_id": "?", "state": "INVALID"}])["scope_id"], "o")
+
+    def test_the_wildcard_that_lasts_longest_serves(self):
+        old, new = ({"scope_id": s, "state": "STAGED", "sans": ["*.example.com"], "days_remaining": d}
+                    for s, d in (("old", 9), ("new", 80)))
+        select = tls._select_remote_service_certificate_from_records
+        self.assertEqual(select("a.example.com", [new, old])["scope_id"], "new")
+        self.assertEqual(select("a.example.com", [{**new, "state": "REVOKED"}, old])["scope_id"], "old")
+        with self.assertRaises(tls.McpTlsError):
+            select("a.example.com", [{**new, "state": "REVOKED"}, {**old, "state": "EXPIRED"}])
+        self.assertIsNone(select("example.com", [new]))
+        self.assertIsNone(select("a.b.example.com", [new]))
+
     def test_origin_trust_import_accepts_only_a_named_ca(self):
         from drlink_control_cli import dispatch
         from drlink_control_plane import ControlPlane

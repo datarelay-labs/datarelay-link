@@ -299,3 +299,33 @@ Use existing `show status` and `system diagnostics` after implementation. Distin
 ## Planned Rust Native Universal MCP diagnostics
 
 For the Universal MCP candidate only, use the existing MCP Server Settings and diagnostics entry point to distinguish HTTPS routing/certificate, OAuth metadata/redirect, operator consent, identity verification, AI Access denial, and execution failures. Validate the actual negotiated client version and canonical issuer/resource; do not disable TLS, broaden permissions, reset credentials or switch to a retired Python public server to mask a failure. Follow [UMCP-5–7](DATA_RELAY_ROADMAP.md#rust-native-universal-mcp-bridge--server--owner-decision-2026-11-30).
+
+## A published hostname does not work
+
+`show remote-service <NAME>` on the Agent, or `show managed-host <HOST> remote-services` on the Server, has the lines
+`Status`, `From outside` and `To do`. `system diagnostics` on the Server checks DNS, the certificate and all names at once.
+
+| What it says | What to do |
+|---|---|
+| `PENDING_INGRESS` | The Server's view of the service gives the reason: no certificate, no Rule, or an Agent that is not connected |
+| DNS is not set | Add the record that is shown, once for all names: `*.<publication-domain>` |
+| DNS points elsewhere | The name has a record of its own. Correct it, or give the service another name |
+| DNS does not answer | Look at the DNS server that this Server uses (`/etc/resolv.conf`) |
+| not reachable | Open TCP/443 (and TCP/80 for plain HTTP) on the way to this Server |
+| TLS fails | `system certificate remote-service status`; a withdrawn or expired certificate of exactly this name comes before a wildcard |
+| not confirmed | The Rules do not admit the Server itself. Open the address once from an admitted client |
+| the service does not answer | Look at the target on or behind the Agent |
+
+Certificate for all names, `system certificate remote-service wildcard status`:
+
+| Cause | What to do |
+|---|---|
+| `DNS_TOKEN_INVALID` | The token is wrong, expired or was withdrawn. Set a new one |
+| `DNS_TOKEN_NOT_ALLOWED`, `DNS_ZONE_NOT_FOUND` | Give the token Zone Read and DNS Edit for this zone |
+| `DNS_DELEGATED` | The domain, or its `_acme-challenge` name, is served by other name servers than Cloudflare's |
+| `DNS_NOT_VISIBLE` | The name servers did not show the record in time. It is tried again |
+| `DNS_RATE_LIMITED`, `ACME_RATE_LIMIT` | It is tried again when the limit ends |
+| `DNS_PROVIDER_UNREACHABLE` | The Server cannot reach `api.cloudflare.com` |
+
+EL 8 has no `python3-acme` for its Python 3.9. There the automatic issue commands say `DEPENDENCY_MISSING`; import a
+certificate instead.

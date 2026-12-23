@@ -793,7 +793,10 @@ def _remote_service_cert_identity(material, scope, *, revoked=False):
 
 def _validate_remote_acme_renewal(policy,names):
     """Optional exact-scope opt-in, never inferred from an imported CA leaf."""
-    if (not isinstance(policy,dict) or set(policy)!={"hostname","directory","contact_email","failures","retry_after"}
+    # ``challenge`` is stored for DNS-01 only. A wildcard can be proven in no other way.
+    if (not isinstance(policy,dict) or set(policy)-{"challenge"}!={"hostname","directory","contact_email","failures","retry_after"}
+            or policy.get("challenge","dns-01")!="dns-01"
+            or str(policy["hostname"]).startswith("*.")!=("challenge" in policy)
             or names!=[policy["hostname"]]
             or any(not isinstance(policy[k],str) or not policy[k] or len(policy[k])>2048 for k in ("hostname","directory"))
             or not isinstance(policy["contact_email"],str) or len(policy["contact_email"])>320
@@ -1017,29 +1020,73 @@ def remote_service_certificate_status(root=None) -> list[dict]:
             result.append(_remote_service_record(path))
         except (McpTlsError, ValueError, TypeError):
             result.append({"scope_id": path.stem, "state": "INVALID",
-                           "activation": "NOT_ACTIVE", "browser_trust": "NOT_TESTED"})
+                           "activation": "NOT_ACTIVE", "browser_trust": "NOT_TESTED", **_damaged_record_names(path)})
     return result
 
 
+def _damaged_record_names(path) -> dict:
+    """The names of a record that cannot be used, when its certificate still proves them."""
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+        material = record["current"] if record.get("version") == 2 else record
+        scope, names, _ = _remote_service_scope(_pem_first_cert(material["fullchain_pem"]))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, McpTlsError):
+        return {}
+    # The record is stored under the hash of its names.
+    return {"sans": names} if scope == path.stem else {}
+
+
 def _select_remote_service_certificate_from_records(host: str, records: list[dict]) -> Optional[dict]:
-    """Evaluate one canonical name against a single verified inventory snapshot."""
-    if any(record["state"] == "INVALID" for record in records):
-        raise McpTlsError("invalid staged certificate inventory", failure_class="INVALID_CERT")
+    """Evaluate one canonical name against a single verified inventory snapshot.
+
+    ``records`` is the whole inventory. A certificate for exactly this name
+    decides alone, also when it is withdrawn, expired or damaged: a wildcard
+    never stands in for it.
+    """
+    own_scope = hashlib.sha256(json.dumps([host], separators=(",", ":")).encode()).hexdigest()
+    unreadable = [record for record in records if record["state"] == "INVALID" and "sans" not in record]
+    if any(record["scope_id"] == own_scope for record in unreadable):
+        raise McpTlsError("the certificate record of this name is damaged; import the certificate again",
+                          failure_class="INVALID_CERT")
     exact = [record for record in records if host in record.get("sans", ())]
     wildcard = [record for record in records if any(
         name.startswith("*.") and _remote_service_san_matches(host, name)
         for name in record.get("sans", ()))]
+    if not exact:
+        # Two wildcard certificates may overlap, for instance one that was imported
+        # and the one that is renewed automatically: the valid one that lasts longest.
+        usable = sorted((r for r in wildcard if r["state"] == "STAGED"),
+                        key=lambda r: (int(r.get("days_remaining") or 0), r["scope_id"]))
+        wildcard = usable[-1:] or wildcard[:1]
     matches = exact or wildcard
+    if not exact and unreadable:
+        raise McpTlsError("a damaged certificate record may belong to this name; import that certificate again",
+                          failure_class="INVALID_CERT")
     if not matches:
         return None
     if len(matches) != 1:
         raise McpTlsError("ambiguous Remote Service certificate scope", failure_class="CERT_SCOPE_CONFLICT")
     selected = matches[0]
     if selected["state"] != "STAGED":
-        raise McpTlsError("selected Remote Service certificate is not valid",
+        raise McpTlsError("the certificate for this name is %s; import its replacement" % {
+                              "EXPIRED": "expired", "REVOKED": "withdrawn"}.get(selected["state"], "not valid"),
                           failure_class={"EXPIRED": "CERT_EXPIRED", "REVOKED": "CERT_REVOKED"}.get(
                               selected["state"], "INVALID_CERT"))
     return selected
+
+
+def remote_service_certificate_names(records: list[dict]) -> tuple[dict, list]:
+    """Which names each valid certificate serves, and the names that no other certificate may serve."""
+    served, refused = {}, set()
+    for name in sorted({name for record in records for name in record.get("sans", ())}):
+        try:
+            chosen = _select_remote_service_certificate_from_records(
+                "drlink-cert-check" + name[1:] if name.startswith("*.") else name, records)
+        except McpTlsError:
+            refused.add(name)
+            continue
+        served.setdefault(chosen["scope_id"], []).append(name)
+    return served, sorted(refused)
 
 
 def _origin_trust_reference(value):
@@ -1263,6 +1310,8 @@ def _stage_remote_service_material_owned(root,cert,key,chain=None,*,expected_rev
 
 def review_remote_service_acme(plane,hostname,*,expected_revision=None,auto_renew=False):
     """Whether a certificate can be issued for this published name now, and for what exactly."""
+    if hostname.startswith("*."):
+        return review_wildcard_acme(plane,expected_revision=expected_revision,domain=hostname[2:])
     from drlink_web_publication import frontend_settings,publications
     from frp_server_config import load_config
     def refuse(text):
@@ -1289,7 +1338,43 @@ def review_remote_service_acme(plane,hostname,*,expected_revision=None,auto_rene
 def _remote_acme_policy(review):
     return _validate_remote_acme_renewal({
         "hostname":review["hostname"],"contact_email":review["contact_email"],"directory":review["directory"],
+        **({"challenge":"dns-01"} if review["hostname"].startswith("*.") else {}),
         "failures":0,"retry_after":0},[review["hostname"]])
+
+
+def _dns01_settings(root):
+    import drlink_dns01 as dns01
+    try:
+        return dns01.load_settings(root)
+    except dns01.Dns01Error as exc:
+        raise McpTlsError(str(exc),failure_class=exc.code) from exc
+
+
+def wildcard_certificate(root,domain):
+    """The stored record for exactly ``*.domain``; None when there is none."""
+    name="*."+domain
+    scope=hashlib.sha256(json.dumps([name],separators=(",",":")).encode()).hexdigest()
+    return next((r for r in remote_service_certificate_status(root) if r["scope_id"]==scope),None)
+
+
+def review_wildcard_acme(plane,*,expected_revision=None,domain=None):
+    """One certificate for every name below the publication domain, proven by DNS."""
+    from frp_server_config import load_config,publication_domain
+    def refuse(text):
+        raise McpTlsError(text,failure_class="REMOTE_SERVICE_ACME_NOT_READY")
+    configured=publication_domain(load_config(_root(plane.root)/"etc/drlink/config.json"))
+    if not configured:
+        refuse("this Server has no publication-domain; set it first: set server publication-domain <DOMAIN>")
+    if domain is not None and domain!=configured:
+        refuse("*.%s is not below the publication-domain %s of this Server"%(domain,configured))
+    settings=_dns01_settings(plane.root)
+    if settings is None:
+        refuse("no DNS provider is set; run: system certificate remote-service wildcard set cloudflare")
+    current=wildcard_certificate(plane.root,configured)
+    if (current.get("revision") if current else None)!=expected_revision:
+        refuse("the wildcard certificate changed; review its status again")
+    return {"hostname":"*."+configured,"expected_revision":expected_revision,"auto_renew":True,
+            "directory":settings["directory"],"contact_email":settings.get("contact_email") or ""}
 
 def issue_reviewed_remote_service_acme(plane,review,*,policy=None):
     """Obtain and select a certificate. nginx already answers challenges; nothing is reloaded for one."""
@@ -1300,23 +1385,38 @@ def issue_reviewed_remote_service_acme(plane,review,*,policy=None):
         with acquire_tls_issuance_lock(root):
             with acquire_lifecycle_lock(root):
                 _recover_abandoned_issuance(plane,root,reload=True)
-            pre=preflight_hostname(review["hostname"],require_public_dns=True)
-            if not pre["ok"]:
-                raise McpTlsError("Remote Service ACME DNS preflight failed",failure_class="ACME_PREFLIGHT_FAILED")
+            solver=None
+            if review["hostname"].startswith("*."):
+                import drlink_dns01 as dns01
+                settings=_dns01_settings(root)
+                if settings is None:
+                    raise McpTlsError("no DNS provider is set",failure_class="REMOTE_SERVICE_ACME_NOT_READY")
+                solver=dns01.Solver(root,settings)
+            else:
+                pre=preflight_hostname(review["hostname"],require_public_dns=True)
+                if not pre["ok"]:
+                    raise McpTlsError("Remote Service ACME DNS preflight failed",failure_class="ACME_PREFLIGHT_FAILED")
             material=issue_acme_certificate(root,hostname=review["hostname"],directory_url=review["directory"],
-                                             contact_email=review["contact_email"])
+                                             contact_email=review["contact_email"],**({"solver":solver} if solver else {}))
             _,names,_=_remote_service_scope(_pem_first_cert(material["fullchain_pem"]))
             if names!=[review["hostname"]]:
                 raise McpTlsError("issued certificate is for another name",failure_class="HOSTNAME_MISMATCH")
             with acquire_lifecycle_lock(root),_remote_certificate_registry_lock(root):
                 view=_stage_remote_service_material_owned(root,material["fullchain_pem"],material["key_pem"],
                     expected_revision=review["expected_revision"],renewal_policy=policy)
-    except (OSError,ValueError,LockTimeout) as exc:
+    except LockTimeout as exc:
+        raise McpTlsError("another certificate operation is running; try again",failure_class="TLS_LOCK_TIMEOUT") from exc
+    except (OSError,ValueError) as exc:
         raise McpTlsError("Remote Service certificate could not be issued: %s"%exc,
                           failure_class="REMOTE_SERVICE_ACME_NOT_READY") from exc
     _audit(plane,"remote_service_acme_staged",hostname=review["hostname"],mode=MODE_AUTO_ACME,
            extra={"revision":view["revision"],"fingerprint":view["fingerprint_sha256"]},purpose="remote-service")
     return view
+
+
+def _another_run(problem,seen,present) -> bool:
+    """Whether another run is working or finished first. That is no failure of the certificate."""
+    return getattr(problem,"failure_class","")=="TLS_LOCK_TIMEOUT" or present!=seen
 
 
 def renew_remote_service_acme_if_due(plane,*,now=None,max_orders=4):
@@ -1332,22 +1432,182 @@ def renew_remote_service_acme_if_due(plane,*,now=None,max_orders=4):
             continue
         path=_remote_service_store(root)/(view["scope_id"]+".json")
         policy=_read_remote_service_record(path)["acme_renewal"]
+        if "challenge" in policy and policy["hostname"]!=_automatic_wildcard(root):
+            # The provider was removed or the domain changed; status tells what that means.
+            result["deferred"]+=1
+            continue
         try:
             review=review_remote_service_acme(plane,policy["hostname"],expected_revision=view["revision"],auto_renew=True)
             issue_reviewed_remote_service_acme(plane,{**review,"directory":policy["directory"],
                 "contact_email":policy["contact_email"]})
             result["renewed"]+=1
+            if "challenge" in policy:
+                _wildcard_outcome(root,None,timestamp)
         except (OSError,ValueError,McpTlsError) as exc:
+            if _another_run(exc,view["revision"],_read_remote_service_record(path)["revision"]):
+                result["deferred"]+=1
+                continue
             result["failed"]+=1
             _LOG.warning("certificate renewal for %s failed: %s",policy["hostname"],exc)
+            if "challenge" in policy:
+                _wildcard_outcome(root,exc,timestamp)
             with acquire_lifecycle_lock(root),_remote_certificate_registry_lock(root):
                 latest=_read_remote_service_record(path)
                 if latest["revision"]==view["revision"] and latest.get("acme_renewal")==policy:
                     failures=min(policy["failures"]+1,100)
                     delay=RENEWAL_BACKOFF_SCHEDULE[min(failures-1,len(RENEWAL_BACKOFF_SCHEDULE)-1)]
+                    delay=max(delay,int(getattr(exc,"retry_after",0) or 0))
                     latest["acme_renewal"]={**policy,"failures":failures,"retry_after":timestamp+delay}
                     _write_remote_service_record(path,latest)
     return result
+
+def _automatic_wildcard(root) -> str:
+    """The wildcard this Server keeps valid by itself; empty when no provider or domain is set."""
+    from frp_server_config import load_config,publication_domain
+    try:
+        if _dns01_settings(root) is None:
+            return ""
+    except McpTlsError:
+        return ""
+    domain=publication_domain(load_config(_root(root)/"etc/drlink/config.json"))
+    return "*."+domain if domain else ""
+
+
+def _wildcard_outcome(root,problem,timestamp) -> None:
+    """Remember how the last attempt ended, for status and for the time of the next one."""
+    import drlink_dns01 as dns01
+    settings=dns01.load_settings(root)
+    if settings is None:
+        return
+    settings={k:v for k,v in settings.items() if k not in ("failures","retry_after","last_error")}
+    if problem is not None:
+        failures=min(int((dns01.load_settings(root) or {}).get("failures") or 0)+1,100)
+        delay=max(RENEWAL_BACKOFF_SCHEDULE[min(failures-1,len(RENEWAL_BACKOFF_SCHEDULE)-1)],
+                  int(getattr(problem,"retry_after",0) or 0))
+        settings.update(failures=failures,retry_after=timestamp+delay,
+                        last_error="%s (%s)"%(problem,getattr(problem,"failure_class","FAILED")))
+    dns01.save_settings(root,settings)
+
+
+def wildcard_missing(root,*,now=None) -> bool:
+    """Whether the first wildcard certificate, or the successor of an imported one, is to be obtained now.
+
+    A certificate obtained here is renewed by ``renew_remote_service_acme_if_due``.
+    One that the operator withdrew is not brought back.
+    """
+    name=_automatic_wildcard(root)
+    if not name:
+        return False
+    settings=_dns01_settings(root)
+    if int(settings.get("retry_after") or 0)>int(time.time() if now is None else now):
+        return False
+    current=wildcard_certificate(root,name[2:])
+    if current is None:
+        return True
+    if current["state"]=="REVOKED" or current.get("renewal_mode")=="AUTO_ACME":
+        return False
+    return current["state"]!="STAGED" or int(current["days_remaining"])<=RENEWAL_DAYS_BEFORE_EXPIRY
+
+
+def obtain_wildcard(plane,*,now=None) -> dict:
+    """Obtain and serve the wildcard certificate now. A failure changes nothing that is served."""
+    timestamp=int(time.time() if now is None else now)
+    root=_root(plane.root)
+    name=_automatic_wildcard(root)
+    def revision():
+        return (wildcard_certificate(root,name[2:]) or {}).get("revision") if name else None
+    seen=revision()
+    try:
+        view=issue_reviewed_remote_service_acme(plane,review_wildcard_acme(plane,expected_revision=seen))
+    except (OSError,ValueError,McpTlsError) as exc:
+        if name and not _another_run(exc,seen,revision()):
+            _wildcard_outcome(root,exc,timestamp)
+        raise
+    _wildcard_outcome(root,None,timestamp)
+    return view
+
+
+def clear_left_dns_records(root) -> int:
+    """Remove DNS records that a stopped run of this Server left behind."""
+    import drlink_dns01 as dns01
+    settings=_dns01_settings(root)
+    if settings is None or not dns01.records_left(root):
+        return 0
+    try:
+        with acquire_tls_issuance_lock(_root(root)):
+            return _dns01_step(lambda: dns01.remove_left_records(root,dns01.provider(settings)))
+    except LockTimeout:
+        return 0        # they belong to the run that is working now
+
+
+def stop_wildcard_renewal(root) -> dict:
+    """Forget the provider. The certificate stays in service for as long as it is valid."""
+    import drlink_dns01 as dns01
+    left=""
+    try:
+        with acquire_tls_issuance_lock(_root(root)):
+            settings=dns01.load_settings(root)
+            if settings is not None:
+                try:
+                    dns01.remove_left_records(root,dns01.provider(settings))
+                except dns01.Dns01Error as exc:
+                    left=str(exc)
+            dns01.remove_settings(root)
+            with acquire_lifecycle_lock(_root(root)),_remote_certificate_registry_lock(root):
+                kept=None
+                for view in remote_service_certificate_status(root):
+                    if view.get("renewal_mode")!="AUTO_ACME" or not all(n.startswith("*.") for n in view["sans"]):
+                        continue
+                    path=_remote_service_store(root)/(view["scope_id"]+".json")
+                    record=_read_remote_service_record(path)
+                    record.pop("acme_renewal")
+                    _write_remote_service_record(path,record)
+                    kept=_remote_service_record(path)
+    except LockTimeout as exc:
+        raise McpTlsError("another certificate operation is running; try again",failure_class="TLS_LOCK_TIMEOUT") from exc
+    return {"certificate":kept,"left":left}
+
+
+def wildcard_status(root,*,now=None) -> dict:
+    """The automatic wildcard certificate, for people: one state, and what to do about it."""
+    import drlink_dns01 as dns01
+    from frp_server_config import load_config,publication_domain
+    timestamp=int(time.time() if now is None else now)
+    domain=publication_domain(load_config(_root(root)/"etc/drlink/config.json"))
+    result={"name":"*."+domain if domain else None}
+    try:
+        settings=dns01.load_settings(root)
+    except dns01.Dns01Error as exc:
+        return {**result,"state":"PROVIDER_FAILED","detail":str(exc)}
+    current=wildcard_certificate(root,domain) if domain else None
+    if current:
+        result["certificate"]={k:current[k] for k in ("state","issuer","not_after","days_remaining","revision","scope_id",
+                                                      "renewal_mode") if k in current}
+    valid=bool(current) and current["state"]=="STAGED"
+    if settings is None:
+        return {**result,"state":"NOT_SET","detail":("the certificate is valid until %s and is not renewed automatically"%
+                current["not_after"]) if valid else "no DNS provider is set"}
+    result["provider"]=dns01.public_settings(settings)
+    if not domain:
+        return {**result,"state":"NO_DOMAIN","detail":"set server publication-domain <DOMAIN> first"}
+    staging=settings["directory"]==LE_STAGING_DIRECTORY
+    if current and current["state"]=="REVOKED":
+        return {**result,"state":"WITHDRAWN","detail":"the certificate was withdrawn here; obtain a new one: "
+                "system certificate remote-service wildcard renew"}
+    if settings.get("last_error"):
+        text="the last attempt failed: %s. "%settings["last_error"]
+        text+=("The present certificate stays in use until %s. "%current["not_after"]) if valid else "No valid certificate is served. "
+        wait=int(settings.get("retry_after") or 0)-timestamp
+        text+="It is tried again automatically"+(" in %d minutes"%(wait//60+1) if wait>0 else " soon")
+        return {**result,"state":"RENEWAL_FAILED" if valid else "FAILED","detail":text}
+    if not valid:
+        return {**result,"state":"PENDING","detail":"the certificate is obtained within a few minutes"}
+    if current.get("renewal_mode")!="AUTO_ACME":
+        return {**result,"state":"IMPORTED","detail":"an imported certificate is used until %d days before it ends"%RENEWAL_DAYS_BEFORE_EXPIRY}
+    return {**result,"state":"STAGING" if staging else "ACTIVE",
+            "detail":"for tests only: browsers do not trust the staging authority" if staging else
+            "valid until %s and renewed automatically"%current["not_after"]}
+
 
 def _write_secret_file(path: Path, data: bytes | str, mode: int = 0o600) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1920,6 +2180,34 @@ def _clear_http01_challenges(root, *, primary_error: Optional[BaseException] = N
         ) from failures[0]
 
 
+def _dns01_step(step):
+    import drlink_dns01 as dns01
+    try:
+        return step()
+    except dns01.Dns01Error as exc:
+        failure = McpTlsError(str(exc), failure_class=exc.code)
+        failure.retry_after = exc.retry_after
+        raise failure from exc
+
+
+def _clear_dns01_records(solver) -> None:
+    """The certificate does not depend on this. What stays is on record and is removed by the next run."""
+    try:
+        _dns01_step(solver.clear)
+    except McpTlsError as exc:
+        _LOG.warning("DNS check records could not be removed now; the next run removes them: %s", exc)
+
+
+def _acme_validation_reason(exc) -> str:
+    """The authority's own explanation, such as a CAA record or a name server that did not answer."""
+    for authz in getattr(exc, "failed_authzrs", ()) or ():
+        for challenge in authz.body.challenges:
+            detail = getattr(getattr(challenge, "error", None), "detail", None)
+            if detail:
+                return ": " + " ".join(str(detail).split())[:300]
+    return ""
+
+
 def issue_acme_certificate(
     root,
     *,
@@ -1927,8 +2215,13 @@ def issue_acme_certificate(
     directory_url: str,
     contact_email: str = "",
     timeout_sec: int = 120,
+    solver=None,
 ) -> dict:
-    """Perform ACME issuance using python3-acme (HTTP-01). No long DB txn here."""
+    """Perform ACME issuance using python3-acme. No long DB txn here.
+
+    HTTP-01 without ``solver``; DNS-01 with it, which is the only proof for a
+    wildcard ``hostname``.
+    """
     _require_acme()
     from acme import challenges, errors, messages
     from cryptography.hazmat.primitives.asymmetric import rsa
@@ -1937,10 +2230,19 @@ def issue_acme_certificate(
     from cryptography.x509.oid import NameOID
     from cryptography.hazmat.primitives import hashes
 
-    host = canonicalize_hostname(hostname)
+    wildcard = hostname.startswith("*.")
+    if wildcard and solver is None:
+        raise McpTlsError("a wildcard certificate needs a DNS provider", failure_class="ACME_CHALLENGE_UNSUPPORTED")
+    host = canonicalize_hostname(hostname[2:] if wildcard else hostname)
     if is_private_only_hostname(host):
         raise McpTlsError("AUTO_ACME rejects private-only hostnames", failure_class="HOSTNAME_INVALID")
-    ensure_http01_publish_permissions(root)
+    if wildcard:
+        host = "*." + host
+    if solver is None:
+        ensure_http01_publish_permissions(root)
+    else:
+        # What a stopped run left behind goes first, whatever happens next.
+        _dns01_step(solver.recover)
     account_key = _load_or_create_account_key(root)
     try:
         acme_client = _acme_client(root, directory_url, account_key)
@@ -1989,7 +2291,14 @@ def issue_acme_certificate(
         raise McpTlsError("ACME new order failed", failure_class=failure) from exc
 
     try:
-        for authz in order.authorizations:
+        for authz in order.authorizations if solver is not None else ():
+            chall = next((c for c in authz.body.challenges if isinstance(c.chall, challenges.DNS01)), None)
+            if chall is None:
+                raise McpTlsError("ACME server did not offer DNS-01", failure_class="ACME_CHALLENGE_UNSUPPORTED")
+            response, validation = chall.response_and_validation(account_key)
+            _dns01_step(lambda: solver.show(host[2:] if wildcard else host, validation))
+            acme_client.answer_challenge(chall, response)
+        for authz in order.authorizations if solver is None else ():
             http_chall = None
             for challb in authz.body.challenges:
                 if isinstance(challb.chall, challenges.HTTP01):
@@ -2012,7 +2321,8 @@ def issue_acme_certificate(
             raise McpTlsError("ACME certificate issuance timed out", failure_class="ACME_TIMEOUT") from exc
         except errors.ValidationError as exc:
             raise McpTlsError(
-                "ACME HTTP-01 challenge validation failed",
+                "ACME %s challenge validation failed%s" % (
+                    "HTTP-01" if solver is None else "DNS-01", _acme_validation_reason(exc)),
                 failure_class="ACME_AUTHORIZATION_FAILED",
             ) from exc
         except messages.Error as exc:
@@ -2025,12 +2335,18 @@ def issue_acme_certificate(
                 failure = "ACME_RATE_LIMIT"
             raise McpTlsError("ACME challenge or finalize failed", failure_class=failure) from exc
     finally:
-        _clear_http01_challenges(root, primary_error=sys.exc_info()[1])
+        if solver is None:
+            _clear_http01_challenges(root, primary_error=sys.exc_info()[1])
+        else:
+            _clear_dns01_records(solver)
 
     fullchain = order.fullchain_pem
     if not fullchain:
         raise McpTlsError("ACME returned empty certificate chain", failure_class="ACME_ISSUANCE_FAILED")
-    meta = validate_cert_key_pair(fullchain, key_pem, hostname=host)
+    if wildcard:
+        meta = validate_remote_service_certificate(fullchain, key_pem, hostname="drlink-cert-check" + host[1:])
+    else:
+        meta = validate_cert_key_pair(fullchain, key_pem, hostname=host)
     meta["mode"] = MODE_AUTO_ACME
     meta["hostname"] = host
     meta["fullchain_pem"] = fullchain.encode("utf-8") if isinstance(fullchain, str) else fullchain

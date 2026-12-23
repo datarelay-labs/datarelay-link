@@ -133,7 +133,7 @@ tools\drlink.cmd show status
 tools\drlink.cmd show agent
 tools\drlink.cmd show remote-services
 tools\drlink.cmd show remote-service <NAME>
-tools\drlink.cmd set remote-service <NAME> destination <DEST|this-host> service <SERVICE> hostname <FQDN|none> enabled|disabled
+tools\drlink.cmd set remote-service <NAME> destination <DEST|this-host> service <SERVICE> hostname <auto|NAME|FQDN|none> enabled|disabled
 tools\drlink.cmd unset remote-service <NAME>
 tools\drlink.cmd system info
 tools\drlink.cmd system pause
@@ -190,3 +190,15 @@ under `ProgramData` persists across reboot.
 ## UEI execution support boundary (target)
 
 Existing SYSTEM lifecycle identity is not an AI execution grant. Use an explicitly approved existing Windows account and actual token/SID/profile/OS rights, not password vault, inherited SYSTEM or user-name substitution. Reuse native Windows executor and Job Object, qualify token identity, profile, file ownership, descendant termination and restart on native Windows. No auto-grant on install/upgrade/rollback; until compatible and configured, deny AI execution while retaining connectivity.
+
+## Web services by hostname
+
+A new Remote Service whose Service Object has `application http` or `https` is published by hostname, as on Linux and
+macOS; `publication port` asks for a Port. The names, the states and the certificates are described in
+[CLI Master §32.1](DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md).
+
+These names have a connection of their own: `frpc.exe` with the configuration in `<product root>\web`, run by the
+Scheduled Task `DataRelayLinkWeb` as LOCAL SERVICE without raised privileges. It starts at boot, and the lifecycle worker
+starts it again when it stops. Its private key is made on this host and never leaves it. The certificate is renewed by
+replacing one file, without a restart. `system pause`, `system resume` and `system uninstall` stop, start and remove it with
+the Agent. An engine update stops it for the replacement of `frpc.exe` only.

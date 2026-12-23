@@ -7858,40 +7858,49 @@ def pending_web_managed_record(plane, client_id, name):
 
 
 _FQDN_FIRST_KEYS = frozenset({"destination", "service", "enabled"})
+# A hostname or Web field on a new Web service says how to publish it by
+# hostname. It is not a reason to publish it on a Port.
+_FQDN_FIRST_WEB_KEYS = frozenset({"hostname", "application", "public-scheme", "tls", "origin-host", "origin-tls-name",
+                                  "origin-trust"})
 
 
 def fqdn_first_fields_eligible(fields) -> bool:
-    """Only a bare new-service request may take the FQDN default.
+    """A new-service request that leaves the publication to its Service Object.
 
-    Any explicit publication, hostname or Web field keeps the caller's stated
-    (legacy) semantics, and a request that cannot name service+enabled keeps
-    the legacy error path.
+    An explicit ``publication`` or ``hostname none`` decides otherwise, and a
+    request without service and enabled keeps the ordinary error path.
     """
     keys = set(fields)
-    return "publication" not in keys and {"service", "enabled"} <= keys and keys <= _FQDN_FIRST_KEYS
+    return ("publication" not in keys and {"service", "enabled"} <= keys
+            and keys <= _FQDN_FIRST_KEYS | _FQDN_FIRST_WEB_KEYS
+            and str(fields.get("hostname") or "auto").casefold() != "none")
 
 
-def catalog_new_web_fqdn_first(catalog, service) -> bool:
+def catalog_new_web_fqdn_first(catalog, service, fields=()) -> bool:
     """Server-confirmed support plus an explicit http/https Service Object.
 
     Web intent is never inferred from a port, a name or an unclassified TCP object.
     """
+    # An explicit name needs no publication domain on the Server; naming a service does.
+    support = "pendingWebNames" if set(fields) & _FQDN_FIRST_WEB_KEYS else "pendingWebFqdnFirst"
     if (not isinstance(catalog, dict) or not isinstance(service, str)
             or type(catalog.get("pendingWebPublicationCAS")) is not int or catalog["pendingWebPublicationCAS"] != 1
-            or type(catalog.get("pendingWebFqdnFirst")) is not int or catalog["pendingWebFqdnFirst"] != 1):
+            or type(catalog.get(support)) is not int or catalog[support] != 1):
         return False
     objects = [r for r in catalog.get("serviceObjects", []) if isinstance(r, dict)
                and str(r.get("name", "")).casefold() == service.casefold()]
     return len(objects) == 1 and objects[0].get("type") == "tcp" and objects[0].get("application") in ("http", "https")
 
 
-def managed_new_web_fqdn_first(plane, client_id, name, service) -> bool:
-    """Server-side: new, explicitly Web-classified service on a publication-domain Server."""
+def managed_new_web_fqdn_first(plane, client_id, name, service, fields=()) -> bool:
+    """Server-side: new, explicitly Web-classified service on a Server that publishes hostnames."""
+    from drlink_web_publication import publishing_enabled
     from frp_server_config import load_config, publication_domain
     if not isinstance(service, str):
         return False
     try:
-        if not publication_domain(load_config(Path(plane.root or "/") / "etc/drlink/config.json")):
+        if not publication_domain(load_config(Path(plane.root or "/") / "etc/drlink/config.json")) and not (
+                set(fields) & _FQDN_FIRST_WEB_KEYS and publishing_enabled(plane.root)):
             return False
     except Exception:
         return False
@@ -7905,25 +7914,42 @@ def managed_new_web_fqdn_first(plane, client_id, name, service) -> bool:
         "WHERE client_id=? AND name=? COLLATE NOCASE AND status='PENDING'", (client_id, name)).fetchone() is None
 
 
-def agent_new_web_fqdn_first(plane, name, service, *, catalog=None) -> bool:
+def _known_web_object(plane, service) -> bool:
+    row = plane.conn.execute("SELECT payload FROM agent_object_catalog WHERE kind='service-object' AND name=? COLLATE NOCASE",
+                             (str(service or ""),)).fetchone()
+    try:
+        obj = json.loads(row["payload"]) if row else {}
+    except (TypeError, ValueError):
+        return False
+    return isinstance(obj, dict) and obj.get("type") == "tcp" and obj.get("application") in ("http", "https")
+
+
+def agent_new_web_fqdn_first(plane, name, service, *, catalog=None, fields=()) -> bool:
     """Agent-side: only when the authenticated Server catalog confirms support.
 
-    An unreachable or legacy Server leaves the legacy Port behaviour; support is
-    never assumed.
+    A Server without this feature leaves the Port behaviour. When the Server
+    does not answer, a new Web service is refused instead of being given a Port
+    that nobody asked for.
     """
     import drlink_mgmt_sync as mgmt
+    if plane.conn.execute("SELECT 1 FROM agent_remote_services WHERE name=? COLLATE NOCASE", (name,)).fetchone():
+        return False
     try:
-        if plane.conn.execute("SELECT 1 FROM agent_remote_services WHERE name=? COLLATE NOCASE", (name,)).fetchone():
-            return False
         if catalog is None:
             catalog = mgmt.fetch_server_catalog(root=plane.root)
         mgmt.pending_web_catalog_records(catalog)
+    except mgmt.MgmtUnavailableError as exc:
+        if _known_web_object(plane, service):
+            raise ControlPlaneError(
+                "The Server does not answer, and it names Web services. Run the command again when it does, "
+                "or add publication port.\n\nNo changes were applied.") from exc
+        return False
     except Exception:
         return False
     if any(isinstance(r, dict) and str(r.get("name", "")).casefold() == name.casefold()
            for r in catalog.get("ownedRemoteServices", [])):
         return False
-    return catalog_new_web_fqdn_first(catalog, service)
+    return catalog_new_web_fqdn_first(catalog, service, fields)
 
 
 def change_pending_web_managed(plane, host, name, fields, *, cancel=False, observed=None, reviewed=None, selector_review=None):
@@ -7946,6 +7972,8 @@ def change_pending_web_managed(plane, host, name, fields, *, cancel=False, obser
             raise ValueError("registry path must be absolute")
     except (OSError, KeyError, TypeError, ValueError) as exc:
         raise ControlPlaneError("Authoritative registry configuration unavailable") from exc
+    # DNS is asked before the lock: a slow answer must not hold up any Agent.
+    name_review = None if cancel else plane.review_web_name(client_id, name, fields.get("hostname"))
     try:
         with ExclusiveFileLock(registry_lock_path(root,registry)):
             try:
@@ -7998,7 +8026,7 @@ def change_pending_web_managed(plane, host, name, fields, *, cancel=False, obser
                 destination=destination, service=service, expected_selector=selector_review,
                 origin_fields=origin or None,origin_contract=bool(origin) or any(k in prior for k in WEB_ORIGIN_FIELDS),
                 enabled=fields["enabled"]=="yes" if "enabled" in fields else prior["desired_enabled"],
-                expected_version=expected,expected_epoch=epoch,
+                expected_version=expected,expected_epoch=epoch,name_review=name_review,
                 **{wire:fields[key] for key,wire in (("application","application"),("hostname","hostname"),
                     ("public-scheme","public_scheme"),("tls","tls_mode")) if key in fields})
     except LockTimeout as exc:

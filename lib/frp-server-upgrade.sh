@@ -53,6 +53,10 @@ FRP_ALLOCATOR_RUNTIME_HELPERS=(
   drlink_web_agent.py
   drlink_web_authority.py
   drlink_web_files.py
+  drlink_dns.py
+  drlink_dns01.py
+  drlink_web_check.py
+  drlink_web_names.py
   drlink_web_manager.py
   drlink_web_publication.py
 )
@@ -104,6 +108,10 @@ FRP_ACCESS_RUNTIME_HELPERS=(
   drlink_web_agent.py
   drlink_web_authority.py
   drlink_web_files.py
+  drlink_dns.py
+  drlink_dns01.py
+  drlink_web_check.py
+  drlink_web_names.py
   drlink_web_manager.py
   drlink_web_publication.py
 )
@@ -163,6 +171,10 @@ FRP_EGRESS_RUNTIME_HELPERS=(
   drlink_web_agent.py
   drlink_web_authority.py
   drlink_web_files.py
+  drlink_dns.py
+  drlink_dns01.py
+  drlink_web_check.py
+  drlink_web_names.py
   drlink_web_manager.py
   drlink_web_publication.py
 )
@@ -239,6 +251,10 @@ FRP_MCP_BRIDGE_RUNTIME_HELPERS=(
   drlink_web_agent.py
   drlink_web_authority.py
   drlink_web_files.py
+  drlink_dns.py
+  drlink_dns01.py
+  drlink_web_check.py
+  drlink_web_names.py
   drlink_web_manager.py
   drlink_web_publication.py
 )

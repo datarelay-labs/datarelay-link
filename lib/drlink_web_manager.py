@@ -233,24 +233,23 @@ ops = ["Login", "NewProxy", "NewUserConn"]
 
     # -- public certificates -----------------------------------------------
     def certificates(self, names, enabled):
-        """Files for nginx. A name carries its content, so a change is a new name."""
+        """Files for nginx, and names it must refuse. A file name carries its content, so a change is a new name."""
         import drlink_mcp_tls as tls
 
         store = self.base / "certs"
-        scopes, wanted, covered = [], set(), set()
+        scopes, wanted, refused = [], set(), []
         if enabled and names:
             records = tls.remote_service_certificate_status(self.root)
+            served, refused = tls.remote_service_certificate_names(records)
             for host in sorted(names):
                 try:
-                    chosen = tls._select_remote_service_certificate_from_records(
-                        host, [r for r in records if r["state"] == "STAGED"])
+                    chosen = tls._select_remote_service_certificate_from_records(host, records)
                 except tls.McpTlsError as exc:
                     self.problems[names[host]] = str(exc)
                     continue
                 if chosen is None:
                     self.problems[names[host]] = "no certificate covers this hostname"
                     continue
-                covered.add(host)
                 scope = chosen["scope_id"]
                 if scope in wanted:
                     continue
@@ -259,8 +258,11 @@ ops = ["Login", "NewProxy", "NewUserConn"]
                 data = material["fullchain_pem"].encode() + material["key_pem"].encode()
                 path = store / ("%s-%s.pem" % (scope[:16], hashlib.sha256(data).hexdigest()[:16]))
                 write_file(path, data)
-                scopes.append({"names": sorted(chosen["sans"]), "file": str(path)})
-        return sorted(scopes, key=lambda s: s["file"]), covered
+                scopes.append({"names": served[scope], "file": str(path)})
+        # Only a wildcard could answer for a refused name.
+        below = {n[2:] for s in scopes for n in s["names"] if n.startswith("*.")}
+        return sorted(scopes, key=lambda s: s["file"]), [
+            n for n in refused if not n.startswith("*.") and n.partition(".")[2] in below]
 
     def _can_listen(self, family, port):
         with socket.socket(family) as probe:
@@ -274,7 +276,7 @@ ops = ["Login", "NewProxy", "NewUserConn"]
             except OSError:
                 return False
 
-    def frontend(self, cfg, enabled, scopes):
+    def frontend(self, cfg, enabled, scopes, refused=()):
         """Tell the ordinary frontend renderer what web publishing needs from it."""
         import drlink_mcp_tls as tls
         import frp_frontend as frontend
@@ -286,7 +288,7 @@ ops = ["Login", "NewProxy", "NewUserConn"]
             port = int(cfg.get("frp_control_public_port") or 443)
             serving = lambda listen: re.search(r"^\s*listen %s(\s|;)" % re.escape(listen), current, re.M) is not None
             wanted = {
-                "schema": 1, "scopes": scopes,
+                "schema": 1, "scopes": scopes, "refused": list(refused),
                 "http": not self.installed or serving("80 default_server") or self._can_listen(socket.AF_INET, 80),
                 "ipv6": self.installed and Path("/proc/net/if_inet6").exists()
                 and (serving("[::]:%d" % port) or self._can_listen(socket.AF_INET6, port)),
@@ -332,7 +334,7 @@ ops = ["Login", "NewProxy", "NewUserConn"]
             # need attention, so that switching one on again is immediate.
             lanes, owners = self.lanes(), {e["owner_id"]: set() for e in known}
             for entry in entries:
-                owners[entry["owner_id"]].add(entry["id"])
+                owners[entry["owner_id"]].add(entry["key"])
             if enabled:
                 self.systemctl("enable", "--now", *UNITS)
             # A lane made for other Server state is somebody else's. Whatever is
@@ -344,14 +346,14 @@ ops = ["Login", "NewProxy", "NewUserConn"]
             ended = self.apply(bool(gone)).get("ended", 0)
             self.remove_lanes(gone)
             self.trust(entries)
-            scopes, covered = self.certificates(
-                {e["hostname"]: e["id"] for e in entries if e["tls_mode"] == "server"}, enabled)
+            scopes, refused = self.certificates(
+                {e["hostname"]: e["key"] for e in entries if e["tls_mode"] == "server"}, enabled)
             for owner, ids in owners.items():
                 self.ensure_lane(owner, ids, epoch, lanes)
             if lanes:
                 self.systemctl("enable", "--now", *(UNIT % lane["lane"] for lane in lanes.values()))
             applied = self.apply(enabled)
-            self.frontend(cfg, enabled, scopes)
+            self.frontend(cfg, enabled, scopes, refused)
             # Only now may the Agents connect: the relay already expects them.
             self.agents(cfg, entries, lanes)
             if not enabled:
@@ -391,8 +393,8 @@ ops = ["Login", "NewProxy", "NewUserConn"]
         wanted = set()
         for owner, lane in lanes.items():
             services = [{"name": e["proxy_name"], "host": e["target_host"], "port": e["target_port"],
-                         "remote_port": lane["ports"][e["id"]]}
-                        for e in entries if e["owner_id"] == owner and e["id"] in lane["ports"]]
+                         "remote_port": lane["ports"][e["key"]]}
+                        for e in entries if e["owner_id"] == owner and e["key"] in lane["ports"]]
             record = {"lane": lane["lane"], "identity": lane["identity"], "tls_name": lane["control_name"],
                       "server_host": frp_server_config.control_host(cfg),
                       "server_port": int(cfg.get("frp_control_public_port") or 443),
@@ -462,7 +464,8 @@ ops = ["Login", "NewProxy", "NewUserConn"]
         stamp = self._stamp()
         if force or stamp != self.stamp:
             self.reconcile()
-            self.stamp = self._stamp()
+            # The state from before: a change that was stored meanwhile must still be seen as one.
+            self.stamp = stamp
 
 
 def prerequisites(root, cfg):
@@ -667,9 +670,15 @@ def main(argv=None):
     from drlink_control_db import db_path
     from drlink_db_watch import get_watcher
 
+    import threading
+
+    import drlink_web_check
+
     stopped = []
     for number in (signal.SIGTERM, signal.SIGINT):
         signal.signal(number, lambda *_: stopped.append(1))
+    # A thread of its own: DNS and other hosts may be slow, a change of access must not be.
+    threading.Thread(target=drlink_web_check.Watcher().run, args=(lambda: stopped,), daemon=True, name="external-check").start()
     serve(manager, socket.socket(fileno=3), lambda: stopped, get_watcher(db_path()))
     return 0
 

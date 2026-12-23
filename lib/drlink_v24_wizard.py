@@ -2007,9 +2007,10 @@ def _web_object_application(plane, service, *, agent):
 
 def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None):
     """One shared FQDN review/edit flow. No runtime write before Apply."""
-    from frp_hostname import normalize_public_hostname, WEB_ORIGIN_FIELDS, WEB_ORIGIN_CLI_FIELDS, normalize_web_origin_fields
+    from frp_hostname import normalize_requested_hostname, WEB_ORIGIN_FIELDS, WEB_ORIGIN_CLI_FIELDS, normalize_web_origin_fields
     import drlink_mgmt_sync as mgmt
-    from drlink_v24_cli import _agent_web_running, _connect_pending_web, _print_pending_web
+    import drlink_web_names as web_names
+    from drlink_v24_cli import _agent_web_running, _connect_pending_web, _print_pending_web, _sync_web
     managed = client is not None
     if managed:
         current = v24.pending_web_managed_record(plane,client["id"],name)
@@ -2045,14 +2046,40 @@ def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None):
                       hostname_intent="explicit" if initial.get("public_hostname") else "auto")
     original = dict(values)
     session = WizardSession("remote-service",name,"edit" if current else "create")
+
+    def look(hostname):
+        """The name this would become, from the Server; it is taken only when the plan is applied."""
+        try:
+            if not managed:
+                return mgmt.preview_web_name_on_server(catalog,root=plane.root,name=name,hostname=hostname)
+            from frp_server_config import load_config
+            return web_names.preview(plane,client["id"],name,hostname,
+                                     config=load_config(Path(plane.root or "/") / "etc/drlink/config.json"))
+        except (ControlPlaneError,OSError) as exc:
+            _emit(io,"ERROR: %s" % exc)
+            return None
+
+    seen = None
     while True:
         session.draft = dict(values)
+        if values["public_hostname"] != original["public_hostname"] or not current:
+            if seen is None or seen[0] != values["public_hostname"]:
+                seen = (values["public_hostname"],look(values["public_hostname"]))
+        else:
+            seen = None
+        expected = (seen[1] if seen else None) or {}
+        shown = expected.get("hostname") or values["public_hostname"]
+        if (expected.get("hostname_intent") or values["hostname_intent"]) == "auto" and shown != "auto":
+            shown += " (automatic; Edit changes it)"
+        dns = expected.get("dns") or {}
         action = _review_menu(io,session,[
             "Name        : %s" % name,
             "Destination : %s" % values["destination"],
             "Service     : %s" % values["service"],
-            "Publication : FQDN (PENDING_INGRESS; not exposed)",
-            "Hostname    : %s" % values["public_hostname"],
+            "Publication : FQDN",
+            "Hostname    : %s" % shown,
+            *(["DNS         : %s" % dns["detail"]] if dns.get("detail") and dns.get("state") != "NOT_CHECKED" else []),
+            *(["To do       : %s" % dns["advice"]] if dns.get("advice") else []),
             "Application : %s" % values["application"],
             "Public Scheme: %s" % values["public_scheme"],
             "TLS Mode    : %s" % (values["tls_mode"] or "-"),
@@ -2074,18 +2101,16 @@ def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None):
                 values["service"] = _ask_choice(io,"Service Object",_supported_service_object_names(plane))
             elif field == "Hostname":
                 def validate(value):
-                    if value == "auto":
-                        return None
                     try:
-                        if normalize_public_hostname(value):
-                            return None
+                        normalize_requested_hostname(value)
                     except ValueError as exc:
                         return str(exc)
-                    return "Enter auto or a DNS hostname."
-                host = _ask_text(io,"Hostname (auto or FQDN)",default=values["public_hostname"],validate=validate)
+                    return None
+                host = _ask_text(io,"Hostname (auto, a name such as portal, or a full DNS name)",
+                                 default=values["public_hostname"],validate=validate)
                 if host != values["public_hostname"]:
-                    values["public_hostname"] = host if host=="auto" else normalize_public_hostname(host)
-                    values["hostname_intent"] = "auto" if host=="auto" else "explicit"
+                    values["public_hostname"] = normalize_requested_hostname(host)
+                    values["hostname_intent"] = "auto" if values["public_hostname"]=="auto" else "explicit"
             elif field == "Application":
                 values["application"] = _ask_choice(io,"Origin application",["http","https"])
             elif field == "Public Scheme":
@@ -2128,10 +2153,12 @@ def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None):
         selector = mgmt.pending_web_selector_review(catalog,values["destination"],values["service"])
         if managed:
             result = v24.change_pending_web_managed(plane,client["id"],name,fields,reviewed=reviewed,selector_review=selector)
+            _sync_web(plane)
         else:
             result = v24.change_pending_web_agent(plane,name,fields,reviewed=reviewed,selector_review=selector)
             _connect_pending_web(plane,result)
-        _print_pending_web(result,observed={} if managed else _agent_web_running(plane))
+        _print_pending_web(result,observed={} if managed else _agent_web_running(plane),
+                           **({"edit":"set managed-host %s remote-service" % client["id"]} if managed else {}))
         return 0
 
 
@@ -2260,7 +2287,7 @@ def run_remote_service_wizard(plane: ControlPlane, name: str) -> int:
             if (not existing and not session.inline
                     and v24.agent_new_web_fqdn_first(plane, name, service)
                     and _ask_choice(io, "Publication (new Web service)",
-                                    ["FQDN (default; reserved, not exposed)",
+                                    ["FQDN (default)",
                                      "Port (legacy, explicit)"]).startswith("FQDN")):
                 return _reviewed_web_wizard(plane,io,name,initial=session.draft)
             action = _review_menu(
@@ -2362,6 +2389,13 @@ def run_managed_remote_service_wizard(plane: ControlPlane, host: str, name: str)
                     else bool((existing or {}).get("enabled", True))
                 ),
             )
+            if (not existing and not session.inline
+                    and v24.managed_new_web_fqdn_first(plane, client["id"], name, service)
+                    and _ask_choice(io, "Publication (new Web service)",
+                                    ["FQDN (default)",
+                                     "Port (legacy, explicit)"]).startswith("FQDN")):
+                return _reviewed_web_wizard(plane,io,name,client=client,initial={
+                    "destination": destination, "service": service, "enabled": enabled})
             stored_hostname = (existing or {}).get("public_hostname")
 
             def validate_managed_public_hostname(value):
@@ -2389,12 +2423,6 @@ def run_managed_remote_service_wizard(plane: ControlPlane, host: str, name: str)
                 hostname = normalize_public_hostname_change(stored_hostname, hostname) or ""
             session.draft = {"destination": destination, "service": service, "enabled": enabled,
                              "public_hostname": hostname}
-            if (not existing and not session.inline
-                    and v24.managed_new_web_fqdn_first(plane, client["id"], name, service)
-                    and _ask_choice(io, "Publication (new Web service)",
-                                    ["FQDN (default; reserved, not exposed)",
-                                     "Port (legacy, explicit)"]).startswith("FQDN")):
-                return _reviewed_web_wizard(plane,io,name,client=client,initial=session.draft)
             action = _review_menu(io, session, [
                 "Managed Host : %s" % (client["label"] or client["id"]),
                 "Name         : %s" % name,

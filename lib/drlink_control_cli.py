@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from pathlib import Path
 from typing import Optional
 
 from drlink_control_db import SCHEMA_VERSION, ControlPlaneError, SchemaTooNewError, DatabaseCorruptError
@@ -1616,6 +1617,106 @@ def _serve_certificates(plane):
     _sync_web(plane)
 
 
+def _read_secret(label):
+    """A secret from the terminal without echo, or from a pipe. Never from the command line."""
+    if sys.stdin.isatty():
+        import getpass
+        return getpass.getpass(label).strip()
+    return sys.stdin.readline().strip()
+
+
+def _print_wildcard(plane):
+    view = mcp_tls.wildcard_status(plane.root)
+    provider, certificate = view.get("provider") or {}, view.get("certificate") or {}
+    for label, value in (("Certificate for", view["name"] or "-"), ("State", view["state"]), ("Detail", view["detail"]),
+                         ("DNS provider", "%s (zone %s)" % (provider["provider"], provider.get("zone") or "-") if provider else "not set"),
+                         ("Valid until", certificate.get("not_after")), ("Issuer", certificate.get("issuer"))):
+        if value:
+            sys.stdout.write("%-16s: %s\n" % (label, value))
+    return view
+
+
+def _wildcard_certificate(plane, rest):
+    """One certificate for all published names, obtained and renewed through the DNS provider."""
+    import drlink_dns01 as dns01
+    from frp_server_config import load_config, publication_domain
+    usage = "Usage: system certificate remote-service wildcard set cloudflare [staging] | status | check | renew | remove"
+    op = rest[0] if rest else "status"
+    if op == "set":
+        if rest[1:] not in (["cloudflare"], ["cloudflare", "staging"]):
+            raise SystemExit(usage)
+    elif len(rest) > 1 or op not in ("status", "check", "renew", "remove"):
+        raise SystemExit(usage)
+    if op == "status":
+        _print_wildcard(plane)
+        return 0
+    if op == "remove":
+        if not _confirm_from_stdin("Remove the DNS provider and its API token from this Server? The present certificate stays in use, "
+                                   "but it is not renewed any more. [y/N]"):
+            sys.stdout.write("Cancelled. No changes applied.\n")
+            return 1
+        done = mcp_tls.stop_wildcard_renewal(plane.root)
+        mcp_tls._audit(plane, "remote_service_dns_provider_removed", hostname="", purpose="remote-service")
+        sys.stdout.write("DNS provider removed. Delete the API token at the provider as well.\n")
+        if done["left"]:
+            sys.stdout.write("Attention: a check record may remain in DNS (%s*): %s\n" % (dns01.CHALLENGE, done["left"]))
+        _print_wildcard(plane)
+        return 0
+    domain = publication_domain(load_config(Path(plane.root or "/") / "etc/drlink/config.json"))
+    if not domain:
+        raise SystemExit("Set the domain of the published names first: set server publication-domain <DOMAIN>")
+    try:
+        previous = dns01.load_settings(plane.root)
+    except dns01.Dns01Error:
+        if op != "set":
+            raise
+        previous = None
+    if op == "set":
+        sys.stdout.write("The token needs %s.\n" % dns01.Cloudflare.permissions)
+        settings = {"schema": 1, "provider": rest[1], "token": _read_secret("Cloudflare API token: "),
+                    "directory": mcp_tls.LE_STAGING_DIRECTORY if len(rest) == 3 else mcp_tls.LE_PRODUCTION_DIRECTORY,
+                    "contact_email": mcp_tls.load_state(plane).get("contact_email") or ""}
+    elif previous is None:
+        raise SystemExit("No DNS provider is set. Run: system certificate remote-service wildcard set cloudflare")
+    else:
+        settings = previous
+    if op in ("set", "check"):
+        try:
+            with mcp_tls.acquire_tls_issuance_lock(mcp_tls._root(plane.root)):
+                found = dns01.check(plane.root, settings, domain)
+        except dns01.Dns01Error as exc:
+            raise SystemExit("%s (%s)%s" % (exc, exc.code, "\nNothing was changed." if op == "set" else "")) from exc
+        except mcp_tls.LockTimeout as exc:
+            raise SystemExit("Another certificate operation is running; try again.") from exc
+        sys.stdout.write("Token accepted: zone %s, records at %s can be made and removed.\n" % (found["zone"], found["challenge"]))
+        if found["zones_visible"] > 1:
+            sys.stdout.write("Attention: this token can see %d zones. A token for %s alone is safer.\n" % (
+                found["zones_visible"], found["zone"]))
+        if op == "check":
+            _print_wildcard(plane)
+            return 0
+        dns01.save_settings(plane.root, {**settings, "zone": found["zone"]})
+        mcp_tls._audit(plane, "remote_service_dns_provider_set", hostname="*." + domain, extra={"provider": rest[1]},
+                       purpose="remote-service")
+        current = mcp_tls.wildcard_certificate(plane.root, domain)
+        if current and current["state"] == "STAGED" and int(current["days_remaining"]) > mcp_tls.RENEWAL_DAYS_BEFORE_EXPIRY and (
+                current["renewal_mode"] != "AUTO_ACME" or previous and previous["directory"] == settings["directory"]):
+            sys.stdout.write("The present certificate stays. To replace it now: system certificate remote-service wildcard renew\n")
+            _print_wildcard(plane)
+            return 0
+    sys.stdout.write("Requesting a certificate for *.%s. This takes up to three minutes...\n" % domain)
+    sys.stdout.flush()
+    try:
+        mcp_tls.obtain_wildcard(plane)
+    except (OSError, ValueError, McpTlsError) as exc:
+        sys.stdout.write("The certificate was not obtained: %s\n" % exc)
+        _print_wildcard(plane)
+        return 1
+    _serve_certificates(plane)
+    _print_wildcard(plane)
+    return 0
+
+
 def _remote_service_certificate(plane: ControlPlane, rest):
     """Separate staged web material from legacy MCP activation."""
     import drlink_v24 as v24
@@ -1626,8 +1727,11 @@ def _remote_service_certificate(plane: ControlPlane, rest):
         if rest == ["status"]:
             sys.stdout.write(json.dumps({"purpose": "remote-service", "certificates":
                 _certificates_in_use(plane, mcp_tls.remote_service_certificate_status(plane.root)),
+                "wildcard":mcp_tls.wildcard_status(plane.root),
                 "origin_trust":mcp_tls.remote_service_origin_trust_status(plane.root)}, indent=2) + "\n")
             return 0
+        if rest and rest[0] == "wildcard":
+            return _wildcard_certificate(plane, rest[1:])
         if rest and rest[0] in ("issue","renew"):
             required=2 if rest[0]=="issue" else 3
             auto_renew=len(rest)==required+1 and rest[-1]=="auto-renew"
@@ -1677,7 +1781,7 @@ def _remote_service_certificate(plane: ControlPlane, rest):
             _serve_certificates(plane)
             sys.stdout.write(json.dumps(view, indent=2) + "\n")
             return 0
-        raise SystemExit("Usage: system certificate remote-service status | issue <FQDN> [auto-renew] | renew <FQDN> <REVISION> [auto-renew] | import <CERT> <KEY> [CHAIN] | rollback <SCOPE> <REVISION> | revoke <SCOPE> <REVISION> | import-origin-trust <NAME> <CA>")
+        raise SystemExit("Usage: system certificate remote-service status | issue <FQDN> [auto-renew] | renew <FQDN> <REVISION> [auto-renew] | import <CERT> <KEY> [CHAIN] | rollback <SCOPE> <REVISION> | revoke <SCOPE> <REVISION> | import-origin-trust <NAME> <CA> | wildcard set cloudflare [staging] | wildcard status|check|renew|remove")
     except McpTlsError as exc:
         raise SystemExit("%s (%s)" % (exc, exc.failure_class)) from exc
 
@@ -1699,6 +1803,8 @@ def _system_certificate(plane: ControlPlane, rest):
             "  system certificate remote-service import-origin-trust <NAME> <CA>\n"
             "  system certificate remote-service rollback <SCOPE> <REVISION>\n"
             "  system certificate remote-service revoke <SCOPE> <REVISION>\n"
+            "  system certificate remote-service wildcard set cloudflare [staging]\n"
+            "  system certificate remote-service wildcard status|check|renew|remove\n"
         )
     op = rest[0]
     root = plane.root

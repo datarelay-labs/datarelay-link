@@ -508,7 +508,7 @@ none of them can stop or widen the others:
 | `drlink-web-authority` | `drlink-web-authority` | Reads the Control DB and says who may connect. Read-only, no network, no management function. |
 | `drlink-web-manager` | root, no network request reaches it | Creates and removes the private connections, signs Agent certificates, hands nginx its certificates. |
 | `drlink-web-lane@ID` | one dynamic account each | A stock FRPS for one Agent on a loopback address of its own. |
-| `drlink-web-client` (Agent) | `drlink-web` | A stock frpc that carries only published names. |
+| Agent web connection | Linux `drlink-web`, macOS `_drlinkweb`, Windows LOCAL SERVICE | A stock frpc that carries only published names: the unit `drlink-web-client`, the launchd job `com.datarelay.drlink.web`, or the task `DataRelayLinkWeb`. |
 
 **Admission.** For every new connection the relay asks the authority whether its views are still current, and
 the authority looks at the database again after the question arrived. No answer, a late answer (2 s), a damaged
@@ -526,6 +526,18 @@ published services.
 **Change order.** The Control DB commit comes first. The manager then prepares the private connection, the
 authority gives the relay the new views, and only then is the Agent told to connect. Taking something away
 returns after the connections that it carried have ended.
+
+**Names.** The Server alone gives a hostname, in the transaction that stores it. DNS is asked before that
+transaction, never inside it. The web manager checks every published name from outside, beside its other work:
+DNS, connection, certificate, answer. Only a name that was verified this way is shown as working, may replace an
+older hostname, or lets a move release its Port. A name and the name that it replaces are two entries of the same
+service, each with a proxy of its own, so withdrawing one does not touch the connections of the other.
+
+**Certificate for all names.** With a DNS provider set, the ordinary certificate renewal also keeps one wildcard
+certificate for the publication domain, proven by DNS-01. Every TXT record is written down in
+`/var/lib/drlink/tls/dns01/pending.json` before it is made; a process that stops leaves that list, and the next run
+removes exactly those records by their content. The provider's API token is in `settings.json` beside it, readable
+by root only. It is part of a Server backup and never of a support bundle, an export, a log or the output of a command.
 
 **Private connections.** Each Agent has a certificate authority, an FRPS process, a loopback address and a
 gate secret of its own. The Agent makes its key itself and gets a certificate for 30 days over the signed

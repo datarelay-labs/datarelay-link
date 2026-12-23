@@ -1408,7 +1408,10 @@ class ControlPlane:
                     info = None
                 if info is not None and not stat.S_ISREG(info.st_mode):
                     raise ControlPlaneError("Cannot complete runtime rollback: artifact path is not a regular file.")
-                target.write_bytes(data)
+                if info is None or target.read_bytes() != data:
+                    part = target.with_name(name + ".tmp")
+                    part.write_bytes(data)
+                    part.replace(target)
                 os.chmod(target, 0o600)
             except ControlPlaneError:
                 raise
@@ -1417,10 +1420,17 @@ class ControlPlane:
                     "Cannot complete runtime rollback: artifact could not be inspected, written, or secured."
                 ) from exc
 
-    def _rollback_precommit_runtime(self, runtime_snapshot: dict[str, bytes]) -> None:
+    def _rollback_precommit_runtime(self, runtime_snapshot: Optional[dict[str, bytes]]) -> None:
+        """Give the open transaction up. Its runtime files go back first, while no other writer can start."""
+        restored = True
         try:
-            self._restore_runtime_activation_snapshot(runtime_snapshot)
-        except Exception:
+            if runtime_snapshot is not None:
+                self._restore_runtime_activation_snapshot(runtime_snapshot)
+        except Exception as exc:
+            LOG.warning("runtime rollback failed: %s", exc)
+            restored = False
+        self._rollback_open_transaction()
+        if not restored:
             self._mark_generation_failed("activation failed; runtime rollback incomplete")
             raise ControlPlaneError(
                 "ERROR:\nApply failed and automatic rollback was not fully successful.\n\n"
@@ -1555,7 +1565,6 @@ class ControlPlane:
             self.compile_runtime()
             self._commit_open_transaction()
         except BaseException:
-            self._rollback_open_transaction()
             self._rollback_precommit_runtime(artifacts)
             raise
 
@@ -1798,14 +1807,14 @@ class ControlPlane:
         # generation mismatches to live fail-closed authorization readers.
         checkpoint = None
         runtime_checkpoint = None
-        if compile_runtime and self._activation_should_run():
-            if activate_before_commit:
-                runtime_checkpoint = self._runtime_activation_snapshot()
-            else:
-                checkpoint = self._pre_activation_checkpoint()
+        if compile_runtime and not activate_before_commit and self._activation_should_run():
+            checkpoint = self._pre_activation_checkpoint()
         public_expected_revision = self._public_expected_revision()
         self.conn.execute("BEGIN IMMEDIATE")
         try:
+            if compile_runtime and activate_before_commit and self._activation_should_run():
+                # Under the write lock: another writer's files are neither read half-way nor restored later.
+                runtime_checkpoint = self._runtime_activation_snapshot()
             if public_expected_revision is not None:
                 current = self.current_revision()
                 if current != public_expected_revision:
@@ -1875,27 +1884,19 @@ class ControlPlane:
             self._cleanup_activation_checkpoint(checkpoint)
             raise
         except ConfirmationRequired:
-            self._rollback_open_transaction()
-            if runtime_checkpoint is not None:
-                self._rollback_precommit_runtime(runtime_checkpoint)
+            self._rollback_precommit_runtime(runtime_checkpoint)
             self._cleanup_activation_checkpoint(checkpoint)
             raise
         except ConcurrencyError:
-            self._rollback_open_transaction()
-            if runtime_checkpoint is not None:
-                self._rollback_precommit_runtime(runtime_checkpoint)
+            self._rollback_precommit_runtime(runtime_checkpoint)
             self._cleanup_activation_checkpoint(checkpoint)
             raise
         except ControlPlaneError:
-            self._rollback_open_transaction()
-            if runtime_checkpoint is not None:
-                self._rollback_precommit_runtime(runtime_checkpoint)
+            self._rollback_precommit_runtime(runtime_checkpoint)
             self._cleanup_activation_checkpoint(checkpoint)
             raise
         except Exception as exc:
-            self._rollback_open_transaction()
-            if runtime_checkpoint is not None:
-                self._rollback_precommit_runtime(runtime_checkpoint)
+            self._rollback_precommit_runtime(runtime_checkpoint)
             self._cleanup_activation_checkpoint(checkpoint)
             if isinstance(exc, sqlite3.IntegrityError) and 'unique constraint' in str(exc).lower():
                 raise ConcurrencyError(
@@ -3401,6 +3402,22 @@ class ControlPlane:
         return self._mutate("unset client-group %s" % name, "delete client group", write)
 
     # --- published services / presets -------------------------------------
+    def review_web_name(self, owner_id: str, name: str, hostname: Optional[str]):
+        """Ask DNS about a name that is about to be given; None when the present name stays."""
+        import drlink_web_names as web_names
+
+        old = self.conn.execute(
+            "SELECT id,publication_intent_json FROM published_services WHERE client_id=? AND name=? COLLATE NOCASE "
+            "AND released=0 AND publication_mode='fqdn'", (owner_id, name)).fetchone()
+        if old is not None:
+            intent = json.loads(old["publication_intent_json"])
+            if hostname is None or (hostname == "auto" and intent.get("hostname_intent") == "auto"):
+                return None
+        try:
+            return web_names.review(self, owner_id, name, hostname, existing=old["id"] if old else None)
+        except (OSError, ValueError) as exc:
+            raise ControlPlaneError(str(exc)) from exc
+
     def reserve_pending_web_publication(
         self, client_sel: str, name: str, *, destination: str, service: str,
         enabled: bool, application: Optional[str] = None,
@@ -3411,17 +3428,20 @@ class ControlPlane:
         expected_prior_selector: Optional[dict] = None,
         origin_fields: Optional[dict] = None,
         origin_contract: bool = False,
+        name_review=None,
     ) -> dict:
-        """Reserve a new FQDN in the authoritative publication transaction.
+        """Publish by hostname, or change such a publication, in one transaction.
 
-        Internal HSI staging boundary only: no socket, FRP reservation, active
-        route, or legacy Agent exposure. Existing port migration is deliberately
-        rejected until reviewed runtime cutover and rollback are implemented.
+        ``name_review`` is what DNS said about the names this request may get
+        (``drlink_web_names.review``). A caller that holds a lock asks before it
+        takes the lock; otherwise it is asked here, before the transaction.
+        A Port service is moved by ``drlink_web_publication.start_move`` instead.
         """
         from drlink_upgrade_reconcile import resolve_authoritative_remote_target
-        from frp_server_config import load_config, publication_domain
+        from frp_server_config import load_config
         from frp_hostname import normalize_public_hostname, WEB_ORIGIN_FIELDS, normalize_web_origin_fields
         from frp_frontend import web_ingress_reserved_hosts
+        import drlink_web_names as web_names
 
         name = _validate_name(name, "Remote Service name")
         if type(enabled) is not bool:
@@ -3440,6 +3460,8 @@ class ControlPlane:
             raise ControlPlaneError("Prior FQDN selector review requires publication version and Server epoch")
         owner_id = self.require_client(client_sel)["id"]
         receipt = {}
+        if name_review is None and assigned_hostname is None:
+            name_review = self.review_web_name(owner_id, name, hostname)
 
         def canonical(value):
             try:
@@ -3515,7 +3537,6 @@ class ControlPlane:
             cfg_path = Path(self.root or "/") / "etc/drlink/config.json"
             try:
                 cfg = load_config(cfg_path)
-                domain = publication_domain(cfg)
                 reserved = web_ingress_reserved_hosts(self,config=cfg)
             except Exception as exc:
                 raise ControlPlaneError("Cannot validate Server publication domain/control identities") from exc
@@ -3530,7 +3551,8 @@ class ControlPlane:
                 # the configured automatic publication domain has changed.
                 # Never replace an unavailable assignment with a fresh one.
                 assigned = canonical(assigned_hostname)
-                if not assigned or assigned != assigned_hostname or unavailable(assigned):
+                own = {n["hostname"] for n in (web_names.names(self).get(old["id"] if old else "") or {}).get("previous", ())}
+                if not assigned or assigned != assigned_hostname or (assigned not in own and unavailable(assigned)):
                     raise ControlPlaneError("Assigned automatic FQDN is invalid, reserved or already assigned")
                 host_intent = "auto"
             elif old and (hostname is None or (hostname == "auto" and prior.get("hostname_intent") == "auto")):
@@ -3538,10 +3560,9 @@ class ControlPlane:
                 if unavailable(assigned):
                     raise ControlPlaneError("Existing FQDN now conflicts with Server control identity")
             else:
-                from frp_frontend import choose_web_publication_hostname
                 try:
-                    assigned,host_intent=choose_web_publication_hostname(self,owner_id,name,
-                        config=cfg,hostname=hostname,existing=old["id"] if old else None)
+                    assigned,host_intent=web_names.choose(self,owner_id,name,
+                        config=cfg,hostname=hostname,existing=old["id"] if old else None,reviewed=name_review)
                 except ValueError as exc:
                     raise ControlPlaneError(str(exc)) from exc
             try:
@@ -3564,6 +3585,10 @@ class ControlPlane:
                        "public_port":None,"publication_mode":"fqdn","state":"PENDING_INGRESS",**intent}
             if expected_epoch is not None:
                 receipt["server_epoch"] = expected_epoch
+            if name_review is not None and name_review.checked and assigned in name_review.verdicts:
+                verdict = name_review.verdict(assigned)
+                receipt["dns"] = {"state":verdict["state"],"detail":verdict["detail"],
+                                  "advice":web_names.advice(verdict,cfg)}
             meta = self.conn.execute("SELECT * FROM remote_service_meta WHERE service_id=?", (sid,)).fetchone()
             if old and meta and old["publication_intent_json"] == raw and old["public_hostname"] == assigned and (
                 old["target_host"],old["target_port"],old["target_mode"],meta["service_object_id"],
@@ -3574,6 +3599,13 @@ class ControlPlane:
             now = utc_now_iso()
             if old:
                 receipt["generation"] += 1
+                if assigned != old["public_hostname"]:
+                    from drlink_web_publication import publishing_enabled
+                    web_names.replace(self,sid,old["public_hostname"],assigned,now=int(time.time()),
+                                      keep=bool(prior.get("desired_enabled")) and publishing_enabled(self.root))
+                    kept = web_names.names(self)[sid]["previous"]
+                    if kept:
+                        receipt["previous_hostname"] = kept[0]["hostname"]
                 self.conn.execute("UPDATE published_services SET target_host=?,target_port=?,target_mode=?,"
                     "public_hostname=?,publication_intent_json=?,row_version=row_version+1,updated_at=? WHERE id=?",
                     (target["target_host"],target["target_port"],target["target_mode"],assigned,raw,now,sid))
@@ -3626,6 +3658,8 @@ class ControlPlane:
                     (row["id"],client_id,row["name"])).fetchone():
                 raise ControlPlaneError("Pending FQDN has an unexpected port reservation")
             self.conn.execute("DELETE FROM published_services WHERE id=?", (row["id"],))
+            from drlink_web_names import forget
+            forget(self.conn, row["id"])
             return {"entity":{"type":"published-service","id":row["id"],"name":row["name"]},
                     "operation":"cancel-fqdn","after":"Cancelled unexposed FQDN reservation"}
         self._mutate("cancel pending web publication %s" % name, "cancel pending web publication", write)
@@ -10181,6 +10215,15 @@ def _network_text(value) -> Optional[str]:
         return str(ipaddress.ip_network(value, strict=False))
     except ValueError:
         return None
+
+
+def published_name_record(conn, key, value) -> None:
+    """Keep, or with None drop, the naming record of a publication."""
+    _require_write_transaction(conn, "published name record")
+    if value is None:
+        conn.execute("DELETE FROM system_meta WHERE key=?", (key,))
+    else:
+        conn.execute("INSERT OR REPLACE INTO system_meta(key,value) VALUES(?,?)", (key, value))
 
 
 def published_service_port_to_hostname(conn, service_id, *, hostname, intent, move_key) -> None:

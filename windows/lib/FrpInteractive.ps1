@@ -175,8 +175,20 @@ function Invoke-FrpInteractivePendingWebWizard {
         foreach ($field in @('originHost','originTlsName','originTrustRef')) {
             if ($plan.item.$field) {Write-Host ('  {0}: {1}' -f $field,$plan.item.$field)}
         }
-        Write-Host ('  Hostname: {0} ({1})' -f $(if ($plan.item.publicHostname) {$plan.item.publicHostname} else {'auto assignment on Apply'}),$plan.item.hostnameIntent)
-        Write-Host '  PENDING_INGRESS; not exposed. No public port or active route.'
+        $asked=if ($plan.item.hostnameIntent -ceq 'auto') {'auto'} else {$plan.item.publicHostname}
+        $shown=if ($plan.item.publicHostname) {$plan.item.publicHostname} else {'named by the Server on Apply'}
+        $preview=$null
+        if (-not $Current -or $asked -cne $(if ($Current.hostname_intent -ceq 'auto') {'auto'} else {$Current.public_hostname})) {
+            try { $preview=Get-FrpV24WebNamePreview -Name $Name -Hostname $asked -Catalog $Catalog }
+            catch { Write-Host $_.Exception.Message }
+        }
+        if ($preview) { $shown=$preview.hostname }
+        Write-Host ('  Hostname: {0}{1}' -f $shown,$(if ($plan.item.hostnameIntent -ceq 'auto') {' (automatic; Edit changes it)'} else {''}))
+        if ($preview -and $preview.dns.detail -and $preview.dns.state -cne 'NOT_CHECKED') { Write-Host ('  DNS: {0}' -f $preview.dns.detail) }
+        if ($preview -and $preview.dns.advice) { Write-Host ('  To do: {0}' -f $preview.dns.advice) }
+        if ($Current -and $preview -and $preview.hostname -cne $Current.public_hostname) {
+            Write-Host ('  {0} keeps working until the new hostname is verified from outside.' -f $Current.public_hostname)
+        }
         Write-Host '  1. Apply  2. Edit  0. Cancel'
         $choice=Read-FrpInteractiveLine -Prompt 'Select: ' -NoCompletion
         if ($null -eq $choice -or $choice -eq '0') { Write-Host 'No changes were applied.'; return }
@@ -188,7 +200,7 @@ function Invoke-FrpInteractivePendingWebWizard {
             }
             try {
                 $rc=Invoke-FrpWithClientLock {
-                    Invoke-FrpV24PendingWebChange -Name $Name -Fields $plan.fields -Reviewed $plan.review
+                    Invoke-FrpV24PendingWebChange -Name $Name -Fields $plan.fields -Reviewed $plan.review -Connect
                 }
                 if ($rc -ne 0) { Write-Host ('Command failed with exit code {0}.' -f $rc) }
             } catch { Write-Host $_.Exception.Message }
@@ -220,8 +232,8 @@ function Invoke-FrpInteractivePendingWebWizard {
                 if ($value) {$candidate['application']=$value.ToLowerInvariant()}
             }
             '5' {
-                $value=Read-FrpInteractiveLine -Prompt 'Hostname (auto or FQDN; blank preserves): ' -NoCompletion
-                if ($value -ceq 'auto') {
+                $value=Read-FrpInteractiveLine -Prompt 'Hostname (auto, a name such as portal, or a full DNS name; blank preserves): ' -NoCompletion
+                if ($value -ieq 'auto') {
                     $candidate['hostnameIntent']='auto'
                     $candidate.Remove('publicHostname')
                 } elseif ($value) {
@@ -304,16 +316,26 @@ function Invoke-FrpInteractiveRemoteWizard {
     if (-not $enabled) { $enabled = $enabledDefault }
     if ($enabled -notin @('enabled','disabled')) { Write-Host 'ERROR: invalid state. No changes were applied.'; return }
     Write-Host ("Remote Service: {0}; Destination: {1}; Service Object: {2}; State: {3}" -f $Name,$dest,$service,$enabled)
-    $webChoice=$false
+    $webChoice=$false; $webDefault=$false
     if (-not $existing -and $catalog) {
         $obj=@($catalog.serviceObjects | Where-Object { $_ -and $_.name -ieq $service })
         if ($obj.Count -eq 1 -and $obj[0].type -ceq 'tcp' -and
             (Test-FrpV24PendingWebCatalogMarker -Catalog $catalog)) {
             $webChoice=$true
+            $webDefault=Test-FrpV24NewWebFqdnFirst -Name $Name -Service $service -Catalog $catalog
         }
     }
     if ($webChoice) {
-        $answer=Read-FrpInteractiveLine -Prompt 'Apply port service [y], reserve FQDN instead [f], cancel [N]: ' -NoCompletion
+        if ($webDefault) {
+            Write-Host 'Publication (new Web service)'
+            Write-Host '  1. FQDN (default)  2. Port (legacy)  0. Cancel'
+            $answer=Read-FrpInteractiveLine -Prompt 'Select [1]: ' -NoCompletion
+            if ($null -eq $answer -or $answer -eq '0') { Write-Host 'No changes were applied.'; return }
+            $answer=@{''='f';'1'='f';'2'='y'}[[string]$answer]
+            if (-not $answer) { Write-Host 'Invalid selection. No changes were applied.'; return }
+        } else {
+            $answer=Read-FrpInteractiveLine -Prompt 'Apply port service [y], publish by hostname instead [f], cancel [N]: ' -NoCompletion
+        }
         if ($answer -ieq 'f') {
             try {
                 $catalog=Get-FrpV24Catalog -ReadOnly -RequireLive

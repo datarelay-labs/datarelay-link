@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import time
 from pathlib import Path
 
 BASE = Path("var/lib/drlink/web")
@@ -81,12 +82,17 @@ def assert_not_moving(plane, *, owner_id=None, publication_id=None, name=None):
 
 def start_move(plane, client_id, name, *, hostname="auto", origin=None) -> dict:
     """Publish a Port service by name as well. Both work until the move is finished."""
+    import drlink_web_names as web_names
     from drlink_control_db import ControlPlaneError
-    from frp_frontend import choose_web_publication_hostname
     from frp_hostname import normalize_web_origin_fields
     from frp_server_config import load_config
 
     result = {}
+    config = load_config(Path(plane.root or "/") / "etc/drlink/config.json")
+    try:
+        reviewed = web_names.review(plane, client_id, name, hostname, config=config)
+    except ValueError as exc:
+        raise ControlPlaneError(str(exc)) from exc
 
     def write():
         row = plane.conn.execute(
@@ -101,18 +107,18 @@ def start_move(plane, client_id, name, *, hostname="auto", origin=None) -> dict:
         if row["object_type"] != "tcp" or row["application"] not in ("http", "https"):
             raise ControlPlaneError("Only a Service Object declared as http or https can be published by hostname")
         try:
-            assigned, chosen = choose_web_publication_hostname(
-                plane, client_id, row["name"], hostname=hostname,
-                config=load_config(Path(plane.root or "/") / "etc/drlink/config.json"))
+            assigned, chosen = web_names.choose(
+                plane, client_id, row["name"], hostname=hostname, config=config, reviewed=reviewed)
             fields = normalize_web_origin_fields(origin or {}, application=row["application"], tls_mode="server")
         except ValueError as exc:
             raise ControlPlaneError(str(exc)) from exc
-        record = {"state": "BOTH", "hostname": assigned, "intent": {
+        record = {"state": "BOTH", "hostname": assigned, "since": int(time.time()), "intent": {
             "application": row["application"], "public_scheme": "https", "tls_mode": "server",
             "hostname_intent": chosen, "desired_enabled": True, **fields}}
         plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?)",
                            (MIGRATION_KEY + row["id"], json.dumps(record, sort_keys=True)))
-        result.update(record, id=row["id"], name=row["name"], port=row["public_port"])
+        result.update(record, id=row["id"], name=row["name"], port=row["public_port"], dns=reviewed.verdict(assigned),
+                      advice=web_names.advice(reviewed.verdict(assigned), config))
         return {"entity": {"type": "published-service", "id": row["id"], "name": row["name"]},
                 "operation": "move-start", "after": "Port %s and %s" % (row["public_port"], assigned)}
 
@@ -127,8 +133,8 @@ def cancel_move(plane, client_id, name) -> dict:
 
     def write():
         row = _moving_row(plane, client_id, name)
-        if moving(plane)[row["id"]]["state"] == "FINISHING":
-            raise ControlPlaneError("The move is being finished and can no longer be cancelled")
+        if moving(plane)[row["id"]]["state"] == "FINISHING" and _release_pending(plane, row):
+            raise ControlPlaneError("The Agent is releasing the Port now, so the move can no longer be cancelled")
         plane.conn.execute("DELETE FROM system_meta WHERE key=?", (MIGRATION_KEY + row["id"],))
         result.update(id=row["id"], name=row["name"], port=row["public_port"])
         return {"entity": {"type": "published-service", "id": row["id"], "name": row["name"]},
@@ -138,13 +144,30 @@ def cancel_move(plane, client_id, name) -> dict:
     return result
 
 
-def finish_move(plane, client_id, name) -> dict:
-    """Give up the Port. The Agent removes it; the name keeps serving throughout."""
+def _release_pending(plane, row) -> bool:
+    return plane.conn.execute("SELECT 1 FROM managed_remote_service_requests WHERE client_id=? AND name=? COLLATE NOCASE "
+                              "AND status='PENDING'", (row["client_id"], row["name"])).fetchone() is not None
+
+
+def finish_move(plane, client_id, name, *, verify=None) -> dict:
+    """Give up the Port. The Agent removes it; the name keeps serving throughout.
+
+    The name is verified first, from DNS to the answer of the service. Without
+    that the Port stays, because it may be the only address that works.
+    """
+    import drlink_web_check
+    from drlink_control_db import ControlPlaneError
     from drlink_v24 import queue_managed_remote_service
 
     row = _moving_row(plane, client_id, name)
     record = moving(plane)[row["id"]]
-    if record["state"] == "BOTH":
+    # A release that the Agent refused, or that was cancelled, is asked for again.
+    if record["state"] == "BOTH" or not _release_pending(plane, row):
+        seen = (verify or drlink_web_check.verify)(plane, record["hostname"], since=record.get("since", 0))
+        if seen["state"] != drlink_web_check.VERIFIED:
+            raise ControlPlaneError("Port %s stays, because https://%s is not verified yet.\n%s%s\n\nNo changes were applied." % (
+                row["public_port"], record["hostname"], seen["detail"], "\n" + seen["advice"] if seen.get("advice") else ""))
+
         def write():
             plane.conn.execute("UPDATE system_meta SET value=? WHERE key=?", (
                 json.dumps({**record, "state": "FINISHING"}, sort_keys=True), MIGRATION_KEY + row["id"]))
@@ -192,6 +215,13 @@ def agent_connection(root, client_id):
     return record["connection"]
 
 
+def preparing(plane, client_id, connection) -> list:
+    """Runtime names of an Agent that are stored, but not in ``connection`` as they are stored."""
+    given = {(s["name"], s["host"], s["port"]) for s in (connection or {}).get("services", ())}
+    return sorted(e["proxy_name"] for e in publications(plane) if e["owner_id"] == client_id and servable(e)
+                  and (e["proxy_name"], e["target_host"], e["target_port"]) not in given)
+
+
 def publishing_enabled(root) -> bool:
     try:
         return json.loads((Path(root or "/") / "etc/drlink/config.json").read_text(encoding="utf-8")).get("web_publishing") is True
@@ -200,7 +230,7 @@ def publishing_enabled(root) -> bool:
 
 
 def status(plane) -> dict:
-    """State of every published name for people: (state, reason)."""
+    """State of every publication for people: (state, reason). It ends at this Server; see ``external``."""
     root, result = Path(plane.root or "/"), {}
     entries = publications(plane)
     if not entries:
@@ -221,6 +251,8 @@ def status(plane) -> dict:
         except (OSError, ValueError) as exc:
             failure = "the authorization service is not running (%s); new connections are refused" % exc
     for entry in entries:
+        if entry["previous"]:
+            continue
         lane = live.get("lanes", {}).get(lane_id(entry["owner_id"]), {})
         if entry["problem"] and entry["problem"] != "Remote Service is being deleted" and entry["enabled"]:
             state = "PENDING_INGRESS", entry["problem"]
@@ -230,14 +262,23 @@ def status(plane) -> dict:
             state = "PENDING_INGRESS", "web publishing is off; run: set server web-publishing enabled"
         elif failure:
             state = "PENDING_INGRESS", failure
-        elif entry["id"] in problems:
-            state = "PENDING_INGRESS", problems[entry["id"]]
+        elif entry["key"] in problems:
+            state = "PENDING_INGRESS", problems[entry["key"]]
         elif not lane.get("tunnels"):
             state = "PENDING_INGRESS", "the Agent is not connected for web services"
         else:
-            state = "INGRESS_READY", "Published. Status does not verify the target application."
+            state = "INGRESS_READY", "This Server is ready to serve the name."
         result[entry["id"]] = state
     return result
+
+
+def external(plane) -> dict:
+    """What the last check from outside found, by hostname. Only VERIFIED means that visitors can use the name."""
+    try:
+        found = json.loads((Path(plane.root or "/") / BASE / "external.json").read_text(encoding="utf-8"))
+        return found if isinstance(found, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 
 def _members(candidate, bundle):
@@ -276,16 +317,26 @@ def _rows(plane):
               "JOIN clients c ON c.id=p.client_id "
               "LEFT JOIN remote_service_meta m ON m.service_id=p.id "
               "LEFT JOIN service_objects o ON o.id=m.service_object_id WHERE p.released=0 ")
+    from drlink_web_names import names
+
+    renamed = names(plane)
     for row in plane.conn.execute(select + "AND p.publication_mode='fqdn' ORDER BY p.id"):
-        yield row, row["public_hostname"], row["publication_intent_json"], False
+        record = renamed.get(row["id"]) or {"key": row["id"], "previous": ()}
+        yield row, row["public_hostname"], row["publication_intent_json"], False, record["key"], False
+        for old in record["previous"]:
+            yield row, old["hostname"], row["publication_intent_json"], False, old["key"], True
     for sid, moved in moving(plane).items():
         row = plane.conn.execute(select + "AND p.publication_mode='port' AND p.id=?", (sid,)).fetchone()
         if row is not None:
-            yield row, moved["hostname"], {**moved["intent"], "desired_enabled": bool(row["enabled"])}, True
+            yield row, moved["hostname"], {**moved["intent"], "desired_enabled": bool(row["enabled"])}, True, sid, False
 
 
 def publications(plane) -> list:
-    """One entry per published name. ``problem`` says why it cannot be served."""
+    """One entry per published name. ``problem`` says why it cannot be served.
+
+    ``id`` is the publication. ``key`` is one name of it at run time: while a
+    name replaces another, both serve, each with connections of its own.
+    """
     from drlink_runtime_policy import build_proxy_map, expected_proxy_name
     from drlink_v24_runtime import remote_service_proxy_id
     from drlink_upgrade_reconcile import server_target_projection_reason
@@ -293,8 +344,8 @@ def publications(plane) -> list:
 
     proxies = None
     result, names = [], {}
-    for row, hostname, settings, moving in _rows(plane):
-        entry = {"id": row["id"], "name": row["name"], "owner_id": row["client_id"],
+    for row, hostname, settings, moving, key, previous in _rows(plane):
+        entry = {"id": row["id"], "key": key, "previous": previous, "name": row["name"], "owner_id": row["client_id"],
                  "owner": row["owner_label"] or row["owner_hostname"] or row["client_id"],
                  "hostname": hostname, "moving_from_port": moving, "enabled": False, "problem": None,
                  "owner_active": (row["trust_status"] or "trusted") == "trusted" and str(
@@ -328,7 +379,10 @@ def publications(plane) -> list:
             proxies = build_proxy_map(plane) if proxies is None else proxies
             if (proxies.get(proxy) or {}).get("published_id") != row["id"]:
                 raise ValueError("Remote Service has no unique runtime name")
-            entry["proxy_name"] = proxy
+            # The Agent tells its services apart by the end of this name.
+            entry["proxy_name"] = proxy if key == row["id"] else "n%s-%s" % (key.rpartition(".")[2], proxy)
+            if len(entry["proxy_name"]) > 128:
+                raise ValueError("Remote Service has too long a runtime name")
             if entry["serve"] == "http":
                 entry["origin_host"] = intent.get("origin_host")
                 if intent["application"] == "https":
@@ -392,14 +446,14 @@ def compile_views(plane, root=None, idle=3600) -> tuple:
     for entry in publications(plane):
         if not servable(entry):
             if entry["enabled"]:
-                problems[entry["id"]] = entry["problem"]
+                problems[entry["key"]] = entry["problem"]
             continue
         lane = lanes.get(entry["owner_id"])
-        port = lane["ports"].get(entry["id"]) if lane else None
+        port = lane["ports"].get(entry["key"]) if lane else None
         if not port:
-            problems[entry["id"]] = "the Agent's web connection is being prepared"
+            problems[entry["key"]] = "the Agent's web connection is being prepared"
             continue
-        route = {"id": entry["id"], "host": entry["hostname"], "serve": entry["serve"], "scheme": entry["scheme"],
+        route = {"id": entry["key"], "host": entry["hostname"], "serve": entry["serve"], "scheme": entry["scheme"],
                  "proxy": entry["proxy_name"], "port": port, "idle": idle, **access(plane, entry)}
         if entry.get("origin_host"):
             route["origin_host"] = entry["origin_host"]
@@ -411,7 +465,7 @@ def compile_views(plane, root=None, idle=3600) -> tuple:
                 except FileNotFoundError:
                     trust[name] = None
             if not trust[name]:
-                problems[entry["id"]] = "origin trust %s is unavailable" % name
+                problems[entry["key"]] = "origin trust %s is unavailable" % name
                 continue
             route["origin_tls"] = {"tls_name": entry["origin_tls_name"], "trust_pem": trust[name]}
         views[lane["lane"]]["routes"].append(route)

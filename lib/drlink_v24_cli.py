@@ -359,18 +359,26 @@ def _agent_connection_display(plane, row):
 _CONNECTION_DISPLAY_NOTE = (
     "Replace <username> with your SSH login name. Legacy unclassified TCP "
     "standard-port hints are not application verification. "
-    "INGRESS_READY means published now, PENDING_INGRESS not yet. "
+    "INGRESS_READY means that visitors reach the name, UNVERIFIED that the Server serves it but that this was not "
+    "confirmed from outside, PENDING_INGRESS that the Server does not serve it yet. "
     "LEGACY_FENCED blocks new connections; existing streams may still be draining. "
     "Status does not verify target application availability.\n"
 )
 
 
-def _fqdn_status(states, row):
-    return states.get(row["id"], ("PENDING_INGRESS", ""))[0]
+def _fqdn_status(states, row, outside):
+    import drlink_web_check
+    state = states.get(row["id"], ("PENDING_INGRESS", ""))[0]
+    if state == "INGRESS_READY" and (outside.get(row["public_hostname"]) or {}).get("state") != drlink_web_check.VERIFIED:
+        return "UNVERIFIED"
+    return state
 
 
-def _show_web_readiness(states, rows):
-    """Why a displayed FQDN row is not published, or that it is."""
+def _show_web_readiness(plane, states, rows):
+    """Why a displayed FQDN row is not published, or that it is, and whether visitors reach it."""
+    import drlink_web_check
+    from drlink_web_names import names
+    outside, renamed = web_publication.external(plane), names(plane)
     selected = [r for r in rows if r["publication_mode"] == "fqdn"]
     if not selected:
         return
@@ -378,6 +386,13 @@ def _show_web_readiness(states, rows):
     for row in selected:
         detail = states.get(row["id"], ("", ""))[1] or "Desired state disabled."
         sys.stdout.write("  %s (%s): %s\n" % (row["name"], row["public_hostname"], " ".join(str(detail).split())[:400]))
+        if states.get(row["id"], ("",))[0] != "DISABLED":
+            seen = outside.get(row["public_hostname"]) or {}
+            sys.stdout.write("    From outside: %s\n" % drlink_web_check.describe(seen))
+            if seen.get("advice"):
+                sys.stdout.write("    To do: %s\n" % seen["advice"])
+        for old in (renamed.get(row["id"]) or {}).get("previous", ()):
+            sys.stdout.write("    Replaces %s, which works until this name is verified.\n" % old["hostname"])
 
 
 class _CatalogRead:
@@ -855,6 +870,7 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             "COALESCE(c.label,c.hostname,c.id), s.name, s.id"
         ).fetchall()
         states = web_publication.status(plane)
+        outside = web_publication.external(plane)
         if not rows:
             sys.stdout.write("No Managed Services configured.\n")
             return 0
@@ -885,14 +901,14 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             )
             if row["publication_mode"] == "fqdn":
                 public = _fqdn_connection_display(row["public_hostname"], row["publication_intent_json"])
-                status = _fqdn_status(states, row)
+                status = _fqdn_status(states, row, outside)
             table.append((public, row["host_label"] or row["host_name"] or cid[:8], row["name"], endpoint(row["target_host"], row["target_port"]), status))
         widths = [max(len(str(value[i])) for value in [columns] + table) for i in range(len(columns))]
         for line in [columns] + table:
             sys.stdout.write("  ".join(str(value).ljust(widths[i]) for i, value in enumerate(line)).rstrip() + "\n")
         sys.stdout.write("\nTotal: %d Managed Services\n" % len(table))
         sys.stdout.write(_CONNECTION_DISPLAY_NOTE)
-        _show_web_readiness(states, rows)
+        _show_web_readiness(plane, states, rows)
         return 0
     if res in ("managed-hosts",):
         _require_server(plane, "Managed Hosts")
@@ -940,8 +956,11 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                     continue
                 found = True
                 state, detail = states.get(sid, ("PENDING_INGRESS", ""))
-                sys.stdout.write("%s: Port %s and %s\n  Hostname status: %s. %s\n  %s\n" % (
-                    row["name"], row["public_port"], record["hostname"], state, detail,
+                import drlink_web_check
+                seen = web_publication.external(plane).get(record["hostname"]) or {}
+                sys.stdout.write("%s: Port %s and %s\n  Hostname status: %s. %s\n  From outside: %s\n%s  %s\n" % (
+                    row["name"], row["public_port"], record["hostname"], state, detail, drlink_web_check.describe(seen),
+                    "  To do: %s\n" % seen["advice"] if seen.get("advice") else "",
                     "Finishing: the Agent is removing the Port." if record["state"] == "FINISHING" else
                     "Both work. Finish or cancel: set managed-host %s remote-service %s move finish|cancel" % (rest[1], row["name"])))
             if not found:
@@ -966,6 +985,7 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         client = plane.require_client(rest[1])
         if view == "remote-services":
             states = web_publication.status(plane)
+            outside = web_publication.external(plane)
             services = plane.conn.execute(
                 "SELECT s.id, s.client_id, s.row_version, s.name, s.public_port, s.public_hostname, s.enabled, s.publication_mode, "
                 "s.publication_intent_json, s.service_type, s.target_port, m.destination_name, m.status, "
@@ -1004,7 +1024,7 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                     runtime_verified=verified,
                 )
                 if s["publication_mode"] == "fqdn":
-                    status = _fqdn_status(states, s)
+                    status = _fqdn_status(states, s, outside)
                 sys.stdout.write(
                     "%-18s %-14s %-10s %-24s %-32s %s\n"
                     % (
@@ -1018,7 +1038,7 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                 )
             if services:
                 sys.stdout.write(_CONNECTION_DISPLAY_NOTE)
-                _show_web_readiness(states, services)
+                _show_web_readiness(plane, states, services)
             latest = {}
             for request in v24.managed_remote_service_requests(plane, client["id"]):
                 latest.setdefault(request["name"].lower(), request)
@@ -1684,26 +1704,44 @@ def _connect_pending_web(plane, record):
         sys.stdout.write("Attention: the change is stored; its connection follows within a minute: %s\n" % exc)
 
 
-def _print_pending_web(record,*,observed=None):
+def _print_pending_web(record,*,observed=None,edit="set remote-service"):
+    import drlink_web_check
     from drlink_v24_runtime import remote_service_proxy_id
     suffix = remote_service_proxy_id(record["name"])
     ready = bool(record["desired_enabled"]) and any(
         up and name.endswith(suffix) for name, up in (observed or {}).items())
-    status = ("INGRESS_READY (connected for this hostname; target health not verified)" if ready else
+    outside, dns = record.get("external") or {}, record.get("dns") or {}
+    verified = ready and outside.get("state") == drlink_web_check.VERIFIED and not dns
+    status = ("INGRESS_READY (visitors reach the name; target health not verified)" if verified else
+              "UNVERIFIED (connected for this hostname; not confirmed from outside yet)" if ready else
               "DISABLED" if not record["desired_enabled"] else
               "PENDING_INGRESS (reserved; the Server shows why it is not published)")
-    sys.stdout.write("Remote Service: %s\nHostname: %s\nStatus: %s\n"
+    sys.stdout.write("Remote Service: %s\nHostname: %s%s\nStatus: %s\n"
                      "Publication: FQDN\nPublic Scheme: %s\nTLS Mode: %s\nDesired State: %s\n"
-                     % (record["name"],record["public_hostname"],status,record["public_scheme"],
+                     % (record["name"],record["public_hostname"],
+                        " (automatic)" if record.get("hostname_intent") == "auto" else "",status,record["public_scheme"],
                         record["tls_mode"] or "-", "Enabled" if record["desired_enabled"] else "Disabled"))
     from frp_hostname import WEB_ORIGIN_CLI_FIELDS
     for key,label in WEB_ORIGIN_CLI_FIELDS.items():
         if record.get(key):
             sys.stdout.write("%s: %s\n" % (label,record[key]))
     sys.stdout.write("%s: %s (%s)\n" %
-                     ("Endpoint" if ready else "Proposed endpoint",
+                     ("Endpoint" if verified else "Proposed endpoint",
                       _fqdn_connection_display(record["public_hostname"], record),
-                      "Remote Access policy applies" if ready else "live ingress unverified"))
+                      "Remote Access policy applies" if verified else "not verified from outside yet"))
+    if record["desired_enabled"]:
+        if dns:
+            sys.stdout.write("DNS: %s\n" % dns.get("detail"))
+        else:
+            sys.stdout.write("From outside: %s\n" % drlink_web_check.describe(outside))
+        if (dns or outside).get("advice"):
+            sys.stdout.write("To do: %s\n" % (dns or outside)["advice"])
+    if record.get("previous_hostname"):
+        sys.stdout.write("Replaces: %s keeps working until the new hostname is verified; then it is withdrawn. "
+                         "To keep it: %s %s hostname %s\n" % (record["previous_hostname"], edit, record["name"],
+                                                             record["previous_hostname"]))
+    elif "generation" in record and record.get("hostname_intent"):
+        sys.stdout.write("Change the name: %s %s hostname <NAME|FQDN|auto>\n" % (edit, record["name"]))
 
 
 def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
@@ -1731,8 +1769,13 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             if operation == "start":
                 result = web_publication.start_move(plane, owner, name, hostname=fields.get("hostname", "auto"),
                     origin={key: fields[cli] for key, cli in WEB_ORIGIN_CLI_FIELDS.items() if cli in fields})
-                text = "%s is now also published as https://%s. Port %s keeps working.\nCheck the hostname, then finish or cancel the move.\n" % (
+                text = "%s is now also published as https://%s. Port %s keeps working.\n" % (
                     result["name"], result["hostname"], result["port"])
+                if result["dns"]["state"] != "NOT_CHECKED":
+                    text += "DNS: %s\n" % result["dns"]["detail"]
+                if result["advice"]:
+                    text += "To do: %s\n" % result["advice"]
+                text += "Finish or cancel the move later. It can be finished once the hostname is verified from outside.\n"
             elif operation == "cancel":
                 if not _confirm_from_stdin("Withdraw the hostname of %s and end its connections? The Port stays. [y/N]:" % name):
                     return 1
@@ -1757,12 +1800,13 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         if kv.get("publication","port") not in ("port","fqdn"):
             raise ControlPlaneError("Publication must be fqdn or port")
         if (not pending and v24.fqdn_first_fields_eligible(kv)
-                and v24.managed_new_web_fqdn_first(plane,plane.require_client(host)["id"],name,kv.get("service"))):
+                and v24.managed_new_web_fqdn_first(plane,plane.require_client(host)["id"],name,kv.get("service"),kv)):
             kv["publication"] = "fqdn"
             sys.stdout.write("Publication: FQDN (default for a new Web service; use publication port for legacy Port)\n")
         if pending or kv.get("publication") == "fqdn":
             result = v24.change_pending_web_managed(plane,host,name,kv)
-            _print_pending_web(result)
+            _sync_web(plane)
+            _print_pending_web(result,edit="set managed-host %s remote-service" % host)
             return 0
         if set(kv) & {"application","public-scheme","tls","origin-host","origin-tls-name","origin-trust"} or kv.get("hostname") == "auto":
             raise ControlPlaneError("Web publication fields require explicit publication fqdn")
@@ -2134,7 +2178,7 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             raise ControlPlaneError("Publication must be fqdn or port")
         pending = v24.resolve_agent_pending_web_for_edit(plane,name)
         if (not pending and v24.fqdn_first_fields_eligible(kv)
-                and v24.agent_new_web_fqdn_first(plane,name,kv.get("service"))):
+                and v24.agent_new_web_fqdn_first(plane,name,kv.get("service"),fields=kv)):
             kv["publication"] = "fqdn"
             sys.stdout.write("Publication: FQDN (default for a new Web service; use publication port for legacy Port)\n")
         if pending or kv.get("publication") == "fqdn":

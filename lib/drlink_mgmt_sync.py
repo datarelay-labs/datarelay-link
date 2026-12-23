@@ -1167,7 +1167,20 @@ def reserve_pending_web_on_server(*, root=None, name, destination, service, enab
     base = _pending_web_base(root, expected_server_epoch, require_assigned_hostname=assigned_hostname is not None,
                              require_selector=expected_selector is not None, require_prior_selector=expected_prior_selector is not None,
                              require_origin_intent="origin_contract" in body)
-    return _request_json("POST", base+"/v1/web-publications", body, root=root)
+    # The Server may have to wait for DNS before it can name the service.
+    return _request_json("POST", base+"/v1/web-publications", body, root=root, timeout=25.0)
+
+
+def preview_web_name_on_server(catalog, *, root=None, name, hostname="auto"):
+    """The name the Server would give now; None when this Server cannot say."""
+    if type(catalog.get("pendingWebNames")) is not int or catalog["pendingWebNames"] != 1:
+        return None
+    result = _request_json("POST", _pending_web_base(root, catalog["pendingWebPublicationEpoch"])+"/v1/web-publications",
+                           {"protocol_version":1,"preview":{"name":name,"hostname":hostname}}, root=root, timeout=25.0)
+    if (not isinstance(result.get("hostname"),str) or result.get("hostname_intent") not in ("auto","explicit")
+            or not isinstance(result.get("dns"),dict)):
+        raise MgmtSyncError("Invalid hostname preview from the Server")
+    return result
 
 
 def cancel_pending_web_on_server(*, root=None, name, expected_publication_version, expected_server_epoch,
@@ -2045,6 +2058,15 @@ def build_catalog_payload(plane, *, machine_id: Optional[str] = None) -> dict:
         # actually allocate (an explicit publication domain). Clients never guess.
         if _server_can_allocate_fqdn(plane):
             payload["pendingWebFqdnFirst"] = 1
+        # Names below the domain, a hostname on a new Web service, and the preview of a name.
+        from drlink_web_publication import external, publishing_enabled
+        if "pendingWebFqdnFirst" in payload or publishing_enabled(plane.root):
+            payload["pendingWebNames"] = 1
+            from frp_server_config import load_config, publication_domain
+            payload["pendingWebDomain"] = publication_domain(
+                load_config(Path(plane.root or "/") / "etc/drlink/config.json"))
+        from drlink_web_names import names
+        renamed, outside = names(plane), external(plane)
         # The same resolver used by the write transaction supplies the exact
         # effective binding; clients never infer it from display-only addresses.
         # This helper also serves internal owner-filtered projections for
@@ -2073,6 +2095,10 @@ def build_catalog_payload(plane, *, machine_id: Optional[str] = None) -> dict:
              "publication_mode":"fqdn","state":"PENDING_INGRESS",
              "destination":row["destination_name"],"service":row["service_name"],
              "server_epoch":str(epoch[0]),
+             **({"previous_hostname":renamed[row["id"]]["previous"][0]["hostname"]}
+                if (renamed.get(row["id"]) or {}).get("previous") else {}),
+             **({"external":{k:outside[row["public_hostname"]].get(k,"") for k in ("state","detail","advice","checked_at")}}
+                if row["public_hostname"] in outside else {}),
              **_pending_web_intent_projection(row["publication_intent_json"])}
             for row in plane.conn.execute(
                 "SELECT p.*,m.destination_name,o.name AS service_name FROM published_services p "
@@ -2166,11 +2192,18 @@ def pending_web_catalog_records(catalog):
                 raise ValueError("noncanonical origin intent")
         except ValueError as exc:
             raise MgmtSyncError("Invalid pending FQDN origin intent") from exc
+        # Information for people only. An unexpected shape is dropped, not trusted.
+        if not isinstance(row.get("previous_hostname",""),str):
+            row.pop("previous_hostname")
+        outside = row.get("external")
+        if outside is not None and (not isinstance(outside,dict) or not isinstance(outside.get("state"),str)):
+            row.pop("external")
         seen.add(row["name"].casefold())
     fields = ("id","name","generation","server_epoch","state","publication_mode",
               "public_port","public_hostname","application","public_scheme","tls_mode",
               "hostname_intent","desired_enabled","destination","service")
-    return epoch,[{key:row[key] for key in fields+WEB_ORIGIN_FIELDS if key in row} for row in records]
+    return epoch,[{key:row[key] for key in fields+WEB_ORIGIN_FIELDS+("previous_hostname","external") if key in row}
+                  for row in records]
 
 
 def _replace_pending_web_projection(plane_db, catalog, now):
@@ -2519,15 +2552,33 @@ def server_reserve_pending_web(plane, auth, body):
         raise MgmtSyncError("Invalid pending web publication field type")
     _require_managed_host(plane,auth.machine_id)
     name = validate_public_name(body["name"],"Remote Service name")
+    # DNS is asked before the registry lock: a slow answer must not hold up any other Agent.
+    review = None if "assigned_hostname" in body else plane.review_web_name(auth.machine_id,name,body.get("hostname"))
     guard = getattr(auth.allocator,"remote_service_transaction",None)
     with guard() if callable(guard) else nullcontext():
         _assert_pending_web_registry_clear(auth,name)
-        return plane.reserve_pending_web_publication(auth.machine_id,name,
+        return plane.reserve_pending_web_publication(auth.machine_id,name,name_review=review,
             destination=body["destination"],service=body["service"],enabled=body["enabled"],
             expected_version=expected,expected_epoch=body["expected_server_epoch"], expected_selector=selector,
             expected_prior_selector=prior_selector, origin_fields=body.get("origin_fields"),
             origin_contract=origin_contract,
             **{key:body[key] for key in optional if key in body})
+
+
+def server_preview_web_name(plane, auth, body):
+    """The name that a request would get now, without taking it."""
+    import drlink_web_names as web_names
+    from drlink_v24 import validate_public_name
+    from frp_server_config import load_config
+    wanted = body.get("preview")
+    if (set(body) != {"protocol_version","preview"} or type(body["protocol_version"]) is not int
+            or body["protocol_version"] != 1 or not isinstance(wanted,dict) or set(wanted)-{"name","hostname"}
+            or not isinstance(wanted.get("name"),str) or not isinstance(wanted.get("hostname","auto"),str)):
+        raise MgmtSyncError("Invalid hostname preview request")
+    _require_managed_host(plane,auth.machine_id)
+    return web_names.preview(plane,auth.machine_id,validate_public_name(wanted["name"],"Remote Service name"),
+                             wanted.get("hostname","auto"),
+                             config=load_config(Path(plane.root or "/") / "etc/drlink/config.json"))
 
 
 def server_cancel_pending_web(plane,auth,name,body):
@@ -3213,10 +3264,12 @@ def server_report_agent_lifecycle(plane, auth: MgmtAuthContext, body: dict) -> d
 
 def server_web_connection(plane, auth: MgmtAuthContext, body: dict) -> dict:
     """An enrolled Agent's own private web connection, and a certificate for its own key."""
-    from drlink_web_publication import agent_connection, publishing_enabled
+    from drlink_web_publication import agent_connection, preparing, publishing_enabled
 
     connection = agent_connection(plane.root, auth.machine_id)
-    result = {"ok": True, "connection": connection, "publishing": publishing_enabled(plane.root)}
+    # The web manager follows a stored change a moment later; ``preparing`` says what is still to come.
+    result = {"ok": True, "connection": connection, "publishing": publishing_enabled(plane.root),
+              "preparing": preparing(plane, auth.machine_id, connection)}
     if connection is not None and body.get("csr") is not None:
         import drlink_web_manager
 
@@ -3950,7 +4003,8 @@ def handle_allocator_http(
             return 200, _with_response_mac(build_catalog_payload(plane, machine_id=owner), auth)
         if method.upper() == "POST" and parsed == "/v1/web-publications":
             data = json.loads(raw.decode("utf-8") or "{}") if raw else {}
-            return 200, _with_response_mac(server_reserve_pending_web(plane,auth,data),auth)
+            handler = server_preview_web_name if isinstance(data,dict) and "preview" in data else server_reserve_pending_web
+            return 200, _with_response_mac(handler(plane,auth,data),auth)
         if method.upper() == "DELETE" and parsed.startswith("/v1/web-publications/"):
             name = unquote(parsed[len("/v1/web-publications/"):])
             data = json.loads(raw.decode("utf-8") or "{}") if raw else {}

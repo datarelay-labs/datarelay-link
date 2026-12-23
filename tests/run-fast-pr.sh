@@ -145,6 +145,8 @@ python3 tests/test-web-authority.py
 python3 tests/test-web-source-compilation.py
 python3 tests/test-web-manager.py
 python3 tests/test-web-move.py
+python3 tests/test-web-names.py
+python3 tests/test-wildcard-certificate.py
 python3 tests/test-v24-remote-service-distributed-atomicity.py RemoteServiceDistributedAtomicity.test_managed_request_applies_and_receipts_public_hostname
 python3 tests/test-remote-service-upsert-no-churn.py RemoteServiceUpsertNoChurn.test_agent_hostname_value_is_validated_stored_and_returned
 python3 tests/test-remote-service-upsert-no-churn.py RemoteServiceUpsertNoChurn.test_idna_hostnames_repeat_sync_use_server_canonical_value_without_churn

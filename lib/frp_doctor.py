@@ -2103,6 +2103,17 @@ def check_web_publishing(report, paths, cfg):
     except (OSError, ValueError) as exc:
         report.add('web_manager', WARN, 'changes to published hostnames wait; current ones keep working',
                    'drlink-web-manager does not answer (%s)' % exc, recovery, 'runtime')
+    import drlink_web_check
+    try:
+        found = drlink_web_check.outside(None, cfg)
+    except Exception as exc:
+        report.add('web_outside', NOT_TESTED, 'DNS and certificates of published names were not checked',
+                   redact(str(exc)), '', 'runtime')
+        return
+    for topic, level, text, todo in found:
+        report.add('web_' + topic, WARN if level == 'problem' else PASS, {
+            'dns': 'DNS of published names', 'certificate': 'certificate for all published names',
+            'names': 'published names from outside'}[topic], redact(text), todo, 'runtime')
 
 
 def check_unit(report, facts, unit, check_id, label):

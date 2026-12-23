@@ -574,7 +574,7 @@ A program that reads what the network sends does not run as root:
 | MCP server (network part) | `drlink-mcp-net` | the local control socket | nothing |
 | nginx workers with web publishing | `drlink-frontend` | nothing | its sockets |
 | `drlink-relay`, `drlink-web-authority`, `drlink-web-lane@ID` | one each | see [Web publishing](CONTROL_PLANE_ARCHITECTURE.md#web-publishing-by-hostname) | the relay its connection log |
-| Agent frpc, `drlink-web-client` | `drlink-frpc`, `drlink-web` | their own configuration | nothing |
+| Agent frpc, `drlink-web-client` | `drlink-frpc`, `drlink-web`; on macOS the web connection is `_drlinkweb`, on Windows LOCAL SERVICE | their own configuration | nothing |
 
 Group `drlink-state` gives read access to the configuration and the Control DB. Nothing is writable through it. Group `drlink-run` lets the services without root read the installed program files; other accounts have no access to that directory.
 
@@ -585,3 +585,16 @@ network connection, and the allocator is reached through nginx only.
 
 Systemd before 232 (Amazon Linux 2) has no file system protection for services. The accounts above apply there too;
 the capability to bind TCP/443 is then given to the FRPS program file.
+
+### DNS provider token
+
+The token for the automatic wildcard certificate can write DNS records, so it deserves its own limits:
+
+- Make a token for this one zone, with **Zone > Zone > Read** and **Zone > DNS > Edit** only. The product says so when a
+  token can see more than one zone. Do not use a global API key.
+- It is entered without echo or through standard input, stored in a file that only root can read, and never shown again.
+- The product writes TXT records whose names begin with `_acme-challenge` and removes only records that it made. When
+  the challenge name is an alias of another name, or is delegated to other name servers, it stops with that reason.
+- To replace a token, run `system certificate remote-service wildcard set cloudflare` again. To withdraw it, run
+  `wildcard remove` and delete the token at Cloudflare. Withdrawing it at Cloudflare alone keeps the present
+  certificate in use; the next renewal fails and `wildcard status` says why.

@@ -86,3 +86,15 @@ unset managed-host <HOST>
 ## UEI execution support boundary (target)
 
 Use an approved existing macOS account, preserving real HOME, groups, filesystem rights and user development configuration. Reuse existing launchd and POSIX execution runtime; verify account replacement, supplementary groups, process containment, disconnect and restart on actual Apple Silicon macOS. Do not assume Linux cgroups or qualify from Linux fixtures. Until supported and configured, deny UEI AI execution while preserving existing connectivity.
+
+## Web services by hostname
+
+A new Remote Service whose Service Object has `application http` or `https` is published by hostname, as on Linux and
+Windows; `publication port` asks for a Port. The names, the states and the certificates are described in
+[CLI Master §32.1](DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md).
+
+These names have a connection of their own: the launchd job `com.datarelay.drlink.web` with its files in
+`/Library/Application Support/drlink-web`, beside the Agent's own directory, which only root can open, run as the hidden system account `_drlinkweb`. The Agent makes the job and the
+account when the first name is published, and `system uninstall` removes both. The certificate is renewed by replacing one
+file, without a restart. `system pause` and `system resume` stop and start the job with the Agent. Its log is
+`log/frpc.log` there, kept for 3 days.

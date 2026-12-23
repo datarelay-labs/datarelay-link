@@ -16,8 +16,14 @@ from drlink_control_db import ControlPlaneError  # noqa: E402
 from web_publishing_fixture import Publications  # noqa: E402
 
 
+VERIFIED = {"state": "VERIFIED", "detail": ""}
+
+
 class Move(Publications, unittest.TestCase):
     def setUp(self):
+        check = unittest.mock.patch("drlink_web_check.verify", return_value=VERIFIED)
+        self.verify = check.start()
+        self.addCleanup(check.stop)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)

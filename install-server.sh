@@ -23,6 +23,10 @@ for f in \
   "$BASE_DIR/lib/drlink_web_authority.py" \
   "$BASE_DIR/lib/drlink_web_publication.py" \
   "$BASE_DIR/lib/drlink_web_files.py" \
+  "$BASE_DIR/lib/drlink_dns.py" \
+  "$BASE_DIR/lib/drlink_dns01.py" \
+  "$BASE_DIR/lib/drlink_web_check.py" \
+  "$BASE_DIR/lib/drlink_web_names.py" \
   "$BASE_DIR/server/drlink-relay-launch" \
   "$BASE_DIR/server/drlink-frontend.cil" \
   "$BASE_DIR/server/drlink-access.service" \

@@ -5793,13 +5793,21 @@ PY
   return 0
 }
 
+# The separate connection of names published by hostname stops and starts with the Agent.
+frp_client_web_connection() {
+  local py
+  [[ "${FRP_SKIP_SYSTEMD:-}" != "1" && -z "${FRP_CLIENT_TEST_ROOT:-}" ]] || return 0
+  py="$(frp_client_path /usr/local/lib/drlink/drlink_web_agent.py)"
+  [[ ! -f "$py" ]] || python3 "$py" "$1"
+}
+
 frp_client_pause_cmd() {
   local already=0
   if ! frp_client_runtime_active && ! frp_client_autostart_enabled; then
     already=1
   fi
   frp_client_set_lifecycle_intent paused || return 1
-  if ! frp_client_stop; then
+  if ! frp_client_stop || ! frp_client_web_connection pause; then
     frp_client_set_lifecycle_intent running >/dev/null 2>&1 || true
     return 1
   fi
@@ -5841,6 +5849,8 @@ frp_client_resume_cmd() {
     return 1
   fi
   frp_client_set_lifecycle_intent running || return 1
+  frp_client_web_connection resume ||
+    echo "WARNING: the connection for published hostnames has not started yet; the Agent tries again within a minute." >&2
   if [[ "${FRP_SKIP_SYSTEMD:-}" == "1" || -n "${FRP_CLIENT_TEST_ROOT:-}" ]]; then
     FRP_CLIENT_TEST_RUNTIME=active
     export FRP_CLIENT_TEST_RUNTIME
@@ -6016,6 +6026,10 @@ frp_client_proxy_helper() {
   printf '%s' "$py"
 }
 
+frp_client_web_dir() {
+  if frp_is_darwin; then printf '%s-web' "$(frp_client_path /etc/frp)"; else printf '/var/lib/drlink-web'; fi
+}
+
 frp_client_proxy_activate() {
   # $1 helper $2 config dir $3 state $4 token ; returns 0 only when the Agent
   # is running with the new proxy setting and every proxy registered.
@@ -6028,7 +6042,7 @@ frp_client_proxy_activate() {
   # Bash 3.2 / <=4.3 + set -u: an empty "${names[@]}" is an unbound variable.
   frp_client_wait_proxies ${names[@]+"${names[@]}"} || return 1
   # Names published by hostname use a connection of their own on the same way out.
-  if [[ -z "${FRP_CLIENT_TEST_ROOT:-}" && -d /var/lib/drlink-web ]] && ! python3 "$(dirname "$py")/drlink_web_agent.py"; then
+  if [[ -z "${FRP_CLIENT_TEST_ROOT:-}" && -d "$(frp_client_web_dir)" ]] && ! python3 "$(dirname "$py")/drlink_web_agent.py"; then
     echo "WARNING: the connection for published hostnames has not changed yet; the Agent tries again within a minute." >&2
   fi
 }

@@ -107,7 +107,11 @@ function New-FrpAutostartTaskXml {
         [Parameter(Mandatory = $true)][string]$Command,
         [AllowEmptyString()][string]$Arguments = '',
         [int]$DelaySeconds = 30,
-        [string]$ExecutionTimeLimit = 'PT10M'
+        [string]$ExecutionTimeLimit = 'PT10M',
+        [string]$UserId = 'S-1-5-18',
+        [string]$RunLevel = 'HighestAvailable',
+        [int]$RestartCount = 3,
+        [string]$Description = 'Data Relay Link client runtime autostart (product-owned). Starts frpc at boot as SYSTEM.'
     )
     $delay = 'PT{0}S' -f [Math]::Max(0, [int]$DelaySeconds)
     $cmdEsc = [System.Security.SecurityElement]::Escape($Command)
@@ -121,7 +125,7 @@ function New-FrpAutostartTaskXml {
 <?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>Data Relay Link client runtime autostart (product-owned). Starts frpc at boot as SYSTEM.</Description>
+    <Description>$Description</Description>
   </RegistrationInfo>
   <Triggers>
     <BootTrigger>
@@ -131,8 +135,8 @@ function New-FrpAutostartTaskXml {
   </Triggers>
   <Principals>
     <Principal id="Author">
-      <UserId>S-1-5-18</UserId>
-      <RunLevel>HighestAvailable</RunLevel>
+      <UserId>$UserId</UserId>
+      <RunLevel>$RunLevel</RunLevel>
     </Principal>
   </Principals>
   <Settings>
@@ -147,7 +151,7 @@ function New-FrpAutostartTaskXml {
     <Priority>7</Priority>
     <RestartOnFailure>
       <Interval>PT1M</Interval>
-      <Count>3</Count>
+      <Count>$RestartCount</Count>
     </RestartOnFailure>
   </Settings>
   <Actions Context="Author">

@@ -542,6 +542,10 @@ if [[ "$SKIP_SYSTEMD" != "1" ]]; then
     frp_macos_launchd_bootout
     frp_macos_lifecycle_set_enabled disable || true
     frp_macos_lifecycle_bootout || true
+    if ! frp_macos_web_remove; then
+      echo 'FAILURE_CLASS=WEB_CLIENT_STOP_FAILED' >&2
+      exit 1
+    fi
   fi
 fi
 # Best-effort signed lifecycle notification. Offline uninstall must still

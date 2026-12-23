@@ -2288,6 +2288,11 @@
       "system certificate status",
       "system certificate preflight",
       "system certificate remote-service status",
+      "system certificate remote-service wildcard set cloudflare [staging]",
+      "system certificate remote-service wildcard status",
+      "system certificate remote-service wildcard check",
+      "system certificate remote-service wildcard renew",
+      "system certificate remote-service wildcard remove",
       "system certificate remote-service issue <FQDN> [auto-renew]",
       "system certificate remote-service renew <FQDN> <REVISION> [auto-renew]",
       "system certificate remote-service import <CERT> <KEY> [CHAIN]",
@@ -2455,8 +2460,8 @@
     ],
     "roles": "server",
     "category": "System",
-    "summary": "Show staged Remote Service certificates",
-    "detail": "Read-only SAN coverage, validity and staging state; no frontend or browser trust claim.",
+    "summary": "Show the certificates of published names",
+    "detail": "Read-only: names, validity, issuer, renewal and which certificates are in use, and the state of the automatic wildcard certificate.",
     "examples": [
       "system certificate remote-service status"
     ],
@@ -2480,8 +2485,8 @@
     ],
     "roles": "server",
     "category": "System",
-    "summary": "Stage a Remote Service certificate",
-    "detail": "Validate and atomically stage a matching SAN/wildcard certificate and private key. Retained Relay ownership causes same-scope imports to retain a nonselectable candidate. Resolve that candidate explicitly; no listener reload or MCP change.",
+    "summary": "Import a certificate for published names",
+    "detail": "Validate a certificate and its private key and serve them. A certificate for exactly one name is preferred over a wildcard. Existing connections stay; no MCP change.",
     "examples": [
       "system certificate remote-service import <CERT> <KEY> [CHAIN]"
     ],
@@ -2522,7 +2527,7 @@
     "roles": "server",
     "category": "System",
     "summary": "Issue an exact Remote Service certificate",
-    "detail": "Confirmed first HTTP-01 issuance for an assigned enabled HTTPS publication after verified Relay retirement. Material is staged only. Optional auto-renew authorizes bounded renewal of the exact publication and ACME policy.",
+    "detail": "Obtain a certificate for one published name; the authority connects to TCP/80 of this Server. Existing connections stay. auto-renew renews it automatically.",
     "examples": [
       "system certificate remote-service issue <FQDN> [auto-renew]"
     ],
@@ -2559,8 +2564,8 @@
     ],
     "roles": "server",
     "category": "System",
-    "summary": "Renew an exact Remote Service certificate",
-    "detail": "Confirmed exact-scope renewal by observed revision after retirement, or using the verified native challenge-only HTTP-01 route without frontend reload. A live renewal requests supervised selection; all serving owner consents are required. Optional auto-renew authorizes bounded scheduled renewal for this exact scope and ACME policy.",
+    "summary": "Renew the certificate of one published name",
+    "detail": "Renew one certificate now, by the revision that status shows. Existing connections stay. auto-renew renews it automatically from then on.",
     "examples": [
       "system certificate remote-service renew <FQDN> <REVISION> [auto-renew]"
     ],
@@ -2602,8 +2607,8 @@
     ],
     "roles": "server",
     "category": "System",
-    "summary": "Rollback a staged Remote Service certificate",
-    "detail": "Restore one prior validated certificate using exact scope/revision CAS after retirement, or request supervised live rollback requiring all serving owner consents; request is not activation.",
+    "summary": "Serve the previous certificate of a scope again",
+    "detail": "Return to the previous valid certificate of one scope, by the revision that status shows. Existing connections stay.",
     "examples": [
       "system certificate remote-service rollback <SCOPE> <REVISION>"
     ],
@@ -2638,8 +2643,8 @@
     ],
     "roles": "server",
     "category": "System",
-    "summary": "Revoke a staged Remote Service certificate",
-    "detail": "Withdraw a staged scope locally, remove retained private material from its record and prohibit silent wildcard fallback. Not CA revocation.",
+    "summary": "Withdraw a certificate of published names",
+    "detail": "Stop serving a certificate and remove its private key here. A wildcard does not stand in for a withdrawn certificate of one name. Not a revocation at the CA.",
     "examples": [
       "system certificate remote-service revoke <SCOPE> <REVISION>"
     ],
@@ -2674,8 +2679,8 @@
     ],
     "roles": "server",
     "category": "System",
-    "summary": "Stage a named Remote Service origin trust bundle",
-    "detail": "Validate and atomically stage a CA-only PEM trust reference without activating ingress or changing MCP trust.",
+    "summary": "Store the CA of an HTTPS target",
+    "detail": "Validate and store a CA bundle under a name; origin-trust <NAME> uses it to verify an HTTPS target. No MCP change.",
     "examples": [
       "system certificate remote-service import-origin-trust <NAME> <CA>"
     ],
@@ -2698,6 +2703,151 @@
     "hidden": false,
     "risk": "none",
     "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "system",
+      "certificate",
+      "remote-service",
+      "wildcard",
+      "set"
+    ],
+    "roles": "server",
+    "category": "System",
+    "summary": "Automatic wildcard certificate through a DNS provider",
+    "detail": "One certificate for all names below the publication domain, proven by a DNS record that this Server makes and removes through the provider's API, and renewed automatically. The API token is asked for without echo, or read from standard input; it is never an argument. It needs Zone Read and DNS Edit for this one zone. No other DNS record is changed. staging uses the test authority, which browsers do not trust.",
+    "examples": [
+      "system certificate remote-service wildcard set cloudflare [staging]"
+    ],
+    "args": [
+      {
+        "name": "<PROVIDER>",
+        "complete": [
+          "cloudflare"
+        ],
+        "required": true
+      },
+      {
+        "name": "staging",
+        "complete": [
+          "staging"
+        ],
+        "required": false
+      }
+    ],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "system",
+      "certificate",
+      "remote-service",
+      "wildcard",
+      "status"
+    ],
+    "roles": "server",
+    "category": "System",
+    "summary": "State of the automatic wildcard certificate",
+    "detail": "Read-only: provider, zone, validity, and the last failure with the time of the next attempt. The API token is never shown.",
+    "examples": [
+      "system certificate remote-service wildcard status"
+    ],
+    "args": [],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "system",
+      "certificate",
+      "remote-service",
+      "wildcard",
+      "check"
+    ],
+    "roles": "server",
+    "category": "System",
+    "summary": "Test the DNS provider's API token now",
+    "detail": "Make and remove one test record at _acme-challenge to prove that the token, the zone and its permissions work. No certificate is requested.",
+    "examples": [
+      "system certificate remote-service wildcard check"
+    ],
+    "args": [],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "system",
+      "certificate",
+      "remote-service",
+      "wildcard",
+      "renew"
+    ],
+    "roles": "server",
+    "category": "System",
+    "summary": "Obtain the wildcard certificate again now",
+    "detail": "Request a new certificate at once instead of waiting for the automatic renewal. Existing connections stay, and a failure keeps the present certificate.",
+    "examples": [
+      "system certificate remote-service wildcard renew"
+    ],
+    "args": [],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "system",
+      "certificate",
+      "remote-service",
+      "wildcard",
+      "remove"
+    ],
+    "roles": "server",
+    "category": "System",
+    "summary": "Remove the DNS provider and its API token",
+    "detail": "The present certificate stays in use until it expires, but it is not renewed any more. Delete the API token at the provider as well.",
+    "examples": [
+      "system certificate remote-service wildcard remove"
+    ],
+    "args": [],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "y_n",
     "surface": "",
     "flags": []
   },

@@ -1572,7 +1572,7 @@ class MgmtApiAuthTests(unittest.TestCase):
         self.assertIn("TLS Mode    : server",text)
         row=mgmt.cached_pending_web_publications(agent)[0]
         self.assertEqual(row["destination"],"this-host")
-        self.assertEqual(row["public_hostname"],"portal.web.example.com")
+        self.assertEqual(row["public_hostname"],"agent-a-portal.web.example.com")
         run(["2","7","passthrough","1"])
         row=mgmt.cached_pending_web_publications(agent)[0]
         self.assertEqual(row["tls_mode"],"passthrough")
@@ -1598,7 +1598,7 @@ class MgmtApiAuthTests(unittest.TestCase):
             self.assertEqual(cli.handle_show(agent,["remote-service","portal"]),0)
             self.assertEqual(cli.handle_show(agent,["remote-services"]),0)
         self.assertIn("PENDING_INGRESS",output.getvalue())
-        self.assertIn("portal.web.example.com",output.getvalue())
+        self.assertIn("agent-a-portal.web.example.com",output.getvalue())
         self.assertNotIn("HEALTHY",output.getvalue())
         self.assertEqual(agent.conn.execute("SELECT COUNT(*) FROM agent_remote_services").fetchone()[0],0)
         before=self._snapshot()
@@ -1647,7 +1647,7 @@ class MgmtApiAuthTests(unittest.TestCase):
         with redirect_stdout(out):
             self.assertEqual(cli.handle_show(agent,["remote-service","PORTAL"]),0)
             self.assertEqual(cli.handle_show(agent,["remote-services"]),0)
-        self.assertEqual(out.getvalue().count("portal.web.example.com"),4)
+        self.assertEqual(out.getvalue().count("agent-a-portal.web.example.com"),4)
         self.assertNotIn("INGRESS_READY",out.getvalue())
         self.assertEqual(agent.current_revision(),before)
         self.assertFalse(mgmt.cached_pending_web_publications(agent))
@@ -1673,7 +1673,7 @@ class MgmtApiAuthTests(unittest.TestCase):
         clear_cache()
         exported=bundle.export_configuration_v24(agent,live_pending=True)
         self.assertIn("publication: fqdn",exported)
-        self.assertIn("portal.web.example.com",exported)
+        self.assertIn("agent-a-portal.web.example.com",exported)
         clear_cache()
         # Reject a deletion/recreation between discovery and the confirmed edit.
         original=v24.change_pending_web_agent
@@ -1759,7 +1759,7 @@ class MgmtApiAuthTests(unittest.TestCase):
         snapshot=export_configuration_v24(agent)
         row=parse_v24_bundle(snapshot)["body"]["remoteServices"][0]
         self.assertEqual((row["publication"],row["hostnameIntent"],row["publicHostname"]),
-                         ("fqdn","auto","portal.old.example.com"))
+                         ("fqdn","auto","agent-a-portal.old.example.com"))
         self.assertEqual(row["tlsMode"],"passthrough")
         self.assertTrue(prepare_v24_plan(agent,snapshot).no_change)
         self.assertEqual(apply_v24_plan(agent,prepare_v24_plan(agent,snapshot),confirm=True)["status"],"NO_CHANGE")
@@ -1795,7 +1795,7 @@ class MgmtApiAuthTests(unittest.TestCase):
         rollback=build_v24_rollback_bundle(agent,snapshot)
         self.assertEqual(apply_v24_plan(agent,prepare_v24_plan(agent,rollback),confirm=True)["status"],"APPLIED")
         restored=mgmt.cached_pending_web_publications(agent)[0]
-        self.assertEqual(restored["public_hostname"],"portal.old.example.com")
+        self.assertEqual(restored["public_hostname"],"agent-a-portal.old.example.com")
         self.assertEqual(restored["hostname_intent"],"auto")
         self.assertEqual(restored["tls_mode"],"passthrough")
         self.assertEqual(self._snapshot()["ports"],0)
@@ -2322,7 +2322,7 @@ class MgmtApiAuthTests(unittest.TestCase):
                   expected_publication_version=absent,
                   expected_server_epoch=catalog["pendingWebPublicationEpoch"])
         first=mgmt.reserve_pending_web_on_server(root=self.agent_tmp,**args)
-        self.assertEqual(first["public_hostname"],"portal.web.example.com")
+        self.assertEqual(first["public_hostname"],"agent-a-portal.web.example.com")
         self.assertEqual(first["state"],"PENDING_INGRESS")
         self.assertIsNone(first["public_port"])
         self.assertEqual(self._snapshot()["ports"],before["ports"])

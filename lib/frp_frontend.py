@@ -207,39 +207,12 @@ def web_ingress_reserved_hosts(plane, *, config=None, include_legacy_routes=True
             "SELECT public_hostname FROM published_services WHERE publication_mode='port' "
             "AND released=0 AND public_hostname IS NOT NULL"):
             add(row['public_hostname'])
+    from drlink_web_names import names
     from drlink_web_publication import moving
     reserved.update(m["hostname"] for sid,m in moving(plane).items() if sid!=exclude_migration)
+    # A name being replaced still serves, so nobody else can have it.
+    reserved.update(old["hostname"] for record in names(plane).values() for old in record["previous"])
     return reserved
-
-
-def choose_web_publication_hostname(plane,owner_id,name,*,config,hostname=None,existing=None,exclude_migration=None):
-    """Canonical pending assignment. Migration preview must not exclude the old port row."""
-    from frp_hostname import normalize_public_hostname
-    from frp_server_config import publication_domain
-    reserved=web_ingress_reserved_hosts(plane,config=config,exclude_migration=exclude_migration)
-    domain=publication_domain(config)
-    def unavailable(candidate):
-        return candidate in reserved or plane.conn.execute(
-            "SELECT 1 FROM published_services WHERE public_hostname=? COLLATE NOCASE "
-            "AND released=0 AND id<>? LIMIT 1",(candidate,existing or "")).fetchone() is not None
-    if hostname is None or hostname=="auto":
-        if not domain:
-            raise ValueError("Set Server publication-domain before automatic FQDN allocation")
-        label=re.sub(r"[^a-z0-9-]+","-",name.lower()).strip("-") or "service"
-        room=min(63,252-len(domain))
-        if room<16:
-            raise ValueError("Publication domain leaves insufficient room for a DNS label")
-        for attempt in range(17):
-            suffix="" if attempt==0 else "-"+hashlib.sha256(
-                ("%s:%s:%d"%(owner_id,name.casefold(),attempt)).encode()).hexdigest()[:12]
-            candidate=normalize_public_hostname(label[:room-len(suffix)].rstrip("-")+suffix+"."+domain)
-            if not unavailable(candidate):
-                return candidate,"auto"
-        raise ValueError("Unable to reserve a unique automatic FQDN")
-    candidate=normalize_public_hostname(hostname)
-    if not candidate or unavailable(candidate):
-        raise ValueError("Public hostname is reserved or already assigned")
-    return candidate,"explicit"
 
 
 def remote_service_idle_timeout_seconds(config):
@@ -1619,9 +1592,19 @@ def _web_publishing_servers(settings,root,*,http_port):
         %s
     }
 """ % (listen,refuse))
+        # Their own certificate is withdrawn, expired or damaged. No wildcard may stand in for it.
+        for name in settings.get('refused',()):
+            servers.append("""
+    server {
+        listen %s;
+        server_name %s;
+        %s
+    }
+""" % (listen,_web_ingress_name(name),refuse))
     for scope in settings['scopes']:
-        for name in scope['names']:
-            _web_ingress_name(name[2:] if name.startswith('*.') else name)
+        # A wildcard certificate covers one label; nginx's own wildcard would match several.
+        names=['~^[^.]+\\.%s$' % re.escape(_web_ingress_name(name[2:])).replace('\\-','-') if name.startswith('*.')
+               else _web_ingress_name(name) for name in scope['names']]
         path=_require_abs_path(scope['file'],'web_certificate')
         servers.append("""
     # Published web names covered by one certificate.
@@ -1637,7 +1620,7 @@ def _web_publishing_servers(settings,root,*,http_port):
         client_max_body_size 0;
         if ($host != $ssl_server_name) { return 421; }
 %s    }
-""" % (listen,' '.join(scope['names']),path,path,relay%('/','https','https')))
+""" % (listen,' '.join(names),path,path,relay%('/','https','https')))
     if settings['http']:
         # A challenge this Server did not write belongs to the published origin.
         servers.append("""

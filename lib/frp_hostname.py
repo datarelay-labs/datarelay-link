@@ -51,6 +51,25 @@ def normalize_public_hostname(value: Optional[str]) -> Optional[str]:
     return host
 
 
+def normalize_requested_hostname(value: str, domain: Optional[str] = None) -> str:
+    """A hostname as an operator types it: ``auto``, one label, or a full DNS name.
+
+    One label is a name below the Server's publication domain; it is completed
+    when ``domain`` is known. Anything with a dot is used exactly as given.
+    """
+    text = str(value or "").strip().rstrip(".").lower()
+    if text == "auto":
+        return text
+    if text and "." not in text:
+        if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", text) or text == "none":
+            raise ValueError("a name below the publication domain has letters, digits and hyphens only")
+        return normalize_public_hostname(text + "." + domain) if domain else text
+    host = normalize_public_hostname(text)
+    if not host:
+        raise ValueError("enter auto, a name such as portal, or a full DNS name")
+    return host
+
+
 def preserve_stored_public_hostname(value: Optional[str]) -> Optional[str]:
     """Return a canonical stored FQDN, preserving legacy non-FQDN values."""
     try:

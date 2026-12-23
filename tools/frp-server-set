@@ -13,7 +13,7 @@ These update Server metadata, the private Relay reservation pool or the Async Jo
   - do not rotate CA, tokens, or CLIENT IDs
   - do not change remote_port reservations
   - do not rewrite allocator_public_url or FRP control endpoints
-  - do not create DNS records, issue certificates, or configure ACME
+  - do not create DNS records or issue certificates; they show what is needed
 """
 from __future__ import annotations
 
@@ -95,7 +95,29 @@ def set_web_publishing(argv):
             print('Attention: %s' % problem)
         if not result['publication_domain']:
             print('Next: set server publication-domain <FQDN>')
+        else:
+            config = _load('frp_server_config', 'frp_server_config.py')
+            _print_outside(config.load_config(config.config_path()))
     return 0
+
+
+def _print_outside(cfg):
+    """The one DNS record and the certificate that all published names need, as they are now."""
+    root = os.environ.get('FRP_DEPLOY_TEST_ROOT', '') or None
+    try:
+        found = _load('drlink_web_check', 'drlink_web_check.py').outside(root, cfg)
+    except Exception as exc:
+        print('WARNING: DNS and certificates were not checked: %s' % exc)
+        return
+    for topic, level, text, todo in found:
+        if topic == 'names':
+            continue
+        print('%-12s: %s' % ({'dns': 'DNS'}.get(topic, topic.capitalize()), text))
+        if todo:
+            print('%-12s: %s' % ('To do' if level != 'ok' else 'Note', todo))
+    if cfg.get('web_publishing') is not True:
+        print('Next: set server web-publishing enabled')
+
 
 def main(argv):
     if len(argv) < 2:
@@ -216,8 +238,10 @@ def main(argv):
     if normalized == 'publication-domain':
         print('Publication domain %s.' %
               ('unset' if unset else 'set: ' + SCFG.publication_domain(cfg)))
-        print('Existing endpoints are unchanged. Shared web ingress is not enabled by this setting.')
-        print('No services were restarted. DNS remains operator-managed.')
+        print('Existing services keep their names. No services were restarted.')
+        if unset:
+            return 0
+        _print_outside(cfg)
         return 0
 
     if normalized == 'managed-job-timeout-cap':

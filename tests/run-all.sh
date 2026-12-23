@@ -88,6 +88,8 @@ python3 tests/test-web-authority.py
 python3 tests/test-web-source-compilation.py
 python3 tests/test-web-manager.py
 python3 tests/test-web-move.py
+python3 tests/test-web-names.py
+python3 tests/test-wildcard-certificate.py
 python3 tests/test-web-relay-dataplane.py
 python3 tests/test-zero-touch-doc-contract.py
 python3 tests/test-zero-touch-guided-preflight.py

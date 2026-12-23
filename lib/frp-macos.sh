@@ -378,6 +378,31 @@ frp_macos_lifecycle_set_enabled() {
   frp_invoke launchctl "$action" "system/${FRP_MACOS_LIFECYCLE_LABEL}" >/dev/null
 }
 
+# The connection of names published by hostname: its job, and the account it runs as.
+frp_macos_web_remove() {
+  local label=com.datarelay.drlink.web account=_drlinkweb i
+  if frp_launchd_usable; then
+    frp_invoke launchctl bootout "system/${label}" >/dev/null 2>&1 || true
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+      frp_invoke launchctl print "system/${label}" >/dev/null 2>&1 || break
+      sleep 0.5
+    done
+    if frp_invoke launchctl print "system/${label}" >/dev/null 2>&1; then
+      echo "ERROR: ${label} is still running after stop." >&2
+      return 1
+    fi
+  fi
+  rm -f -- "${FRP_CLIENT_TEST_ROOT:-${FRP_UNINSTALL_TEST_ROOT:-}}${FRP_MACOS_LAUNCHDAEMON_DIR}/${label}.plist" || return 1
+  rm -rf -- "${FRP_CLIENT_TEST_ROOT:-${FRP_UNINSTALL_TEST_ROOT:-}}${FRP_MACOS_STATE_ROOT_DEFAULT}-web" || return 1
+  [[ -z "${FRP_CLIENT_TEST_ROOT:-${FRP_UNINSTALL_TEST_ROOT:-}}" ]] || return 0
+  if frp_invoke dscl . -read "/Groups/${account}" RecordName >/dev/null 2>&1; then
+    frp_invoke dscl . -delete "/Groups/${account}" || echo "WARNING: system group ${account} was not removed" >&2
+  fi
+  if frp_invoke dscl . -read "/Users/${account}" RecordName >/dev/null 2>&1; then
+    frp_invoke dscl . -delete "/Users/${account}" || echo "WARNING: system account ${account} was not removed" >&2
+  fi
+}
+
 frp_macos_launchd_stop() {
   # Disable autostart, then unload. kickstart -k restarts the job, so pause
   # must not use it: a disabled-but-restarted agent stays active and reports

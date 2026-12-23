@@ -77,6 +77,9 @@ AGENT_LIB_FILES: tuple[str, ...] = (
     "drlink_web_publication.py",
     "drlink_web_agent.py",
     "drlink_web_files.py",
+    "drlink_dns.py",
+    "drlink_web_check.py",
+    "drlink_web_names.py",
     "frp_service_accounts.py",
 )
 
