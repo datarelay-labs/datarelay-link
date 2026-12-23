@@ -528,7 +528,7 @@ class PolicyCache:
         self._RP = RP
         if RP is not None:
             try:
-                self._cp = RP.ControlPlaneCache(config_path)
+                self._cp = RP.ControlPlaneCache(config_path, access_plane="internet")
             except Exception as exc:
                 self.load_error = "control plane unavailable: %s" % exc
         else:

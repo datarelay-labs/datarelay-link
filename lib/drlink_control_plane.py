@@ -42,6 +42,7 @@ from drlink_control_db import (
     connect_worker,
     db_path,
     ensure_ai_jobs_safety_schema_once,
+    decision_integrity_check,
     integrity_check,
     open_control_db,
     control_db_receipt,
@@ -8883,8 +8884,16 @@ class ControlPlane:
         raise ControlPlaneError(error)
 
     def _mark_generation_failed(self, error: str) -> None:
+        """No plane may serve a configuration whose activation is unconfirmed."""
         rev = self.current_revision()
-        self._write_runtime_generation_state("internet", "mismatch", rev, error=error[:500])
+        with self.batch():
+            for plane in ("remote", "internet", "ai"):
+                row = self.conn.execute(
+                    "SELECT status FROM runtime_generations WHERE plane=?", (plane,)
+                ).fetchone()
+                if row is None or row["status"] == "not_configured":
+                    continue
+                self._write_runtime_generation_state(plane, "mismatch", rev, error=error[:500])
 
     def _write_runtime_generation_state(self, plane: str, status: str, revision: int, **fields) -> None:
         """Persist a runtime generation update through its registered state graph."""
@@ -8923,6 +8932,18 @@ class ControlPlane:
             plane, "mismatch", rev, generation=max(rev - 1, 0),
             error="compile/activation failure",
         )
+
+    @coherent_read
+    def decision_status(self) -> dict:
+        """State an access decision depends on; its cost does not grow with history."""
+        generations = {r["plane"]: dict(r) for r in self.conn.execute("SELECT * FROM runtime_generations")}
+        revision = self.current_revision()
+        try:
+            decision_integrity_check(self.conn)
+            healthy = True
+        except Exception:
+            healthy = False
+        return {"db_healthy": healthy, "revision": revision, "generations": generations}
 
     @coherent_read
     def status(self) -> dict:

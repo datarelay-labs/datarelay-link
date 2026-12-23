@@ -105,7 +105,7 @@ class ConnectionReuse(unittest.TestCase):
         self.PRP = self.plugin.RP  # the plugin's private module copy
         self.orig_plane = self.PRP.ControlPlane
         self.orig_authorize = self.PRP.authorize_remote
-        self.orig_scan = self.CP.integrity_check
+        self.orig_scan = self.CP.decision_integrity_check
         outer = self
 
         class CountingPlane(self.orig_plane):
@@ -118,12 +118,12 @@ class ConnectionReuse(unittest.TestCase):
             return outer.orig_scan(conn)
 
         self.PRP.ControlPlane = CountingPlane
-        self.CP.integrity_check = counting_scan
+        self.CP.decision_integrity_check = counting_scan
 
     def tearDown(self):
         self.PRP.ControlPlane = self.orig_plane
         self.PRP.authorize_remote = self.orig_authorize
-        self.CP.integrity_check = self.orig_scan
+        self.CP.decision_integrity_check = self.orig_scan
         self.server.shutdown()
         self.server.server_close()
         drop = getattr(self.cache, "_drop_idle", None)
@@ -259,11 +259,11 @@ class ConnectionReuseOn(ConnectionReuse):
             self.scans.append(1)
             raise self.CP.DatabaseCorruptError("simulated corruption")
 
-        self.CP.integrity_check = broken
+        self.CP.decision_integrity_check = broken
         bad = self._request()
         self.assertTrue(bad["reject"])
         self.assertEqual(self._idle(), 0)
-        self.CP.integrity_check = self.orig_scan
+        self.CP.decision_integrity_check = self.orig_scan
         self.assertFalse(self._request()["reject"])
 
     def test_reader_slots_are_held_only_while_a_request_runs(self):

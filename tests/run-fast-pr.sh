@@ -268,6 +268,7 @@ python3 tests/test-v24-reference-delete-upsert-race.py
 python3 tests/test-v24-network-object-remote-reference.py
 python3 tests/test-p013-policy-hotpath.py
 python3 tests/test-access-plugin-integrity-hotpath.py
+python3 tests/test-access-decision-verification.py
 python3 tests/test-access-plugin-hotpath-efficiency.py
 python3 tests/test-access-plugin-connection-reuse.py
 python3 tests/test-access-plugin-db-reader-bound.py

@@ -100,12 +100,11 @@ ACCESS_CONNECTION_REUSE = os.environ.get("FRP_ACCESS_CONNECTION_REUSE", "").stri
 _REUSE_FAULT_REASONS = frozenset(
     {RP.REASON_DB_UNAVAILABLE, RP.REASON_AUTHORIZATION_ERROR, RP.REASON_GENERATION_MISMATCH}
 )
-# The full SQLite integrity/foreign-key scan is O(control DB size): ~44 ms CPU at 7 MB, 94% of the per-connection
-# cost measured on the shared Server (OBS-P005). DEFAULT 0 KEEPS THE EXISTING CONTRACT: one full fail-closed scan per
-# NewUserConn (test-access-control: test_newuserconn_integrity_scan_count). A value N>0 is an OPT-IN trade-off (owner
-# decision): the scan then runs on the first request, whenever the DB/WAL file fingerprint changes, and at least every
-# N seconds; in between only the cheap revision/generation check runs. Corruption that changes no file would be
-# noticed within N seconds instead of on the next connection.
+# Every NewUserConn verifies the integrity and foreign keys of everything its decision can read (drlink_control_db
+# decision_integrity_check); stored history is excluded, so the cost does not grow with the control DB. DEFAULT 0 KEEPS
+# THAT CONTRACT: one fail-closed verification per NewUserConn (test-access-control: test_newuserconn_integrity_scan_count).
+# A value N>0 is an OPT-IN trade-off (owner decision): the verification then runs on the first request, whenever the
+# DB/WAL file fingerprint changes, and at least every N seconds.
 ACCESS_INTEGRITY_RECHECK_SECONDS = float(os.environ.get("FRP_ACCESS_INTEGRITY_RECHECK_SECONDS", "0"))
 _ACCESS_REQUEST_SLOTS = threading.BoundedSemaphore(ACCESS_MAX_CONCURRENT)
 
@@ -164,7 +163,7 @@ class PolicyCache:
 
     def __init__(self, config_path: Path):
         self.config_path = Path(config_path)
-        self._inner = RP.ControlPlaneCache(config_path)
+        self._inner = RP.ControlPlaneCache(config_path, access_plane="remote")
         self._reader_slots = threading.BoundedSemaphore(ACCESS_DB_MAX_CONCURRENT)
         self._meta_lock = threading.RLock()
         self._idle = []  # parked read-only planes (reuse mode only); never holds a reader slot
@@ -377,7 +376,7 @@ class PolicyCache:
             if revision is not None:
                 return revision
             started = time.monotonic()
-            gen = RP.generation_status(plane, "remote")  # complete integrity + foreign-key scan
+            gen = RP.generation_status(plane, "remote")  # verifies all that the decision reads
             if gen.get("healthy") and gen.get("revision") is not None:
                 self._validated = (fingerprint, int(gen["revision"]), started)
                 return int(gen["revision"])

@@ -996,6 +996,41 @@ def integrity_check(conn: sqlite3.Connection) -> None:
         raise DatabaseCorruptError("foreign key check failed (%s rows)" % len(fk))
 
 
+# Records of work already done. No access decision reads them, and they are
+# what makes a control DB large. A table missing here is verified, so a new
+# table is covered until it is deliberately listed.
+HISTORY_TABLES = frozenset({
+    "ai_activity", "ai_jobs", "audit_events", "managed_job_reservations", "revision_snapshots",
+})
+
+
+def decision_integrity_check(conn: sqlite3.Connection) -> None:
+    """Verify everything an access decision can read, whatever the history size.
+
+    Every table outside HISTORY_TABLES is checked with its indexes, constraints
+    and foreign keys. Damage confined to stored history cannot change a
+    decision; ``integrity_check`` still reports it to diagnostics, migration,
+    backup and restore.
+    """
+    if sqlite3.sqlite_version_info < (3, 33, 0):
+        # Table-scoped verification does not exist there: check the whole file.
+        integrity_check(conn)
+        return
+    tables = [row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'")]
+    if not tables:
+        raise DatabaseCorruptError("control DB has no schema")
+    for name in tables:
+        if name in HISTORY_TABLES:
+            continue
+        quoted = '"%s"' % str(name).replace('"', '""')
+        row = conn.execute("PRAGMA integrity_check(%s)" % quoted).fetchone()
+        if not row or str(row[0]).lower() != "ok":
+            raise DatabaseCorruptError(str(row[0]) if row else "integrity_check failed")
+        if conn.execute("PRAGMA foreign_key_check(%s)" % quoted).fetchone():
+            raise DatabaseCorruptError("foreign key check failed (%s)" % name)
+
+
 @contextmanager
 def _connection_setup(conn):
     """Transfer connection ownership only after every setup check succeeds."""

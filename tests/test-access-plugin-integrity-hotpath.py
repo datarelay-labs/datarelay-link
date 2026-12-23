@@ -55,16 +55,16 @@ class AccessPluginIntegrityHotPath(unittest.TestCase):
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.calls = []
-        self.orig_check = self.CP.integrity_check
+        self.orig_check = self.CP.decision_integrity_check
 
         def counting(conn):
             self.calls.append(1)
             return self.orig_check(conn)
 
-        self.CP.integrity_check = counting
+        self.CP.decision_integrity_check = counting
 
     def tearDown(self):
-        self.CP.integrity_check = self.orig_check
+        self.CP.decision_integrity_check = self.orig_check
         self.server.shutdown()
         self.server.server_close()
         if self.saved_env is None:
@@ -116,7 +116,7 @@ class AccessPluginIntegrityHotPath(unittest.TestCase):
             self.calls.append(1)
             raise self.CP.DatabaseCorruptError("simulated corruption")
 
-        self.CP.integrity_check = broken
+        self.CP.decision_integrity_check = broken
         first = self._request()
         second = self._request()
         for data in (first, second):
@@ -124,7 +124,7 @@ class AccessPluginIntegrityHotPath(unittest.TestCase):
             self.assertNotEqual(data.get("reject_reason"), "unmapped proxy",
                                 "corrupt DB must be denied by the health gate, not fall through to policy lookup")
         self.assertGreaterEqual(len(self.calls), 3, "an unhealthy result must not be remembered as validated")
-        self.CP.integrity_check = self.orig_check
+        self.CP.decision_integrity_check = self.orig_check
         healed = self._request()
         self.assertTrue(healed["reject"])  # unmapped proxy again, i.e. the health gate passed
 

@@ -3213,7 +3213,7 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
             "op": "NewUserConn",
             "content": {"proxy_name": proxy, "remote_addr": "198.51.100.9:12345"},
         }).encode()
-        original = control_plane.integrity_check
+        original = control_plane.decision_integrity_check
         calls = []
         self.assertIsNone(
             self.cache._inner.plane,
@@ -3229,7 +3229,7 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
 
         try:
             with redirect_stderr(io.StringIO()):
-                with mock.patch.object(control_plane, "integrity_check", side_effect=counted):
+                with mock.patch.object(control_plane, "decision_integrity_check", side_effect=counted):
                     for _ in range(6):
                         conn = HTTPConnection("127.0.0.1", port, timeout=5)
                         try:
