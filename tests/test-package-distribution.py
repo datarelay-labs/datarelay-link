@@ -144,12 +144,13 @@ class PackageDistributionTests(unittest.TestCase):
             'digest="$(sha256sum', 1)[0]
         online = (ROOT / "dist/bootstrap-server-online.sh").read_text()
         rows = re.findall(r'^\s*"([^"|]+)\|[0-9a-f]{64}\|[0-9]+"\s*$', online, re.M)
-        self.assertEqual(len(rows), 10)
+        self.assertEqual(len(rows), 12)
         expected = ["dist/bootstrap-server-core.tar", *rows]
         for rel in expected:
             with self.subTest(path=rel):
                 self.assertIn(rel, command.split())
                 self.assertTrue((ROOT / rel).is_file())
+
     def test_r2_workflow_scans_before_upload_and_after_upload_log(self):
         workflow = (ROOT / ".github/workflows/package-r2-test.yml").read_text()
         before = workflow.index("Check package and manifest for credential leaks before upload")
