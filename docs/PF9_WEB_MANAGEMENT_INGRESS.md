@@ -102,8 +102,8 @@ Work Packet.
 
 ## Opt-in read-only configuration file bootstrap (B3 follow-on)
 
-The Web service now supports the optional `--management-acl-file`
-command-line argument. Without that argument, the established default
+`drlink-console-core.service`, which makes every access decision, supports the
+optional `--management-acl-file` command-line argument. Without that argument, the established default
 **OFF** policy and legacy behavior are unchanged. The service does not
 fetch settings, auto-enable a restrictive policy or watch for hot reloads.
 

@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import argparse
+import io
 import ipaddress
 import json
 import mimetypes
 import os
+import pwd
+import socket
+import socketserver
 import ssl
+import struct
+import sys
 import threading
 import time
 from copy import deepcopy
@@ -17,10 +23,12 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
+from drlink_console_frontend import PEER_HEADER, TLS_HEADER
 from drlink_control_db import ControlPlaneError
 from drlink_foundation_security import (
     FoundationIngressDecision, FoundationManagementPolicy,
     foundation_authorize_management, foundation_canonical_network,
+    foundation_resolve_web_source,
 )
 from drlink_management_core import ManagementActor, ManagementAuthorizationError
 from drlink_management_service import ManagementQueryService
@@ -156,6 +164,17 @@ class WebApplication:
             trusted_proxy_cidrs=self._trusted_proxy_cidrs,
             now=now,
         )
+
+    def effective_source(self, direct_peer: str, x_forwarded_for: str | None) -> str:
+        """Address that login throttling and sessions are bound to.
+
+        Behind a trusted proxy this is the client, not the proxy: otherwise one
+        client's failed sign-ins would lock out every user of that proxy.
+        """
+        return foundation_resolve_web_source(
+            direct_peer, x_forwarded_for,
+            trusted_proxy_cidrs=self._trusted_proxy_cidrs,
+        ) or direct_peer
 
     def connectivity_status(self) -> dict[str, Any]:
         """One 30-second product snapshot at a time; never cache exceptions."""
@@ -1169,6 +1188,10 @@ class DrlinkWebHandler(BaseHTTPRequestHandler):
     def app(self) -> WebApplication:
         return self.server.app  # type: ignore[attr-defined]
 
+    @property
+    def _secure(self) -> bool:
+        return self.app.secure_cookie
+
     def log_message(self, fmt: str, *args) -> None:
         if os.environ.get("DRLINK_WEB_QUIET") == "1":
             return
@@ -1249,6 +1272,10 @@ class DrlinkWebHandler(BaseHTTPRequestHandler):
             forwarded_headers[0] if forwarded_headers else None,
         )
         if decision.allowed:
+            self._source_addr = self.app.effective_source(
+                str(self.client_address[0]),
+                forwarded_headers[0] if len(forwarded_headers) == 1 else None,
+            )
             return True
         self._error(403, "management ingress denied")
         return False
@@ -1337,19 +1364,19 @@ class DrlinkWebHandler(BaseHTTPRequestHandler):
                 if parsed.path.endswith("/start"):
                     payload = self.app.begin_password_login(
                         body,
-                        source_addr=str(self.client_address[0]),
+                        source_addr=self._source_addr,
                         user_agent=self.headers.get("User-Agent") or "",
                     )
                 else:
                     payload = self.app.complete_password_login(
                         body,
-                        source_addr=str(self.client_address[0]),
+                        source_addr=self._source_addr,
                         user_agent=self.headers.get("User-Agent") or "",
                     )
                 token = payload.pop("_session_token", None)
                 self._json(
                     200, payload,
-                    cookie=_session_cookie(str(token), secure=self.app.secure_cookie)
+                    cookie=_session_cookie(str(token), secure=self._secure)
                     if token else None,
                 )
             except ControlPlaneError:
@@ -1370,14 +1397,14 @@ class DrlinkWebHandler(BaseHTTPRequestHandler):
                 body = self._body_json()
                 payload = self.app.authenticate(
                     body,
-                    source_addr=str(self.client_address[0]),
+                    source_addr=self._source_addr,
                     user_agent=self.headers.get("User-Agent") or "",
                 )
                 token = payload.pop("_session_token", None)
                 self._json(
                     200,
                     payload,
-                    cookie=_session_cookie(str(token), secure=self.app.secure_cookie)
+                    cookie=_session_cookie(str(token), secure=self._secure)
                     if token
                     else None,
                 )
@@ -1400,14 +1427,14 @@ class DrlinkWebHandler(BaseHTTPRequestHandler):
                 body = self._body_json()
                 payload = self.app.confirm_mfa_enrollment(
                     body,
-                    source_addr=str(self.client_address[0]),
+                    source_addr=self._source_addr,
                     user_agent=self.headers.get("User-Agent") or "",
                 )
                 token = str(payload.pop("_session_token"))
                 self._json(
                     200,
                     payload,
-                    cookie=_session_cookie(token, secure=self.app.secure_cookie),
+                    cookie=_session_cookie(token, secure=self._secure),
                 )
             except ControlPlaneError as exc:
                 self._error(400, str(exc))
@@ -1428,7 +1455,7 @@ class DrlinkWebHandler(BaseHTTPRequestHandler):
             self._json(
                 200,
                 payload,
-                cookie=_clear_session_cookie(secure=self.app.secure_cookie)
+                cookie=_clear_session_cookie(secure=self._secure)
                 if clear
                 else None,
             )
@@ -1496,6 +1523,141 @@ class DrlinkWebServer(ThreadingHTTPServer):
             self.app.close()
         finally:
             super().server_close()
+
+
+class ConsoleCoreHandler(DrlinkWebHandler):
+    """The same routes, reached only through the unprivileged frontend."""
+
+    disable_nagle_algorithm = False
+
+    def setup(self) -> None:
+        # AF_UNIX has no peer address; the frontend states the real TCP peer.
+        self.client_address = ("console-frontend", 0)
+        super().setup()
+
+    def parse_request(self) -> bool:
+        if not super().parse_request():
+            return False
+        peers = self.headers.get_all(PEER_HEADER) or []
+        tls = self.headers.get_all(TLS_HEADER) or []
+        try:
+            if len(peers) != 1 or tls not in (["0"], ["1"]):
+                raise ValueError("missing frontend context")
+            self.client_address = (str(ipaddress.ip_address(peers[0])), 0)
+        except ValueError:
+            self.close_connection = True
+            self._error(400, "invalid console frontend request")
+            return False
+        self._frontend_tls = tls == ["1"]
+        # Take the whole request before answering. Closing with unread data
+        # resets the socket, and an early refusal would then reach the client
+        # as "outcome unknown".
+        length = self.headers.get("Content-Length") or "0"
+        if not length.isdigit() or int(length) > MAX_REQUEST_BYTES:
+            self.close_connection = True
+            self._error(400, "invalid console frontend request")
+            return False
+        body = self.rfile.read(int(length))
+        self.rfile.close()
+        self.rfile = io.BytesIO(body)
+        self.close_connection = True
+        return True
+
+    @property
+    def _secure(self) -> bool:
+        return self._frontend_tls
+
+
+class ConsoleCoreServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    """Private console Core endpoint. Only the frontend account may connect."""
+
+    daemon_threads = True
+    request_queue_size = 64
+
+    def __init__(self, app: WebApplication, *, allowed_uids, path: str = "", inherited=None):
+        self.app = app
+        self.allowed_uids = frozenset(int(uid) for uid in allowed_uids)
+        super().__init__(path, ConsoleCoreHandler, bind_and_activate=False)
+        if inherited is not None:
+            self.socket.close()
+            self.socket = inherited
+            return
+        try:
+            self.server_bind()
+            os.chmod(path, 0o600)
+            self.server_activate()
+        except BaseException:
+            self.server_close()
+            raise
+
+    def verify_request(self, request, client_address) -> bool:
+        # File permissions already limit the socket; the kernel-reported peer
+        # keeps a wrong mode or group from becoming a management entry point.
+        size = struct.calcsize("3i")
+        raw = request.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, size)
+        return struct.unpack("3i", raw)[1] in self.allowed_uids
+
+    def handle_error(self, request, client_address) -> None:
+        # The frontend hung up; its own client did, or it was restarted.
+        if not isinstance(sys.exc_info()[1], ConnectionError):
+            super().handle_error(request, client_address)
+
+    def server_close(self) -> None:
+        try:
+            self.app.close()
+        finally:
+            super().server_close()
+
+
+def _systemd_socket():
+    """The one socket systemd passed to this process, if any."""
+    if os.environ.pop("LISTEN_PID", "") != str(os.getpid()):
+        return None
+    count = os.environ.pop("LISTEN_FDS", "")
+    if count != "1":
+        raise ControlPlaneError("Console Core expects exactly one systemd socket.")
+    inherited = socket.socket(fileno=3)
+    if inherited.family != socket.AF_UNIX:
+        raise ControlPlaneError("Console Core accepts only a Unix socket.")
+    return inherited
+
+
+def core_main(argv: Optional[list[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Data Relay Link console Core process")
+    parser.add_argument("--root")
+    parser.add_argument("--static-root")
+    parser.add_argument("--management-acl-file")
+    parser.add_argument("--frontend-user", default="drlink-console")
+    parser.add_argument("--socket", help="own socket path when systemd passes none")
+    args = parser.parse_args(argv)
+    try:
+        frontend_uid = pwd.getpwnam(args.frontend_user).pw_uid
+    except KeyError:
+        print("ERROR: console account %s does not exist." % args.frontend_user, file=sys.stderr)
+        return 1
+    inherited = _systemd_socket()
+    if inherited is None and not args.socket:
+        print("ERROR: no systemd socket and no --socket path.", file=sys.stderr)
+        return 1
+    policy, proxies = FoundationManagementPolicy(), ()
+    if args.management_acl_file:
+        loaded = load_management_ingress(args.management_acl_file)
+        policy, proxies = loaded.policy, loaded.trusted_proxy_cidrs
+    app = WebApplication(
+        args.root, static_root=args.static_root,
+        management_acl=policy, trusted_proxy_cidrs=proxies,
+    )
+    # uid 0 already owns Core state; it is allowed so the installer can probe.
+    server = ConsoleCoreServer(
+        app, allowed_uids={0, frontend_uid}, path=args.socket or "", inherited=inherited,
+    )
+    try:
+        server.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
 
 
 def create_server(

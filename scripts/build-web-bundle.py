@@ -106,7 +106,7 @@ def foundation_pack_sources(root: Path = ROOT) -> tuple[str, ...]:
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise SystemExit("foundation-archive-unsafe:" + name)
         with archive.open("rb") as file:
-            actual = hashlib.file_digest(file, "sha256").hexdigest()
+            actual = hashlib.sha256(file.read()).hexdigest()
         if actual != archive_sha:
             raise SystemExit("foundation-archive-sha-mismatch:" + name)
         paths.append(relative)
@@ -141,6 +141,7 @@ def normalized(info: tarfile.TarInfo) -> tarfile.TarInfo:
                 "install-web.sh",
                 "uninstall-web.sh",
                 "drlink-web.py",
+                "drlink-console-core.py",
                 "drlink-web-bootstrap",
                 "drlink-web-recovery",
                 "drlink-web-operator",

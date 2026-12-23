@@ -24,7 +24,8 @@ def _verify_wheel() -> Path:
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != 36276:
             raise ValueError("wheel is not a pinned regular file")
         with wheel.open("rb") as f:
-            digest = hashlib.file_digest(f, "sha256").hexdigest()
+            # hashlib.file_digest needs Python 3.11; the wheel supports 3.10.
+            digest = hashlib.sha256(f.read()).hexdigest()
         if digest != FOUNDATION_WHEEL_SHA256:
             raise ValueError("wheel SHA256 mismatch")
     except (OSError, ValueError) as exc:
@@ -55,6 +56,7 @@ from datarelay_onprem_security import (  # noqa: E402
     RollbackEvidence as FoundationRollbackEvidence,
     diff_configurations as foundation_diff_configurations,
     preview_config_rollback as foundation_preview_config_rollback,
+    resolve_web_source as foundation_resolve_web_source,
     ManagementPolicy as FoundationManagementPolicy,
     SurfacePolicy as FoundationSurfacePolicy,
     authorize_management as foundation_authorize_management,
@@ -92,6 +94,7 @@ __all__ = [
     "FoundationRollbackEvidence",
     "foundation_diff_configurations",
     "foundation_preview_config_rollback",
+    "foundation_resolve_web_source",
     "FoundationManagementPolicy",
     "FoundationSurfacePolicy",
     "foundation_authorize_management",

@@ -83,11 +83,11 @@ class LinkFoundationTotpTests(unittest.TestCase):
 
     def test_optional_web_manifest_and_uninstall_own_two_files(self):
         manifest = (ROOT / "lib/web-project-files.manifest").read_text(encoding="utf-8")
-        uninstall = (ROOT / "uninstall-web.sh").read_text(encoding="utf-8")
+        # Uninstall works from this manifest; its behaviour is covered by
+        # test-v30-web-install-transaction.py.
         for name in ("drlink_foundation_security.py", "drlink_web_management_policy.py", "drlink_web_connectivity.py", "drlink_web_config_history.py", WHEEL_NAME):
             self.assertIn("lib/" + name, manifest)
             self.assertIn("usr/local/lib/drlink/" + name, manifest)
-            self.assertIn("usr/local/lib/drlink/" + name, uninstall)
         server_manifest = (ROOT / "lib/server-project-files.manifest").read_text(encoding="utf-8")
         self.assertNotIn(WHEEL_NAME, server_manifest)
         self.assertNotIn("drlink_foundation_security.py", server_manifest)

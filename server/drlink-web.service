@@ -1,20 +1,27 @@
 [Unit]
 Description=Data Relay Link Optional Web Management
-After=network.target
+After=network.target drlink-console-core.socket
+Requires=drlink-console-core.socket
 ConditionPathExists=/var/lib/drlink/drlink.db
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 /usr/local/lib/drlink/drlink-web.py --listen 127.0.0.1 --port 8741 --static-root /usr/local/share/drlink-web
+ExecStart=/usr/bin/python3 /usr/local/lib/drlink/drlink-web.py --listen 127.0.0.1 --port 8741
 Restart=on-failure
 RestartSec=2
-User=root
-Group=root
+User=drlink-console
+Group=drlink-console
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
-ReadWritePaths=/var/lib/drlink
+PrivateDevices=yes
+InaccessiblePaths=/var/lib/drlink
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes

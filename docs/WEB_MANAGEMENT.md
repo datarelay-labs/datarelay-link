@@ -80,8 +80,12 @@ Optional Full Web Management is not:
 Browser
    │
    ▼
-drlink-web
-HTTP/API adapter + compiled static UI
+drlink-web.service            account drlink-console
+TCP, TLS and HTTP framing     cannot read Core state
+   │  private Unix socket
+   ▼
+drlink-console-core.service   root, no network listener
+sign-in, roles, HTTP/API adapter + compiled static UI
    │
    ▼
 Shared Core Application Service
@@ -122,7 +126,17 @@ Core remains authoritative for:
 
 ### 6.2 Web backend
 
-`drlink-web` is an optional service that provides:
+The Web backend is two processes. `drlink-web.service` faces the network as the
+unprivileged `drlink-console` account: it parses requests, rebuilds them from a fixed
+header list and forwards them. It holds no session, role or Core access.
+`drlink-console-core.service` runs beside Core and is reachable only through
+`/run/drlink-console/core.sock`, which accepts that account and root. Starting and
+stopping `drlink-web.service` starts and stops both.
+
+If the Core process is unavailable the console answers 503. If a reply to a change is
+lost it answers 502 with `Outcome UNKNOWN`: check the current state before retrying.
+
+Together they provide:
 
 - browser authentication/session handling;
 - a versioned HTTP API for the bundled frontend;
@@ -288,9 +302,26 @@ frontend            bundled static assets
 Core dependency     one-way: Web depends on Core, Core never depends on Web
 ```
 
-The exact installer/CLI grammar is defined during implementation and must follow the
-then-current CLI authority. The implementation must not require a general dynamic plugin
-loader merely to install this first-party add-on.
+Install, upgrade and removal use the package's own scripts:
+
+```text
+sudo ./install-web.sh      install, or upgrade in place
+sudo ./uninstall-web.sh    remove; Core state, operators and MFA records stay
+```
+
+Before changing anything the installer refuses:
+
+- a Core of another version, database schema, or without a function the Web package uses;
+- a damaged or incomplete package, or one without an exact source identity;
+- a host without Python 3.10 or newer in `/usr/bin`. Core itself still runs on 3.7;
+- a destination that is a symbolic link.
+
+It then either completes or restores the previous files, services and account. An install
+cut off by a crash or power loss is undone by the next install or uninstall. A running
+console is restarted and must answer before the upgrade counts; a stopped one stays
+stopped. `drlink_product_update` runs the same installer after it has updated Core.
+
+Uninstalling Core removes the optional Web package first.
 ## 9. Network exposure and transport security
 
 Default:

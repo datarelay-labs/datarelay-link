@@ -5,6 +5,7 @@ TMP="$(mktemp -d)"
 cleanup() { rm -rf "$TMP"; }
 trap cleanup EXIT
 
+python3 "$ROOT/scripts/stage-core-fixture.py" "$TMP"
 PYTHONPATH="$ROOT/lib" python3 - "$TMP" <<'PY'
 import sys
 from datetime import datetime, timezone
@@ -41,6 +42,11 @@ for f in \
   /usr/local/lib/drlink/drlink_web_connectivity.py \
   /usr/local/lib/drlink/drlink_web_config_history.py \
   /usr/local/lib/drlink/drlink-web.py \
+  /usr/local/lib/drlink/drlink-console-core.py \
+  /usr/local/lib/drlink/drlink_console_frontend.py \
+  /usr/local/lib/drlink/drlink_console_install.py \
+  /etc/systemd/system/drlink-console-core.socket \
+  /etc/systemd/system/drlink-console-core.service \
   /usr/local/share/drlink-web/index.html \
   /usr/local/share/drlink-web/app.js \
   /usr/local/share/drlink-web/styles.css \
@@ -55,10 +61,8 @@ done
 
 # The new private policy loader must be importable from actual temporary-root
 # optional Web package bytes, not accidentally from the source checkout.
-# The optional Web overlay requires the preinstalled Core product. The
-# synthetic temp-root fixture uses read-only checkout Core imports while
-# ensuring the Web module and pinned wheel themselves load from installed bytes.
-PYTHONPATH="$TMP/usr/local/lib/drlink:$ROOT/lib" python3 - "$TMP/usr/local/lib/drlink" <<'PY'
+# Only installed bytes are on the path: Web and Core exactly as on a host.
+PYTHONPATH="$TMP/usr/local/lib/drlink" python3 - "$TMP/usr/local/lib/drlink" <<'PY'
 import pathlib
 import sys
 import drlink_web_management_policy as loader
@@ -72,6 +76,8 @@ assert pathlib.Path(history.__file__).resolve().parent == pathlib.Path(sys.argv[
 assert pathlib.Path(loader.__file__).resolve().parent == pathlib.Path(sys.argv[1]).resolve()
 assert FOUNDATION_VERSION == "0.10.0.dev0"
 assert callable(loader.load_management_ingress)
+import drlink_web_service
+assert callable(drlink_web_service.core_main)
 print("WEB_INGRESS_INSTALLED_IMPORT=PASS")
 PY
 

@@ -28,7 +28,7 @@ service; it does not disable the independent DRLink Core service.
 The explicit `lib/web-project-files.manifest` copies the wheel and helper
 into `/usr/local/lib/drlink` alongside
 `drlink_web_auth.py`; `install-web.sh` already respects that manifest.
-`uninstall-web.sh` removes exactly these optional Web files and leaves
+`uninstall-web.sh` removes exactly the files that manifest installed and leaves
 Core SQLite, protected MFA secrets/recovery state and host networking
 untouched.
 

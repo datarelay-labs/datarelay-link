@@ -14,7 +14,6 @@ import json
 import os
 from pathlib import Path
 import shutil
-import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -144,10 +143,11 @@ def disposable_install(bundle: Path, source_head: str, sha: str, root: Path) -> 
     private_repo = extracted / "data-relay-link-web"
     target = root / "fake-installed-root"
     target.mkdir()
-    db = target / "var/lib/drlink/drlink.db"
-    db.parent.mkdir(parents=True)
-    with sqlite3.connect(db) as conn:
-        conn.execute("PRAGMA user_version=0")
+    # The installer refuses a host without the matching Core.
+    subprocess.run(
+        [sys.executable, str(ROOT / "scripts/stage-core-fixture.py"), str(target)],
+        capture_output=True, text=True, timeout=60, check=True,
+    )
     env = dict(os.environ)
     env.update(
         DRLINK_WEB_INSTALL_ROOT=str(target),
