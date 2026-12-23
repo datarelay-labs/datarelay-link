@@ -303,6 +303,7 @@ python3 tests/test-mcp-bridge-workers.py
 python3 tests/test-lperf-egress-benchmark.py
 python3 tests/test-ai-access-eval-equivalence.py
 python3 tests/test-ai-jobs-schema-once.py
+python3 tests/test-ai-job-history-cost.py
 python3 tests/test-mcp-public-tls-lifecycle.py \
   McpTlsLifecycleTests.test_stopped_frontend_does_not_block_private_ca_or_import_recovery \
   McpTlsLifecycleTests.test_http01_publication_still_denies_unavailable_frontend_worker

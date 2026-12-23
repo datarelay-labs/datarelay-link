@@ -46,6 +46,48 @@ class _Stop:
         self.rounds = 0
 
 
+class UnapprovedAgentTests(unittest.TestCase):
+    """Most Agents never get an execution approval: they have nothing to claim."""
+
+    def rounds(self, approvals, seconds=2.0, fail=()):
+        """One claim attempt per approval, ``seconds`` apart; what the Server was told."""
+        import drlink_mgmt_sync as mgmt
+        import drlink_v24_runtime as runtime
+
+        told, clock = [], [1000.0]
+
+        def claim(**kw):
+            told.append((round(clock[0] - 1000), kw["execution"]["profile"]))
+            if len(told) in fail:
+                raise OSError("Server is away")
+            state = "not_ready" if kw["execution"]["profile"] is None else "file_ready"
+            return {"execution": {"version": 1, "state": state}, "jobs": []}
+
+        loop = agent.AgentLoop("http://x", "tok", agent_root="/nonexistent", wait_ms=25000)
+        with mock.patch.object(runtime, "load_client_state", return_value={"execution_identity": None}), \
+             mock.patch.object(runtime, "load_approved_agent_execution", side_effect=list(approvals)), \
+             mock.patch.object(mgmt, "claim_ai_jobs_on_server", side_effect=claim), \
+             mock.patch.object(agent.time, "monotonic", side_effect=lambda: clock[0]):
+            for _ in approvals:
+                try:
+                    self.assertEqual(loop._claim(), [])
+                except OSError:
+                    pass
+                clock[0] += seconds
+        return told
+
+    def test_server_is_told_once_a_minute_not_every_two_seconds(self):
+        self.assertEqual([at for at, _ in self.rounds([None] * 61)], [0, 60, 120])
+
+    def test_a_change_of_the_approval_is_told_at_once(self):
+        given = {"accounts": []}
+        self.assertEqual(self.rounds([None, None, given, None, None]),
+                         [(0, None), (4, given), (6, None)])
+
+    def test_a_report_that_failed_is_repeated(self):
+        self.assertEqual([at for at, _ in self.rounds([None] * 5, fail=(1, 2))], [0, 2, 4])
+
+
 class AgentHeldClaimTests(unittest.TestCase):
     def test_default_request_is_unchanged(self):
         loop = agent.AgentLoop("http://x", "tok")

@@ -242,6 +242,7 @@ python3 tests/test-mcp-bridge-workers.py
 python3 tests/test-lperf-egress-benchmark.py
 python3 tests/test-ai-access-eval-equivalence.py
 python3 tests/test-ai-jobs-schema-once.py
+python3 tests/test-ai-job-history-cost.py
 python3 tests/test-mcp-server-local-executor.py
 python3 tests/test-umcp-python-baseline.py
 python3 tests/test-umcp-python-server-retired.py

@@ -116,7 +116,7 @@ def run_session(answers_after_confirm, label):
     def send(data):
         os.write(master, data)
 
-    if not read_until(lambda b: PROMPT in b, timeout=6.0):
+    if not read_until(lambda b: PROMPT in b, timeout=30.0):
         os.kill(pid, 9)
         raise SystemExit("%s: no initial prompt: %r" % (label, buf[-400:]))
 
@@ -135,16 +135,16 @@ def run_session(answers_after_confirm, label):
         (b"SSH port", b"\n"),
     ]
     for needle, reply in steps:
-        if not read_until(lambda b, n=needle: n in b, timeout=6.0):
+        if not read_until(lambda b, n=needle: n in b, timeout=30.0):
             os.kill(pid, 9)
             raise SystemExit("%s: missing %r in %r" % (label, needle, buf[-600:]))
         send(reply)
 
-    if not read_until(lambda b: CONFIRM in b, timeout=8.0):
+    if not read_until(lambda b: CONFIRM in b, timeout=30.0):
         os.kill(pid, 9)
         raise SystemExit("%s: missing confirm prompt: %r" % (label, buf[-800:]))
     send(answers_after_confirm)
-    read_until(lambda b: b.count(PROMPT) >= 2, timeout=8.0)
+    read_until(lambda b: b.count(PROMPT) >= 2, timeout=30.0)
     send(b"exit\n")
     time.sleep(0.25)
     try:

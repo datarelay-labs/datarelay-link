@@ -457,6 +457,9 @@ AI_AGENT_BUSY_POLL_SECONDS = 0.05
 AI_AGENT_CLAIM_WAIT_MS = 25000
 #: Hold of an account-bound claim: 100 idle Agents stay within 10 requests per second.
 UEI_CLAIM_WAIT_MS = 10000
+#: An Agent without an execution approval has nothing to claim, and that is what the Server
+#: assumes of a silent one. It reads its approval every idle poll but repeats "none" this rarely.
+UEI_UNAPPROVED_REPORT_SECONDS = 60.0
 # The library default stays 0 (a plain poll) so existing callers and tests are
 # unchanged; the production entry point below opts in.
 DEFAULT_CLAIM_WAIT_MS = 0
@@ -575,6 +578,7 @@ class AgentLoop:
         chosen = DEFAULT_CLAIM_WAIT_MS if wait_ms is None else wait_ms
         self.wait_ms = max(0, min(int(chosen or 0), AI_AGENT_CLAIM_WAIT_MS))
         self._claim_hold_ms = None  # hold of the last account-bound claim
+        self._unapproved_reported = None  # when the Server last accepted "no approval"
 
     def _claim(self) -> list:
         if self.agent_root:
@@ -620,6 +624,11 @@ class AgentLoop:
             # A change of the local approval reaches the Server with the next
             # claim, so this hold is short, and without an approval there is none.
             self._claim_hold_ms = 0 if profile is None else min(self.wait_ms, UEI_CLAIM_WAIT_MS)
+            reported, self._unapproved_reported = self._unapproved_reported, None
+            if (profile is None and reported is not None
+                    and time.monotonic() - reported < UEI_UNAPPROVED_REPORT_SECONDS):
+                self._unapproved_reported = reported
+                return []
             payload = mgmt.claim_ai_jobs_on_server(
                 root=self.agent_root, limit=1, wait_ms=self._claim_hold_ms,
                 execution={'version':1,'profile':profile,'worker':worker},
@@ -631,6 +640,8 @@ class AgentLoop:
                     or not isinstance(payload.get('jobs'),list) or len(payload['jobs'])>1
                     or (profile is None and payload['jobs'])):
                 raise ControlPlaneError('Account-bound execution is not ready')
+            if profile is None:
+                self._unapproved_reported = time.monotonic()
             return payload['jobs']
         body = {"limit": 4}
         timeout = 10
