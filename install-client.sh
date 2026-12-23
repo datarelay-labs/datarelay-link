@@ -692,6 +692,9 @@ frp_client_upgrade_from_this_tree() {
   fi
   if _FRP_CLIENT_UPDATE_KIND="$kind" frp_client_apply_upgrade "$source" "$check_only"; then
     rc=0
+    if [[ "$check_only" == 0 && -z "${FRP_CLIENT_TEST_ROOT:-}" && "$EUID" -eq 0 ]] && ! frp_is_darwin; then
+      frp_offer_agent_cryptography
+    fi
   else
     rc=$?
   fi
@@ -837,6 +840,7 @@ frp_client_main() {
         exit 1
       }
       frp_require_python || exit 1
+      frp_offer_agent_cryptography
     fi
   fi
 

@@ -1594,6 +1594,24 @@ def _ai_identity_action(plane: ControlPlane, name: str, args: list[str]) -> int:
     return 0
 
 
+def _certificates_in_use(plane, records):
+    """Show ACTIVE for the certificate that published HTTPS services present now."""
+    import frp_frontend as frontend
+    in_use = set()
+    for service_id, generation in frontend.published_web_routes(plane):
+        row = plane.conn.execute("SELECT public_hostname, publication_intent_json FROM published_services "
+                                 "WHERE id=? AND row_version=?", (service_id, generation)).fetchone()
+        if row is None or json.loads(row[1]).get("tls_mode") != "server":
+            continue
+        try:
+            selected = mcp_tls._select_remote_service_certificate_from_records(row[0], records)
+        except mcp_tls.McpTlsError:
+            continue
+        if selected is not None:
+            in_use.add(selected["scope_id"])
+    return [dict(record, activation="ACTIVE") if record["scope_id"] in in_use else record for record in records]
+
+
 def _remote_service_certificate(plane: ControlPlane, rest):
     """Separate staged web material from legacy MCP activation."""
     import drlink_v24 as v24
@@ -1603,7 +1621,7 @@ def _remote_service_certificate(plane: ControlPlane, rest):
     try:
         if rest == ["status"]:
             sys.stdout.write(json.dumps({"purpose": "remote-service", "certificates":
-                mcp_tls.remote_service_certificate_status(plane.root),
+                _certificates_in_use(plane, mcp_tls.remote_service_certificate_status(plane.root)),
                 "origin_trust":mcp_tls.remote_service_origin_trust_status(plane.root)}, indent=2) + "\n")
             return 0
         if rest == ["preflight"]:

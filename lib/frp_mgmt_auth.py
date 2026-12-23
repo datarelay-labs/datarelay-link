@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import functools
 import hashlib
 import hmac
 import json
@@ -362,7 +363,14 @@ def canonicalize_pubkey_from_private(key_path):
 
 
 def canonicalize_pubkey_pem(pem):
-    text = str(pem or '').replace('\r\n', '\n').strip() + '\n'
+    return _canonicalize_pubkey_text(str(pem or '').replace('\r\n', '\n').strip() + '\n')
+
+
+# A public key's canonical form and DER never change. Each miss runs OpenSSL
+# twice or more; request verification and relay supervision repeat the same
+# few enrolled keys. A refusal raises and is not remembered.
+@functools.lru_cache(maxsize=1024)
+def _canonicalize_pubkey_text(text):
     if len(text) > MAX_PUBKEY_PEM_LEN:
         raise ValueError('public key is too large')
     if 'PRIVATE KEY' in text.upper():
@@ -399,7 +407,11 @@ def _assert_p256_public(pub_path):
 
 
 def pubkey_der(pem):
-    canon = canonicalize_pubkey_pem(pem)
+    return _pubkey_der_text(canonicalize_pubkey_pem(pem))
+
+
+@functools.lru_cache(maxsize=1024)
+def _pubkey_der_text(canon):
     fd, tmp_in = tempfile.mkstemp(prefix='frp-pubkey.', suffix='.pem')
     os.close(fd)
     try:

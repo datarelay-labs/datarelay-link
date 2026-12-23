@@ -1069,7 +1069,8 @@ class SharedPrivateRelaySession:
             if self.managed:
                 # This receipt is written only by the owner that stopped the
                 # exact child and verified material cleanup. A cold process
-                # must never reconstruct this assertion from a PID or age.
+                # must never reconstruct this assertion from a PID or age; see
+                # adopt_ended_relay_attempts() for what it has to prove.
                 _store_relay_receipt(self.agent.workspace,
                     {'state':'LOCAL_STOPPED','reserve_started':self.reserve_started,
                      'lease_id':self.lease.get('lease_id') if self.lease else None},
@@ -1199,6 +1200,30 @@ class ManagedPrivateRelayLifecycle:
         self.suspended=True
         self.next_review=0
         self.release_owner=None
+        self._reviewed_routes=None
+        self._prompt_until=time.monotonic()+self.PROMPT_SECONDS
+
+    # A lane that just ended is usually available again within seconds, once
+    # the Server released it. Ask more often for a while, then settle down.
+    PROMPT_SECONDS=120
+    PROMPT_RETRY_SECONDS=2
+
+    def _review_delay(self,*,ended=False):
+        now=time.monotonic()
+        if ended:
+            self._prompt_until=now+self.PROMPT_SECONDS
+        if now<self._prompt_until:
+            return min(self.PROMPT_RETRY_SECONDS,self.retry_seconds)
+        # Every other Agent waits a bounded time for one with something to publish.
+        return min(5,self.retry_seconds) if self._reviewed_routes else self.retry_seconds
+
+    def _report(self,what,exc):
+        """Name why web publishing on this Agent ended, once per reason."""
+        from drlink_mcp_tls import relay_failure_reason
+        reason=relay_failure_reason(exc)
+        if reason!=getattr(self,'_reported',None):
+            self._reported=reason
+            logging.getLogger(__name__).warning('web relay %s (%s)',what,reason)
 
     def _release_stopped_owner(self):
         if self.release_owner is not None:
@@ -1211,7 +1236,7 @@ class ManagedPrivateRelayLifecycle:
         # ticked again. Shutdown must not restart a finished worker.
         if self.recover_stopped and not self.finished:
             self.session=None
-            self.next_review=time.monotonic()+self.retry_seconds
+            self.next_review=time.monotonic()+self._review_delay(ended=True)
         else:
             self.finished=True
         self._release_stopped_owner()
@@ -1245,7 +1270,7 @@ class ManagedPrivateRelayLifecycle:
             self.finished=True
             raise
         self.session=None
-        self.next_review=time.monotonic()+self.retry_seconds
+        self.next_review=time.monotonic()+self._review_delay(ended=True)
         if self.prepare_owner is not None:
             self._release_stopped_owner()
 
@@ -1308,7 +1333,12 @@ class ManagedPrivateRelayLifecycle:
         if self.session is None:
             if load_lifecycle_intent(self.root)!='running' or time.monotonic()<self.next_review:
                 return
-            self.next_review=time.monotonic()+self.retry_seconds
+            self.next_review=time.monotonic()+self._review_delay()
+            from importlib.util import find_spec
+            if find_spec('cryptography') is None:
+                # Do not hold up the other Agents with a relay that cannot start.
+                self._report('unavailable',ValueError('python3-cryptography is not installed'))
+                return
             try:
                 if self.recover_stopped:
                     # Retained leases return RETIRE_REQUIRED on review.
@@ -1322,6 +1352,11 @@ class ManagedPrivateRelayLifecycle:
                 if self.recover_stopped:
                     self._release_stopped_owner()
                 return  # no new reservation attempted
+            # The Server lets this Agent in as soon as the running generation
+            # has made room; a route count that changed announces that.
+            if review.get('route_count')!=self._reviewed_routes:
+                self._reviewed_routes=review.get('route_count')
+                self.next_review=time.monotonic()+self._review_delay(ended=True)
             if (review.get('managed_lifecycle') is not True
                     or review.get('state')!='REVIEWED_INTENT'
                     or review.get('retained_lease') is not None):
@@ -1342,9 +1377,10 @@ class ManagedPrivateRelayLifecycle:
                      'plan_digest':review['plan_digest'],'managed_attempt':attempt},marker='managed-attempt.json')
                 self.session=SharedPrivateRelaySession(agent,epoch=review['server_epoch'],
                     digest=review['plan_digest'],managed=True,managed_attempt=attempt,renewable=self.renewable)
-            except (OSError,ValueError,TypeError,KeyError):
+            except (OSError,ValueError,TypeError,KeyError) as exc:
                 # No reserve or child start took place. Preserve incomplete
                 # local evidence, do not terminate ordinary reconciliation.
+                self._report('not started',exc)
                 self.finished=True
                 self._release_stopped_owner()
                 return
@@ -1353,9 +1389,10 @@ class ManagedPrivateRelayLifecycle:
             self.session.port_finalization_supported=self.port_finalization_supported
             self.session.rollback_publication_supported=self.rollback_publication_supported
             self.session.tick(stopping=stopping)
-        except Exception:
+        except Exception as exc:
             # Only the exact completed local stop and confirmed revocation
             # allow a new attempt. Never swallow an unknown local child.
+            self._report('stopped',exc)
             self._finish()
             return
         if self.session.finished:
@@ -1763,6 +1800,124 @@ def _reconcile_stopped_relay_pair(root,pending):
         return {'state':'RECOVERY_REQUIRED','remaining':2}
 
 
+def _relay_attempt_processes(attempts,*,proc=Path('/proc')):
+    """Processes that use one of these attempt directories.
+
+    The relay child has its attempt directory in its arguments and as its
+    working directory, whichever process or service started it.
+    """
+    names=[os.fsencode(str(path)) for path in attempts]
+    found=[]
+    if not (proc/str(os.getpid())/'cmdline').is_file():
+        raise ValueError('process inventory unavailable')
+    for entry in proc.iterdir():
+        if not entry.name.isdigit() or entry.name==str(os.getpid()):
+            continue
+        try:
+            text=(entry/'cmdline').read_bytes()
+            if any(name in text for name in names):
+                found.append(int(entry.name))
+                continue
+            cwd=os.fsencode(os.readlink(entry/'cwd'))
+            if any(cwd==name or cwd.startswith(name+b'/') for name in names):
+                found.append(int(entry.name))
+        except (FileNotFoundError,ProcessLookupError):
+            continue  # ended meanwhile, or a kernel thread
+    return found
+
+
+def _remove_abandoned_relay_material(attempt):
+    """Remove the credentials that a killed owner could not remove itself."""
+    import stat
+    from frp_control_locks import fsync_dir
+    from frp_frontend import PrivateRelayMaterialDirectory
+    for path in list(attempt.iterdir()):
+        info=path.lstat()
+        if not stat.S_ISDIR(info.st_mode):
+            continue
+        if not path.name.startswith('relay-'):
+            raise ValueError('unknown entry in managed Relay attempt')
+        PrivateRelayMaterialDirectory._directory_identity(path)
+        entries=list(path.iterdir())
+        for entry in entries:
+            info=entry.lstat()
+            if (entry.name not in PrivateRelayMaterialDirectory._names or not stat.S_ISREG(info.st_mode)
+                    or info.st_uid!=os.geteuid() or info.st_nlink!=1):
+                raise ValueError('unknown entry in managed Relay material')
+        for entry in entries:
+            entry.unlink()
+        path.rmdir()
+        if not fsync_dir(attempt):
+            raise ValueError('managed Relay material removal durability unavailable')
+
+
+def adopt_ended_relay_attempts(base,*,processes=_relay_attempt_processes):
+    """Complete the local stop that a killed worker or a power loss left open.
+
+    The caller holds the private Relay owner lock, so no owner of an earlier
+    attempt is left. Its child is proved gone by looking for it, not by a
+    recorded PID or by age: a process that still uses the attempt directory
+    leaves everything unchanged. Only then the abandoned credentials are
+    removed and the ordinary stop receipt is written. The Server lease is
+    released by the same signed reconciliation as after an orderly stop.
+    """
+    from frp_frontend import _validate_web_relay_replacement
+    pending=[attempt for attempt,_ in _managed_relay_attempts(base)]
+    links={}
+    for child in pending:
+        if os.path.lexists(child/'relay-replacement-parent.json'):
+            link=_validate_web_relay_replacement(
+                _managed_receipt(child/'relay-replacement-parent.json')['replacement'])
+            parent=child.parent/('attempt-'+link['predecessor_attempt']['attempt_id'])
+            if parent in pending:
+                links[child]=(parent,link)
+    ended=[attempt for attempt in pending if attempt not in links
+           and not os.path.lexists(attempt/'relay-local-stopped.json')]
+    if not ended:
+        return False
+    if processes(pending):
+        raise ValueError('a process still uses an earlier managed Relay attempt')
+    for attempt in pending:
+        _remove_abandoned_relay_material(attempt)
+        for name in ('relay-attempt.json','relay-receipt.json'):
+            # A power loss can leave the name of a file that was never written.
+            path=attempt/name
+            if os.path.lexists(path) and path.lstat().st_size==0:
+                path.unlink()
+    for child,(parent,link) in links.items():
+        if (os.path.lexists(parent/'relay-replacement-started.json')
+                and not os.path.lexists(parent/'relay-replacement-local-stopped.json')):
+            _store_relay_receipt(parent,{'state':'LOCAL_STOPPED','replacement':link,
+                'lease_id':_managed_receipt(child/'relay-receipt.json')['lease_id']},
+                marker='relay-replacement-local-stopped.json')
+    for attempt in ended:
+        receipt=attempt/'relay-receipt.json'
+        lease_id=_managed_receipt(receipt)['lease_id'] if os.path.lexists(receipt) else None
+        _store_relay_receipt(attempt,{'state':'LOCAL_STOPPED','lease_id':lease_id,
+            'reserve_started':lease_id is not None or os.path.lexists(attempt/'relay-attempt.json')},
+            marker='relay-local-stopped.json')
+    logging.getLogger(__name__).warning('web relay: completed the stop of %d interrupted attempt(s)',len(ended))
+    return True
+
+
+RELAY_HISTORY_KEPT=50
+
+
+def prune_managed_relay_history(base):
+    """Keep the newest retired attempts; each one is a few small receipts."""
+    base=Path(base)
+    pending={attempt for attempt,_ in _managed_relay_attempts(base)}
+    retired=sorted(((attempt/'relay-retired.json').lstat().st_mtime,attempt)
+                   for attempt in base.iterdir() if attempt.name.startswith('attempt-')
+                   and attempt not in pending and os.path.lexists(attempt/'relay-retired.json'))
+    for _,attempt in retired[:-RELAY_HISTORY_KEPT]:
+        _assert_managed_relay_material_absent(attempt)
+        # The retirement receipt goes last: without it the rest is not history.
+        for path in sorted(attempt.iterdir(),key=lambda p:p.name=='relay-retired.json'):
+            path.unlink()
+        attempt.rmdir()
+
+
 def reconcile_stopped_managed_relay(root,base):
     """Reconcile only durable local-stop evidence, under all owner barriers.
 
@@ -1909,6 +2064,10 @@ def installed_managed_relay_recover():
             locks.enter_context(_relay_lock(state.with_name(name)))
         if _relay_pending(state):
             return {'state':'RECOVERY_REQUIRED','remaining':None}
+        try:
+            adopt_ended_relay_attempts(PrivateWebRelayAgent.INSTALLED_WORKSPACE)
+        except (OSError,ValueError,TypeError,KeyError):
+            pass  # reported as RECOVERY_REQUIRED below
         with agent_management_transport():
             return reconcile_stopped_managed_relay('/',PrivateWebRelayAgent.INSTALLED_WORKSPACE)
 
@@ -1978,6 +2137,13 @@ def _normal_installed_managed_relay(root):
     import secrets
     from frp_control_locks import LockTimeout
     from drlink_frpc_supervisor import PrivateWebRelayAgent
+    reported=[None]
+    def report(reason):
+        # Once per reason: the Server or a maintenance writer is often awaited.
+        if reason!=reported[0]:
+            reported[0]=reason
+            if reason:
+                logging.getLogger(__name__).warning('web relay waits (%s)',reason)
     def prepare():
         owner=ExitStack()
         try:
@@ -1998,13 +2164,24 @@ def _normal_installed_managed_relay(root):
                     # Only sequence-fenced, durably stopped attempts can
                     # participate in normal recovery. Historical unfenced
                     # ambiguity and unknown children remain explicit.
-                    if (len(attempts)>2 or any('managed_attempt' not in intent for _,intent in attempts)
-                            or reconcile_stopped_managed_relay(root,base).get('state')!='CLEAR'
-                            or not _managed_relay_history_clear(base)):
+                    state_=None
+                    if len(attempts)<=2 and all('managed_attempt' in intent for _,intent in attempts):
+                        adopt_ended_relay_attempts(base)
+                        state_=reconcile_stopped_managed_relay(root,base).get('state')
+                    if state_!='CLEAR' or not _managed_relay_history_clear(base):
+                        report('earlier attempt: '+(state_ or 'RECOVERY_REQUIRED'))
                         owner.close()
                         return None
+                if base.is_dir():
+                    prune_managed_relay_history(base)
+            report(None)
             return owner.close
-        except (OSError,ValueError,TypeError,KeyError,LockTimeout):
+        except LockTimeout:
+            owner.close()
+            return None
+        except (OSError,ValueError,TypeError,KeyError) as exc:
+            from drlink_mcp_tls import relay_failure_reason
+            report(relay_failure_reason(exc))
             owner.close()
             return None
         except BaseException:

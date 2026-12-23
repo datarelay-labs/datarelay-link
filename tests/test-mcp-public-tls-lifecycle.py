@@ -2145,9 +2145,13 @@ class TestInstalledManagementContract(unittest.TestCase):
         with mock.patch.object(mcp_tls,'_native_assigned_addresses',return_value={
             '127.0.0.1','169.254.1.2','192.168.10.2','10.0.0.5','10.0.0.1','::1','8.8.8.8'}):
             self.assertEqual(mcp_tls._installed_management_source(),'10.0.0.1')
+        # A Server that holds only a public address is still provable.
         with mock.patch.object(mcp_tls,'_native_assigned_addresses',return_value={
             '127.0.0.1','169.254.1.2','::1','8.8.8.8','192.0.2.77'}):
-            with self.assertRaisesRegex(ValueError,'assigned private IPv4'):
+            self.assertEqual(mcp_tls._installed_management_source(),'8.8.8.8')
+        with mock.patch.object(mcp_tls,'_native_assigned_addresses',return_value={
+            '127.0.0.1','169.254.1.2','::1','192.0.2.77'}):
+            with self.assertRaisesRegex(ValueError,'assigned non-loopback IPv4'):
                 mcp_tls._installed_management_source()
 
     def test_installed_builder_binds_both_observers_without_network_probe(self):
@@ -2456,7 +2460,25 @@ class TestInstalledRelayFrontendGeneration(unittest.TestCase):
             item.st_ino=100
             self.assertNotEqual(cls._observe_temp(1234,1234),self.topology.temp_identity)
 
+    def test_owner_proof_is_reused_only_within_its_bound(self):
+        clock=[100.0]
+        with mock.patch.object(mcp_tls,'installed_native_source_peer_current',return_value=True) as source, \
+                mock.patch.object(self.topology,'current',return_value=True), \
+                mock.patch.object(mcp_tls.time,'monotonic',side_effect=lambda:clock[0]):
+            self.assertTrue(self.generation._master_current())
+            calls=source.call_count
+            clock[0]+=self.generation.MASTER_PROOF_SECONDS/2
+            self.assertTrue(self.generation._master_current())
+            self.assertEqual(source.call_count,calls)
+            source.return_value=False
+            clock[0]+=self.generation.MASTER_PROOF_SECONDS
+            self.assertFalse(self.generation._master_current())
+            # A refusal is never reused.
+            source.return_value=True
+            self.assertTrue(self.generation._master_current())
+
     def test_owner_and_source_topology_are_required_at_every_observation(self):
+        self.generation.MASTER_PROOF_SECONDS=0  # each observation on its own
         with mock.patch.object(mcp_tls,'installed_native_source_peer_current',return_value=True), \
                 mock.patch.object(self.topology,'current',return_value=True):
             self.assertEqual(self.generation._workers(),{(123,'456')})

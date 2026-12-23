@@ -88,6 +88,95 @@ def relay_installed_http_port(cfg):
     return 80
 
 
+WEB_PUBLISHING_SERVICES=('drlink-mcp-bridge.service','drlink-allocator.service')
+
+
+def _foreign_http_listener():
+    """Name of a program other than this Server's frontend on TCP/80, or None."""
+    import subprocess
+    found=subprocess.run(['ss','-H','-ltnp','sport = :80'],stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,timeout=10,check=False,env={**os.environ,'LC_ALL':'C'})
+    if found.returncode!=0:
+        raise ValueError('TCP/80 ownership could not be checked')
+    for line in found.stdout.decode('utf-8','replace').splitlines():
+        owners=re.findall(r'\("([^"]+)",pid=([0-9]+)',line)
+        if not owners:
+            return 'an unknown program'
+        for name,pid in owners:
+            try:
+                unit=Path('/proc/'+pid+'/cgroup').read_text(encoding='ascii')
+            except OSError:
+                return name
+            if '/drlink-frontend.service' not in unit:
+                return name
+    return None
+
+
+def propose_web_publishing(cfg,enabled,*,accepts):
+    """Return the Server configuration that switches shared web publishing.
+
+    Enabling keeps an existing private Relay pool, or selects the first
+    thousand ports from 18000 (else hundred) that accepts() confirms to be
+    free of every configured and retained reservation. Disabling keeps the pool.
+    """
+    proposed=dict(cfg)
+    if not enabled:
+        proposed.pop('web_relay_public_ingress',None)
+        accepts(proposed)
+        return proposed
+    if normalize_deployment_mode(cfg.get('deployment_mode'))!='single443':
+        raise ValueError('web publishing requires the single443 deployment mode')
+    if cfg.get('web_relay_qualification_http_port') is not None:
+        raise ValueError('remove the internal qualification port before enabling web publishing')
+    proposed['web_relay_public_ingress']=True
+    if any(key in cfg for key in ('web_relay_port_start','web_relay_port_end')):
+        relay_installed_http_port(proposed)
+        accepts(proposed)
+        return proposed
+    refusal=None
+    # Each Agent takes three ports and one per service, twice while it renews.
+    for start,count in [(start,count) for count in (1000,100) for start in range(18000,32000,count)]:
+        candidate={**proposed,'web_relay_port_start':start,'web_relay_port_end':start+count-1}
+        try:
+            relay_installed_http_port(candidate)
+            accepts(candidate)
+            return candidate
+        except ValueError as exc:
+            refusal=exc
+    raise ValueError('no free private Relay port interval; set server web-relay-pool first (%s)'%refusal)
+
+
+def assert_web_publishing_prerequisites():
+    """Installed parts that enabling needs, checked before any change."""
+    if not find_stream_module_path():
+        raise ValueError('the nginx stream module is not installed '
+                         '(Debian/Ubuntu: libnginx-mod-stream, RHEL family: nginx-mod-stream)')
+    owner=_foreign_http_listener()
+    if owner is not None:
+        raise ValueError('TCP/80 is in use by %s; web publishing needs TCP/80 and TCP/443'%owner)
+
+
+def restart_web_publishing_services(*,timeout=60):
+    """Restart what reads the selection; True once all of them run again."""
+    import subprocess
+    import time
+    present=[unit for unit in WEB_PUBLISHING_SERVICES if subprocess.run(
+        ['systemctl','is-enabled','--quiet',unit],timeout=20,check=False).returncode==0]
+    if 'drlink-allocator.service' not in present:
+        raise ValueError('drlink-allocator.service is not installed')
+    subprocess.run(['systemctl','restart',*present],timeout=180,check=False)
+    deadline=time.monotonic()+timeout
+    steady=0
+    while time.monotonic()<deadline:
+        running=all(subprocess.run(['systemctl','is-active','--quiet',unit],
+                                   timeout=20,check=False).returncode==0 for unit in present)
+        steady=steady+1 if running else 0
+        if steady>=5:
+            return True
+        time.sleep(1)
+    return False
+
+
 def installed_relay_selection():
     """Read one canonical Server selection without deriving a new authority."""
     if sys.platform!='linux' or os.geteuid()!=0:
@@ -237,6 +326,36 @@ class InstalledNativeSourceTopology:
         return (account.pw_uid,account.pw_gid,info.st_dev,info.st_ino)
 
     @classmethod
+    def remove_ended_sockets(cls):
+        """Remove listeners that a killed frontend left behind.
+
+        nginx removes its Unix sockets when it stops in order, and refuses to
+        bind a path that exists. Called before the frontend starts. A path that
+        still accepts connections, or that the Allocator owns, stays.
+        """
+        import errno
+        import socket
+        removed=[]
+        if not cls.DIRECTORY.is_dir():
+            return removed
+        for path in sorted(cls.DIRECTORY.iterdir()):
+            if not re.fullmatch(r'(management|relay|web-tls-[0-9a-f]{24})\.sock',path.name):
+                continue
+            if not stat.S_ISSOCK(path.lstat().st_mode):
+                raise ValueError('unsafe retained installed source socket')
+            with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as probe:
+                probe.settimeout(1)
+                try:
+                    probe.connect(str(path))
+                    continue
+                except OSError as exc:
+                    if exc.errno!=errno.ECONNREFUSED:
+                        continue
+            path.unlink()
+            removed.append(path.name)
+        return removed
+
+    @classmethod
     def _observe_temp(cls,uid,gid):
         # The root master uses a separate scratch tree, not the worker-owned
         # socket directory or a path below the root-only persistent state.
@@ -315,6 +434,12 @@ def _require_abs_path(value, name):
     return path
 
 
+# A public DNS name may be 253 bytes long. nginx's default hash buckets (64)
+# refuse the generated relay control names and any longer published name.
+NGINX_STREAM_NAME_HASH = '    map_hash_bucket_size 512;\n    map_hash_max_size 8192;\n'
+NGINX_HTTP_NAME_HASH = '    server_names_hash_bucket_size 512;\n    server_names_hash_max_size 8192;\n'
+
+
 def find_stream_module_path():
     """Return the installed nginx stream module without consulting host config."""
     configured = str(os.environ.get('DRLINK_NGINX_STREAM_MODULE') or '').strip()
@@ -371,7 +496,121 @@ def existing_web_frontend_review(plane,cfg,*,reserved_ports=()):
 
 
 
+_WEB_PLAN_FIELDS=frozenset(('schema_version','server_epoch','revision','activation','transport','topology','routes'))
+
+
+def web_route_publishable(route):
+    return route.get('state')=='REVIEWED_INTENT' and not route.get('blockers')
+
+
+_WITHHELD_WEB_OWNERS_KEY='web_ingress_withheld_owners'
+_WITHHELD_WEB_OWNER_MEMORY=86400
+
+
+def _web_owner_absences(plane):
+    """Agents whose routes are left out because they provide no relay.
+
+    One frontend generation serves every published route, so it can only hold
+    routes that have a relay. An Agent that is switched off, too old or not
+    able to publish must not keep the services of every other Agent down.
+    """
+    row=plane.conn.execute('SELECT value FROM system_meta WHERE key=?',(_WITHHELD_WEB_OWNERS_KEY,)).fetchone()
+    try:
+        found=json.loads(row[0]) if row else {}
+    except (TypeError,ValueError):
+        return {}
+    return {owner:item for owner,item in found.items() if isinstance(item,dict)
+            and type(item.get('count')) is int and type(item.get('at')) is int
+            and type(item.get('withheld')) is bool} if isinstance(found,dict) else {}
+
+
+def withheld_web_owners(plane):
+    return {owner for owner,item in _web_owner_absences(plane).items() if item['withheld']}
+
+
+def _store_web_owner_absences(plane,update):
+    import time
+    def writer():
+        now=int(time.time())
+        found={owner:item for owner,item in _web_owner_absences(plane).items()
+               if item['withheld'] or now-item['at']<_WITHHELD_WEB_OWNER_MEMORY}
+        update(found,now)
+        plane.conn.execute('INSERT OR REPLACE INTO system_meta(key,value) VALUES(?,?)',
+                           (_WITHHELD_WEB_OWNERS_KEY,json.dumps(found,sort_keys=True)))
+        return {'operation':'web-ingress-owners'}
+    plane.operate('web-ingress-owners','Changed which Agents take part in web publishing',writer)
+
+
+def withhold_web_owners(plane,owners):
+    """Publish without these Agents until they ask for their relay again."""
+    def update(found,now):
+        for owner in owners:
+            found[owner]={'withheld':True,'at':now,'count':found.get(owner,{}).get('count',0)+1}
+    _store_web_owner_absences(plane,update)
+
+
+def readmit_web_owner(plane,owner):
+    """The Agent is back. One that keeps leaving has to wait ever longer,
+    because every change of the set interrupts the other services shortly."""
+    import time
+    item=_web_owner_absences(plane).get(owner)
+    if item is None or not item['withheld']:
+        return False
+    if time.time()-item['at']<(0 if item['count']<2 else min(3600,30*2**(item['count']-1))):
+        return False
+    def update(found,now):
+        found[owner]={**found.get(owner,item),'withheld':False,'at':now}
+    _store_web_owner_absences(plane,update)
+    return True
+
+
+_PUBLISHED_WEB_ROUTES_KEY='web_ingress_published'
+
+
+def record_published_web_routes(plane,routes,*,invocation):
+    """What the running Allocator serves now, for `show` on the Server."""
+    value=json.dumps({'invocation':invocation,'routes':routes},sort_keys=True)
+    def writer():
+        plane.conn.execute('INSERT OR REPLACE INTO system_meta(key,value) VALUES(?,?)',
+                           (_PUBLISHED_WEB_ROUTES_KEY,value))
+        return {'operation':'web-ingress-published'}
+    plane.operate('web-ingress-published','Published web routes changed',writer)
+
+
+def published_web_routes(plane,*,invocation=None):
+    """(publication id, generation) of each route the live Allocator serves.
+
+    The record of an Allocator that has ended says nothing about now.
+    """
+    row=plane.conn.execute('SELECT value FROM system_meta WHERE key=?',(_PUBLISHED_WEB_ROUTES_KEY,)).fetchone()
+    if row is None:
+        return set()
+    if invocation is None:
+        import subprocess
+        try:
+            invocation=subprocess.run(['/usr/bin/systemctl','--system','show','drlink-allocator.service',
+                '--property=InvocationID','--value'],capture_output=True,text=True,timeout=5).stdout.strip()
+        except (OSError,subprocess.SubprocessError):
+            return set()
+    try:
+        found=json.loads(row[0])
+        if not invocation or found['invocation']!=invocation:
+            return set()
+        return {(r['publication_id'],r['generation']) for r in found['routes']}
+    except (TypeError,ValueError,KeyError):
+        return set()
+
+
 def _web_ingress_digest(value):
+    # The global configuration revision moves with every saved object on this
+    # Server. A Web plan already names everything a route depends on, and the
+    # access policy is decided per connection, so an unrelated change must not
+    # withdraw the plan and with it every serving publication. Transactions
+    # that need an unchanged revision compare it themselves. Likewise a route
+    # that cannot be published changes nothing for those that can.
+    if isinstance(value,dict) and set(value)==_WEB_PLAN_FIELDS:
+        value={**{k:v for k,v in value.items() if k!='revision'},
+               'routes':[r for r in value['routes'] if web_route_publishable(r)]}
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'),
                                      ensure_ascii=True).encode('ascii')).hexdigest()
 
@@ -2260,7 +2499,7 @@ def record_port_finalization_cold_retirement(plane,allocator,generation):
         evidence=_validate_port_frontend_predecessors(hold,hold.get("frontend_predecessors"))
         def previous_absent():
             return (evidence["boot_id"]!=tls._native_boot_id()
-                or not any(process_start(pid)==start for pid,start in
+                or not any(tls.frontend_worker_live((pid,start)) for pid,start in
                     [*evidence["workers"],*hold["native_commit"]["workers"]]))
         if (sorted(p["digest"] for p in snapshots)!=evidence["resource_digests"]
                 or not previous_absent()):
@@ -2329,7 +2568,7 @@ def _live_port_release_predecessor_digest(generation,hold):
     workers=frozenset(generation._workers())
     current=record["resource_record"]
     expected=tls._expected_relay_generation(record["candidate"],record["current_reviews"],record["current_web_review"])
-    if (not workers or retired&workers or any(process_start(pid)==start for pid,start in retired)
+    if (not workers or retired&workers or any(tls.frontend_worker_live((pid,start)) for pid,start in retired)
             or generation.reload_pending or generation.previous_workers
             or generation._worker_overlap is not None or getattr(generation,"_retained_worker_overlaps",[])
             or generation.path.read_bytes()!=record["candidate"]
@@ -2341,7 +2580,7 @@ def _live_port_release_predecessor_digest(generation,hold):
         raise ValueError("Port release exact predecessor worker absence unavailable")
     tls._require_installed_web_transaction(generation,record,current)
     if (generation._workers()!=workers or tls._read_private_relay_frontend_journal(generation.base)!=record
-            or any(process_start(pid)==start for pid,start in retired)):
+            or any(tls.frontend_worker_live((pid,start)) for pid,start in retired)):
         raise ValueError("Port release native predecessor proof changed")
     return _port_release_predecessor_identity(hold)
 
@@ -2370,7 +2609,7 @@ class NativePortRegistryRetirement:
         _validate_port_cold_retirement(hold,hold["cold_retirement"])
         evidence=_validate_port_frontend_predecessors(hold,hold["frontend_predecessors"])
         if (evidence["boot_id"]==tls._native_boot_id()
-                and any(process_start(pid)==start for pid,start in
+                and any(tls.frontend_worker_live((pid,start)) for pid,start in
                     [*evidence["workers"],*hold["native_commit"]["workers"]])):
             raise ValueError("Port cold recovery predecessor worker reappeared")
         if (tls._read_private_relay_frontend_journal(self.generation.base) is not None
@@ -5203,7 +5442,7 @@ def record_last_route_cold_retirement(plane,allocator,generation):
         def observe():
             identity=_port_cold_frontend_identity(generation,journal["candidate"])
             if (generation.render_candidate([])[0]!=journal["candidate"]
-                    or any(process_start(pid)==start for pid,start in value["frontend"]["workers"].get(identity["boot_id"],[]))
+                    or any(tls.frontend_worker_live((pid,start)) for pid,start in value["frontend"]["workers"].get(identity["boot_id"],[]))
                     or not all(tls._web_resource_paths_absent(p) for p in snapshots)
                     or tls._read_web_resource_inventory(generation.base)
                     or tls._read_private_relay_frontend_journal(generation.base)!=journal):
@@ -7235,7 +7474,7 @@ def record_rollback_frontend_retirement(plane,allocator,generation):
         def observe():
             identity=_port_cold_frontend_identity(generation,raw)
             if (generation.render_candidate([])[0]!=raw
-                    or any(process_start(pid)==start for pid,start in value["workers"].get(identity["boot_id"],[]))
+                    or any(tls.frontend_worker_live((pid,start)) for pid,start in value["workers"].get(identity["boot_id"],[]))
                     or not all(tls._web_resource_paths_absent(p) for p in snapshots)
                     or tls._read_web_resource_inventory(generation.base)
                     or tls._read_private_relay_frontend_journal(generation.base)!=journal):
@@ -10137,7 +10376,7 @@ class NativePortRollbackReservation:
                     and not tls._read_web_resource_inventory(self.generation.base)
                     and self.generation.render_candidate([])[0]==raw
                     and _port_cold_frontend_identity(self.generation,raw)==cold
-                    and not any(process_start(pid)==start for pid,start in retained["workers"].get(cold["boot_id"],[])))
+                    and not any(tls.frontend_worker_live((pid,start)) for pid,start in retained["workers"].get(cold["boot_id"],[])))
             if not current():
                 raise ValueError("interrupted rollback cold authority changed")
             if effect is not None:
@@ -10192,7 +10431,7 @@ class NativePortRollbackReservation:
                 and not tls._read_web_resource_inventory(self.generation.base)
                 and not _web_relay_leases_locked(plane)[0]
                 and _port_cold_frontend_identity(self.generation,raw)==cold
-                and not any(process_start(pid)==start for pid,start in retained["workers"].get(cold["boot_id"],[])))
+                and not any(tls.frontend_worker_live((pid,start)) for pid,start in retained["workers"].get(cold["boot_id"],[])))
         self.current=cold_current
         try:
             if _rollback_effect(plane,sid,hold) is not None:
@@ -10439,6 +10678,7 @@ def plan_pending_web_ingress(plane, *, records=_UNREAD_WEB_INGRESS_CERTS):
         reserved = web_ingress_reserved_hosts(plane,config=cfg,include_migrations=False)
         migration_hosts = {m["review"]["candidate"]["hostname"]:sid for sid,m in migrations.items()}
         proxies = policy.build_proxy_map(plane)
+        withheld = withheld_web_owners(plane)
         topology = {'deployment_mode': normalize_deployment_mode(cfg.get('deployment_mode')),
                     'reserved_authorities': sorted(reserved),
                     'idle_timeout_seconds': remote_service_idle_timeout_seconds(cfg)}
@@ -10556,7 +10796,7 @@ def plan_pending_web_ingress(plane, *, records=_UNREAD_WEB_INGRESS_CERTS):
                     _, trust = tls._read_reviewed_origin_trust(plane.root,origin['origin_trust_ref'])
                     route.update(origin_trust='SERVER_MANAGED',origin_trust_ref=trust['reference'],
                                  origin_trust_sha256=trust['sha256'])
-                route['state'] = 'REVIEWED_INTENT'
+                route['state'] = 'OWNER_ABSENT' if route['owner_id'] in withheld else 'REVIEWED_INTENT'
             except (ControlPlaneError, tls.McpTlsError, TypeError, ValueError, KeyError) as exc:
                 route['blockers'].append(str(exc))
         for sid in sorted(set(migrations)-observed_migrations):
@@ -10710,8 +10950,15 @@ def _review_web_certificate_lease_set_locked(plane,allocator,state,certificate_r
 
 def assert_pending_web_ingress_plan_current(plane, plan):
     """Re-review the exact route, selector and cert fingerprint before use."""
-    if plan_pending_web_ingress(plane) != plan:
+    if not same_web_plan(plan_pending_web_ingress(plane),plan):
         raise ValueError('web ingress review is stale; regenerate candidate')
+
+
+def same_web_plan(plan, other):
+    """Same epoch, topology and publishable routes; see _web_ingress_digest."""
+    return (plan['digest']==other['digest']
+            and all(_web_ingress_digest({k:v for k,v in p.items() if k!='digest'})==p['digest']
+                    for p in (plan,other)))
 
 
 def _candidate_path(path, field):
@@ -10728,8 +10975,8 @@ def validate_web_ingress_relay_bindings(plan, relay_bindings, *, reserved_ports=
             plan.get('transport') != 'LOOPBACK_QUALIFICATION_ONLY' or
             plan.get('digest') != _web_ingress_digest({k:v for k,v in plan.items() if k!='digest'})):
         raise ValueError('invalid web ingress candidate plan')
-    selected = [r for r in plan['routes'] if r['state'] != 'DESIRED_DISABLED']
-    if not selected or any(r['state'] != 'REVIEWED_INTENT' or r['blockers'] for r in selected):
+    selected = [r for r in plan['routes'] if web_route_publishable(r)]
+    if not selected:
         raise ValueError('web ingress candidate contains unresolved routes')
     if not isinstance(relay_bindings,dict) or set(relay_bindings) != {r['id'] for r in selected}:
         raise ValueError('relay binding set must match reviewed publications exactly')
@@ -10874,6 +11121,8 @@ def _render_web_ingress_fragments(selected, *, relay_bindings, certificate_files
 %(source_restore)s%(cert)s\
         if ($host != %(host)s) { return 421; }
         if ($http_host !~* "^%(host_regex)s(?::[0-9]{1,5})?$") { return 421; }
+        # The published application owns its upload limit, as with passthrough.
+        client_max_body_size 0;
         location / {
             proxy_pass %(application)s://%(endpoint)s;
 %(proxy_bind)s
@@ -10965,7 +11214,7 @@ daemon off;
 worker_processes 1;
 events { worker_connections 1024; }
 stream {
-    map $ssl_preread_server_name $web_upstream {
+%(map_hash)s    map $ssl_preread_server_name $web_upstream {
         default "";
 %(stream)s
     }
@@ -10978,7 +11227,7 @@ stream {
     }
 }
 http {
-    access_log off;
+%(name_hash)s    access_log off;
     server_tokens off;
     map $http_upgrade $connection_upgrade {
         default upgrade;
@@ -10994,10 +11243,11 @@ http {
     server {
         listen %(internal_listen)s default_server;
         ssl_reject_handshake on;
+        return 421;
     }
 %(blocks)s
 }
-''' % {'module':module,'pid':pid_path,'error':error_log,'stream':'\n'.join(stream_routes),
+''' % {'map_hash':NGINX_STREAM_NAME_HASH,'name_hash':NGINX_HTTP_NAME_HASH,'module':module,'pid':pid_path,'error':error_log,'stream':'\n'.join(stream_routes),
        'https':https_port,'http':http_port,'internal_listen':internal_listen,
        'stream_protocol':stream_protocol,'https_v6':https_v6,'default_http_v6':default_http_v6,
        'temp':temp_root,'blocks':''.join(blocks),'idle':idle}
@@ -11200,8 +11450,7 @@ def _review_web_relay_scope_locked(plane,auth,plan,*,state,relay_bindings,
             or len(set(ports))!=len(ports)):
         raise ValueError('relay control/callback/inventory port is reserved or duplicated')
     forbidden.update(ports)
-    selected=[r for r in plan['routes'] if r['owner_id']==owner_id
-              and r['state']!='DESIRED_DISABLED']
+    selected=[r for r in plan['routes'] if r['owner_id']==owner_id and web_route_publishable(r)]
     migrations=_port_web_migrations(plane)
     for route in selected:
         if 'migration_digest' in route:
@@ -12483,7 +12732,15 @@ def _web_relay_port_unoccupied(port):
 
     This is a point-in-time availability check, not a socket reservation.
     The supervisor must reject actual bind failure and retire the lease.
+    Closed connections keep the port of an ended lane in TIME_WAIT for a
+    minute. They belong to no process and do not stop the next listener.
     """
+    if _web_relay_port_binds(port,reuse=False):
+        return True
+    return _web_relay_port_only_time_wait(port) and _web_relay_port_binds(port,reuse=True)
+
+
+def _web_relay_port_binds(port,*,reuse):
     import socket
     sockets=[]
     try:
@@ -12493,6 +12750,8 @@ def _web_relay_port_unoccupied(port):
             sockets.append(sock)
             if family==socket.AF_INET6:
                 sock.setsockopt(socket.IPPROTO_IPV6,socket.IPV6_V6ONLY,1)
+            if reuse:
+                sock.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
             sock.bind(addr)
         return True
     except OSError:
@@ -12500,6 +12759,25 @@ def _web_relay_port_unoccupied(port):
     finally:
         for sock in sockets:
             sock.close()
+
+
+def _web_relay_port_only_time_wait(port):
+    """True when the kernel lists nothing but TIME_WAIT on this local port."""
+    found=False
+    try:
+        for table in ('/proc/net/tcp','/proc/net/tcp6'):
+            with open(table,encoding='ascii') as stream:
+                next(stream)
+                for line in stream:
+                    fields=line.split()
+                    if int(fields[1].rsplit(':',1)[1],16)!=port:
+                        continue
+                    if fields[3]!='06':
+                        return False
+                    found=True
+    except (OSError,ValueError,IndexError,StopIteration):
+        return False
+    return found
 
 
 _MANAGED_RELAY_ATTEMPT_PREFIX='web_relay_attempt:'
@@ -12625,8 +12903,8 @@ def _allocate_web_relay_lease(plane,auth,plan,*,private_ports,lease_seconds,shar
             replacement=None
             assert_pending_web_ingress_plan_current(plane,plan)
             selected=[r for r in plan['routes'] if r['owner_id']==auth.machine_id
-                      and r['state']!='DESIRED_DISABLED']
-            if not selected or any(r['state']!='REVIEWED_INTENT' or r['blockers'] for r in selected):
+                      and web_route_publishable(r)]
+            if not selected:
                 raise ValueError('owner relay routes are not ready for lease review')
             if not isinstance(state.get('clients'),dict):
                 raise ValueError('relay management identity inventory unavailable')
@@ -12717,6 +12995,7 @@ def review_authenticated_web_relay_plan(plane,verifier,headers,raw,*,private_por
                                     method='POST',path='/v1/web-relay/review')
     mgmt._require_managed_host(plane,auth.machine_id)
     mgmt._commit_auth_nonce(verifier,auth)
+    readmit_web_owner(plane,auth.machine_id)
     with auth.allocator.registry_lock():
         state=auth.allocator.load_registry()
         plane.conn.execute('BEGIN')
@@ -12726,7 +13005,7 @@ def review_authenticated_web_relay_plan(plane,verifier,headers,raw,*,private_por
             plan=plan_pending_web_ingress(plane)
             records,used=_web_relay_leases_locked(plane)
             selected=[r for r in plan['routes'] if r['owner_id']==auth.machine_id
-                      and r['state']!='DESIRED_DISABLED']
+                      and web_route_publishable(r)]
             if len(selected)>256:
                 raise ValueError('private relay route bound exceeded')
             cfg=load_config(Path(plane.root or '/')/'etc/drlink/config.json')
@@ -12741,7 +13020,6 @@ def review_authenticated_web_relay_plan(plane,verifier,headers,raw,*,private_por
             from drlink_mcp_tls import _issuance_receipt_path
             ready=(available and not os.path.lexists(_issuance_receipt_path(plane.root))
                 and configured and unique_identity and bool(selected) and
-                all(r['state']=='REVIEWED_INTENT' and not r['blockers'] for r in selected) and
                 len(pool-used)>=len(selected)+3)
             existing=_web_relay_retained_owner(records,auth.machine_id)
             result='RETIRE_REQUIRED' if existing else 'REVIEWED_INTENT' if ready else 'NOT_READY'
@@ -12921,7 +13199,9 @@ def _valid_web_relay_runtime_claim(claim):
         return False
     native=claim.get("native_boot")
     return "native_boot" not in claim or (isinstance(native,dict)
-        and set(native)=={"host_digest","boot_id"}
+        and set(native) in ({"host_digest","boot_id"},{"host_digest","boot_id","service_invocation"})
+        and ("service_invocation" not in native or isinstance(native["service_invocation"],str)
+             and re.fullmatch(r"[0-9a-f]{32}",native["service_invocation"]))
         and isinstance(native["host_digest"],str) and re.fullmatch(r"[0-9a-f]{64}",native["host_digest"])
         and isinstance(native["boot_id"],str) and re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}",native["boot_id"])
         and native["boot_id"]!="00000000-0000-0000-0000-000000000000")
@@ -12955,6 +13235,7 @@ def installed_relay_boot_identity():
     # Read the kernel mount table, not a filesystem naming convention.
     with open("/proc/self/mountinfo",encoding="ascii") as stream:
         mounts=[]
+        nested=[]
         for i,line in enumerate(stream):
             if i>=65536:
                 raise ValueError("native mount inventory exceeds bound")
@@ -12963,11 +13244,17 @@ def installed_relay_boot_identity():
             if not sep or len(fields)<6 or not fs:
                 raise ValueError("native mount inventory unavailable")
             if fields[4]=="/run":
-                mounts.append((fields[3],fs[0]))
-            elif fields[4]=="/run/drlink" or fields[4].startswith("/run/drlink/allocator/") or fields[4]=="/run/drlink/allocator":
+                mounts.append((fields[3],fs[0],fields[2]))
+            elif fields[4] in ("/run/drlink","/run/drlink/allocator"):
+                # ReadWritePaths= and RuntimeDirectory= of the canonical unit
+                # bind these exact paths of the same volatile mount.
+                nested.append((fields[3],"/drlink"+fields[4][len("/run/drlink"):],fs[0],fields[2]))
+            elif fields[4].startswith("/run/drlink/allocator/"):
                 raise ValueError("native relay workspace has nested mount")
-        if mounts!=[("/", "tmpfs")]:
+        if len(mounts)!=1 or mounts[0][:2]!=("/", "tmpfs"):
             raise ValueError("native relay workspace is not on canonical volatile mount")
+        if any(source!=path or kind!="tmpfs" or device!=mounts[0][2] for source,path,kind,device in nested):
+            raise ValueError("native relay workspace is a foreign mount")
     for parent in (run,workspace.parent):
         info=parent.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022:
@@ -12976,18 +13263,26 @@ def installed_relay_boot_identity():
     if not stat.S_ISDIR(info.st_mode) or info.st_uid!=0 or stat.S_IMODE(info.st_mode)!=0o700:
         raise ValueError("native relay workspace ownership changed")
     return {"host_digest":hashlib.sha256(b"drlink-private-relay-host-v1:"+raw).hexdigest(),
-            "boot_id":tls._native_boot_id()}
+            "boot_id":tls._native_boot_id(),
+            "service_invocation":tls.allocator_service_invocation()}
 
 
-def rebooted_web_relay_claim(plane,lease,identity):
-    """Only an exact same-host, same-epoch, earlier native boot can retire a claim."""
+def ended_web_relay_claim(plane,lease,identity):
+    """Only an ended native lifetime of the same host and epoch retires a claim.
+
+    That is an earlier boot, or an earlier invocation of the Allocator unit in
+    this boot. identity comes from installed_relay_boot_identity(), which has
+    proved that no process of an earlier invocation is left in the unit.
+    """
     claim=lease.get("runtime_claim")
     if not _valid_web_relay_runtime_claim(claim) or "native_boot" not in claim:
         return False
     old=claim["native_boot"]
     epoch=plane.conn.execute("SELECT epoch FROM server_epoch WHERE id=1").fetchone()
     return (lease["phase"]=="RETIRING" and "direct_ingress" not in lease
-        and old["host_digest"]==identity["host_digest"] and old["boot_id"]!=identity["boot_id"]
+        and old["host_digest"]==identity["host_digest"]
+        and (old["boot_id"]!=identity["boot_id"] or "service_invocation" in old
+             and old["service_invocation"]!=identity["service_invocation"])
         and epoch is not None and epoch[0]==lease["scope"]["server_epoch"])
 
 
@@ -14489,7 +14784,7 @@ def _recover_web_relay_leases_locked(plane):
 def review_web_relay_control_endpoint(plane,lease,*,config=None):
     """Review a distinct TLS identity for stock FRP over existing single443.
 
-    The Agent connects to the existing control DNS name; only its TLS SNI
+    The Agent connects to the existing control address; only its TLS SNI
     differs. No per-session DNS record, public listener or plaintext fallback.
     This is an endpoint review, not evidence of installed routing.
     Caller owns the authoritative lease snapshot.
@@ -14506,7 +14801,8 @@ def review_web_relay_control_endpoint(plane,lease,*,config=None):
         config=server_config.load_config(Path(plane.root or '/')/'etc/drlink/config.json')
     if normalize_deployment_mode(config.get('deployment_mode'))!='single443':
         raise ValueError('Direct control topology cannot multiplex private relay without reviewed migration')
-    host=_web_ingress_name(server_config.control_host(config))
+    from frp_hostname import canonical_control_host,relay_control_tls_name
+    host=canonical_control_host(server_config.control_host(config))
     port=config.get('frp_control_public_port',DEFAULT_FRONTEND_PORT)
     if type(port) is not int or not 1<=port<=65535:
         raise ValueError('invalid existing public control port')
@@ -14515,7 +14811,7 @@ def review_web_relay_control_endpoint(plane,lease,*,config=None):
         raise ValueError('relay control endpoint requires configured private pool')
     # Do not add a transient alias to the global pending-plan digest: issuing
     # another lease must not by itself invalidate every reviewed route.
-    name=_web_ingress_name('drlink-relay-'+lease['lease_id']+'.'+host)
+    name=relay_control_tls_name(lease['lease_id'],host)
     reserved=web_ingress_reserved_hosts(plane,config=config)
     reserved.update(str(row[0]).lower() for row in plane.conn.execute(
         "SELECT public_hostname FROM published_services WHERE released=0 AND public_hostname IS NOT NULL"))
@@ -14763,7 +15059,8 @@ def validate_web_relay_control_routes(reviews,*,public_host,frontend_port,reserv
         return {}
     if not isinstance(reviews,(list,tuple)) or len(reviews)>256:
         raise ValueError('invalid private relay control review collection')
-    host=_web_ingress_name(public_host)
+    from frp_hostname import canonical_control_host,relay_control_tls_name
+    host=canonical_control_host(public_host)
     fields={'schema_version','activation','deployment_mode','lease_id','owner_id',
             'server_epoch','scope_digest','control_host','control_port','control_tls_name','private_port','digest'}
     used_names={str(h).lower() for h in reserved_hosts if h}|{host}
@@ -14779,8 +15076,7 @@ def validate_web_relay_control_routes(reviews,*,public_host,frontend_port,reserv
                 or not isinstance(r['server_epoch'],str) or not r['server_epoch']
                 or not isinstance(r['scope_digest'],str) or not re.fullmatch(r'[0-9a-f]{64}',r['scope_digest'])
                 or r['control_host']!=host or type(r['control_port']) is not int or r['control_port']!=frontend_port
-                or r['control_tls_name']!='drlink-relay-'+r['lease_id']+'.'+host
-                or _web_ingress_name(r['control_tls_name'])!=r['control_tls_name']
+                or r['control_tls_name']!=relay_control_tls_name(r['lease_id'],host)
                 or r['control_tls_name'] in used_names
                 or type(r['private_port']) is not int or not 1024<r['private_port']<=65535
                 or r['private_port'] in used_ports):
@@ -16164,7 +16460,7 @@ class NativeWebIngressFrontendPeer:
                     or installed_resources.root!=Path('/')
                     or installed_resources.directory!=self.directory
                     or installed_resources.uid!=worker_uid
-                    or installed_resources.plan!=plan or installed_resources.bindings!=relay_bindings
+                    or not same_web_plan(installed_resources.plan,plan) or installed_resources.bindings!=relay_bindings
                     or installed_resources.socket_generation!=socket_generation
                     or installed_resources.listeners is not route_listeners
                     or installed_resources.pending is not None
@@ -16277,23 +16573,33 @@ class NativeWebIngressFrontendPeer:
             return False
 
     def current(self):
+        self.refused=self._refusal()
+        return self.refused is None
+
+    def _refusal(self):
+        """Name the first proof that no longer holds, for the journal."""
         if not self._installed_receipt_current():
-            return False
+            return 'resource receipt'
         info=self.directory.lstat()
         review=self.generation.verified_web_review
         if (not isinstance(review,dict) or review['plan_digest']!=self.plan_digest
                 or review.get('socket_generation')!=self.socket_generation):
-            return False
+            return 'verified review'
         routes={r['publication_id']:(r['owner_id'],r['proxy_name'],r['generation'],
                     r['selector_digest'],r['relay_port'],review['server_epoch']) for r in review['routes']}
         if routes!=self.routes:
-            return False
-        return (self.directory.resolve(strict=True)==self.directory
-                and (info.st_dev,info.st_ino)==self.identity
-                and info.st_uid==self.uid and stat.S_IMODE(info.st_mode)==0o700
-                and not self.generation.reload_pending
-                and self.generation.verified_generation==(self.digest,frozenset(self.generation._admission_workers()))
-                and hashlib.sha256(self.generation.path.read_bytes()).hexdigest()==self.digest)
+            return 'published routes'
+        if (self.directory.resolve(strict=True)!=self.directory
+                or (info.st_dev,info.st_ino)!=self.identity
+                or info.st_uid!=self.uid or stat.S_IMODE(info.st_mode)!=0o700):
+            return 'source directory'
+        if self.generation.reload_pending:
+            return 'pending reload'
+        if self.generation.verified_generation!=(self.digest,frozenset(self.generation._admission_workers())):
+            return 'frontend workers'
+        if hashlib.sha256(self.generation.path.read_bytes()).hexdigest()!=self.digest:
+            return 'frontend configuration'
+        return None
 
     def receipt(self,connection,route):
         import socket
@@ -16310,6 +16616,10 @@ class NativeWebIngressFrontendPeer:
                 or process_start(pid)!=start):
             raise ValueError('native ingress peer is not owned frontend worker')
         return pid,uid,start
+
+    # Connections that arrived while the running generation was being proven,
+    # as (publication id, socket). The scheduler of this generation owns them.
+    visitors=()
 
     def accept(self,listener,route):
         if not self.current() or not self._route_listener_current(route,listener):
@@ -17958,6 +18268,28 @@ def _legacy_http_includes(root,doc):
     text=path.read_text(encoding='utf-8')
     if not re.search(r'\b(?:http|include)\s',text) and _NATIVE_INCLUDE_BEGIN not in text:
         return []
+    # The same generated file is reviewed for every relayed connection. Its
+    # bytes, the operator's document and the Relay journal decide the answer.
+    try:
+        retained=(Path(root)/'etc/drlink'/'private-relay-frontend-transition.json').read_bytes()
+    except FileNotFoundError:
+        retained=b''
+    key=(str(root),hashlib.sha256(text.encode()).digest(),hashlib.sha256(retained).digest(),
+         json.dumps(doc,sort_keys=True))
+    known=_LEGACY_INCLUDE_REVIEWS.get(key)
+    if known is not None:
+        return list(known)
+    result=_review_legacy_http_includes(root,doc,text)
+    if len(_LEGACY_INCLUDE_REVIEWS)>=16:
+        _LEGACY_INCLUDE_REVIEWS.clear()
+    _LEGACY_INCLUDE_REVIEWS[key]=tuple(result)
+    return result
+
+
+_LEGACY_INCLUDE_REVIEWS={}
+
+
+def _review_legacy_http_includes(root,doc,text):
     nodes=_nginx_nodes(text)
     projection=_external_projection_span(text)
     relay_owned=False
@@ -18575,6 +18907,15 @@ def external_reserved_roles(root):
     return hosts, _external_reserved_ports(cfg)
 
 
+def _configured_web_relay_pool(root):
+    import frp_server_config as server_config
+    from frp_infrastructure_ports import web_relay_port_pool
+    path = Path(root) / 'etc/drlink/config.json' if root is not None else None
+    if path is None or not path.is_file():
+        return frozenset()
+    return frozenset(web_relay_port_pool(server_config.load_config(path)))
+
+
 def _external_reserved_ports(cfg, *, include_web_relay_pool=True):
     from frp_infrastructure_ports import infrastructure_ports, tcp_relay_port_range, web_relay_port_pool
     ports = list(infrastructure_ports(cfg))
@@ -18852,8 +19193,11 @@ def render_nginx_conf(
                 raise ValueError('public Web HTTP port conflicts with another authority')
         elif web_port in reserved:
             raise ValueError('shared web HTTP port conflicts with reserved listener')
+        # The relay pool is closed to every other listener, but it is exactly
+        # where the lanes' own HTTP ports come from.
+        relay_pool=_configured_web_relay_pool(external_root)
         selected=validate_web_ingress_relay_bindings(web['plan'],web['relay_bindings'],
-                                                     reserved_ports=reserved|{web_port})
+                                                     reserved_ports=(reserved-relay_pool)|{*routes.values(),web_port})
         if public_http!=(web['plan']['topology'].get('public_http') is True):
             raise ValueError('Web listener scope differs from reviewed plan')
         if public_http and web['plan']['topology'].get('existing_frontend')!={
@@ -18928,11 +19272,14 @@ def render_nginx_conf(
                           for endpoint in extra_http)))+web_http
         if any(r['tls_mode']=='server' for r in selected):
             web_http=('\n    server {\n        listen %s default_server;\n'
-                      '        ssl_reject_handshake on;\n    }\n'%listen)+web_http
+                      # A reviewed SNI with an unreviewed Host also lands here
+                      # and must not see the default site of this nginx.
+                      '        ssl_reject_handshake on;\n        return 421;\n    }\n'%listen)+web_http
     stream_block = ''
     load_module = ''
     http_frontend_listen = str(frontend_port)
     host_binding = ''
+    control_host_binding = ''
     source_restore=''
     if routes:
         service_idle_timeout_seconds = remote_service_idle_timeout_seconds(
@@ -18944,10 +19291,14 @@ def render_nginx_conf(
         sni_http_port = _require_port(sni_http_port, 'sni_http_port')
         if sni_http_port == frontend_port or sni_http_port in routes.values():
             raise ValueError('service SNI internal port conflicts with a public listener')
-        control_names = {host.lower()}
+        # A name that already reaches management through the ordinary HTTPS
+        # default keeps doing so once the shared port selects by SNI.
         from frp_pki import is_ip_address
-        if is_ip_address(host):
-            raise ValueError('shared-443 service SNI requires a DNS control hostname')
+        control_names = {host.lower()}
+        for alias in external_reserved_hosts:
+            alias=str(alias or '').strip().rstrip('.').lower()
+            if alias and not is_ip_address(alias) and alias!=mcp_host.lower():
+                control_names.add(_require_host(alias,'control hostname alias'))
         if public_mcp:
             control_names.add(mcp_host.lower())
         if set(routes).intersection(control_names):
@@ -18963,12 +19314,18 @@ def render_nginx_conf(
             '        %s 127.0.0.1:%s;' % (name, sni_http_port)
             for name in sorted(control_names)
         )
+        absent_sni=''
+        if is_ip_address(host):
+            # A client that connects by address sends no SNI. Only that empty
+            # name selects management; an unknown name is still closed.
+            absent_sni='        "" 127.0.0.1:%s;\n' % sni_http_port
         load_module = 'load_module %s;\n' % module
         stream_block = '''\nstream {
-    # Empty default has no upstream; nginx closes unknown and absent SNI.
+%s    # Empty default has no upstream; nginx closes unknown names. Absent SNI
+    # is closed too unless the control address is an IP literal.
     map $ssl_preread_server_name $drlink_sni_upstream {
         default "";
-%s
+%s%s
     }
     server {
         listen %s;
@@ -18978,7 +19335,7 @@ def render_nginx_conf(
         proxy_timeout %ss;
     }
 }
-''' % ('\n'.join(route_lines), frontend_port, service_idle_timeout_seconds)
+''' % (NGINX_STREAM_NAME_HASH,absent_sni,'\n'.join(route_lines), frontend_port, service_idle_timeout_seconds)
         http_frontend_listen = '127.0.0.1:%s' % sni_http_port
         if entries:
             host_binding='        if ($host != $ssl_server_name) { return 421; }\n'
@@ -18990,6 +19347,8 @@ def render_nginx_conf(
             relay_socket='unix:'+str(source_dir/'relay.sock')
             first=['        %s %s;'%(name,relay_socket) for name in sorted(routes)]
             first.extend('        %s %s;'%(name,management_socket) for name in sorted(control_names))
+            if is_ip_address(host):
+                first.append('        "" %s;'%management_socket)
             first.extend(web_stream)
             second=['        %s 127.0.0.1:%d;'%(name,port) for name,port in sorted(routes.items())]
             shared_v6=('        listen [::1]:%d ipv6only=on;\n'%frontend_port
@@ -18998,7 +19357,7 @@ def render_nginx_conf(
                 shared_v6+='        listen [%s]:%d ipv6only=on;\n'%(destinations['ipv6'],frontend_port)
             stream_block = '''
 stream {
-    map $ssl_preread_server_name $drlink_sni_upstream {
+%s    map $ssl_preread_server_name $drlink_sni_upstream {
         default "";
 %s
     }
@@ -19023,7 +19382,7 @@ stream {
         proxy_timeout %ss;
     }
 }
-''' % ('\n'.join(first),'\n'.join(second),frontend_port,shared_v6,service_idle_timeout_seconds,
+''' % (NGINX_STREAM_NAME_HASH,'\n'.join(first),'\n'.join(second),frontend_port,shared_v6,service_idle_timeout_seconds,
        relay_socket,service_idle_timeout_seconds)
             http_frontend_listen=management_socket
             source_restore='        set_real_ip_from unix:;\n        real_ip_header proxy_protocol;\n'
@@ -19033,6 +19392,19 @@ stream {
             return 421;
         }
 '''
+        control_host_binding = host_binding
+        if is_ip_address(host):
+            literal='[%s]'%host if ':' in host else host
+            control_host_binding = '''\
+        # No SNI is sent to an address: it must then be the requested Host.
+        set $drlink_tls_authority $ssl_server_name;
+        if ($drlink_tls_authority = "") {
+            set $drlink_tls_authority "%s";
+        }
+        if ($host != $drlink_tls_authority) {
+            return 421;
+        }
+''' % literal
 
     mcp_block = _mcp_location_block(mcp_bridge_port)
     allocator_block = allocator_proxy_locations(allocator_listen_port, ca_cert)
@@ -19074,6 +19446,7 @@ stream {
         external+=_render_native_ingress(ingress,listen=http_frontend_listen if routes else None,
             source_restore=source_restore,host_binding=external_binding,listen_suffix=tls_listen_suffix)
     host_binding=source_restore+host_binding
+    control_host_binding=source_restore+control_host_binding
     public_mcp_server = ''
     if public_mcp and mcp_host != host:
         public_mcp_server = '''
@@ -19186,13 +19559,13 @@ http {
         host,
         server_cert,
         server_key,
-        host_binding,
+        control_host_binding,
         websocket_path,
         control_listen_port,
         allocator_block,
         control_mcp,
         public_mcp_server,
-        external+web_http,
+        external+(NGINX_HTTP_NAME_HASH+web_http if web_http else ''),
         stream_block,
     )
 
@@ -19467,6 +19840,7 @@ def main(argv=None):
         # installed-generation identity check unless relay evidence exists.
         try:
             tls.recover_installed_web_before_start()
+            InstalledNativeSourceTopology.remove_ended_sockets()
         except (OSError,ValueError,tls.McpTlsError) as exc:
             parser.exit(1,'ERROR: %s\n'%exc)
         return

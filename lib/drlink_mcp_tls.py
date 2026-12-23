@@ -26,6 +26,7 @@ import re
 import secrets
 import shutil
 import socket
+import struct
 import ssl
 import stat
 import subprocess
@@ -664,6 +665,9 @@ def _strict_remote_service_chain(blob: bytes | str) -> list[bytes]:
     return [cert + b"\n" for cert in certs]
 
 
+_VERIFIED_SERVICE_CHAINS: dict = {}
+
+
 def validate_remote_service_certificate(
     cert_pem: bytes | str,
     key_pem: bytes | str,
@@ -717,26 +721,38 @@ def validate_remote_service_certificate(
         raise McpTlsError("Remote Service issuer chain is required", failure_class="INVALID_CHAIN")
     if any(child.issuer != parent.subject for child, parent in zip(parsed, parsed[1:])):
         raise McpTlsError("Remote Service issuer chain is not ordered", failure_class="INVALID_CHAIN")
+    # The verdict depends only on this exact chain and on the current time.
+    # Relay supervision asks for the same chain several times a second.
+    verified = hashlib.sha256(b"".join(certs)).hexdigest()
+    now = time.monotonic()
     try:
-        with tempfile.TemporaryDirectory(prefix="drlink-cert-check-") as directory:
-            root = Path(directory)
-            leaf = root / "leaf.pem"
-            anchor = root / "anchor.pem"
-            leaf.write_bytes(certs[0])
-            anchor.write_bytes(certs[-1])
-            args = ["openssl", "verify", "-purpose", "sslserver", "-partial_chain",
-                    "-check_ss_sig", "-trusted", str(anchor)]
-            if len(certs) > 2:
-                intermediates = root / "intermediates.pem"
-                intermediates.write_bytes(b"".join(certs[1:-1]))
-                args += ["-untrusted", str(intermediates)]
-            result = subprocess.run(args + [str(leaf)], capture_output=True, timeout=10,
-                                    check=False)
+        if now - _VERIFIED_SERVICE_CHAINS.get(verified, float("-inf")) < 30:
+            result = None
+        else:
+            with tempfile.TemporaryDirectory(prefix="drlink-cert-check-") as directory:
+                root = Path(directory)
+                leaf = root / "leaf.pem"
+                anchor = root / "anchor.pem"
+                leaf.write_bytes(certs[0])
+                anchor.write_bytes(certs[-1])
+                args = ["openssl", "verify", "-purpose", "sslserver", "-partial_chain",
+                        "-check_ss_sig", "-trusted", str(anchor)]
+                if len(certs) > 2:
+                    intermediates = root / "intermediates.pem"
+                    intermediates.write_bytes(b"".join(certs[1:-1]))
+                    args += ["-untrusted", str(intermediates)]
+                result = subprocess.run(args + [str(leaf)], capture_output=True, timeout=10,
+                                        check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise McpTlsError("Remote Service chain verifier unavailable", failure_class="INVALID_CHAIN") from exc
-    if result.returncode:
-        raise McpTlsError("Remote Service certificate chain verification failed",
-                          failure_class="INVALID_CHAIN")
+    if result is not None:
+        if result.returncode:
+            _VERIFIED_SERVICE_CHAINS.pop(verified, None)
+            raise McpTlsError("Remote Service certificate chain verification failed",
+                              failure_class="INVALID_CHAIN")
+        if len(_VERIFIED_SERVICE_CHAINS) >= 512:
+            _VERIFIED_SERVICE_CHAINS.clear()
+        _VERIFIED_SERVICE_CHAINS[verified] = now
     meta.update(purpose="remote-service", hostname=host, fullchain_pem=b"".join(certs),
                 browser_trust="NOT_TESTED")
     return meta
@@ -949,8 +965,31 @@ def _pending_remote_service_view(scope,pending):
     return result
 
 
+_SERVICE_RECORD_VIEWS: dict = {}
+
+
 def _remote_service_record(path: Path) -> dict:
-    return _remote_service_record_view(path.stem, _read_remote_service_record(path))
+    """Current public view of one stored record, read on every call."""
+    return _current_remote_service_view(path.stem, _read_remote_service_record(path))
+
+
+def _current_remote_service_view(scope, record) -> dict:
+    """Public view of a record the caller has just read.
+
+    A replacement or withdrawal is a different record and is judged anew.
+    Only the cryptographic judgement of unchanged bytes is reused, and only
+    briefly because it also depends on the date.
+    """
+    from copy import deepcopy
+    key = (scope, hashlib.sha256(json.dumps(record, sort_keys=True).encode("utf-8")).digest())
+    now = time.monotonic()
+    known = _SERVICE_RECORD_VIEWS.get(key)
+    if known is None or not 0 <= now - known[0] < 30:
+        known = (now, _remote_service_record_view(scope, record))
+        if len(_SERVICE_RECORD_VIEWS) >= 512:
+            _SERVICE_RECORD_VIEWS.clear()
+        _SERVICE_RECORD_VIEWS[key] = known
+    return deepcopy(known[1])
 
 
 def _confirm_remote_service_record(path, record, *, sync_directory=False):
@@ -1156,7 +1195,7 @@ def review_retained_web_certificate_successor(plane, *, scope, revision, candida
     before=_web_ingress_digest(load_config(config))
     inventory=remote_service_certificate_status(base)
     record,pending=_read_retained_certificate_successor(base,scope,revision,candidate_revision)
-    current=_remote_service_record_view(scope,record)
+    current=_current_remote_service_view(scope,record)
     if current not in inventory:
         raise McpTlsError("certificate inventory changed during review",failure_class="CERT_SCOPE_CONFLICT")
     candidate=_remote_service_record_view(scope,{"version":2,"state":"STAGED","revision":candidate_revision,
@@ -3260,6 +3299,16 @@ def _render_current_frontend_config(base, *, enabled=None, acme_challenge_hostna
     return rendered,port
 
 
+def _nginx_refusal(stderr,candidate):
+    """The directive nginx refused: nginx -t names it, never file contents."""
+    for line in (stderr or b'').decode('utf-8','replace').splitlines():
+        if '[emerg]' in line:
+            text=line.split('[emerg]',1)[1].replace(candidate,'frontend')
+            text=re.sub(r"[^A-Za-z0-9 ,;:.'/()_-]",'',re.sub(r'^\s*\d+#\d+:','',text)).strip()
+            return ': '+text[:110] if text else ''
+    return ''
+
+
 def _validate_frontend_candidate(path,rendered):
     import frp_frontend as frontend
     nginx = shutil.which('nginx')
@@ -3273,7 +3322,8 @@ def _validate_frontend_candidate(path,rendered):
         Path(candidate).write_text(check)
         result = subprocess.run([nginx, '-t', '-c', candidate], capture_output=True, timeout=15)
         if result.returncode:
-            raise McpTlsError('regenerated frontend configuration is invalid', failure_class='PROXY_CONFIG_INVALID')
+            raise McpTlsError('regenerated frontend configuration is invalid'+_nginx_refusal(result.stderr,candidate),
+                              failure_class='PROXY_CONFIG_INVALID')
     finally:
         Path(candidate).unlink()
 
@@ -3898,6 +3948,49 @@ def _native_boot_id():
     if not re.fullmatch(r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}',value) or value=='00000000-0000-0000-0000-000000000000':
         raise ValueError('native boot identity unavailable')
     return value
+
+
+def allocator_service_invocation():
+    """Invocation of the running Allocator unit, once it alone owns the unit.
+
+    systemd ends every process of a stopped invocation. A changed KillMode or
+    a process that survived it stays in the same control group, so each member
+    must descend from this exact main process before an earlier invocation
+    can be called ended.
+    """
+    unit='drlink-allocator.service'
+    result=subprocess.run(['/usr/bin/systemctl','--system','show',unit,'--no-pager',
+        '--property=MainPID','--property=InvocationID','--property=ControlGroup'],
+        check=True,capture_output=True,text=True,timeout=5)
+    fields=dict(line.split('=',1) for line in result.stdout.splitlines() if '=' in line)
+    group='/system.slice/'+unit
+    if (set(fields)!={'MainPID','InvocationID','ControlGroup'} or fields['MainPID']!=str(os.getpid())
+            or fields['ControlGroup']!=group
+            or not re.fullmatch(r'[0-9a-f]{32}',fields['InvocationID'])
+            or fields['InvocationID']=='0'*32):
+        raise ValueError('Allocator service invocation unavailable')
+    members=[path for path in (Path('/sys/fs/cgroup'+group+'/cgroup.procs'),
+                               Path('/sys/fs/cgroup/systemd'+group+'/cgroup.procs'),
+                               Path('/sys/fs/cgroup/unified'+group+'/cgroup.procs')) if path.is_file()]
+    pids={int(value) for path in members for value in path.read_text().split()}
+    if os.getpid() not in pids:
+        raise ValueError('Allocator service membership unavailable')
+    for pid in pids:
+        current=pid
+        for _ in range(64):
+            if current==os.getpid():
+                break
+            try:
+                stat_line=(Path('/proc')/str(current)/'stat').read_text()
+            except FileNotFoundError:
+                current=os.getpid()  # exited while it was being read
+                break
+            current=int(stat_line.rpartition(')')[2].split()[1])
+            if current<=1:
+                raise ValueError('Allocator unit still holds a process of an earlier invocation')
+        else:
+            raise ValueError('Allocator service ancestry unavailable')
+    return fields['InvocationID']
 
 
 def _validate_web_resource_record(base,record):
@@ -4842,7 +4935,7 @@ def _web_next_retained_chain(journal,generation):
     from drlink_frpc_supervisor import process_start
     receipts=_web_worker_receipts(journal)
     all_reaped=all(p['reaped'] for p in _retained_web_snapshots(journal))
-    if all_reaped and not any(process_start(pid)==start for r in receipts for pid,start in r['workers']):
+    if all_reaped and not any(frontend_worker_live(tuple(w)) for r in receipts for w in r['workers']):
         return []
     if not receipts or 'worker_predecessor' not in journal:
         raise ValueError('retained Web ownership lacks worker receipt')
@@ -4855,7 +4948,7 @@ def _web_next_retained_chain(journal,generation):
     if len(entries)>_WEB_RETAINED_LIMIT:
         raise ValueError('retained Web generation capacity exhausted')
     live={tuple(w) for r in receipts for w in r['workers']
-          if process_start(w[0])==w[1]}
+          if frontend_worker_live(tuple(w))}
     if live and (generation._worker_overlap!=journal.get('worker_predecessor')
                  or getattr(generation,'_retained_worker_overlaps',[])!=receipts[:-1]
                  or not live<=generation.previous_workers):
@@ -5344,6 +5437,26 @@ def _probe_retired_relay_default_peer(port,hostname,management,*,timeout=2,addre
         return False
 
 
+def _native_source_address(value):
+    """An assigned non-loopback IPv4 can prove original-source preservation.
+
+    A Server may hold only a public address, so private scope is not needed;
+    192.0.2.77 is the forged source the probes themselves send.
+    """
+    address=ipaddress.ip_address(value)
+    if (address.version!=4 or address.is_loopback or address.is_unspecified
+            or address.is_multicast or address.is_link_local or address.is_reserved
+            or str(address)=='192.0.2.77'):
+        raise ValueError('source proof requires an assigned non-loopback IPv4 address')
+    return address
+
+
+def _native_probe_authority(host,port):
+    """HTTP authority for a DNS name or IP literal control host."""
+    literal='[%s]'%host if ':' in host else host
+    return literal if port==443 else '%s:%d'%(literal,port)
+
+
 def _probe_relay_management_health(port,hostname,ca_pem,fingerprint,*,timeout=2,deadline=None):
     """Check the existing allocator HTTPS route with its exact trusted leaf."""
     import http.client
@@ -5357,7 +5470,7 @@ def _probe_relay_management_health(port,hostname,ca_pem,fingerprint,*,timeout=2,
                 if hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest()!=fingerprint:
                     return False
                 tls.settimeout(_native_probe_remaining(deadline,timeout))
-                tls.sendall(('GET /healthz HTTP/1.1\r\nHost: '+hostname+
+                tls.sendall(('GET /healthz HTTP/1.1\r\nHost: '+_native_probe_authority(hostname,443)+
                              '\r\nConnection: close\r\n\r\n').encode('ascii'))
                 response=http.client.HTTPResponse(_NativeProbeHTTPTransport(tls,deadline))
                 response.begin()
@@ -5590,19 +5703,15 @@ class NativeRelayManagementContract:
     """
     def __init__(self,*,port,control,mcp,source_address,source_observer):
         from copy import deepcopy
-        from frp_hostname import normalize_public_hostname
+        from frp_hostname import canonical_control_host
         if type(port) is not int or not 1<=port<=65535 or not callable(source_observer):
             raise ValueError('invalid native management contract authority')
-        address=ipaddress.ip_address(source_address)
         # The existing trusted-peer contract deliberately discards loopback
         # hops. A 127/8 alias cannot prove original-source preservation.
-        if (address.version!=4 or not address.is_private or address.is_loopback
-                or address.is_unspecified or address.is_multicast or address.is_link_local
-                or address.is_reserved or str(address)=='192.0.2.77'):
-            raise ValueError('isolated source proof requires assigned non-loopback private IPv4 address')
+        address=_native_source_address(source_address)
         for peer in (control,mcp):
             if (not isinstance(peer,dict) or set(peer)!={'hostname','ca_pem','fingerprint'}
-                    or normalize_public_hostname(peer['hostname'])!=peer['hostname']
+                    or canonical_control_host(peer['hostname'])!=peer['hostname']
                     or not isinstance(peer['fingerprint'],str) or not re.fullmatch(r'[0-9a-f]{64}',peer['fingerprint'])):
                 raise ValueError('invalid native management peer')
         self.port=port
@@ -5618,7 +5727,7 @@ class NativeRelayManagementContract:
         nonce=secrets.token_hex(16)
         key=base64.b64encode(secrets.token_bytes(16)).decode('ascii')
         host=peer['hostname']
-        authority=host if self.port==443 else '%s:%d'%(host,self.port)
+        authority=_native_probe_authority(host,self.port)
         ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         ctx.load_verify_locations(cadata=peer['ca_pem'])
         # These deliberately conflicting headers must not become trusted source.
@@ -5626,7 +5735,8 @@ class NativeRelayManagementContract:
                  'X-DRLink-Native-Probe: '+nonce,'X-Forwarded-For: 192.0.2.77',
                  'X-Real-IP: 192.0.2.77','Forwarded: for=192.0.2.77']
         if websocket:
-            headers+=['Connection: Upgrade','Upgrade: websocket',
+            # frps refuses an upgrade without an Origin (403), as frpc sends one.
+            headers+=['Origin: http://'+authority,'Connection: Upgrade','Upgrade: websocket',
                       'Sec-WebSocket-Version: 13','Sec-WebSocket-Key: '+key]
         else:
             headers+=['Connection: close','Accept: application/json']
@@ -5720,15 +5830,13 @@ def _installed_management_source():
     # addresses, using the same admissibility rule as the route probe.
     candidates=[]
     for raw in _native_assigned_addresses():
-        address=ipaddress.ip_address(raw)
-        if (address.version==4 and address.is_private and not address.is_loopback
-                and not address.is_unspecified and not address.is_multicast
-                and not address.is_link_local and not address.is_reserved
-                and str(address)!='192.0.2.77'):
-            candidates.append(address)
+        try:
+            candidates.append(_native_source_address(raw))
+        except ValueError:
+            continue
     if not candidates:
-        raise ValueError('installed management source proof requires assigned private IPv4')
-    return str(min(candidates))
+        raise ValueError('installed management source proof requires an assigned non-loopback IPv4')
+    return str(min(candidates,key=lambda address:(not address.is_private,address)))
 
 
 def _read_installed_public_certificate(path):
@@ -5751,25 +5859,40 @@ def _read_installed_public_certificate(path):
     return raw
 
 
+def _certificate_names(raw,name):
+    """SAN values of the same kind as name: DNS names or IP addresses."""
+    x509,*_=_load_cryptography()
+    try:
+        address=ipaddress.ip_address(name)
+    except ValueError:
+        return parse_cert_meta(raw)['sans'],name
+    try:
+        san=x509.load_pem_x509_certificate(raw).extensions.get_extension_for_class(
+            x509.SubjectAlternativeName).value
+    except x509.ExtensionNotFound:
+        return [],address
+    return san.get_values_for_type(x509.IPAddress),address
+
+
 def _installed_management_peer_specs(plane,cfg):
     """Derive peers from the same config and TLS state as the frontend."""
     from urllib.parse import urlsplit
     from frp_server_config import control_host
     from frp_frontend import normalize_deployment_mode
-    from frp_hostname import normalize_public_hostname
+    from frp_hostname import canonical_control_host
     if normalize_deployment_mode(cfg.get('deployment_mode'))!='single443':
         raise ValueError('installed relay proof requires existing single443 topology')
-    host=control_host(cfg)
+    host=canonical_control_host(control_host(cfg))
     port=cfg.get('frp_control_public_port',443)
-    if (normalize_public_hostname(host)!=host or type(port) is not int
-            or not 1<=port<=65535):
-        raise ValueError('installed relay proof requires canonical control FQDN and port')
+    if type(port) is not int or not 1<=port<=65535:
+        raise ValueError('installed relay proof requires canonical control port')
     read=_read_installed_public_certificate
     ca=read(cfg.get('tls_ca_cert') or '/etc/drlink/pki/ca.crt').decode('ascii')
     leaf=read(cfg.get('tls_server_cert') or '/etc/drlink/pki/server.crt')
     def peer(name,raw,trust):
         meta=parse_cert_meta(raw)
-        if meta['expired'] or meta['not_yet_valid'] or name not in meta['sans']:
+        names,expected=_certificate_names(raw,name)
+        if meta['expired'] or meta['not_yet_valid'] or expected not in names:
             raise ValueError('installed management leaf identity or validity mismatch')
         ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         ctx.load_verify_locations(cadata=trust)
@@ -5859,11 +5982,7 @@ class NativeWebRouteProof:
                 or not peer._installed_receipt_current()
                 or peer.installed_resources.transferred):
             raise ValueError('installed web probe requires exact staged resource owner')
-        address=ipaddress.ip_address(source_address)
-        if (address.version!=4 or not address.is_private or address.is_loopback
-                or address.is_unspecified or address.is_link_local or address.is_multicast
-                or address.is_reserved or str(address)=='192.0.2.77'):
-            raise ValueError('web probe requires assigned nonloopback private IPv4')
+        address=_native_source_address(source_address)
         cfg=load_config(generation.base/'etc/drlink/config.json')
         if port!=int(cfg.get('frp_control_public_port') or frontend.DEFAULT_FRONTEND_PORT):
             raise ValueError('web probe port differs from reviewed frontend')
@@ -5933,21 +6052,101 @@ class NativeWebRouteProof:
             return outgoing.read()
         raise ValueError('web probe ClientHello unavailable')
 
-    def _accept(self,route,workers,expected):
+    # Published names are public: visitors arrive while a generation is being
+    # proven. Their connections are told apart by the probe's own random
+    # payload, kept unread and handed to the scheduler, never answered here.
+    VISITORS=64
+
+    def _marked(self,conn,mark):
+        """Whether this connection carries the probe payload; reads nothing."""
+        deadline=time.monotonic()+min(0.5,self._budget())
+        while True:
+            remaining=deadline-time.monotonic()
+            if remaining<=0:
+                return False
+            conn.settimeout(remaining)
+            try:
+                data=conn.recv(16384,socket.MSG_PEEK)
+            except OSError:
+                return False
+            head,ended,rest=data.partition(b'\r\n')
+            if ended and head.startswith(b'PROXY '):
+                if rest[:len(mark)]==mark:
+                    return True
+                if rest and not mark.startswith(rest[:len(mark)]):
+                    return False
+            elif ended:
+                return mark in head
+            if not data or len(data)>=16384:
+                return False
+            time.sleep(0.002)
+
+    def _take(self,listener):
+        """One pending connection of the exact worker owner, or None."""
+        import struct
+        conn,_=listener.accept()
+        try:
+            uid=struct.unpack('3i',conn.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))[1]
+            if uid==self.peer.uid:
+                return conn
+        except OSError as exc:
+            _LOG.debug('web probe peer unavailable: %s',type(exc).__name__)
+        conn.close()
+        return None
+
+    def _keep_visitor(self,publication_id,conn):
+        visitors=vars(self).setdefault('visitors',[])
+        if len(visitors)<self.VISITORS:
+            visitors.append((publication_id,conn))
+        else:
+            conn.close()
+
+    def _leaked(self,mark):
+        """True when a payload that must be refused reached any listener."""
+        import select
+        owners={item[0]:rid for rid,item in self.peer.listeners.items()}
+        while True:
+            ready,_,_=select.select(list(owners),[],[],0)
+            if not ready:
+                return False
+            for listener in ready:
+                conn=self._take(listener)
+                if conn is None:
+                    continue
+                if self._marked(conn,mark):
+                    conn.close()
+                    return True
+                self._keep_visitor(owners[listener],conn)
+
+    def _accept(self,route,workers,expected,mark):
         import select
         import struct
         from drlink_frpc_supervisor import process_start
         import frp_frontend as frontend
-        listeners=[item[0] for item in self.peer.listeners.values()]
+        owners={item[0]:rid for rid,item in self.peer.listeners.items()}
         listener=self.peer.listeners[route['publication_id']][0]
         binding={**route,'server_epoch':expected['web_review']['server_epoch']}
         if (self.generation.base==Path('/') and not self.peer._installed_receipt_current()
                 or not self.peer._route_listener_current(binding,listener)):
             raise ValueError('web probe listener changed')
-        ready,_,_=select.select(listeners,[],[],self._budget())
-        if ready!=[listener]:
-            raise ValueError('web probe route missing or ambiguous')
-        conn,_=listener.accept()
+        conn=None
+        deadline=time.monotonic()+self._budget()
+        while conn is None:
+            ready,_,_=select.select(list(owners),[],[],max(0,deadline-time.monotonic()))
+            if not ready:
+                raise ValueError('web probe route missing')
+            for candidate in ready:
+                taken=self._take(candidate)
+                if taken is None:
+                    continue
+                if not self._marked(taken,mark):
+                    self._keep_visitor(owners[candidate],taken)
+                elif candidate is not listener:
+                    taken.close()
+                    raise ValueError('web probe route ambiguous')
+                else:
+                    conn=taken
+                    break
         try:
             pid,uid,_=struct.unpack('3i',conn.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
             if (uid!=self.peer.uid or (pid,process_start(pid)) not in workers
@@ -5979,8 +6178,18 @@ class NativeWebRouteProof:
         return bytes(data)
 
     def _termination_client(self,raw,route):
-        cert,_=_reviewed_remote_service_material(self.generation.base,route['hostname'],
-            {**route['certificate'],'revision':route['certificate_revision']})
+        # The durable review names the certificate by scope, fingerprint and
+        # chain digest. During a rotation the reviewed one can be the stored
+        # current, the pending replacement or the retained previous material.
+        reviewed=route['certificate']
+        record=_read_remote_service_record(_remote_service_store(self.generation.base)/(reviewed['scope_id']+'.json'))
+        stored=[record['current'],(record.get('pending_replacement') or {}).get('current'),record.get('previous')]
+        chains=[_strict_remote_service_chain(m['fullchain_pem']) for m in stored if m and m.get('fullchain_pem')]
+        cert=next((b''.join(c) for c in chains
+            if hashlib.sha256(b''.join(c)).hexdigest()==reviewed['chain_sha256']
+            and fingerprint_pem(c[0])==reviewed['fingerprint_sha256']),None)
+        if cert is None:
+            raise ValueError('web termination certificate is no longer stored')
         ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         ctx.minimum_version=ssl.TLSVersion.TLSv1_2
         ctx.load_verify_locations(cadata=cert.decode('ascii'))
@@ -6006,7 +6215,7 @@ class NativeWebRouteProof:
                 hello=self._hello(host)
                 raw.settimeout(self._budget())
                 raw.sendall(hello)
-                with self._accept(route,workers,expected) as conn:
+                with self._accept(route,workers,expected,hello) as conn:
                     return (frontend._read_native_ingress_source(conn,'TLS_PASSTHROUGH',deadline=getattr(self,'deadline',None))==self.source
                             and self._read_exact(conn,len(hello),deadline=getattr(self,'deadline',None))==hello)
             client=raw
@@ -6018,7 +6227,7 @@ class NativeWebRouteProof:
             client.sendall(('GET '+path+' HTTP/1.1\r\nHost: '+host+
                 '\r\nConnection: close\r\nX-Real-IP: 192.0.2.77\r\n'
                 'X-Forwarded-For: 192.0.2.77\r\nForwarded: for=192.0.2.77\r\n\r\n').encode('ascii'))
-            with self._accept(route,workers,expected) as conn:
+            with self._accept(route,workers,expected,path.encode('ascii')) as conn:
                 if frontend._read_native_ingress_source(conn,'HTTP',deadline=getattr(self,'deadline',None))!=self.source:
                     return False
                 data=bytearray()
@@ -6045,40 +6254,47 @@ class NativeWebRouteProof:
                 # Never generate an origin response or connect a backend.
                 return True
 
+    _refused_path='/'
+
     def _reject_host(self,client,host):
         client.settimeout(self._budget())
-        client.sendall(('GET / HTTP/1.1\r\nHost: '+host+
+        client.sendall(('GET '+self._refused_path+' HTTP/1.1\r\nHost: '+host+
                         '\r\nConnection: close\r\n\r\n').encode('ascii'))
         status=bytearray()
         while len(status)<256 and not status.endswith(b'\r\n'):
             client.settimeout(self._budget())
             byte=client.recv(1)
             if not byte:
+                self.refused='an unreviewed Host was answered with nothing'
                 return False
             status.extend(byte)
-        return re.fullmatch(rb'HTTP/1\.[01] 421 [^\r\n]*\r\n',bytes(status)) is not None
+        if re.fullmatch(rb'HTTP/1\.[01] 421 [^\r\n]*\r\n',bytes(status)) is not None:
+            return True
+        self.refused='an unreviewed Host was answered with '+(re.sub(rb'[^ -~]',b'',bytes(status)).decode('ascii')[:40] or 'nothing')
+        return False
 
     def _negative(self,review):
         # Random unregistered name cannot be a reviewed or reserved FQDN.
-        import select
         host='unregistered-'+secrets.token_hex(16)+'.invalid'
-        listeners=[item[0] for item in self.peer.listeners.values()]
+        self._refused_path='/__drlink_native_refused/'+secrets.token_hex(16)
+        mark=self._refused_path.encode('ascii')
+        hello=self._hello(host)
         with self._open(self.port) as raw:
             raw.settimeout(self._budget())
-            raw.sendall(self._hello(host))
+            raw.sendall(hello)
             try:
                 response=raw.recv(1)
             except ConnectionResetError:
                 response=b''  # reset is a valid negative transport proof
             if response!=b'':
                 return False
-        if select.select(listeners,[],[],0)[0]:
+        if self._leaked(hello):
             return False
         if any(r['public_scheme']=='http' for r in review['routes']):
             with self._open(review['http_port']) as raw:
                 if not self._reject_host(raw,host):
                     return False
-            if select.select(listeners,[],[],0)[0]:
+            if self._leaked(mark):
                 return False
         for route in review['routes']:
             if route['tls_mode']=='server':
@@ -6091,12 +6307,27 @@ class NativeWebRouteProof:
                         with self._termination_client(raw,route) as client:
                             if not self._reject_host(client,mismatch):
                                 return False
-                    if select.select(listeners,[],[],0)[0]:
+                    if self._leaked(mark):
                         return False
         return True
 
     def observe(self,expected,*,deadline=None):
         """Single-use receipt. No arbitrary callback or policy exception."""
+        confirmed=False
+        self.visitors=[]
+        try:
+            confirmed=self._observe(expected,deadline=deadline)
+            return confirmed
+        finally:
+            visitors,self.visitors=self.visitors,[]
+            if confirmed:
+                self.peer.visitors=visitors
+            else:
+                for _,conn in visitors:
+                    conn.close()
+
+    def _observe(self,expected,*,deadline=None):
+        import frp_frontend as frontend
         try:
             review=expected['web_review']
             if (self.used or _web_frontend_review_digest(review)!=expected['web_review_digest']
@@ -6141,15 +6372,20 @@ class NativeWebRouteProof:
                     destinations.append(extra)
                 for destination in destinations:
                     self.destination=destination
-                    if any(not self._positive(route,expected,workers) for route in review['routes']):
-                        return False
+                    for route in review['routes']:
+                        self.refused='%s was not delivered to its listener'%route['hostname']
+                        if not self._positive(route,expected,workers):
+                            return False
+                    self.refused='an unreviewed name reached a listener or was answered'
                     if not self._negative(review):
                         return False
+                    self.refused=None
             self._budget()
             return (self.generation._admission_workers()==workers
                     and (self.generation.base!=Path('/') or self.peer._installed_receipt_current())
                     and hashlib.sha256(self.generation.path.read_bytes()).hexdigest()==self.peer.digest)
-        except (OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError):
+        except (OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError) as exc:
+            self.refused='%s: %s'%(self.refused or 'web probe',type(exc).__name__)
             return False
 
 
@@ -6320,6 +6556,32 @@ def _retired_web_routes_absent(generation,expected,management,port,*,deadline=No
         return False
 
 
+def relay_failure_reason(exc):
+    """Name the failed relay check for the operator's journal, never its operands.
+
+    Only this project's own fixed ValueError texts are repeated. Any other
+    exception may carry a path, key material or remote text and is reported
+    by type and source position.
+    """
+    import traceback
+    # Wrappers copy the text of what they wrap; report the original failure.
+    while exc.__cause__ is not None:
+        exc=exc.__cause__
+    frames=traceback.extract_tb(exc.__traceback__)
+    where='%s:%d'%(Path(frames[-1].filename).name,frames[-1].lineno) if frames else ''
+    text=str(exc) if type(exc) in (ValueError,RelayBaselineUnconfirmed,McpTlsError) else ''
+    if not re.fullmatch(r"[A-Za-z0-9 ,;:.'/()_-]{1,160}",text):
+        text=type(exc).__name__
+    return text+(' at '+where if where else '')
+
+
+class RelayBaselineUnconfirmed(ValueError):
+    """The unchanged frontend did not pass its read-only proof in time.
+
+    Nothing was reserved, written or started, so the same check may run again.
+    """
+
+
 class NativeRelayRouteProof:
     """Independent route observation for the isolated frontend generation.
 
@@ -6335,8 +6597,8 @@ class NativeRelayRouteProof:
                 or not all(callable(fn) for fn in (relay_peers,retired_names,management_contract))):
             raise ValueError('incomplete native relay route proof authority')
         from copy import deepcopy
-        from frp_hostname import normalize_public_hostname
-        if normalize_public_hostname(management['hostname'])!=management['hostname']:
+        from frp_hostname import canonical_control_host
+        if canonical_control_host(management['hostname'])!=management['hostname']:
             raise ValueError('invalid native management hostname')
         self.port=port
         self.management=deepcopy(management)
@@ -6474,6 +6736,26 @@ class NativeSystemdFrontendIdentity:
             check=True,capture_output=True,text=True,timeout=5)
         return cls._parse_unit(result.stdout)
 
+    @classmethod
+    def _published_invocation(cls):
+        try:
+            return os.readlink('/run/systemd/units/invocation:'+cls.UNIT)
+        except OSError:
+            return None
+
+    def _unit_unchanged(self):
+        """The unit still runs the captured start of this service.
+
+        systemd publishes the InvocationID of every running unit in /run. The
+        callers hold the exact main process by pidfd, start time and cgroup,
+        so an unchanged invocation is an unchanged MainPID. Asking systemctl
+        for the same answer costs a process each time and every relayed web
+        connection needs it many times over.
+        """
+        if getattr(self,'invocation_published',False):
+            return self._published_invocation()==self.unit[1]
+        return self._unit()==self.unit
+
     @staticmethod
     def _cgroup_matches(pid,expected):
         # On hybrid/v1 systems the name=systemd hierarchy owns unit membership;
@@ -6510,6 +6792,7 @@ class NativeSystemdFrontendIdentity:
             raise ValueError('systemd frontend identity unavailable')
         self.binary_identity=self._installed_files()
         self.unit=self._unit()
+        self.invocation_published=self._published_invocation()==self.unit[1]
         self.pid=self.unit[0]
         self.start=process_start(self.pid)
         self.pidfd=os.pidfd_open(self.pid)
@@ -6542,24 +6825,28 @@ class NativeSystemdFrontendIdentity:
 
     def current(self):
         try:
-            return (self._pidfd_live(self.pidfd) and self._unit()==self.unit
+            return (self._pidfd_live(self.pidfd) and self._unit_unchanged()
                     and self._installed_files()==self.binary_identity and self._root_master(self.pid)
                     and _native_frontend_process_matches(self.pid,self.start,self.binary_identity,self.CONFIG)
                     and self._cgroup_matches(self.pid,self.unit[2])
-                    and self._unit()==self.unit and self._pidfd_live(self.pidfd))
+                    and self._unit_unchanged() and self._pidfd_live(self.pidfd))
         except (OSError,ValueError,subprocess.SubprocessError):
             return False
 
     def workers(self):
         from drlink_frpc_supervisor import process_start
-        if not self.current():
-            raise ValueError('installed frontend generation no longer current')
-        workers=_native_frontend_workers(self.pid,self.binary_identity,
-            lambda pid: self._cgroup_matches(pid,self.unit[2]))
-        if (not self.current() or any(process_start(pid)!=start or
-                not self._cgroup_matches(pid,self.unit[2]) for pid,start in workers)):
-            raise ValueError('installed frontend generation changed during worker observation')
-        return workers
+        # A worker of the previous configuration may exit at any moment after
+        # a reload. That is not a changed master: observe the children again.
+        for attempt in range(5):
+            if not self.current():
+                raise ValueError('installed frontend generation no longer current')
+            workers=_native_frontend_workers(self.pid,self.binary_identity,
+                lambda pid: self._cgroup_matches(pid,self.unit[2]))
+            if self.current() and all(process_start(pid)==start and
+                    self._cgroup_matches(pid,self.unit[2]) for pid,start in workers):
+                return workers
+            time.sleep(0.05)
+        raise ValueError('installed frontend generation changed during worker observation')
 
     def worker_uid(self):
         """One stable non-root effective identity across the owned workers."""
@@ -6590,8 +6877,121 @@ class NativeSystemdFrontendIdentity:
             self.pidfd=None
 
 
+def _unix_socket_peers():
+    """Kernel view of every Unix socket: inode -> (bound path, peer inode).
+
+    /proc/net/unix shows no peer, so an unbound connecting end cannot be
+    attributed there. sock_diag(7) reports both ends of the same connection.
+    """
+    # SOCK_DIAG_BY_FAMILY=20; NLM_F_REQUEST|NLM_F_DUMP; UDIAG_SHOW_NAME|PEER.
+    body=struct.pack('=BBHIII2I',socket.AF_UNIX,0,0,0xffffffff,0,1|4,0xffffffff,0xffffffff)
+    result={}
+    with socket.socket(socket.AF_NETLINK,socket.SOCK_RAW,4) as diag:
+        diag.settimeout(2)
+        diag.sendto(struct.pack('=IHHII',16+len(body),20,0x301,1,0)+body,(0,0))
+        while True:
+            data=diag.recv(1<<18)
+            while len(data)>=16:
+                size,kind=struct.unpack_from('=IH',data)
+                if size<16 or size>len(data):
+                    raise ValueError('Unix socket observation truncated')
+                if kind==3:
+                    return result
+                if kind!=20 or size<32:
+                    raise ValueError('Unix socket observation unavailable')
+                inode=struct.unpack_from('=I',data,20)[0]
+                path,peer,offset='',0,32
+                while offset+4<=size:
+                    length,attribute=struct.unpack_from('=HH',data,offset)
+                    if length<4 or offset+length>size:
+                        raise ValueError('Unix socket attribute truncated')
+                    value=data[offset+4:offset+length]
+                    if attribute==0:
+                        path=os.fsdecode(value.split(b'\0',1)[0])
+                    elif attribute==2:
+                        peer=struct.unpack('=I',value[:4])[0]
+                    offset+=(length+3)&~3
+                result[inode]=(path,peer)
+                data=data[(size+3)&~3:]
+
+
+def _worker_carries_web(pid):
+    """Whether a draining worker still holds a connection of a published route.
+
+    Every published route passes exactly one Unix socket of the source
+    directory whose name starts with web-, in this worker or in the scheduler
+    it connects to. The other two sockets there carry the management traffic
+    of connected Agents and the Relay control streams. A control stream ends
+    at its lane's private FRPS process, which the supervisor owns and stops,
+    and can reach no published route without the scheduler.
+    """
+    from frp_server_config import load_config
+    from frp_frontend import InstalledNativeSourceTopology
+    proc=Path('/proc')/str(pid)
+    parent=[line.split()[1] for line in (proc/'status').read_text().splitlines() if line.startswith('PPid:')]
+    args=(Path('/proc')/parent[0]/'cmdline').read_bytes().split(b'\0')
+    args=args[0].split(b' ') if args[0].startswith(b'nginx: master process ') else args
+    config=Path(os.fsdecode(args[args.index(b'-c')+1]))
+    if config.name!='frontend.conf' or not config.is_absolute():
+        raise ValueError('frontend worker owner unavailable')
+    directory=(InstalledNativeSourceTopology.DIRECTORY if config==NativeSystemdFrontendIdentity.CONFIG
+               else Path(load_config(config.parent/'config.json')['isolated_source_socket_dir']))
+    held=set()
+    with os.scandir(proc/'fd') as entries:
+        for entry in entries:
+            target=os.readlink(entry.path)
+            if target.startswith('socket:['):
+                held.add(int(target[8:-1]))
+    unix=_unix_socket_peers()
+    return any(name and Path(name).parent==directory and Path(name).name not in ('management.sock','relay.sock')
+               for inode in held&set(unix)
+               for name in (unix[inode][0],unix.get(unix[inode][1],('',0))[0]))
+
+
+_RELEASED_WORKERS=set()
+
+
+def frontend_worker_live(worker):
+    """Whether an exact nginx worker can still serve a published route.
+
+    Agents keep one management connection open for days, so a worker replaced
+    by a reload may never exit. Once such a worker is shutting down it accepts
+    nothing, and once it holds no published connection it is gone for every
+    relay lifecycle decision. The decision is permanent, so a late connection
+    from it is refused as an unknown worker. Any doubt keeps the worker live.
+    """
+    from drlink_frpc_supervisor import process_start
+    pid,start=worker
+    if process_start(pid)!=start:
+        _RELEASED_WORKERS.discard((pid,start))
+        return False
+    if (pid,start) in _RELEASED_WORKERS:
+        return False
+    try:
+        title=(Path('/proc')/str(pid)/'cmdline').read_bytes().split(b'\0',1)[0]
+        if title!=b'nginx: worker process is shutting down' or _worker_carries_web(pid):
+            return True
+    except (OSError,ValueError,KeyError,IndexError,TypeError,struct.error):
+        return True
+    if process_start(pid)!=start:
+        return False
+    _RELEASED_WORKERS.add((pid,start))
+    return False
+
+
 def _native_frontend_workers(pid,binary_identity,member=lambda pid: True):
     """Inspect only direct children of the selected master, not system-wide PIDs."""
+    # A worker keeps its master's title for an instant after the fork. Such a
+    # child is observed again; one that never becomes a worker is refused.
+    for _ in range(20):
+        try:
+            return _observe_native_frontend_workers(pid,binary_identity,member)
+        except ValueError:
+            time.sleep(0.02)
+    return _observe_native_frontend_workers(pid,binary_identity,member)
+
+
+def _observe_native_frontend_workers(pid,binary_identity,member):
     from drlink_frpc_supervisor import process_start
     children=(Path('/proc')/str(pid)/'task'/str(pid)/'children').read_text().split()
     workers=set()
@@ -6605,7 +7005,8 @@ def _native_frontend_workers(pid,binary_identity,member=lambda pid: True):
             if ((info.st_dev,info.st_ino)==binary_identity
                     and title in (b'nginx: worker process',b'nginx: worker process is shutting down')
                     and start and member(child)):
-                workers.add((child,start))
+                if frontend_worker_live((child,start)):
+                    workers.add((child,start))
             else:
                 raise ValueError('unrecognized native frontend child')
         except FileNotFoundError:
@@ -6742,7 +7143,7 @@ class NativeRelayFrontendGeneration:
             known.append(self._worker_overlap)
         known_workers={tuple(w) for r in known for w in r['workers']}
         for _ in range(3):
-            live={w for w in previous if process_start(w[0])==w[1]}
+            live={w for w in previous if frontend_worker_live(w)}
             observed=self._workers()
             if (live<=known_workers and live<=self.previous_workers and observed==current|live
                     and all(self._worker_title(w)==b'nginx: worker process' for w in current)
@@ -6797,7 +7198,7 @@ class NativeRelayFrontendGeneration:
         # the bounded read; never accept a live predecessor missing from
         # the owned master, or a changed current cohort.
         for attempt in range(3):
-            live={w for w in predecessor if process_start(w[0])==w[1]}
+            live={w for w in predecessor if frontend_worker_live(w)}
             if live!=workers&predecessor:
                 # Membership and process-start observations can straddle a
                 # genuine exit. Re-read both, not just the member list. A
@@ -6951,6 +7352,7 @@ class NativeRelayFrontendGeneration:
         if (not isinstance(self.verify_routes,NativeRelayRouteProof)
                 or self.web_probe is not None or self.verified_web_review is not None):
             raise ValueError('native web probe already owned or unavailable')
+        self.web_probe_refused=False
         self.web_probe=NativeWebRouteProof(self,peer,source_address=source_address,port=port,ipv6_source=ipv6_source,destinations=destinations)
 
     def _verify_route_behavior(self,expected,*,deadline=None):
@@ -6981,6 +7383,11 @@ class NativeRelayFrontendGeneration:
                 return False
             self.web_probe=None
             if not probe.observe(expected,deadline=deadline):
+                _LOG.warning('web publication probe failed: %s',
+                             getattr(probe,'refused',None) or 'reviewed generation changed')
+                # The probe is single use: this generation can never be
+                # confirmed any more, so do not wait for the full timeout.
+                self.web_probe_refused=True
                 return False
             self.verified_web_peer=probe.peer
             return True
@@ -7072,7 +7479,7 @@ class NativeRelayFrontendGeneration:
                     self.verified_generation=None
                     self.verified_web_review=None
                     self.verified_web_peer=None
-                retired=not any(process_start(pid)==start for pid,start in self.previous_workers)
+                retired=not any(frontend_worker_live(w) for w in self.previous_workers)
                 if workers and (not self.reload_pending or (retired or overlap is not None)
                                 and not workers&self.previous_workers):
                     if (self._source_boundary_current(workers,expected)
@@ -7097,6 +7504,9 @@ class NativeRelayFrontendGeneration:
                     self.verified_generation=None
                     self.verified_web_review=None
                     self.verified_web_peer=None
+                    if getattr(self,'web_probe_refused',False):
+                        self.web_probe_refused=False
+                        return False
                 time.sleep(0.05)
             return False
         finally:
@@ -7146,10 +7556,43 @@ class NativeInstalledRelayFrontendGeneration(NativeRelayFrontendGeneration):
         self.verified_web_review=None
         self.verified_web_peer=None
 
+    MASTER_PROOF_SECONDS=0.25
+
     def _master_current(self):
-        return (self.pidfd is not None and self.pidfd==self.owner.pidfd
+        # One web connection asks this many times. The pidfd proves on every
+        # call that the exact master still runs; the complete proof of its
+        # unit, files and source directory is renewed four times a second.
+        until=getattr(self,'_master_proof_until',0)
+        if (self.pidfd is not None and self.pidfd==self.owner.pidfd and time.monotonic()<until
+                and self.owner._pidfd_live(self.pidfd)):
+            return True
+        self._master_proof_until=0
+        started=time.monotonic()
+        current=(self.pidfd is not None and self.pidfd==self.owner.pidfd
                 and installed_native_source_peer_current(os.getpid(),'drlink-allocator.service')
                 and self.topology.current() and self.owner.current())
+        if current:
+            self._master_proof_until=started+self.MASTER_PROOF_SECONDS
+        return current
+
+    def _admission_workers(self):
+        # Every relayed connection compares its peer with this cohort several
+        # times. Outside a transition the proven cohort is reused for a
+        # quarter of a second; a transition clears verified_generation first.
+        proven=self.verified_generation
+        known=getattr(self,'_admission_proof',None)
+        if (known is not None and proven is not None and not self.reload_pending
+                and known[0]==proven and known[1] is self._worker_overlap
+                and time.monotonic()<known[2] and self._master_current()):
+            return set(proven[1])
+        self._admission_proof=None
+        started=time.monotonic()
+        overlap=self._worker_overlap
+        workers=super()._admission_workers()
+        if (proven is not None and not self.reload_pending and self.verified_generation==proven
+                and frozenset(workers)==proven[1]):
+            self._admission_proof=(proven,overlap,started+self.MASTER_PROOF_SECONDS)
+        return workers
 
     def _workers(self):
         if not self._master_current():
@@ -8435,7 +8878,8 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                     # receives ownership from this transaction on uncertainty.
                     if commit_promotion() is not True:
                         raise ValueError('Web serving ledger commit unconfirmed')
-        except Exception:
+        except Exception as exc:
+            _LOG.warning('private relay frontend transition failed (%s)',relay_failure_reason(exc))
             if rolling:
                 # Cannot safely restore a published peer by writing old
                 # bytes or discarding the successor. Retain paired journal
@@ -8480,7 +8924,8 @@ def transition_private_relay_frontend(root,*,expected_sha256,previous_reviews,cu
                 if resources is not None:
                     _clear_web_resource_record(base,resources['digest'])
                 _clear_private_relay_frontend_journal(base)
-            except Exception:
+            except Exception as exc:
+                _LOG.warning('private relay frontend rollback failed (%s)',relay_failure_reason(exc))
                 raise McpTlsError('private relay frontend rollback unconfirmed; quarantine required',
                                   failure_class='PROXY_RELOAD_FAILED') from None
             raise McpTlsError('private relay frontend transition failed; previous generation restored',
@@ -8602,7 +9047,7 @@ def reap_web_generation_predecessor(generation,predecessor,*,retained=()):
             return (all(r['boot_id']==_native_boot_id() for r in receipts)
                     and generation._master_current()
                     and not workers&generation._workers()
-                    and not any(process_start(pid)==start for pid,start in workers))
+                    and not any(frontend_worker_live(w) for w in workers))
         if not prior_absent():
             return False
         expected=_expected_relay_generation(record['candidate'],record['current_reviews'],

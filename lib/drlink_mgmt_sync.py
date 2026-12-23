@@ -953,6 +953,9 @@ def _request_json(
                 or parsed_url.params or parsed_url.query or parsed_url.fragment
                 or mgmt_insecure_tls_enabled() or not _load_response_mac(root)):
             raise MgmtSyncError("Private relay requires verified HTTPS and an enrolled response key.")
+        # The Server proves a complete frontend generation before it answers.
+        # Giving up earlier would revoke a lease that is about to work.
+        timeout = max(timeout, 60.0)
     pending_web_write = method.upper() != "GET" and (path == "/v1/web-publications" or path.startswith("/v1/web-publications/"))
     epoch_port_write = method.upper() != "GET" and isinstance(body,dict) and "expected_server_epoch" in body and (
         path == "/v1/remote-services" or path.startswith("/v1/remote-services/"))
@@ -1158,15 +1161,14 @@ def _request_json(
 
 def _validate_shared_relay_reservation_endpoint(lease):
     import re
-    from frp_hostname import normalize_public_hostname
+    from frp_hostname import canonical_control_host,relay_control_tls_name
     endpoint=lease.get('control_endpoint')
     if (not isinstance(endpoint,dict) or set(endpoint)!={
             'control_host','control_port','control_tls_name','review_digest'}
             or not isinstance(endpoint['control_host'],str)
-            or normalize_public_hostname(endpoint['control_host'])!=endpoint['control_host']
+            or canonical_control_host(endpoint['control_host'])!=endpoint['control_host']
             or type(endpoint['control_port']) is not int or not 1<=endpoint['control_port']<=65535
-            or endpoint['control_tls_name']!='drlink-relay-'+lease['lease_id']+'.'+endpoint['control_host']
-            or normalize_public_hostname(endpoint['control_tls_name'])!=endpoint['control_tls_name']
+            or endpoint['control_tls_name']!=relay_control_tls_name(lease['lease_id'],endpoint['control_host'])
             or not isinstance(endpoint['review_digest'],str)
             or not re.fullmatch(r'[0-9a-f]{64}',endpoint['review_digest'])):
         raise ValueError('invalid shared relay reservation endpoint')

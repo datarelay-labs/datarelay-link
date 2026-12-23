@@ -3881,7 +3881,9 @@ class ControlPlane:
                 "Public Scheme    : %s" % intent["public_scheme"],
                 "TLS Mode         : %s" % (intent["tls_mode"] or "-"),
                 "Desired State    : %s" % ("Enabled" if intent["desired_enabled"] else "Disabled"),
-                "Status           : PENDING_INGRESS (live ingress unverified)",
+                "Status           : %s" % ("DISABLED" if not intent["desired_enabled"] else
+                    "INGRESS_READY" if (svc["id"],svc["row_version"]) in
+                    __import__("frp_frontend").published_web_routes(self) else "PENDING_INGRESS"),
             ])
         else:
             lines.append("Status           : %s" % ("Enabled" if svc["enabled"] else "Disabled"))

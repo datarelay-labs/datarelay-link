@@ -201,6 +201,19 @@ function Test-FrpRelayDns {
     }
     return $labels[-1] -cmatch '[a-z]'
 }
+function Get-FrpRelayControlTlsName {
+    param([string]$LeaseId,$ControlHost)
+    # An address is dialed as is; its private lanes then use a fixed SNI suffix.
+    if ($LeaseId -cnotmatch '^[0-9a-f]{32}$' -or $ControlHost -isnot [string]) { return $null }
+    $suffix=$ControlHost
+    $address=$null
+    if ([System.Net.IPAddress]::TryParse($ControlHost,[ref]$address)) {
+        if ($address.ToString() -cne $ControlHost) { return $null }
+        $suffix='control.drlink.internal'
+    }
+    if (-not (Test-FrpRelayDns $suffix)) { return $null }
+    return 'drlink-relay-'+$LeaseId+'.'+$suffix
+}
 function Assert-FrpRelayLease {
     param($Lease,[string]$Owner,[string]$Epoch,[switch]$AllowExpired)
     Assert-FrpRelayFields $Lease @('lease_id','state','expires_at','server_epoch','owner_id','scope_digest','control_endpoint')
@@ -215,9 +228,10 @@ function Assert-FrpRelayLease {
     }
     $endpoint=$Lease.control_endpoint
     Assert-FrpRelayFields $endpoint @('control_host','control_port','control_tls_name','review_digest')
-    if (-not (Test-FrpRelayDns $endpoint.control_host) -or -not (Test-FrpRelayDns $endpoint.control_tls_name) -or
+    $controlTlsName=Get-FrpRelayControlTlsName $Lease.lease_id $endpoint.control_host
+    if (-not $controlTlsName -or -not (Test-FrpRelayDns $endpoint.control_tls_name) -or
         -not (Test-FrpRelayPort $endpoint.control_port) -or
-        $endpoint.control_tls_name -cne ('drlink-relay-'+$Lease.lease_id+'.'+$endpoint.control_host) -or
+        $endpoint.control_tls_name -cne $controlTlsName -or
         $endpoint.review_digest -isnot [string] -or $endpoint.review_digest -cnotmatch '^[0-9a-f]{64}$') {
         throw 'ERROR: invalid private Relay control endpoint'
     }

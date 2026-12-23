@@ -836,6 +836,7 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
         supervisor=object.__new__(self.plugin.PrivateWebRelaySupervisor)
         supervisor._plane=mock.Mock(root=str(self.root))
         peer=mock.Mock(spec=frontend.NativeWebIngressFrontendPeer)
+        peer.visitors=()
         peer.generation=mock.Mock(base=self.root.resolve())
         peer.current.return_value=True
         peer._route_listener_current.return_value=True
@@ -922,6 +923,7 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
         supervisor=object.__new__(self.plugin.PrivateWebRelaySupervisor)
         supervisor._plane=mock.Mock(root=str(self.root))
         peer=mock.Mock(spec=frontend.NativeWebIngressFrontendPeer)
+        peer.visitors=()
         peer.generation=mock.Mock(base=self.root.resolve())
         peer.current.return_value=True
         peer._route_listener_current.return_value=True
@@ -1011,6 +1013,7 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
         supervisor=object.__new__(self.plugin.PrivateWebRelaySupervisor)
         supervisor._plane=mock.Mock(root=str(self.root))
         peer=mock.Mock(spec=frontend.NativeWebIngressFrontendPeer)
+        peer.visitors=()
         peer.generation=mock.Mock(base=self.root.resolve())
         peer.current.return_value=True
         peer._route_listener_current.return_value=True
@@ -2367,7 +2370,7 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
         owner.contains=mock.Mock(return_value=True)
         owner.stage_web_ingress=mock.Mock()
         owner.apply_staged_web_ingress=mock.Mock(return_value={'state':'SCHEDULED','activation':'NOT_ACTIVE'})
-        plan={'digest':'a'*64,'routes':[{'id':p,'state':'REVIEWED_INTENT','blockers':[]} for p in ('a','b')]}
+        plan={'digest':'a'*64,'routes':[{'id':p,'owner_id':'owner-'+p,'state':'REVIEWED_INTENT','blockers':[]} for p in ('a','b')]}
         def lane(p):
             return {'lease':{'scope':{'plan_digest':plan['digest'],'routes':{'proxy':{'publication_id':p}}}}}
         supervisor._lanes={'a':lane('a')}

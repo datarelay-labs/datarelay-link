@@ -358,7 +358,7 @@ def _agent_connection_display(plane, row):
 _CONNECTION_DISPLAY_NOTE = (
     "Replace <username> with your SSH login name. Legacy unclassified TCP "
     "standard-port hints are not application verification. "
-    "PENDING_INGRESS is a reservation view, not live ingress verification. "
+    "INGRESS_READY means published now, PENDING_INGRESS not yet. "
     "LEGACY_FENCED blocks new connections; existing streams may still be draining. "
     "Status does not verify target application availability.\n"
 )
@@ -377,8 +377,17 @@ def _read_managed_service_inventory(plane, sql, params=()):
             plane._rollback_open_transaction()
 
 
+def _fqdn_status(plane, row):
+    import json
+    import frp_frontend as frontend
+    if not json.loads(row["publication_intent_json"])["desired_enabled"]:
+        return "DISABLED"
+    return ("INGRESS_READY" if (row["id"],row["row_version"]) in frontend.published_web_routes(plane)
+            else "PENDING_INGRESS")
+
+
 def _show_pending_web_readiness(plane, rows):
-    """Read-only plan diagnostics, never an installed serving observation.
+    """Whether each displayed FQDN row is published, and why not.
 
     Use the canonical planner once for the displayed FQDN rows. An exact
     generation match is necessary before explaining prerequisites; never
@@ -395,21 +404,26 @@ def _show_pending_web_readiness(plane, rows):
         routes={r["id"]:r for r in plan["routes"]}
     except (ControlPlaneError,tls.McpTlsError,OSError,ValueError,KeyError,TypeError,sqlite3.Error):
         routes={}
-    sys.stdout.write("\nFQDN configuration readiness (live ingress unverified):\n")
+    published=frontend.published_web_routes(plane)
+    sys.stdout.write("\nFQDN publication:\n")
     for row in selected:
         route=routes.get(row["id"])
         if (route is None or route["owner_id"]!=row["client_id"]
                 or route["generation"]!=row["row_version"]
                 or route["hostname"]!=row["public_hostname"]):
             detail="Review unavailable or publication changed; review again."
+        elif (row["id"],row["row_version"]) in published:
+            detail="Published. Status does not verify the target application."
         elif route["state"]=="DESIRED_DISABLED":
             detail="Desired state disabled."
         elif route["blockers"]:
             # The planner's messages may contain multiline exception text;
             # only show a bounded first line in the local operator view.
             detail="Blocked: "+"; ".join(" ".join(str(b).split())[:240] for b in route["blockers"][:4])
+        elif route["state"]=="OWNER_ABSENT":
+            detail="Waiting for the Agent's web relay; services of other Agents continue without it."
         elif route["state"]=="REVIEWED_INTENT":
-            detail="Intent reviewed; native ingress and target health not verified."
+            detail="Not published yet; waiting for the Agent's web relay."
         else:
             detail="Pending ingress review."
         sys.stdout.write("  %s (%s): %s\n" % (row["name"],row["public_hostname"],detail))
@@ -919,7 +933,7 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             )
             if row["publication_mode"] == "fqdn":
                 public = _fqdn_connection_display(row["public_hostname"], row["publication_intent_json"])
-                status = "PENDING_INGRESS"
+                status = _fqdn_status(plane, row)
             elif row["id"] in legacy_admission:
                 public, status = "-", legacy_admission[row["id"]]
             table.append((public, row["host_label"] or row["host_name"] or cid[:8], row["name"], endpoint(row["target_host"], row["target_port"]), status))
@@ -1081,7 +1095,7 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                     runtime_verified=verified,
                 )
                 if s["publication_mode"] == "fqdn":
-                    status = "PENDING_INGRESS"
+                    status = _fqdn_status(plane, s)
                 elif s["id"] in legacy_admission:
                     endpoint, status = "-", legacy_admission[s["id"]]
                 sys.stdout.write(
@@ -1747,6 +1761,10 @@ def _print_pending_web(record,*,observed=None):
                      ("Endpoint" if ready else "Proposed endpoint",
                       _fqdn_connection_display(record["public_hostname"], record),
                       "Remote Access policy applies" if ready else "live ingress unverified"))
+    from importlib.util import find_spec
+    if record["desired_enabled"] and find_spec("cryptography") is None:
+        sys.stdout.write("Required: install python3-cryptography on this host; "
+                         "it cannot publish by hostname without it.\n")
 
 
 def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:

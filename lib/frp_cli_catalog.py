@@ -1788,6 +1788,7 @@ def domain_help(topic, role):
                     "  set server publication-domain <FQDN>",
                     "  set server web-relay-pool <START> <END>",
                     "  unset server web-relay-pool",
+                    "  set server web-publishing <enabled|disabled> [review]",
                 ]
             )
         if client:
@@ -2703,6 +2704,8 @@ NAVIGATION_TREE = {
         ("server_set_public", "Remote Service public hostname", "Set the public FQDN used by Remote Service endpoints.", "workflow", "set_public_hostname"),
         ("server_set_bootstrap", "Bootstrap hostname", "Set the hostname used by the Zero-Touch bootstrap endpoint.", "workflow", "set_bootstrap_hostname"),
         ("server_set_publication_domain", "Publication domain", "Configure the separate web publication suffix; does not activate ingress.", "workflow", "set_publication_domain"),
+        ("server_enable_web_publishing", "Enable web publishing", "Serve FQDN Remote Services on TCP/80 and TCP/443; restarts two services.", "command", "set server web-publishing enabled"),
+        ("server_disable_web_publishing", "Disable web publishing", "Refused while an FQDN Remote Service holds a private Relay.", "command", "set server web-publishing disabled"),
         ("server_set_web_relay_pool", "Private Web Relay pool", "Reserve a disjoint port interval without activating ingress.", "workflow", "set_web_relay_pool"),
         ("server_unset_web_relay_pool", "Clear unused Web Relay pool", "Retained lease reservations prevent conflicting removal.", "command", "unset server web-relay-pool"),
         ("back", "Back", "", "back", None),

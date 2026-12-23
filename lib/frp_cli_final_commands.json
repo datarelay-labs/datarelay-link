@@ -502,22 +502,25 @@
     "roles": "server",
     "category": "Server",
     "summary": "Change server settings",
-    "detail": "Set or clear public and Bootstrap hostnames, or the independent publication domain. The domain and private web-relay-pool settings do not activate shared web ingress. A pool change must preserve retained reservations and remain disjoint. Append review to check the exact proposal without applying it or testing live listeners. Bootstrap inherits public hostname when unset, otherwise uses the configured allocator HTTPS authority. Installer sources are automatic.",
+    "detail": "Set or clear public and Bootstrap hostnames, or the independent publication domain. The domain and private web-relay-pool settings do not activate shared web ingress. A pool change must preserve retained reservations and remain disjoint. Use web-publishing enabled to serve FQDN Remote Services on TCP/80 and TCP/443; it selects a pool when none is set and restarts drlink-allocator and drlink-mcp-bridge. Append review to check the exact proposal without applying it or testing live listeners. Bootstrap inherits public hostname when unset, otherwise uses the configured allocator HTTPS authority. Installer sources are automatic.",
     "examples": [
       "set server public-hostname frp.example.com",
       "set server bootstrap-hostname bootstrap.example.com",
       "set server publication-domain web.example.com",
       "set server web-relay-pool 18000 18099",
-      "set server web-relay-pool 18000 18099 review"
+      "set server web-relay-pool 18000 18099 review",
+      "set server web-publishing enabled review",
+      "set server web-publishing enabled"
     ],
     "args": [
       {
-        "name": "public-hostname|bootstrap-hostname|publication-domain|web-relay-pool",
+        "name": "public-hostname|bootstrap-hostname|publication-domain|web-relay-pool|web-publishing",
         "complete": [
           "public-hostname",
           "bootstrap-hostname",
           "publication-domain",
-          "web-relay-pool"
+          "web-relay-pool",
+          "web-publishing"
         ],
         "required": true
       },

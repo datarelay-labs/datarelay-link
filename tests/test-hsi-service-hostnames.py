@@ -192,8 +192,8 @@ class HsiServiceHostnames(unittest.TestCase):
                 self.assertEqual(cli.handle_show(self.plane,args),0)
             self.assertIn("https://"+record["public_hostname"],output.getvalue())
             self.assertIn("PENDING_INGRESS",output.getvalue())
-            self.assertIn("not live ingress verification",output.getvalue())
-            self.assertIn("FQDN configuration readiness",output.getvalue())
+            self.assertIn("PENDING_INGRESS not yet",output.getvalue())
+            self.assertIn("FQDN publication:",output.getvalue())
             self.assertIn("Blocked:",output.getvalue())
             self.assertIn("covering staged certificate missing",output.getvalue())
             self.assertNotIn(":443",output.getvalue().split("https://"+record["public_hostname"],1)[0])
@@ -804,8 +804,12 @@ class HsiServiceHostnames(unittest.TestCase):
         route=next(r for r in conflicted["routes"] if r["id"]==http["id"])
         self.assertEqual(route["state"],"PENDING_INGRESS")
         self.assertIn("reserved authority",route["blockers"][0])
-        with self.assertRaisesRegex(ValueError,"unresolved"):
+        # A blocked route is left out; the others need no more than their own.
+        with self.assertRaisesRegex(ValueError,"match reviewed publications exactly"):
             frp_frontend.render_web_ingress_candidate(conflicted,relay_bindings=bindings,**args)
+        rest={k:v for k,v in bindings.items() if k!=http["id"]}
+        text=frp_frontend.render_web_ingress_candidate(conflicted,relay_bindings=rest,**args)
+        self.assertNotIn(route["hostname"]+";",str(text))
 
     @unittest.skipUnless(sys.platform=="linux","Linux INET_DIAG contract")
     def test_managed_attempt_fence_serializes_reserve_and_cancel(self):
@@ -3743,16 +3747,20 @@ class HsiServiceHostnames(unittest.TestCase):
                         before_history=dict(self.plane.conn.execute("SELECT key,value FROM system_meta WHERE key GLOB 'port_web_*'").fetchall())
                         with mock.patch.object(f,"observe_port_rollback_candidate_registration",return_value=native_proof):
                             if ri["phase"]=="RELEASED":
-                                # The release fixture has changed the plan by
-                                # allocating the old numeric port to OWNER_B,
-                                # or retained a RETIRING cold lease. Neither is
-                                # current native serving authority. Verify the
-                                # rejection, then simulate exact reaping in
-                                # this isolated fixture (no native processes).
+                                # The release fixture has allocated the old
+                                # numeric port to OWNER_B, which is no part of
+                                # the Web plan, or retained a RETIRING cold
+                                # lease, which is no serving authority. Then
+                                # simulate exact reaping in this isolated
+                                # fixture (no native processes).
                                 stale_records=f._web_relay_leases_locked(self.plane)[0]
                                 self.assertTrue(stale_records)
-                                with self.assertRaisesRegex(ValueError,"settled serving cohort|awaits durable journal commit"):
-                                    owner.review_publication_successor(sid,ri["digest"],grant["digest"])
+                                if any(r["phase"]=="RETIRING" for r in stale_records.values()):
+                                    with self.assertRaisesRegex(ValueError,"settled serving cohort|awaits durable journal commit"):
+                                        owner.review_publication_successor(sid,ri["digest"],grant["digest"])
+                                else:
+                                    self.assertEqual({f.web_relay_effective_plan_digest(r) for r in stale_records.values()},
+                                        {f.plan_pending_web_ingress(self.plane)["digest"]})
                                 self.assertEqual(f._web_relay_leases_locked(self.plane)[0],stale_records)
                                 def fixture_reap():
                                     for lid in stale_records:
@@ -7055,20 +7063,28 @@ class HsiServiceHostnames(unittest.TestCase):
             # Durable boot-bound claims remain valid in the existing SQLite
             # reader; historical claims do not gain reboot evidence.
             f=frp_frontend
-            old_boot={"host_digest":"a"*64,"boot_id":"11111111-1111-4111-8111-111111111111"}
+            old_boot={"host_digest":"a"*64,"boot_id":"11111111-1111-4111-8111-111111111111",
+                      "service_invocation":"1"*32}
             new_boot={**old_boot,"boot_id":"22222222-2222-4222-8222-222222222222"}
-            self.assertFalse(f.rebooted_web_relay_claim(self.plane,retained,new_boot))
+            self.assertFalse(f.ended_web_relay_claim(self.plane,retained,new_boot))
             self.plane.conn.execute("SAVEPOINT reboot_claim")
             try:
                 durable={**retained,"runtime_claim":{**retained["runtime_claim"],"native_boot":old_boot}}
                 f._web_relay_store_lease(self.plane,durable)
                 read=f._web_relay_leases_locked(self.plane)[0][claimed["lease_id"]]
                 self.assertEqual(read,durable)
-                self.assertTrue(f.rebooted_web_relay_claim(self.plane,read,new_boot))
-                self.assertFalse(f.rebooted_web_relay_claim(self.plane,read,old_boot))
-                self.assertFalse(f.rebooted_web_relay_claim(self.plane,read,{**new_boot,"host_digest":"b"*64}))
-                self.assertFalse(f.rebooted_web_relay_claim(self.plane,{**read,"direct_ingress":{}},new_boot))
-                self.assertFalse(f.rebooted_web_relay_claim(self.plane,{**read,"phase":"RESERVED"},new_boot))
+                self.assertTrue(f.ended_web_relay_claim(self.plane,read,new_boot))
+                self.assertFalse(f.ended_web_relay_claim(self.plane,read,old_boot))
+                # An earlier invocation of the unit ended within this boot.
+                self.assertTrue(f.ended_web_relay_claim(self.plane,read,{**old_boot,"service_invocation":"2"*32}))
+                # A claim of an older release has no invocation to compare.
+                historical={**read,"runtime_claim":{**read["runtime_claim"],"native_boot":{
+                    k:v for k,v in old_boot.items() if k!="service_invocation"}}}
+                self.assertFalse(f.ended_web_relay_claim(self.plane,historical,{**old_boot,"service_invocation":"2"*32}))
+                self.assertTrue(f.ended_web_relay_claim(self.plane,historical,new_boot))
+                self.assertFalse(f.ended_web_relay_claim(self.plane,read,{**new_boot,"host_digest":"b"*64}))
+                self.assertFalse(f.ended_web_relay_claim(self.plane,{**read,"direct_ingress":{}},new_boot))
+                self.assertFalse(f.ended_web_relay_claim(self.plane,{**read,"phase":"RESERVED"},new_boot))
                 bad={**durable,"runtime_claim":{**durable["runtime_claim"],"native_boot":{**old_boot,"boot_id":"invalid"}}}
                 f._web_relay_store_lease(self.plane,bad)
                 with self.assertRaisesRegex(ValueError,"invalid durable relay runtime claim"):
@@ -9623,12 +9639,15 @@ class HsiServiceHostnames(unittest.TestCase):
                 service_sni_routes={"alpha.example.test": 6013, "ALPHA.example.test": 6014},
                 stream_module_path=str(module),
             )
-        with self.assertRaisesRegex(ValueError, "requires a DNS control hostname"):
-            frp_frontend.render_nginx_conf(
-                **{**args, "public_host": "192.0.2.10"},
-                service_sni_routes={"alpha.example.test": 6013},
-                stream_module_path=str(module),
-            )
+        # An address has no SNI: the control plane is reached without one,
+        # and every name that is not reviewed is still refused.
+        text = frp_frontend.render_nginx_conf(
+            **{**args, "public_host": "192.0.2.10"},
+            service_sni_routes={"alpha.example.test": 6013},
+            stream_module_path=str(module),
+        )
+        self.assertIn("alpha.example.test 127.0.0.1:6013;", text)
+        self.assertIn('set $drlink_tls_authority "192.0.2.10";', text)
 
     def test_shared443_sni_is_disabled_without_explicit_server_opt_in(self):
         config = Path(self.tmp, "etc/drlink/config.json")
@@ -10273,7 +10292,10 @@ class HsiServiceHostnames(unittest.TestCase):
                 plan(routes=[mine, other, {**other, "id": "svc-3"}]),
                 plan(routes=[mine], reserved=("a.example.com", "b.example.com"))):
             self.assertEqual(f._restart_serving_scope_digest(unrelated, "svc-1"), scope)
-            self.assertNotEqual(unrelated["digest"], base["digest"])
+            # The whole plan ignores only the revision of unrelated objects.
+            (self.assertEqual if unrelated["routes"] == base["routes"]
+             and unrelated["topology"] == base["topology"] else self.assertNotEqual)(
+                unrelated["digest"], base["digest"])
 
         # Anything that can alter this route or the shared topology fails closed.
         for changed in (
@@ -10297,7 +10319,8 @@ class HsiServiceHostnames(unittest.TestCase):
                                                           "withdrawal": {}}},
                              "review": {"plan_digest": base["digest"]}}):
             self.assertTrue(f._restart_plan_current(None, review_only, base))
-            self.assertFalse(f._restart_plan_current(None, review_only, plan(revision=9, routes=[mine, other])))
+            self.assertTrue(f._restart_plan_current(None, review_only, plan(revision=9, routes=[mine, other])))
+            self.assertFalse(f._restart_plan_current(None, review_only, plan(routes=[mine])))
 
 
     def test_restart_auto_recovery_bound_and_serving_reselection_only_after_safety_suspend(self):

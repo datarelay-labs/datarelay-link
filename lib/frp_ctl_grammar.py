@@ -1700,8 +1700,15 @@ def context_help(tokens, role, names=None, clients=None):
                         ("bootstrap-hostname", "Optional Zero-Touch HTTPS entry hostname (inherits public-hostname)"),
                         ("publication-domain", "DNS suffix for new web publication intent"),
                         ("web-relay-pool", "Disjoint private Relay port interval"),
+                        ("web-publishing", "Publish web services by FQDN on TCP/80 and TCP/443"),
                     ]
                 )
+            if tokens[2] == "web-publishing":
+                return ("Usage:\n  set server web-publishing <enabled|disabled> [review]\n"
+                        "Enabling needs single443 deployment, the nginx stream module and a free TCP/80.\n"
+                        "A private Relay pool is selected automatically when none is configured.\n"
+                        "drlink-allocator and drlink-mcp-bridge restart; existing port services keep their endpoints.\n"
+                        "Disabling is refused while an FQDN Remote Service still holds a private Relay.\n")
             if tokens[2] == "web-relay-pool":
                 return ("Usage:\n  set server web-relay-pool <start> <end> [review]\n"
                         "  unset server web-relay-pool [review]\n"
@@ -3370,6 +3377,7 @@ def _match_set(tokens, role, names=None):
             "bootstrap-hostname",
             "publication-domain",
             "web-relay-pool",
+            "web-publishing",
         ]
         if len(tokens) < 3:
             return incomplete(
@@ -3379,6 +3387,7 @@ def _match_set(tokens, role, names=None):
                     "set server bootstrap-hostname <fqdn>",
                     "set server publication-domain <fqdn>",
                     "set server web-relay-pool <start> <end>",
+                    "set server web-publishing <enabled|disabled>",
                 ],
                 server_settings,
                 tip="drlink help set",
@@ -3392,9 +3401,18 @@ def _match_set(tokens, role, names=None):
                     "set server bootstrap-hostname <fqdn>",
                     "set server publication-domain <fqdn>",
                     "set server web-relay-pool <start> <end>",
+                    "set server web-publishing <enabled|disabled>",
                 ],
                 server_settings,
             )
+        if setting == "web-publishing":
+            if (len(tokens) not in (4,5) or tokens[3] not in ("enabled","disabled")
+                    or tokens[4:] not in ([],["review"])):
+                return incomplete("Expected enabled or disabled.",
+                                  ["set server web-publishing <enabled|disabled> [review]"],
+                                  ["enabled","disabled"])
+            return {"status":"ok","value":tokens[3],
+                    "action":"review_server_web_publishing" if tokens[4:] else "set_server_web_publishing"}
         if setting == "web-relay-pool":
             review=len(tokens)==6 and tokens[-1]=="review"
             bounds=tokens[3:5] if review else tokens[3:]
@@ -4447,6 +4465,11 @@ def completion_candidates(
     if verb not in canonical_verbs(role):
         return []
     filled = tokens if trailing else tokens[:-1]
+    if filled[:3] == ["set", "server", "web-publishing"] and _role_parts(role)[1]:
+        # The catalog has one free value for every Server setting.
+        choices = {3: ["enabled", "disabled"], 4: ["review"]}.get(len(filled), [])
+        prefix = _current_prefix(tokens, trailing)
+        return [item for item in choices if item.startswith(prefix)]
     hit = _catalog_candidates(
         filled,
         _current_prefix(tokens, trailing),
@@ -4585,6 +4608,7 @@ def _tab_desc_map(line, role, names=None, clients=None):
                 "bootstrap-hostname": "Optional Zero-Touch HTTPS entry hostname (inherits public-hostname)",
                 "publication-domain": "DNS suffix for new web publication intent",
                 "web-relay-pool": "Disjoint private Relay port interval",
+                "web-publishing": "Publish web services by FQDN on TCP/80 and TCP/443",
             }, "named"
     if verb == "set" and len(filled) >= 2 and filled[1] == "client":
         if len(filled) == 2:
@@ -5120,7 +5144,8 @@ def _canonical_completion(
                 return _filter(["name", "description"], prefix)
         if filled[1] == "server" and server:
             if len(filled) == 2:
-                return _filter(["public-hostname", "bootstrap-hostname", "publication-domain", "web-relay-pool"], prefix)
+                return _filter(["public-hostname", "bootstrap-hostname", "publication-domain", "web-relay-pool",
+                                "web-publishing"], prefix)
             if filled[:3]==["set","server","web-relay-pool"] and len(filled)==5:
                 return _filter(["review"],prefix)
         return []

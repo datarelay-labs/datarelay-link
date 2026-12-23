@@ -581,7 +581,9 @@ def make_handler(cache: PolicyCache, plugin_path: str, *, relay_fixture_binding=
                         if op!="NewUserConn":
                             self._send_json(200, {"reject":False,"unchange":True})
                             return
-                    except Exception:
+                    except Exception as exc:
+                        from drlink_mcp_tls import relay_failure_reason
+                        _LOG.warning("private relay callback refused (%s: %s)",op,relay_failure_reason(exc))
                         self._send_json(200, {"reject":True,"reject_reason":"relay session binding mismatch","unchange":True})
                         return
                 if scope is not None:
@@ -643,10 +645,19 @@ def make_handler(cache: PolicyCache, plugin_path: str, *, relay_fixture_binding=
                 proxy_name = str(content.get("proxy_name") or "")
                 remote_addr = str(content.get("remote_addr") or "")
                 downstream_addr=remote_addr
+                def refuse_ingress(what,exc):
+                    # Tell the waiting connection now, not at its deadline.
+                    from drlink_mcp_tls import relay_failure_reason
+                    _LOG.warning("published connection refused (%s: %s)",what,relay_failure_reason(exc))
+                    try:
+                        relay_source_bindings.complete(request_scope,downstream_addr,False)
+                    except Exception as closing:
+                        _LOG.debug("refused connection already closed: %s",type(closing).__name__)
                 if relay_source_bindings is not None:
                     try:
                         remote_addr=relay_source_bindings.consume(request_scope,downstream_addr)
-                    except Exception:
+                    except Exception as exc:
+                        refuse_ingress("source",exc)
                         self._send_json(200,{"reject":True,"reject_reason":"ingress source unavailable","unchange":True})
                         return
                 verified_public_lease=None
@@ -657,7 +668,8 @@ def make_handler(cache: PolicyCache, plugin_path: str, *, relay_fixture_binding=
                         verified_public_lease=relay_public_admission(request_scope)
                         if not isinstance(verified_public_lease,dict):
                             raise ValueError("verified public Web lease required")
-                    except Exception:
+                    except Exception as exc:
+                        refuse_ingress("proof",exc)
                         self._send_json(200,{"reject":True,"reject_reason":"web ingress proof unavailable","unchange":True})
                         return
                 try:
@@ -763,6 +775,9 @@ class PrivateWebRelaySupervisor:
     A failed teardown quarantines the lease rather than admitting another
     process.
     """
+    # Published connections of one Agent that are decided at the same time.
+    LANE_ADMISSIONS=12
+
     def __init__(self,plane,allocator,cache,*,workspace,frps_binary,installed_observer=None,qualification_http_port=None):
         import stat
         import drlink_mcp_tls as tls
@@ -819,6 +834,11 @@ class PrivateWebRelaySupervisor:
         self._plane=plane
         self._allocator=allocator
         self._cache=cache
+        # A policy callback keeps one of the lane cache's few reader slots
+        # while it waits for this supervisor's locks. Checks made under those
+        # locks therefore need readers of their own, or a handful of parallel
+        # requests would wait for each other forever.
+        self._authority_reader=PolicyCache(cache.config_path) if type(cache) is PolicyCache else cache
         self._installed_observer=installed_observer
         self._workspace=runtime
         self._binary=binary
@@ -829,6 +849,33 @@ class PrivateWebRelaySupervisor:
         self._draining_ingress=None
         self._direct_ingress={}
 
+    def _authority_stamp(self,lease,preparation,draining):
+        import hashlib
+        import frp_state_paths as paths
+        root=Path(self._plane.root or "/")
+        try:
+            db=Path(RP.db_path(str(root) if root!=Path('/') else None))
+            stamps=[]
+            for path in (db,Path(str(db)+'-wal'),Path(self._cache.config_path),
+                         root/'etc/drlink',root/paths.REMOTE_SERVICE_TLS_TREE.path,
+                         Path(self._allocator.registry_file)):
+                try:
+                    # Not ctime: SQLite resets the WAL's owner on every open.
+                    info=path.stat()
+                    stamps.append((info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns))
+                except FileNotFoundError:
+                    stamps.append(None)
+            try:
+                # The WAL index header carries SQLite's own change counter.
+                with open(str(db)+'-shm','rb') as stream:
+                    stamps.append(stream.read(48))
+            except FileNotFoundError:
+                stamps.append(None)
+            return (hashlib.sha256(json.dumps(lease,sort_keys=True).encode()).digest(),
+                    preparation,draining,*stamps)
+        except (OSError,ValueError,TypeError,AttributeError):
+            return None
+
     def _authority_current(self,lane,*,preparation=False,draining=False):
         import frp_frontend as frontend
         if preparation and draining or lane.get("preparation_only",False)!=preparation:
@@ -838,22 +885,49 @@ class PrivateWebRelaySupervisor:
         process=lane.get("process")
         if process is None or process.poll() is not None:
             return False
-        plane=None
         try:
             selected=getattr(self,'_config_selected_qualification_port',None)
             if selected is not None and frontend.installed_relay_selection()!=selected:
                 return False
-            plane,error,_=self._cache.open_isolated()
+            # One web connection asks for the same lease many times. A positive
+            # answer is reused for at most one second, and only while every
+            # store that can change it still has the stamp taken before it.
+            # Parallel connections share one check instead of repeating it.
+            if self._authority_reused(lane["lease"],preparation,draining):
+                return True
+            with self.__dict__.setdefault('_authority_check',threading.Lock()):
+                if self._authority_reused(lane["lease"],preparation,draining):
+                    return True
+                return self._authority_checked(lane["lease"],preparation,draining)
+        except Exception:
+            return False
+
+    def _authority_reused(self,lease,preparation,draining):
+        stamp=self._authority_stamp(lease,preparation,draining)
+        return (stamp is not None and self.__dict__.setdefault('_authority_known',{}).get(
+            stamp,float('-inf'))>time.monotonic()-1)
+
+    def _authority_checked(self,lease,preparation,draining):
+        import frp_frontend as frontend
+        plane=None
+        try:
+            stamp=self._authority_stamp(lease,preparation,draining)
+            now=time.monotonic()
+            plane,error,_=self._authority_reader.open_isolated()
             if error is not None or plane is None or Path(plane.root or "/").resolve()!=Path(self._plane.root).resolve():
                 return False
             verify=(frontend.web_relay_preparation_current if preparation else
                     frontend.web_relay_draining_current if draining else frontend.web_relay_lease_current)
-            return verify(plane,self._allocator,lane["lease"])
-        except Exception:
-            return False
+            current=verify(plane,self._allocator,lease)
+            if current is True and stamp is not None:
+                known=self.__dict__.setdefault('_authority_known',{})
+                if len(known)>=1024:
+                    known.clear()
+                known[stamp]=now
+            return current
         finally:
             if plane is not None:
-                self._cache.release_isolated(plane,False)
+                self._authority_reader.release_isolated(plane,False)
 
     def _control_authority_current(self,lane):
         if lane.get("preparation_only",False):
@@ -999,8 +1073,11 @@ class PrivateWebRelaySupervisor:
                 # Shared policy cache; reuse bounded worker implementation.
                 # Keep a small per-lane budget, not 512 workers per owner.
                 class PrivateAccessServer(AccessServer):
-                    max_concurrent=16
-                    request_queue_size=32
+                    # Twice the parallel admissions below: a decided callback
+                    # may still be finishing while the next one arrives, and
+                    # one refused here would leave its connection waiting.
+                    max_concurrent=2*self.LANE_ADMISSIONS+8
+                    request_queue_size=64
                     request_timeout=5.0
                 server=PrivateAccessServer(("127.0.0.1",scope["callback_port"]),handler)
                 lane["server"]=server
@@ -1361,7 +1438,8 @@ class PrivateWebRelaySupervisor:
                     or item is None or item["lease_id"]!=lease["lease_id"] or item["route"]!=route
                     or not peer._route_listener_current(route)
                     or not self._authority_current(lane)):
-                raise ValueError("installed public Web ingress proof unavailable")
+                raise ValueError("installed public Web ingress proof unavailable (%s)"%(
+                    getattr(peer,"refused",None) or "lease or route"))
             review=peer.generation.verified_web_review
             if (review is None or review.get("public_http") is not True or review["http_port"]!=80
                     or review["plan_digest"]!=frontend.web_relay_effective_plan_digest(lease)
@@ -1416,14 +1494,14 @@ class PrivateWebRelaySupervisor:
                     or scheduler.draining()
                     or not scheduler.connection_current(accepted[0],lease_id,listener,proxy_name)):
                 raise ValueError("isolated frontend ingress authority unavailable")
-            plane,error,_=self._cache.open_isolated()
+            plane,error,_=self._authority_reader.open_isolated()
             try:
                 if error is not None or plane is None or Path(plane.root or "/").resolve()!=Path(self._plane.root).resolve():
                     raise ValueError("isolated frontend plan unavailable")
                 plan=frontend.plan_pending_web_ingress(plane)
             finally:
                 if plane is not None:
-                    self._cache.release_isolated(plane,False)
+                    self._authority_reader.release_isolated(plane,False)
             if plan["digest"]!=frontend_peer.plan_digest:
                 raise ValueError("frontend ingress plan no longer current")
             candidates=[r for r in plan["routes"] if r.get("proxy_name")==proxy_name
@@ -1438,19 +1516,34 @@ class PrivateWebRelaySupervisor:
                 raise ValueError("frontend ingress protocol mismatch")
             tls_origin=(route if expected=="HTTP" and route["application"]=="https" else None)
             policy_route=frontend.web_relay_policy_route(lane["lease"],lane["lease"]["scope"]["routes"][proxy_name])
-        accepted=bindings.accept_frontend(listener,proxy_name,frontend_peer=frontend_peer,mode=mode,accepted=accepted,
-            policy_route=policy_route)
-        return self._relay_admitted_ingress(lane,bindings,accepted,scheduler=scheduler,
-            listener=listener,proxy_name=proxy_name,frontend_peer=frontend_peer,tls_origin=tls_origin,
-            idle_timeout=plan["topology"]["idle_timeout_seconds"])
+            gate=lane.setdefault("admissions",threading.BoundedSemaphore(self.LANE_ADMISSIONS))
+        # A burst waits here for its turn. The lane's callback server closes
+        # what exceeds its workers, which would fail those requests instead.
+        if not gate.acquire(timeout=10):
+            raise ValueError("published connection admission is saturated")
+        held=[gate]
+        def admitted():
+            if held:
+                held.pop().release()
+        try:
+            accepted=bindings.accept_frontend(listener,proxy_name,frontend_peer=frontend_peer,mode=mode,accepted=accepted,
+                policy_route=policy_route)
+            return self._relay_admitted_ingress(lane,bindings,accepted,scheduler=scheduler,
+                listener=listener,proxy_name=proxy_name,frontend_peer=frontend_peer,tls_origin=tls_origin,
+                idle_timeout=plan["topology"]["idle_timeout_seconds"],admitted=admitted)
+        finally:
+            admitted()
 
     def _relay_admitted_ingress(self,lane,bindings,accepted,*,scheduler,listener,proxy_name,
-                                frontend_peer=None,tls_origin=None,idle_timeout=None):
+                                frontend_peer=None,tls_origin=None,idle_timeout=None,admitted=None):
         import frp_frontend as frontend
         import frp_egress_runtime as runtime
         key,ingress,upstream=accepted
         try:
-            if not bindings.wait_admission(key,ingress,upstream):
+            allowed=bindings.wait_admission(key,ingress,upstream)
+            if admitted is not None:
+                admitted()
+            if not allowed:
                 return {"state":"DENIED","activation":"NOT_ACTIVE"}
             # Canonical callback admission is required before pinning. A
             # successor cannot inherit a pending or arbitrary connection.
@@ -1783,7 +1876,9 @@ class PrivateWebRelaySupervisor:
                         except Exception:
                             _LOG.warning('private relay retirement incomplete; ports quarantined')
                 return 200,reply
-            except Exception:
+            except Exception as exc:
+                from drlink_mcp_tls import relay_failure_reason
+                _LOG.warning('private relay request %s refused (%s)',path.rsplit('/',1)[1],relay_failure_reason(exc))
                 if issued is not None:
                     lease=issued['lease']
                     try:
@@ -1801,8 +1896,9 @@ class PrivateWebRelaySupervisor:
                         else:
                             frontend.retire_web_relay_lease(self._plane,self._allocator,
                                 lease['lease_id'],expected_scope_digest=lease['scope']['digest'])
-                    except Exception:
-                        _LOG.warning('private relay delivery cleanup incomplete; ports quarantined')
+                    except Exception as cleanup:
+                        _LOG.warning('private relay delivery cleanup incomplete; ports quarantined (%s)',
+                                     relay_failure_reason(cleanup))
                 # Do not return exceptions containing transport or key material.
                 return 409,{'error':'private relay request rejected or retirement required'}
 
@@ -1825,6 +1921,8 @@ class SharedRelayIngressScheduler:
     no unbounded executor backlog and no direct-to-FRPS fallback. The caller
     transfers pre-provisioned listeners; no account or permission mutation.
     """
+    UNPROVEN_SECONDS=3
+
     def __init__(self,supervisor,peer,routes,*,capacity=128,direct=None):
         import socket
         import frp_frontend as frontend
@@ -2126,12 +2224,20 @@ class SharedRelayIngressScheduler:
                 and self._thread.is_alive() and self._authority_current())
 
     def _dispatch(self):
+        checked=float('-inf')
+        unproven=None
         try:
             with self._selector as selector:
+                self._admit_visitors()
                 while not self._stop.is_set():
                     if self.draining():
                         self._drain_wait()
                         break
+                    ready=selector.select(timeout=0.1)
+                    # The complete proof precedes every accept. An idle
+                    # listener admits nothing and is proven once a second.
+                    if not ready and time.monotonic()-checked<1:
+                        continue
                     try:
                         current=self._authority_current()
                     except ValueError:
@@ -2144,8 +2250,20 @@ class SharedRelayIngressScheduler:
                     if not current:
                         if self.draining():
                             continue
+                        # Nothing is accepted without the proof. One failed
+                        # observation of a busy host is not a lost owner, so
+                        # it is repeated before the whole ingress is retired.
+                        now=time.monotonic()
+                        unproven=unproven or now
+                        if now-unproven<self.UNPROVEN_SECONDS:
+                            self._stop.wait(0.1)
+                            continue
+                        _LOG.warning("shared ingress scheduler stopped (%s no longer proven)",
+                                     getattr(self.peer,"refused",None) or "direct listener")
                         break
-                    for key,_ in selector.select(timeout=0.1):
+                    unproven=None
+                    checked=time.monotonic()
+                    for key,_ in ready:
                         if self._stop.is_set() or self.draining():
                             break
                         kind,route_key=key.data
@@ -2169,27 +2287,7 @@ class SharedRelayIngressScheduler:
                                     self.peer._route_listener_current(item["route"],listener)):
                                 raise ValueError("shared ingress listener replaced")
                             continue
-                        try:
-                            conn.settimeout(3)
-                            with self._lock:
-                                if (self._stop.is_set() or self._drain_receipt is not None
-                                        or item["lease_id"] in self._fenced_leases
-                                        or len(self._active)+(self._predecessor.active_count()
-                                            if self._predecessor is not None else 0)>=self._capacity):
-                                    conn.close()
-                                    continue
-                                self._active[conn]=(item["lease_id"],listener,item["route"]["proxy_name"])
-                                self._receipts[conn]=receipt
-                            if not self._pool.submit(lambda c=conn,r=receipt,l=listener,i=item:
-                                                     self._serve(c,r,l,i)):
-                                with self._lock:
-                                    self._forget_connection(conn)
-                                conn.close()
-                        except BaseException:
-                            with self._lock:
-                                self._forget_connection(conn)
-                            conn.close()
-                            raise
+                        self._admit(conn,receipt,listener,item)
         except Exception as exc:
             self._failed=True
             _LOG.warning("shared ingress scheduler stopped (%s)",type(exc).__name__)
@@ -2201,6 +2299,48 @@ class SharedRelayIngressScheduler:
             self._pool.close()
             with self._lock:
                 self._closed=True
+
+    def _admit(self,conn,receipt,listener,item):
+        try:
+            conn.settimeout(3)
+            with self._lock:
+                if (self._stop.is_set() or self._drain_receipt is not None
+                        or item["lease_id"] in self._fenced_leases
+                        or len(self._active)+(self._predecessor.active_count()
+                            if self._predecessor is not None else 0)>=self._capacity):
+                    conn.close()
+                    return
+                self._active[conn]=(item["lease_id"],listener,item["route"]["proxy_name"])
+                self._receipts[conn]=receipt
+            if not self._pool.submit(lambda: self._serve(conn,receipt,listener,item)):
+                with self._lock:
+                    self._forget_connection(conn)
+                conn.close()
+        except BaseException:
+            with self._lock:
+                self._forget_connection(conn)
+            conn.close()
+            raise
+
+    def _admit_visitors(self):
+        """Serve who connected while this generation was being proven.
+
+        They pass the same peer check and policy decision as any other
+        accepted connection.
+        """
+        if self.peer is None:
+            return
+        visitors,self.peer.visitors=list(self.peer.visitors),()
+        for route_key,conn in visitors:
+            item=self.routes.get(route_key)
+            try:
+                if item is None or not self.peer.current():
+                    raise ValueError("ingress route unavailable")
+                receipt=self.peer.receipt(conn,item["route"])
+            except (OSError,ValueError):
+                conn.close()
+                continue
+            self._admit(conn,receipt,self._web_listeners[route_key][0],item)
 
     def _serve(self,conn,receipt,listener,item):
         try:
@@ -2286,6 +2426,7 @@ class SharedRelayFrontendOwner:
         self._web_successor=None
         self._web_predecessor=None
         self._retained_web_stages=[]
+        self._reported_deferrals=set()
         with supervisor._lock:
             raw=generation.path.read_bytes()
             if (tls._relay_frontend_marker(raw) is not None
@@ -2296,7 +2437,7 @@ class SharedRelayFrontendOwner:
                 raise ValueError("shared relay requires recovered empty frontend")
             self.sha256=hashlib.sha256(raw).hexdigest()
             if generation.verify_exact(self._expected()) is not True:
-                raise ValueError("shared relay baseline frontend unconfirmed")
+                raise tls.RelayBaselineUnconfirmed("shared relay baseline frontend unconfirmed")
 
     def _expected(self):
         import drlink_mcp_tls as tls
@@ -2334,6 +2475,9 @@ class SharedRelayFrontendOwner:
                 self.retire_ingress()
                 raise
 
+    # Bounded wait for interrupted connections when the owner is released.
+    SHUTDOWN_DRAIN_SECONDS=10.0
+
     def fence_service_shutdown(self):
         """Stop owned children without claiming an unavailable frontend proof.
 
@@ -2349,10 +2493,16 @@ class SharedRelayFrontendOwner:
             if successor is not None and not successor["resources"].transferred:
                 successor["resources"].close_untransferred()
             errors=[]
+            # Connections were interrupted above; their workers and the lane
+            # processes need a moment to finish before the lane is reaped.
+            until=time.monotonic()+self.SHUTDOWN_DRAIN_SECONDS
             for lease_id in list(self.supervisor._lanes):
                 try:
-                    if self.supervisor.stop(lease_id)["state"]=="DRAINING":
-                        errors.append(lease_id)
+                    while self.supervisor.stop(lease_id)["state"]=="DRAINING":
+                        if time.monotonic()>=until:
+                            errors.append(lease_id)
+                            break
+                        time.sleep(0.1)
                 except Exception:
                     errors.append(lease_id)
             if errors:
@@ -3091,7 +3241,7 @@ class SharedRelayFrontendOwner:
         retired=[lease for lease in records.values() if lease["phase"]=="RETIRING"
                  and (lease["lease_id"] in supervisor._lanes or "retirement_receipt" in lease
                       or unclaimed(lease)
-                      or cold is not None and frontend.rebooted_web_relay_claim(supervisor._plane,lease,cold))]
+                      or cold is not None and frontend.ended_web_relay_claim(supervisor._plane,lease,cold))]
         if not retired:
             return 0
         scheduler=getattr(supervisor,"_ingress",None)
@@ -3133,7 +3283,7 @@ class SharedRelayFrontendOwner:
         def reboot_absent(lease):
             return (cold is not None and generation_absent(lease)
                     and reboot_identity()==cold
-                    and frontend.rebooted_web_relay_claim(supervisor._plane,lease,cold)
+                    and frontend.ended_web_relay_claim(supervisor._plane,lease,cold)
                     and all(frontend._web_relay_port_unoccupied(p)
                             for p in frontend._web_relay_lease_ports(lease)))
         released=0
@@ -3146,7 +3296,7 @@ class SharedRelayFrontendOwner:
                     supervisor.release(lease["lease_id"],ingress_absence=absence)
                 else:
                     # No old PID, path or credentials are replayed. A newly
-                    # proved reboot gets the existing durable retirement
+                    # proved reboot or service end gets the durable retirement
                     # receipt before release; unclaimed material never had
                     # permission to start in the first place.
                     if "retirement_receipt" not in lease and not unclaimed(lease):
@@ -3159,7 +3309,13 @@ class SharedRelayFrontendOwner:
                 released+=1
             except ValueError as exc:
                 # Exact process/callback/port/route absence still pending.
-                _LOG.debug('Retired lane release deferred: %s',type(exc).__name__)
+                # Report each distinct cause once; this pass runs every 5 s.
+                from drlink_mcp_tls import relay_failure_reason
+                cause=(lease["lease_id"],relay_failure_reason(exc))
+                reported=vars(self).setdefault("_reported_deferrals",set())
+                if cause not in reported:
+                    reported.add(cause)
+                    _LOG.warning('retired relay port release deferred (%s)',cause[1])
                 continue
         return released
 
@@ -3304,6 +3460,43 @@ class SharedRelayFrontendOwner:
                 result["port_rollback"]=rollback
             return result
 
+    def settling(self):
+        return self.blocked or self._web_stage is None and bool(self.supervisor._lanes)
+
+    def published_routes(self):
+        scheduler=getattr(self.supervisor,"_ingress",None)
+        if self.blocked or self._web_stage is None or scheduler is None or not scheduler.current():
+            return []
+        return sorted(({"publication_id":sid,"generation":item["route"]["generation"]}
+                       for sid,item in scheduler.routes.items()),key=lambda r:r["publication_id"])
+
+    def record_published_routes(self):
+        import frp_frontend as frontend
+        routes=self.published_routes()
+        if routes!=getattr(self,"_recorded_routes",None):
+            frontend.record_published_web_routes(self.supervisor._plane,routes,
+                                                 invocation=os.environ.get("INVOCATION_ID",""))
+            self._recorded_routes=routes
+
+    # How long the relays that are ready wait for those of other Agents.
+    COHORT_SECONDS=10
+
+    def _await_web_owners(self,plan_digest,missing,some_ready):
+        import frp_frontend as frontend
+        wait=getattr(self,"_cohort_wait",None)
+        if not some_ready:
+            self._cohort_wait=None
+            return None
+        if wait is None or wait[0]!=plan_digest:
+            self._cohort_wait=(plan_digest,time.monotonic())
+            return None
+        if time.monotonic()-wait[1]<self.COHORT_SECONDS:
+            return None
+        self._cohort_wait=None
+        frontend.withhold_web_owners(self.supervisor._plane,missing)
+        _LOG.warning("web publishing continues without %d Agent(s) that provide no relay",len(missing))
+        return {"state":"OWNERS_WITHHELD","activation":"NOT_ACTIVE"}
+
     def _reconcile_installed_qualification_stage(self):
         # Called only under the existing owner lock, after control reconcile.
         # A partial set waits for the other reviewed Agents; a complete set
@@ -3313,8 +3506,8 @@ class SharedRelayFrontendOwner:
         supervisor=self.supervisor
         supervisor._installed_qualification_owner(self)
         plan=frontend.plan_pending_web_ingress(supervisor._plane)
-        selected=[r for r in plan['routes'] if r['state']!='DESIRED_DISABLED']
-        if not selected or any(r['state']!='REVIEWED_INTENT' or r['blockers'] for r in selected):
+        selected=[r for r in plan['routes'] if frontend.web_route_publishable(r)]
+        if not selected:
             return None
         expected={r['id'] for r in selected}
         found=[]
@@ -3326,7 +3519,9 @@ class SharedRelayFrontendOwner:
                 return None
             found.extend(r['publication_id'] for r in lease['scope']['routes'].values())
         if len(found)!=len(expected) or set(found)!=expected:
-            return None
+            return self._await_web_owners(plan['digest'],
+                {r['owner_id'] for r in selected if r['id'] not in found},bool(found))
+        self._cohort_wait=None
         port=supervisor._qualification_http_port
         with supervisor._allocator.registry_lock():
             state=supervisor._allocator.load_registry()
@@ -3651,7 +3846,7 @@ class SharedRelayFrontendOwner:
                 uid=pwd.getpwnam(cfg["isolated_source_worker"]).pw_uid
                 resource_options={}
             if predecessor is not None:
-                if (plan!=predecessor.plan or bindings!=predecessor.bindings
+                if (not frontend.same_web_plan(plan,predecessor.plan) or bindings!=predecessor.bindings
                         or http_port!=predecessor.http_port
                         or (ipv6_source is not None)!=predecessor.ipv6
                         or destinations!=predecessor.destinations):
@@ -4249,7 +4444,7 @@ class SharedRelayFrontendOwner:
                         and not tls._read_web_resource_inventory(self.generation.base)
                         and self.generation.render_candidate([])[0]==raw
                         and frontend._port_cold_frontend_identity(self.generation,raw)==identity
-                        and not any(process_start(pid)==start for pid,start in value["frontend"]["workers"].get(identity["boot_id"],[]))
+                        and not any(tls.frontend_worker_live((pid,start)) for pid,start in value["frontend"]["workers"].get(identity["boot_id"],[]))
                         and load_config(cfg_path)==cfg and allocator.load_registry()==state
                         and Path(allocator.registry_file).resolve()==registry.resolve()
                         and not registry.is_symlink() and frontend._read_port_web_migration_registry(registry)==state
@@ -4599,7 +4794,7 @@ class SharedRelayFrontendOwner:
         boot=tls._native_boot_id()
         def predecessor_absent():
             return (all(p["reaped"] and tls._web_resource_paths_absent(p["resource_record"]) for p in predecessors)
-                    and all(r["boot_id"]==boot and not any(process_start(pid)==start for pid,start in r["workers"])
+                    and all(r["boot_id"]==boot and not any(tls.frontend_worker_live((pid,start)) for pid,start in r["workers"])
                             for r in receipts)
                     and tls._read_web_resource_inventory(self.generation.base)=={
                         stage["resources"].transaction_id:record["resource_record"]})

@@ -361,6 +361,25 @@ frp_nginx_stream_module_path() {
   return 1
 }
 
+frp_offer_nginx_stream_module() {
+  # Web publishing can be enabled later without another install. The base
+  # single443 frontend does not need this module, so a miss is only reported.
+  frp_nginx_stream_module_path >/dev/null && return 0
+  frp_server_test_mode && return 0
+  if [[ -z "${PACKAGE_MANAGER:-}" ]]; then
+    frp_detect_package_manager || return 0
+  fi
+  case "${PACKAGE_MANAGER:-}" in
+    apt) (install_dependencies_apt libnginx-mod-stream) || true ;;
+    dnf) (install_dependencies_dnf nginx-mod-stream) || true ;;
+    yum) (install_dependencies_yum nginx-mod-stream) || true ;;
+  esac
+  if ! frp_nginx_stream_module_path >/dev/null; then
+    echo "WARNING: nginx stream module unavailable; install it before 'set server web-publishing enabled'" >&2
+  fi
+  return 0
+}
+
 frp_ensure_nginx_stream_module() {
   local module
   if ! python3 - "$(frp_server_fs /etc/drlink/config.json)" <<'PY' >/dev/null 2>&1
@@ -369,9 +388,11 @@ try:
     cfg = json.load(open(sys.argv[1], encoding='utf-8'))
 except (OSError, ValueError):
     cfg = {}
-raise SystemExit(0 if cfg.get('remote_service_sni_enabled') is True else 1)
+raise SystemExit(0 if cfg.get('remote_service_sni_enabled') is True
+                 or cfg.get('web_relay_public_ingress') is True else 1)
 PY
   then
+    frp_offer_nginx_stream_module
     return 0
   fi
   module="$(frp_nginx_stream_module_path || true)"

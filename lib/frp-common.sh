@@ -2033,6 +2033,27 @@ frp_target_python_mm() {
   printf '\n'
 }
 
+# An Agent needs this only to publish by hostname. A host without the package
+# keeps every other function, so a miss is not an installation failure.
+frp_offer_agent_cryptography() {
+  python3 -c 'import cryptography' >/dev/null 2>&1 && return 0
+  [[ -n "${PACKAGE_MANAGER:-}" ]] || frp_detect_package_manager >/dev/null 2>&1 || return 0
+  local package=python3-cryptography
+  if [[ "${PACKAGE_MANAGER:-}" != apt ]]; then
+    case "$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null)" in
+      3.8) [[ -x /usr/libexec/platform-python ]] && package=python38-cryptography ;;
+      3.9) rpm -q python39 >/dev/null 2>&1 && package=python39-cryptography ;;
+      3.11) package=python3.11-cryptography ;;
+      3.12) package=python3.12-cryptography ;;
+    esac
+  fi
+  (frp_install_package_list "$PACKAGE_MANAGER" "$package") >/dev/null 2>&1 || true
+  if ! python3 -c 'import cryptography' >/dev/null 2>&1; then
+    echo "NOTE: ${package} is not installed; this host cannot publish web services by hostname." >&2
+  fi
+  return 0
+}
+
 # EL8 AppStream PyYAML RPMs follow the interpreter ABI. python3-pyyaml is the
 # platform 3.6 module and does not import under python39 / python3.11.
 frp_el8_pyyaml_package() {

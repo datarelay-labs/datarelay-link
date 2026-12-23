@@ -6,6 +6,7 @@ Supported keys:
   bootstrap-hostname  — Zero-Touch public TLS bootstrap hostname
   publication-domain  — suffix for new web publication intent
   web-relay-pool      — explicit disjoint private relay port interval
+  web-publishing      — shared FQDN web publishing on TCP/80 and TCP/443
   managed-job-timeout-cap — maximum Async Job deadline in seconds (1..86400)
 
 These update Server metadata, the private Relay reservation pool or the Async Job deadline cap:
@@ -62,6 +63,7 @@ def usage():
         '  frp-server-set publication-domain --unset\n'
         '  frp-server-set web-relay-pool <start> <end> [--review]\n'
         '  frp-server-set web-relay-pool --unset [--review]\n'
+        '  frp-server-set web-publishing <enabled|disabled> [--review]\n'
         '  frp-server-set managed-job-timeout-cap <1..86400>\n'
         '  frp-server-set managed-job-timeout-cap --unset\n',
         file=sys.stderr,
@@ -69,10 +71,69 @@ def usage():
     raise SystemExit(2)
 
 
+def set_web_publishing(argv):
+    review=argv[2:]==['--review']
+    if argv[1] not in ('enabled','disabled') or argv[2:] and not review:
+        usage()
+    enabled=argv[1]=='enabled'
+    SCFG = _load('frp_server_config', 'frp_server_config.py')
+    LOCKS = _load('frp_control_locks', 'frp_control_locks.py')
+    FRONT = _load('frp_frontend', 'frp_frontend.py')
+    test_root = os.environ.get('FRP_DEPLOY_TEST_ROOT', '')
+    path = SCFG.config_path()
+    if not path.is_file():
+        fail('server config.json is missing')
+    try:
+        with LOCKS.ExclusiveFileLock(LOCKS.lifecycle_lock_path(Path(test_root or '/'))):
+            cfg = SCFG.load_config(path)
+            before = cfg.get('web_relay_public_ingress') is True
+            if enabled and not test_root:
+                FRONT.assert_web_publishing_prerequisites()
+            proposed = FRONT.propose_web_publishing(cfg,enabled,
+                accepts=lambda value: SCFG.atomic_write_config(path,value,review_only=True))
+            changed = proposed != cfg
+            if changed and not review:
+                SCFG.atomic_write_config(path,proposed)
+                if not test_root and not FRONT.restart_web_publishing_services():
+                    SCFG.atomic_write_config(path,cfg)
+                    FRONT.restart_web_publishing_services()
+                    fail('services did not run with web publishing %s; the previous setting was restored'%argv[1])
+    except LOCKS.LockTimeout:
+        fail('timed out waiting for the server lifecycle lock')
+    except Exception as exc:
+        text=str(exc)
+        if not enabled and 'private Relay' in text:
+            text+='. Disable or remove every FQDN Remote Service first, then retry'
+        fail(text)
+    pool = (proposed.get('web_relay_port_start'),proposed.get('web_relay_port_end'))
+    if review:
+        print(json.dumps({'state':'REVIEWED_ONLY','applied':False,'current':'enabled' if before else 'disabled',
+            'proposed':argv[1],'private_relay_pool':list(pool) if None not in pool else None,
+            'restarts':list(FRONT.WEB_PUBLISHING_SERVICES) if changed else []},sort_keys=True))
+        return 0
+    if changed:
+        try:
+            _load('frp_audit', 'frp_audit.py').try_emit('server.web_publishing_%s'%argv[1],
+                actor='frp-server-set',details={'pool_start':pool[0],'pool_end':pool[1]})
+        except Exception as exc:
+            print('WARNING: server setting audit emission failed: %s' % type(exc).__name__, file=sys.stderr)
+    print('Web publishing %s%s.'%(argv[1],'' if changed else ' already'))
+    if enabled:
+        print('Private Relay ports: %d-%d (loopback only).'%pool)
+        print('Public ports: TCP/80 and TCP/443 must reach this Server.')
+        if not cfg.get('publication_domain'):
+            print('Next: set server publication-domain <FQDN>')
+        else:
+            print('Next: system certificate remote-service preflight')
+    return 0
+
+
 def main(argv):
     if len(argv) < 2:
         usage()
     key = argv[0]
+    if key == 'web-publishing':
+        return set_web_publishing(argv)
     if key not in ('hostname', 'bootstrap-hostname', 'bootstrap_hostname',
                    'managed-job-timeout-cap', 'publication-domain', 'web-relay-pool'):
         usage()

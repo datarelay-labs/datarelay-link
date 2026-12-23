@@ -15,6 +15,7 @@ import os
 import re
 import secrets
 import select
+import signal
 import socket
 import ssl
 import stat
@@ -5680,6 +5681,9 @@ def make_handler(allocator,*,native_source_observer=None):
                                     and self.request.context is self.server.ssl_context
                                     and self.request.version() is not None)
                         from frp_infrastructure_ports import web_relay_port_pool
+                        # The supervisor compares types with the imported
+                        # module; MGMT_SYNC is a separately loaded copy.
+                        import drlink_mgmt_sync
                         # Serialize with the same owner lock used by reconciliation
                         # and shutdown. Recheck at the mutation boundary, not only
                         # before waiting for a busy supervisor.
@@ -5692,7 +5696,7 @@ def make_handler(allocator,*,native_source_observer=None):
                             else:
                                 handled=native_relay_owner.supervisor.handle_private_management(
                                     'POST',path,self.headers,body,
-                                    verifier=MGMT_SYNC.AllocatorMgmtVerifier(allocator),
+                                    verifier=drlink_mgmt_sync.AllocatorMgmtVerifier(allocator),
                                     private_ports=sorted(web_relay_port_pool(allocator.cfg)),
                                     transport_check=transport_check,shared_frontend=native_relay_owner)
                         if handled is None:
@@ -5969,6 +5973,7 @@ class _InstalledRelayRecoveryFactory:
         self.allocator=allocator
         self.observer=observer
         self.contract=contract
+        self._given_contract=contract
         if qualification_http_port is not None:
             from frp_frontend import relay_installed_http_port, installed_relay_selection
             public=(qualification_http_port==80 and relay_installed_http_port(allocator.cfg)==80
@@ -6057,7 +6062,11 @@ class _InstalledRelayRecoveryFactory:
             owner=supervisor.open_recovered_frontend_owner(generation=generation)
             self._resources=(owner,plane,cache)
             return owner
-        except BaseException:
+        except BaseException as exc:
+            if type(exc) is tls.RelayBaselineUnconfirmed:
+                # Cold recovery had already settled and only the read-only
+                # proof failed (for example a service still starting).
+                self._attempted=False
             try:
                 if generation is not None:
                     generation.close()
@@ -6068,6 +6077,17 @@ class _InstalledRelayRecoveryFactory:
                 finally:
                     plane.close()
             raise
+
+    def renew(self):
+        """Allow one more cold recovery after the previous owner was released.
+
+        The same journal, lease and baseline checks as a service start run
+        again; nothing of the previous owner is carried over.
+        """
+        if self._resources is not None:
+            raise ValueError('installed relay owner has not been released')
+        self.contract=self._given_contract
+        self._attempted=False
 
     def release(self,owner):
         # Called after the allocator has fenced and closed this exact owner.
@@ -6087,6 +6107,7 @@ def make_allocator_server(allocator, host, port, context,*,native_source_observe
     # Baseline proof needs an already-serving backend. Construct the owner
     # from the existing service lifecycle, not the accept loop or an HTTP
     # request. Installed recovery is selected only by the explicit internal service mode.
+    from drlink_mcp_tls import relay_failure_reason
     root=Path(RP.root_from_cfg(allocator.cfg) or '/').resolve()
     installed_factory=None
     if native_relay_owner_factory is not None:
@@ -6125,6 +6146,17 @@ def make_allocator_server(allocator, host, port, context,*,native_source_observe
         _relay_job = None
         _relay_next = 0.0
         _relay_recovery_required = False
+        # Ordinary management keeps running while web publication is fenced.
+        # Repeat the cold recovery of a service start, ever less often.
+        RELAY_RECOVERY_DELAYS = (5.0,60.0,300.0,900.0)
+        RELAY_RECOVERY_SETTLED = 1800.0
+        _relay_recovery_attempts = 0
+        _relay_recovery_due = None
+        # Only a new service invocation proves that every process of a claimed
+        # lane ended. Such a recovery restarts this service, first after this wait.
+        RELAY_RESTART_INTERVAL = 30.0
+        RELAY_STABLE_SECONDS = 120.0
+        _relay_stable_since = None
 
         def __init__(self,*args,**kwargs):
             self._relay_state_lock=threading.Lock()
@@ -6211,7 +6243,14 @@ def make_allocator_server(allocator, host, port, context,*,native_source_observe
                     return
                 owner=native_relay_owner_factory()
                 self.attach_native_relay_owner(owner)
-            except Exception:
+            except Exception as exc:
+                if (installed_factory is not None and owner is None
+                        and type(exc).__name__=='RelayBaselineUnconfirmed'):
+                    with self._relay_state_lock:
+                        self._relay_start_attempted=False
+                        self._relay_next=time.monotonic()+15
+                    print('WARNING: native relay startup deferred (%s)'%relay_failure_reason(exc),flush=True)
+                    return
                 with self._relay_state_lock:
                     self._relay_recovery_required=True
                     attached=self.native_relay_owner is owner
@@ -6230,7 +6269,120 @@ def make_allocator_server(allocator, host, port, context,*,native_source_observe
                         print('WARNING: native relay startup cleanup requires recovery',flush=True)
                 # Do not replay an ambiguous cold recovery or attach a
                 # partial owner. Ordinary management remains available.
-                print('WARNING: native relay startup requires recovery',flush=True)
+                print('WARNING: native relay startup requires recovery (%s)'%relay_failure_reason(exc),flush=True)
+
+        def _relay_recovery_waiting(self):
+            """True while a fenced installed relay is not yet due again."""
+            now=time.monotonic()
+            if self._relay_recovery_due is None:
+                last=getattr(self,'_relay_recovery_last',None)
+                if last is not None and now-last>=self.RELAY_RECOVERY_SETTLED:
+                    self._relay_recovery_attempts=0
+                step=min(self._relay_recovery_attempts,len(self.RELAY_RECOVERY_DELAYS)-1)
+                self._relay_recovery_due=now+self.RELAY_RECOVERY_DELAYS[step]
+            return now<self._relay_recovery_due
+
+        def _relay_lanes_claimed(self):
+            """Whether this service invocation started a process for a recorded lease.
+
+            Lanes of an earlier invocation ended with it, and the ordinary
+            cold recovery releases them.
+            """
+            import frp_frontend as frontend
+            identity=frontend.installed_relay_boot_identity()
+            def ended(claim):
+                boot=claim.get('native_boot',{})
+                return ('service_invocation' in boot
+                        and boot['service_invocation']!=identity['service_invocation'])
+            plane=RP.open_plane(allocator.cfg,root='/')
+            try:
+                with allocator.registry_lock():
+                    leases,_=frontend._web_relay_leases_locked(plane)
+                return any('runtime_claim' in lease and not ended(lease['runtime_claim'])
+                           for lease in leases.values())
+            finally:
+                plane.close()
+
+        def _self_restart_wait(self,*,note=False,settled=False):
+            """Seconds until a recovery may restart this service again.
+
+            The wait doubles with every such restart. A restart by an operator
+            or an update does not count. Two minutes of publication, or half
+            an hour without such a restart, start over.
+            """
+            key='web_relay_self_restart'
+            plane=RP.open_plane(allocator.cfg,root='/')
+            try:
+                row=plane.conn.execute('SELECT value FROM system_meta WHERE key=?',(key,)).fetchone()
+                try:
+                    count,at=(int(v) for v in row[0].split()) if row else (0,0)
+                except ValueError:
+                    count,at=0,0
+                age=time.time()-at
+                # A clock set back says nothing about the past.
+                if not 0<=age<self.RELAY_RECOVERY_SETTLED:
+                    count=0
+                if settled and row is None:
+                    return 0
+                if note or settled:
+                    def writer():
+                        if settled:
+                            plane.conn.execute('DELETE FROM system_meta WHERE key=?',(key,))
+                        else:
+                            plane.conn.execute('INSERT OR REPLACE INTO system_meta(key,value) VALUES(?,?)',
+                                               (key,'%d %d'%(count+1,int(time.time()))))
+                        return {'operation':'web-relay-self-restart'}
+                    plane.operate('web-relay-self-restart',
+                        'Web publication is stable again' if settled else
+                        'Web relay recovery restarts the Allocator',writer)
+                    return 0
+                return max(0,min(900,self.RELAY_RESTART_INTERVAL*2**(count-1))-age) if count else 0
+            finally:
+                plane.close()
+
+        def _relay_settled(self,published):
+            now=time.monotonic()
+            if not published:
+                self._relay_stable_since=None
+            elif self._relay_stable_since is None:
+                self._relay_stable_since=now
+            elif self._relay_stable_since!=0 and now-self._relay_stable_since>=self.RELAY_STABLE_SECONDS:
+                self._self_restart_wait(settled=True)
+                self._relay_stable_since=0  # noted once
+
+        def _recover_native_relay_owner(self):
+            """Release the fenced owner and recover exactly as a restart would."""
+            if self.native_relay_closing:
+                return
+            try:
+                restart=self._relay_lanes_claimed()
+                if not restart:
+                    with self._relay_state_lock:
+                        owner,self.native_relay_owner=self.native_relay_owner,None
+                    if owner is not None:
+                        self._close_native_relay_owner(owner)
+                    installed_factory.renew()
+            except Exception as exc:
+                restart=True
+                print('WARNING: native relay owner was not released (%s)'%relay_failure_reason(exc),flush=True)
+            if restart:
+                # Any other restart, by an operator or an update, costs no wait.
+                wait=self._self_restart_wait()
+                if wait>0:
+                    self._relay_recovery_due=time.monotonic()+wait
+                    return
+                self._self_restart_wait(note=True)
+                print('WARNING: native relay recovery restarts drlink-allocator',flush=True)
+                signal.raise_signal(signal.SIGTERM)
+                return
+            self._relay_recovery_attempts+=1
+            self._relay_recovery_last=time.monotonic()
+            self._relay_recovery_due=None
+            with self._relay_state_lock:
+                self._relay_start_attempted=False
+                self._relay_next=0.0
+                self._relay_recovery_required=False
+            print('native relay recovery attempt %d'%self._relay_recovery_attempts,flush=True)
 
         def _reconcile_native_relay(self):
             owner=self.native_relay_owner
@@ -6243,13 +6395,23 @@ def make_allocator_server(allocator, host, port, context,*,native_source_observe
                         self._relay_recovery_required=True
                         owner.blocked=True
                         owner.retire_ingress()
-                except Exception:
+                except Exception as exc:
                     # Publish the recovery fence before releasing the dispatch
                     # lock. Keep durable records and prohibit new admission.
                     self._relay_recovery_required=True
                     owner.blocked=True
                     owner.retire_ingress()
-                    print('WARNING: native relay reconciliation requires recovery',flush=True)
+                    print('WARNING: native relay reconciliation requires recovery (%s)'%relay_failure_reason(exc),flush=True)
+                if owner.settling():
+                    # Drained lanes and arrived relays are waited for, not polled
+                    # at the pace of a generation that serves.
+                    self._relay_next=time.monotonic()+1
+                try:
+                    owner.record_published_routes()
+                    self._relay_settled(bool(owner.published_routes()))
+                except Exception as exc:
+                    # Only the display depends on it.
+                    print('WARNING: published web routes not recorded (%s)'%relay_failure_reason(exc),flush=True)
 
         def service_actions(self):
             if self.idle_probe_reader is not None:
@@ -6257,10 +6419,15 @@ def make_allocator_server(allocator, host, port, context,*,native_source_observe
             if native_source_observer is not None:
                 with self._relay_state_lock:
                     idle=self._relay_job is None or not self._relay_job.is_alive()
-                    if (not self.native_relay_closing and not self._relay_recovery_required and idle):
+                    if (not self.native_relay_closing and idle
+                            and (not self._relay_recovery_required
+                                 or installed_factory is not None and not self._relay_recovery_waiting())):
                         target=None
                         name=None
-                        if (native_relay_owner_factory is not None
+                        if self._relay_recovery_required:
+                            target=self._recover_native_relay_owner
+                            name='drlink-native-relay-recover'
+                        elif (native_relay_owner_factory is not None
                                 and self.native_relay_owner is None and not self._relay_start_attempted
                                 and (installed_factory is None or time.monotonic()>=self._relay_next)):
                             self._relay_start_attempted=True
