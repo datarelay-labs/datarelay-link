@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import grp
 import pwd
 import shutil
 import stat
@@ -46,7 +47,8 @@ class StaticPublicContract(unittest.TestCase):
         body = text[start : text.index("\n}\n", start) + 2]
         self.assertIn('lib_dir="$(frp_server_fs /usr/local/lib/drlink)"', body)
         self.assertIn('for d in "$lib_dir" "$lib_dir/data" "$lib_dir/native"', body)
-        self.assertIn('chmod 0711 "$d"', body)
+        self.assertIn('chgrp drlink-run "$d"', body)
+        self.assertIn('chmod 0750 "$d"', body)
         self.assertNotIn('chmod 0755 "$lib_dir"', body)
 
 
@@ -58,6 +60,7 @@ class LiveNativeServiceUserTraverse(unittest.TestCase):
     def setUp(self):
         try:
             pwd.getpwnam("drlink-egress")
+            grp.getgrnam("drlink-run")
         except KeyError:
             self.skipTest("installed egress runtime principal unavailable")
         self.t = tempfile.TemporaryDirectory(prefix="drlink-egress-library-r54-")

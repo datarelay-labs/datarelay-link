@@ -127,13 +127,15 @@ class PackagedRuntimeSelectionTests(unittest.TestCase):
                               ("libdrlink_mcp_runtime.so", b"mcp library")):
             (target_dir / name).write_bytes(content)
             libraries[name] = hashlib.sha256(content).hexdigest()
-        worker = target_dir / "drlink-egress-worker"
-        worker.write_bytes(b"worker fixture")
-        worker.chmod(0o755)
+        executables = {}
+        for name in ("drlink-egress-worker", "drlink-relay"):
+            (target_dir / name).write_bytes(name.encode() + b" fixture")
+            (target_dir / name).chmod(0o755)
+            executables[name] = hashlib.sha256((target_dir / name).read_bytes()).hexdigest()
         record = {
             "schema": 1,
             "rustc": "1.75.0",
-            "executables": {worker.name: hashlib.sha256(worker.read_bytes()).hexdigest()},
+            "executables": executables,
             "target": target,
             "source_head": "a" * 40,
             "cargo_locks": {

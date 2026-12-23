@@ -3,7 +3,8 @@
 
 Each service has an account of its own, so that one of them cannot read what
 belongs to another. ``drlink-state`` is the group that may read the Server's
-configuration and Control DB; nothing may write them through it.
+configuration and Control DB; nothing may write them through it. ``drlink-run``
+is the group that may read the installed program files.
 """
 from __future__ import annotations
 
@@ -14,17 +15,18 @@ import subprocess
 import sys
 
 STATE_GROUP = "drlink-state"
+RUN_GROUP = "drlink-run"
 # account -> supplementary groups
 SERVER = {
     "drlink-frps": (),
-    "drlink-access": (STATE_GROUP,),
-    "drlink-egress": (STATE_GROUP,),
+    "drlink-access": (STATE_GROUP, RUN_GROUP),
+    "drlink-egress": (STATE_GROUP, RUN_GROUP),
     "drlink-mcp-net": (),
     "drlink-frontend": (),
-    "drlink-relay": (),
-    "drlink-web-authority": (STATE_GROUP,),
+    "drlink-relay": (RUN_GROUP,),
+    "drlink-web-authority": (STATE_GROUP, RUN_GROUP),
 }
-SERVER_GROUPS = (STATE_GROUP, "drlink-web-lane")
+SERVER_GROUPS = (STATE_GROUP, RUN_GROUP, "drlink-web-lane")
 AGENT = {"drlink-frpc": (), "drlink-web": ()}
 
 

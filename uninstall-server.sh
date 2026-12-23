@@ -733,7 +733,7 @@ try_rm_rf "$(frp_u_path /var/log/drlink)"
 try_rm_rf "$(frp_u_path /var/lib/drlink-mcp)"
 if [[ -z "${FRP_UNINSTALL_TEST_ROOT:-}" ]] && command -v userdel >/dev/null 2>&1; then
   for acct in drlink-mcp drlink-egress drlink-access drlink-frps drlink-mcp-net drlink-frontend drlink-relay \
-    drlink-web-authority drlink-web-lane drlink-state; do
+    drlink-web-authority drlink-web-lane drlink-run drlink-state; do
     if getent passwd "$acct" >/dev/null 2>&1; then
       acct_uid="$(id -u "$acct" 2>/dev/null || echo 65534)"
       if [[ "$acct_uid" =~ ^[0-9]+$ ]] && (( acct_uid < 1000 )); then

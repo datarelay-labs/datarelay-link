@@ -2230,10 +2230,12 @@ frp_server_ensure_sandbox_dirs() {
     frp_server_test_mode || python3 "$lib_src/frp_service_accounts.py" ensure server || return 1
     chown root:root "$etc_frp" || return 1
     chmod 700 "$etc_frp" || return 1
-    # Only shipped program files are here. Services without root must reach
-    # them; listing stays denied.
+    # Only shipped program files are here. The services without root list and
+    # read them through group drlink-run; other accounts have no access.
     for d in "$lib_dir" "$lib_dir/data" "$lib_dir/native" "$lib_dir/native"/*; do
-      [[ ! -d "$d" ]] || chmod 0711 "$d" || return 1
+      [[ -d "$d" ]] || continue
+      chgrp drlink-run "$d" 2>/dev/null || frp_server_test_mode || return 1
+      chmod 0750 "$d" || return 1
     done
     touch "$var_log/access/connections.jsonl" || return 1
     chown -R drlink-access:drlink-access "$var_log/access" || return 1

@@ -576,7 +576,7 @@ A program that reads what the network sends does not run as root:
 | `drlink-relay`, `drlink-web-authority`, `drlink-web-lane@ID` | one each | see [Web publishing](CONTROL_PLANE_ARCHITECTURE.md#web-publishing-by-hostname) | the relay its connection log |
 | Agent frpc, `drlink-web-client` | `drlink-frpc`, `drlink-web` | their own configuration | nothing |
 
-Group `drlink-state` gives read access to the configuration and the Control DB. Nothing is writable through it.
+Group `drlink-state` gives read access to the configuration and the Control DB. Nothing is writable through it. Group `drlink-run` lets the services without root read the installed program files; other accounts have no access to that directory.
 
 These keep the root identity, because their work needs it: the allocator (it shares the Control DB with root's own
 commands; its capabilities are limited to file ownership and access), the web manager, the MCP control authority and

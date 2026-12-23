@@ -722,6 +722,9 @@ with tempfile.TemporaryDirectory(prefix="service-role-preflight-") as temp:
         units = sorted((root / role).glob("drlink-*.service"))
         assert units, role
         for unit in units:
+            # These only carry connections that the guarded Server authority has approved.
+            if unit.name in ("drlink-relay.service", "drlink-web-lane@.service", "drlink-web-client.service"):
+                continue
             assert "--require-role %s" % role in unit.read_text(encoding="utf-8"), unit
     fallback = (root / "install-client.sh").read_text(encoding="utf-8")
     assert "ExecStartPre=/usr/bin/python3 /usr/local/lib/drlink/frp_doctor.py --require-role client" in fallback

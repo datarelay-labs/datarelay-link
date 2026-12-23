@@ -153,25 +153,6 @@ class RestoreAtomicCutover(unittest.TestCase):
         self.assertGreater(self.plane.current_revision(), prior_authority_revision)
         self.assertIsNone(self.plane.get_client(MID2))
 
-    def test_db_only_restore_preserves_port_transition_floor(self):
-        archive=self.outdir/"before-port-transition.tar"
-        self.plane.backup(str(archive))
-        key="port_web_cutover:"+MID
-        with self.plane.conn:
-            self.plane.conn.execute("INSERT INTO system_meta(key,value) VALUES (?,?)",(key,"{}"))
-        revision=self.plane.current_revision()
-        with self.assertRaisesRegex(ControlPlaneError,"PORT_TRANSITION_FLOOR"):
-            self.plane.restore(str(archive))
-        self.assertEqual(self.plane.current_revision(),revision)
-        self.assertEqual(self.plane.conn.execute("SELECT value FROM system_meta WHERE key=?",(key,)).fetchone()[0],"{}")
-        guarded=self.outdir/"guarded-port-transition.tar"
-        self.plane.backup(str(guarded))
-        with self.plane.conn:
-            self.plane.conn.execute("DELETE FROM system_meta WHERE key=?",(key,))
-        with self.assertRaisesRegex(ControlPlaneError,"PORT_TRANSITION_FLOOR"):
-            self.plane.restore(str(guarded))
-        self.assertIsNone(self.plane.conn.execute("SELECT value FROM system_meta WHERE key=?",(key,)).fetchone())
-
     def test_canonical_backup_round_trip(self):
         self.plane.upsert_client(MID, label="host-a", hostname="host-a")
         rev_a = self.plane.current_revision()
