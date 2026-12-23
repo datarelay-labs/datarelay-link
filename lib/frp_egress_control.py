@@ -687,8 +687,9 @@ def atomic_write_json(path: Path, data: dict, mode: int = 0o600) -> None:
             json.dump(data, handle, indent=2, sort_keys=True)
             handle.write("\n")
             handle.flush()
+            os.fchmod(handle.fileno(), mode)
+            _locks().keep_shared_group(handle.fileno(), path)
             os.fsync(handle.fileno())
-        os.chmod(tmp, mode)
         os.replace(tmp, path)
         # Inode replacement drops ACLs/group mode. Re-grant egress access for
         # the runtime policy file without widening secret material.

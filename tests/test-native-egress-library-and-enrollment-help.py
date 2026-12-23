@@ -5,12 +5,14 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+from unittest import mock
 import grp
 import pwd
 import shutil
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -59,6 +61,24 @@ class StaticPublicContract(unittest.TestCase):
             self.assertEqual(entries[(2, 34567)], 1)
             self.assertEqual(entries[(32, 0xffffffff)], 0)
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o750)
+
+    def test_a_replaced_configuration_file_is_readable_for_its_group_before_it_takes_the_name(self):
+        sys.path.insert(0, str(ROOT / "lib"))
+        import frp_control_locks as locks
+        import frp_server_config as config
+        root_file = lambda mode, gid: os.stat_result((stat.S_IFREG | mode, 1, 1, 1, 0, gid, 1, 0, 0, 0))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            path.write_text("{}")
+            for mode, gid, shared in ((0o640, 991, True), (0o600, 0, False), (0o644, 991, False), (0o640, 0, False)):
+                done = []
+                with mock.patch.object(locks.os, "geteuid", return_value=0), \
+                        mock.patch.object(locks.os, "lstat", return_value=root_file(mode, gid)), \
+                        mock.patch.object(locks.os, "fchown", side_effect=lambda fd, uid, g: done.append((uid, g))), \
+                        mock.patch.object(locks, "durable_replace", side_effect=lambda tmp, target: done.append(
+                            stat.S_IMODE(Path(tmp).stat().st_mode))):
+                    config._atomic_write_config_unlocked(path, {"a": 1})
+                self.assertEqual(done, [(0, gid), 0o640] if shared else [0o600], (oct(mode), gid))
 
     def test_install_source_explicitly_grants_narrow_egress_library_traverse(self):
         text = INSTALLER.read_text(encoding="utf-8")

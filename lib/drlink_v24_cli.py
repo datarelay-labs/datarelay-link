@@ -1671,6 +1671,19 @@ def _agent_web_running(plane):
         return {}
 
 
+def _connect_pending_web(plane, record):
+    """Open the connection for a name changed here now, not at the Agent's next round."""
+    if plane.root and str(plane.root) != "/":
+        return
+    from drlink_mgmt_sync import MgmtSyncError
+    from drlink_v24_runtime import remote_service_proxy_id
+    import drlink_web_agent
+    try:
+        drlink_web_agent.publish_now(remote_service_proxy_id(record["name"]) if record["desired_enabled"] else None)
+    except (OSError, ValueError, MgmtSyncError, drlink_web_agent.WebConnectionError) as exc:
+        sys.stdout.write("Attention: the change is stored; its connection follows within a minute: %s\n" % exc)
+
+
 def _print_pending_web(record,*,observed=None):
     from drlink_v24_runtime import remote_service_proxy_id
     suffix = remote_service_proxy_id(record["name"])
@@ -2129,7 +2142,8 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                 raise ControlPlaneError("FQDN to port migration is not implemented")
             reviewed=(pending["server_epoch"],pending["id"],pending["generation"]) if pending else None
             result = v24.change_pending_web_agent(plane,name,kv,reviewed=reviewed)
-            _print_pending_web(result)
+            _connect_pending_web(plane,result)
+            _print_pending_web(result,observed=_agent_web_running(plane))
             return 0
         if set(kv) & {"application","public-scheme","tls","origin-host","origin-tls-name","origin-trust"} or kv.get("hostname") == "auto":
             raise ControlPlaneError("Web publication fields require explicit publication fqdn in this development candidate")

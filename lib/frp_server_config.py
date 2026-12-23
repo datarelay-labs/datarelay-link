@@ -29,8 +29,8 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 
-def durable_replace(tmp, path):
-    """Shared durable replace (lib/frp_control_locks.py)."""
+def _control_locks():
+    """Shared file replacement (lib/frp_control_locks.py)."""
     mod = sys.modules.get('frp_control_locks')
     if mod is None:
         spec = importlib.util.spec_from_file_location(
@@ -39,7 +39,11 @@ def durable_replace(tmp, path):
         mod = importlib.util.module_from_spec(spec)
         sys.modules['frp_control_locks'] = mod
         spec.loader.exec_module(mod)
-    return mod.durable_replace(tmp, path)
+    return mod
+
+
+def durable_replace(tmp, path):
+    return _control_locks().durable_replace(tmp, path)
 
 
 # DNS hostname: labels of [A-Za-z0-9-] separated by dots; no scheme/port/path.
@@ -1043,8 +1047,9 @@ def _atomic_write_config_unlocked(path,cfg):
         with os.fdopen(fd, 'w', encoding='utf-8') as handle:
             handle.write(payload)
             handle.flush()
+            os.fchmod(handle.fileno(), 0o600)
+            _control_locks().keep_shared_group(handle.fileno(), path)
             os.fsync(handle.fileno())
-        os.chmod(tmp, 0o600)
         # config.json carries the server's identity, ports and trust anchors;
         # a lost rename would silently restore a superseded configuration on
         # the next boot.

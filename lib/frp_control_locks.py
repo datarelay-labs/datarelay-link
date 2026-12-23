@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import fcntl
 import os
+import stat
 import threading
 import time
 from contextlib import contextmanager
@@ -302,6 +303,24 @@ def fsync_dir(path):
             os.close(fd)
         except OSError:
             pass
+
+
+def keep_shared_group(fd, path) -> None:
+    """Give a file's replacement the group that may read the current one.
+
+    A service without root reads some root-owned files through their group. When
+    the group is set only after the rename, that service meets a file it cannot
+    read and refuses what arrives in that moment.
+    """
+    if os.geteuid() != 0:
+        return
+    try:
+        current = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISREG(current.st_mode) and current.st_uid == 0 and current.st_gid != 0 and current.st_mode & 0o777 == 0o640:
+        os.fchown(fd, 0, current.st_gid)
+        os.fchmod(fd, 0o640)
 
 
 def durable_replace(tmp, path):

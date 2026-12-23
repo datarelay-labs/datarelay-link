@@ -12,6 +12,7 @@ connects, so a renewal neither reloads nor reconnects anything.
 from __future__ import annotations
 
 import base64
+import hashlib
 import http.client
 import json
 import logging
@@ -130,6 +131,13 @@ class Connection:
                           "-config", conf, "-subj", "/CN=drlink-agent", "-keyout", Path(work) / "k", "-out", Path(work) / "r")
             return (Path(work) / "k").read_text(), (Path(work) / "r").read_text()
 
+    def _route(self) -> str:
+        """The customer's proxy is the only way out of its network, here too."""
+        import drlink_agent_proxy
+
+        return "".join(line + "\n" for line in drlink_agent_proxy.frpc_transport_lines(
+            drlink_agent_proxy.load_proxy(None if self.installed else str(self.root))))
+
     # -- applying ----------------------------------------------------------
     def config(self, connection, state) -> str:
         path = "/var/lib/drlink-web" if self.installed else str(self.dir)
@@ -150,11 +158,7 @@ webServer.user = "drlink"
 webServer.password = %s
 """ % (json.dumps(connection["server_host"]), connection["server_port"], json.dumps(connection["tls_name"]),
             path, path, path, state["admin_port"], json.dumps(state["admin_password"]))
-        # The customer's proxy is the only way out of its network, here too.
-        import drlink_agent_proxy
-
-        text += "".join(line + "\n" for line in drlink_agent_proxy.frpc_transport_lines(
-            drlink_agent_proxy.load_proxy(None if self.installed else str(self.root))))
+        text += self._route()
         for service in connection["services"]:
             text += "\n[[proxies]]\nname = %s\ntype = \"tcp\"\nlocalIP = %s\nlocalPort = %d\nremotePort = %d\n" % (
                 json.dumps(service["name"]), json.dumps(service["host"]), service["port"], service["remote_port"])
@@ -187,7 +191,9 @@ webServer.password = %s
             state, left = self.state(), self.certificate_ends()
             renew = left is None or left < RENEW_BEFORE_SECONDS
             running = self.systemctl("is-active", "--quiet", UNIT, check=False)
-            if state and state["digest"] == digest and not renew and running:
+            route = hashlib.sha256(self._route().encode()).hexdigest()
+            moved = not state or state.get("route") != route
+            if state and state["digest"] == digest and not renew and not moved and running:
                 return "CURRENT"
             self._directory()
             key = csr = None
@@ -212,11 +218,11 @@ webServer.password = %s
                 # One file, one rename: never a certificate beside another's key.
                 self._write("client.pem", answer["certificate"].rstrip("\n") + "\n" + key)
             self._write("ca.pem", connection["ca_pem"])
-            restart = changed_identity or not running or any(
+            restart = changed_identity or moved or not running or any(
                 state[k] != connection[k] for k in ("server_host", "server_port", "tls_name"))
             previous = state
             state = {"admin_port": state["admin_port"] if state and not restart else self._free_port(),
-                     "admin_password": state["admin_password"] if state else secrets.token_hex(24),
+                     "admin_password": state["admin_password"] if state else secrets.token_hex(24), "route": route,
                      **{k: connection[k] for k in ("identity", "server_host", "server_port", "tls_name")}}
             # An empty digest marks an update that frpc may not have been told of.
             unfinished = bool(previous) and previous["digest"] == ""
@@ -249,10 +255,11 @@ def follow(digest, root=None) -> str:
     return Connection(root).bring_up_to_date(digest)
 
 
-def publish_now(wanted, seconds=20.0) -> bool:
-    """After a change made on this Agent: wait until its connection carries it, or give up waiting.
+def publish_now(suffix=None, seconds=20.0) -> bool:
+    """After a change made on this Agent: follow the Server at once.
 
-    ``wanted`` is a runtime name that should run, or None to only follow the Server.
+    With ``suffix``, wait until the runtime name that ends with it is up. There
+    is nothing to wait for while the Server does not publish hostnames.
     """
     if not supported():
         return False
@@ -261,8 +268,12 @@ def publish_now(wanted, seconds=20.0) -> bool:
         answer = connection.request({})
         current = answer.get("connection")
         connection.bring_up_to_date(current["digest"] if current else None)
-        if wanted is None or connection.running().get(wanted):
+        if suffix is None or any(up and name.endswith(suffix) for name, up in connection.running().items()):
             return True
-        if time.monotonic() >= until:
+        if not answer.get("publishing") or time.monotonic() >= until:
             return False
         time.sleep(1)
+
+
+if __name__ == "__main__":  # the Agent's way to its Server has changed
+    publish_now()

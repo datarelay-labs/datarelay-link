@@ -356,6 +356,28 @@ class Agent(Base):
                                       str(self.root / "agent"))
         self.follow()
         self.assertIn('transport.proxyURL = "http://proxy.example.com:3128', (self.dir / "frpc.toml").read_text())
+        self.assertEqual(self.follow(), "CURRENT")
+        # Another way out reaches frpc although the Server has nothing new to say.
+        del self.units[:]
+        drlink_agent_proxy.clear_proxy(str(self.root / "agent"))
+        self.assertEqual(self.follow(), "UPDATED")
+        self.assertEqual(self.units, ["enable", "restart"])
+        self.assertNotIn("proxyURL", (self.dir / "frpc.toml").read_text())
+        self.assertEqual(self.follow(), "CURRENT")
+
+    def test_a_change_made_on_the_agent_waits_for_its_own_connection_only_while_the_server_publishes(self):
+        answers, naps = [], []
+        with mock.patch.object(agent_module, "supported", return_value=True), \
+                mock.patch.object(agent_module, "Connection", return_value=self.connection), \
+                mock.patch.object(agent_module.time, "sleep", side_effect=naps.append), \
+                mock.patch.object(self.connection, "running", side_effect=lambda: answers.pop(0)):
+            ask = self.connection.request
+            for publishing, runs, found, slept in ((True, [{}, {"agent1-x": False}, {"agent1-x": True}], True, 2),
+                                                   (False, [{}], False, 0)):
+                answers[:], naps[:] = runs, []
+                self.connection.request = lambda body: {**ask(body), "publishing": publishing}
+                self.assertEqual(agent_module.publish_now("-x"), found)
+                self.assertEqual((len(naps), answers), (slept, []))
 
     def test_only_a_p256_key_of_an_agent_with_a_connection_is_signed(self):
         rsa = openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=x", "-keyout", "/dev/null")

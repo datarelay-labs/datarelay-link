@@ -153,15 +153,18 @@ def follow_web_connection(heartbeat, root: Optional[str] = None) -> None:
 # reconciliation after >AGENT_HEARTBEAT_SECONDS of silence, so a shorter outage
 # in which the Server catalog changed would otherwise never reach this Agent.
 _reconnect_sync_pending = False
+# Whether the Server knows names of this Agent that are published by hostname.
+_web_names = False
 
 
 def _reconcile_once(root: Optional[str] = None) -> dict:
-    global _reconnect_sync_pending
+    global _reconnect_sync_pending, _web_names
     try:
         heartbeat = heartbeat_once(root)
     except Exception:
         _reconnect_sync_pending = True
         raise
+    _web_names = bool((heartbeat or {}).get("web_names"))
     follow_web_connection(heartbeat, root)
     reconnect_sync = _reconnect_sync_pending
     server_requests_reconciliation = bool((heartbeat or {}).get("reconcile_required", False))
@@ -233,7 +236,7 @@ def _worker_loop(root: Optional[str] = None) -> int:
             else:
                 backoff = retry
                 # A name published on the Server should not wait for a slow round.
-                time.sleep(min(idle, 10) if os.path.isdir("/var/lib/drlink-web") and not root else idle)
+                time.sleep(min(idle, 10) if _web_names else idle)
         except KeyboardInterrupt:
             return 0
         except Exception:

@@ -2009,7 +2009,7 @@ def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None):
     """One shared FQDN review/edit flow. No runtime write before Apply."""
     from frp_hostname import normalize_public_hostname, WEB_ORIGIN_FIELDS, WEB_ORIGIN_CLI_FIELDS, normalize_web_origin_fields
     import drlink_mgmt_sync as mgmt
-    from drlink_v24_cli import _print_pending_web
+    from drlink_v24_cli import _agent_web_running, _connect_pending_web, _print_pending_web
     managed = client is not None
     if managed:
         current = v24.pending_web_managed_record(plane,client["id"],name)
@@ -2130,7 +2130,8 @@ def _reviewed_web_wizard(plane, io, name, *, client=None, initial=None):
             result = v24.change_pending_web_managed(plane,client["id"],name,fields,reviewed=reviewed,selector_review=selector)
         else:
             result = v24.change_pending_web_agent(plane,name,fields,reviewed=reviewed,selector_review=selector)
-        _print_pending_web(result)
+            _connect_pending_web(plane,result)
+        _print_pending_web(result,observed={} if managed else _agent_web_running(plane))
         return 0
 
 

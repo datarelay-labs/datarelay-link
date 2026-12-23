@@ -6027,6 +6027,10 @@ frp_client_proxy_activate() {
   frp_client_restart_runtime_cmd >/dev/null || return 1
   # Bash 3.2 / <=4.3 + set -u: an empty "${names[@]}" is an unbound variable.
   frp_client_wait_proxies ${names[@]+"${names[@]}"} || return 1
+  # Names published by hostname use a connection of their own on the same way out.
+  if [[ -z "${FRP_CLIENT_TEST_ROOT:-}" && -d /var/lib/drlink-web ]] && ! python3 "$(dirname "$py")/drlink_web_agent.py"; then
+    echo "WARNING: the connection for published hostnames has not changed yet; the Agent tries again within a minute." >&2
+  fi
 }
 
 frp_client_persist_customer_proxy() {

@@ -480,8 +480,8 @@ def assert_execution_restore_floor(root: Path, extracted: Path, *, withdraw=Fals
         needed=incoming or retained
         if needed and not withdraw:
             if incoming:
-                raise RestoreError("UEI_SECURITY_FLOOR: backup contains negotiated or local execution authority; use reviewed --withdraw-execution recovery")
-            raise RestoreError("UEI_SECURITY_FLOOR: live execution authority cannot be replaced by a backup; use reviewed --withdraw-execution recovery")
+                raise RestoreError("UEI_SECURITY_FLOOR: backup contains negotiated or local execution authority; withdraw it with: system restore <FILE> withdraw-execution")
+            raise RestoreError("UEI_SECURITY_FLOOR: live execution authority cannot be replaced by a backup; withdraw it with: system restore <FILE> withdraw-execution")
         return needed
     except RestoreError:
         raise

@@ -3204,15 +3204,19 @@ def server_report_agent_lifecycle(plane, auth: MgmtAuthContext, body: dict) -> d
         from drlink_web_publication import agent_connection
         connection = agent_connection(plane.root, machine_id)
         result["web_connection"] = connection["digest"] if connection else None
+        # Asked again soon while it has such names, also when the Server does not serve them now.
+        result["web_names"] = plane.conn.execute(
+            "SELECT 1 FROM published_services WHERE client_id=? AND publication_mode='fqdn' AND released=0 LIMIT 1",
+            (machine_id,)).fetchone() is not None
     return result
 
 
 def server_web_connection(plane, auth: MgmtAuthContext, body: dict) -> dict:
     """An enrolled Agent's own private web connection, and a certificate for its own key."""
-    from drlink_web_publication import agent_connection
+    from drlink_web_publication import agent_connection, publishing_enabled
 
     connection = agent_connection(plane.root, auth.machine_id)
-    result = {"ok": True, "connection": connection}
+    result = {"ok": True, "connection": connection, "publishing": publishing_enabled(plane.root)}
     if connection is not None and body.get("csr") is not None:
         import drlink_web_manager
 

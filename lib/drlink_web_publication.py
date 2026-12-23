@@ -192,16 +192,20 @@ def agent_connection(root, client_id):
     return record["connection"]
 
 
+def publishing_enabled(root) -> bool:
+    try:
+        return json.loads((Path(root or "/") / "etc/drlink/config.json").read_text(encoding="utf-8")).get("web_publishing") is True
+    except (OSError, ValueError):
+        return False
+
+
 def status(plane) -> dict:
     """State of every published name for people: (state, reason)."""
     root, result = Path(plane.root or "/"), {}
     entries = publications(plane)
     if not entries:
         return result
-    try:
-        enabled = json.loads((root / "etc/drlink/config.json").read_text(encoding="utf-8")).get("web_publishing") is True
-    except (OSError, ValueError):
-        enabled = False
+    enabled = publishing_enabled(root)
     problems, live, failure = {}, {}, None
     if enabled:
         try:
