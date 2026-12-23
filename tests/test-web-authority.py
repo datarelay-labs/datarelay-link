@@ -11,6 +11,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -157,6 +158,11 @@ class WebAuthority(Publications, unittest.TestCase):
         self.assertTrue(self.relay.verify())
         self.assertEqual(self.relay.hosts(), {"one.example.com": [], "two.example.com": []})
 
+    def test_reference_relations_without_table_scoped_checks(self):
+        """Enterprise Linux 8 has SQLite 3.26; the relations are verified there too."""
+        with mock.patch.object(sqlite3, "sqlite_version_info", (3, 26, 0)):
+            self.test_reference_relations()
+
     def test_reference_relations(self):
         with self.change():  # a child row without its parent
             self.insert("rule_sources", rule_id="gone", ref_kind="object", ref_id="src")
@@ -202,6 +208,7 @@ class WebAuthority(Publications, unittest.TestCase):
         self.assertFalse(self.relay.verify())
         self.assertFalse(self.apply()["ok"])
 
+    @unittest.skipUnless(sqlite3.sqlite_version_info >= (3, 33, 0), "no table-scoped verification: the whole file counts")
     def test_damaged_history_does_not_matter(self):
         self.damage("ai_activity")
         self.assertTrue(self.apply()["ok"])

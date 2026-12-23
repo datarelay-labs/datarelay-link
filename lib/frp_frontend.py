@@ -100,11 +100,8 @@ def find_stream_module_path():
         '/usr/lib/x86_64-linux-gnu/nginx/modules/ngx_stream_module.so',
     ]
     for candidate in candidates:
-        try:
-            if b'ssl_preread' in Path(candidate).read_bytes():
-                return candidate
-        except OSError:
-            continue
+        if Path(candidate).is_file() and b'ssl_preread' in Path(candidate).read_bytes():
+            return candidate
     return ''
 
 

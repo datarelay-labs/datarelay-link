@@ -1013,15 +1013,15 @@ def decision_integrity_check(conn: sqlite3.Connection) -> None:
     decision; ``integrity_check`` still reports it to diagnostics, migration,
     backup and restore.
     """
-    if sqlite3.sqlite_version_info < (3, 33, 0):
-        # Table-scoped verification does not exist there: check the whole file.
-        integrity_check(conn)
-        return
     tables = [row[0] for row in conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'")]
     if not tables:
         raise DatabaseCorruptError("control DB has no schema")
-    for name in tables:
+    scoped = sqlite3.sqlite_version_info >= (3, 33, 0)
+    if not scoped:
+        # Table-scoped verification does not exist there: check the whole file.
+        integrity_check(conn)
+    for name in tables if scoped else ():
         if name in HISTORY_TABLES:
             continue
         quoted = '"%s"' % str(name).replace('"', '""')
