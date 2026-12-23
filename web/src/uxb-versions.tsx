@@ -116,7 +116,7 @@ export function AgentVersionDrift({data,onNavigate}:{
     {!visible.length?<p className="dr-empty-state">{inventory.hosts.length?
       "No matches in the currently observed Core version snapshot.":
       "No managed Agents in this observed Core version snapshot."}</p>:
-    <div className="dr-table-scroll"><table className="dr-resource-table">
+    <div className="dr-table-scroll" tabIndex={0} role="group" aria-label="Table"><table className="dr-resource-table">
       <thead><tr><th>Agent</th><th>Platform</th><th>Observed version</th><th>Comparison</th><th>Lifecycle</th><th>Last heartbeat</th></tr></thead>
       <tbody>{visible.map(row=><tr key={row.id}><td><strong>{row.name||row.id}</strong><small>{row.id}</small></td>
         <td>{row.platform||"UNKNOWN"}</td><td>{row.version||"UNKNOWN"}</td>

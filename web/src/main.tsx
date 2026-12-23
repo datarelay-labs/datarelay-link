@@ -8,7 +8,7 @@ import {observedCoreFlag,observedCoreCount,observedCoreNames} from "./uxb-impact
 import {AccessEvidenceExplorer,GuidedPolicyJourney,accessPlanePurpose,coreFlowKey,coreCutoffKey,visibleCoreEvidence,resolveCompletePolicyMatch,observedHostInspectContext,type AccessPlane} from "./p0-access-policy";
 import {ServerRoute,observedServerLifecyclePlan,requireServerLifecycleReceipt,type ServerManagementAction} from "./workflow-servers";
 import {EnrollmentOnboarding} from "./p0-enrollment";
-import {navGroups,groupFor,labelFor,pageDescriptions,visibleRoute,navMatches,setupContextForObjectFamily} from "./uxb-navigation";
+import {navGroups,groupFor,labelFor,routeFromHash,pageDescriptions,visibleRoute,navMatches,setupContextForObjectFamily} from "./uxb-navigation";
 import {START_PAGE_OPTIONS,startPageKeyForOperator,readPreferredStartPage,writePreferredStartPage} from "./uxb-start-page";
 import {FirstUseHome,observedCoreOverviewEvidence,observedBoundedCountPair,observedHomeAttention,isFreshInstallation,observedCoreRecentFeed,observedNumber,accessPlaneCount,coreHealthState,type RecentFeed} from "./uxb-home";
 import {requireObservedMenuPayload,requireObservedBoundedCorePage,guidedChangePreviewMatchesIntent,requireObservedGuidedChangeApplyReceipt,temporaryAccessPreviewMatchesIntent,observedHostAdmissionPlanForAction,requireObservedHostAdmissionReceipt,requireObservedTemporaryAccessApplyForPlan,requireObservedEmergencyCutoffApplyForPlan,observedEmergencyCutoffPreviewForIntent,requireObservedCutoffInventory,requireObservedLiveAccessView,requireObservedDiagnosisView,requireObservedObjectContinuation,requireObservedAuditRetention,auditRetentionRunPermitted,requireObservedAccessHygiene,hygieneInspectTarget,requireObservedJobsPage,requireObservedJobStartForRequest,requireObservedFleetApply,requireObservedFleetPreview,requireObservedFleetApplyForPreview,requireObservedAuditExport,requireObservedRolloutPreview,requireObservedInventoryExport,requireObservedJobDetail,requireObservedJobCancellation,isPartialCorePage,selectMenuPage,combineObservedPolicyPlanes,policyStateLabel,policyExpiryLabel,type MenuPagePosition} from "./uxb-menu-evidence";
@@ -36,7 +36,7 @@ import {filterLoadedServiceFacets,type ServiceTypeFacet,type ServiceConfigFacet}
 import {operatorAccountState,operatorMfaState,operatorMfaAction,operatorLastLogin} from "./uxb-users-state";
 import {observedOperatorInventory,observedOperatorMfaReceipt,observedOperatorCreateReceipt} from "./uxb-users-state";
 import {operatorUserLabel} from "./uxb-users-state";
-import {auditInvestigation,matchObservedAuditReturn,matchObservedPolicyReturn,recentAuditInvestigation,observedAuditEventDetails,observedAuditAppliedFilters,type ObservedAuditEventDetail} from "./uxb-audit-context";
+import {auditInvestigation,matchObservedAuditReturn,matchObservedPolicyReturn,recentAuditInvestigation,observedAuditEventDetails,observedAuditAppliedFilters,observedAuditName,type ObservedAuditEventDetail} from "./uxb-audit-context";
 import {observedAuditPageRefreshAvailable} from "./uxb-audit-refresh";
 import {auditUtcPresetRange} from "./uxb-audit-presets";
 import {filterObservedPoliciesByStatus} from "./uxb-policy-status-filter";
@@ -44,7 +44,7 @@ import {sortLoadedPolicies,isPolicySortMode,type PolicySortMode} from "./uxb-pol
 import {activePolicyFilterChips,type PolicyFilterChipId} from "./uxb-policy-filter-chips";
 import {observedPolicyExpiryState,filterObservedPoliciesByExpiry,observedPolicyExpiryCounts,filterObservedPolicySearch,observedPolicyDetailFields,type PolicyExpiryChoice} from "./uxb-policy-expiry";
 import {observedPolicyCardSummary} from "./uxb-policy-cards";
-import {AiPolicyMappingCell} from "./uxb-policy-table-ai-mapping";
+import {PolicyFlowCell} from "./uxb-policy-flow";
 import {observedPolicyTableDisplayCells} from "./uxb-policy-table-display";
 import {policyAuditInvestigationTarget} from "./uxb-policy-audit-action";
 import {serviceAccountOperationalStatus,serviceAccountExpiry,serviceAccountPermissions,webhookStatus,webhookDeliverySummary,observedWebhookDeliveryPulse,webhookDeliveryTimes} from "./uxb-integrations-state";
@@ -104,7 +104,7 @@ function Table({items,onInspect,canInspect}:{
 }){
   if(!items?.length)return <div className="empty">No results</div>;
   const keys=Object.keys(items[0]).filter(k=>typeof items[0][k]!=="object").slice(0,9);
-  return <table><thead><tr>{keys.map(k=><th key={k}>{k}</th>)}
+  return <div className="dr-table-scroll" tabIndex={0} role="group" aria-label="Table"><table><thead><tr>{keys.map(k=><th key={k}>{k}</th>)}
     {onInspect&&<th scope="col">Evidence</th>}</tr></thead><tbody>
     {items.map((item,i)=><tr key={item.id||i}>
       {keys.map(k=><td key={k}>{item[k]===null?"":String(item[k]??"")}</td>)}
@@ -113,12 +113,12 @@ function Table({items,onInspect,canInspect}:{
         aria-label={"Inspect event "+String(item.event_id||i)}
         onClick={()=>onInspect(item,i)}>Inspect event →</button></td>}
     </tr>)}
-  </tbody></table>;
+  </tbody></table></div>;
 }
 function Metric({label,value}:{label:string,value:any}){return <div className="card"><div className="muted">{label}</div><div className="metric">{String(value??"UNKNOWN")}</div></div>}
 
 function PageSkeleton(){
-  return <div className="dr-page-skeleton" aria-label="Loading page" aria-busy="true">
+  return <div className="dr-page-skeleton" role="status" aria-label="Loading page" aria-busy="true">
     <div className="dr-skeleton-line title"/><div className="dr-skeleton-line subtitle"/>
     <div className="dr-skeleton-grid">{[0,1,2,3].map(i=><div className="dr-skeleton-card" key={i}><div className="dr-skeleton-line short"/><div className="dr-skeleton-line metric"/></div>)}</div>
     <div className="dr-skeleton-panel"><div className="dr-skeleton-line short"/>{[0,1,2,3,4].map(i=><div className="dr-skeleton-row" key={i}><span/><span/><span/></div>)}</div>
@@ -142,7 +142,7 @@ const loginResources=[
 
 function AuthScaffold({children}:{children:React.ReactNode}){
   return <div className="dr-login-page">
-    <div className="dr-login-main">
+    <main className="dr-login-main">
       <div className="dr-login-grid">
         <section className="dr-login-identity">
           <header className="dr-login-brand-block">
@@ -163,7 +163,7 @@ function AuthScaffold({children}:{children:React.ReactNode}){
         </section>
         <section className="dr-login-card">{children}</section>
       </div>
-    </div>
+    </main>
     <footer className="dr-login-footer"><p>© 2026 DataRelay. All rights reserved.</p><p><a href="https://datarelay.run/privacy" target="_blank" rel="noopener noreferrer">Privacy Policy</a><span>|</span><a href="https://datarelay.run/terms" target="_blank" rel="noopener noreferrer">Terms of Use</a><span>|</span><a href="https://datarelay.run/security" target="_blank" rel="noopener noreferrer">Security</a></p></footer>
   </div>;
 }
@@ -380,7 +380,7 @@ function DraftWorkspace(){
       <h3>Configuration Draft</h3>
       <div className="muted">Non-authoritative until Apply. Test and Diff use the canonical ConfigurationBundle engine; Apply is revision-bound.</div>
       {error&&<div className="error">{error}</div>}{message&&<div className="notice">{message}</div>}
-      <textarea className="draft-editor" value={bundle} onChange={e=>changeBundle(e.target.value)} spellCheck={false}/>
+      <textarea aria-label="ConfigurationBundle draft" className="draft-editor" value={bundle} onChange={e=>changeBundle(e.target.value)} spellCheck={false}/>
       <div className="toolbar">
         <button className="primary" onClick={doTest}>Test</button>
         <button className="primary" onClick={doDiff}>Diff & Preview</button>
@@ -725,13 +725,13 @@ function GuidedObjectPanel(){
     }
     return {change_type:kind,payload};
   }
-  return <div><div className="card"><h3>Guided Object / Group</h3><div className="toolbar"><select value={kind} onChange={e=>{setKind(e.target.value);setSubtype(e.target.value==="service-object"?"tcp":"ip")}}><option value="network-object">Network Object</option><option value="network-group">Network Group</option><option value="service-object">Service Object</option><option value="service-group">Service Group</option><option value="permission-object">Permission Object</option><option value="permission-group">Permission Group</option></select><select value={operation} onChange={e=>setOperation(e.target.value)}><option value="set">Create / edit</option><option value="delete">Delete</option></select><input value={name} onChange={e=>setName(e.target.value)} placeholder="Name"/>{operation==="set"&&kind==="network-object"&&<><input value={subtype} onChange={e=>setSubtype(e.target.value)} placeholder="ip/fqdn/network/host"/><input value={value} onChange={e=>setValue(e.target.value)} placeholder="Value"/></>}{operation==="set"&&kind==="service-object"&&<><input value={subtype} onChange={e=>setSubtype(e.target.value)} placeholder="tcp/udp/fixed-tcp"/><input value={port} onChange={e=>setPort(e.target.value)} placeholder="Port"/></>}{operation==="set"&&!(["network-object","service-object"] as string[]).includes(kind)&&<input value={items} onChange={e=>setItems(e.target.value)} placeholder={kind==="permission-object"?"Permissions, comma-separated":"Members, comma-separated"}/>}</div></div><GuidedApplyPanel key={JSON.stringify([kind,operation,name,value,subtype,port,items])} title="Object / Group Change Plan" build={request}/></div>;
+  return <div><div className="card"><h3>Guided Object / Group</h3><div className="toolbar"><select aria-label="Object kind" value={kind} onChange={e=>{setKind(e.target.value);setSubtype(e.target.value==="service-object"?"tcp":"ip")}}><option value="network-object">Network Object</option><option value="network-group">Network Group</option><option value="service-object">Service Object</option><option value="service-group">Service Group</option><option value="permission-object">Permission Object</option><option value="permission-group">Permission Group</option></select><select aria-label="Operation" value={operation} onChange={e=>setOperation(e.target.value)}><option value="set">Create / edit</option><option value="delete">Delete</option></select><input value={name} onChange={e=>setName(e.target.value)} placeholder="Name"/>{operation==="set"&&kind==="network-object"&&<><input value={subtype} onChange={e=>setSubtype(e.target.value)} placeholder="ip/fqdn/network/host"/><input value={value} onChange={e=>setValue(e.target.value)} placeholder="Value"/></>}{operation==="set"&&kind==="service-object"&&<><input value={subtype} onChange={e=>setSubtype(e.target.value)} placeholder="tcp/udp/fixed-tcp"/><input value={port} onChange={e=>setPort(e.target.value)} placeholder="Port"/></>}{operation==="set"&&!(["network-object","service-object"] as string[]).includes(kind)&&<input value={items} onChange={e=>setItems(e.target.value)} placeholder={kind==="permission-object"?"Permissions, comma-separated":"Members, comma-separated"}/>}</div></div><GuidedApplyPanel key={JSON.stringify([kind,operation,name,value,subtype,port,items])} title="Object / Group Change Plan" build={request}/></div>;
 }
 
 function GuidedPolicySettingsPanel(){
   const [plane,setPlane]=useState("remote"),[operation,setOperation]=useState("set-enforcement"),[enabled,setEnabled]=useState(true);
   function request(){const payload:any={operation};if(operation==="set-enforcement")payload.enabled=enabled;return {change_type:plane+"-access-policy",payload};}
-  return <div><div className="card"><h3>Access Policy Settings</h3><div className="muted">Enable/disable enforcement or reset policy mode and all rules through the same Core policy functions as CLI.</div><div className="toolbar"><select value={plane} onChange={e=>setPlane(e.target.value)}><option value="remote">Remote</option><option value="internet">Internet</option><option value="ai">AI</option></select><select value={operation} onChange={e=>setOperation(e.target.value)}><option value="set-enforcement">Set enforcement</option><option value="reset">Reset policy + rules</option></select>{operation==="set-enforcement"&&<label><input type="checkbox" checked={enabled} onChange={e=>setEnabled(e.target.checked)}/> Enforcement enabled</label>}</div></div><GuidedApplyPanel key={JSON.stringify([plane,operation,enabled])} title="Access Policy Change Plan" build={request}/></div>;
+  return <div><div className="card"><h3>Access Policy Settings</h3><div className="muted">Enable/disable enforcement or reset policy mode and all rules through the same Core policy functions as CLI.</div><div className="toolbar"><select aria-label="Access plane" value={plane} onChange={e=>setPlane(e.target.value)}><option value="remote">Remote</option><option value="internet">Internet</option><option value="ai">AI</option></select><select aria-label="Operation" value={operation} onChange={e=>setOperation(e.target.value)}><option value="set-enforcement">Set enforcement</option><option value="reset">Reset policy + rules</option></select>{operation==="set-enforcement"&&<label><input type="checkbox" checked={enabled} onChange={e=>setEnabled(e.target.checked)}/> Enforcement enabled</label>}</div></div><GuidedApplyPanel key={JSON.stringify([plane,operation,enabled])} title="Access Policy Change Plan" build={request}/></div>;
 }
 
 function TemporaryAccessPanel(){
@@ -812,9 +812,9 @@ function TemporaryAccessPanel(){
     <div className="muted">Set, change, or clear server-authoritative expiry on an existing WHITELIST grant. This is a direct actor-bound Core Change Plan, not a requester/reviewer approval.</div>
     {error&&<div className="error">{error}</div>}{message&&<div className="notice">{message}</div>}
     <div className="toolbar">
-      <select value={plane} disabled={busy} onChange={e=>{resetChangePlan();setPlane(e.target.value)}}><option value="remote">Remote</option><option value="internet">Internet</option><option value="ai">AI</option></select>
+      <select aria-label="Access plane" value={plane} disabled={busy} onChange={e=>{resetChangePlan();setPlane(e.target.value)}}><option value="remote">Remote</option><option value="internet">Internet</option><option value="ai">AI</option></select>
       <input aria-label="Temporary Access rule name" value={rule} disabled={busy} onChange={e=>{resetChangePlan();setRule(e.target.value)}} placeholder="Rule name"/>
-      <select value={operation} disabled={busy} onChange={e=>{resetChangePlan();setOperation(e.target.value)}}><option value="set">Set / change expiry</option><option value="clear">Clear expiry</option></select>
+      <select aria-label="Operation" value={operation} disabled={busy} onChange={e=>{resetChangePlan();setOperation(e.target.value)}}><option value="set">Set / change expiry</option><option value="clear">Clear expiry</option></select>
       {operation==="set"&&<input aria-label="Temporary Access expiry" value={expiresAt} disabled={busy} onChange={e=>{resetChangePlan();setExpiresAt(e.target.value)}} placeholder="2030-01-01T00:00:00Z"/>}
       <button className="primary" onClick={doPreview} disabled={busy||!rule||operation==="set"&&!expiresAt}>Preview</button>
     </div>
@@ -904,7 +904,7 @@ function PolicySafetyPanel({operator}:{operator:any}){
       <div className="muted">Uses the same Core evaluator as CLI/runtime policy tests. A simulated ALLOW does not imply target reachability.</div>
       {error&&<div className="error">{error}</div>}{message&&<div className="notice">{message}</div>}
       <div className="toolbar">
-        <select value={plane} onChange={e=>{setPlane(e.target.value);setSelector("");setPath("")}}><option value="remote">Remote</option><option value="internet">Internet</option><option value="ai">AI</option></select>
+        <select aria-label="Test access plane" value={plane} onChange={e=>{setPlane(e.target.value);setSelector("");setPath("")}}><option value="remote">Remote</option><option value="internet">Internet</option><option value="ai">AI</option></select>
         <input aria-label={plane==="ai"?"Policy simulator AI identity":"Policy simulator source"} value={source} onChange={e=>setSource(e.target.value)} placeholder={plane==="ai"?"AI Identity":"Source object/group"}/>
         <input aria-label="Policy simulator destination" value={destination} onChange={e=>setDestination(e.target.value)} placeholder="Destination"/>
         <input aria-label={plane==="ai"?"Policy simulator permission":"Policy simulator service"} value={selector} onChange={e=>setSelector(e.target.value)} placeholder={plane==="ai"?"Permission object/group":"Service object/group"}/>
@@ -933,7 +933,7 @@ function PolicySafetyPanel({operator}:{operator:any}){
       <div className="muted">Required enabled tests are re-run against proposed security-relevant policy changes before Apply. A failure blocks mutation.</div>
       <div className="toolbar">
         <button className="secondary" onClick={runSaved}>Run Saved Tests</button>
-        <select value={selected} onChange={e=>choose(e.target.value)}>
+        <select aria-label="Saved policy test" value={selected} onChange={e=>choose(e.target.value)}>
           <option value="">New test</option>
           {tests.map((x:any)=><option key={x.id} value={x.id}>{x.name}</option>)}
         </select>
@@ -943,7 +943,7 @@ function PolicySafetyPanel({operator}:{operator:any}){
       {operator.role!=="Read Only"&&<>
         <div className="toolbar">
           <input aria-label="Policy regression test name" value={testName} onChange={e=>{invalidateTestPreview();setTestName(e.target.value)}} placeholder="Test name"/>
-          <select value={expected} onChange={e=>{invalidateTestPreview();setExpected(e.target.value)}}><option value="ALLOW">Expect ALLOW</option><option value="DENY">Expect DENY</option></select>
+          <select aria-label="Expected result" value={expected} onChange={e=>{invalidateTestPreview();setExpected(e.target.value)}}><option value="ALLOW">Expect ALLOW</option><option value="DENY">Expect DENY</option></select>
           <label><input type="checkbox" checked={required} onChange={e=>{invalidateTestPreview();setRequired(e.target.checked)}}/> Required</label>
           <label><input type="checkbox" checked={enabled} onChange={e=>{invalidateTestPreview();setEnabled(e.target.checked)}}/> Enabled</label>
           <button className="primary" onClick={previewSave} disabled={!testName||!ready}>Preview Save</button>
@@ -1257,18 +1257,18 @@ function SystemPanel({data,operator}:{data:any,operator:any}){
       {operator.role==="Admin"&&<>
         <h4>Certificate Intent</h4>
         <div className="toolbar">
-          <select value={certMode} onChange={e=>setCertMode(e.target.value)}><option value="auto-acme">AUTO_ACME</option><option value="user-certificate">USER_CERTIFICATE</option><option value="private-ca">PRIVATE_CA</option></select>
+          <select aria-label="Certificate source" value={certMode} onChange={e=>setCertMode(e.target.value)}><option value="auto-acme">AUTO_ACME</option><option value="user-certificate">USER_CERTIFICATE</option><option value="private-ca">PRIVATE_CA</option></select>
           <input value={certHostname} onChange={e=>setCertHostname(e.target.value)} placeholder="mcp.example.com"/>
           <input value={certEmail} onChange={e=>setCertEmail(e.target.value)} placeholder="ACME contact email"/>
-          <select value={acmeEnv} onChange={e=>setAcmeEnv(e.target.value)}><option value="production">Production</option><option value="staging">Staging</option></select>
+          <select aria-label="ACME environment" value={acmeEnv} onChange={e=>setAcmeEnv(e.target.value)}><option value="production">Production</option><option value="staging">Staging</option></select>
         </div>
         <div className="toolbar"><input value={certConfigConfirmation} onChange={e=>setCertConfigConfirmation(e.target.value)} placeholder="Type APPLY"/><button className="danger" onClick={configureCertificate} disabled={certMutationBusy||certConfigConfirmation!=="APPLY"||!["auto-acme","user-certificate","private-ca"].includes(certMode)}>Apply Certificate Settings</button></div>
         {certMode!=="user-certificate"&&<div className="toolbar"><input value={issueConfirmation} onChange={e=>setIssueConfirmation(e.target.value)} placeholder="Type ISSUE"/><button className="danger" onClick={issueCertificate} disabled={certMutationBusy||issueConfirmation!=="ISSUE"}>Issue & Activate Certificate</button></div>}
         {certMode==="user-certificate"&&<div className="card">
           <div className="muted">PEM material is sent only in this request, staged under a private Core-owned directory, imported by the canonical TLS engine, then deleted.</div>
-          <textarea className="draft-editor" value={certPem} onChange={e=>setCertPem(e.target.value)} placeholder="Certificate PEM"/>
-          <textarea className="draft-editor" value={keyPem} onChange={e=>setKeyPem(e.target.value)} placeholder="Private key PEM"/>
-          <textarea className="draft-editor" value={chainPem} onChange={e=>setChainPem(e.target.value)} placeholder="Optional chain PEM"/>
+          <textarea aria-label="Certificate PEM" className="draft-editor" value={certPem} onChange={e=>setCertPem(e.target.value)} placeholder="Certificate PEM"/>
+          <textarea aria-label="Private key PEM" className="draft-editor" value={keyPem} onChange={e=>setKeyPem(e.target.value)} placeholder="Private key PEM"/>
+          <textarea aria-label="Certificate chain PEM, optional" className="draft-editor" value={chainPem} onChange={e=>setChainPem(e.target.value)} placeholder="Optional chain PEM"/>
           <div className="toolbar"><input value={importConfirmation} onChange={e=>setImportConfirmation(e.target.value)} placeholder="Type IMPORT"/><button className="danger" onClick={importCertificate} disabled={certMutationBusy||importConfirmation!=="IMPORT"||!certPem||!keyPem}>Import & Activate Certificate</button></div>
         </div>}
         <div className="toolbar"><input value={renewConfirmation} onChange={e=>setRenewConfirmation(e.target.value)} placeholder="Type RENEW"/><button className="danger" onClick={renewCertificate} disabled={certMutationBusy||renewConfirmation!=="RENEW"}>Renew Certificate If Due</button></div>
@@ -1528,8 +1528,8 @@ function AccessOperations({operator,onNavigate,context}:{operator:any,onNavigate
       <div className="warning-box">This reversible override affects new authorization only. Existing sessions are not claimed to be terminated.</div>
       {cutoffMessage&&<div className="notice">{cutoffMessage}</div>}
       <div className="toolbar">
-        <select value={cutoffOperation} disabled={cutoffBusy} onChange={e=>{invalidateCutoff();setCutoffOperation(e.target.value)}}><option value="apply">Apply cutoff</option><option value="clear">Clear cutoff</option></select>
-        <select value={scopeKind} disabled={cutoffBusy} onChange={e=>{invalidateCutoff();setScopeKind(e.target.value);setScopeRef("")}}>{scopeOptions[plane].map(x=><option key={x} value={x}>{x}</option>)}</select>
+        <select aria-label="Emergency cutoff operation" value={cutoffOperation} disabled={cutoffBusy} onChange={e=>{invalidateCutoff();setCutoffOperation(e.target.value)}}><option value="apply">Apply cutoff</option><option value="clear">Clear cutoff</option></select>
+        <select aria-label="Emergency cutoff scope" value={scopeKind} disabled={cutoffBusy} onChange={e=>{invalidateCutoff();setScopeKind(e.target.value);setScopeRef("")}}>{scopeOptions[plane].map(x=><option key={x} value={x}>{x}</option>)}</select>
         {scopeKind!=="plane"&&<input aria-label="Emergency cutoff scope selector" value={scopeRef} disabled={cutoffBusy} onChange={e=>{invalidateCutoff();setScopeRef(e.target.value)}} placeholder={scopeKind+" selector"}/>}
         {cutoffOperation==="apply"&&<input aria-label="Emergency cutoff incident reason" value={reason} disabled={cutoffBusy} onChange={e=>{invalidateCutoff();setReason(e.target.value)}} placeholder="Incident reason (optional)"/>}
         <button className="danger" disabled={cutoffBusy} onClick={previewCutoff}>{cutoffBusy?"Checking Core…":"Preview cutoff"}</button>
@@ -1552,10 +1552,10 @@ function AuditEventList({items,onInspect,canInspect}:{
     <tbody>{items.map((item,index)=><tr key={item.event_id||index}>
       <td data-label="When"><span>{item.occurred_at||"UNKNOWN"}</span></td>
       <td data-label="What"><strong>{item.event_type||"UNKNOWN"}</strong><small>{item.category||"UNKNOWN"}</small></td>
-      <td data-label="Who">{item.actor||"UNKNOWN"}</td>
-      <td data-label="Resource">{item.resource||"UNKNOWN"}</td>
-      <td data-label="Result"><span className={String(item.result).toLowerCase()==="success"?"dr-state active":"dr-state"}><i/>{item.result||"UNKNOWN"}</span></td>
-      <td data-label="Action"><button type="button" className="secondary" disabled={!canInspect(item,index)} aria-label={"Inspect event "+String(item.event_id||index)} onClick={()=>onInspect(item,index)}>View details →</button></td>
+      <td data-label="Who">{item.actorName?<><span>{item.actorName}</span><small>{item.actor}</small></>:item.actor||"UNKNOWN"}</td>
+      <td data-label="Resource">{item.resourceName?<><span>{item.resourceName}</span><small>{item.resource}</small></>:item.resource||"UNKNOWN"}</td>
+      <td data-label="Result"><span className={["success","ok","allow"].includes(String(item.result).toLowerCase())?"dr-state active":"dr-state"}><i/>{item.result||"UNKNOWN"}</span></td>
+      <td data-label="Action"><button type="button" className="secondary" disabled={!canInspect(item,index)} aria-label={"View details of event "+String(item.event_id||index)} onClick={()=>onInspect(item,index)}>View details <span aria-hidden="true">→</span></button></td>
     </tr>)}</tbody>
   </table></div>;
 }
@@ -1693,7 +1693,8 @@ function AuditExplorer({operator,context,onNavigate}:{operator:any,context?:any,
     event_type:x.event_type,
     actor:x.actor_id,
     interface:x.interface,
-    resource:(x.resource_type||"")+":"+(x.resource_id||""),
+    resource:(x.resource_type||"")+":"+(x.resource_id||""),actorName:observedAuditName(x.actor_name),
+    resourceType:x.resource_type||"",resourceName:observedAuditName(x.resource_name),
     result:x.result,
     reason:x.reason_code||"",
   }));
@@ -1754,11 +1755,13 @@ function AuditExplorer({operator,context,onNavigate}:{operator:any,context?:any,
           onClick={()=>{if(auditRefreshAllowed)load(auditPage)}}>
           Refresh loaded Audit page →
         </button><button className="secondary" onClick={()=>{auditReadEpoch.current+=1;setData(null);setAuditState("idle");setAuditPage({cursor:"",history:[]});setAuditFilterKey(null);setError("");setStart("");setEnd("");setCategory("");setEventType("");setActor("");setResource("");setResult("");setCorrelation("")}}>Clear filters</button></div>
-      <p className="muted">Refresh loaded Audit page re-reads only the already applied Core query at this keyset page. If input filters change, select Search audit before refreshing. This does not prove that the retained Core history is complete.</p>
+      <details className="dr-list-notes"><summary>About this search</summary>
+        <p>Refresh loaded Audit page re-reads only the already applied Core query at this keyset page. If input filters change, select Search audit before refreshing. This does not prove that the retained Core history is complete.</p>
+        <p>These filters describe the already loaded Core page, not edited but unsubmitted search fields. Retention and other pages remain outside this evidence.</p>
+      </details>
       {auditFiltersEdited&&<p className="dr-uxb-catalog-page-notice" role="status">Filters changed since the loaded Audit page. Select Search audit to apply them; results below still belong to the previous search.</p>}
       {auditState==="ready"&&<section className="dr-uxb-context" aria-label="Loaded Core Audit query scope" role="status">
         <strong>Applied Core Audit filters · loaded page {auditPage.history.length+1}</strong>
-        <p className="muted">These filters describe the already loaded Core page, not edited but unsubmitted search fields. Retention and other pages remain outside this evidence.</p>
         {appliedFilters===null?<p className="warning-box">Applied Core filter scope UNKNOWN; event inspection unavailable.</p>:
           appliedFilters.length===0?<p className="muted">All categories in the permitted retained Core window · no additional query filters.</p>:
           <div className="dr-p0-facts">{appliedFilters.map(item=>
@@ -1893,7 +1896,7 @@ function AgentRolloutPreviewPanel(){
     {error&&<div className="error">{error}</div>}
     {preview&&<div className="dr-preview-panel">
       <p className="muted"><strong>Qualification: {preview.artifact_qualification}</strong> · Ready to apply: NO. Preview is advisory and must be revalidated before any future Apply.</p>
-      <div className="dr-table-scroll"><table className="dr-resource-table">
+      <div className="dr-table-scroll" tabIndex={0} role="group" aria-label="Table"><table className="dr-resource-table">
         <thead><tr><th>Host</th><th>Platform</th><th>Agent heartbeat</th><th>Observed version</th><th>Target version</th><th>Version comparison</th><th>Provenance</th><th>Update available</th></tr></thead>
         <tbody>{(preview.target_observations||[]).map((host:any)=><tr key={host.target_id}>
           <td>{host.target_id}</td><td>{host.platform}</td>
@@ -1903,7 +1906,7 @@ function AgentRolloutPreviewPanel(){
         </tr>)}</tbody>
       </table></div>
       <p className="muted"><strong>Planned Canary/Wave batches · read-only:</strong> Every prior batch must reach a terminal outcome before the next one starts. These groups are not approval to Apply an unqualified artifact.</p>
-      <div className="dr-table-scroll"><table className="dr-resource-table">
+      <div className="dr-table-scroll" tabIndex={0} role="group" aria-label="Table"><table className="dr-resource-table">
         <thead><tr><th>Phase</th><th>Batch</th><th>Exact Managed Host IDs</th></tr></thead>
         <tbody>{!preview.planned_batches&&<tr><td colSpan={3}>UNKNOWN · Core did not report planned batches</td></tr>}{(preview.planned_batches||[]).map((batch:any,index:number)=><tr key={batch.phase+"-"+batch.batch+"-"+index}><td>{batch.phase}</td><td>{batch.batch}</td><td>{(batch.targets||[]).join(", ")}</td></tr>)}</tbody>
       </table></div>
@@ -2133,8 +2136,8 @@ function JobOperations({operator}:{operator:any}){
       <h3>Bounded Management Jobs</h3>
       <div className="muted">Safe fleet operations only. Jobs are bounded to at most 100 trusted Managed Hosts and use the signed Agent claim/complete transport.</div>
       {operator.role!=="Read Only"&&<div className="toolbar">
-        <select value={jobType} onChange={e=>setJobType(e.target.value)}><option value="doctor">Doctor diagnostics</option><option value="refresh">Synchronize / refresh</option><option value="version-check">Version check</option><option value="support-bundle">Support bundle</option></select>
-        <select value={resourceType} onChange={e=>{setResourceType(e.target.value);setResource("")}}><option value="managed-host">Managed Host(s)</option><option value="managed-host-group">Managed Host Group</option></select>
+        <select aria-label="Job type" value={jobType} onChange={e=>setJobType(e.target.value)}><option value="doctor">Doctor diagnostics</option><option value="refresh">Synchronize / refresh</option><option value="version-check">Version check</option><option value="support-bundle">Support bundle</option></select>
+        <select aria-label="Job target type" value={resourceType} onChange={e=>{setResourceType(e.target.value);setResource("")}}><option value="managed-host">Managed Host(s)</option><option value="managed-host-group">Managed Host Group</option></select>
         <input value={resource} onChange={e=>setResource(e.target.value)} placeholder={resourceType==="managed-host"?"Host selector; blank = all trusted":"Managed Host Group name / ID"}/>
         <button className="primary" onClick={start} disabled={jobStartBusy||(resourceType==="managed-host-group"&&!resource.trim())}>{jobStartBusy?"Submitting Core Job…":"Start Job"}</button>
       </div>}
@@ -2270,12 +2273,13 @@ function ObjectsWorkspace({data,onNavigate,context,api}:{data:any,onNavigate?:(i
         <p>{incomplete?"A failed or malformed inventory read does not prove an object is missing.":
           truncated?"Other names may exist beyond this first page. Use Find another Core name for a fresh Core search.":
           "Create or adjust a reusable object below, or change the current filter."}</p>
-      </div>:<div className="dr-table-scroll"><table className="dr-resource-table"><thead><tr><th>Name</th><th>Kind</th><th>Type</th><th>Status</th><th>Description</th></tr></thead><tbody>{rows.map((item:any)=><tr key={item.resource_type+":"+item.id} tabIndex={0} onClick={()=>setSelected(item)} onKeyDown={e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();setSelected(item)}}}><td><strong>{item.name||item.id}</strong><small>{item.id}</small></td><td>{item.resource_type}</td><td>{item.type||"—"}</td><td>{item.status||item.credential_status||(item.enabled===undefined?"—":item.enabled?"Enabled":"Disabled")}</td><td>{item.description||"—"}</td></tr>)}</tbody></table></div>}
+      </div>:<div className="dr-table-scroll" tabIndex={0} role="group" aria-label="Table"><table className="dr-resource-table"><thead><tr><th>Name</th><th>Kind</th><th>Type</th><th>Status</th><th>Description</th></tr></thead><tbody>{rows.map((item:any)=><tr key={item.resource_type+":"+item.id} tabIndex={0} onClick={()=>setSelected(item)} onKeyDown={e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();setSelected(item)}}}><td><strong>{item.name||item.id}</strong><small>{item.id}</small></td><td>{item.resource_type}</td><td>{item.type||"—"}</td><td>{item.status||item.credential_status||(item.enabled===undefined?"—":item.enabled?"Enabled":"Disabled")}</td><td>{item.description||"—"}</td></tr>)}</tbody></table></div>}
     </section>
     {selected&&<div className="dr-drawer-backdrop" onMouseDown={e=>{if(e.currentTarget===e.target)setSelected(null)}}><aside ref={detailRef} className="dr-detail-drawer" role="dialog" aria-modal="true" aria-label="Object detail" tabIndex={-1}><header><div><p className="dr-eyebrow">{selected.resource_type}</p><h2>{selected.name||selected.id}</h2><p>{selected.id}</p></div><button className="dr-icon-button" onClick={()=>setSelected(null)} aria-label="Close detail">×</button></header><div className="dr-detail-fields">{Object.entries(selected).filter(([,value])=>typeof value!=="object"&&value!==null&&value!=="").map(([key,value])=><div key={key}><span>{key.replaceAll("_"," ")}</span><strong>{String(value)}</strong></div>)}</div><footer><button className="primary" onClick={()=>{setSelected(null);onNavigate?.("policies","access")}}>Use in policy</button></footer></aside></div>}
   </div>;
 }
 
+const POLICY_PLANE:Record<string,string>={remote:"Remote",internet:"Internet",ai:"AI"};
 function PolicyWorkspace({data,operator,onNavigate,api,context}:{data:any,operator:any,onNavigate?:(id:string,groupId?:string,context?:any)=>void,api:(path:string)=>Promise<any>,context?:any}){
   const focusPlane=["remote","internet","ai"].includes(context?.focusPolicy?.plane)
     ?String(context.focusPolicy.plane) as AccessPlane:null;
@@ -2399,8 +2403,9 @@ function PolicyWorkspace({data,operator,onNavigate,api,context}:{data:any,operat
     </section>}
     <section className="card dr-list-card"><div className="dr-list-toolbar"><div><strong>{rows.length}</strong><span>policy rules</span></div><label className="dr-filter-field"><WorkspaceIcon kind="search"/><input value={filter} maxLength={120} aria-label="Search visible policy fields"
         onChange={e=>setFilter(e.target.value)} placeholder="Filter policies (name, ID, AI refs)…"/>{filter&&<button onClick={()=>setFilter("")} aria-label="Clear filter">×</button>}</label></div>
+      <div className="dr-list-controls">
       <div className="dr-form-actions" role="group" aria-label="Policy inventory view">
-        <span className="muted">Read-only presentation of the currently loaded Core policies</span>
+        <span className="dr-list-control-name">View</span>
         <button type="button" className={policyView==="table"?"primary":"secondary"}
           aria-pressed={policyView==="table"} onClick={()=>setPolicyView("table")}>Table</button>
         <button type="button" className={policyView==="cards"?"primary":"secondary"}
@@ -2409,10 +2414,8 @@ function PolicyWorkspace({data,operator,onNavigate,api,context}:{data:any,operat
           onClick={()=>onNavigate?.("views","activity",{savedViewDraft:currentSaveDraft})}>
           Save this Policy filter →</button>}
       </div>
-      {currentSaveDraft&&<p className="muted">Saved filter includes only local text and plane.
-        It never stores policy approval, Core precedence, expiry, state, sort or unloaded rules.</p>}
       <div className="dr-form-actions" role="group" aria-label="Policy display ordering">
-        <label>Sort loaded policies
+        <label>Sort
           <select aria-label="Sort loaded Policies" value={policySort}
             onChange={e=>setPolicySort(isPolicySortMode(e.target.value)?e.target.value:"core")}>
             <option value="core">Core order (default)</option>
@@ -2420,9 +2423,6 @@ function PolicyWorkspace({data,operator,onNavigate,api,context}:{data:any,operat
             <option value="name_desc">Policy name Z–A</option>
           </select>
         </label>
-        <span className="muted">Policy ordering is display-only for loaded Core rows.
-          Core rule evaluation/precedence and Saved Views remain unchanged.
-          This is not a global sort across unloaded Core pages.</span>
       </div>
       {policyFilterChips.length>0&&<div className="dr-form-actions" role="group" aria-label="Active Policy display filters">
         {policyFilterChips.map(entry=><button
@@ -2433,11 +2433,9 @@ function PolicyWorkspace({data,operator,onNavigate,api,context}:{data:any,operat
         </button>)}
         <button type="button" className="secondary"
           onClick={clearPolicyDisplayFilters}>Clear Policy display filters</button>
-        <span className="muted">Search text is never displayed in these chips.
-          Clears only browser-local choices; Core policies and Saved Views are unchanged.</span>
       </div>}
       <div className="dr-form-actions" role="group" aria-label="Filter loaded policy state">
-        <span className="muted">State of loaded Core rules · UNKNOWN is not Disabled</span>
+        <span className="dr-list-control-name">State</span>
         {(["all","enabled","disabled","unknown"] as const).map(status=><button
           key={status} type="button" className={statusFilter===status?"primary":"secondary"}
           aria-pressed={statusFilter===status} onClick={()=>setStatusFilter(status)}>
@@ -2445,7 +2443,7 @@ function PolicyWorkspace({data,operator,onNavigate,api,context}:{data:any,operat
         </button>)}
       </div>
       <div className="dr-form-actions" role="group" aria-label="Filter loaded policy expiry">
-        <span className="muted">Configured policy expiry · loaded Core rules only</span>
+        <span className="dr-list-control-name">Expiry</span>
         {(["all","expired","due24h","later","never","unknown"] as const).map(choice=><button
           key={choice} type="button" className={expiryFilter===choice?"primary":"secondary"}
           aria-pressed={expiryFilter===choice} onClick={()=>setExpiryFilter(choice)}>
@@ -2454,20 +2452,26 @@ function PolicyWorkspace({data,operator,onNavigate,api,context}:{data:any,operat
            choice==="never"?"Never":"UNKNOWN"}
         </button>)}
       </div>
+      </div>
       {safePolicySearch.error&&<p className="warning-box" role="alert">
         Policy search not applied: {safePolicySearch.error} Only supported visible Core policy fields are searchable.
       </p>}
-      <div className="dr-form-actions" role="group" aria-label="Policy expiry snapshot">
-        <span className="muted" role="status">
+      <details className="dr-list-notes"><summary>About this list</summary>
+        <p>Read-only presentation of the currently loaded Core policies. UNKNOWN is not Disabled.
+          Policy ordering is display-only for loaded Core rows: Core rule evaluation, precedence and
+          Saved Views do not change, and unloaded pages are not sorted. A saved filter keeps only the
+          text and plane; it never stores policy approval, Core precedence, expiry, state, sort or
+          unloaded rules.</p>
+        <p role="status">
           Loaded policy expiry only · {expiryCounts.loadedCount} already-loaded policies after plane, text and state filters
           · Expired {expiryCounts.expired} · Due within 24h {expiryCounts.due24h}
           · Later {expiryCounts.later} · Never {expiryCounts.never} · UNKNOWN {expiryCounts.unknown}
           · as-of this browser {new Date(expiryObservedAt).toISOString()}
           · not proof of live access, approval or policy enforcement
-        </span>
-        <button type="button" className="secondary"
+        </p>
+        <button type="button" className="dr-text-action"
           onClick={()=>setExpiryObservedAt(Date.now())}>Re-evaluate local time</button>
-      </div>
+      </details>
       {(partial||selectedMayBeLimited)&&<p className="dr-uxb-catalog-page-notice" role="status">Core policy list may be incomplete · {limitedPlanes.length?limitedPlanes.map((kind:string)=>kind.toUpperCase()).join(", ")+" reached the per-plane 100-rule API limit.": "Additional rules exist beyond the loaded page."} Filters inspect only loaded rules. Use Search to find a specific policy.</p>}
       {pageError&&<p className="warning-box" role="alert">Core policy page unavailable: {pageError}. Existing rows remain visible; retry Load more.</p>}
       {Object.entries(nextByPlane).filter(([kind,cursor])=>!!cursor&&(plane==="all"||plane===kind)).map(([kind])=>
@@ -2497,14 +2501,13 @@ function PolicyWorkspace({data,operator,onNavigate,api,context}:{data:any,operat
             <p className="warning-box" role="status">UNKNOWN · Core policy card facts could not be verified. Switch to Table to inspect loaded data without guessing.</p>
           </div>;
         })}
-      </div>:<div className="dr-table-scroll"><table className="dr-resource-table"><thead><tr><th>Policy</th><th>Plane</th><th>Action</th><th>State</th><th>Expires</th><th>Description</th><th>AI mapping</th><th>Investigation</th></tr></thead><tbody>{rows.map((item:any)=><tr key={(item.plane||"policy")+":"+item.id} tabIndex={0} onClick={()=>setSelected(item)} onKeyDown={e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();setSelected(item)}}}><td><strong>{observedPolicyTableDisplayCells(item).name}</strong><small>{observedPolicyTableDisplayCells(item).id}</small></td><td>{item.plane||"—"}</td><td>{observedPolicyTableDisplayCells(item).action}</td><td><span className={policyStateLabel(item.enabled)==="Enabled"?"dr-state active":"dr-state"}><i/>{policyStateLabel(item.enabled)}</span></td><td><span className={observedPolicyExpiryState(item,expiryObservedAt)==="expired"?"badge warning":"badge"}>{observedPolicyExpiryState(item,expiryObservedAt)==="due24h"?"Due within 24h":observedPolicyExpiryState(item,expiryObservedAt)==="unknown"?"UNKNOWN":observedPolicyExpiryState(item,expiryObservedAt)==="never"?"Never":observedPolicyExpiryState(item,expiryObservedAt)==="later"?"Later":"Expired"}</span><small>{policyExpiryLabel(item)}</small></td><td>{observedPolicyTableDisplayCells(item).description}</td>
-          <td><AiPolicyMappingCell row={item} asOf={expiryObservedAt}/></td>
+      </div>:<div className="dr-table-scroll" tabIndex={0} role="group" aria-label="Table"><table className="dr-resource-table"><thead><tr><th>Rule</th><th>Who can reach what</th><th>Access</th><th>State</th><th>Expires</th><th>Activity</th></tr></thead><tbody>{rows.map((item:any)=><tr key={(item.plane||"policy")+":"+item.id} tabIndex={0} onClick={()=>setSelected(item)} onKeyDown={e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();setSelected(item)}}}><td><strong>{observedPolicyTableDisplayCells(item).name}</strong><small>{observedPolicyTableDisplayCells(item).id}</small></td><td><PolicyFlowCell row={item}/></td><td>{POLICY_PLANE[item.plane]||"UNKNOWN"}</td><td><span className={policyStateLabel(item.enabled)==="Enabled"?"dr-state active":"dr-state"}><i/>{policyStateLabel(item.enabled)}</span></td><td><span className={observedPolicyExpiryState(item,expiryObservedAt)==="expired"?"badge warning":"badge"}>{observedPolicyExpiryState(item,expiryObservedAt)==="due24h"?"Due within 24h":observedPolicyExpiryState(item,expiryObservedAt)==="unknown"?"UNKNOWN":observedPolicyExpiryState(item,expiryObservedAt)==="never"?"Never":observedPolicyExpiryState(item,expiryObservedAt)==="later"?"Later":"Expired"}</span><small>{policyExpiryLabel(item)}</small></td>
           <td><button type="button" className="secondary dr-policy-audit-shortcut"
             disabled={!policyAuditInvestigationTarget(item)}
-            aria-label={"Review related Audit for "+(policyAuditInvestigationTarget(item)?.originId||"unverified policy")}
+            aria-label={"Related activity for "+(policyAuditInvestigationTarget(item)?.originId||"unverified policy")}
             onKeyDown={event=>event.stopPropagation()}
             onClick={event=>{event.stopPropagation();reviewPolicyAudit(item)}}>
-            Review related Audit →
+            Related activity →
           </button></td></tr>)}</tbody></table></div>}
     </section>
     <TemporaryAccessRequestsPanel api={api} operator={operator}/>
@@ -2625,7 +2628,7 @@ function ResourceWorkspace({kind,data,operator,onNavigate,api,initialFilter="",i
   const serviceFacets=isHost?null:filterLoadedServiceFacets(serviceSearch?.items||[],serviceTypeFilter,serviceConfigFilter);
   const serviceQuickFiltersActive=serviceTypeFilter!=="all"||serviceConfigFilter!=="all";
   const rows=isHost?sortLoadedHosts(hostConnection?.items||[],hostSort):(serviceFacets?.items||[]);
-  const heading=isHost?"Managed Hosts":"Remote Services";
+  const heading=isHost?"Managed Hosts":"Remote Services",listName=isHost?"managed hosts":"published services";
   const description=isHost?"Agent inventory, trust, connectivity, platform and version in one resource workspace.":"Published services, owning hosts, ports and release state with contextual access actions.";
   const savedDraft=(!hostSearch?.error&&!serviceSearch?.error)
     ?saveDraftForResource(kind,filter,isHost?admissionFilter:"all"):null;
@@ -2645,7 +2648,7 @@ function ResourceWorkspace({kind,data,operator,onNavigate,api,initialFilter="",i
   return <div className="dr-resource-workspace">
     <section className="dr-page-intro"><div><p className="dr-eyebrow">Connections</p><h2>{heading}</h2><p className="muted">{description}</p></div><div className="dr-page-actions">{isHost&&operator.role==="Admin"&&<button className="primary" onClick={()=>onNavigate?.("enrollments","connections")}>Connect Agent</button>}{!isHost&&operator.role!=="Read Only"&&<button className="primary" onClick={()=>onNavigate?.("setup","connections",{plane:"remote"})}>Publish service</button>}<button className="secondary" onClick={()=>onNavigate?.("access","access")}>Access workspace</button></div></section>
     <section className="card dr-list-card">
-      <div className="dr-list-toolbar"><div><strong>{rows.length}</strong><span>{heading.toLowerCase()}</span></div>
+      <div className="dr-list-toolbar"><div><strong>{rows.length}</strong><span>{listName}</span></div>
         {isHost&&<select aria-label="Filter Managed Host admission" value={admissionFilter} onChange={e=>setAdmissionFilter(isSavedAdmission(e.target.value)?e.target.value:"all")}>
           <option value="all">All admission states</option>
           <option value="PENDING_APPROVAL">Pending approval</option>
@@ -2655,12 +2658,32 @@ function ResourceWorkspace({kind,data,operator,onNavigate,api,initialFilter="",i
         <label className="dr-filter-field"><WorkspaceIcon kind="search"/><input value={filter} maxLength={120} aria-label={isHost?"Filter Managed Hosts":"Filter Remote Services"}
           onChange={e=>setFilter(e.target.value)}
           placeholder={isHost?"Filter hosts (name:, host:, os:, admission:)…":"Filter services (name:, host:, port:, state:)…"}/>{filter&&<button onClick={()=>setFilter("")} aria-label="Clear filter">×</button>}</label></div>
+      <div className="dr-list-controls">
       <div className="dr-form-actions" role="group" aria-label="Inventory view">
-        <span className="muted">Presentation of currently loaded Core rows only · no new Core request</span>
+        <span className="dr-list-control-name">View</span>
         <button type="button" className={inventoryView==="table"?"primary":"secondary"}
           aria-pressed={inventoryView==="table"} onClick={()=>setInventoryView("table")}>Table</button>
         <button type="button" className={inventoryView==="cards"?"primary":"secondary"}
           aria-pressed={inventoryView==="cards"} onClick={()=>setInventoryView("cards")}>Cards</button>
+      </div>
+      {!isHost&&<>
+        <div className="dr-form-actions" role="group" aria-label="Filter loaded Service types">
+          <span className="dr-list-control-name">Type</span>
+          {(["all","ssh","http","https","tcp","unknown"] as const).map(kind=><button
+            key={kind} type="button" className={serviceTypeFilter===kind?"primary":"secondary"}
+            aria-pressed={serviceTypeFilter===kind} onClick={()=>setServiceTypeFilter(kind)}>
+            {kind==="all"?"All types":kind.toUpperCase()}
+          </button>)}
+        </div>
+        <div className="dr-form-actions" role="group" aria-label="Filter loaded Service configuration states">
+          <span className="dr-list-control-name">Configuration</span>
+          {(["all","enabled","disabled","released","unknown"] as const).map(state=><button
+            key={state} type="button" className={serviceConfigFilter===state?"primary":"secondary"}
+            aria-pressed={serviceConfigFilter===state} onClick={()=>setServiceConfigFilter(state)}>
+            {state==="all"?"All configurations":state==="unknown"?"UNKNOWN":state[0].toUpperCase()+state.slice(1)}
+          </button>)}
+        </div>
+      </>}
       </div>
       {isHost&&<div className="dr-form-actions" role="group" aria-label="Host display order">
         <label className="dr-field"><span>Sort loaded Hosts</span>
@@ -2703,29 +2726,17 @@ function ResourceWorkspace({kind,data,operator,onNavigate,api,initialFilter="",i
         If the selected result is not on this page, use the existing Load more controls to inspect additional authorized Core pages.
         The search hit alone is not permission to fetch a resource by ID or proof of its current availability.
       </p>}
-      {!isHost&&<p className="muted" role="note">Service search only checks loaded authorized Core pages.
-        Use name:, host:, port:, state: or type: to filter observed Service fields; a plain word checks
-        safe visible Service fields. Use Load more Remote Services to inspect additional Core pages.
-        No credentials or remote Host discovery are searched.</p>}
       {!isHost&&<>
-        <div className="dr-form-actions" role="group" aria-label="Filter loaded Service types">
-          <span className="muted">Service types · current Core-loaded rows only</span>
-          {(["all","ssh","http","https","tcp","unknown"] as const).map(kind=><button
-            key={kind} type="button" className={serviceTypeFilter===kind?"primary":"secondary"}
-            aria-pressed={serviceTypeFilter===kind} onClick={()=>setServiceTypeFilter(kind)}>
-            {kind==="all"?"All types":kind.toUpperCase()}
-          </button>)}
-        </div>
-        <div className="dr-form-actions" role="group" aria-label="Filter loaded Service configuration states">
-          <span className="muted">Core Service configuration · not transport reachability</span>
-          {(["all","enabled","disabled","released","unknown"] as const).map(state=><button
-            key={state} type="button" className={serviceConfigFilter===state?"primary":"secondary"}
-            aria-pressed={serviceConfigFilter===state} onClick={()=>setServiceConfigFilter(state)}>
-            {state==="all"?"All configurations":state==="unknown"?"UNKNOWN":state[0].toUpperCase()+state.slice(1)}
-          </button>)}
-        </div>
-        <p className="muted">Loaded Core Service facts do not prove live reachability, Agent success
-          or policy permission. UNKNOWN covers absent or unrecognized type/state values.</p>
+        <details className="dr-list-notes"><summary>About this list</summary>
+          <p role="note">Service search only checks loaded authorized Core pages.
+            Use name:, host:, port:, state: or type: to filter observed Service fields; a plain word checks
+            safe visible Service fields. Use Load more Remote Services to inspect additional Core pages.
+            No credentials or remote Host discovery are searched.</p>
+          <p>Loaded Core Service facts do not prove live reachability, Agent success
+            or policy permission. UNKNOWN covers absent or unrecognized type/state values.
+            Enabled means configuration is selected, not that an Agent job completed
+            or the service is reachable. Check Core access evidence and actual Agent/client activity separately.</p>
+        </details>
         {serviceQuickFiltersActive&&((serviceFacets?.unknownTypeCount||0)>0||(serviceFacets?.unknownStateCount||0)>0)&&
           <p className="dr-uxb-catalog-page-notice" role="status">
             UNKNOWN Core Service facts · type {serviceFacets?.unknownTypeCount||0},
@@ -2740,13 +2751,11 @@ function ResourceWorkspace({kind,data,operator,onNavigate,api,initialFilter="",i
         <span className="muted">Saves the visible text filter and optional Host admission selection as a private display preference after you name it. {isHost?"Connection quick filter is not saved. Host sort is not saved.":"Service quick facets are not saved."} Unloaded Core inventory pages are not included.</span></div>}
       {partial&&<p className="dr-uxb-catalog-page-notice" role="status">Partial Core inventory · more {isHost?"Managed Hosts":"Remote Services"} exist beyond the loaded pages. Filters check loaded rows only. Load more to inspect additional Core records.</p>}
       {moreError&&<p className="warning-box" role="alert">UNKNOWN · Next Core inventory page unavailable: {moreError} Existing observed resources remain visible.</p>}
-      <div className="toolbar" role="status">
-        <span>{loaded.length} Core records observed in {pagesLoaded} page{pagesLoaded===1?"":"s"} · not a total inventory count</span>
+      <div className="toolbar dr-list-more" role="status">
+        {(partial||pagesLoaded>1)&&<span>{loaded.length} Core records observed in {pagesLoaded} page{pagesLoaded===1?"":"s"} · not a total inventory count</span>}
         {partial&&<button type="button" className="secondary" disabled={moreBusy}
           onClick={loadMore}>{moreBusy?"Loading next Core page…":isHost?"Load more Managed Hosts →":"Load more Remote Services →"}</button>}
       </div>
-      {!isHost&&<p className="muted">Enabled means configuration is selected, not that an Agent job completed
-        or the service is reachable. Check Core access evidence and actual Agent/client activity separately.</p>}
       {isHost&&<p className="muted">Agent heartbeat and Core Last activity are separate observations.
         Last heartbeat is an observed Agent timestamp, not a verified active tunnel or policy decision;
         Last activity is Core last_seen, not Agent heartbeat. Missing or malformed telemetry stays UNKNOWN.
@@ -2769,7 +2778,7 @@ function ResourceWorkspace({kind,data,operator,onNavigate,api,initialFilter="",i
           </div>:null;
         })}
       </div>:
-      <div className="dr-table-scroll"><table className="dr-resource-table"><thead><tr>{isHost?<><th>Host</th><th>Admission</th><th>Connection</th><th>Trust</th><th>Platform</th><th>Version</th><th>Agent heartbeat</th><th>Last activity</th></>:<><th>Service</th><th>Managed host</th><th>Type</th><th>Public port</th><th>Target</th><th>State</th></>}</tr></thead><tbody>{rows.map((item:any)=><tr key={item.id} tabIndex={0} onClick={()=>setSelected(item)} onKeyDown={e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();setSelected(item)}}}>{isHost?<><td><strong>{hostVisibleIdentity(item).primary}</strong><small>{hostVisibleIdentity(item).secondary}</small>
+      <div className="dr-table-scroll" tabIndex={0} role="group" aria-label="Table"><table className="dr-resource-table"><thead><tr>{isHost?<><th>Host</th><th>Admission</th><th>Connection</th><th>Trust</th><th>Platform</th><th>Version</th><th>Agent heartbeat</th><th>Last activity</th></>:<><th>Service</th><th>Managed host</th><th>Type</th><th>Public port</th><th>Target</th><th>State</th></>}</tr></thead><tbody>{rows.map((item:any)=><tr key={item.id} tabIndex={0} onClick={()=>setSelected(item)} onKeyDown={e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();setSelected(item)}}}>{isHost?<><td><strong>{hostVisibleIdentity(item).primary}</strong><small>{hostVisibleIdentity(item).secondary}</small>
   <button type="button" className="dr-text-action"
     aria-label={"Inspect Managed Host "+hostVisibleIdentity(item).primary}
     onClick={event=>{event.stopPropagation();setSelected(item)}}>Inspect Managed Host →</button></td><td><span className={item.admission_state==="APPROVED"?"dr-state active":"dr-state"}><i/>{item.admission_state==="APPROVED"?"Approved":item.admission_state==="PENDING_APPROVAL"?"Pending approval":item.admission_state==="QUARANTINED"?"Quarantined":"Unknown"}</span></td><td><span className={hostConnectionState(item)==="Connected"?"dr-state active":"dr-state"}><i/>{hostConnectionState(item)}</span></td><td>{hostInventoryFacts(item).trust}</td><td>{hostInventoryFacts(item).platform}</td><td>{hostInventoryFacts(item).version}</td><td title="Core-observed Agent heartbeat; not proof of live access">{hostInventoryFacts(item).lastHeartbeat}</td><td title="Last Core activity; Agent heartbeat is separate">{hostInventoryFacts(item).lastActivity}</td></>:<><td><span className="dr-service-name-line"><span className="dr-service-type-icon"><ServiceTypeGlyph type={item.service_type}/></span><span><strong>{serviceVisibleIdentity(item).primary}</strong><small>{serviceVisibleIdentity(item).secondary}</small></span></span>
@@ -2839,9 +2848,9 @@ function UsersPanel({operator}:{operator:any}){
   </section>;
   return <>{error&&<div className="error" role="alert">{error}</div>}<div className="card">
     <h3>Web Users</h3>
-    <form className="toolbar" onSubmit={createUser}><input value={newUsername} onChange={e=>setNewUsername(e.target.value)} placeholder="Username" autoComplete="off"/><input type="password" value={newPassword} onChange={e=>setNewPassword(e.target.value)} placeholder="Initial password" autoComplete="new-password"/><select value={newRole} onChange={e=>setNewRole(e.target.value)}><option>Read Only</option><option>Operator</option><option>Admin</option></select><button className="primary" type="submit" disabled={!!busy||!newUsername||!newPassword}>{busy==="create"?"Creating…":"Create user"}</button></form>
+    <form className="toolbar" onSubmit={createUser}><input value={newUsername} onChange={e=>setNewUsername(e.target.value)} placeholder="Username" autoComplete="off"/><input type="password" value={newPassword} onChange={e=>setNewPassword(e.target.value)} placeholder="Initial password" autoComplete="new-password"/><select aria-label="Role" value={newRole} onChange={e=>setNewRole(e.target.value)}><option>Read Only</option><option>Operator</option><option>Admin</option></select><button className="primary" type="submit" disabled={!!busy||!newUsername||!newPassword}>{busy==="create"?"Creating…":"Create user"}</button></form>
     <div className="muted">MFA is disabled by default. Enable it per user. Enabling MFA revokes that user's active sessions; on the next password sign-in the user completes TOTP setup and receives recovery codes directly. Missing or inconsistent Core MFA flags remain UNKNOWN and cannot trigger an unverified state toggle.</div>
-    <table><thead><tr><th>User</th><th>Role</th><th>Status</th><th>MFA</th><th>Last login</th><th>Action</th></tr></thead><tbody>
+    <div className="dr-table-scroll" tabIndex={0} role="group" aria-label="Web users"><table><thead><tr><th>User</th><th>Role</th><th>Status</th><th>MFA</th><th>Last login</th><th>Action</th></tr></thead><tbody>
       {(data.items||[]).map((x:any)=>{
         const mfaChange=operatorMfaAction(x);
         return <tr key={x.id}><td>{operatorUserLabel(x)}{x.recovery_admin===true?" · recovery admin":""}</td>
@@ -2853,7 +2862,7 @@ function UsersPanel({operator}:{operator:any}){
             onClick={()=>{if(mfaChange.required!==null)void setMfa(x.id,mfaChange.required)}}>
             {mfaChange.label}</button></td></tr>;
       })}
-    </tbody></table>
+    </tbody></table></div>
   </div></>;
 }
 
@@ -2952,11 +2961,11 @@ function IntegrationsPanel(){
     </p>}
     <section className="card"><h3>Service Accounts</h3><p className="muted">The public Automation API uses Bearer tokens, per-account rate limits and explicit read-only Core operations in this phase.
       Missing or invalid permission, status and expiry evidence stays UNKNOWN; no account action appears from an unverified status.</p>
-      <form onSubmit={createAccount}><div className="toolbar"><input value={accountName} onChange={e=>setAccountName(e.target.value)} placeholder="Account name" required/><input type="datetime-local" value={accountExpiry} onChange={e=>setAccountExpiry(e.target.value)} title="Optional token expiry"/></div>
+      <form onSubmit={createAccount}><div className="toolbar"><input value={accountName} onChange={e=>setAccountName(e.target.value)} placeholder="Account name" required/><input type="datetime-local" value={accountExpiry} onChange={e=>setAccountExpiry(e.target.value)} aria-label="Token expiry, optional" title="Optional token expiry"/></div>
         <div className="toolbar">{allowedPermissions.map(p=><label key={p}><input type="checkbox" checked={permissions.includes(p)} onChange={e=>setPermissions(a=>e.target.checked?[...a,p]:a.filter(x=>x!==p))}/>{p}</label>)}</div>
         <button className="primary" disabled={busy||!!once||!accountName||!permissions.length} type="submit">Create Service Account</button>
       </form>
-      <table><thead><tr><th>Account</th><th>Permissions</th><th>Expires</th><th>Status</th><th>Actions</th></tr></thead><tbody>{accounts.map(a=>{
+      <div className="dr-table-scroll" tabIndex={0} role="group" aria-label="Service accounts"><table><thead><tr><th>Account</th><th>Permissions</th><th>Expires</th><th>Status</th><th>Actions</th></tr></thead><tbody>{accounts.map(a=>{
         const accountState=serviceAccountOperationalStatus(a);
         return <tr key={a.id}><td>{a.name}</td><td>{serviceAccountPermissions(a)}</td><td>{serviceAccountExpiry(a)}</td>
           <td>{accountState}</td><td>
@@ -2969,14 +2978,14 @@ function IntegrationsPanel(){
             {(accountState==="Active"||accountState==="Expired")&&
               <button type="button" className="danger" disabled={busy||!!once} onClick={()=>{if(window.confirm("Revoke this Service Account now?"))void mutate("/api/v1/service-accounts/revoke",{account_id:a.id})}}>Revoke</button>}
           </td></tr>;
-      })}</tbody></table>
+      })}</tbody></table></div>
     </section>
     <section className="card"><h3>Signed Event Webhooks</h3><p className="muted">HTTPS only, certificate-verified and DNS-pinned. Failed deliveries use bounded retries; event delivery never controls access enforcement.</p>
       <p className="muted" role="note">Core HTTP-acknowledged does not prove the receiver processed the event. Core outbox observations can be incomplete or expire under retention; missing history is UNKNOWN, not proof of successful delivery.</p>
-      <form className="toolbar" onSubmit={createWebhook}><input value={hookName} onChange={e=>setHookName(e.target.value)} placeholder="Endpoint name" required/><input value={hookUrl} onChange={e=>setHookUrl(e.target.value)} placeholder="https://hooks.example.com/events" required type="url"/><select value={hookEvent} onChange={e=>setHookEvent(e.target.value)}><option value="attention">Attention</option><option value="security.lifecycle">Security lifecycle</option><option value="policy.change">Policy change</option><option value="managed_host.lifecycle">Managed Host lifecycle</option></select><button className="primary" disabled={busy||!!once||!hookName||!hookUrl} type="submit">Add webhook</button></form>
-      <table><thead><tr><th>Endpoint</th><th>URL</th><th>Events</th><th>Status</th><th>Delivery</th><th>Transport evidence</th><th>Actions</th></tr></thead><tbody>{hooks.map(h=><tr key={h.id}><td>{h.name}</td><td>{h.url}</td><td>{(h.event_classes||[]).join(", ")}</td><td>{webhookStatus(h)}</td><td>{webhookDeliverySummary(h)}</td>
+      <form className="toolbar" onSubmit={createWebhook}><input value={hookName} onChange={e=>setHookName(e.target.value)} placeholder="Endpoint name" required/><input value={hookUrl} onChange={e=>setHookUrl(e.target.value)} placeholder="https://hooks.example.com/events" required type="url"/><select aria-label="Event" value={hookEvent} onChange={e=>setHookEvent(e.target.value)}><option value="attention">Attention</option><option value="security.lifecycle">Security lifecycle</option><option value="policy.change">Policy change</option><option value="managed_host.lifecycle">Managed Host lifecycle</option></select><button className="primary" disabled={busy||!!once||!hookName||!hookUrl} type="submit">Add webhook</button></form>
+      <div className="dr-table-scroll" tabIndex={0} role="group" aria-label="Webhook endpoints"><table><thead><tr><th>Endpoint</th><th>URL</th><th>Events</th><th>Status</th><th>Delivery</th><th>Transport evidence</th><th>Actions</th></tr></thead><tbody>{hooks.map(h=><tr key={h.id}><td>{h.name}</td><td>{h.url}</td><td>{(h.event_classes||[]).join(", ")}</td><td>{webhookStatus(h)}</td><td>{webhookDeliverySummary(h)}</td>
     <td><div>{observedWebhookDeliveryPulse(h).state}</div>{webhookDeliveryTimes(h).map(line=><div className="muted" key={line}>{line}</div>)}</td>
-    <td>{webhookStatus(h)==="Enabled"&&<><button type="button" className="secondary" disabled={busy||!!once} onClick={()=>void testWebhook(h.id)}>Send test</button><button type="button" className="secondary" disabled={busy||!!once} onClick={()=>void mutate("/api/v1/webhooks/rotate",{webhook_id:h.id})}>Rotate</button><button type="button" className="danger" disabled={busy||!!once} onClick={()=>{if(window.confirm("Disable this webhook and fail queued deliveries?"))void mutate("/api/v1/webhooks/disable",{webhook_id:h.id})}}>Disable</button></>}{webhookStatus(h)==="Disabled"&&<button type="button" className="secondary" disabled={busy||!!once} onClick={()=>void mutate("/api/v1/webhooks/enable",{webhook_id:h.id})}>Enable</button>}</td></tr>)}</tbody></table>
+    <td>{webhookStatus(h)==="Enabled"&&<><button type="button" className="secondary" disabled={busy||!!once} onClick={()=>void testWebhook(h.id)}>Send test</button><button type="button" className="secondary" disabled={busy||!!once} onClick={()=>void mutate("/api/v1/webhooks/rotate",{webhook_id:h.id})}>Rotate</button><button type="button" className="danger" disabled={busy||!!once} onClick={()=>{if(window.confirm("Disable this webhook and fail queued deliveries?"))void mutate("/api/v1/webhooks/disable",{webhook_id:h.id})}}>Disable</button></>}{webhookStatus(h)==="Disabled"&&<button type="button" className="secondary" disabled={busy||!!once} onClick={()=>void mutate("/api/v1/webhooks/enable",{webhook_id:h.id})}>Enable</button>}</td></tr>)}</tbody></table></div>
     </section>
     </>}
   </div>;
@@ -3054,7 +3063,6 @@ function CommandCenter({data,operator,onNavigate}:{data:any,operator:any,onNavig
     <div className="dr-overview-columns">
       <section className="card dr-attention-card"><div className="dr-section-head"><div><p className="dr-eyebrow">Posture</p><h3>Needs Attention</h3></div><button className="dr-text-action" onClick={()=>onNavigate?.("doctor","observability")}>Troubleshoot →</button></div>{!attention?<div className="dr-compact-empty">UNKNOWN · Core attention evidence unavailable. Check System Health.</div>:attention.length?<div className="dr-attention-list">{attention.slice(0,8).map((x:any)=><button key={x.kind} type="button"
         className="dr-attention-row dr-attention-link"
-        aria-label={x.action+" · "+x.label}
         onClick={()=>onNavigate?.(x.route,x.group)}>
         <span className={"dr-severity-dot "+x.severity}/>
         <span><strong>{x.label}</strong><small>{x.count} affected · {x.action} →</small></span>
@@ -3066,7 +3074,7 @@ function CommandCenter({data,operator,onNavigate}:{data:any,operator:any,onNavig
     Core observed no Attention items at {attentionState?.observedAt||"UNKNOWN"}.
     This is derived evidence, not a live health or access guarantee.
   </p></div></div>}</section>
-      <section className="card dr-access-card"><div className="dr-section-head"><div><p className="dr-eyebrow">Access</p><h3>Policy Coverage</h3></div><button className="dr-text-action" onClick={()=>onNavigate?.("access","access")}>Open workspace →</button></div><div className="dr-access-posture">{policyRows.map(row=><button key={row.key} type="button" aria-label={"Inspect "+row.label+" policies"} onClick={()=>onNavigate?.("policies","access",{plane:row.key})}><span className="dr-access-icon"><WorkspaceIcon kind="access"/></span><span><strong>{row.label}</strong><small>{row.value.subset} enabled of {row.value.total}</small></span><b>{row.value.subset}</b></button>)}</div></section>
+      <section className="card dr-access-card"><div className="dr-section-head"><div><p className="dr-eyebrow">Access</p><h3>Policy Coverage</h3></div><button className="dr-text-action" onClick={()=>onNavigate?.("access","access")}>Open workspace →</button></div><div className="dr-access-posture">{policyRows.map(row=><button key={row.key} type="button" onClick={()=>onNavigate?.("policies","access",{plane:row.key})}><span className="dr-access-icon"><WorkspaceIcon kind="access"/></span><span><strong>{row.label}</strong><small>{row.value.subset} enabled of {row.value.total}</small></span><b>{row.value.subset}</b></button>)}</div></section>
     </div>
     <section className="card dr-home-useful-services"><div className="dr-section-head"><div><p className="dr-eyebrow">Use a connection</p><h3>Available published services</h3><p className="muted">Enabled configuration only; access policy and transport success remain unverified until checked.</p></div><button className="dr-text-action" onClick={()=>onNavigate?.("services","connections")}>All services →</button></div>
       {usefulServices.status!=="ready"?<div className="dr-compact-empty" role="status">{usefulServices.status==="loading"?"Loading published services…":"UNKNOWN · Published Service inventory unavailable."}</div>:
@@ -3158,7 +3166,7 @@ function AccessHygienePanel({data,onRefresh,onNavigate,operator}:{data:any,onRef
       </div>
       <p className="muted">Incomplete or unverified audit coverage is UNKNOWN_EVIDENCE, not proof of unused access. Recommendations are always advisory.</p>
       {!items.length?<div className="dr-empty-state"><strong>{partial?"No match in loaded findings":"No matching findings"}</strong><p>{partial?"More Core findings may exist outside the loaded first page. The current filters cover observed items only.":"There is no evidence-qualified action matching the current filters."}</p></div>:
-      <div className="dr-table-scroll"><table className="dr-resource-table"><thead><tr><th>Resource</th><th>Review</th><th>Evidence</th><th>Observed age</th><th>Window</th><th>Recommendation</th><th>Inspect</th></tr></thead>
+      <div className="dr-table-scroll" tabIndex={0} role="group" aria-label="Table"><table className="dr-resource-table"><thead><tr><th>Resource</th><th>Review</th><th>Evidence</th><th>Observed age</th><th>Window</th><th>Recommendation</th><th>Inspect</th></tr></thead>
       <tbody>{items.map((x:any,i:number)=><tr key={x.kind+":"+x.resource_id+":"+i}><td><strong>{x.label||x.resource_id}</strong><small>{x.resource_type||""} · {x.kind||""}</small></td>
         <td><span className={x.finding_status==="UNKNOWN_EVIDENCE"?"dr-state":"dr-state active"}><i/>{x.finding_status||"UNKNOWN_EVIDENCE"}</span></td>
         <td>{x.evidence_quality||"UNKNOWN_EVIDENCE"}</td><td title={x.age_reference||"No verified age timestamp"}>{typeof x.age_days==="number"?x.age_days+" days":"Unknown"}</td><td>{x.observation_window_days===0?"Current":(x.observation_window_days??"—")+" days"}</td>
@@ -3458,19 +3466,41 @@ function GlobalSearch({open,onClose,onNavigate,operator,returnFocusRef}:{
   </div>;
 }
 
+const NARROW="(max-width:850px)";
+function useNarrowScreen(){
+  const [narrow,setNarrow]=useState(()=>typeof window!=="undefined"&&!!window.matchMedia?.(NARROW).matches);
+  useEffect(()=>{
+    const query=window.matchMedia?.(NARROW);
+    if(!query)return;
+    const update=()=>setNarrow(query.matches);
+    update();query.addEventListener("change",update);
+    return()=>query.removeEventListener("change",update);
+  },[]);
+  return narrow;
+}
 function readBrowserStartingPage(operator:any){
   try{return readPreferredStartPage(operator,window.localStorage)}
   catch{return "overview"}
 }
+// Pages whose first section starts at h3.
+const HEADINGLESS=new Set(["users","jobs","drafts","audit"]);
 function Shell({operator,onLogout}:{operator:any,onLogout:()=>void}){
-  const [active,setActive]=useState(()=>readBrowserStartingPage(operator));
+  const openingPage=()=>routeFromHash(window.location.hash,operator.role)||readBrowserStartingPage(operator);
+  const [active,setActive]=useState(openingPage);
   const [preferredStartPage,setPreferredStartPage]=useState(()=>readBrowserStartingPage(operator));
   const [startingPageNotice,setStartingPageNotice]=useState("");
-  const [collapsed,setCollapsed]=useState(()=>{try{return localStorage.getItem("drlink_web_sidebar_collapsed")==="1"}catch{return false}});
+  const [collapsedChoice,setCollapsed]=useState(()=>{try{return localStorage.getItem("drlink_web_sidebar_collapsed")==="1"}catch{return false}});
   const [dark,setDark]=useState(()=>{try{return localStorage.getItem("drlink_web_theme")==="dark"}catch{return false}});
   const [refreshNonce,setRefreshNonce]=useState(0);
   const [coreHealthy,setCoreHealthy]=useState<"loading"|"healthy"|"attention"|"unknown">("loading");
   const [searchOpen,setSearchOpen]=useState(false);
+  const narrow=useNarrowScreen();
+  // The icon-only rail is a desktop choice; a phone shows the full menu.
+  const collapsed=collapsedChoice&&!narrow;
+  const [menuOpen,setMenuOpen]=useState(false);
+  const menuRef=useRef<HTMLElement>(null);
+  useDialogFocusTrap(narrow&&menuOpen,()=>setMenuOpen(false),menuRef);
+  useEffect(()=>{if(!narrow)setMenuOpen(false)},[narrow]);
   const searchReturnFocusRef=useRef<HTMLElement|null>(null);
   const [navigationContext,setNavigationContext]=useState<any>(null);
   // Non-secret Servers navigation choices; this shell is keyed by authenticated actor.
@@ -3483,12 +3513,28 @@ function Shell({operator,onLogout}:{operator:any,onLogout:()=>void}){
   const activeGroup=groupFor(active);
   const [expanded,setExpanded]=useState<Record<string,boolean>>(()=>Object.fromEntries(navGroups.map(group=>[group.id,group.id===activeGroup||group.id==="connections"])));
   useEffect(()=>{
-    const route=readBrowserStartingPage(operator);
-    setActive(route);setPreferredStartPage(route);setStartingPageNotice("");
+    const route=openingPage();
+    setActive(route);setPreferredStartPage(readBrowserStartingPage(operator));setStartingPageNotice("");
     setNavigationContext(null);
     const group=groupFor(route);
     if(group)setExpanded(prev=>({...prev,[group]:true}));
   },[operator.id,operator.role]);
+
+  // Browser Back/Forward and reload keep the page. Other hashes, such as the
+  // skip link's, are not pages and change nothing.
+  useEffect(()=>{
+    function onPop(){
+      const hash=window.location.hash;
+      if(hash&&!hash.startsWith("#/"))return;
+      const route=openingPage();
+      if(route==="hosts")setServerReturnState(serverReturnRef.current);
+      setNavigationContext(null);setActive(route);
+      const group=groupFor(route);
+      if(group)setExpanded(prev=>({...prev,[group]:true}));
+    }
+    window.addEventListener("popstate",onPop);return()=>window.removeEventListener("popstate",onPop);
+  },[operator.id,operator.role]);
+  useEffect(()=>{document.title=labelFor(active)+" · Data Relay Link"},[active]);
 
   function chooseStartingPage(route:string){
     let saved=false;
@@ -3505,7 +3551,7 @@ function Shell({operator,onLogout}:{operator:any,onLogout:()=>void}){
     document.documentElement.setAttribute("data-dr-theme",dark?"dark":"light");
     try{localStorage.setItem("drlink_web_theme",dark?"dark":"light")}catch{}
   },[dark]);
-  useEffect(()=>{try{localStorage.setItem("drlink_web_sidebar_collapsed",collapsed?"1":"0")}catch{}},[collapsed]);
+  useEffect(()=>{try{localStorage.setItem("drlink_web_sidebar_collapsed",collapsedChoice?"1":"0")}catch{}},[collapsedChoice]);
   useEffect(()=>{
     let active=true;
     setCoreHealthy("loading");
@@ -3541,7 +3587,8 @@ function Shell({operator,onLogout}:{operator:any,onLogout:()=>void}){
     if(id==="hosts")setServerReturnState(serverReturnRef.current);
     // Navigation context is ephemeral, never written to browser storage or URL.
     setNavigationContext(context||null);
-    setActive(id);
+    if(window.location.hash!=="#/"+id)window.history.pushState(null,"","#/"+id);
+    setActive(id);setMenuOpen(false);
     // Legacy components still emit "infrastructure"/"observability"/"operations".
     // Derive the canonical grouping from the stable route id.
     const group=groupFor(id);
@@ -3554,24 +3601,25 @@ function Shell({operator,onLogout}:{operator:any,onLogout:()=>void}){
   const title=labelFor(active);
   const crumb=navGroups.find(group=>group.id===activeGroup)?.label||"Connections";
   const healthText={loading:"Checking",healthy:"Healthy",attention:"Attention",unknown:"UNKNOWN"}[coreHealthy];
-  return <div data-route={active} className={collapsed?"shell dr-shell is-collapsed":"shell dr-shell"}>
+  return <div data-route={active} className={"shell dr-shell"+(collapsed?" is-collapsed":"")+(menuOpen?" is-menu-open":"")}>
     <a className="dr-skip-link" href="#drlink-main-content">Skip to content</a>
-    <aside className={collapsed?"sidebar dr-sidebar is-collapsed":"sidebar dr-sidebar"}>
+    {menuOpen&&<div className="dr-menu-backdrop" onMouseDown={()=>setMenuOpen(false)}/>}
+    <aside ref={menuRef} id="drlink-menu" tabIndex={-1} aria-label="Menu" className={collapsed?"sidebar dr-sidebar is-collapsed":"sidebar dr-sidebar"}>
       <div className="dr-sidebar-brand">
-        <button className="dr-brand-home" onClick={()=>activate("overview")} aria-label="DataRelay Link — Home">
+        <button className="dr-brand-home" onClick={()=>activate("overview")} aria-label={collapsed?"Home":undefined}>
           <img src="/logo/datarelay-logo.svg" alt=""/><span className="dr-brand-copy"><strong><span>Data</span><em>Relay</em></strong><small>Data Relay Link</small></span>
         </button>
         <button className="dr-icon-button dr-collapse" onClick={()=>setCollapsed(!collapsed)} aria-label={collapsed?"Expand menu":"Collapse menu"}><WorkspaceIcon kind={collapsed?"expand":"collapse"}/></button>
       </div>
       <nav className="nav dr-nav" aria-label="Primary navigation">
-        <button className={active==="overview"?"active nav-home":"nav-home"} onClick={()=>activate("overview")} title={collapsed?"Home":undefined}><span className="dr-nav-icon"><WorkspaceIcon kind="overview"/></span><span className="dr-nav-label">Home</span></button>
+        <button className={active==="overview"?"active nav-home":"nav-home"} onClick={()=>activate("overview")} aria-label="Home" title={collapsed?"Home":undefined}><span className="dr-nav-icon"><WorkspaceIcon kind="overview"/></span><span className="dr-nav-label">Home</span></button>
         {navGroups.map(group=>{
           const items=group.items.filter(([id])=>visible(id));
           if(!items.length)return null;
           const open=!!expanded[group.id];
           const hasActive=items.some(([id])=>id===active);
           return <section className={hasActive?"nav-group has-active":"nav-group"} key={group.id}>
-            <button className="nav-group-toggle" aria-expanded={open} onClick={()=>chooseGroup(group.id)} title={collapsed?group.label:undefined}>
+            <button className="nav-group-toggle" aria-expanded={open} onClick={()=>chooseGroup(group.id)} aria-label={group.label} title={collapsed?group.label:undefined}>
               <span className="dr-nav-icon"><WorkspaceIcon kind={group.id}/></span><span className="dr-nav-label">{group.label}</span><span className="nav-chevron" aria-hidden="true">{open?"▾":"▸"}</span>
             </button>
             {!collapsed&&open&&<div className="nav-group-items">
@@ -3585,8 +3633,7 @@ function Shell({operator,onLogout}:{operator:any,onLogout:()=>void}){
         })}
       </nav>
       <div className="dr-sidebar-footer">
-        {!collapsed&&<div className="dr-environment"><span className="dr-status-dot"/><span><small>Environment</small><strong>Development</strong></span></div>}
-        <button className="dr-user-chip" onClick={()=>operator.role==="Admin"&&activate("users","administration")} title={collapsed?`${operator.username} · ${operator.role}`:undefined}>
+        <button className="dr-user-chip" aria-label={collapsed?operator.username+" "+operator.role:undefined} onClick={()=>operator.role==="Admin"&&activate("users","administration")} title={collapsed?`${operator.username} · ${operator.role}`:undefined}>
           <span className="dr-avatar">{String(operator.username||"?").slice(0,2).toUpperCase()}</span><span className="dr-user-copy"><strong>{operator.username}</strong><small>{operator.role}</small></span>
         </button>
         <button className="dr-sidebar-signout" onClick={logout} title={collapsed?"Sign out":undefined} aria-label="Sign out"><span className="dr-nav-icon"><WorkspaceIcon kind="logout"/></span><span className="dr-user-copy">Sign out</span></button>
@@ -3594,7 +3641,9 @@ function Shell({operator,onLogout}:{operator:any,onLogout:()=>void}){
     </aside>
     <div className="dr-shell-main">
       <header className="dr-topbar">
-        <div className="dr-topbar-context"><div className="dr-uxb-header">
+        <div className="dr-topbar-context">
+          <button type="button" className="dr-icon-button dr-menu-button" aria-label="Open menu" aria-expanded={menuOpen} aria-controls="drlink-menu" onClick={()=>setMenuOpen(true)}><WorkspaceIcon kind="expand"/></button>
+          <div className="dr-uxb-header">
           <nav className="dr-uxb-breadcrumb" aria-label="Breadcrumb"><button type="button" onClick={()=>activate("overview")}>Home</button>{active!=="overview"&&<><span aria-hidden="true">/</span><span>{crumb}</span><span aria-hidden="true">/</span><strong>{title}</strong></>}</nav>
           <div className="dr-uxb-title"><h1>{title}</h1><span className={coreHealthy==="attention"||coreHealthy==="unknown"?"dr-health-pill attention":"dr-health-pill"}><i/>{healthText}</span></div>
           <p>{pageDescriptions[active]||"Core-backed management workspace"}</p></div></div>
@@ -3618,12 +3667,12 @@ function Shell({operator,onLogout}:{operator:any,onLogout:()=>void}){
               {startingPageNotice&&<p role="status" aria-live="polite">{startingPageNotice}</p>}
             </div>
           </details>
-          <button className="dr-search-trigger" onClick={e=>openSearch(e.currentTarget)}><WorkspaceIcon kind="search"/><span>Search</span><kbd>⌘K</kbd></button>
-          <button className="dr-icon-button" onClick={()=>setRefreshNonce(x=>x+1)} title="Refresh"><WorkspaceIcon kind="refresh"/></button>
-          <button className="dr-icon-button" onClick={()=>setDark(!dark)} title="Toggle theme"><WorkspaceIcon kind={dark?"sun":"moon"}/></button>
+          <button className="dr-search-trigger" aria-label={narrow?"Search":undefined} onClick={e=>openSearch(e.currentTarget)}><WorkspaceIcon kind="search"/><span>Search</span><kbd>⌘K</kbd></button>
+          <button className="dr-icon-button" onClick={()=>setRefreshNonce(x=>x+1)} aria-label="Refresh" title="Refresh"><WorkspaceIcon kind="refresh"/></button>
+          <button className="dr-icon-button" onClick={()=>setDark(!dark)} aria-label="Toggle theme" title="Toggle theme"><WorkspaceIcon kind={dark?"sun":"moon"}/></button>
         </div>
       </header>
-      <main id="drlink-main-content" className="content dr-workspace" tabIndex={-1}><div className="dr-content-frame"><View key={active+":"+refreshNonce+":"+(navigationContext?.originId||navigationContext?.searchResultKey||"")} active={active} operator={operator} onNavigate={activate} context={navigationContext} serverReturnState={serverReturnState} onServerReturnStateChange={rememberServerReturn} setupDraft={setupDraft} onSetupDraftChange={setSetupDraft}/></div></main>
+      <main id="drlink-main-content" className="content dr-workspace" tabIndex={-1}><div className="dr-content-frame">{HEADINGLESS.has(active)&&<h2 className="dr-sr-only">{title}</h2>}<View key={active+":"+refreshNonce+":"+(navigationContext?.originId||navigationContext?.searchResultKey||"")} active={active} operator={operator} onNavigate={activate} context={navigationContext} serverReturnState={serverReturnState} onServerReturnStateChange={rememberServerReturn} setupDraft={setupDraft} onSetupDraftChange={setSetupDraft}/></div></main>
     </div>
     <GlobalSearch open={searchOpen} onClose={()=>setSearchOpen(false)} onNavigate={activate} operator={operator} returnFocusRef={searchReturnFocusRef}/>
   </div>;

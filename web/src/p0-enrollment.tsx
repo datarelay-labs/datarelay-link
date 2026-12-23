@@ -767,7 +767,7 @@ export function EnrollmentOnboarding({api,data,refresh,operator,onNavigate,onBus
       </div>}
     </div>
     <div className="card"><h3>Enrollment history · Core</h3>
-      <div className="dr-p0-table"><table><thead><tr><th>Ticket</th><th>Type</th><th>State</th><th>First-Host admission</th><th>Time remaining</th></tr></thead>
+      <div className="dr-p0-table" tabIndex={0} role="group" aria-label="Enrollment tickets"><table><thead><tr><th>Ticket</th><th>Type</th><th>State</th><th>First-Host admission</th><th>Time remaining</th></tr></thead>
         <tbody>{history.items.map(item=><tr key={item.id}><td>{item.label} · {item.id}</td>
           <td>{item.type}</td><td>{item.state}</td>
           <td>{item.admission}</td><td>{item.remaining}</td></tr>)}</tbody>

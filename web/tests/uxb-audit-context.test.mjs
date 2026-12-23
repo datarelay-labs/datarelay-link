@@ -304,7 +304,7 @@ test("UXR-4.4 Activity log uses six human columns and opens only the selected bo
  const list=main.split("function AuditEventList(",2)[1]?.split("function AuditExplorer(",1)[0]||"";
  const audit=main.split("function AuditExplorer(",2)[1]?.split("function AgentRolloutPreviewPanel(",1)[0]||"";
  for(const label of ["When","What","Who","Resource","Result","Action"])assert.match(list,new RegExp('>'+label+'<'));
- assert.match(list,/View details →/);assert.match(list,/disabled=\{!canInspect\(item,index\)\}/);
+ assert.match(list,/View details <span aria-hidden="true">→/);assert.match(list,/disabled=\{!canInspect\(item,index\)\}/);
  assert.match(audit,/<AuditEventList items=\{rows\}/);
  assert.match(audit,/observedAuditEventDetails\(data\?\.items\?\.\[index\]\)/);
  assert.match(audit,/aria-label="Observed Core Audit event detail"/);

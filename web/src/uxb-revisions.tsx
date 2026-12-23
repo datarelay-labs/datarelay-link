@@ -96,7 +96,7 @@ export function RevisionHistory({initial,api}:{
       <section className="card dr-list-card">
         <p className="muted">Page {position.history.length+1} · {rows.length} observed revisions
           {isPartialCorePage(page)?" · older revisions available":""}</p>
-        {rows.length?<div className="dr-table-scroll"><table className="dr-resource-table">
+        {rows.length?<div className="dr-table-scroll" tabIndex={0} role="group" aria-label="Table"><table className="dr-resource-table">
           <thead><tr><th>Revision</th><th>Time</th><th>Actor</th><th>Command</th><th>Summary</th></tr></thead>
           <tbody>{rows.map((item:any,i:number)=><tr key={item.revision??i}>
             <td>{item.revision??"—"}</td>

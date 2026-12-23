@@ -56,11 +56,10 @@ test("G-29 default Table uses safe Core projection, retaining Card/Audit/filters
  assert.match(main,/import \{observedPolicyTableDisplayCells\} from "\.\/uxb-policy-table-display"/);
  assert.match(policy,/<strong>\{observedPolicyTableDisplayCells\(item\)\.name\}<\/strong>/);
  assert.match(policy,/<small>\{observedPolicyTableDisplayCells\(item\)\.id\}<\/small>/);
- assert.match(policy,/<td>\{observedPolicyTableDisplayCells\(item\)\.action\}<\/td>/);
- assert.match(policy,/<td>\{observedPolicyTableDisplayCells\(item\)\.description\}<\/td>/);
+ assert.match(policy,/<th>Who can reach what<\/th>/);
+ assert.match(policy,/<td><PolicyFlowCell row=\{item\}\/><\/td>/);
  assert.doesNotMatch(policy,/<td>\{item\.description\|\|"—"\}<\/td>/);
  assert.match(policy,/policyView==="cards"\?<div className="dr-resource-cards"/);
- assert.match(policy,/AiPolicyMappingCell row=\{item\}/);
  assert.match(policy,/Review related Audit/);
  assert.match(policy,/Recent activity/);
  assert.match(policy,/Core policy list may be incomplete/);

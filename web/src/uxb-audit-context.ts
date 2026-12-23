@@ -115,6 +115,11 @@ export function matchObservedPolicyReturn(
  * Audit row. NEVER send back nested actor/session/source/destination payloads,
  * matched-policy blobs, before/after summaries or event secret metadata.
  */
+/** A current display name Core returned beside an audit ID, or "". */
+export function observedAuditName(value:unknown):string{
+ return typeof value==="string"&&value.length>0&&value.length<=160
+   &&!(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/.test(value))?value.trim():"";
+}
 export type ObservedAuditEventDetail={
  eventId:string,occurredAt:string,category:string,eventType:string,actor:string,
  resourceType:string,resourceId:string,result:string,reason:string,

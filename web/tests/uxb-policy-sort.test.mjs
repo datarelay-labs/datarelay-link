@@ -65,7 +65,7 @@ test("G-23 native Policy Table/Cards control only sorts filtered, Core-loaded ro
  for(const [mode,title] of [["core","Core order (default)"],["name_asc","Policy name A–Z"],["name_desc","Policy name Z–A"]])
   assert.ok(policy.includes('<option value="'+mode+'">'+title+'</option>'),title);
  assert.match(policy,/Policy ordering is display-only for loaded Core rows/);
- assert.match(policy,/Core rule evaluation\/precedence and Saved Views remain unchanged/);
+ assert.match(policy,/Core rule evaluation, precedence and\s+Saved Views do not change/);
  assert.match(policy,/policyView==="cards"\?<div className="dr-resource-cards"/);
  assert.match(policy,/dr-resource-table/);
  assert.match(policy,/Core policy list may be incomplete/);

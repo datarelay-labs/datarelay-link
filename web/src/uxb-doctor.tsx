@@ -115,7 +115,7 @@ export function CoreDoctorWorkspace({data,onNavigate}:{
       <input value={query} onChange={e=>setQuery(e.target.value)} aria-label="Filter Doctor checks"
         placeholder="Find plane or check…"/>
     </div>
-    {visible.length?<div className="dr-table-scroll"><table className="dr-resource-table">
+    {visible.length?<div className="dr-table-scroll" tabIndex={0} role="group" aria-label="Table"><table className="dr-resource-table">
       <thead><tr><th>Check</th><th>State</th><th>Observed reason</th><th>DB revision</th><th>Generation</th><th>Last activated</th></tr></thead>
       <tbody>{visible.map((row:any)=><tr key={row.id}>
         <td><strong>{row.plane||row.id}</strong><small>{row.id}</small></td>

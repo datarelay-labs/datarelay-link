@@ -148,6 +148,44 @@ class V30ManagementQueryServiceTests(unittest.TestCase):
         self.assertEqual(legacy["plane"], "all")
         self.assertEqual(len(legacy["items"]), 2)
 
+    def test_policy_rows_name_what_they_connect(self):
+        plane = ControlPlane(self.tmp)
+        try:
+            v24.set_network_object(plane, "dst2", type="ip", value="198.51.100.21", oneshot=True)
+            v24.set_network_group(plane, "servers", members=["dst", "dst2"], oneshot=True)
+            v24.set_access_rule(plane, "remote", "to-group", mode="whitelist", source="src",
+                                destination="servers", service="ssh", enabled=True, oneshot=True)
+            plane.set_ai_principal("bot", enabled=True)
+            plane.conn.execute("UPDATE ai_principals SET credential_status='verified'")
+            v24.set_permission_object(plane, "reading", permissions=["file-read"], oneshot=True)
+            v24.set_ai_access_rule(plane, "bot-reads", mode="whitelist", source="bot", destination="alpha",
+                                   permission="reading", enabled=True, oneshot=True)
+        finally:
+            plane.close()
+        rows = {row["name"]: row for row in self.service.policy_list(limit=50)["items"]}
+        self.assertEqual((rows["allow-ssh"]["sources"], rows["allow-ssh"]["destinations"],
+                          rows["allow-ssh"]["services"]), (["src"], ["dst"], ["ssh"]))
+        self.assertEqual(rows["to-group"]["destinations"], ["servers"])
+        self.assertEqual((rows["bot-reads"]["sources"], rows["bot-reads"]["destinations"],
+                          rows["bot-reads"]["permissions"]), (["bot"], ["alpha"], ["reading"]))
+        scoped = {row["name"]: row for row in self.service.policy_list(plane="remote")["items"]}
+        self.assertEqual(scoped["to-group"], rows["to-group"])
+
+    def test_audit_rows_name_actors_and_resources_without_changing_the_event(self):
+        plane = ControlPlane(self.tmp)
+        try:
+            rule = plane.conn.execute("SELECT id FROM policy_rules WHERE name='allow-ssh'").fetchone()["id"]
+            plane.conn.execute("UPDATE audit_events SET actor_id='client-a' WHERE entity_id=?", (rule,))
+        finally:
+            plane.close()
+        items = self.service.audit_query(limit=50).items
+        named = [item for item in items if item["resource_id"] == rule]
+        self.assertTrue(named)
+        self.assertEqual((named[0]["resource_name"], named[0]["actor_name"]), ("allow-ssh", "alpha"))
+        self.assertEqual(named[0]["actor_id"], "client-a")
+        unknown = [item for item in items if item["resource_id"] not in (rule, "client-a", "client-b", "client-c")]
+        self.assertTrue(all(item.get("resource_name") != "" for item in unknown))
+
     def test_supported_inventory_types_use_product_nouns(self):
         kinds = supported_inventory_types()
         self.assertIn("managed-host", kinds)

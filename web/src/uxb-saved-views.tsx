@@ -329,7 +329,7 @@ export function SavedViewsWorkspace({data,api,onNavigate,refresh,initialDraft}:{
         · {rows.length} loaded private Core views · only the already loaded private views, not a Core global total.
       </p>
       {rows.length>=100&&<p role="status" className="muted">Core returned the first 100 private views; additional private views may exist beyond the loaded list.</p>}
-      {rows.length?sortedVisibleRows.length?<><div className="dr-table-scroll"><table className="dr-resource-table">
+      {rows.length?sortedVisibleRows.length?<><div className="dr-table-scroll" tabIndex={0} role="group" aria-label="Table"><table className="dr-resource-table">
         <thead><tr><th>View</th><th>Resources</th><th>Filter</th><th>Updated</th><th>Action</th></tr></thead>
         <tbody>{savedPage.items.map((item:any,i:number)=>{
           const parsed=readSavedView(item);

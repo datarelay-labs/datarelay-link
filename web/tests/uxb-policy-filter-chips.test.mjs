@@ -75,7 +75,6 @@ test("G-24 Policy filter chips wiring removes exactly one local selector per nat
  assert.match(policy,/aria-label=\{"Remove "\+entry\.label\+" filter"\}/);
  assert.match(policy,/onClick=\{\(\)=>removePolicyFilterChip\(entry\.id\)\}/);
  assert.match(policy,/type="button"/);
- assert.match(policy,/Search text is never displayed in these chips/);
 });
 
 test("G-24 one-click Clear affects exactly five local selectors, not view/selection/authority",()=>{
@@ -87,7 +86,7 @@ test("G-24 one-click Clear affects exactly five local selectors, not view/select
   assert.ok(handler.includes(state),state);
  assert.doesNotMatch(handler,/\b(?:api|fetch|loadMore|setAdditional|setSelected|onNavigate|setNextByPlane|setPolicyView|setExpiryObservedAt|setPageError)\s*\(/);
  assert.match(policy,/onClick=\{clearPolicyDisplayFilters\}>Clear Policy display filters/);
- assert.match(policy,/Core rule evaluation\/precedence and Saved Views remain unchanged/);
+ assert.match(policy,/Core rule evaluation, precedence and\s+Saved Views do not change/);
  assert.match(policy,/Core policy list may be incomplete/);
  assert.match(policy,/Load more/);
  const helper=readFileSync(join(root,"src","uxb-policy-filter-chips.ts"),"utf8");

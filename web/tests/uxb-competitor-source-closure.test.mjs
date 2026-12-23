@@ -50,7 +50,7 @@ test("Adopted UI implementation has original Link code for explain/change/enroll
  assert.match(main,/function AuditExplorer\(/);
  assert.match(main,/Refresh loaded Audit page/);
  assert.match(main,/Review related Audit/);
- for(const name of ["uxb-policy-filter-chips.ts","uxb-policy-table-ai-mapping.tsx",
+ for(const name of ["uxb-policy-filter-chips.ts","uxb-policy-flow.tsx",
   "uxb-policy-table-display.ts","uxb-policy-ai-reference-search.ts",
   "uxb-saved-views.tsx","uxb-saved-views-page.ts","uxb-audit-refresh.ts"]){
   if(name==="uxb-policy-ai-reference-search.ts")continue;// G27 search is in uxb-policy-expiry.ts

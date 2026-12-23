@@ -416,6 +416,55 @@ class ManagementQueryService:
                 })
         return {"query": needle, "items": results, "limit": total_limit}
 
+    def _attach_policy_names(self, items: list[dict[str, Any]]) -> None:
+        """Add the names each rule refers to: source, destination and
+        service (or permission). Read-only labels, never an evaluation."""
+        tables = {
+            "object": "objects", "group": "object_groups", "object_group": "object_groups",
+            "service_object": "service_objects", "service_group": "service_groups",
+            "permission_object": "permission_objects", "permission_group": "permission_groups",
+            "identity": "ai_principals",
+        }
+        wanted: list[tuple[dict[str, Any], str, str, str]] = []
+        core = {item["id"]: item for item in items if item["plane"] != "ai"}
+        for item in core.values():
+            item.update(sources=[], destinations=[], services=[])
+        marks = ",".join("?" * len(core))
+        for table, key in (("rule_sources", "sources"), ("rule_destinations", "destinations"),
+                           ("rule_service_refs", "services")):
+            if core:
+                for row in self.conn.execute(
+                    "SELECT rule_id,ref_kind,ref_id FROM %s WHERE rule_id IN (%s) ORDER BY rule_id,rowid"
+                    % (table, marks), tuple(core),
+                ):
+                    kind = str(row["ref_kind"])
+                    if key == "services" and not kind.startswith("service"):
+                        kind = "service_" + kind
+                    wanted.append((core[row["rule_id"]], key, kind, str(row["ref_id"])))
+        for item in items:
+            if item["plane"] == "ai":
+                item.update(sources=[], destinations=[], permissions=[])
+                wanted.append((item, "sources", "identity", str(item["source_identity_id"] or "")))
+                wanted.append((item, "destinations", str(item["destination_ref_kind"] or ""),
+                               str(item["destination_ref_id"] or "")))
+                kind = str(item["permission_ref_kind"] or "")
+                wanted.append((item, "permissions",
+                               kind if kind.startswith("permission") else "permission_" + kind,
+                               str(item["permission_ref_id"] or "")))
+        names: dict[tuple[str, str], str] = {}
+        for table in {tables[kind] for _, _, kind, _ in wanted if kind in tables}:
+            idents = sorted({ident for _, _, kind, ident in wanted if tables.get(kind) == table})
+            for start in range(0, len(idents), 400):
+                part = idents[start:start + 400]
+                for row in self.conn.execute(
+                    "SELECT id,name FROM %s WHERE id IN (%s)" % (table, ",".join("?" * len(part))), part,
+                ):
+                    names[(table, str(row["id"]))] = str(row["name"])
+        for item, key, kind, ident in wanted:
+            name = names.get((tables.get(kind, ""), ident))
+            if name is not None:
+                item[key].append(name)
+
     def policy_list(
         self, *, plane: Optional[str] = None, limit: Optional[int] = None,
         cursor: Optional[str] = None,
@@ -486,6 +535,7 @@ class ManagementQueryService:
             if family == "ai":
                 for item in items:
                     item["plane"] = "ai"
+            self._attach_policy_names(items)
             next_cursor = None
             if has_more and items:
                 last = items[-1]
@@ -522,6 +572,7 @@ class ManagementQueryService:
                 item = {key: row[key] for key in row.keys()}
                 item["plane"] = "ai"
                 items.append(item)
+        self._attach_policy_names(items)
         return {"items": items[:page_limit], "limit": page_limit, "plane": "all"}
 
     def list_inventory(
@@ -1847,6 +1898,40 @@ class ManagementQueryService:
         finally:
             core.close()
 
+    def _attach_audit_names(self, items: list[dict[str, Any]]) -> None:
+        """Add today's name of each actor and resource beside its stable ID.
+
+        The recorded event is unchanged. A deleted resource has no name; its ID
+        and the recorded summaries remain the evidence."""
+        idents = sorted({str(item[key]) for item in items
+                         for key in ("actor_id", "resource_id") if item[key]})
+        if not idents:
+            return
+        marks = ",".join("?" * len(idents))
+        found: dict[str, str] = {}
+        for table, column in (
+            ("clients", "label"), ("published_services", "name"), ("policy_rules", "name"),
+            ("ai_policy_rules", "name"), ("objects", "name"), ("object_groups", "name"),
+            ("service_objects", "name"), ("service_groups", "name"), ("permission_objects", "name"),
+            ("permission_groups", "name"), ("ai_principals", "name"), ("client_groups", "name"),
+            ("web_operators", "username"),
+        ):
+            for row in self.conn.execute(
+                "SELECT id,%s AS name FROM %s WHERE id IN (%s)" % (column, table, marks), idents,
+            ):
+                if row["name"]:
+                    found[str(row["id"])] = str(row["name"])
+        for row in self.conn.execute(
+            "SELECT s.id,o.username FROM web_sessions s JOIN web_operators o ON o.id=s.operator_id "
+            "WHERE s.id IN (%s)" % marks, idents,
+        ):
+            found[str(row["id"])] = "session of " + str(row["username"])
+        for item in items:
+            for key, label in (("actor_id", "actor_name"), ("resource_id", "resource_name")):
+                name = found.get(str(item[key] or ""))
+                if name and name != item[key]:
+                    item[label] = name
+
     def audit_query(
         self,
         *,
@@ -1960,6 +2045,7 @@ class ManagementQueryService:
                     "legacy": row["event_id"] is None,
                 }
             )
+        self._attach_audit_names(items)
 
         next_cursor = None
         if has_more and page_rows:

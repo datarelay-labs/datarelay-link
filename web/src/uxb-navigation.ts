@@ -82,6 +82,13 @@ export function visibleRoute(id:string,role:string):boolean {
   if(id==="drafts")return role!=="Read Only";
   return true;
 }
+const routeIds=new Set<string>(["overview",...navGroups.flatMap(group=>group.items.map(([id])=>id)),...contextualRoutes.map(item=>item.id)]);
+/** Page id in the address, or "" when it is absent, unknown or not for this role.
+ * The address names a page only: no resource, filter, plan or token is put in it. */
+export function routeFromHash(hash:string,role:string):string {
+  const id=hash.startsWith("#/")?hash.slice(2):"";
+  return routeIds.has(id)&&visibleRoute(id,role)?id:"";
+}
 export function groupFor(id:string):string {
   const group=navGroups.find(g=>g.items.some(item=>item[0]===id));
   if(group)return group.id;

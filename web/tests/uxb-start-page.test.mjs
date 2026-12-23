@@ -87,7 +87,9 @@ test("G-14 Shell uses role-safe preference only for start page, never automatic 
  const src=readFileSync(join(root,"src","main.tsx"),"utf8");
  const shell=src.split("function Shell(",2)[1]?.split("function App(",1)[0]||"";
  assert.match(src,/import \{START_PAGE_OPTIONS,startPageKeyForOperator,readPreferredStartPage,writePreferredStartPage\} from "\.\/uxb-start-page"/);
- assert.match(shell,/const \[active,setActive\]=useState\(\(\)=>readBrowserStartingPage\(operator\)\)/);
+ // The address may name a page this role can see; otherwise the preference applies.
+ assert.match(shell,/routeFromHash\(window\.location\.hash,operator\.role\)\|\|readBrowserStartingPage\(operator\)/);
+ assert.match(shell,/const \[active,setActive\]=useState\(openingPage\)/);
  assert.match(shell,/const \[preferredStartPage,setPreferredStartPage\]=useState\(\(\)=>readBrowserStartingPage\(operator\)\)/);
  assert.match(shell,/function chooseStartingPage\(route:string\)/);
  const choose=shell.match(/function chooseStartingPage\(route:string\)\{([\s\S]*?)\n  \}/)?.[1]||"";

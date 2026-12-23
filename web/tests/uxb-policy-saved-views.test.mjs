@@ -95,7 +95,7 @@ test("G-28 PolicyWorkspace reopens verified private view, saves only local text/
  assert.match(policy,/const currentSaveDraft=saveDraftForResource\("policy",filter,plane\)/);
  assert.match(policy,/onNavigate\?\.\("views","activity",\{savedViewDraft:currentSaveDraft\}\)/);
  assert.match(policy,/Save this Policy filter/);
- assert.match(policy,/Saved filter includes only local text and plane/);
+ assert.match(policy,/A saved filter keeps only the\s+text and plane/);
  assert.match(policy,/Core policy list may be incomplete/);
  assert.match(policy,/Read-only presentation of the currently loaded Core policies/);
  assert.match(policy,/Review related Audit/);

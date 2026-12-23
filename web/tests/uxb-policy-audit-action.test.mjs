@@ -58,7 +58,8 @@ test("G-22 Table/Card buttons navigate without opening policy detail; existing d
  assert.match(page,/if\(!target\)return/);
  assert.match(page,/onNavigate\?\.\("audit","activity",target\)/);
  assert.match(page,/Review related Audit/);
- assert.match(page,/<th>Investigation<\/th>/);
+ assert.match(page,/<th>Activity<\/th>/);
+ assert.match(page,/Related activity →/);
  assert.match(page,/onClick=\{event=>\{event\.stopPropagation\(\);reviewPolicyAudit\(item\)\}\}/);
  assert.match(page,/onKeyDown=\{event=>event\.stopPropagation\(\)\}/);
  assert.match(page,/disabled=\{!policyAuditInvestigationTarget\(item\)\}/);
