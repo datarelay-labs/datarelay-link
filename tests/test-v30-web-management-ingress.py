@@ -121,6 +121,8 @@ class LinkWebIngressTests(unittest.TestCase):
             ("GET", "/api/v1/health"),
             # B4 diagnostics is behind source ACL before its own role check.
             ("GET", "/api/v1/system/connectivity"),
+            # B5 revision history must inherit Web source ACL before auth.
+            ("GET", "/api/v1/system/configuration/history?from_revision=201&to_revision=202"),
             ("POST", "/api/v1/auth/login/start"),
             ("POST", "/api/v1/auth/login/cancel"),
         ):
@@ -136,6 +138,7 @@ class LinkWebIngressTests(unittest.TestCase):
             ("GET", "/healthz"), ("GET", "/"),
             ("GET", "/api/v1/health"),
             ("GET", "/api/v1/system/connectivity"),
+            ("GET", "/api/v1/system/configuration/history?from_revision=201&to_revision=202"),
             ("POST", "/api/v1/auth/login/start"),
             ("POST", "/api/automation/v1/jobs"),
         ):
@@ -150,6 +153,7 @@ class LinkWebIngressTests(unittest.TestCase):
         self.assertEqual(self.request("GET", "/")[0], 200)
         self.assertEqual(self.request("GET", "/api/v1/health")[0], 401)
         self.assertEqual(self.request("GET", "/api/v1/system/connectivity")[0], 401)
+        self.assertEqual(self.request("GET", "/api/v1/system/configuration/history?from_revision=201&to_revision=202")[0], 401)
         self.assertEqual(self.request("POST", "/api/v1/auth/login/start", body={})[0], 401)
         self.assertTrue(
             self.server.app.authorize_web_ingress("::ffff:127.0.0.1").allowed

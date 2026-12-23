@@ -40,6 +40,8 @@ python3 -m py_compile tools/verify-link-foundation-rc41.py tests/test-link-found
 
 python3 -m py_compile lib/drlink_web_connectivity.py tests/test-v30-web-connectivity.py tests/test-v30-web-connectivity-ui.py
 
+python3 -m py_compile lib/drlink_web_config_history.py tests/test-v30-web-config-history.py tests/test-v30-web-config-history-ui.py
+
 echo "=== tests ==="
 # The private RC41 preflight uses only synthetic fixtures: no bundle, network,
 # publication credentials or privileged product setup is required in CI.
@@ -332,6 +334,8 @@ python3 tests/test-v30-web-password-otp.py
 python3 tests/test-v30-web-staged-login-ui.py
 python3 tests/test-v30-web-connectivity.py
 python3 tests/test-v30-web-connectivity-ui.py
+python3 tests/test-v30-web-config-history.py
+python3 tests/test-v30-web-config-history-ui.py
 python3 tests/test-v30-web-mfa-policy.py
 python3 tests/test-v30-web-saas-ux.py
 python3 tests/test-v30-web-service.py

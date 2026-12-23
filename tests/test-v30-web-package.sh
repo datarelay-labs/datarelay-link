@@ -39,6 +39,7 @@ for f in \
   /usr/local/lib/drlink/drlink_web_service.py \
   /usr/local/lib/drlink/drlink_web_management_policy.py \
   /usr/local/lib/drlink/drlink_web_connectivity.py \
+  /usr/local/lib/drlink/drlink_web_config_history.py \
   /usr/local/lib/drlink/drlink-web.py \
   /usr/local/share/drlink-web/index.html \
   /usr/local/share/drlink-web/app.js \
@@ -65,6 +66,9 @@ from drlink_foundation_security import FOUNDATION_VERSION
 import drlink_web_connectivity as connectivity
 assert callable(connectivity.collect_link_connectivity)
 assert pathlib.Path(connectivity.__file__).resolve().parent == pathlib.Path(sys.argv[1]).resolve()
+import drlink_web_config_history as history
+assert callable(history.compare_product_revisions)
+assert pathlib.Path(history.__file__).resolve().parent == pathlib.Path(sys.argv[1]).resolve()
 assert pathlib.Path(loader.__file__).resolve().parent == pathlib.Path(sys.argv[1]).resolve()
 assert FOUNDATION_VERSION == "0.10.0.dev0"
 assert callable(loader.load_management_ingress)
@@ -143,6 +147,7 @@ DRLINK_WEB_INSTALL_ROOT="$TMP" "$ROOT/uninstall-web.sh" >/tmp/drlink-web-uninsta
 [[ ! -e "$TMP/usr/local/lib/drlink/drlink_foundation_security.py" ]] || { echo "FAIL Foundation bootstrap survived uninstall" >&2; exit 1; }
 [[ ! -e "$TMP/usr/local/lib/drlink/drlink_web_management_policy.py" ]] || { echo "FAIL Web ingress policy parser survived uninstall" >&2; exit 1; }
 [[ ! -e "$TMP/usr/local/lib/drlink/drlink_web_connectivity.py" ]] || { echo "FAIL optional Web PF11B connectivity module survived uninstall" >&2; exit 1; }
+[[ ! -e "$TMP/usr/local/lib/drlink/drlink_web_config_history.py" ]] || { echo "FAIL optional Web PF12A module survived uninstall" >&2; exit 1; }
 [[ ! -e "$TMP/usr/local/lib/drlink/datarelay_onprem_security-0.10.0.dev0-py3-none-any.whl" ]] || { echo "FAIL pinned Foundation wheel survived uninstall" >&2; exit 1; }
 [[ ! -e "$TMP/usr/local/share/drlink-web" ]] || { echo "FAIL Web static assets survived uninstall" >&2; exit 1; }
 [[ -f "$TMP/var/lib/drlink/drlink.db" ]] || { echo "FAIL Web uninstall removed Core DB" >&2; exit 1; }

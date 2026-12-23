@@ -37,8 +37,8 @@ class ConnectivityUiTests(unittest.TestCase):
         self.assertNotIn("report?.url", block)
 
     def test_system_page_and_production_bundle_are_additive(self):
-        branch = SOURCE.split('if(active==="system"&&data)return ', 1)[1].split(
-            'if(active==="objects"', 1,
+        branch = SOURCE.split("function SystemAdministrationWorkspace(", 1)[1].split(
+            "\nfunction ", 1,
         )[0]
         self.assertIn("<LinkFoundationAdministration", branch)
         self.assertIn("<ManagementIngressReadOnly", branch)
