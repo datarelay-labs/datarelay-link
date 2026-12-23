@@ -2236,11 +2236,20 @@ frp_server_ensure_sandbox_dirs() {
     chmod 700 "$etc_frp" || return 1
     # Only shipped program files are here. The services without root list and
     # read them through group drlink-run; other accounts have no access.
-    for d in "$lib_dir" "$lib_dir/data" "$lib_dir/native" "$lib_dir/native"/*; do
-      [[ -d "$d" ]] || continue
-      chgrp drlink-run "$d" 2>/dev/null || frp_server_test_mode || return 1
-      chmod 0750 "$d" || return 1
-    done
+    if getent group drlink-run >/dev/null 2>&1; then
+      python3 - "$lib_src" "$lib_dir" <<'PY' || return 1
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import frp_egress_control
+lib = Path(sys.argv[2])
+frp_egress_control.share_program_files(
+    d for d in (lib, lib / "data", lib / "native", *sorted((lib / "native").glob("*"))) if d.is_dir())
+PY
+    elif ! frp_server_test_mode; then
+      echo "ERROR: system group drlink-run is missing" >&2
+      return 1
+    fi
     touch "$var_log/access/connections.jsonl" || return 1
     chown -R drlink-access:drlink-access "$var_log/access" || return 1
     chmod 0750 "$var_log/access" || return 1

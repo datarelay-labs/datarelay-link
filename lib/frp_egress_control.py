@@ -16,6 +16,7 @@ import json
 import os
 import re
 import secrets
+import struct
 import sys
 import tempfile
 import threading
@@ -312,33 +313,41 @@ def state_gid() -> Optional[int]:
         return None
 
 
+_ACL_GROUP_OBJ = 4
+
+
 def _share(path: Path, gid: int, mode: int) -> None:
     """Give the group what ``mode`` says, without a moment in which nobody has it.
 
     SQLite gives new -wal and -shm files the owner, group and mode of the
     database, so readers keep their access when those files are made again. A
-    named ACL would not be copied.
+    named ACL would not be copied. Named entries that exist are left alone, but
+    with an ACL chmod changes its mask and not what the owning group may do.
     """
     info = path.lstat()
+    name = "system.posix_acl_access"
     try:
-        has_acl = "system.posix_acl_access" in os.listxattr(path, follow_symlinks=False)
+        acl = os.getxattr(path, name, follow_symlinks=False) if name in os.listxattr(path, follow_symlinks=False) else b""
     except (AttributeError, OSError):
-        has_acl = False         # no extended attributes, so no ACL either
-    if not has_acl and (info.st_uid, info.st_gid, info.st_mode & 0o7777) == (0, gid, mode):
+        acl = b""               # no extended attributes, so no ACL either
+    wanted = acl[:4] + b"".join(
+        struct.pack("<HHI", tag, mode >> 3 & 7 if tag == _ACL_GROUP_OBJ else perm, who)
+        for tag, perm, who in struct.iter_unpack("<HHI", acl[4:]))
+    if acl == wanted and (info.st_uid, info.st_gid, info.st_mode & 0o7777) == (0, gid, mode):
         return
     os.chown(path, 0, gid)
-    if has_acl:
-        import subprocess
-
-        bits = "".join(c if mode >> 3 & v else "-" for c, v in (("r", 4), ("w", 2), ("x", 1)))
-        try:
-            kept = subprocess.run(["setfacl", "-m", "g::" + bits, str(path)], stdout=subprocess.DEVNULL,
-                                  stderr=subprocess.DEVNULL, check=False).returncode == 0
-        except OSError:
-            kept = False
-        if not kept:
-            os.removexattr(path, "system.posix_acl_access")
+    if acl != wanted:
+        os.setxattr(path, name, wanted, follow_symlinks=False)
     os.chmod(path, mode)
+
+
+def share_program_files(directories, group: str = "drlink-run") -> None:
+    """The services without root read and list the installed programs; other accounts do neither."""
+    import grp
+
+    gid = grp.getgrnam(group).gr_gid
+    for directory in directories:
+        _share(Path(directory), gid, 0o750)
 
 
 def ensure_service_parent_traverse(paths: Optional[list] = None) -> list[str]:

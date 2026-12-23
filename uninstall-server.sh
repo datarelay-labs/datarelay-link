@@ -721,6 +721,13 @@ try_rm_file "$(frp_u_path /etc/drlink/config.json)"
 try_rm_file "$(frp_u_path /etc/drlink/version)"
 try_rm_rf "$(frp_u_path /var/log/drlink)"
 try_rm_rf "$(frp_u_path /var/log/drlink-web)"
+for runtime_path in drlink drlink-relay drlink-web-authority drlink-frontend drlink-frps drlink-mcp-control; do
+  try_rm_rf "$(frp_u_path "/run/${runtime_path}")"
+done
+try_rm_file "$(frp_u_path /run/drlink-web-manager.sock)"
+rmdir "$(frp_u_path /usr/local/share/drlink)" 2>/dev/null || true
+# The approval to run commands on this Server must not come back with a later installation.
+try_rm_rf "$(frp_u_path /etc/systemd/system/drlink-mcp-bridge.service.d)"
 try_rm_rf "$var_lib"
 try_rm_rf "$libdir"
 try_rm_rf "$(frp_u_path /etc/drlink)"

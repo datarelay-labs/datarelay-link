@@ -39,6 +39,27 @@ class StaticPublicContract(unittest.TestCase):
         self.assertIn("set enrollment bulk", rendered)
         self.assertIn("zero-touch, manual, bulk", rendered)
 
+    def test_an_existing_acl_keeps_its_entries_and_gives_the_group_what_the_mode_says(self):
+        import sys
+        from unittest.mock import patch
+        sys.path.insert(0, str(ROOT / "lib"))
+        import frp_egress_control as control
+        entry = lambda tag, perm, who=0xffffffff: struct.pack("<HHI", tag, perm, who)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "d"
+            path.mkdir()
+            # What earlier versions left: a named account may pass, the group may not list.
+            os.setxattr(path, "system.posix_acl_access", struct.pack("<I", 2) + entry(1, 7) + entry(2, 1, 34567)
+                        + entry(4, 1) + entry(16, 1) + entry(32, 0))
+            with patch.object(control.os, "chown"):
+                control._share(path, os.getgid(), 0o750)
+            acl = os.getxattr(path, "system.posix_acl_access")
+            entries = {(tag, who): perm for tag, perm, who in struct.iter_unpack("<HHI", acl[4:])}
+            self.assertEqual(entries[(4, 0xffffffff)], 5)
+            self.assertEqual(entries[(2, 34567)], 1)
+            self.assertEqual(entries[(32, 0xffffffff)], 0)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o750)
+
     def test_install_source_explicitly_grants_narrow_egress_library_traverse(self):
         text = INSTALLER.read_text(encoding="utf-8")
         name = "frp_server_ensure_sandbox_dirs() {"
@@ -46,9 +67,7 @@ class StaticPublicContract(unittest.TestCase):
         start = text.index(name)
         body = text[start : text.index("\n}\n", start) + 2]
         self.assertIn('lib_dir="$(frp_server_fs /usr/local/lib/drlink)"', body)
-        self.assertIn('for d in "$lib_dir" "$lib_dir/data" "$lib_dir/native"', body)
-        self.assertIn('chgrp drlink-run "$d"', body)
-        self.assertIn('chmod 0750 "$d"', body)
+        self.assertIn("frp_egress_control.share_program_files(", body)
         self.assertNotIn('chmod 0755 "$lib_dir"', body)
 
 
