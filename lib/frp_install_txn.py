@@ -422,8 +422,8 @@ def _restore_active(unit, item):
         current = _unit_state(unit)
         if current.get('query_errors'):
             return False
-        if current.get('active') != 'active':
-            return True
+        if current.get('active') in ('inactive', 'failed', 'unknown'):
+            return True         # anything else runs, or is about to be started again
         if not _systemctl(['stop', unit], timeout=60):
             current = _unit_state(unit)
             if current.get('query_errors'):
@@ -445,7 +445,15 @@ def _restore_active(unit, item):
     return True
 
 
-def apply_service_states(meta, skip=False):
+def _remove_enablement(root, unit):
+    """An absent unit leaves no link that starts it at boot."""
+    units = Path(root) / 'etc/systemd/system'
+    for link in [*units.glob('*.wants/' + unit), *units.glob('*.requires/' + unit)]:
+        if link.is_symlink():
+            link.unlink()
+
+
+def apply_service_states(meta, skip=False, root='/'):
     """Restore enabled/active semantics for project units after file restore."""
     if skip or not meta:
         return True
@@ -456,9 +464,22 @@ def apply_service_states(meta, skip=False):
         return True
     # Do not mutate services when their current state cannot be observed.
     # Later verification must not confuse a query failure with an absent unit.
+    answer = _run_systemctl_query(['show', '-p', 'Version', '--value'])
+    if answer is None or answer.returncode or not (answer.stdout or '').strip():
+        return False
     items = list(services.get('units') or [])
     if services.get('nginx'):
         items.append(services['nginx'])
+    try:
+        for item in items:
+            if item.get('unit') and not _unit_existed(item):
+                _remove_enablement(root, str(item['unit']))
+    except OSError:
+        return False
+    # Units are observed as the restored files describe them. Until this reload
+    # SELinux may refuse to say anything about a running unit whose file is gone.
+    if not _systemctl(['daemon-reload'], timeout=30):
+        return False
     for item in items:
         unit = str(item.get('unit') or '')
         if not unit:
@@ -466,8 +487,6 @@ def apply_service_states(meta, skip=False):
         current = _unit_state(unit)
         if current.get('query_errors'):
             return False
-    if not _systemctl(['daemon-reload'], timeout=30):
-        return False
     for item in services.get('units') or []:
         unit = str(item.get('unit') or '')
         if not unit:
@@ -549,7 +568,7 @@ def main(argv=None):
         'FRP_INSTALL_TXN_HOOK_SYSTEMCTL'
     )
     if args.apply_services:
-        if not apply_service_states(meta, skip=skip):
+        if not apply_service_states(meta, skip=skip, root=args.root):
             sys.stderr.write('ERROR: service-state restoration failed\n')
             return 1
         if not verify_service_states(meta, skip=skip):

@@ -17,6 +17,8 @@ ExecStart=/usr/local/lib/drlink/drlink-mcp-server
 Environment=DRLINK_MCP_LISTEN=127.0.0.1
 Environment=DRLINK_MCP_PORT=6103
 Environment=DRLINK_MCP_CONTROL_SOCKET=/run/drlink-mcp-control/mcp-control.sock
+# The local control authority runs with the interpreter that the installer chose.
+Environment=DRLINK_PYTHON=/usr/bin/python3
 Environment=DRLINK_MCP_NATIVE_OWNER_UNIT=drlink-mcp-bridge.service
 # The process that talks to the network gives up root once the local control
 # authority runs. That authority starts commands as the approved accounts.

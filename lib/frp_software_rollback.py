@@ -251,7 +251,7 @@ def _switch(root: Path, snapshot: Path, skip: bool, hook: str, approval) -> None
     if hook in _hooks():
         raise RuntimeError("simulated %s failure" % hook)
     _verify_files(root, meta, snapshot)
-    if not txn.apply_service_states(meta, skip=skip):
+    if not txn.apply_service_states(meta, skip=skip, root=root):
         raise RuntimeError("service-state restoration failed")
     if not txn.verify_service_states(meta, skip=skip):
         raise RuntimeError("service-state verification failed")

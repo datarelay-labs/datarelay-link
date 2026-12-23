@@ -1761,7 +1761,7 @@ frp_write_compatible_systemd_unit() {
 import re, sys
 from pathlib import Path
 path = Path(sys.argv[1])
-text = re.sub(r'(?m)^(ExecStart(?:Pre)?=-?)/usr/bin/python3(?=\s)',
+text = re.sub(r'(?m)^(ExecStart(?:Pre)?=-?|Environment=DRLINK_PYTHON=)/usr/bin/python3(?=\s)',
               lambda match: match.group(1) + sys.argv[2], path.read_text())
 path.write_text(text)
 PY
