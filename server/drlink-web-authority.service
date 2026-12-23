@@ -11,6 +11,8 @@ Type=simple
 User=drlink-web-authority
 Group=drlink-web-authority
 ExecStartPre=/usr/bin/python3 /usr/local/lib/drlink/frp_doctor.py --require-role server
+# The role is read from files that only root may see.
+PermissionsStartOnly=true
 ExecStart=/usr/bin/python3 /usr/local/lib/drlink/drlink_web_authority.py
 Restart=always
 RestartSec=1
