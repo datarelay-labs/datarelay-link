@@ -500,6 +500,19 @@ elif [[ -z "${FRP_UNINSTALL_HOOK_SYSTEMCTL:-}" ]] && ! command -v systemctl >/de
   SKIP_SYSTEMD=1
 fi
 
+# The optional Web package cannot work without Core. Its own uninstaller knows
+# its files, services and account; leaving them would strand a broken console.
+_web_uninstaller="$(frp_u_path /usr/local/lib/drlink/drlink_console_install.py)"
+if [[ -f "$_web_uninstaller" && ! -L "$_web_uninstaller" ]]; then
+  if ! DRLINK_WEB_INSTALL_ROOT="${FRP_UNINSTALL_TEST_ROOT:-}" \
+      DRLINK_WEB_INSTALL_SKIP_SYSTEMD="$SKIP_SYSTEMD" \
+      python3 -I "$_web_uninstaller" uninstall; then
+    echo "ERROR: optional Web Management could not be removed; Core was not changed." >&2
+    echo "FAILURE_CLASS=WEB_UNINSTALL_FAILED" >&2
+    exit 1
+  fi
+fi
+
 if [[ "$SKIP_SYSTEMD" != "1" ]]; then
   if ! frp_u_stop_product_units; then
     exit 1
