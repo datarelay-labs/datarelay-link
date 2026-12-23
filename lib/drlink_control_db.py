@@ -1384,15 +1384,36 @@ def ensure_ai_jobs_safety_schema(conn: sqlite3.Connection) -> bool:
                     "UPDATE ai_jobs SET authz_snapshot_version=? WHERE id=?",
                     (version, row["id"]),
                 )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_ai_jobs_claim "
+            "ON ai_jobs(status, client_id, created_at)"
+        )
+        # Result spool accounting, recovery and cleanup look at a few live results among
+        # all finished jobs. Plain indexes: SQLite 3.7 has no partial ones.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_ai_jobs_output_state "
+            "ON ai_jobs(output_state, status, output_cleanup_pending, output_size)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_ai_jobs_output_stage "
+            "ON ai_jobs(output_stage_name)"
+        )
         # Backfill target host from legacy payload JSON so claim can filter in SQL.
         # Use Python JSON parsing — Amazon Linux 2's Python sqlite3 build lacks the
         # SQLite JSON1 SQL functions, and Server init must not depend on them.
-        rows = list(
-            conn.execute(
-                "SELECT id, payload_json FROM ai_jobs "
-                "WHERE client_id IS NULL OR client_id = ''"
-            )
-        )
+        # Finished jobs are kept, so look through the claim index one status at a time
+        # instead of reading every stored job on each new connection.
+        rows = []
+        status = conn.execute("SELECT MIN(status) FROM ai_jobs").fetchone()[0]
+        while status is not None:
+            for missing in ("client_id IS NULL", "client_id = ''"):
+                rows.extend(conn.execute(
+                    "SELECT id, payload_json FROM ai_jobs WHERE status = ? AND " + missing,
+                    (status,),
+                ))
+            status = conn.execute(
+                "SELECT MIN(status) FROM ai_jobs WHERE status > ?", (status,)
+            ).fetchone()[0]
         for row in rows:
             job_id = row[0]
             client_id = _ai_job_client_id_from_payload(row[1])
@@ -1403,10 +1424,6 @@ def ensure_ai_jobs_safety_schema(conn: sqlite3.Connection) -> bool:
                 "AND (client_id IS NULL OR client_id = '')",
                 (client_id, job_id),
             )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_ai_jobs_claim "
-            "ON ai_jobs(status, client_id, created_at)"
-        )
     return True
 
 

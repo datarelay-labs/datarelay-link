@@ -7738,17 +7738,23 @@ class ControlPlane:
         job_args = (str(job_id),) if job_id else ()
         rows = list(self.conn.execute(
             "SELECT id,output_size,output_sha256,output_stage_name,output_state "
-            "FROM ai_jobs WHERE status='done' AND output_size IS NOT NULL "
-            "AND output_stage_name IS NOT NULL "
+            # "+status": use the stage name index, not the one listing every finished job.
+            "FROM ai_jobs WHERE +status='done' AND output_size IS NOT NULL "
+            "AND output_stage_name > '' "
             "AND COALESCE(output_state,'') NOT IN ('consumed','output_lost','output_expired')"
             + job_filter + " ORDER BY updated_at,id LIMIT ?",
             job_args + (row_limit,),
         ))
+        # Two equality lookups, because an OR would read every finished job.
         legacy_rows = list(self.conn.execute(
-            "SELECT id,updated_at FROM ai_jobs WHERE status='done' "
-            "AND output_size IS NULL AND COALESCE(output_state,'')=''"
-            + job_filter + " ORDER BY updated_at,id LIMIT ?",
-            job_args + (row_limit,),
+            "SELECT id,updated_at FROM ("
+            + " UNION ALL ".join(
+                "SELECT id,updated_at FROM ai_jobs WHERE status='done' "
+                "AND output_size IS NULL AND output_state" + missing + job_filter
+                for missing in (" IS NULL", "=''")
+            )
+            + ") ORDER BY updated_at,id LIMIT ?",
+            job_args * 2 + (row_limit,),
         ))
         repaired = lost = legacy_recovered = 0
         bytes_examined = 0
@@ -7908,7 +7914,7 @@ class ControlPlane:
             raise ControlPlaneError("AI result spool path is not a directory")
         referenced = {
             str(row[0]) for row in self.conn.execute(
-                "SELECT output_stage_name FROM ai_jobs WHERE output_stage_name IS NOT NULL"
+                "SELECT output_stage_name FROM ai_jobs WHERE output_stage_name > ''"
             )
         }
         expired_rows = list(self.conn.execute(
@@ -7929,7 +7935,7 @@ class ControlPlane:
         pending_cleanup = list(self.conn.execute(
             "SELECT id,output_stage_name FROM ai_jobs "
             "WHERE output_state IN ('output_expired','output_lost') "
-            "AND output_cleanup_pending=1 LIMIT ?", (max(1, int(max_entries)),)
+            "AND status='done' AND output_cleanup_pending=1 LIMIT ?", (max(1, int(max_entries)),)
         ))
         removed = deferred = 0
         for row in pending_cleanup:
