@@ -206,6 +206,9 @@ def _unit_state(unit):
         enabled = _run_systemctl_query(['is-enabled', unit])
         if enabled is not None and (enabled.stdout or '').strip():
             state['enabled'] = (enabled.stdout or '').strip() or None
+        elif enabled is not None and enabled.returncode and state['load_state'] == 'not-found':
+            # systemd before 253 names an absent unit only on standard error.
+            state['enabled'] = 'not-found'
         else:
             state['query_errors'].append('enabled')
     except (OSError, subprocess.SubprocessError):

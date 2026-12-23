@@ -2,6 +2,7 @@
 """Fail closed when installer rollback cannot observe systemd state."""
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -24,6 +25,15 @@ class InstallTransactionStateQueryTests(unittest.TestCase):
         with mock.patch.object(frp_install_txn, "_run_systemctl_query", return_value=None):
             state = frp_install_txn._unit_state("drlink-server.service")
         self.assertEqual(state["query_errors"], ["load_state", "enabled", "active"])
+
+    def test_an_absent_unit_is_known_when_systemd_names_it_only_on_standard_error(self):
+        def before_253(args, **_kwargs):
+            out = {"show": "not-found\n", "is-enabled": "", "is-active": "inactive\n"}[args[0]]
+            return subprocess.CompletedProcess(args, 0 if args[0] == "show" else 1, out, "No such file or directory\n")
+
+        with mock.patch.object(frp_install_txn, "_run_systemctl_query", side_effect=before_253):
+            state = frp_install_txn._unit_state("drlink-server.service")
+        self.assertEqual((state["query_errors"], state["enabled"], state["existed"]), ([], "not-found", False))
 
     def test_snapshot_rejects_unknown_state_before_writing_snapshot_files(self):
         with tempfile.TemporaryDirectory() as tmp:

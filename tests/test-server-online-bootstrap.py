@@ -144,7 +144,7 @@ echo EXACT_OFFLINE_BUNDLE_EXECUTION=PASS
         self.assertEqual(len(assets), 4)
         mcp_assets = [ROOT / f'lib/native/{t}/{n}'
                       for t in ('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu')
-                      for n in ('drlink-mcp-server', 'mcp-server-build.json', 'drlink-egress-worker')]
+                      for n in ('drlink-mcp-server', 'mcp-server-build.json', 'drlink-egress-worker', 'drlink-relay')]
         self.assertLess(ONLINE.stat().st_size+core.stat().st_size+
                         sum(x.stat().st_size for x in assets + mcp_assets),
                         OFFLINE.stat().st_size*0.8)
@@ -157,7 +157,7 @@ echo EXACT_OFFLINE_BUNDLE_EXECUTION=PASS
         # a prefix even when the excluded payload is absent.
         rows = re.findall(r'^\s*"([^"|]+)\|[0-9a-f]{64}\|[0-9]+"\s*$',
                           ONLINE.read_text(), re.M)
-        self.assertEqual(len(rows), 10)
+        self.assertEqual(len(rows), 12)
         self.assertEqual(len(rows), len(set(rows)))
         offline = OFFLINE.read_bytes()
         offset = 0
@@ -190,7 +190,7 @@ echo EXACT_OFFLINE_BUNDLE_EXECUTION=PASS
         self.assertEqual(len(host_frp), 1)
         # Host architecture first; the other architecture is needed to rebuild
         # the exact offline installer. Every expected artifact must occur once.
-        names = ('drlink-egress-worker', 'drlink-mcp-server', 'mcp-server-build.json')
+        names = ('drlink-egress-worker', 'drlink-relay', 'drlink-mcp-server', 'mcp-server-build.json')
         expected = ['dist/bootstrap-server-core.tar'] + host_frp
         expected += [f'lib/native/{t}/{name}' for t in (target, other) for name in names]
         expected += [rel for rel in frp_assets if rel not in host_frp]

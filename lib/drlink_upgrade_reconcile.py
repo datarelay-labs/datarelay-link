@@ -2631,8 +2631,9 @@ def build_client_inventory_from_control_plane(plane: ControlPlane) -> dict:
         note = str(client["description"] or "")
         services: dict[str, dict] = {}
         for svc in plane.conn.execute(
+            # A name published by hostname is no allocator service; the web manager serves it.
             "SELECT * FROM published_services "
-            "WHERE client_id = ? AND released = 0 ORDER BY name COLLATE NOCASE",
+            "WHERE client_id = ? AND released = 0 AND publication_mode <> 'fqdn' ORDER BY name COLLATE NOCASE",
             (cid,),
         ):
             name = str(svc["name"] or "").strip()

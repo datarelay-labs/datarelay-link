@@ -8,6 +8,7 @@ import json
 import os
 import signal
 import shutil
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -654,15 +655,13 @@ class AiJobSafetyTests(unittest.TestCase):
         real_replace = os.replace
         late = []
 
+        # A real consumer already has its connection open when it unlinks the file.
+        consumer = sqlite3.connect(self.server_tmp + "/var/lib/drlink/drlink.db", timeout=30, isolation_level=None, check_same_thread=False)
+        self.addCleanup(consumer.close)
+
         def commit_consumed():
-            consumer = ControlPlane(self.server_tmp)
-            try:
-                with consumer.batch():
-                    consumer.conn.execute(
-                        "UPDATE ai_jobs SET output_state='consumed',output_stage_name=NULL WHERE id=?",
-                        (job_id,))
-            finally:
-                consumer.close()
+            consumer.execute(
+                "UPDATE ai_jobs SET output_state='consumed',output_stage_name=NULL WHERE id=?", (job_id,))
 
         def consumer_wins(source, destination):
             real_replace(source, final)

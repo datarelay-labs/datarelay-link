@@ -227,6 +227,16 @@ class HsiServiceHostnames(unittest.TestCase):
         self.assertEqual(row["publication_mode"],"fqdn")
         self.assertEqual(self.plane.conn.execute("SELECT COUNT(*) FROM port_reservations").fetchone()[0],0)
 
+    def test_a_restored_server_with_a_hostname_can_be_updated(self):
+        import drlink_upgrade_reconcile as ur
+        cfg = Path(self.tmp, "etc/drlink/config.json")
+        cfg.write_text(json.dumps({"role": "server", "publication_domain": "web.example.com"}))
+        self.plane.reserve_pending_web_publication(
+            OWNER_A, "portal", destination="this-host", service="https", enabled=True)
+        restored = ur.build_client_inventory_from_control_plane(self.plane)
+        self.assertEqual(restored["clients"][OWNER_A]["services"], {})
+        self.assertEqual(ur.preview_upgrade_reconciliation(self.plane, restored)["pending_web_conflicts"], [])
+
     def test_pending_fqdn_rejects_old_registry_association_and_health_claim(self):
         import drlink_upgrade_reconcile as ur
         import drlink_mgmt_sync as mgmt
