@@ -50,7 +50,7 @@ test('Login, MFA confirmation and cookie-backed GET /session verify Core actor b
  const login=source.split('function Login(',2)[1].split('function AuthScaffold(',1)[0]
    .split('function Metric(',1)[0];
  const app=source.split('function App()',2)[1];
- assert.match(source,/import \{observedAuthenticatedWebSession,observedWebMfaChallenge,observedWebMfaCompletion\} from "\.\/uxb-web-session"/);
+ assert.match(source,/import \{observedAuthenticatedWebSession,observedWebLoginChallenge,observedWebMfaChallenge,observedWebMfaCompletion,type ObservedWebLoginChallenge\} from "\.\/uxb-web-session"/);
  assert.match(login,/const observed=observedAuthenticatedWebSession\(d\);/);
  assert.match(login,/if\(!observed\)throw new Error\("Core authenticated session/);
  assert.match(login,/csrf=observed\.csrf_token;onLogin\(observed\.operator\)/);
@@ -113,4 +113,14 @@ test('R2.2 Core MFA completion must supply ten unique canonical recovery codes w
  assert.match(source,/const completed=observedWebMfaCompletion\(d\);/);
  assert.match(source,/csrf=completed\.session\.csrf_token;setRecoveryCodes\(completed\.recovery_codes\)/);
  assert.match(source,/setPendingOperator\(completed\.session\.operator\)/);
+});
+
+test('Password step yields only a bounded pre-session challenge, never a role or CSRF token',()=>{
+ const pending={mfa_challenge_required:true,challenge_token:'C'.repeat(43),expires_at:'2026-12-23T01:02:03Z'};
+ assert.deepEqual(auth.observedWebLoginChallenge({...pending,totp_secret:'NO_EXPORT'}),pending);
+ for(const bad of [null,[],{},{...pending,mfa_challenge_required:'true'},{...pending,challenge_token:'short'},
+  {...pending,expires_at:'soon'},{...pending,csrf_token:'a'.repeat(64)},{...pending,session_id:base.session_id},
+  {...pending,mfa_setup_required:true}])
+  assert.equal(auth.observedWebLoginChallenge(bad),null,JSON.stringify(bad));
+ assert.equal(auth.observedAuthenticatedWebSession(pending),null);
 });

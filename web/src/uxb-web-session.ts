@@ -80,3 +80,20 @@ export function observedWebMfaCompletion(input:unknown):{
     ||new Set(codes).size!==10)return null;
   return {session,recovery_codes:[...codes]};
 }
+
+/** Password accepted, second factor still pending: a PRE-SESSION challenge.
+ * It carries no role, CSRF token or operator. A reply that mixes a challenge
+ * with session or enrollment fields is not a valid second-step prompt. */
+export type ObservedWebLoginChallenge={
+  mfa_challenge_required:true,challenge_token:string,expires_at:string
+};
+export function observedWebLoginChallenge(input:unknown):ObservedWebLoginChallenge|null{
+  if(input===null||typeof input!=="object"||Array.isArray(input))return null;
+  const value=input as Record<string,unknown>;
+  if(value.mfa_challenge_required!==true||value.mfa_setup_required===true
+    ||value.session_id!==undefined||value.csrf_token!==undefined
+    ||typeof value.challenge_token!=="string"||!ENROLLMENT.test(value.challenge_token)
+    ||!isObservedAbsoluteTime(value.expires_at))return null;
+  return {mfa_challenge_required:true,challenge_token:value.challenge_token,
+    expires_at:value.expires_at};
+}

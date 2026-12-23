@@ -101,6 +101,12 @@ class V30WebSaasUxContractTests(unittest.TestCase):
         exact = set(
             re.findall(r'if (?:path|parsed\.path) == "(/api/v1/[a-z0-9/_-]+)"', server)
         )
+        # One handler may serve several exact paths: `path in ("...", "...")`.
+        for group in re.findall(r'if (?:path|parsed\.path) in \(([^)]*)\)', server):
+            exact.update(re.findall(r'"(/api/v1/[a-z0-9/_-]+)"', group))
+        # A route may also be compared through its module-level constant.
+        for name in re.findall(r'if (?:path|parsed\.path) == ([A-Z][A-Z0-9_]+):', server):
+            exact.update(re.findall(r'(?m)^%s = "(/api/v1/[a-z0-9/_-]+)"$' % name, server))
         prefix = set(
             re.findall(r'if (?:path|parsed\.path)\.startswith\("(/api/v1/[a-z0-9/_-]+)"\)', server)
         )
