@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -452,7 +453,7 @@ class Agent(Base):
         answers, naps = [], []
         with mock.patch.object(agent_module, "supported", return_value=True), \
                 mock.patch.object(agent_module, "Connection", return_value=self.connection), \
-                mock.patch.object(agent_module.time, "sleep", side_effect=naps.append), \
+                mock.patch.object(agent_module, "time", mock.Mock(sleep=naps.append, monotonic=time.monotonic)), \
                 mock.patch.object(self.connection, "running", side_effect=lambda: answers.pop(0)):
             ask = self.connection.request
             name = ask({})["connection"]["services"][0]["name"]

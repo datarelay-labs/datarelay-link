@@ -710,9 +710,15 @@ class SQLiteFixedTcpRuntimeTests(unittest.TestCase):
             receipts = list(pool.map(one, range(concurrency)))
         self.assertEqual(receipts, [payload] * concurrency)
         self.assertEqual(len(self.connect_attempts), concurrency)
-        # The audit log records both admission and terminal status per session.
-        audits = [json.loads(line) for line in self.log_path.read_text().splitlines()]
-        allowed = [row for row in audits if row.get("decision") == EG.DECISION_ALLOW]
+        # The audit log records both admission and terminal status per session; the
+        # terminal one is written after the client has already read its last byte.
+        deadline = time.monotonic() + 10
+        while True:
+            audits = [json.loads(line) for line in self.log_path.read_text().splitlines()]
+            allowed = [row for row in audits if row.get("decision") == EG.DECISION_ALLOW]
+            if len(allowed) >= 2 * concurrency or time.monotonic() > deadline:
+                break
+            time.sleep(0.02)
         self.assertEqual(len(allowed), 2 * concurrency, audits)
         self.assertEqual(len({row["connection_id"] for row in allowed}), concurrency)
 
