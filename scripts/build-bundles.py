@@ -135,6 +135,7 @@ files=[
  'server/drlink-relay.socket',
  'server/drlink-relay.service',
  'server/drlink-relay-launch',
+ 'server/drlink-frontend.cil',
  'server/drlink-web-authority.socket',
  'server/drlink-web-authority.service',
  'server/drlink-web-manager.socket',

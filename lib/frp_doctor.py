@@ -4077,7 +4077,7 @@ def check_mcp_tls(report, paths):
         if db_file.is_file():
             conn = sqlite3.connect("file:%s?mode=ro" % db_file.as_posix(), uri=True)
             conn.row_factory = sqlite3.Row
-            plane = ControlPlane(paths.root or None, conn=conn)
+            plane = ControlPlane(paths.root or None, read_only=True, conn=conn)
         status_map = {'PASS': PASS, 'FAIL': FAIL, 'WARN': WARN, 'INFO': INFO}
         for check in mcp_tls.doctor_checks(plane, paths.root or None):
             report.add(

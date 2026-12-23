@@ -759,7 +759,7 @@ class ControlPlane:
         self._ai_spool_sweep_lock = threading.Lock()
         self._ai_spool_sweep_at = 0.0
         self._request_spool_maintenance = spool_maintenance
-        if not self._read_only and self.conn is not None:
+        if not read_only and self.conn is not None:
             if spool_maintenance is not None:
                 spool_maintenance.maintain(self)
             elif self._ai_spool_retention_valid():
@@ -6375,6 +6375,20 @@ class ControlPlane:
         with self._db_lock:
             return self._complete_oauth_pending_browser_locked(token)
 
+    def _claim_oauth_row(self, table: str, key: str, value: str, column: str, unclaimed: str, now: str):
+        """Take a one-time row, or return None when another request already has it.
+
+        The write lock is held from the check to the change, across threads'
+        connections and Bridge processes. UPDATE ... RETURNING would say the same in
+        one statement, but needs SQLite 3.35: Enterprise Linux 8 and 9 have less.
+        """
+        with self._db_lock, self.batch():
+            row = self.conn.execute(
+                "SELECT * FROM %s WHERE %s = ? AND %s" % (table, key, unclaimed), (value,)).fetchone()
+            if row is not None:
+                self.conn.execute("UPDATE %s SET %s = ? WHERE %s = ?" % (table, column, key), (now, value))
+        return row
+
     def _complete_oauth_pending_browser_locked(self, token: str) -> dict:
         row = self.conn.execute(
             "SELECT * FROM ai_oauth_pending WHERE completion_token = ?", (token,)
@@ -6402,15 +6416,8 @@ class ControlPlane:
                 "unbound": principal is None or principal["name"] == OAUTH_UNBOUND_PRINCIPAL,
             }
         now = utc_now_iso()
-        # Statement-scoped claim: RETURNING proves this request owns the row.
-        # Do not use connection-global SELECT changes() under threaded handlers.
-        cur = self.conn.execute(
-            "UPDATE ai_oauth_pending SET consumed_at = ? "
-            "WHERE id = ? AND consumed_at = '' "
-            "RETURNING status, redirect_uri, state, code_plain",
-            (now, row["id"]),
-        )
-        claimed = cur.fetchone()
+        claimed = self._claim_oauth_row(
+            "ai_oauth_pending", "id", row["id"], "consumed_at", "consumed_at = ''", now)
         if claimed is None:
             raise ControlPlaneError("OAuth continuation already used")
         status = str(claimed["status"] or "")
@@ -6547,11 +6554,8 @@ class ControlPlane:
             return None
         # Atomically claim the code, including across concurrent exchange
         # requests. Wrong PKCE/client/redirect/resource never reach this step.
-        claimed = self.conn.execute(
-            "UPDATE ai_oauth_codes SET used_at = ? "
-            "WHERE code_hash = ? AND used_at IS NULL RETURNING code_hash",
-            (utc_now_iso(), digest),
-        ).fetchone()
+        claimed = self._claim_oauth_row(
+            "ai_oauth_codes", "code_hash", digest, "used_at", "used_at IS NULL", utc_now_iso())
         if claimed is None:
             return None
         if first_identity_proven:
@@ -6598,12 +6602,8 @@ class ControlPlane:
         # Claim the presented refresh token atomically before anything is issued. The SELECT
         # above only validates; two requests (threads or Bridge worker processes) can both
         # pass it, and only one of them may redeem the token (AUD-21 D7).
-        claimed = self.conn.execute(
-            "UPDATE ai_oauth_tokens SET revoked_at = ? "
-            "WHERE token_hash = ? AND kind = 'refresh' AND revoked_at IS NULL "
-            "RETURNING token_hash",
-            (now, digest),
-        ).fetchone()
+        claimed = self._claim_oauth_row(
+            "ai_oauth_tokens", "token_hash", digest, "revoked_at", "kind = 'refresh' AND revoked_at IS NULL", now)
         if claimed is None:
             return None
         # Rotate: revoke presented refresh (+ sibling access tokens for same client/resource).
@@ -9811,9 +9811,10 @@ class ControlPlane:
             try:
                 cleanup_candidate()
             except OSError as cleanup_error:
-                validation_error.add_note(
-                    "temporary validation database cleanup also failed: %s" % cleanup_error
-                )
+                if hasattr(validation_error, "add_note"):  # Python 3.11
+                    validation_error.add_note(
+                        "temporary validation database cleanup also failed: %s" % cleanup_error
+                    )
             raise
         try:
             cleanup_candidate()

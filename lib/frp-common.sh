@@ -1997,6 +1997,11 @@ frp_server_python_package_for_module() {
       printf 'python3-acme'
       ;;
     cryptography)
+      if frp_el8_family; then
+        # Like PyYAML, the platform package belongs to Python 3.6.
+        frp_el8_cryptography_package "$(frp_target_python_mm)"
+        return
+      fi
       printf 'python3-cryptography'
       ;;
     *)
@@ -2047,6 +2052,19 @@ frp_el8_pyyaml_package() {
     *)
       echo "ERROR: no EL8 PyYAML package for Python ${mm:-unknown}." >&2
       echo "Refusing python3-pyyaml because it does not match the interpreter Data Relay Link will run." >&2
+      return 1
+      ;;
+  esac
+}
+
+frp_el8_cryptography_package() {
+  case "$1" in
+    3.8) printf 'python38-cryptography' ;;
+    3.9) printf 'python39-cryptography' ;;
+    3.11) printf 'python3.11-cryptography' ;;
+    3.12) printf 'python3.12-cryptography' ;;
+    *)
+      echo "ERROR: no EL8 cryptography package for Python ${1:-unknown}." >&2
       return 1
       ;;
   esac
@@ -2124,7 +2142,7 @@ frp_collect_missing_python_packages() {
 
 frp_is_optional_acme_python_package() {
   case "$1" in
-    python3-acme|python3-cryptography) return 0 ;;
+    python3-acme|python3*-cryptography) return 0 ;;
     *) return 1 ;;
   esac
 }

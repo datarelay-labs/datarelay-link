@@ -86,16 +86,25 @@ NGINX_HTTP_NAME_HASH = '    server_names_hash_bucket_size 512;\n    server_names
 
 
 def find_stream_module_path():
-    """Return the installed nginx stream module without consulting host config."""
+    """Return an installed nginx stream module that can read the TLS server name.
+
+    nginx 1.14 of Enterprise Linux 8 ships a stream module without ssl_preread,
+    which refuses the whole configuration, so its presence alone is not enough.
+    """
     configured = str(os.environ.get('DRLINK_NGINX_STREAM_MODULE') or '').strip()
-    candidates = ([configured] if configured else []) + [
+    if configured and Path(configured).is_file():
+        return configured
+    candidates = [
         '/usr/lib/nginx/modules/ngx_stream_module.so',
         '/usr/lib64/nginx/modules/ngx_stream_module.so',
         '/usr/lib/x86_64-linux-gnu/nginx/modules/ngx_stream_module.so',
     ]
     for candidate in candidates:
-        if candidate and Path(candidate).is_file():
-            return candidate
+        try:
+            if b'ssl_preread' in Path(candidate).read_bytes():
+                return candidate
+        except OSError:
+            continue
     return ''
 
 
@@ -1559,6 +1568,19 @@ def _web_publishing_marker(settings):
     return settings_marker(settings)
 
 
+def _nginx_can_reject_handshakes():
+    """ssl_reject_handshake exists since nginx 1.19.4; Ubuntu 22.04 and Enterprise Linux 8 have less."""
+    import shutil
+    import subprocess
+    nginx=shutil.which('nginx') or '/usr/sbin/nginx'
+    try:
+        shown=subprocess.run([nginx,'-v'],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=10,check=False).stdout
+    except (OSError,subprocess.SubprocessError):
+        return True
+    version=re.search(rb'nginx/(\d+)\.(\d+)\.(\d+)',shown)
+    return version is None or tuple(map(int,version.groups()))>=(1,19,4)
+
+
 def _web_publishing_servers(settings,root,*,http_port):
     """Servers in front of the web relay. They hold certificates, not routes.
 
@@ -1590,12 +1612,16 @@ def _web_publishing_servers(settings,root,*,http_port):
     servers=[]
     listen='unix:'+WEB_FRONTEND_RUNTIME+'/web-tls.sock ssl proxy_protocol'
     if settings['scopes']:
+        # A name that no certificate covers gets no answer.
+        path=_require_abs_path(settings['scopes'][0]['file'],'web_certificate')
+        refuse='ssl_reject_handshake on;' if _nginx_can_reject_handshakes() else (
+            'ssl_certificate %s;\n        ssl_certificate_key %s;\n        return 444;' % (path,path))
         servers.append("""
     server {
         listen %s default_server;
-        ssl_reject_handshake on;
+        %s
     }
-""" % listen)
+""" % (listen,refuse))
     for scope in settings['scopes']:
         for name in scope['names']:
             _web_ingress_name(name[2:] if name.startswith('*.') else name)

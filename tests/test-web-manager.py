@@ -198,6 +198,11 @@ class Manager(Base):
         with self.assertRaisesRegex(ValueError, "unmanaged inline HTTP virtual host"):
             frontend._review_inline_http_servers(foreign.replace(frontend.WEB_FRONTEND_RUNTIME, "/run/other"),
                                                  frontend._nginx_nodes(foreign.replace(frontend.WEB_FRONTEND_RUNTIME, "/run/other")))
+        with mock.patch.object(frontend, "_nginx_can_reject_handshakes", return_value=False):  # nginx before 1.19.4
+            old = "http {\n" + frontend._web_publishing_servers({**settings, "ipv6": True, "http6": True}, self.root, http_port=80) + "}\n"
+        self.assertNotIn("ssl_reject_handshake", old)
+        self.assertRegex(old, r"default_server;\s+ssl_certificate \S+;\s+ssl_certificate_key \S+;\s+return 444;")
+        frontend._review_inline_http_servers(old, frontend._nginx_nodes(old))
         for word in ("one.example.com", "two.example.com", self.lane_record(ONE)["address"], "10.0.0.0"):
             self.assertNotIn(word, text)
         with self.change():

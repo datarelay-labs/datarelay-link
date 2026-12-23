@@ -754,7 +754,7 @@ class BundleBuilder:
             if db_file.is_file():
                 conn = sqlite3.connect("file:%s?mode=ro" % db_file.as_posix(), uri=True)
                 conn.row_factory = sqlite3.Row
-                plane = ControlPlane(root, conn=conn)
+                plane = ControlPlane(root, read_only=True, conn=conn)
             try:
                 meta = mcp_tls.support_bundle_public_meta(plane, self.root)
             finally:

@@ -24,6 +24,7 @@ for f in \
   "$BASE_DIR/lib/drlink_web_publication.py" \
   "$BASE_DIR/lib/drlink_web_files.py" \
   "$BASE_DIR/server/drlink-relay-launch" \
+  "$BASE_DIR/server/drlink-frontend.cil" \
   "$BASE_DIR/server/drlink-access.service" \
   "$BASE_DIR/server/drlink-egress.service" \
   "$BASE_DIR/server/drlink-tcp-egress.service" \
@@ -290,6 +291,11 @@ frp_server_install_manifest_files() {
         mkdir -p "$(dirname "$dest_path")"
         install -m "$mode" "$BASE_DIR/$src" "$dest_path"
         ;;
+      usr/bin/*)
+        dest_path="$(frp_server_fs "/$rel")"
+        mkdir -p "$(dirname "$dest_path")"
+        install -m "$mode" "$BASE_DIR/$src" "$dest_path"
+        ;;
     esac
   done < <(frp_server_upgrade_destinations "$BASE_DIR")
 }
@@ -355,15 +361,33 @@ frp_nginx_bin() {
 
 frp_nginx_stream_module_path() {
   local candidate
-  for candidate in "${DRLINK_NGINX_STREAM_MODULE:-}" \
-    /usr/lib/nginx/modules/ngx_stream_module.so \
+  if [[ -n "${DRLINK_NGINX_STREAM_MODULE:-}" && -f "$DRLINK_NGINX_STREAM_MODULE" ]]; then
+    printf '%s' "$DRLINK_NGINX_STREAM_MODULE"
+    return 0
+  fi
+  # nginx 1.14 of Enterprise Linux 8 has a stream module that cannot read TLS
+  # server names, so the module must also know the directive.
+  for candidate in /usr/lib/nginx/modules/ngx_stream_module.so \
     /usr/lib64/nginx/modules/ngx_stream_module.so \
     /usr/lib/x86_64-linux-gnu/nginx/modules/ngx_stream_module.so; do
-    [[ -n "$candidate" && -f "$candidate" ]] || continue
+    grep -qs ssl_preread "$candidate" || continue
     printf '%s' "$candidate"
     return 0
   done
   return 1
+}
+
+frp_el8_choose_nginx_stream() {
+  # The default nginx of Enterprise Linux 8 (1.14) cannot publish web services.
+  # Called only while no nginx is installed; a module stream that the operator
+  # already enabled is refused by the package manager and stays as it is.
+  local bin stream
+  frp_el8_family && [[ "${PACKAGE_MANAGER:-}" == dnf ]] || return 0
+  bin="$(frp_package_manager_bin dnf)"
+  for stream in 1.24 1.22 1.20; do
+    frp_install_package_manager_command "$bin" -y module enable "nginx:${stream}" && return 0
+  done
+  return 0
 }
 
 frp_offer_nginx_stream_module() {
@@ -380,7 +404,10 @@ frp_offer_nginx_stream_module() {
     yum) (install_dependencies_yum nginx-mod-stream) || true ;;
   esac
   if ! frp_nginx_stream_module_path >/dev/null; then
-    echo "WARNING: nginx stream module unavailable; install it before 'set server web-publishing enabled'" >&2
+    echo "WARNING: no nginx stream module that reads TLS server names; install one before 'set server web-publishing enabled'" >&2
+    if frp_el8_family; then
+      echo "WARNING: on Enterprise Linux 8 it is part of the nginx:1.24 module stream" >&2
+    fi
   fi
   return 0
 }
@@ -659,7 +686,10 @@ frp_ensure_nginx() {
   frp_packages_for_missing "$PACKAGE_MANAGER"
   case "$PACKAGE_MANAGER" in
     apt) install_dependencies_apt "${PACKAGES[@]}" ;;
-    dnf) install_dependencies_dnf "${PACKAGES[@]}" ;;
+    dnf)
+      frp_el8_choose_nginx_stream
+      install_dependencies_dnf "${PACKAGES[@]}"
+      ;;
     yum) install_dependencies_yum "${PACKAGES[@]}" ;;
     *)
       echo "ERROR: unsupported package manager: ${PACKAGE_MANAGER}" >&2
@@ -2207,6 +2237,30 @@ frp_server_prepare_mcp_executor() {
   return 0
 }
 
+frp_server_selinux_policy() {
+  # Hosts with SELinux: let the confined nginx reach this product's local services.
+  local policy="$BASE_DIR/server/drlink-frontend.cil" marker digest d
+  frp_server_test_mode && return 0
+  command -v selinuxenabled >/dev/null 2>&1 && selinuxenabled || return 0
+  [[ -f "$policy" ]] || policy=/usr/local/lib/drlink/drlink-frontend.cil
+  marker=/var/lib/drlink/selinux-policy.sha256
+  digest="$(frp_file_sha256 "$policy")" || return 1
+  if [[ "$(cat "$marker" 2>/dev/null)" != "$digest" ]] || ! semodule -l | grep -q '^drlink-frontend\b'; then
+    echo "Loading SELinux policy module drlink-frontend..."
+    if ! semodule -i "$policy"; then
+      echo "ERROR: the SELinux policy module for the frontend could not be loaded" >&2
+      return 1
+    fi
+    printf '%s\n' "$digest" >"$marker"
+    chmod 600 "$marker"
+  fi
+  mkdir -p -m 0700 /var/lib/drlink/nginx || return 1
+  for d in /var/lib/drlink/nginx /run/drlink/frontend /run/drlink-frontend /run/drlink-relay \
+    /usr/local/lib/drlink/drlink-relay-launch; do
+    [[ ! -e "$d" ]] || restorecon -R "$d" || return 1
+  done
+}
+
 frp_server_ensure_sandbox_dirs() {
   # Persistent paths listed in unit ReadWritePaths must exist before systemd
   # starts the allocator/frontend. Missing dirs cause status=226/NAMESPACE.
@@ -2276,6 +2330,7 @@ PY
       done
     fi
     [[ "$granted" == 1 ]] || chmod 0711 "$var_lib" || return 1
+    frp_server_selinux_policy || return 1
     for d in "$var_log" "$run_dir"; do
       if ! frp_service_user_can_traverse "$d"; then
         echo "ERROR: $d is not reachable for services without root" >&2

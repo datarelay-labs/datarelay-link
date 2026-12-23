@@ -471,8 +471,9 @@ def prerequisites(root, cfg):
     if frontend.normalize_deployment_mode(cfg.get("deployment_mode")) != "single443":
         raise WebManagerError("web publishing requires the single443 deployment mode")
     if not frontend.find_stream_module_path():
-        raise WebManagerError("the nginx stream module is not installed "
-                              "(Debian/Ubuntu: libnginx-mod-stream, RHEL family: nginx-mod-stream)")
+        raise WebManagerError("no nginx stream module that reads TLS server names is installed "
+                              "(Debian/Ubuntu: libnginx-mod-stream; RHEL family: nginx-mod-stream, "
+                              "on Enterprise Linux 8 from the nginx:1.24 module stream)")
     version = re.match(r"systemd (\d+)", subprocess.run(["systemctl", "--version"], stdout=subprocess.PIPE, timeout=20,
                                                         check=False).stdout.decode("utf-8", "replace"))
     if not version or int(version[1]) < 239:

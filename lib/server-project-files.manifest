@@ -96,6 +96,7 @@ project usr/local/lib/drlink/drlink_web_manager.py 0644 lib/drlink_web_manager.p
 project usr/local/lib/drlink/drlink_web_agent.py 0644 lib/drlink_web_agent.py python
 project usr/local/lib/drlink/drlink_web_files.py 0644 lib/drlink_web_files.py python
 project usr/local/lib/drlink/drlink-relay-launch 0755 server/drlink-relay-launch none
+project usr/local/lib/drlink/drlink-frontend.cil 0644 server/drlink-frontend.cil none
 project usr/local/lib/drlink/drlink_mcp_tls_renew.py 0755 lib/drlink_mcp_tls_renew.py python
 project usr/local/lib/drlink/frp_infrastructure_ports.py 0644 lib/frp_infrastructure_ports.py python
 project usr/local/lib/drlink/frp_ctl_repl.py 0644 lib/frp_ctl_repl.py python
@@ -165,6 +166,8 @@ project usr/local/lib/drlink/frp-update 0755 tools/frp-update bash
 project usr/local/lib/drlink/frp-upstream 0755 tools/frp-upstream bash
 project usr/local/lib/drlink/frpctl 0755 tools/frpctl bash
 project usr/local/bin/drlink 0755 tools/drlink bash
+# sudo on Enterprise Linux does not look in /usr/local/bin.
+project usr/bin/drlink 0755 tools/drlink bash
 generated etc/drlink/config.json - - none
 generated etc/frp/frps.toml - - none
 generated etc/drlink/frontend.conf - - none

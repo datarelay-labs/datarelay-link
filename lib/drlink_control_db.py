@@ -68,7 +68,8 @@ class ConnectionWriter:
                 failure = sqlite3.OperationalError(
                     "writer transaction rollback could not be confirmed"
                 )
-                failure.add_note("rollback error type: %s" % type(rollback_error).__name__)
+                if hasattr(failure, "add_note"):  # Python 3.11
+                    failure.add_note("rollback error type: %s" % type(rollback_error).__name__)
                 raise failure from operation_error
             raise
 
@@ -1073,7 +1074,8 @@ def _connection_setup(conn):
         except sqlite3.Error as close_error:
             # Preserve the original setup failure; make cleanup uncertainty
             # visible without disclosing database contents or replacing it.
-            failure.add_note("SQLite connection close failed: " + type(close_error).__name__)
+            if hasattr(failure, "add_note"):  # Python 3.11
+                failure.add_note("SQLite connection close failed: " + type(close_error).__name__)
         raise
 
 
