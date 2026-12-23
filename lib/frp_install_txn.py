@@ -31,6 +31,7 @@ UNIT_NAMES = (
     'drlink-tcp-egress.service',
     'drlink-frontend.service',
     'drlink-mcp-bridge.service',
+    'drlink-mcp-tls-renew.timer',
     'drlink-web-manager.socket',
     'drlink-web-manager.service',
     'drlink-web-authority.socket',
@@ -448,7 +449,8 @@ def _restore_active(unit, item):
 def _remove_enablement(root, unit):
     """An absent unit leaves no link that starts it at boot."""
     units = Path(root) / 'etc/systemd/system'
-    for link in [*units.glob('*.wants/' + unit), *units.glob('*.requires/' + unit)]:
+    for directory in [*units.glob('*.wants'), *units.glob('*.requires')]:
+        link = directory / unit  # a pattern would not match a link to a missing file
         if link.is_symlink():
             link.unlink()
 
