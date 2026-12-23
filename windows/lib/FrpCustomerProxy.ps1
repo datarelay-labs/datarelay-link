@@ -30,7 +30,7 @@ function ConvertTo-FrpCustomerProxy {
         $name.Length -le 253 -and $name -match '^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$'
     }
     if (-not $valid) { throw 'ERROR: Proxy host is invalid.' }
-    $user, $password = $login.Split(@(':'), 2)
+    $user, $password = $login.Split([char[]]':', 2)
     return (New-FrpCustomerProxy -Name $name.ToLowerInvariant() -Port $port `
         -User ([uri]::UnescapeDataString([string]$user)) -Password ([uri]::UnescapeDataString([string]$password)))
 }
