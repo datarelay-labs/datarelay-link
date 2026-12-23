@@ -189,6 +189,18 @@ class PayloadFloorTests(Base):
         cfg.assert_server_execution_payload_compatible(
             self.root, self.payload(drlink_control_db.UEI_SECURITY_FLOOR))
 
+    def test_a_failed_first_installation_can_be_undone_but_an_approval_keeps_the_floor(self):
+        nothing = self.tmp / "nothing"
+        nothing.mkdir()
+        with mock.patch.object(cfg, "server_execution_floor_required", return_value=True):  # its database remains
+            self.live(None)
+            cfg.assert_server_execution_payload_compatible(self.root, nothing)
+            with self.assertRaises(cfg.ConfigError):
+                cfg.assert_server_execution_payload_compatible(self.root, self.payload(1))
+            self.live(record(GEN1))
+            with self.assertRaises(cfg.ConfigError):
+                cfg.assert_server_execution_payload_compatible(self.root, nothing)
+
     def test_floor_is_not_enforced_before_any_approval_exists(self):
         self.live(None)
         cfg.assert_server_execution_payload_compatible(self.root, self.payload(1))

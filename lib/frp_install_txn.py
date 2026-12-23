@@ -453,7 +453,7 @@ def _remove_enablement(root, unit):
             link.unlink()
 
 
-def apply_service_states(meta, skip=False, root='/'):
+def apply_service_states(meta, skip=False, root=None):
     """Restore enabled/active semantics for project units after file restore."""
     if skip or not meta:
         return True
@@ -472,7 +472,7 @@ def apply_service_states(meta, skip=False, root='/'):
         items.append(services['nginx'])
     try:
         for item in items:
-            if item.get('unit') and not _unit_existed(item):
+            if root is not None and item.get('unit') and not _unit_existed(item):
                 _remove_enablement(root, str(item['unit']))
     except OSError:
         return False

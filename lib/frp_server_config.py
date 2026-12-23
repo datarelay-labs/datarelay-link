@@ -705,6 +705,8 @@ def assert_server_execution_payload_compatible(root,payload):
     try:
         directives=unit.read_text(encoding="utf-8").splitlines() if unit.is_file() and not unit.is_symlink() else []
     except OSError:directives=[]
+    if not lib.exists() and not unit.exists() and not server_execution_migration_required(root):
+        return                  # a failed first installation: no approval, and no Server is left to run
     if _prior_release_enforces_record(lib,directives):return
     if (min(payload_floor_constant(lib/name) for name in
             ("drlink_control_db.py","drlink_mcp_control.py"))<UEI_SECURITY_FLOOR

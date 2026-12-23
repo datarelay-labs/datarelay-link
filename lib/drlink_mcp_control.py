@@ -427,11 +427,13 @@ def serve_control_socket(path: str, root: str | None = None, *,
     server = BoundedControlServer(str(socket_path), Handler)
     bound = socket_path.lstat()
     if network_gid is None:
-        os.chmod(socket_path, 0o600, follow_symlinks=False)
+        os.chmod(socket_path, 0o600)
     else:
         for path, mode in ((socket_path.parent, 0o710), (socket_path, 0o660)):
+            # Only root writes in this directory. Older C libraries cannot change
+            # the mode of a path without following a link.
             os.chown(path, 0, network_gid, follow_symlinks=False)
-            os.chmod(path, mode, follow_symlinks=False)
+            os.chmod(path, mode)
     previous_handlers = {}
 
     def request_shutdown(_signum, _frame):
