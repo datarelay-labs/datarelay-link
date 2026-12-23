@@ -220,6 +220,16 @@ class WebAuthority(Publications, unittest.TestCase):
             self.insert("runtime_generations", plane="remote", generation=revision + 1, status="active")
         self.assertFalse(self.relay.verify())
 
+    def test_a_question_that_arrives_with_a_reply_is_not_left_waiting(self):
+        ours, theirs = socket.socketpair()
+        self.addCleanup(ours.close)
+        self.addCleanup(theirs.close)
+        relay = authority_module.Relay.__new__(authority_module.Relay)
+        relay.sock, relay.buffer, relay.questions = ours, b"", []
+        theirs.sendall(b'{"ok":true}\n{"verify":7}\n{"verify":8}\n')
+        self.assertEqual(relay.call({"op": "status"}), {"ok": True})
+        self.assertEqual(relay.questions, [7, 8])
+
     def test_revocation_race(self):
         """After a commit no connection may be admitted by what was true before it."""
         committed, wrong, asked, stop = [0], [], [0], []

@@ -2026,7 +2026,7 @@ def _apply_change_plan(
                 sort_keys=True,
             )[:2000],
         )
-        plane._commit_open_transaction()
+        plane._commit_with_generation(True)
     except ConfirmationRequired:
         plane._rollback_open_transaction()
         raise

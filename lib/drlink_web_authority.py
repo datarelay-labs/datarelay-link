@@ -67,8 +67,12 @@ class Relay:
         while True:
             reply = self._line()
             if "verify" not in reply:
-                return reply
+                break
             self.questions.append(reply["verify"])
+        # Questions that came with the reply: the socket will not announce them again.
+        if b"\n" in self.buffer:
+            self.receive()
+        return reply
 
     def receive(self):
         """Read what has arrived; questions are answered by the caller."""

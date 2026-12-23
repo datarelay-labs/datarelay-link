@@ -222,12 +222,14 @@ path = "/%(gate)s"
 ops = ["Login", "NewProxy", "NewUserConn"]
 """ % {**lane, "path": path, "gate_host": GATE[0], "gate_port": GATE[1]}, 0o640, gid)
 
-    def remove_lane(self, name):
-        self.systemctl("disable", "--now", UNIT % name)
-        for path in (self.base / "agents" / (name + ".json"), self.base / "ca" / (name + ".key"),
-                     self.base / "ca" / (name + ".agent.pem")):
-            path.unlink(missing_ok=True)
-        shutil.rmtree(self.base / "lanes" / name, ignore_errors=True)
+    def remove_lanes(self, names):
+        if names:
+            self.systemctl("disable", "--now", *(UNIT % name for name in names))
+        for name in names:
+            for path in (self.base / "agents" / (name + ".json"), self.base / "ca" / (name + ".key"),
+                         self.base / "ca" / (name + ".agent.pem")):
+                path.unlink(missing_ok=True)
+            shutil.rmtree(self.base / "lanes" / name, ignore_errors=True)
 
     # -- public certificates -----------------------------------------------
     def certificates(self, names, enabled):
@@ -340,8 +342,7 @@ ops = ["Login", "NewProxy", "NewUserConn"]
             gone = sorted({p.name for p in (self.base / "lanes").iterdir() if p.is_dir()}
                           - {lane["lane"] for lane in lanes.values()})
             ended = self.apply(bool(gone)).get("ended", 0)
-            for name in gone:
-                self.remove_lane(name)
+            self.remove_lanes(gone)
             self.trust(entries)
             scopes, covered = self.certificates(
                 {e["hostname"]: e["id"] for e in entries if e["tls_mode"] == "server"}, enabled)

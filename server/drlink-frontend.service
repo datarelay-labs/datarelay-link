@@ -2,6 +2,8 @@
 Description=Data Relay Link HTTPS/WSS frontend
 After=network-online.target drlink-server.service drlink-allocator.service
 Wants=network-online.target drlink-server.service drlink-allocator.service
+# Keep trying: nobody has to come and start it again.
+StartLimitIntervalSec=0
 
 [Service]
 ExecStartPre=/usr/bin/python3 /usr/local/lib/drlink/frp_doctor.py --require-role server
@@ -18,7 +20,7 @@ ExecStartPre=/usr/bin/python3 /usr/local/lib/drlink/frp_frontend.py --prepare-ru
 ExecStart=/usr/sbin/nginx -c /etc/drlink/frontend.conf
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
-RestartSec=5
+RestartSec=1
 # Hardening below requires systemd 232+. The installer strips these lines on
 # older systemd (Amazon Linux 2 is 219) rather than failing unit load.
 NoNewPrivileges=true

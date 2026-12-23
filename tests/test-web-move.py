@@ -4,6 +4,7 @@ import json
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -57,6 +58,28 @@ class Move(Publications, unittest.TestCase):
                          ("fqdn", started["hostname"], None, 0))
         self.assertEqual(self.names()["p1"], started["hostname"])
         self.assertEqual(publication.moving(self.plane), {})
+
+    def test_no_commit_of_a_move_shows_a_revision_that_is_not_active(self):
+        """A reader between the two would have to refuse every connection of every Agent."""
+        from drlink_control_plane import ControlPlane
+        from drlink_runtime_policy import generation_status
+
+        commit, seen = self.plane._commit_open_transaction, []
+
+        def committed():
+            commit()
+            reader = ControlPlane(str(self.root), read_only=True)
+            try:
+                seen.append(generation_status(reader, "remote")["mismatch"])
+            finally:
+                reader.close()
+
+        with unittest.mock.patch.object(self.plane, "_commit_open_transaction", committed):
+            publication.start_move(self.plane, "agent1", "portal")
+            publication.finish_move(self.plane, "agent1", "portal")
+            self.delete()
+        self.assertGreaterEqual(len(seen), 3)
+        self.assertEqual(set(seen), {False})
 
     def test_cancel_leaves_the_port_service_as_it_was(self):
         before = self.row()

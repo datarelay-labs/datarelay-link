@@ -1546,6 +1546,19 @@ class ControlPlane:
             if "no transaction is active" not in str(exc).lower():
                 raise
 
+    def _commit_with_generation(self, configuration: bool) -> None:
+        if not configuration or not self._activation_should_run():
+            self._commit_open_transaction()
+            return
+        artifacts = self._runtime_activation_snapshot()
+        try:
+            self.compile_runtime()
+            self._commit_open_transaction()
+        except BaseException:
+            self._rollback_open_transaction()
+            self._rollback_precommit_runtime(artifacts)
+            raise
+
     def commit_if_autonomous(self) -> None:
         """Commit only when this plane is not participating in an outer batch."""
         if self._batch_mode:
@@ -1604,7 +1617,8 @@ class ControlPlane:
         caller has no open transaction, the outermost batch begins one, so a failure anywhere
         inside leaves nothing behind (F-17). On success it records exactly one Revision if a
         Configuration writer ran inside, and none otherwise (F-18, owner decision O6).
-        Activation stays with the caller. A nested batch, or one entered while the caller
+        That Revision and its runtime generation are one commit: a reader between them would
+        have to refuse every connection. Any further activation stays with the caller. A nested batch, or one entered while the caller
         already holds a transaction, joins that scope and shares its result list.
         ``isolated=True`` starts a private result list (scratch preview, applyability check);
         the enclosing list is restored on exit. The previous mode is restored on every path.
@@ -1639,7 +1653,7 @@ class ControlPlane:
                     self._write_revision(
                         "batch", "%d configuration change(s)" % len(configuration),
                         snapshot={"summary": "batch"})
-                self._commit_open_transaction()
+                self._commit_with_generation(bool(configuration))
             elif savepoint:
                 self.conn.execute("RELEASE SAVEPOINT " + savepoint)
             succeeded = True

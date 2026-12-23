@@ -2,6 +2,8 @@
 Description=Data Relay Link Server
 After=network-online.target
 Wants=network-online.target
+# Keep trying: nobody has to come and start it again.
+StartLimitIntervalSec=0
 
 [Service]
 ExecStartPre=/usr/bin/python3 /usr/local/lib/drlink/frp_doctor.py --require-role server
@@ -16,7 +18,7 @@ RuntimeDirectoryMode=0700
 ExecStartPre=/bin/sh -c 'umask 077; cp /etc/frp/server_token /run/drlink-frps/server_token && sed "s#/etc/frp/server_token#/run/drlink-frps/server_token#" /etc/frp/frps.toml >/run/drlink-frps/frps.toml && chown drlink-frps:drlink-frps /run/drlink-frps/server_token /run/drlink-frps/frps.toml'
 ExecStart=/usr/local/bin/frps -c /run/drlink-frps/frps.toml
 Restart=always
-RestartSec=5
+RestartSec=1
 LimitNOFILE=1048576
 # The control port may be 443.
 AmbientCapabilities=CAP_NET_BIND_SERVICE
