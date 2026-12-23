@@ -53,6 +53,221 @@ def _intent(text):
     return intent
 
 
+def moving(plane) -> dict:
+    """Port services that are also published by name until the operator finishes or cancels the move."""
+    found = {}
+    for row in plane.conn.execute("SELECT key,value FROM system_meta WHERE key GLOB ?", (MIGRATION_KEY + "*",)):
+        record = json.loads(row["value"])
+        if not isinstance(record, dict) or record.get("state") not in ("BOTH", "FINISHING"):
+            raise ValueError("a stored move from Port to hostname is invalid")
+        found[row["key"][len(MIGRATION_KEY):]] = record
+    return found
+
+
+def assert_not_moving(plane, *, owner_id=None, publication_id=None, name=None):
+    """The Port of a service being moved stays until the move is finished."""
+    from drlink_control_db import ControlPlaneError
+
+    for sid, record in moving(plane).items():
+        if record["state"] == "FINISHING":
+            continue
+        row = plane.conn.execute("SELECT client_id,name FROM published_services WHERE id=? AND released=0", (sid,)).fetchone()
+        if (row is not None and (publication_id is None or publication_id == sid)
+                and (owner_id is None or owner_id == row["client_id"])
+                and (name is None or str(name).casefold() == row["name"].casefold())):
+            raise ControlPlaneError("Remote Service %s is being moved from its Port to %s. Finish or cancel the move first."
+                                    % (row["name"], record["hostname"]))
+
+
+def start_move(plane, client_id, name, *, hostname="auto", origin=None) -> dict:
+    """Publish a Port service by name as well. Both work until the move is finished."""
+    from drlink_control_db import ControlPlaneError
+    from frp_frontend import choose_web_publication_hostname
+    from frp_hostname import normalize_web_origin_fields
+    from frp_server_config import load_config
+
+    result = {}
+
+    def write():
+        row = plane.conn.execute(
+            "SELECT p.*, o.type AS object_type, o.application FROM published_services p "
+            "LEFT JOIN remote_service_meta m ON m.service_id=p.id LEFT JOIN service_objects o ON o.id=m.service_object_id "
+            "WHERE p.client_id=? AND p.name=? COLLATE NOCASE AND p.released=0 AND p.publication_mode='port'",
+            (client_id, name)).fetchone()
+        if row is None or row["public_port"] is None or not row["enabled"]:
+            raise ControlPlaneError("Only an enabled Remote Service with a Port can be moved to a hostname")
+        if row["id"] in moving(plane):
+            raise ControlPlaneError("Remote Service %s is already being moved" % row["name"])
+        if row["object_type"] != "tcp" or row["application"] not in ("http", "https"):
+            raise ControlPlaneError("Only a Service Object declared as http or https can be published by hostname")
+        try:
+            assigned, chosen = choose_web_publication_hostname(
+                plane, client_id, row["name"], hostname=hostname,
+                config=load_config(Path(plane.root or "/") / "etc/drlink/config.json"))
+            fields = normalize_web_origin_fields(origin or {}, application=row["application"], tls_mode="server")
+        except ValueError as exc:
+            raise ControlPlaneError(str(exc)) from exc
+        record = {"state": "BOTH", "hostname": assigned, "intent": {
+            "application": row["application"], "public_scheme": "https", "tls_mode": "server",
+            "hostname_intent": chosen, "desired_enabled": True, **fields}}
+        plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?)",
+                           (MIGRATION_KEY + row["id"], json.dumps(record, sort_keys=True)))
+        result.update(record, id=row["id"], name=row["name"], port=row["public_port"])
+        return {"entity": {"type": "published-service", "id": row["id"], "name": row["name"]},
+                "operation": "move-start", "after": "Port %s and %s" % (row["public_port"], assigned)}
+
+    plane._mutate("move remote-service %s to a hostname" % name, "publish a Port service by hostname as well", write)
+    return result
+
+
+def cancel_move(plane, client_id, name) -> dict:
+    from drlink_control_db import ControlPlaneError
+
+    result = {}
+
+    def write():
+        row = _moving_row(plane, client_id, name)
+        if moving(plane)[row["id"]]["state"] == "FINISHING":
+            raise ControlPlaneError("The move is being finished and can no longer be cancelled")
+        plane.conn.execute("DELETE FROM system_meta WHERE key=?", (MIGRATION_KEY + row["id"],))
+        result.update(id=row["id"], name=row["name"], port=row["public_port"])
+        return {"entity": {"type": "published-service", "id": row["id"], "name": row["name"]},
+                "operation": "move-cancel", "after": "Port %s only" % row["public_port"]}
+
+    plane._mutate("cancel move of remote-service %s" % name, "keep the Port, withdraw the hostname", write)
+    return result
+
+
+def finish_move(plane, client_id, name) -> dict:
+    """Give up the Port. The Agent removes it; the name keeps serving throughout."""
+    from drlink_v24 import queue_managed_remote_service
+
+    row = _moving_row(plane, client_id, name)
+    record = moving(plane)[row["id"]]
+    if record["state"] == "BOTH":
+        def write():
+            plane.conn.execute("UPDATE system_meta SET value=? WHERE key=?", (
+                json.dumps({**record, "state": "FINISHING"}, sort_keys=True), MIGRATION_KEY + row["id"]))
+            return {"entity": {"type": "published-service", "id": row["id"], "name": row["name"]},
+                    "operation": "move-finish", "after": "%s only" % record["hostname"]}
+        with plane.batch():
+            plane._mutate("finish move of remote-service %s" % name, "release the Port of a service published by hostname", write)
+            queue_managed_remote_service(plane, client_id, row["name"], delete=True)
+    return {"id": row["id"], "name": row["name"], "port": row["public_port"], "hostname": record["hostname"], "state": "FINISHING"}
+
+
+def _moving_row(plane, client_id, name):
+    from drlink_control_db import ControlPlaneError
+
+    for sid in moving(plane):
+        row = plane.conn.execute("SELECT * FROM published_services WHERE id=? AND client_id=? AND name=? COLLATE NOCASE "
+                                 "AND released=0", (sid, client_id, name)).fetchone()
+        if row is not None:
+            return row
+    raise ControlPlaneError("Remote Service %s is not being moved to a hostname" % name)
+
+
+def complete_move(plane, sid) -> bool:
+    """Inside the transaction that removes the Port: the same publication lives on by name."""
+    record = moving(plane).get(sid)
+    if record is None or record["state"] != "FINISHING":
+        return False
+    enabled = bool(plane.conn.execute("SELECT enabled FROM published_services WHERE id=?", (sid,)).fetchone()[0])
+    plane.conn.execute(
+        "UPDATE published_services SET publication_mode='fqdn', service_type='tcp', public_port=NULL, enabled=0, "
+        "public_hostname=?, publication_intent_json=?, row_version=row_version+1, "
+        "updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id=?",
+        (record["hostname"], json.dumps({**record["intent"], "desired_enabled": enabled}, sort_keys=True,
+                                        separators=(",", ":")), sid))
+    plane.conn.execute("UPDATE remote_service_meta SET pending_allocation=1, runtime_verified=0, delete_pending=0, "
+                       "status='DEGRADED', reason='' WHERE service_id=?", (sid,))
+    plane.conn.execute("DELETE FROM system_meta WHERE key=?", (MIGRATION_KEY + sid,))
+    return True
+
+
+def agent_connection(root, client_id):
+    """What an Agent needs to open its private web connection; None when it has none."""
+    try:
+        record = json.loads((Path(root or "/") / BASE / "agents" / (lane_id(client_id) + ".json")).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    if record.get("owner") != client_id:
+        raise ValueError("web connection record belongs to another Agent")
+    return record["connection"]
+
+
+def status(plane) -> dict:
+    """State of every published name for people: (state, reason)."""
+    root, result = Path(plane.root or "/"), {}
+    entries = publications(plane)
+    if not entries:
+        return result
+    try:
+        enabled = json.loads((root / "etc/drlink/config.json").read_text(encoding="utf-8")).get("web_publishing") is True
+    except (OSError, ValueError):
+        enabled = False
+    problems, live, failure = {}, {}, None
+    if enabled:
+        try:
+            problems = json.loads((root / BASE / "problems.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+        import drlink_web_authority
+        try:
+            live = drlink_web_authority.request("status", timeout=10)
+            problems = {**live.get("problems", {}), **problems}
+            if not live.get("serving"):
+                failure = "authorization cannot be verified (%s); new connections are refused" % live.get("error")
+        except (OSError, ValueError) as exc:
+            failure = "the authorization service is not running (%s); new connections are refused" % exc
+    for entry in entries:
+        lane = live.get("lanes", {}).get(lane_id(entry["owner_id"]), {})
+        if entry["problem"] and entry["problem"] != "Remote Service is being deleted" and entry["enabled"]:
+            state = "PENDING_INGRESS", entry["problem"]
+        elif not entry["enabled"]:
+            state = "DISABLED", ""
+        elif not enabled:
+            state = "PENDING_INGRESS", "web publishing is off; run: set server web-publishing enabled"
+        elif failure:
+            state = "PENDING_INGRESS", failure
+        elif entry["id"] in problems:
+            state = "PENDING_INGRESS", problems[entry["id"]]
+        elif not lane.get("tunnels"):
+            state = "PENDING_INGRESS", "the Agent is not connected for web services"
+        else:
+            state = "INGRESS_READY", "Published. Status does not verify the target application."
+        result[entry["id"]] = state
+    return result
+
+
+def _members(candidate, bundle):
+    from drlink_control_db import execution_candidate_members
+
+    return execution_candidate_members(candidate, ("lib/drlink_web_authority.py",), bundle=bundle)
+
+
+def _serving_web(root) -> bool:
+    try:
+        return json.loads((Path(root or "/") / "etc/drlink/config.json").read_text(encoding="utf-8")).get("web_publishing") is True
+    except FileNotFoundError:
+        return False
+
+
+_UNSUPPORTED = ("WEB_PUBLISHING: that version cannot serve the hostnames this Server publishes. "
+                "Run 'set server web-publishing disabled' first; no changes were applied")
+
+
+def assert_candidate_serves_web(root, candidate, *, bundle=False):
+    """Never replace the software under published names by one that does not know them."""
+    if _serving_web(root) and not _members(candidate, bundle).get("lib/drlink_web_authority.py"):
+        raise ValueError(_UNSUPPORTED)
+
+
+def assert_payload_serves_web(root, payload):
+    if _serving_web(root) and not (Path(payload) / "usr/local/lib/drlink/drlink_web_authority.py").is_file():
+        raise ValueError(_UNSUPPORTED)
+
+
 def _rows(plane):
     """Published names: FQDN services, and Port services being moved to a name."""
     select = ("SELECT p.*, c.hostname AS owner_hostname, c.label AS owner_label, c.trust_status, "
@@ -63,12 +278,10 @@ def _rows(plane):
               "LEFT JOIN service_objects o ON o.id=m.service_object_id WHERE p.released=0 ")
     for row in plane.conn.execute(select + "AND p.publication_mode='fqdn' ORDER BY p.id"):
         yield row, row["public_hostname"], row["publication_intent_json"], False
-    for record in plane.conn.execute("SELECT key,value FROM system_meta WHERE key GLOB ?", (MIGRATION_KEY + "*",)):
-        moved = json.loads(record["value"])
-        row = plane.conn.execute(select + "AND p.publication_mode='port' AND p.id=?",
-                                 (record["key"][len(MIGRATION_KEY):],)).fetchone()
+    for sid, moved in moving(plane).items():
+        row = plane.conn.execute(select + "AND p.publication_mode='port' AND p.id=?", (sid,)).fetchone()
         if row is not None:
-            yield row, moved["hostname"], moved["intent"], True
+            yield row, moved["hostname"], {**moved["intent"], "desired_enabled": bool(row["enabled"])}, True
 
 
 def publications(plane) -> list:
@@ -83,7 +296,9 @@ def publications(plane) -> list:
     for row, hostname, settings, moving in _rows(plane):
         entry = {"id": row["id"], "name": row["name"], "owner_id": row["client_id"],
                  "owner": row["owner_label"] or row["owner_hostname"] or row["client_id"],
-                 "hostname": hostname, "moving_from_port": moving, "enabled": False, "problem": None}
+                 "hostname": hostname, "moving_from_port": moving, "enabled": False, "problem": None,
+                 "owner_active": (row["trust_status"] or "trusted") == "trusted" and str(
+                     row["owner_status"] or "").lower() not in ("retired", "removed", "deleted")}
         result.append(entry)
         try:
             intent = _intent(settings)
@@ -100,8 +315,7 @@ def publications(plane) -> list:
                 names[hostname]["problem"] = entry["problem"] = "hostname is published twice"
                 continue
             names[hostname] = entry
-            if (row["trust_status"] or "trusted") != "trusted" or str(row["owner_status"] or "").lower() in (
-                    "retired", "removed", "deleted"):
+            if not entry["owner_active"]:
                 raise ValueError("Managed Host is not active")
             if row["delete_pending"]:
                 raise ValueError("Remote Service is being deleted")
@@ -202,3 +416,26 @@ def compile_views(plane, root=None, idle=3600) -> tuple:
             route["origin_tls"] = {"tls_name": entry["origin_tls_name"], "trust_pem": trust[name]}
         views[lane["lane"]]["routes"].append(route)
     return epoch, views, problems
+
+
+def frontend_settings(root, cfg):
+    """What the frontend renderer serves for web publishing; None when it is off."""
+    if cfg.get("web_publishing") is not True:
+        return None
+    try:
+        settings = json.loads((Path(root or "/") / BASE / "frontend.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    if settings.get("schema") != 1:
+        raise ValueError("web publishing frontend settings are invalid")
+    return settings
+
+
+def settings_marker(settings) -> str:
+    return "# DRLINK_WEB_PUBLISHING=" + hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
+
+
+def frontend_marker(root, cfg) -> str:
+    """First line of a frontend configuration that serves exactly these settings."""
+    settings = frontend_settings(root, cfg)
+    return "" if settings is None else settings_marker(settings)

@@ -115,21 +115,6 @@ class ConfigurationBundleTests(unittest.TestCase):
             refresh.assert_not_called()
         self.assertEqual(tls.load_state(self.plane),before)
 
-    def test_tls_bundle_clear_retained_relay_refuses_before_commit(self):
-        import drlink_mcp_tls as tls
-        tls.configure_intent(self.plane,mode=tls.MODE_PRIVATE_CA,
-                             hostname="mcp.example.com")
-        before=tls.load_state(self.plane)
-        revision=self.plane.current_revision()
-        path=Path(self.tmp)/"etc/drlink/frontend.conf"
-        path.parent.mkdir(parents=True,exist_ok=True)
-        path.write_bytes(tls._PRIVATE_RELAY_FRONTEND_MARKER+b"a"*64+b"\\n")
-        plan=prepare_plan(self.plane,_bundle(mcpTls=[{"state":"absent"}]))
-        with self.assertRaisesRegex(tls.McpTlsError,"owns this mapping"):
-            apply_change_plan(self.plane,plan,confirm=True)
-        self.assertEqual(self.plane.current_revision(),revision)
-        self.assertEqual(tls.load_state(self.plane),before)
-
     def test_tls_only_present_bundle_is_not_rolled_back_as_no_change(self):
         import drlink_mcp_tls as tls
         before=self.plane.current_revision()

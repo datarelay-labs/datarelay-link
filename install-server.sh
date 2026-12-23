@@ -18,7 +18,12 @@ for f in \
   "$BASE_DIR/server/migrate_token.py" \
   "$BASE_DIR/server/drlink-server.service" \
   "$BASE_DIR/server/drlink-allocator.service" \
-  "$BASE_DIR/server/drlink-native-relay-prepare.service" \
+  "$BASE_DIR/lib/frp_service_accounts.py" \
+  "$BASE_DIR/lib/drlink_web_manager.py" \
+  "$BASE_DIR/lib/drlink_web_authority.py" \
+  "$BASE_DIR/lib/drlink_web_publication.py" \
+  "$BASE_DIR/lib/drlink_web_files.py" \
+  "$BASE_DIR/server/drlink-relay-launch" \
   "$BASE_DIR/server/drlink-access.service" \
   "$BASE_DIR/server/drlink-egress.service" \
   "$BASE_DIR/server/drlink-tcp-egress.service" \
@@ -389,7 +394,7 @@ try:
 except (OSError, ValueError):
     cfg = {}
 raise SystemExit(0 if cfg.get('remote_service_sni_enabled') is True
-                 or cfg.get('web_relay_public_ingress') is True else 1)
+                 or cfg.get('web_publishing') is True else 1)
 PY
   then
     frp_offer_nginx_stream_module
@@ -1583,11 +1588,9 @@ if public_url_host:
 cfg = preserve_reinstall_web_config(existing,cfg)
 if path == Path('/etc/drlink/config.json'):
     from frp_control_locks import acquire_lifecycle_lock
-    from frp_frontend import assert_web_relay_quiescent
     with acquire_lifecycle_lock(Path('/')):
         if path.is_file() and load_config(path)!=existing:
             raise ValueError("Server configuration changed during reinstall review")
-        assert_web_relay_quiescent('/')
         atomic_write_config(path,cfg)
     raise SystemExit(0)
 payload = json.dumps(cfg, indent=2, sort_keys=True) + '\n'
@@ -1647,7 +1650,7 @@ allowPorts = [
 name = "frp-access"
 addr = "127.0.0.1:6101"
 path = "/access-auth"
-ops = ["NewProxy", "CloseProxy", "NewUserConn"]
+ops = ["NewUserConn"]
 EOF2
   else
     cat <<EOF2
@@ -1673,11 +1676,8 @@ EOF2
   fi
 }
 
-# The main FRPS start authority fences native registrations by the identity
-# (inode and timestamps) of frps.toml. Replacing an identical file therefore
-# invalidates a running frps without any restart signal, and every later
-# NewProxy is rejected ("main FRPS registration authority unavailable").
-# Keep the existing file when the generated content and mode already match.
+# Keep the existing file when the generated content and mode already match, so
+# that an identical reinstall gives no reason to restart a serving frps.
 write_frps_toml() {
   local dest="$1" tmp
   tmp="$(mktemp)" || return 1
@@ -2213,10 +2213,10 @@ frp_server_ensure_sandbox_dirs() {
   var_log="$(frp_server_fs /var/log/drlink)"
   run_dir="$(frp_server_fs /run/drlink)"
   lib_dir="$(frp_server_fs /usr/local/lib/drlink)"
-  mkdir -p "$etc_frp" "$etc_proj" "$var_lib" "$var_log" "$run_dir"
-  mkdir -p "$var_log/access" "$var_log/egress"
-  chmod 700 "$etc_frp" "$etc_proj" "$var_lib" "$var_log" "$run_dir"
-  chmod 700 "$var_log/access" "$var_log/egress"
+  local d
+  for d in "$etc_frp" "$etc_proj" "$var_lib" "$var_log" "$run_dir" "$var_log/access" "$var_log/egress"; do
+    [[ -d "$d" ]] || { mkdir -p "$d" && chmod 700 "$d"; } || return 1
+  done
   # Migrate legacy flat conn logs into service subdirs when safe.
   if [[ -f "$var_log/egress-conn.jsonl" && ! -e "$var_log/egress/connections.jsonl" ]]; then
     mv -f "$var_log/egress-conn.jsonl" "$var_log/egress/connections.jsonl" 2>/dev/null || true
@@ -2225,143 +2225,48 @@ frp_server_ensure_sandbox_dirs() {
     mv -f "$var_log/access-conn.jsonl" "$var_log/access/connections.jsonl" 2>/dev/null || true
   fi
   if [[ ${EUID} -eq 0 ]]; then
-    # Dedicated non-root egress account (AL2-compatible useradd).
-    if ! getent passwd drlink-egress >/dev/null 2>&1; then
-      useradd --system --home-dir /var/lib/drlink --shell /sbin/nologin \
-        --comment "Data Relay Link Controlled Egress" drlink-egress 2>/dev/null \
-        || useradd -r -d /var/lib/drlink -s /sbin/nologin drlink-egress 2>/dev/null \
-        || true
+    local lib_src="$BASE_DIR/lib"
+    [[ -f "$lib_src/frp_service_accounts.py" ]] || lib_src="$lib_dir"
+    frp_server_test_mode || python3 "$lib_src/frp_service_accounts.py" ensure server || return 1
+    chown root:root "$etc_frp" || return 1
+    chmod 700 "$etc_frp" || return 1
+    # Only shipped program files are here. Services without root must reach
+    # them; listing stays denied.
+    for d in "$lib_dir" "$lib_dir/data" "$lib_dir/native" "$lib_dir/native"/*; do
+      [[ ! -d "$d" ]] || chmod 0711 "$d" || return 1
+    done
+    touch "$var_log/access/connections.jsonl" || return 1
+    chown -R drlink-access:drlink-access "$var_log/access" || return 1
+    chmod 0750 "$var_log/access" || return 1
+    mkdir -p "$run_dir/egress"
+    chown drlink-egress:drlink-egress "$run_dir/egress" || return 1
+    chmod 0700 "$run_dir/egress" || return 1
+    # The configuration, the Control DB and their directories: readable through
+    # group drlink-state, writable by root only.
+    python3 - "$lib_src" <<'PY' || return 1
+import sys
+sys.path.insert(0, sys.argv[1])
+import frp_egress_control
+frp_egress_control.reapply_egress_runtime_permissions()
+PY
+    # HTTP-01: the frontend's nginx workers must reach the challenge directory
+    # below /var/lib/drlink without listing it.
+    local nginx_user granted=0
+    if command -v setfacl >/dev/null 2>&1; then
+      for nginx_user in www-data nginx nobody; do
+        if getent passwd "$nginx_user" >/dev/null 2>&1; then
+          setfacl -m "u:${nginx_user}:--x" "$var_lib" 2>/dev/null && granted=1
+          break
+        fi
+      done
     fi
-    # Keep secret directories mode 0700. Grant egress the minimum ACL/xattr surface
-    # when setfacl is available; otherwise fall back to group-execute (0710) on
-    # the non-PKI project/state dirs only (/etc/frp stays root-only 0700).
-    # Shared /var/log/drlink stays traverse-oriented; writable surface is
-    # /var/log/drlink/egress (service-owned) for connection-log rotation.
-    chown root:root "$etc_frp" "$etc_proj" "$var_lib" "$var_log" "$run_dir" 2>/dev/null || true
-    chown root:root "$var_log/access" "$var_log/egress" 2>/dev/null || true
-    chmod 700 "$etc_frp" "$etc_proj" "$var_lib" "$var_log" "$run_dir" 2>/dev/null || true
-    chmod 700 "$var_log/access" "$var_log/egress" 2>/dev/null || true
-    if getent passwd drlink-egress >/dev/null 2>&1; then
-      # Fresh installs can create the shared Python module directory with umask
-      # 077 (0700 root:root). The non-root drlink-egress service must traverse
-      # this directory to execute frp-egress-gateway.py/drlink-tcp-egress.py.
-      # Grant only directory execute, never world traversal or PKI access.
-      if [[ -d "$lib_dir" ]]; then
-        # An existing safe named ACL may also grant the MCP worker read/search.
-        # Avoid resetting its mask when Egress already has verified traversal.
-        if [[ ! -L "$lib_dir" && "$(stat -c '%u:%a' "$lib_dir")" =~ ^0:7[0145]0$ ]] &&
-           frp_service_user_can_traverse "$lib_dir"; then
-          :
-        elif command -v setfacl >/dev/null 2>&1 &&
-           setfacl -m u:drlink-egress:--x "$lib_dir" 2>/dev/null; then
-          :
-        else
-          chgrp drlink-egress "$lib_dir" || {
-            echo "ERROR: cannot grant egress runtime access to $lib_dir" >&2
-            return 1
-          }
-          chmod 0710 "$lib_dir" || {
-            echo "ERROR: cannot restrict egress runtime directory $lib_dir" >&2
-            return 1
-          }
-        fi
+    [[ "$granted" == 1 ]] || chmod 0711 "$var_lib" || return 1
+    for d in "$var_log" "$run_dir"; do
+      if ! frp_service_user_can_traverse "$d"; then
+        echo "ERROR: $d is not reachable for services without root" >&2
+        return 1
       fi
-      # The pinned public suffix list is a nonsecret regular file in a
-      # nested directory created 0700 under restrictive install umask. Allow
-      # the unprivileged Egress service to traverse that *specific* directory
-      # without listing it; never grant access to other library/state dirs.
-      # This runs after file staging for both clean install and project update.
-      if [[ -d "$lib_dir/data" ]] &&
-         ! frp_service_user_can_traverse "$lib_dir/data"; then
-        if command -v setfacl >/dev/null 2>&1 &&
-           setfacl -m u:drlink-egress:--x "$lib_dir/data" 2>/dev/null; then
-          :
-        else
-          chgrp drlink-egress "$lib_dir/data" || {
-            echo "ERROR: cannot grant Egress PSL directory traverse" >&2
-            return 1
-          }
-          chmod 0710 "$lib_dir/data" || {
-            echo "ERROR: cannot restrict Egress PSL directory" >&2
-            return 1
-          }
-        fi
-      fi
-      acl_ok=0
-      if command -v setfacl >/dev/null 2>&1; then
-        if setfacl -m u:drlink-egress:--x "$etc_proj" "$var_lib" "$var_log" "$run_dir" 2>/dev/null; then
-          acl_ok=1
-          # Named-user ACL widens displayed group bits (often 0710) while owning
-          # group stays root. Do not chmod shared parents afterward — that
-          # clears the ACL mask.
-          setfacl -m u:drlink-egress:rwx "$var_log/egress" 2>/dev/null || true
-          if [[ -f "$etc_proj/config.json" ]]; then
-            setfacl -m u:drlink-egress:r-- "$etc_proj/config.json" 2>/dev/null || true
-          fi
-          if [[ -f "$var_lib/egress-control.json" ]]; then
-            setfacl -m u:drlink-egress:r-- "$var_lib/egress-control.json" 2>/dev/null || true
-          fi
-          touch "$var_log/egress/connections.jsonl" 2>/dev/null || true
-          setfacl -m u:drlink-egress:rw- "$var_log/egress/connections.jsonl" 2>/dev/null || true
-          touch "$var_log/access/connections.jsonl" 2>/dev/null || true
-          # HTTP-01: frontend nginx worker must traverse /var/lib/drlink → tls → mcp/acme-www.
-          # Prefer named-user execute ACL (nobody/www-data/nginx) without world-listing secrets.
-          for nginx_user in www-data nginx nobody; do
-            if getent passwd "$nginx_user" >/dev/null 2>&1; then
-              setfacl -m "u:${nginx_user}:--x" "$var_lib" 2>/dev/null || true
-              break
-            fi
-          done
-        fi
-      fi
-      if [[ "$acl_ok" -ne 1 ]] && getent group drlink-egress >/dev/null 2>&1; then
-        # Fallback without working ACL: traverse-only group bit (not on /etc/frp).
-        # Only apply 0710 when group ownership actually changes — never leave
-        # group-execute on root:root directories.
-        if chown root:drlink-egress "$etc_proj" "$var_lib" "$var_log" "$run_dir" 2>/dev/null; then
-          chmod 710 "$etc_proj" "$var_lib" "$var_log" "$run_dir" 2>/dev/null || true
-          # Other-execute so unprivileged nginx workers can reach HTTP-01 webroot.
-          # Listing remains denied; secret leaf dirs stay 0700.
-          chmod 711 "$var_lib" 2>/dev/null || true
-          chown root:drlink-egress "$var_log/egress" 2>/dev/null || true
-          chmod 770 "$var_log/egress" 2>/dev/null || true
-          if [[ -f "$etc_proj/config.json" ]]; then
-            chown root:drlink-egress "$etc_proj/config.json" 2>/dev/null || true
-            chmod 640 "$etc_proj/config.json" 2>/dev/null || true
-          fi
-          if [[ -f "$var_lib/egress-control.json" ]]; then
-            chown root:drlink-egress "$var_lib/egress-control.json" 2>/dev/null || true
-            chmod 640 "$var_lib/egress-control.json" 2>/dev/null || true
-          fi
-          touch "$var_log/egress/connections.jsonl" 2>/dev/null || true
-          chown root:drlink-egress "$var_log/egress/connections.jsonl" 2>/dev/null || true
-          chmod 660 "$var_log/egress/connections.jsonl" 2>/dev/null || true
-          touch "$var_log/access/connections.jsonl" 2>/dev/null || true
-        else
-          chmod 700 "$etc_proj" "$var_lib" "$var_log" "$run_dir" 2>/dev/null || true
-          chmod 700 "$var_log/access" "$var_log/egress" 2>/dev/null || true
-        fi
-      fi
-      # Named-user ACL does not survive chmod 0700 (this function, or systemd
-      # RuntimeDirectoryMode). Child mode is irrelevant when the parent is not
-      # traversable. Prove drlink-egress can traverse the runtime and log
-      # parents; otherwise force group-execute 0710 (not world 0755).
-      if getent group drlink-egress >/dev/null 2>&1; then
-        for d in "$var_log" "$run_dir"; do
-          if ! frp_service_user_can_traverse "$d"; then
-            chown root:drlink-egress "$d" 2>/dev/null || true
-            chmod 0710 "$d" 2>/dev/null || true
-          fi
-        done
-        if [[ -d "$var_log/egress" ]]; then
-          chown root:drlink-egress "$var_log/egress" 2>/dev/null || true
-          chmod 0770 "$var_log/egress" 2>/dev/null || true
-        fi
-        mkdir -p "$run_dir/egress"
-        chown drlink-egress:drlink-egress "$run_dir/egress" 2>/dev/null || true
-        chmod 0700 "$run_dir/egress" 2>/dev/null || true
-      fi
-    fi
+    done
   fi
 }
 
@@ -2383,7 +2288,7 @@ except KeyError:
     sys.exit(1)
 if os.fork() == 0:
     try:
-        os.setgroups([])
+        os.initgroups(pw.pw_name, pw.pw_gid)
         os.setgid(pw.pw_gid)
         os.setuid(pw.pw_uid)
         ok = os.access(path, os.X_OK)
@@ -2404,6 +2309,19 @@ frp_server_record_action() {
   log="$(frp_server_fs /var/lib/drlink/install-actions.log)"
   mkdir -p "$(dirname "$log")"
   printf '%s\n' "$1" >>"$log"
+}
+
+# Web publishing. All of them stay off until 'set server web-publishing enabled'.
+FRP_WEB_UNITS=(drlink-relay.socket drlink-relay.service drlink-web-authority.socket drlink-web-authority.service
+  drlink-web-manager.socket drlink-web-manager.service)
+
+frp_server_converge_web() {
+  # Follow the stored setting after files or state were replaced. Without web
+  # publishing this does nothing.
+  local py="$BASE_DIR/lib/drlink_web_manager.py"
+  frp_server_skip_systemd && return 0
+  [[ -f "$py" ]] || py="$(frp_server_fs /usr/local/lib/drlink/drlink_web_manager.py)"
+  python3 "$py" --converge "$@"
 }
 
 frp_server_enable_units() {
@@ -2758,19 +2676,6 @@ frp_server_main() {
   if [[ -f "$(frp_server_config_path)" || -s "$token_file" || -f "$registry_file" || -f "$legacy_registry" || -f "$control_db_file" ]]; then
     existing_install=1
   fi
-  if [[ "$existing_install" == 1 ]] && ! frp_server_test_mode; then
-    if ! python3 - "$BASE_DIR/lib" <<'PYGUARD'
-import sys
-sys.path.insert(0,sys.argv[1])
-from frp_frontend import assert_web_relay_quiescent
-assert_web_relay_quiescent('/')
-PYGUARD
-    then
-      frp_emit_failure_class INSTALL_PRECHECK_FAILED
-      echo "ERROR: retire existing Web Relay state before reinstall." >&2
-      return 1
-    fi
-  fi
   local previous_project
   previous_project="$(frp_read_kv_file "$version_file" PROJECT_VERSION)"
   if [[ -n "$previous_project" ]]; then
@@ -3068,13 +2973,14 @@ PY
   # not created. Canonical authority is drlink.db only.
 
   frp_server_install_manifest_files "$lib_dir" "$sbin_dir" "$bin_dir"
-  install -m 0644 "$BASE_DIR/server/drlink-server.service" "$unit_frps"
+  frp_write_compatible_systemd_unit "$BASE_DIR/server/drlink-server.service" "$unit_frps"
   frp_write_compatible_systemd_unit \
     "$BASE_DIR/server/drlink-allocator.service" \
     "$unit_alloc"
-  frp_write_compatible_systemd_unit \
-    "$BASE_DIR/server/drlink-native-relay-prepare.service" \
-    "$(frp_server_fs /etc/systemd/system/drlink-native-relay-prepare.service)"
+  local web_unit
+  for web_unit in "${FRP_WEB_UNITS[@]}" drlink-web-lane@.service; do
+    frp_write_compatible_systemd_unit "$BASE_DIR/server/$web_unit" "$(frp_server_fs "/etc/systemd/system/$web_unit")"
+  done
   frp_write_compatible_systemd_unit \
     "$BASE_DIR/server/drlink-access.service" \
     "$unit_access"
@@ -3323,6 +3229,10 @@ PY
     fi
   fi
 
+  if ! frp_server_converge_web; then
+    frp_server_fail_after_mutation SERVICE_START_FAILED "web publishing did not come back; previous semantic configuration restored."
+    return 1
+  fi
   if [[ -n "$external_baseline" && -s "$external_baseline" ]]; then
     if ! python3 "$BASE_DIR/lib/frp_frontend.py" --external-root "$(frp_server_fs /)" \
         --external-health-verify "$external_baseline"; then

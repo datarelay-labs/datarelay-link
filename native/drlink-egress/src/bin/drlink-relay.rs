@@ -22,14 +22,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err("repeated argument".into());
         }
     }
-    let mut take = |name: &str| options.remove(name).ok_or(format!("missing --{name}"));
     let uids = |text: String| text.split(',').map(str::parse::<u32>).collect::<Result<Vec<_>, _>>();
+    let mut limit = |name: &str, default: usize| options.remove(name).map_or(Ok(default), |v| v.parse());
+    let (max_connections, max_per_lane) = (limit("max-connections", 20_000)?, limit("max-per-agent", 5_000)?);
+    let mut take = |name: &str| options.remove(name).ok_or(format!("missing --{name}"));
     let config = Config {
         inner_tls: PathBuf::from(take("inner-tls")?),
         publisher_uids: uids(take("publisher-uids")?)?,
         frontend_uids: uids(take("frontend-uids")?)?,
-        max_connections: take("max-connections")?.parse()?,
-        max_per_lane: take("max-per-agent")?.parse()?,
+        max_connections,
+        max_per_lane,
         access_log: Some(PathBuf::from(take("access-log")?)),
     };
     if !options.is_empty() || config.max_connections == 0 || config.max_per_lane == 0 {
@@ -39,18 +41,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("listeners must be passed by the service manager".into());
     }
     let count: i32 = std::env::var("LISTEN_FDS")?.parse()?;
-    let names = std::env::var("LISTEN_FDNAMES")?;
-    let mut listeners: HashMap<String, OwnedFd> = names.split(':').map(str::to_string)
+    // One socket unit gives all its descriptors the same name, so each listener
+    // is known by the address it is bound to.
+    let (mut paths, mut gates) = (HashMap::new(), Vec::new());
+    for fd in 3..3 + count {
         // Safety: the service manager passed these descriptors to this process
         // alone; each is taken exactly once, before any other file is opened.
-        .zip((3..3 + count).map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })).collect();
-    let mut listener = |name: &str| listeners.remove(name).ok_or(format!("missing listener {name}"));
-    let unix = |fd: OwnedFd| {
-        let socket = std::os::unix::net::UnixListener::from(fd);
+        let socket = std::os::unix::net::UnixListener::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        match socket.local_addr().ok().and_then(|a| Some(a.as_pathname()?.file_name()?.to_str()?.to_string())) {
+            Some(name) => { paths.insert(name, socket); }
+            None => gates.push(std::net::TcpListener::from(OwnedFd::from(socket))),
+        }
+    }
+    let mut unix = |name: &str| {
+        let socket = paths.remove(name).ok_or(std::io::Error::other(format!("missing listener {name}")))?;
         socket.set_nonblocking(true).map(|()| socket)
     };
-    let (tls, http, control) = (unix(listener("tls")?)?, unix(listener("http")?)?, unix(listener("control")?)?);
-    let gate = std::net::TcpListener::from(listener("gate")?);
+    let (tls, http, control) = (unix("tls.sock")?, unix("http.sock")?, unix("control.sock")?);
+    let gate = gates.pop().filter(|_| gates.is_empty() && paths.is_empty()).ok_or("exactly one FRPS decision listener is needed")?;
     if !gate.local_addr()?.ip().is_loopback() {
         return Err("the FRPS decision listener must be loopback only".into());
     }

@@ -437,6 +437,14 @@ frp_u_retire_ai_agent_unit() {
   frp_u_retire_unit_fail_closed "$unit" "$unit_file" "product-owned drlink-ai-agent.service" "AI_AGENT_UNIT"
 }
 
+frp_u_retire_web_unit() {
+  local unit unit_file
+  unit=drlink-web-client.service
+  unit_file="$(frp_u_path /etc/systemd/system/drlink-web-client.service)"
+  [[ -f "$unit_file" ]] || return 0
+  frp_u_retire_unit_fail_closed "$unit" "$unit_file" "product-owned drlink-web-client.service" "WEB_CLIENT_UNIT"
+}
+
 frp_u_retire_lifecycle_unit() {
   local unit unit_file
   unit=drlink-lifecycle.service
@@ -544,6 +552,9 @@ if ! frp_u_retire_canonical_client_unit; then
   exit 1
 fi
 # Product-owned AI worker must not survive uninstall and respawn on reboot.
+if ! frp_u_retire_web_unit; then
+  exit 1
+fi
 if ! frp_u_retire_ai_agent_unit; then
   exit 1
 fi
@@ -633,6 +644,17 @@ frp_u_safe_rm_rf "$(frp_u_path /usr/local/lib/drlink)"
 frp_u_safe_rm_rf "$(frp_u_path /etc/frp)"
 frp_u_safe_rm_rf "$(frp_u_path /etc/drlink)"
 frp_u_safe_rm_rf "$(frp_u_path /var/lib/drlink)"
+if [[ -z "${FRP_UNINSTALL_TEST_ROOT:-}${FRP_CLIENT_TEST_ROOT:-}" && "$EUID" -eq 0 ]] && command -v userdel >/dev/null 2>&1; then
+  rm -rf -- /run/drlink-frpc
+  for acct in drlink-frpc drlink-web; do
+    if getent passwd "$acct" >/dev/null 2>&1 && (( $(id -u "$acct") > 0 && $(id -u "$acct") < 1000 )); then
+      userdel "$acct" >/dev/null 2>&1 || echo "WARNING: system account ${acct} was not removed" >&2
+    fi
+    if getent group "$acct" >/dev/null 2>&1; then
+      groupdel "$acct" >/dev/null 2>&1 || true
+    fi
+  done
+fi
 frp_u_safe_rm_rf "$(frp_u_path /var/log/drlink)"
 
 if frp_u_use_systemd; then

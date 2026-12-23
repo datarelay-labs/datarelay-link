@@ -32,21 +32,13 @@ import json, pathlib, sys
 lib, root = sys.argv[1], pathlib.Path(sys.argv[2])
 sys.path.insert(0, lib)
 root.mkdir(parents=True)
-import frp_frontend
+import drlink_web_agent, drlink_web_publication
 from drlink_control_plane import ControlPlane
 plane = ControlPlane(str(root))
 try:
-    ports = frp_frontend.web_relay_protected_ports(plane)
-    assert ports == set(), ports
-    config = root / "etc/drlink/config.json"
-    config.parent.mkdir(parents=True)
-    config.write_text(json.dumps({"web_relay_port_start": 18000, "web_relay_port_end": 18009}))
-    try:
-        frp_frontend.web_relay_protected_ports(plane)
-    except ModuleNotFoundError as exc:
-        assert exc.name == "frp_server_config", exc.name
-    else:
-        raise AssertionError("a Server config without its module must fail closed")
+    assert drlink_web_publication.publications(plane) == []
+    assert drlink_web_publication.moving(plane) == {}
+    assert drlink_web_agent.Connection(root).bring_up_to_date(None) == "NONE"
 finally:
     plane.close()
 print("PAYLOAD_PROBE_OK")
@@ -68,34 +60,6 @@ class AgentPayloadHelperClosureTest(unittest.TestCase):
                      'drlink_ai_agent.py','drlink_mcp_full_control.py'):
             self.assertIn(name,AGENT_LIB_FILES)
             self.assertIn(name,AGENT_CRITICAL_LINEAGE_FILES)
-
-    def test_agent_relay_port_inventory_does_not_need_server_config(self):
-        """The Agent worker reaches web_relay_protected_ports through the
-        published-service setters. frp_server_config.py is Server-only, so an
-        Agent without a Server config must see an empty private relay pool
-        instead of failing on the import, while a host that does have a Server
-        config must still fail closed when the module is missing.
-        """
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp = pathlib.Path(tmp)
-            payload = tmp / "payload"
-            payload.mkdir()
-            for name in AGENT_LIB_FILES:
-                source = ROOT / "lib" / name
-                if source.is_file():
-                    (payload / name).parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(source, payload / name)
-            self.assertFalse(
-                (payload / "frp_server_config.py").exists(),
-                "frp_server_config.py now ships in the Agent payload; revisit this regression",
-            )
-            env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
-            result = subprocess.run(
-                [sys.executable, "-I", "-c", PAYLOAD_ONLY_PROBE, str(payload), str(tmp / "root")],
-                cwd=str(tmp), env=env, capture_output=True, text=True,
-            )
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn("PAYLOAD_PROBE_OK", result.stdout)
 
     def test_install_transport_is_compiled_when_staged(self):
         text = (ROOT / "lib" / "frp-client-common.sh").read_text()

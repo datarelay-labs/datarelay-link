@@ -137,7 +137,7 @@ def test_backend_identity_ip_and_dns():
             'install-grant(?:/close)?',
             'remote-services/[^/]+',
             'web-publications(?:/[^/]+)?',
-            'web-relay/(?:review|session|material|status|renew|revoke|promote)',
+            'web-connection',
         ):
             if route not in conf:
                 fail('management route missing', route)
@@ -620,21 +620,20 @@ def test_live_management_routes_through_frontend():
                 body = exc.read()
                 if exc.code != 404 or body.startswith(b'{'):
                     fail('unrelated /v1/profiles', (exc.code, body[:200]))
-            # Real nginx + allocator HTTPS. The five exact paths reach the
-            # backend, but the ordinary service has no relay owner and
-            # therefore refuses them. Neighboring paths remain closed.
-            for name in ('review','session','material','status','revoke','unknown'):
+            # The exact route reaches the backend, which refuses an unsigned
+            # request. Neighboring paths remain closed.
+            for name in ('web-connection','web-connection/x','web-connections'):
                 req=urllib.request.Request(
-                    'https://127.0.0.1:%s/v1/web-relay/%s' % (frontend_port,name),
+                    'https://127.0.0.1:%s/v1/%s' % (frontend_port,name),
                     data=b'{}',headers={'Content-Type':'application/json'},method='POST')
                 try:
                     urllib.request.urlopen(req,context=ctx,timeout=5)
-                    fail('disabled Relay request accepted',name)
+                    fail('unsigned web connection request accepted',name)
                 except urllib.error.HTTPError as exc:
                     body=exc.read()
-                    if exc.code!=404 or body.startswith(b'{')!=(name!='unknown'):
-                        fail('Relay exact route/disabled owner mismatch',(name,exc.code,body[:200]))
-            pass_('SINGLE443_RELAY_EXACT_ROUTE_AND_DISABLED_OWNER')
+                    if name=='web-connection' and not body.startswith(b'{') or name!='web-connection' and exc.code!=404:
+                        fail('web connection exact route mismatch',(name,exc.code,body[:200]))
+            pass_('SINGLE443_WEB_CONNECTION_EXACT_ROUTE')
             unsigned = urllib.request.Request(
                 'https://127.0.0.1:%s/v1/ai-jobs/claim' % frontend_port,
                 data=b'{"limit":1}',

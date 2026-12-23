@@ -409,7 +409,6 @@ public_host=""
 public_ip=""
 public_hostname=""
 publication_domain=""
-web_relay_pool=""
 web_publishing="disabled"
 allocator_url=""
 ca_fingerprint=""
@@ -471,13 +470,7 @@ if alias is not None and str(alias).strip():
 domain = cfg.get('publication_domain')
 if isinstance(domain, str) and domain.strip():
     print('publication_domain=' + shlex.quote(domain.strip()))
-bounds=(cfg.get('web_relay_port_start'),cfg.get('web_relay_port_end'))
-if any(key in cfg for key in ('web_relay_port_start','web_relay_port_end')):
-    if all(type(v) is int for v in bounds) and 1024<bounds[0]<=bounds[1]<=65535 and bounds[1]-bounds[0]+1>=4:
-        print('web_relay_pool=' + shlex.quote('%d-%d'%bounds))
-    else:
-        print('web_relay_pool=' + shlex.quote('invalid bounds'))
-if cfg.get('web_relay_public_ingress') is True:
+if cfg.get('web_publishing') is True:
     print('web_publishing=enabled')
 bootstrap = cfg.get('bootstrap_hostname') or cfg.get('public_hostname')
 if bootstrap is not None and str(bootstrap).strip():
@@ -674,7 +667,6 @@ Public hostname : ${public_hostname_display}
 Bootstrap host  : ${bootstrap_hostname_display}
 Publication domain : ${publication_domain:-not configured}
 Web publishing  : ${web_publishing}
-Private Web Relay pool (configured only) : ${web_relay_pool:-not configured}
 
 drlink-server   : ${frps_state}
 drlink-allocator: ${allocator_state}

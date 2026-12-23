@@ -139,8 +139,7 @@ import json,sys
 from pathlib import Path
 p=Path(sys.argv[1]); cfg=json.loads(p.read_text())
 cfg.update(publication_domain="web.example.com",remote_service_sni_enabled=True,
-           remote_service_idle_timeout_seconds=900,web_relay_port_start=18000,web_relay_port_end=18009,
-           web_relay_public_ingress=False)
+           remote_service_idle_timeout_seconds=900,web_publishing=True)
 p.write_text(json.dumps(cfg))
 PYFIX
 write_server_config || fail "reinstall Web settings"
@@ -150,13 +149,18 @@ cfg=json.load(open(sys.argv[1]))
 assert cfg["publication_domain"]=="web.example.com"
 assert cfg["remote_service_sni_enabled"] is True
 assert cfg["remote_service_idle_timeout_seconds"]==900
-assert (cfg["web_relay_port_start"],cfg["web_relay_port_end"])==(18000,18009)
-assert cfg["web_relay_public_ingress"] is False
+assert cfg["web_publishing"] is True
 PYFIX
 before="$(sha256sum "$CFG")"
-FRP_PORT_START=18000 FRP_PORT_END=18009 write_server_config >"$WORKDIR/web.out" 2>"$WORKDIR/web.err" && fail "overlapping retained pool accepted"
-[[ "$(sha256sum "$CFG")" == "$before" ]] || fail "invalid reinstall replaced config"
-pass "reinstall preserves Web intent and rejects incompatible range"
+python3 - "$CFG" <<'PYFIX'
+import json,sys
+from pathlib import Path
+p=Path(sys.argv[1]); cfg=json.loads(p.read_text()); cfg["web_publishing"]="yes"; p.write_text(json.dumps(cfg))
+PYFIX
+broken="$(sha256sum "$CFG")"
+write_server_config >"$WORKDIR/web.out" 2>"$WORKDIR/web.err" && fail "invalid Web setting accepted"
+[[ "$(sha256sum "$CFG")" == "$broken" ]] || fail "invalid reinstall replaced config"
+pass "reinstall preserves Web intent and rejects an invalid setting"
 
 # --- Finding C: IPv6 URL authority brackets ---
 ipv4_url="$(frp_format_https_url '203.0.113.10' 6099 /enroll)"

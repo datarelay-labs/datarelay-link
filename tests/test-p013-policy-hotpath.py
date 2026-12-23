@@ -61,12 +61,12 @@ class PolicyHotPath(unittest.TestCase):
         )
 
     def test_cache_verified_requests_do_not_repeat_full_integrity_scan(self):
-        original = ControlPlane.status
+        original = ControlPlane.decision_status
         calls = []
         def counting(plane):
             calls.append(1)
             return original(plane)
-        with mock.patch.object(ControlPlane, "status", counting):
+        with mock.patch.object(ControlPlane, "decision_status", counting):
             for _ in range(4):
                 decision = self._deny()
                 self.assertEqual(decision["decision"], "DENY")
@@ -105,7 +105,7 @@ class PolicyHotPath(unittest.TestCase):
             )
         finally:
             plane.close()
-        with mock.patch.object(ControlPlane, "status", wraps=ControlPlane.status) as check:
+        with mock.patch.object(ControlPlane, "decision_status", wraps=ControlPlane.decision_status) as check:
             decision = self._deny()
             self.assertEqual(decision["decision"], "DENY")
             self.assertGreater(check.call_count, 0, "mutation must recheck integrity")
@@ -114,14 +114,14 @@ class PolicyHotPath(unittest.TestCase):
         self.assertEqual(self._deny()["decision"], "DENY")
 
     def test_same_revision_sqlite_write_invalidates_verified_cache(self):
-        original = ControlPlane.status
+        original = ControlPlane.decision_status
         calls = []
         def counting(plane):
             calls.append(1)
             return original(plane)
         # SQL write with unchanged revision must invalidate the integrity cache.
         # This models cross-process WAL changes that bypass a config revision.
-        with mock.patch.object(ControlPlane, "status", counting):
+        with mock.patch.object(ControlPlane, "decision_status", counting):
             self.assertEqual(self._deny()["decision"], "DENY")
             self.assertEqual(len(calls), 0)
             writer = ControlPlane(str(self.root))

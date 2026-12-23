@@ -822,7 +822,7 @@ def find(tokens, role=None, include_aliases=False):
                                  "publication": ["fqdn","port"], "application": ["http","https"],
                                  "public-scheme": ["http","https"], "tls": ["server","passthrough"],
                                  "origin-host":None,"origin-tls-name":None,"origin-trust":None,
-                                 "migration":["prepare","cancel","cutover","cancel-cutover"],"migration-review":None,
+                                 "move":["start","finish","cancel"],"hostname":["auto"],
                                  "enabled": False, "disabled": False}
                     if setting else {}, destructive=True, risk="outage" if setting else "irreversible",
                     confirmation="none" if setting else "y_n",
@@ -1514,10 +1514,7 @@ def domain_help(topic, role):
             "  show managed-services\n"
             "  show managed-host <HOST>\n"
             "  show managed-host <HOST> remote-services\n"
-                "  show managed-host <HOST> remote-services migration-candidates [after NAME]\n"
-                "  show managed-host <HOST> remote-services migration <NAME> [FQDN|auto|prepared|cutover-review|cutover-status]\n"
-                "  show managed-host <HOST> remote-services migration <NAME> rollback-review [PORT]\n"
-                "  show managed-host <HOST> remote-services migration <NAME> rollback-status\n"
+                "  show managed-host <HOST> remote-services moves\n"
             "  set managed-host <HOST> remote-service <NAME>\n"
             "  unset managed-host <HOST> remote-service <NAME>\n"
             "  show managed-host <HOST> agent\n"
@@ -1610,10 +1607,7 @@ def domain_help(topic, role):
                 "On the Server:\n"
                 "  show managed-services\n"
                 "  show managed-host <HOST> remote-services\n"
-                "  show managed-host <HOST> remote-services migration-candidates [after NAME]\n"
-                "  show managed-host <HOST> remote-services migration <NAME> [FQDN|auto|prepared|cutover-review|cutover-status]\n"
-                "  show managed-host <HOST> remote-services migration <NAME> rollback-review [PORT]\n"
-                "  show managed-host <HOST> remote-services migration <NAME> rollback-status\n"
+                "  show managed-host <HOST> remote-services moves\n"
                 "  set managed-host <HOST> remote-service <NAME>\n"
                 "  unset managed-host <HOST> remote-service <NAME>\n"
                 "  set managed-host <HOST> remote-service <NAME> service <SERVICE> enabled|disabled\n"
@@ -1774,20 +1768,15 @@ def domain_help(topic, role):
                     "  system certificate status",
                     "  system certificate preflight",
                     "  system certificate remote-service status",
-                    "  system certificate remote-service preflight",
                     "  system certificate remote-service issue <FQDN> [auto-renew]",
                     "  system certificate remote-service renew <FQDN> <REVISION> [auto-renew]",
                     "  system certificate remote-service import <CERT> <KEY> [CHAIN]",
                     "  system certificate remote-service import-origin-trust <NAME> <CA>",
-                    "  system certificate remote-service promote <SCOPE> <REVISION> <CANDIDATE-REVISION>",
-                    "  system certificate remote-service discard <SCOPE> <REVISION> <CANDIDATE-REVISION>",
                     "  system certificate remote-service rollback <SCOPE> <REVISION>",
                     "  system certificate remote-service revoke <SCOPE> <REVISION>",
                     "  set server public-hostname <FQDN>",
                     "  set server bootstrap-hostname <FQDN>",
                     "  set server publication-domain <FQDN>",
-                    "  set server web-relay-pool <START> <END>",
-                    "  unset server web-relay-pool",
                     "  set server web-publishing <enabled|disabled> [review]",
                 ]
             )
@@ -2134,20 +2123,11 @@ _HELP_LEAD = {
         "policy decision: it opens no connection and changes nothing."
     ),
     ("system", "certificate", "remote-service", "revoke"): (
-        "Local only: withdraws the staged certificate on this Server and removes its retained private key "
-        "material. It does NOT revoke the certificate at the CA."
-    ),
-    ("system", "certificate", "remote-service", "discard"): (
-        "Removes only the retained candidate. The current certificate and its renewal are not changed; "
-        "nothing is activated or revoked."
-    ),
-    ("system", "certificate", "remote-service", "promote"): (
-        "Selects the retained candidate to become current (the activation step). A supervised live selection "
-        "is only a request until every serving owner consents; a request is not activation."
+        "Local only: this Server stops using the certificate and removes its private key. Names that no other "
+        "certificate covers stop being served. It does NOT revoke the certificate at the CA."
     ),
     ("system", "certificate", "remote-service", "rollback"): (
-        "Restores one earlier validated certificate (the activation step). A supervised live rollback is only "
-        "a request until every serving owner consents; a request is not activation."
+        "Serves the previous certificate of this scope again. Existing connections stay."
     ),
 }
 
@@ -2687,27 +2667,22 @@ NAVIGATION_TREE = {
         ("certificate_issue", "Issue Certificate", "Request and install a certificate for the configured hostname.", "command", "system certificate issue"),
         ("certificate_import", "Import Certificate", "Install a certificate and matching private key from local files.", "workflow", "import_mcp_certificate"),
         ("certificate_renew", "Renew Certificate", "Renew the certificate for the configured hostname.", "command", "system certificate renew"),
-        ("remote_certificate_status", "Remote Service Certificate Status", "Show staged web certificates, not active listeners.", "command", "system certificate remote-service status"),
-        ("remote_certificate_preflight", "Remote Service Certificate Preflight", "Check staged certificate coverage and unresolved ingress prerequisites.", "command", "system certificate remote-service preflight"),
-        ("remote_certificate_issue", "Issue Remote Service Certificate", "Request exact-name ACME material on a quiescent frontend; staged only.", "workflow", "issue_remote_service_certificate"),
-        ("remote_certificate_renew", "Renew Remote Service Certificate", "Renew an exact scope by observed revision, using verified native HTTP-01 when active.", "workflow", "renew_remote_service_certificate"),
-        ("remote_certificate_import", "Stage Remote Service Certificate", "Validate and store a matching web certificate/key without activating ingress.", "workflow", "import_remote_service_certificate"),
-        ("remote_certificate_promote", "Promote Retained Remote Service Certificate", "Select the exact candidate after retirement or request supervised live selection.", "workflow", "promote_remote_service_certificate"),
-        ("remote_certificate_discard", "Discard Retained Remote Service Certificate", "Remove only the reviewed candidate; preserve current certificate.", "workflow", "discard_remote_service_certificate"),
-        ("remote_certificate_rollback", "Rollback Staged Remote Service Certificate", "Restore a prior validated candidate after retirement or request supervised live rollback.", "workflow", "rollback_remote_service_certificate"),
-        ("remote_certificate_revoke", "Withdraw Remote Service Certificate", "Withdraw the staged scope locally; confirmation required.", "workflow", "revoke_remote_service_certificate"),
-        ("remote_origin_trust_import", "Stage Remote Service Origin Trust", "Store a named CA-only bundle without activating ingress.", "workflow", "import_remote_service_origin_trust"),
+        ("remote_certificate_status", "Remote Service Certificate Status", "Show the certificates of names published by hostname.", "command", "system certificate remote-service status"),
+        ("remote_certificate_issue", "Issue Remote Service Certificate", "Request a certificate for one published hostname by HTTP-01 on TCP/80.", "workflow", "issue_remote_service_certificate"),
+        ("remote_certificate_renew", "Renew Remote Service Certificate", "Renew the certificate of one hostname now. Existing connections stay.", "workflow", "renew_remote_service_certificate"),
+        ("remote_certificate_import", "Import Remote Service Certificate", "Validate a certificate and key and serve them. Existing connections stay.", "workflow", "import_remote_service_certificate"),
+        ("remote_certificate_rollback", "Rollback Remote Service Certificate", "Serve the previous certificate of a scope again.", "workflow", "rollback_remote_service_certificate"),
+        ("remote_certificate_revoke", "Withdraw Remote Service Certificate", "Stop serving a certificate and remove its key here; confirmation required.", "workflow", "revoke_remote_service_certificate"),
+        ("remote_origin_trust_import", "Import Remote Service Origin Trust", "Store the CA that verifies an HTTPS target.", "workflow", "import_remote_service_origin_trust"),
         ("back", "Back", "", "back", None),
     ),
     "server.system.settings": (
         ("server_show_settings", "Show current Server settings", "Inspect configured endpoints, hostnames and port range.", "command", "system status"),
         ("server_set_public", "Remote Service public hostname", "Set the public FQDN used by Remote Service endpoints.", "workflow", "set_public_hostname"),
         ("server_set_bootstrap", "Bootstrap hostname", "Set the hostname used by the Zero-Touch bootstrap endpoint.", "workflow", "set_bootstrap_hostname"),
-        ("server_set_publication_domain", "Publication domain", "Configure the separate web publication suffix; does not activate ingress.", "workflow", "set_publication_domain"),
-        ("server_enable_web_publishing", "Enable web publishing", "Serve FQDN Remote Services on TCP/80 and TCP/443; restarts two services.", "command", "set server web-publishing enabled"),
-        ("server_disable_web_publishing", "Disable web publishing", "Refused while an FQDN Remote Service holds a private Relay.", "command", "set server web-publishing disabled"),
-        ("server_set_web_relay_pool", "Private Web Relay pool", "Reserve a disjoint port interval without activating ingress.", "workflow", "set_web_relay_pool"),
-        ("server_unset_web_relay_pool", "Clear unused Web Relay pool", "Retained lease reservations prevent conflicting removal.", "command", "unset server web-relay-pool"),
+        ("server_set_publication_domain", "Publication domain", "Configure the suffix of automatic hostnames.", "workflow", "set_publication_domain"),
+        ("server_enable_web_publishing", "Enable web publishing", "Serve FQDN Remote Services on TCP/80 and TCP/443; keeps existing endpoints.", "command", "set server web-publishing enabled"),
+        ("server_disable_web_publishing", "Disable web publishing", "Ends connections of names published by hostname; settings are kept.", "command", "set server web-publishing disabled"),
         ("back", "Back", "", "back", None),
     ),
     "server.system.backup": (

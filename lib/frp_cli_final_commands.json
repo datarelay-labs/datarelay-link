@@ -502,24 +502,21 @@
     "roles": "server",
     "category": "Server",
     "summary": "Change server settings",
-    "detail": "Set or clear public and Bootstrap hostnames, or the independent publication domain. The domain and private web-relay-pool settings do not activate shared web ingress. A pool change must preserve retained reservations and remain disjoint. Use web-publishing enabled to serve FQDN Remote Services on TCP/80 and TCP/443; it selects a pool when none is set and restarts drlink-allocator and drlink-mcp-bridge. Append review to check the exact proposal without applying it or testing live listeners. Bootstrap inherits public hostname when unset, otherwise uses the configured allocator HTTPS authority. Installer sources are automatic.",
+    "detail": "Set or clear public and Bootstrap hostnames, or the publication domain (the suffix of automatic hostnames). Bootstrap inherits public hostname when unset, otherwise uses the configured allocator HTTPS authority. Installer sources are automatic. Use web-publishing enabled to serve Remote Services by hostname on TCP/443, and on TCP/80 when no other program holds it; append review to check the change without applying it.",
     "examples": [
       "set server public-hostname frp.example.com",
       "set server bootstrap-hostname bootstrap.example.com",
       "set server publication-domain web.example.com",
-      "set server web-relay-pool 18000 18099",
-      "set server web-relay-pool 18000 18099 review",
       "set server web-publishing enabled review",
       "set server web-publishing enabled"
     ],
     "args": [
       {
-        "name": "public-hostname|bootstrap-hostname|publication-domain|web-relay-pool|web-publishing",
+        "name": "public-hostname|bootstrap-hostname|publication-domain|web-publishing",
         "complete": [
           "public-hostname",
           "bootstrap-hostname",
           "publication-domain",
-          "web-relay-pool",
           "web-publishing"
         ],
         "required": true
@@ -612,22 +609,19 @@
     "roles": "server",
     "category": "Server",
     "summary": "Clear optional server settings",
-    "detail": "Set or clear public and Bootstrap hostnames, or the independent publication domain. The domain and private web-relay-pool settings do not activate shared web ingress. A pool change must preserve retained reservations and remain disjoint. Append review to check the exact proposal without applying it or testing live listeners. Bootstrap inherits public hostname when unset, otherwise uses the configured allocator HTTPS authority. Installer sources are automatic.",
+    "detail": "Set or clear public and Bootstrap hostnames, or the publication domain (the suffix of automatic hostnames). Bootstrap inherits public hostname when unset, otherwise uses the configured allocator HTTPS authority. Installer sources are automatic.",
     "examples": [
       "unset server public-hostname",
       "unset server bootstrap-hostname",
-      "unset server publication-domain",
-      "unset server web-relay-pool",
-      "unset server web-relay-pool review"
+      "unset server publication-domain"
     ],
     "args": [
       {
-        "name": "public-hostname|bootstrap-hostname|publication-domain|web-relay-pool",
+        "name": "public-hostname|bootstrap-hostname|publication-domain",
         "complete": [
           "public-hostname",
           "bootstrap-hostname",
-          "publication-domain",
-          "web-relay-pool"
+          "publication-domain"
         ],
         "required": true
       }
@@ -800,7 +794,9 @@
       },
       {
         "name": "[withdraw-execution]",
-        "complete": ["withdraw-execution"],
+        "complete": [
+          "withdraw-execution"
+        ],
         "required": false
       }
     ],
@@ -1699,7 +1695,9 @@
       "paths": null,
       "accounts": null,
       "default-account": null,
-      "execution": ["host-default"],
+      "execution": [
+        "host-default"
+      ],
       "expires": null,
       "enabled": false,
       "disabled": false
@@ -2290,13 +2288,10 @@
       "system certificate status",
       "system certificate preflight",
       "system certificate remote-service status",
-      "system certificate remote-service preflight",
       "system certificate remote-service issue <FQDN> [auto-renew]",
       "system certificate remote-service renew <FQDN> <REVISION> [auto-renew]",
       "system certificate remote-service import <CERT> <KEY> [CHAIN]",
       "system certificate remote-service import-origin-trust <NAME> <CA>",
-      "system certificate remote-service promote <SCOPE> <REVISION> <CANDIDATE-REVISION>",
-      "system certificate remote-service discard <SCOPE> <REVISION> <CANDIDATE-REVISION>",
       "system certificate remote-service rollback <SCOPE> <REVISION>",
       "system certificate remote-service revoke <SCOPE> <REVISION>"
     ],
@@ -2439,31 +2434,6 @@
     "detail": "Read-only DNS/TLS prerequisite checks.",
     "examples": [
       "system certificate preflight"
-    ],
-    "args": [],
-    "tail": null,
-    "internal": null,
-    "aliases": [],
-    "destructive": false,
-    "hidden": false,
-    "risk": "none",
-    "confirmation": "none",
-    "surface": "",
-    "flags": []
-  },
-  {
-    "path": [
-      "system",
-      "certificate",
-      "remote-service",
-      "preflight"
-    ],
-    "roles": "server",
-    "category": "System",
-    "summary": "Check staged Remote Service certificate coverage",
-    "detail": "Read-only publication-domain wildcard coverage and deployment diagnostics. Does not qualify ingress, DNS, or browser trust.",
-    "examples": [
-      "system certificate remote-service preflight"
     ],
     "args": [],
     "tail": null,
@@ -2700,93 +2670,26 @@
       "system",
       "certificate",
       "remote-service",
-      "promote"
+      "import-origin-trust"
     ],
-    "roles": "server",
-    "category": "System",
-    "summary": "Promote a retained Remote Service certificate candidate",
-    "detail": "Select the exact retained successor after verified Relay retirement, or request supervised live selection requiring all serving owner consents; request is not activation.",
-    "examples": [
-      "system certificate remote-service promote <SCOPE> <REVISION> <CANDIDATE-REVISION>"
-    ],
-    "args": [
-      {
-        "name": "<SCOPE>",
-        "complete": null,
-        "required": true
-      },
-      {
-        "name": "<REVISION>",
-        "complete": null,
-        "required": true
-      },
-      {
-        "name": "<CANDIDATE-REVISION>",
-        "complete": null,
-        "required": true
-      }
-    ],
-    "tail": null,
-    "internal": null,
-    "aliases": [],
-    "destructive": false,
-    "hidden": false,
-    "risk": "outage",
-    "confirmation": "y_n",
-    "surface": "",
-    "flags": []
-  },
-  {
-    "path": [
-      "system",
-      "certificate",
-      "remote-service",
-      "discard"
-    ],
-    "roles": "server",
-    "category": "System",
-    "summary": "Discard a retained Remote Service certificate candidate",
-    "detail": "Remove the exact retained successor without changing current revision or renewal authority.",
-    "examples": [
-      "system certificate remote-service discard <SCOPE> <REVISION> <CANDIDATE-REVISION>"
-    ],
-    "args": [
-      {
-        "name": "<SCOPE>",
-        "complete": null,
-        "required": true
-      },
-      {
-        "name": "<REVISION>",
-        "complete": null,
-        "required": true
-      },
-      {
-        "name": "<CANDIDATE-REVISION>",
-        "complete": null,
-        "required": true
-      }
-    ],
-    "tail": null,
-    "internal": null,
-    "aliases": [],
-    "destructive": false,
-    "hidden": false,
-    "risk": "none",
-    "confirmation": "y_n",
-    "surface": "",
-    "flags": []
-  },
-  {
-    "path": ["system", "certificate", "remote-service", "import-origin-trust"],
     "roles": "server",
     "category": "System",
     "summary": "Stage a named Remote Service origin trust bundle",
     "detail": "Validate and atomically stage a CA-only PEM trust reference without activating ingress or changing MCP trust.",
-    "examples": ["system certificate remote-service import-origin-trust <NAME> <CA>"],
+    "examples": [
+      "system certificate remote-service import-origin-trust <NAME> <CA>"
+    ],
     "args": [
-      {"name": "<NAME>", "complete": null, "required": true},
-      {"name": "<CA>", "complete": "path", "required": true}
+      {
+        "name": "<NAME>",
+        "complete": null,
+        "required": true
+      },
+      {
+        "name": "<CA>",
+        "complete": "path",
+        "required": true
+      }
     ],
     "tail": null,
     "internal": null,
@@ -3200,7 +3103,11 @@
         "fixed-tcp"
       ],
       "port": null,
-      "application": ["tcp", "http", "https"]
+      "application": [
+        "tcp",
+        "http",
+        "https"
+      ]
     }
   },
   {
@@ -3521,15 +3428,14 @@
     "roles": "server",
     "category": "Managed Hosts",
     "summary": "Manage a Managed Host's Group membership or Remote Services",
-    "detail": "Add one existing Managed Host to a Managed Host Group. This changes inventory membership only; it does not create a Network Group, alter policy selectors, remove identity, change Remote Services, or reallocate public ports. The remote-service form queues a typed request for the owning Agent; it does not grant Remote Access policy permissions. Inspect application status with show managed-host <HOST> remote-services.",
+    "detail": "Add one existing Managed Host to a Managed Host Group. This changes inventory membership only; it does not create a Network Group, alter policy selectors, remove identity, change Remote Services, or reallocate public ports. The remote-service form queues a typed request for the owning Agent; it does not grant Remote Access policy permissions. Inspect application status with show managed-host <HOST> remote-services. The move form publishes a Port service by hostname as well, and releases the Port when you finish.",
     "examples": [
       "set managed-host ubuntu-prod group edge",
       "set managed-host ubuntu-prod remote-service https",
       "set managed-host ubuntu-prod remote-service portal service https publication fqdn enabled",
-      "set managed-host <HOST> remote-service <NAME> migration prepare migration-review <DIGEST>",
-      "set managed-host <HOST> remote-service <NAME> migration cancel migration-review <PREPARATION-DIGEST>",
-      "set managed-host <HOST> remote-service <NAME> migration cutover migration-review <CUTOVER-REVIEW-DIGEST>",
-      "set managed-host <HOST> remote-service <NAME> migration cancel-cutover migration-review <REQUEST-DIGEST>"
+      "set managed-host <HOST> remote-service <NAME> move start hostname auto",
+      "set managed-host <HOST> remote-service <NAME> move finish",
+      "set managed-host <HOST> remote-service <NAME> move cancel"
     ],
     "args": [
       {
@@ -3619,13 +3525,7 @@
     "examples": [
       "show managed-host <HOST>",
       "show managed-host <HOST> remote-services",
-      "show managed-host <HOST> remote-services migration-candidates [after NAME]",
-      "show managed-host <HOST> remote-services migration <NAME> [FQDN|auto]",
-      "show managed-host <HOST> remote-services migration <NAME> prepared",
-      "show managed-host <HOST> remote-services migration <NAME> cutover-review",
-      "show managed-host <HOST> remote-services migration <NAME> cutover-status",
-      "show managed-host <HOST> remote-services migration <NAME> rollback-review [PORT]",
-      "show managed-host <HOST> remote-services migration <NAME> rollback-status",
+      "show managed-host <HOST> remote-services moves",
       "show managed-host <HOST> agent",
       "show managed-host <HOST> addresses"
     ],
@@ -4067,10 +3967,22 @@
       "destination": null,
       "service": null,
       "hostname": null,
-      "publication": ["fqdn", "port"],
-      "application": ["http", "https"],
-      "public-scheme": ["http", "https"],
-      "tls": ["server", "passthrough"],
+      "publication": [
+        "fqdn",
+        "port"
+      ],
+      "application": [
+        "http",
+        "https"
+      ],
+      "public-scheme": [
+        "http",
+        "https"
+      ],
+      "tls": [
+        "server",
+        "passthrough"
+      ],
       "origin-host": null,
       "origin-tls-name": null,
       "origin-trust": null,
@@ -4108,13 +4020,31 @@
     "flags": []
   },
   {
-    "path": ["system", "execution"],
+    "path": [
+      "system",
+      "execution"
+    ],
     "roles": "any",
     "category": "System",
     "summary": "Review local execution account approval",
     "detail": "Configure existing OS accounts on this host or explicitly withdraw approval. The installer account (which only installs) is separate from the host-approved accounts chosen here and from the accounts an AI Access Rule allows per AI; a job needs an account in both, and root only when the host approval and the Rule both name it, in a separate job. The local administrator reviews default account, approved alternatives, administrative opt-in and directories. Status reports stored approval, not a live execution test. Linux native provider only.",
-    "examples": ["system execution", "system execution status", "system execution configure", "system execution withdraw"],
-    "args": [{"name": "<ACTION>", "complete": ["status", "configure", "withdraw"], "required": false}],
+    "examples": [
+      "system execution",
+      "system execution status",
+      "system execution configure",
+      "system execution withdraw"
+    ],
+    "args": [
+      {
+        "name": "<ACTION>",
+        "complete": [
+          "status",
+          "configure",
+          "withdraw"
+        ],
+        "required": false
+      }
+    ],
     "tail": null,
     "internal": null,
     "aliases": [],

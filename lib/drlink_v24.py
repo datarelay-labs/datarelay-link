@@ -7139,12 +7139,8 @@ def _push_agent_remote_service_status(
     # generation written by the CLI or lifecycle worker while I/O was in flight.
     # Compare the complete original row, not updated_at (which is second-granular).
     sent_row_snapshots = {}
-    from frp_frontend import agent_port_web_executions
-    retired=agent_port_web_executions(plane_db.conn)
     rows = plane_db.conn.execute("SELECT * FROM agent_remote_services WHERE delete_pending = 0")
     for row in rows:
-        if row["name"].casefold() in retired:
-            continue
         if names is not None and row["name"] not in names:
             continue
         sent_row_snapshots[str(row["name"]).lower()] = tuple(row)
@@ -7365,8 +7361,6 @@ def _collect_degraded_remote_services(plane_db) -> list[dict]:
     as DEGRADED in Agent views. Include it in synchronize outcome without
     granting verification or mutating the authoritative Agent/Server state.
     """
-    from frp_frontend import agent_port_web_executions
-    retired=agent_port_web_executions(plane_db.conn)
     rows = []
     for row in plane_db.conn.execute(
         "SELECT name, status, reason, runtime_verified FROM agent_remote_services "
@@ -7375,8 +7369,6 @@ def _collect_degraded_remote_services(plane_db) -> list[dict]:
         "OR (upper(status) = 'HEALTHY' AND runtime_verified = 0)) "
         "ORDER BY name"
     ):
-        if row["name"].casefold() in retired:
-            continue
         reason = str(row["reason"] or "").strip()
         if not reason and str(row["status"] or "").upper() == "HEALTHY":
             reason = (
@@ -7512,14 +7504,10 @@ def _agent_runtime_live_verified(plane_db, *, root: Optional[str] = None) -> boo
         "SELECT 1 FROM agent_remote_services WHERE delete_pending = 1 LIMIT 1"
     ).fetchone():
         return False
-    from frp_frontend import agent_port_web_executions
-    retired=agent_port_web_executions(plane_db.conn)
     saw_enabled = False
     for row in list(plane_db.conn.execute(
         "SELECT * FROM agent_remote_services WHERE delete_pending = 0"
     )):
-        if row["name"].casefold() in retired:
-            continue
         status = str(row["status"] or "").upper()
         if not row["enabled"]:
             # Conservative: a disabled row can still need one guarded state
@@ -8058,8 +8046,8 @@ def queue_managed_remote_service(plane, host: str, name: str, *,
         if delete:
             if existing is None:
                 raise ControlPlaneError("Remote Service not found on this Managed Host.")
-            from frp_frontend import assert_port_web_migration_release_unfenced
-            assert_port_web_migration_release_unfenced(plane,owner_id=client_id,name=name)
+            from drlink_web_publication import assert_not_moving
+            assert_not_moving(plane,owner_id=client_id,name=name)
             desired = {}
         else:
             if existing is None and (service is None or enabled is None):
@@ -8630,8 +8618,6 @@ def _synchronize_agent_remote_services_locked(plane_db, *, root: Optional[str] =
                                              force_runtime: bool = False,
                                              server_verification_only: bool = False) -> dict:
     """Reconnect synchronization: allocate pending endpoints, apply deletes, revalidate deps."""
-    from frp_frontend import agent_port_web_executions
-    retired=agent_port_web_executions(plane_db.conn)
     # Enrollment projection is a lifecycle write. show/status must not do it.
     projected = project_enrolled_services_into_agent_catalog(plane_db, root=root)
     # Older installations incorrectly marked non-loopback bootstrap targets as
@@ -8663,9 +8649,6 @@ def _synchronize_agent_remote_services_locked(plane_db, *, root: Optional[str] =
         catalog_error = str(exc).strip()
 
     def _finish(result: dict) -> dict:
-        pending=sorted(name for name,record in retired.items() if "release" not in record)
-        if pending:
-            result={**result,"retained_port_retirement":pending}
         error = catalog_error or reconciliation_error
         if not error:
             return result
@@ -8689,7 +8672,7 @@ def _synchronize_agent_remote_services_locked(plane_db, *, root: Optional[str] =
             if mgmt.use_live_mgmt_path(root or getattr(plane_db, "root", None)):
                 snapshot_rows = [row for row in plane_db.conn.execute(
                     "SELECT * FROM agent_remote_services WHERE delete_pending = 0"
-                ) if row["name"].casefold() not in retired]
+                )]
                 claims = []
                 stable = bool(snapshot_rows)
                 degraded = []
@@ -8945,8 +8928,6 @@ def _synchronize_agent_remote_services_locked(plane_db, *, root: Optional[str] =
         for row in list(
             plane_db.conn.execute("SELECT * FROM agent_remote_services WHERE delete_pending = 1")
         ):
-            if row["name"].casefold() in retired:
-                continue
             try:
                 unset_remote_service_agent(plane_db, row["name"], root=root, server_reachable=True)
             except ControlPlaneError as exc:
@@ -8960,8 +8941,6 @@ def _synchronize_agent_remote_services_locked(plane_db, *, root: Optional[str] =
         for row in list(
             plane_db.conn.execute("SELECT * FROM agent_remote_services WHERE delete_pending = 0")
         ):
-            if row["name"].casefold() in retired:
-                continue
             # Bootstrap names are seeds. An existing or just-seeded row is
             # authoritative and must not be rewritten from client-state.
             if str(row["name"] or "").strip().lower() in enrolled_names:
@@ -9475,10 +9454,6 @@ def set_remote_service_agent(
                 "Retry after it finishes.\n\nNo changes were applied."
             ) from exc
 
-    from frp_frontend import agent_port_web_executions
-    retired=agent_port_web_executions(plane_db.conn).get(name.casefold())
-    if retired is not None and ("release" in retired or enabled is not False):
-        raise ControlPlaneError("Port retirement retained; ordinary enable or re-publication denied")
     if pending_web_agent_record(plane_db,name):
         raise ControlPlaneError("Pending FQDN must use the online web publication workflow")
     identity = load_agent_identity(root)
@@ -10494,9 +10469,6 @@ def unset_remote_service_agent(plane_db, name: str, *, root: Optional[str] = Non
                     _agent_synchronize_lock_restore(depth)
         except LockTimeout as exc:
             raise ControlPlaneError("Another Agent synchronization is in progress. Retry after it finishes.") from exc
-    from frp_frontend import agent_port_web_executions
-    if name.casefold() in agent_port_web_executions(plane_db.conn):
-        raise ControlPlaneError("Port retirement retained; resolve it before ordinary deletion")
     if pending_web_agent_record(plane_db,name):
         raise ControlPlaneError("Pending FQDN must use the online web publication workflow")
     existing = plane_db.conn.execute(
@@ -10989,8 +10961,6 @@ def project_enrolled_services_into_agent_catalog(
     identity = load_agent_identity(root)
     self_destination = identity.get("hostname") or identity.get("label") or "this-host"
     self_client_id = str(identity.get("machine_id") or "").strip() or None
-    from frp_frontend import agent_port_web_executions
-    retired=agent_port_web_executions(plane_db.conn)
     results = []
     wrote = False
     now = utc_now_iso()
@@ -11006,7 +10976,7 @@ def project_enrolled_services_into_agent_catalog(
             name = validate_public_name(sid_s.lower(), "Remote Service name")
         except ControlPlaneError:
             continue
-        if name.casefold() in retired or pending_web_agent_record(plane_db,name):
+        if pending_web_agent_record(plane_db,name):
             # A synchronized FQDN identity or retained retirement takes
             # precedence over historical enrollment Port seed material.
             continue

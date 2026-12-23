@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Moving a Port service to a hostname: the Port works until the operator gives it up."""
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "lib"), str(ROOT / "tests")]
+import drlink_mgmt_sync as mgmt  # noqa: E402
+import drlink_web_publication as publication  # noqa: E402
+from drlink_control_db import ControlPlaneError  # noqa: E402
+from web_publishing_fixture import Publications  # noqa: E402
+
+
+class Move(Publications, unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.populate()
+        self.config.write_text(json.dumps({"control_plane_root": str(self.root), "public_ip": "192.0.2.8",
+                                           "publication_domain": "web.example.com", "web_publishing": True}))
+        with self.change():
+            self.insert("service_objects", id="web", name="web", type="tcp", port=8080, application="http")
+            self.insert("published_services", id="p1", client_id="agent1", name="portal", service_type="tcp",
+                        target_mode="self", target_host="127.0.0.1", target_port=8080, public_port=6001, enabled=1,
+                        released=0, publication_mode="port")
+            self.insert("remote_service_meta", service_id="p1", service_object_id="web", destination_name="agent1",
+                        destination_client_id="agent1", pending_allocation=0, delete_pending=0, runtime_verified=1)
+
+    def row(self):
+        return dict(self.conn.execute("SELECT * FROM published_services WHERE id='p1'").fetchone())
+
+    def names(self):
+        return {e["id"]: e["hostname"] for e in publication.publications(self.plane) if publication.servable(e)}
+
+    def delete(self):
+        return mgmt.server_delete_remote_service(self.plane, SimpleNamespace(machine_id="agent1", allocator=None), "portal")
+
+    def test_both_work_until_finished_and_the_same_service_lives_on(self):
+        before = self.row()
+        started = publication.start_move(self.plane, "agent1", "portal")
+        self.assertEqual(self.row(), before)
+        self.assertEqual(self.names()["p1"], started["hostname"])
+        self.assertTrue(started["hostname"].endswith(".web.example.com"))
+        with self.assertRaisesRegex(Exception, "Finish or cancel the move first"):
+            self.delete()
+        publication.finish_move(self.plane, "agent1", "portal")
+        self.assertEqual(self.names()["p1"], started["hostname"])
+        self.assertEqual(self.row()["public_port"], 6001)
+        self.delete()
+        after = self.row()
+        self.assertEqual((after["publication_mode"], after["public_hostname"], after["public_port"], after["released"]),
+                         ("fqdn", started["hostname"], None, 0))
+        self.assertEqual(self.names()["p1"], started["hostname"])
+        self.assertEqual(publication.moving(self.plane), {})
+
+    def test_cancel_leaves_the_port_service_as_it_was(self):
+        before = self.row()
+        publication.start_move(self.plane, "agent1", "portal", hostname="portal.example.com")
+        publication.cancel_move(self.plane, "agent1", "portal")
+        self.assertEqual(self.row(), before)
+        self.assertNotIn("p1", self.names())
+        with self.assertRaisesRegex(ControlPlaneError, "not being moved"):
+            publication.cancel_move(self.plane, "agent1", "portal")
+
+    def test_a_move_cannot_take_a_name_or_an_unknown_protocol(self):
+        with self.assertRaisesRegex(ControlPlaneError, "."):
+            publication.start_move(self.plane, "agent1", "portal", hostname="one.example.com")
+        with self.assertRaisesRegex(ControlPlaneError, "already|enabled Remote Service with a Port"):
+            publication.start_move(self.plane, "agent1", "s1")
+        with self.change():
+            self.conn.execute("UPDATE service_objects SET application=NULL WHERE id='web'")
+        with self.assertRaisesRegex(ControlPlaneError, "http or https"):
+            publication.start_move(self.plane, "agent1", "portal")
+        self.assertEqual(publication.moving(self.plane), {})
+
+    def test_a_finishing_move_can_be_repeated_but_not_cancelled(self):
+        publication.start_move(self.plane, "agent1", "portal")
+        publication.finish_move(self.plane, "agent1", "portal")
+        self.assertEqual(publication.finish_move(self.plane, "agent1", "portal")["state"], "FINISHING")
+        with self.assertRaisesRegex(ControlPlaneError, "no longer be cancelled"):
+            publication.cancel_move(self.plane, "agent1", "portal")
+
+
+if __name__ == "__main__":
+    unittest.main()

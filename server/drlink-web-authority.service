@@ -1,0 +1,33 @@
+[Unit]
+Description=Data Relay Link web authorization
+Requires=drlink-web-authority.socket
+Wants=drlink-relay.service
+After=drlink-web-authority.socket drlink-relay.socket
+
+[Service]
+Type=simple
+User=drlink-web-authority
+Group=drlink-web-authority
+ExecStart=/usr/bin/python3 /usr/local/lib/drlink/drlink_web_authority.py
+Restart=always
+RestartSec=1
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+RestrictRealtime=true
+LockPersonality=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+# Reads the Control DB; it can change nothing.
+ReadOnlyPaths=/var/lib/drlink /etc/drlink
+RestrictAddressFamilies=AF_UNIX
+MemoryDenyWriteExecute=true
+
+[Install]
+WantedBy=multi-user.target

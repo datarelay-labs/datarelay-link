@@ -20,7 +20,7 @@ TARGETS = {
     "x86_64-unknown-linux-gnu": "Advanced Micro Devices X86-64",
     "aarch64-unknown-linux-gnu": "AArch64",
 }
-ASSETS = ("drlink-egress-worker", "drlink-mcp-server",
+ASSETS = ("drlink-egress-worker", "drlink-relay", "drlink-mcp-server",
           "libdrlink_egress.so", "libdrlink_mcp_runtime.so")
 VERSION_RE = re.compile(r"\d+\.\d+(?:\.\d+)?")
 NEEDED_RE = re.compile(r"\bName:\s+(GLIBC_\S+)")

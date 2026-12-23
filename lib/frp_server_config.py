@@ -242,29 +242,6 @@ def set_publication_domain(cfg, domain):
     return previous
 
 
-def set_web_relay_pool(cfg, start=None, end=None):
-    """Set both bounds atomically in memory; the canonical writer fences leases."""
-    from frp_infrastructure_ports import web_relay_port_pool
-    keys=("web_relay_port_start","web_relay_port_end")
-    previous={key:cfg[key] for key in keys if key in cfg}
-    proposed=dict(cfg)
-    if start is None and end is None:
-        for key in keys:
-            proposed.pop(key,None)
-    else:
-        proposed.update(zip(keys,(start,end)))
-    try:
-        web_relay_port_pool(proposed)
-    except ValueError as exc:
-        raise ConfigError(str(exc)) from exc
-    for key in keys:
-        if key in proposed:
-            cfg[key]=proposed[key]
-        else:
-            cfg.pop(key,None)
-    return previous
-
-
 def public_hostname(cfg):
     if not isinstance(cfg, dict):
         return ''
@@ -688,10 +665,8 @@ def server_legacy_execution_disabled(root=None):
 
 def assert_server_execution_candidate_compatible(root,candidate,*,bundle=False):
     from drlink_control_db import assert_execution_candidate_contract
-    from frp_frontend import assert_port_transition_candidate_compatible
-    base=Path(root or "/").absolute()
-    assert_port_transition_candidate_compatible(base/"var/lib/drlink/drlink.db",
-        base/"usr/local/lib/drlink/frp_frontend.py",candidate,bundle=bundle)
+    from drlink_web_publication import assert_candidate_serves_web
+    assert_candidate_serves_web(root,candidate,bundle=bundle)
     if server_execution_floor_required(root):
         assert_execution_candidate_contract(candidate,"server",bundle=bundle)
 
@@ -717,10 +692,8 @@ def _prior_release_enforces_record(lib,directives):
 def assert_server_execution_payload_compatible(root,payload):
     """Supported software updates/rollbacks may not erase the execution floor."""
     from drlink_control_db import payload_floor_constant,UEI_SECURITY_FLOOR
-    from frp_frontend import assert_port_transition_payload_compatible
-    base=Path(root or "/").absolute()
-    assert_port_transition_payload_compatible(base/"var/lib/drlink/drlink.db",
-        base/"usr/local/lib/drlink/frp_frontend.py",payload)
+    from drlink_web_publication import assert_payload_serves_web
+    assert_payload_serves_web(root,payload)
     if not server_execution_floor_required(root):return
     payload=Path(payload)
     lib=payload/"usr/local/lib/drlink"
@@ -1026,15 +999,14 @@ def _reapply_config_egress_permissions(path):
 
 _REINSTALL_WEB_FIELDS=(
     "publication_domain","remote_service_sni_enabled","remote_service_idle_timeout_seconds",
-    "tcp_relay_port_start","tcp_relay_port_end","web_relay_port_start","web_relay_port_end",
-    "web_relay_qualification_http_port","web_relay_public_ingress",
+    "tcp_relay_port_start","tcp_relay_port_end","web_publishing",
 )
 
 
 def preserve_reinstall_web_config(existing,candidate):
     """Preserve explicit publication intent and reject incompatible reinstall."""
-    from frp_frontend import relay_installed_http_port,remote_service_idle_timeout_seconds
-    from frp_infrastructure_ports import web_relay_port_pool,assert_service_range_not_overlapping_tcp_relay_pool
+    from frp_frontend import remote_service_idle_timeout_seconds
+    from frp_infrastructure_ports import assert_service_range_not_overlapping_tcp_relay_pool
     result=dict(candidate)
     for key in _REINSTALL_WEB_FIELDS:
         if key in existing:
@@ -1044,83 +1016,9 @@ def preserve_reinstall_web_config(existing,candidate):
         raise ConfigError("invalid retained Remote Service SNI setting")
     remote_service_idle_timeout_seconds(result)
     assert_service_range_not_overlapping_tcp_relay_pool(result)
-    web_relay_port_pool(result)
-    relay_installed_http_port(result)
+    if type(result.get("web_publishing",False)) is not bool:
+        raise ConfigError("invalid retained web publishing setting")
     return result
-
-
-def assert_private_web_relay_config_change(path,cfg):
-    """Validate the configured pool before canonical Server config replacement.
-
-    Caller owns lifecycle serialization. No activation or port allocation.
-    Retiring leases also reserve their ports. Private scope ports must stay
-    inside the pool; auxiliary Direct receipts stay outside all conflicting
-    listener/range authorities until confirmed teardown.
-    """
-    path=Path(path)
-    root=path.resolve().parent.parent.parent
-    old=load_config(path) if path.is_file() else {}
-    fields=("web_relay_port_start","web_relay_port_end","web_relay_qualification_http_port","web_relay_public_ingress")
-    if not any(k in old or k in cfg for k in fields):
-        return
-    from frp_infrastructure_ports import (web_relay_port_pool,coerce_port,infrastructure_ports,
-                                          service_port_range,tcp_relay_port_range)
-    from frp_frontend import (read_web_relay_port_inventory,external_ingress_plan,
-                              _external_reserved_ports,relay_installed_http_port,
-                              assert_web_relay_quiescent,port_transition_quarantine_sources)
-    selected=relay_installed_http_port(cfg)
-    if relay_installed_http_port(old)!=selected:
-        assert_web_relay_quiescent(str(root))
-    pool=web_relay_port_pool(cfg)
-    leased,direct=read_web_relay_port_inventory(str(root))
-    if selected is not None and selected in direct:
-        raise ConfigError("qualification HTTP port overlaps retained Direct ingress reservation")
-    if not leased<=pool:
-        raise ConfigError("private relay leases must be retired before changing pool")
-    if direct:
-        forbidden=infrastructure_ports(cfg)|{80,443}|pool
-        forbidden.update(_external_reserved_ports(cfg,include_web_relay_pool=False))
-        for lo,hi in (service_port_range(cfg),tcp_relay_port_range(cfg)):
-            forbidden.update(range(lo,hi+1))
-        if direct&forbidden:
-            raise ConfigError("configuration overlaps retained Direct ingress reservation")
-    if not pool:
-        return
-    reserved=pool|direct|({selected} if selected is not None else set())
-    if selected==80:
-        reserved.add(443)
-    registry=Path(cfg.get("registry_file") or root/"var/lib/drlink/runtime/client-inventory.json")
-    if not registry.is_absolute() or (root!=Path("/") and root not in registry.resolve().parents):
-        raise ConfigError("private relay registry path differs from Server root")
-    if registry.exists():
-        state=json.loads(registry.read_text(encoding="utf-8"))
-        if not isinstance(state,dict) or not isinstance(state.get("clients"),dict):
-            raise ConfigError("invalid private relay registry inventory")
-        occupied={coerce_port(p) for p in state.get("reserved",[])}
-        for client in state["clients"].values():
-            for svc in client.get("services",{}).values():
-                occupied.add(coerce_port(svc.get("remote_port")))
-        if reserved&occupied:
-            raise ConfigError("private relay reservation overlaps an existing public reservation")
-    if reserved&external_ingress_plan(root,frontend_port=int(cfg.get("frp_control_public_port") or 443))["backend_ports"]:
-        raise ConfigError("private relay reservation overlaps external vhost backend")
-    # Include canonical public-port ownership, not just registry projection.
-    import sqlite3
-    from contextlib import closing
-    from types import SimpleNamespace
-    from drlink_control_db import db_path
-    db=db_path(str(root))
-    if db.exists():
-        with closing(sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True,timeout=2)) as conn:
-            conn.row_factory=sqlite3.Row
-            conn.execute("BEGIN")
-            if reserved.intersection(port_transition_quarantine_sources(SimpleNamespace(conn=conn))):
-                raise ConfigError("private relay reservation overlaps retained Port transition quarantine")
-            for table in ("port_reservations","published_services"):
-                occupied={r[0] for r in conn.execute(
-                    "SELECT public_port FROM "+table+" WHERE released=0 AND public_port IS NOT NULL")}
-                if reserved&occupied:
-                    raise ConfigError("private relay reservation overlaps existing SQLite public port")
 
 
 def atomic_write_config(path, cfg, *, _execution_transition=None, review_only=False):
@@ -1132,38 +1030,9 @@ def atomic_write_config(path, cfg, *, _execution_transition=None, review_only=Fa
         if (_execution_transition is None or marker not in cfg
                 or _execution_transition!=(_server_execution_record(old),_server_execution_record(cfg))):
             raise ConfigError("Server execution approval requires its local generation transaction")
-    fields=("web_relay_port_start","web_relay_port_end","web_relay_qualification_http_port","web_relay_public_ingress")
-    if path.name!="config.json" or path.parent.name!="drlink" or not any(k in old or k in cfg for k in fields):
-        if review_only:
-            return None
-        return _atomic_write_config_unlocked(path,cfg)
-    # The existing caller owns the lifecycle lock. Serialize the check and
-    # rename against lease admission and the legacy public-port writers.
-    import sqlite3
-    from contextlib import ExitStack,closing
-    from frp_control_locks import ExclusiveFileLock
-    from drlink_control_db import db_path
-    root=path.resolve().parent.parent.parent
-    default=root/"var/lib/drlink/runtime/client-inventory.json"
-    registry=Path(old.get("registry_file") or default).resolve()
-    if Path(cfg.get("registry_file") or default).resolve()!=registry:
-        raise ConfigError("private relay configuration cannot move registry authority")
-    if root!=Path("/") and root not in registry.parents:
-        raise ConfigError("private relay registry path differs from Server root")
-    with ExitStack() as stack:
-        stack.enter_context(ExclusiveFileLock(registry.parent/"registry.lock"))
-        if path.is_file() and load_config(path)!=old:
-            raise ConfigError("Server configuration changed before private relay review")
-        db=db_path(str(root))
-        if db.exists():
-            conn=stack.enter_context(closing(sqlite3.connect(db.resolve().as_uri()+"?mode=rw",
-                uri=True,timeout=2)))
-            conn.execute("BEGIN IMMEDIATE")
-            stack.callback(conn.rollback)
-        assert_private_web_relay_config_change(path,cfg)
-        if review_only:
-            return None
-        return _atomic_write_config_unlocked(path,cfg)
+    if review_only:
+        return None
+    return _atomic_write_config_unlocked(path,cfg)
 
 
 def _atomic_write_config_unlocked(path,cfg):

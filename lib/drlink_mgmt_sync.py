@@ -570,22 +570,10 @@ def _canonical_operation(method: str, path: str) -> Optional[tuple[str, str]]:
         return MGMT.MGMT_OP_REMOTE_SERVICE_SET, parsed
     if method_u == "POST" and parsed == "/v1/remote-services-status":
         return MGMT.MGMT_OP_REMOTE_SERVICE_STATUS, parsed
-    if method_u == "POST" and parsed == "/v1/web-relay/review":
-        return MGMT.MGMT_OP_WEB_RELAY_REVIEW, parsed
-    if method_u == "POST" and parsed == "/v1/web-relay/session":
-        return MGMT.MGMT_OP_WEB_RELAY_RESERVE, parsed
-    if method_u == "POST" and parsed == "/v1/web-relay/material":
-        return MGMT.MGMT_OP_WEB_RELAY_MATERIAL, parsed
-    if method_u == "POST" and parsed == "/v1/web-relay/promote":
-        return MGMT.MGMT_OP_WEB_RELAY_PROMOTE, parsed
-    if method_u == "POST" and parsed == "/v1/web-relay/renew":
-        return MGMT.MGMT_OP_WEB_RELAY_RENEW, parsed
-    if method_u == "POST" and parsed == "/v1/web-relay/status":
-        return MGMT.MGMT_OP_WEB_RELAY_STATUS, parsed
-    if method_u == "POST" and parsed == "/v1/web-relay/revoke":
-        return MGMT.MGMT_OP_WEB_RELAY_REVOKE, parsed
     if method_u == "POST" and parsed == "/v1/agent-lifecycle":
         return MGMT.MGMT_OP_AGENT_LIFECYCLE, parsed
+    if method_u == "POST" and parsed == "/v1/web-connection":
+        return MGMT.MGMT_OP_WEB_CONNECTION, parsed
     if method_u == "DELETE" and parsed.startswith(("/v1/remote-services/", "/v1/web-publications/")):
         name = parsed.split("/", 3)[3]
         if not name or "/" in name:
@@ -944,18 +932,6 @@ def _request_json(
                  and isinstance(body,dict) and 'execution' in body)
     if uei_claim and not _load_response_mac(root):
         raise MgmtSyncError('Account-bound execution requires an enrolled response key')
-    relay_write = method.upper()=="POST" and path in ("/v1/web-relay/review","/v1/web-relay/session","/v1/web-relay/material","/v1/web-relay/status","/v1/web-relay/renew","/v1/web-relay/revoke","/v1/web-relay/promote")
-    if relay_write:
-        # Credential delivery must never use a lab insecure override, HTTP,
-        # redirects or unsigned test-root compatibility responses.
-        if (parsed_url.scheme!="https" or not parsed_url.hostname
-                or parsed_url.username is not None or parsed_url.password is not None
-                or parsed_url.params or parsed_url.query or parsed_url.fragment
-                or mgmt_insecure_tls_enabled() or not _load_response_mac(root)):
-            raise MgmtSyncError("Private relay requires verified HTTPS and an enrolled response key.")
-        # The Server proves a complete frontend generation before it answers.
-        # Giving up earlier would revoke a lease that is about to work.
-        timeout = max(timeout, 60.0)
     pending_web_write = method.upper() != "GET" and (path == "/v1/web-publications" or path.startswith("/v1/web-publications/"))
     epoch_port_write = method.upper() != "GET" and isinstance(body,dict) and "expected_server_epoch" in body and (
         path == "/v1/remote-services" or path.startswith("/v1/remote-services/"))
@@ -978,11 +954,8 @@ def _request_json(
         method=method,
     )
     session = getattr(_AGENT_TRANSPORT, 'session', None)
-    # The rare credential exchange uses the bounded, no-redirect opener.
-    native_https = not relay_write and session is not None and urlparse(url).scheme == 'https'
+    native_https = session is not None and urlparse(url).scheme == 'https'
     ctx = None if native_https else _tls_context(url, root)
-    if relay_write and (ctx is None or not ctx.check_hostname or ctx.verify_mode!=ssl.CERT_REQUIRED):
-        raise MgmtSyncError("Private relay requires verified management TLS.")
     try:
         # AP-1: this Agent's saved customer proxy (if any) carries the call;
         # a failing proxy is an error, never a silent direct connection.
@@ -1003,23 +976,10 @@ def _request_json(
         if native_https:
             raw = session.exchange(method, url, payload, headers, root, customer_proxy, timeout)
         else:
-            opener = _management_opener(customer_proxy, ctx)
-            if relay_write:
-                class _RejectRelayRedirect(urllib.request.HTTPRedirectHandler):
-                    handler_order = 100
-                    def redirect_request(self, req, fp, code, msg, hdrs, newurl):
-                        raise urllib.error.HTTPError(req.full_url,code,"private relay redirect rejected",hdrs,fp)
-                opener.add_handler(_RejectRelayRedirect())
-            with opener.open(req, timeout=timeout) as resp:
-                raw = resp.read(32769) if relay_write else resp.read()
-                if relay_write and len(raw)>32768:
-                    raise ValueError("private relay response exceeds bound")
+            opened = _management_opener(customer_proxy, ctx).open(req, timeout=timeout)
+            with opened as resp:
+                raw = resp.read()
     except urllib.error.HTTPError as exc:
-        if relay_write:
-            # Never render, log or preserve a possible credential response body
-            # in a diagnostic. A non-2xx receipt cannot prove non-issuance.
-            exc.close()
-            raise MgmtAmbiguousWriteError("Private relay request rejected or delivery uncertain; reconcile lease.") from None
         detail = ""
         try:
             detail = exc.read().decode("utf-8", errors="replace")
@@ -1057,8 +1017,6 @@ def _request_json(
             % (code, (parsed_error or detail).strip() or exc.reason)
         ) from exc
     except Exception as exc:
-        if relay_write:
-            raise MgmtAmbiguousWriteError("Private relay delivery uncertain; reconcile lease.") from None
         if method.upper() != "GET":
             raise MgmtAmbiguousWriteError(
                 "ERROR:\nDRLink Server management response was not received.\n\n"
@@ -1082,14 +1040,8 @@ def _request_json(
             )
         return {}
     try:
-        if relay_write:
-            from frp_frontend import _unique_json
-            data = json.loads(raw.decode("utf-8"),object_pairs_hook=_unique_json)
-        else:
-            data = json.loads(raw.decode("utf-8"))
+        data = json.loads(raw.decode("utf-8"))
     except (TypeError, UnicodeError, ValueError) as exc:
-        if relay_write:
-            raise MgmtAmbiguousWriteError("Private relay response invalid; retire or reconcile lease.") from None
         if native_https:
             session.close()
         if mutating:
@@ -1113,8 +1065,6 @@ def _request_json(
         raise MgmtSyncError(
             "ERROR:\nServer management response was malformed.\n\nNo changes were applied."
         )
-    if relay_write and data.get("error"):
-        raise MgmtAmbiguousWriteError("Private relay delivery uncertain; reconcile lease.")
     if (pending_web_write or epoch_port_write) and data.get("error"):
         if native_https:
             session.close()
@@ -1130,22 +1080,8 @@ def _request_json(
         )
     try:
         return _verify_response_mac(data, root=root, request_nonce=headers.get("X-Mgmt-Nonce"),
-                                    **({"require_key":True} if relay_write or uei_claim
-                                        or (path=="/v1/agent-lifecycle" and (
-                                            any(k in data for k in ("port_web_retirement_intent","port_web_retirement_ack",
-                                                "port_web_retirement_execute","port_web_retirement_result",
-                                                "port_web_release_receipts","port_web_rollback_intent",
-                                                "port_web_rollback_ack","port_web_rollback_generation",
-                                                "port_web_rollback_generation_ack","port_web_rollback_registration_grant",
-                                                "port_web_rollback_child_receipt","port_web_rollback_adoption",
-                                                "port_web_rollback_adoption_receipt","port_web_rollback_restart","port_web_rollback_restart_ack",
-                                                "port_web_rollback_restart_grant","port_web_rollback_restart_proof","port_web_rollback_restart_child",
-                                                "port_web_rollback_restart_continuation","port_web_rollback_restart_continuation_receipt",
-                                                "port_web_rollback_restart_continuation_superseded"))))
-                                        else {}))
+                                    **({"require_key":True} if uei_claim or path=="/v1/web-connection" else {}))
     except MgmtSyncError as exc:
-        if relay_write:
-            raise MgmtAmbiguousWriteError("Private relay response authentication failed; retire or reconcile lease.") from None
         if native_https:
             session.close()
         if mutating:
@@ -1159,530 +1095,8 @@ def _request_json(
 
 
 
-def _validate_shared_relay_reservation_endpoint(lease):
-    import re
-    from frp_hostname import canonical_control_host,relay_control_tls_name
-    endpoint=lease.get('control_endpoint')
-    if (not isinstance(endpoint,dict) or set(endpoint)!={
-            'control_host','control_port','control_tls_name','review_digest'}
-            or not isinstance(endpoint['control_host'],str)
-            or canonical_control_host(endpoint['control_host'])!=endpoint['control_host']
-            or type(endpoint['control_port']) is not int or not 1<=endpoint['control_port']<=65535
-            or endpoint['control_tls_name']!=relay_control_tls_name(lease['lease_id'],endpoint['control_host'])
-            or not isinstance(endpoint['review_digest'],str)
-            or not re.fullmatch(r'[0-9a-f]{64}',endpoint['review_digest'])):
-        raise ValueError('invalid shared relay reservation endpoint')
-    return endpoint
-
-
-def request_private_web_relay_review(*,root,managed=False,fenced=False):
-    """Read the exact signed owner readiness; never reserve or activate."""
-    import re
-    base=resolve_mgmt_base_url(root)
-    parsed=urlparse(base or "")
-    if (parsed.scheme!="https" or not parsed.hostname or parsed.path not in ("","/")
-            or parsed.username is not None or parsed.password is not None
-            or parsed.params or parsed.query or parsed.fragment):
-        raise MgmtSyncError("Private relay requires an exact verified HTTPS management origin.")
-    owner=_agent_identity(root).get("machine_id")
-    if not isinstance(owner,str) or not re.fullmatch(r"[0-9a-f]{32}",owner):
-        raise MgmtSyncError("Private relay owner identity unavailable.")
-    if type(managed) is not bool or type(fenced) is not bool or fenced and not managed:
-        raise MgmtSyncError("Invalid private relay review protocol.")
-    version=3 if fenced else 2 if managed else 1
-    reply=_request_json("POST",base.rstrip("/")+"/v1/web-relay/review",
-                        {"protocol_version":version},root=root)
-    fields={"protocol_version","owner_id","server_epoch",
-            "plan_digest","state","activation","route_count","retained_lease"}
-    if managed:
-        fields.add("managed_lifecycle")
-    if fenced:
-        fields.add("managed_next_sequence")
-    if (not isinstance(reply,dict) or set(reply)!=fields or
-            type(reply["protocol_version"]) is not int or reply["protocol_version"]!=version or
-            managed and (type(reply["managed_lifecycle"]) is not bool or
-                         not reply["managed_lifecycle"] and reply["state"]=="REVIEWED_INTENT") or
-            reply["owner_id"]!=owner or not isinstance(reply["server_epoch"],str) or not reply["server_epoch"] or
-            not isinstance(reply["plan_digest"],str) or not re.fullmatch(r"[0-9a-f]{64}",reply["plan_digest"]) or
-            reply["state"] not in ("REVIEWED_INTENT","NOT_READY","RETIRE_REQUIRED") or
-            reply["activation"]!="NOT_ACTIVE" or type(reply["route_count"]) is not int or
-            not 0<=reply["route_count"]<=256 or
-            (reply["state"]=="REVIEWED_INTENT" and reply["route_count"]==0)):
-        raise MgmtSyncError("Private relay review receipt differs from owner scope.")
-    if fenced and (reply["managed_lifecycle"] and (
-            type(reply["managed_next_sequence"]) is not int or not 1<=reply["managed_next_sequence"]<=2**63-2)
-            or not reply["managed_lifecycle"] and reply["managed_next_sequence"] is not None):
-        raise MgmtSyncError("Managed relay attempt sequence invalid.")
-    retained=reply["retained_lease"]
-    if reply["state"]=="RETIRE_REQUIRED":
-        if (not isinstance(retained,dict) or set(retained)!={"lease_id","owner_id","server_epoch","scope_digest","expires_at"}
-                or retained["owner_id"]!=owner or not isinstance(retained["lease_id"],str)
-                or not re.fullmatch(r"[0-9a-f]{32}",retained["lease_id"])
-                or not isinstance(retained["scope_digest"],str) or not re.fullmatch(r"[0-9a-f]{64}",retained["scope_digest"])
-                or not isinstance(retained["server_epoch"],str) or not retained["server_epoch"]
-                or type(retained["expires_at"]) is not int or retained["expires_at"]<=0):
-            raise MgmtSyncError("Private relay retained lease scope invalid.")
-    elif retained is not None:
-        raise MgmtSyncError("Unexpected retained private relay lease.")
-    return reply
-
-
-def request_private_web_relay_reservation(*,root,server_epoch,plan_digest,managed_attempt=None,renewable=False,replacement=None):
-    """Reserve an already reviewed plan once through signed management.
-
-    The caller supplies the reviewed epoch/digest. No automatic re-review,
-    fallback, or retry after uncertain delivery.
-    """
-    import re
-    if (not isinstance(server_epoch,str) or not server_epoch
-            or not isinstance(plan_digest,str) or not re.fullmatch(r"[0-9a-f]{64}",plan_digest)):
-        raise MgmtSyncError("Private relay reviewed plan scope invalid.")
-    base=resolve_mgmt_base_url(root)
-    parsed=urlparse(base or "")
-    if (parsed.scheme!="https" or not parsed.hostname or parsed.path not in ("","/")
-            or parsed.username is not None or parsed.password is not None
-            or parsed.params or parsed.query or parsed.fragment):
-        raise MgmtSyncError("Private relay requires an exact verified HTTPS management origin.")
-    owner=_agent_identity(root).get("machine_id")
-    if not isinstance(owner,str) or not re.fullmatch(r"[0-9a-f]{32}",owner):
-        raise MgmtSyncError("Private relay owner identity unavailable.")
-    body={"protocol_version":1,"server_epoch":server_epoch,"plan_digest":plan_digest}
-    fields={"lease_id","state","expires_at","server_epoch","owner_id","scope_digest"}
-    if type(renewable) is not bool or renewable and managed_attempt is None:
-        raise MgmtSyncError("Renewal requires fenced managed reservation.")
-    if managed_attempt is not None:
-        from frp_frontend import _managed_relay_identity
-        body.update(protocol_version=3 if renewable else 2,managed_attempt=_managed_relay_identity(managed_attempt))
-        fields.add("managed_attempt")
-    if renewable:
-        fields.add("renew_until")
-    if replacement is not None:
-        from frp_frontend import _validate_web_relay_replacement
-        replacement=_validate_web_relay_replacement(replacement)
-        if not renewable or replacement["attempt"]!=managed_attempt:
-            raise MgmtSyncError("Managed replacement attempt differs from reservation.")
-        body.update(protocol_version=4,replacement=replacement)
-        fields.add("replacement")
-    response=_request_json("POST",base.rstrip("/")+"/v1/web-relay/session",body,root=root)
-    if (not isinstance(response,dict) or set(response)-{"control_endpoint"}!=fields
-            or managed_attempt is not None and response.get("managed_attempt")!=managed_attempt
-            or replacement is not None and (response.get("replacement")!=replacement
-                or response.get("lease_id")==replacement["predecessor_lease_id"]
-                or response.get("scope_digest")==replacement["predecessor_scope_digest"])
-            or response["state"]!="NOT_ACTIVE" or response["owner_id"]!=owner
-            or response["server_epoch"]!=server_epoch
-            or not isinstance(response["lease_id"],str) or not re.fullmatch(r"[0-9a-f]{32}",response["lease_id"])
-            or not isinstance(response["scope_digest"],str) or not re.fullmatch(r"[0-9a-f]{64}",response["scope_digest"])
-            or type(response["expires_at"]) is not int or not int(time.time())<response["expires_at"]<=int(time.time())+3600):
-        raise MgmtAmbiguousWriteError("Private relay reservation response invalid; reconcile lease.")
-    if renewable and (type(response["renew_until"]) is not int
-            or not int(time.time())<response["renew_until"]<response["expires_at"]
-            or response["renew_until"]>int(time.time())+900):
-        raise MgmtAmbiguousWriteError("Private relay operational deadline invalid.")
-    if managed_attempt is not None:
-        try:
-            _managed_relay_identity(response["managed_attempt"])
-        except (ValueError,TypeError,KeyError):
-            raise MgmtAmbiguousWriteError("Managed relay reservation attempt invalid.") from None
-        if "control_endpoint" not in response:
-            raise MgmtAmbiguousWriteError("Managed relay requires signed shared control endpoint.")
-        # Preserve the legacy exact lease/material contract after binding
-        # the signed reservation reply to this operation.
-        response=dict(response)
-        del response["managed_attempt"]
-    if "control_endpoint" in response:
-        try:
-            _validate_shared_relay_reservation_endpoint(response)
-        except (TypeError,ValueError,KeyError):
-            raise MgmtAmbiguousWriteError("Private relay reservation endpoint invalid; reconcile lease.") from None
-    return response
-
-
-def request_private_web_relay_material(*,root,lease,control_tls_name=None):
-    """Internal Agent-side acquisition; no disk writes, startup or automatic retry.
-
-    The reservation receipt must be the authenticated response to the owner's
-    signed reservation request. The later qualified supervisor owns staging
-    and cleanup. Failed/lost delivery never initiates a replacement lease.
-    """
-    import frp_frontend as frontend
-    import re
-    base=resolve_mgmt_base_url(root)
-    if not base:
-        raise MgmtSyncError("No Server management URL for private relay.")
-    parsed=urlparse(base)
-    if (parsed.scheme!="https" or not parsed.hostname or parsed.path not in ("","/")
-            or parsed.username is not None or parsed.password is not None
-            or parsed.params or parsed.query or parsed.fragment):
-        raise MgmtSyncError("Private relay requires an exact verified HTTPS management origin.")
-    owner=_agent_identity(root).get("machine_id")
-    fields={"lease_id","state","expires_at","server_epoch","owner_id","scope_digest"}
-    if (not isinstance(lease,dict) or set(lease)-{"control_endpoint","renew_until","replacement"}!=fields
-            or lease["state"]!="NOT_ACTIVE"
-            or not isinstance(owner,str) or not re.fullmatch(r"[0-9a-f]{32}",owner)
-            or lease["owner_id"]!=owner
-            or not isinstance(lease["lease_id"],str) or not re.fullmatch(r"[0-9a-f]{32}",lease["lease_id"])
-            or type(lease["expires_at"]) is not int
-            or not int(time.time())<lease["expires_at"]<=int(time.time())+3600
-            or not isinstance(lease["server_epoch"],str)
-            or not isinstance(lease["scope_digest"],str)
-            or not re.fullmatch(r"[0-9a-f]{64}",lease["scope_digest"])):
-        raise MgmtSyncError("Private relay reservation scope mismatch.")
-    if "renew_until" in lease and (type(lease["renew_until"]) is not int
-            or not int(time.time())<lease["renew_until"]<=lease["expires_at"]):
-        raise MgmtSyncError("Private relay operational deadline expired.")
-    endpoint=None
-    replacement=None
-    try:
-        if "replacement" in lease:
-            replacement=frontend._validate_web_relay_replacement(lease["replacement"])
-            if ("control_endpoint" not in lease or "renew_until" not in lease
-                    or lease["lease_id"]==replacement["predecessor_lease_id"]
-                    or lease["scope_digest"]==replacement["predecessor_scope_digest"]):
-                raise ValueError("replacement material requires distinct signed shared lease")
-        if "control_endpoint" in lease:
-            endpoint=_validate_shared_relay_reservation_endpoint(lease)
-            if control_tls_name is not None and control_tls_name!=endpoint["control_tls_name"]:
-                raise ValueError("relay TLS identity differs from signed reservation")
-            control_tls_name=endpoint["control_tls_name"]
-        frontend._web_relay_tls_name(control_tls_name)
-        key,csr=frontend.new_web_relay_agent_csr(owner,lease["lease_id"])
-    except Exception:
-        raise MgmtSyncError("Private relay local CSR preparation failed.") from None
-    request={"protocol_version":1,"lease_id":lease["lease_id"],
-             "server_epoch":lease["server_epoch"],"scope_digest":lease["scope_digest"],"csr_pem":csr}
-    if endpoint is not None:
-        request["control_review_digest"]=endpoint["review_digest"]
-    if replacement is not None:
-        request.update(protocol_version=2,replacement=replacement)
-    response=_request_json("POST",base.rstrip("/")+"/v1/web-relay/material",request,root=root,
-        **({"timeout":60.0} if replacement is not None else {}))
-    try:
-        if response.get("expires_at")!=lease["expires_at"]:
-            raise ValueError("relay expiry mismatch")
-        if "connection" not in response:
-            raise ValueError("authenticated relay connection projection unavailable")
-        if endpoint is not None and any(response["connection"].get(k)!=endpoint[k]
-                for k in ("control_host","control_port","control_tls_name")):
-            raise ValueError("relay connection differs from signed reservation")
-        return frontend.validate_web_relay_agent_material(key,response,owner_id=owner,
-            lease_id=lease["lease_id"],server_epoch=lease["server_epoch"],scope_digest=lease["scope_digest"],
-            control_tls_name=control_tls_name,now=int(time.time()),replacement=replacement)
-    except Exception:
-        raise MgmtAmbiguousWriteError("Private relay material could not be validated; retire the lease.") from None
-
-
-
-def cancel_managed_web_relay_attempt(*,root,server_epoch,plan_digest,managed_attempt,expected_owner,replacement=None):
-    """Signed exact attempt fence; never sends a replacement reservation."""
-    import re
-    from frp_frontend import _managed_relay_identity
-    attempt=_managed_relay_identity(managed_attempt)
-    base=resolve_mgmt_base_url(root)
-    parsed=urlparse(base or "")
-    if (parsed.scheme!="https" or not parsed.hostname or parsed.path not in ("","/")
-            or parsed.username is not None or parsed.password is not None
-            or parsed.params or parsed.query or parsed.fragment):
-        raise MgmtSyncError("Private relay requires an exact verified HTTPS management origin.")
-    owner=_agent_identity(root).get("machine_id")
-    if (not isinstance(owner,str) or not re.fullmatch(r"[0-9a-f]{32}",owner)
-            or owner!=expected_owner
-            or not isinstance(server_epoch,str) or not server_epoch
-            or not isinstance(plan_digest,str) or not re.fullmatch(r"[0-9a-f]{64}",plan_digest)):
-        raise MgmtSyncError("Managed relay cancellation scope invalid.")
-    body={"protocol_version":2,"server_epoch":server_epoch,"plan_digest":plan_digest,
-          "managed_attempt":attempt}
-    if replacement is not None:
-        from frp_frontend import _validate_web_relay_replacement
-        replacement=_validate_web_relay_replacement(replacement)
-        if replacement["attempt"]!=attempt:
-            raise MgmtSyncError("Managed replacement cancellation attempt mismatch.")
-        body.update(protocol_version=3,replacement=replacement)
-    reply=_request_json("POST",base.rstrip("/")+"/v1/web-relay/revoke",body,root=root)
-    expected={**body,"owner_id":owner,"state":"CANCELLED","activation":"NOT_ACTIVE"}
-    if (not isinstance(reply,dict) or set(reply)!=set(expected)|{"lease_id","lease_retained"}
-            or any(reply[k]!=v for k,v in expected.items())
-            or type(reply["protocol_version"]) is not int
-            or type(reply["lease_retained"]) is not bool
-            or reply["lease_id"] is not None and (not isinstance(reply["lease_id"],str)
-                or not re.fullmatch(r"[0-9a-f]{32}",reply["lease_id"]))
-            or reply["lease_retained"] and reply["lease_id"] is None
-            or replacement is not None and reply["lease_id"]==replacement["predecessor_lease_id"]):
-        raise MgmtAmbiguousWriteError("Managed relay cancellation receipt invalid.")
-    _managed_relay_identity(reply["managed_attempt"])
-    return reply
-
-
-def request_private_web_relay_renewal(*,root,lease):
-    """Renew exactly the existing runtime, once, over verified management TLS."""
-    import re
-    base=resolve_mgmt_base_url(root)
-    parsed=urlparse(base or "")
-    owner=_agent_identity(root).get("machine_id")
-    now=int(time.time())
-    if (parsed.scheme!="https" or not parsed.hostname or parsed.path not in ("","/")
-            or parsed.username is not None or parsed.password is not None
-            or parsed.params or parsed.query or parsed.fragment
-            or not isinstance(lease,dict) or lease.get("owner_id")!=owner
-            or not isinstance(owner,str) or not re.fullmatch(r"[0-9a-f]{32}",owner)
-            or not isinstance(lease.get("lease_id"),str) or not re.fullmatch(r"[0-9a-f]{32}",lease["lease_id"])
-            or not isinstance(lease.get("scope_digest"),str) or not re.fullmatch(r"[0-9a-f]{64}",lease["scope_digest"])
-            or not isinstance(lease.get("server_epoch"),str) or not lease["server_epoch"]
-            or type(lease.get("renew_until")) is not int or type(lease.get("expires_at")) is not int
-            or not now<lease["renew_until"]<lease["expires_at"]<=now+3600):
-        raise MgmtSyncError("Private relay renewal scope invalid.")
-    body={"protocol_version":1,**{k:lease[k] for k in ("lease_id","server_epoch","scope_digest")},
-          "expected_until":lease["renew_until"]}
-    response=_request_json("POST",base.rstrip("/")+"/v1/web-relay/renew",body,root=root)
-    expected={k:lease[k] for k in ("lease_id","owner_id","server_epoch","scope_digest","expires_at")}
-    expected.update(previous_until=lease["renew_until"],state="RENEWED",activation="NOT_ACTIVE")
-    if (not isinstance(response,dict) or set(response)!=set(expected)|{"renew_until"}
-            or any(response[k]!=v for k,v in expected.items())
-            or type(response["renew_until"]) is not int
-            or not lease["renew_until"]<response["renew_until"]<=min(lease["expires_at"],int(time.time())+900)):
-        raise MgmtAmbiguousWriteError("Private relay renewal receipt invalid.")
-    return {**lease,"renew_until":response["renew_until"]}
-
-
 _CERTIFICATE_SUCCESSOR_FIELDS=frozenset(('certificate_review_digest','lease_set_digest',
     'successor_plan_digest','candidate_sha256'))
-
-
-def _certificate_successor_fields(value):
-    import re
-    return (isinstance(value,dict) and set(value)==_CERTIFICATE_SUCCESSOR_FIELDS
-            and all(isinstance(v,str) and re.fullmatch(r'[0-9a-f]{64}',v) for v in value.values()))
-
-
-def request_private_web_certificate_successor(*,root,lease,candidate=None):
-    """Read owner-only v5 status or send one exact consent, never activate."""
-    import re
-    from frp_frontend import _web_ingress_digest
-    base=resolve_mgmt_base_url(root)
-    parsed=urlparse(base or '')
-    owner=_agent_identity(root).get('machine_id')
-    if (parsed.scheme!='https' or not parsed.hostname or parsed.path not in ('','/')
-            or parsed.username is not None or parsed.password is not None
-            or parsed.params or parsed.query or parsed.fragment
-            or not isinstance(lease,dict) or lease.get('owner_id')!=owner
-            or not isinstance(owner,str) or not re.fullmatch(r'[0-9a-f]{32}',owner)
-            or not isinstance(lease.get('lease_id'),str) or not re.fullmatch(r'[0-9a-f]{32}',lease['lease_id'])
-            or not isinstance(lease.get('scope_digest'),str) or not re.fullmatch(r'[0-9a-f]{64}',lease['scope_digest'])
-            or not isinstance(lease.get('server_epoch'),str) or not lease['server_epoch']
-            or type(lease.get('expires_at')) is not int or lease['expires_at']<=int(time.time())
-            or candidate is not None and not _certificate_successor_fields(candidate)):
-        raise MgmtSyncError('Private relay certificate successor scope invalid.')
-    body={'protocol_version':5,**{k:lease[k] for k in ('lease_id','server_epoch','scope_digest')}}
-    path='/v1/web-relay/status' if candidate is None else '/v1/web-relay/promote'
-    if candidate is not None:
-        body.update(candidate)
-    reply=_request_json('POST',base.rstrip('/')+path,body,root=root)
-    expected={**body,'owner_id':owner,'activation':'NOT_ACTIVE'}
-    if candidate is None:
-        expected['expires_at']=lease['expires_at']
-        fields={'original_plan_digest','effective_plan_digest','candidate','committed'}
-        if (not isinstance(reply,dict) or set(reply)!=set(expected)|fields
-                or any(reply[k]!=v for k,v in expected.items())
-                or type(reply['protocol_version']) is not int
-                or any(not isinstance(reply[k],str) or not re.fullmatch(r'[0-9a-f]{64}',reply[k])
-                       for k in ('original_plan_digest','effective_plan_digest'))
-                or any(reply[k] is not None and not _certificate_successor_fields(reply[k])
-                       for k in ('candidate','committed'))
-                or reply['committed'] is None and reply['effective_plan_digest']!=reply['original_plan_digest']
-                or reply['committed'] is not None and reply['committed']['successor_plan_digest']!=reply['effective_plan_digest']
-                or reply['candidate'] is not None and reply['candidate']['successor_plan_digest']==reply['effective_plan_digest']):
-            raise MgmtSyncError('Private relay certificate status receipt invalid.')
-    else:
-        expected['state']='AUTHORIZED_NOT_ACTIVE'
-        if (not isinstance(reply,dict) or set(reply)!=set(expected)|{'lease_digest','digest'}
-                or any(reply[k]!=v for k,v in expected.items())
-                or type(reply['protocol_version']) is not int
-                or not isinstance(reply['lease_digest'],str) or not re.fullmatch(r'[0-9a-f]{64}',reply['lease_digest'])
-                or reply['digest']!=_web_ingress_digest({k:v for k,v in reply.items() if k!='digest'})):
-            raise MgmtAmbiguousWriteError('Private relay certificate consent receipt invalid.')
-    return reply
-
-
-def request_private_port_finalization(*,root,lease,candidate=None):
-    """Protocol v6: exact signed read or consent, not a release operation."""
-    return _request_private_port_transition_consent(root=root,lease=lease,candidate=candidate,rollback=False)
-
-
-def request_private_rollback_publication(*,root,lease,candidate=None):
-    """Protocol v7: exact signed rollback consent; never activate a Port."""
-    return _request_private_port_transition_consent(root=root,lease=lease,candidate=candidate,rollback=True)
-
-
-def _request_private_port_transition_consent(*,root,lease,candidate,rollback):
-    import re
-    from frp_frontend import valid_port_finalization_candidate,valid_rollback_publication_candidate,_web_ingress_digest
-    validate_candidate=valid_rollback_publication_candidate if rollback else valid_port_finalization_candidate
-    base=resolve_mgmt_base_url(root)
-    parsed=urlparse(base or "")
-    owner=_agent_identity(root).get("machine_id")
-    if (parsed.scheme!="https" or not parsed.hostname or parsed.path not in ("","/")
-            or parsed.username is not None or parsed.password is not None
-            or parsed.params or parsed.query or parsed.fragment or mgmt_insecure_tls_enabled()
-            or not isinstance(lease,dict) or lease.get("owner_id")!=owner
-            or not isinstance(owner,str) or not re.fullmatch(r"[0-9a-f]{32}",owner)
-            or not isinstance(lease.get("lease_id"),str) or not re.fullmatch(r"[0-9a-f]{32}",lease["lease_id"])
-            or not isinstance(lease.get("scope_digest"),str) or not re.fullmatch(r"[0-9a-f]{64}",lease["scope_digest"])
-            or not isinstance(lease.get("server_epoch"),str) or not lease["server_epoch"]
-            or type(lease.get("expires_at")) is not int or lease["expires_at"]<=int(time.time())
-            or candidate is not None and not validate_candidate(candidate)):
-        raise MgmtSyncError("Private Port finalization scope invalid.")
-    body={"protocol_version":7 if rollback else 6,**{k:lease[k] for k in ("lease_id","server_epoch","scope_digest")}}
-    path="/v1/web-relay/status" if candidate is None else "/v1/web-relay/promote"
-    if candidate is not None:
-        body.update(candidate)
-    reply=_request_json("POST",base.rstrip("/")+path,body,root=root)
-    expected={**body,"owner_id":owner,"activation":"NOT_ACTIVE"}
-    if candidate is None:
-        expected["expires_at"]=lease["expires_at"]
-        fields=set(expected)|{"original_plan_digest","effective_plan_digest","candidate"}
-        if (not isinstance(reply,dict) or set(reply) not in (fields,fields|{"committed"})
-                or any(reply[k]!=v for k,v in expected.items()) or type(reply["protocol_version"]) is not int
-                or any(not isinstance(reply[k],str) or not re.fullmatch(r"[0-9a-f]{64}",reply[k])
-                    for k in ("original_plan_digest","effective_plan_digest"))
-                or reply["candidate"] is not None and (not validate_candidate(reply["candidate"])
-                    or reply["candidate"]["prior_plan_digest"]!=reply["effective_plan_digest"])
-                or "committed" in reply and (not validate_candidate(reply["committed"])
-                    or reply["candidate"] is not None
-                    or reply["committed"]["successor_plan_digest"]!=reply["effective_plan_digest"])):
-            raise MgmtSyncError("Private Port finalization status receipt invalid.")
-    else:
-        expected["state"]="AUTHORIZED_NOT_ACTIVE"
-        if (not isinstance(reply,dict) or set(reply)!=set(expected)|{"lease_digest","claim_id","digest"}
-                or any(reply[k]!=v for k,v in expected.items()) or type(reply["protocol_version"]) is not int
-                or not isinstance(reply["lease_digest"],str) or not re.fullmatch(r"[0-9a-f]{64}",reply["lease_digest"])
-                or not isinstance(reply["claim_id"],str) or not re.fullmatch(r"[0-9a-f]{32}",reply["claim_id"])
-                or reply["digest"]!=_web_ingress_digest({k:v for k,v in reply.items() if k!="digest"})):
-            raise MgmtAmbiguousWriteError("Private Port finalization consent receipt invalid.")
-    return reply
-
-
-def request_private_web_relay_promotion(*,root,lease,promote=False):
-    """One signed mutation, or a distinct read-only exact successor status."""
-    import re
-    from frp_frontend import _validate_web_relay_replacement
-    base=resolve_mgmt_base_url(root)
-    parsed=urlparse(base or "")
-    owner=_agent_identity(root).get("machine_id")
-    if (type(promote) is not bool or parsed.scheme!="https" or not parsed.hostname
-            or parsed.path not in ("","/") or parsed.username is not None or parsed.password is not None
-            or parsed.params or parsed.query or parsed.fragment
-            or not isinstance(lease,dict) or lease.get("owner_id")!=owner
-            or not isinstance(owner,str) or not re.fullmatch(r"[0-9a-f]{32}",owner)
-            or not isinstance(lease.get("lease_id"),str) or not re.fullmatch(r"[0-9a-f]{32}",lease["lease_id"])
-            or not isinstance(lease.get("scope_digest"),str) or not re.fullmatch(r"[0-9a-f]{64}",lease["scope_digest"])
-            or not isinstance(lease.get("server_epoch"),str) or not lease["server_epoch"]
-            or type(lease.get("expires_at")) is not int or type(lease.get("renew_until")) is not int):
-        raise MgmtSyncError("Private relay promotion scope invalid.")
-    try:
-        link=_validate_web_relay_replacement(lease.get("replacement"))
-        if lease["lease_id"]==link["predecessor_lease_id"] or lease["scope_digest"]==link["predecessor_scope_digest"]:
-            raise ValueError("promotion identity collision")
-    except (ValueError,TypeError,KeyError):
-        raise MgmtSyncError("Private relay promotion pair invalid.") from None
-    body={"protocol_version":4,**{k:lease[k] for k in ("lease_id","server_epoch","scope_digest")},
-          "replacement":link}
-    path="/v1/web-relay/promote" if promote else "/v1/web-relay/status"
-    reply=_request_json("POST",base.rstrip("/")+path,body,root=root,timeout=60.0)
-    expected={k:lease[k] for k in ("lease_id","owner_id","server_epoch","scope_digest","expires_at","replacement")}
-    expected.update(protocol_version=4,activation="NOT_ACTIVE")
-    if (not isinstance(reply,dict) or set(reply)!=set(expected)|{
-            "renew_until","phase","promotion_state","selection_digest","ready_routes"}
-            or any(reply[k]!=v for k,v in expected.items())
-            or type(reply["protocol_version"]) is not int
-            or reply["phase"] not in ("RESERVED","RETIRING")
-            or type(reply["renew_until"]) is not int
-            or not lease["renew_until"]<=reply["renew_until"]<=lease["expires_at"]
-            or reply["promotion_state"] not in ("UNVERIFIED","SERVING","SETTLED")):
-        raise MgmtAmbiguousWriteError("Private relay promotion response scope mismatch.")
-    routes=reply["ready_routes"]
-    confirmed=reply["promotion_state"]!="UNVERIFIED"
-    digest=reply["selection_digest"]
-    if (not isinstance(routes,list) or len(routes)>256
-            or any(not isinstance(r,dict) or set(r)!={"publication_id","generation"}
-                or not isinstance(r["publication_id"],str) or not 0<len(r["publication_id"])<=128
-                or type(r["generation"]) is not int or r["generation"]<1 for r in routes)
-            or len({r["publication_id"] for r in routes})!=len(routes)
-            or confirmed!=bool(routes)
-            or confirmed and (reply["phase"]!="RESERVED" or not isinstance(digest,str)
-                or not re.fullmatch(r"[0-9a-f]{64}",digest))
-            or not confirmed and digest is not None):
-        raise MgmtAmbiguousWriteError("Private relay promotion observation invalid.")
-    return reply
-
-
-def request_private_web_relay_lease_action(*,root,lease,action,observe_ingress=False,observe_preparation=False):
-    """Use the existing authenticated transport; never infer current from cache."""
-    import re
-    if (action not in ("status","revoke") or type(observe_ingress) is not bool
-            or type(observe_preparation) is not bool or observe_ingress and observe_preparation
-            or (observe_ingress or observe_preparation) and action!="status"):
-        raise MgmtSyncError("Unknown private relay lease action.")
-    base=resolve_mgmt_base_url(root)
-    parsed=urlparse(base or "")
-    if (parsed.scheme!="https" or not parsed.hostname or parsed.path not in ("","/")
-            or parsed.username is not None or parsed.password is not None
-            or parsed.params or parsed.query or parsed.fragment):
-        raise MgmtSyncError("Private relay requires an exact verified HTTPS management origin.")
-    owner=_agent_identity(root).get("machine_id")
-    if (not isinstance(lease,dict) or lease.get("owner_id")!=owner
-            or not isinstance(lease.get("lease_id"),str) or not re.fullmatch(r"[0-9a-f]{32}",lease["lease_id"])
-            or not isinstance(lease.get("scope_digest"),str) or not re.fullmatch(r"[0-9a-f]{64}",lease["scope_digest"])
-            or not isinstance(lease.get("server_epoch"),str) or type(lease.get("expires_at")) is not int):
-        raise MgmtSyncError("Private relay lease scope mismatch.")
-    body={"protocol_version":2 if observe_ingress else 1,**{k:lease[k] for k in ("lease_id","server_epoch","scope_digest")}}
-    if observe_preparation:
-        from frp_frontend import _validate_web_relay_replacement
-        try:
-            link=_validate_web_relay_replacement(lease.get("replacement"))
-            if (lease["lease_id"]==link["predecessor_lease_id"]
-                    or lease["scope_digest"]==link["predecessor_scope_digest"]):
-                raise ValueError("replacement status identity collision")
-        except (ValueError,TypeError,KeyError):
-            raise MgmtSyncError("Private relay preparation scope mismatch.") from None
-        body.update(protocol_version=3,replacement=link)
-    response=_request_json("POST",base.rstrip("/")+"/v1/web-relay/"+action,body,root=root,
-        **({"timeout":60.0} if observe_preparation else {}))
-    expected={k:lease[k] for k in ("lease_id","owner_id","server_epoch","scope_digest","expires_at")}
-    fields=set(expected)|{"phase","authority_current","runtime_claimed","activation"}
-    if observe_ingress:
-        fields|={"protocol_version","ingress_state","ready_routes"}
-    if observe_preparation:
-        fields|={"protocol_version","replacement","preparation_current","preparation_state","ready_routes"}
-    if (not isinstance(response,dict) or set(response)!=fields
-            or any(response[k]!=v for k,v in expected.items())
-            or type(response["authority_current"]) is not bool
-            or type(response["runtime_claimed"]) is not bool
-            or response["phase"] not in ("RESERVED","RETIRING")
-            or response["activation"]!="NOT_ACTIVE"
-            or (response["phase"]=="RETIRING" and response["authority_current"])
-            or (action=="revoke" and response["phase"]!="RETIRING")):
-        raise MgmtAmbiguousWriteError("Private relay lease response scope mismatch.")
-    if observe_ingress or observe_preparation:
-        routes=response["ready_routes"]
-        state=response["preparation_state"] if observe_preparation else response["ingress_state"]
-        ready_state="PREPARED" if observe_preparation else "INGRESS_READY"
-        authority=response["preparation_current"] if observe_preparation else response["authority_current"]
-        if (type(response["protocol_version"]) is not int or response["protocol_version"]!=body["protocol_version"]
-                or observe_preparation and (response["replacement"]!=link
-                    or type(authority) is not bool or response["authority_current"]
-                    or authority and (not response["runtime_claimed"] or response["phase"]!="RESERVED"))
-                or state not in (ready_state,"UNVERIFIED")
-                or not isinstance(routes,list) or len(routes)>256
-                or any(not isinstance(r,dict) or set(r)!={"publication_id","generation"}
-                    or not isinstance(r["publication_id"],str) or not r["publication_id"]
-                    or len(r["publication_id"])>128 or type(r["generation"]) is not int
-                    or r["generation"]<1 for r in routes)
-                or len({r["publication_id"] for r in routes})!=len(routes)
-                or (state==ready_state)!=bool(routes)
-                or routes and (not authority or not response["runtime_claimed"]
-                               or response["phase"]!="RESERVED")):
-            raise MgmtSyncError("Private relay ingress observation invalid.")
-    return response
 
 
 def fetch_server_catalog(root: Optional[str] = None) -> dict:
@@ -1851,12 +1265,7 @@ def report_remote_service_status_on_server(
 
 def report_agent_lifecycle_on_server(
     *, root: Optional[str] = None, state: str = "connected",
-    remote_service_results: Optional[list] = None, port_retirement_ack: Optional[dict] = None,
-    port_retirement_result: Optional[dict] = None, port_rollback_ack: Optional[dict] = None,
-    port_rollback_generation_ack: Optional[dict] = None, port_rollback_child_receipt: Optional[dict] = None,
-    port_rollback_adoption_receipt: Optional[dict] = None, port_rollback_restart_ack: Optional[dict] = None,
-    port_rollback_restart_proof: Optional[dict] = None, port_rollback_restart_child: Optional[dict] = None,
-    port_rollback_restart_continuation_receipt: Optional[dict] = None
+    remote_service_results: Optional[list] = None
 ) -> dict:
     """Report signed Agent presence independently from AI job polling."""
     base = resolve_mgmt_base_url(root)
@@ -1871,228 +1280,7 @@ def report_agent_lifecycle_on_server(
     body = {"state": lifecycle, "remote_service_capabilities": list(v24.MANAGED_REQUEST_CAPABILITIES)}
     if remote_service_results is not None:
         body["remote_service_results"] = remote_service_results
-    parsed=urlparse(base)
-    retirement_capable=(lifecycle=="connected" and parsed.scheme=="https"
-        and bool(parsed.hostname) and not mgmt_insecure_tls_enabled() and bool(_load_response_mac(root)))
-    release_intents=[]
-    if retirement_capable:
-        body["port_web_retirement_v1"]=True
-        body["port_web_rollback_observation_v1"]=True
-        body["port_web_rollback_generation_v1"]=True
-        body["port_web_rollback_registration_v1"]=True
-        body["port_web_rollback_adoption_v1"]=True
-        body["port_web_rollback_restart_v1"]=True
-        body["port_web_rollback_restart_registration_v1"]=True
-        body["port_web_rollback_restart_continuation_v1"]=True
-        from frp_frontend import requested_agent_port_releases
-        release_intents=requested_agent_port_releases(root)
-        if release_intents:
-            body["port_web_release_intents"]=release_intents
-            body["port_web_release_epoch_v2"]=True
-    if port_retirement_ack is not None:
-        if not retirement_capable:
-            raise MgmtSyncError("Port retirement requires authenticated HTTPS lifecycle")
-        body["port_web_retirement_ack"]=port_retirement_ack
-    # Capability is protocol support, not a live process claim. The actual
-    # execution path independently verifies the installed supervisor.
-    if retirement_capable and sys.platform.startswith("linux") and (not root or str(root).rstrip("/")==""):
-        body["port_web_retirement_execution_v1"]=True
-    if port_retirement_result is not None:
-        if not retirement_capable:
-            raise MgmtSyncError("Port retirement result requires authenticated HTTPS lifecycle")
-        body["port_web_retirement_result"]=port_retirement_result
-    if port_rollback_ack is not None:
-        if not retirement_capable:
-            raise MgmtSyncError("Port rollback observation requires authenticated HTTPS lifecycle")
-        body["port_web_rollback_ack"]=port_rollback_ack
-    if port_rollback_generation_ack is not None:
-        if not retirement_capable:
-            raise MgmtSyncError("Port rollback generation requires authenticated HTTPS lifecycle")
-        body["port_web_rollback_generation_ack"]=port_rollback_generation_ack
-    if port_rollback_child_receipt is not None:
-        if not retirement_capable:
-            raise MgmtSyncError("Port rollback child receipt requires authenticated HTTPS lifecycle")
-        body["port_web_rollback_child_receipt"]=port_rollback_child_receipt
-    if port_rollback_adoption_receipt is not None:
-        if not retirement_capable:
-            raise MgmtSyncError("Port rollback adoption receipt requires authenticated HTTPS lifecycle")
-        body["port_web_rollback_adoption_receipt"]=port_rollback_adoption_receipt
-    if port_rollback_restart_ack is not None:
-        if not retirement_capable:
-            raise MgmtSyncError("Port restart observation requires authenticated HTTPS lifecycle")
-        body["port_web_rollback_restart_ack"]=port_rollback_restart_ack
-    if port_rollback_restart_proof is not None:
-        if not retirement_capable:
-            raise MgmtSyncError("Port restart registration requires authenticated HTTPS lifecycle")
-        body["port_web_rollback_restart_proof"]=port_rollback_restart_proof
-    if port_rollback_restart_child is not None:
-        if not retirement_capable:
-            raise MgmtSyncError("Port restart child receipt requires authenticated HTTPS lifecycle")
-        body["port_web_rollback_restart_child"]=port_rollback_restart_child
-    if port_rollback_restart_continuation_receipt is not None:
-        if not retirement_capable:
-            raise MgmtSyncError("Port restart continuation requires authenticated HTTPS lifecycle")
-        body["port_web_rollback_restart_continuation_receipt"]=port_rollback_restart_continuation_receipt
     response = _request_json("POST", base + "/v1/agent-lifecycle", body, root=root)
-    if any(k in response for k in ("port_web_retirement_intent","port_web_retirement_ack",
-            "port_web_retirement_execute","port_web_retirement_result")) and not retirement_capable:
-        raise MgmtSyncError("Unexpected Port retirement directive")
-    if any(k in response for k in ("port_web_rollback_intent","port_web_rollback_ack")):
-        from frp_frontend import _validate_port_rollback_intent,_validate_port_rollback_ack
-        try:
-            if (not retirement_capable or "epoch_v1" not in response.get("remote_service_negotiated",[])
-                    or not isinstance(response.get("server_epoch"),str)):
-                raise ValueError("rollback requires negotiated authenticated epoch")
-            intent=_validate_port_rollback_intent(response.get("port_web_rollback_intent"))
-            if intent["server_epoch"]!=response["server_epoch"]:
-                raise ValueError("rollback intent epoch changed")
-            if "port_web_rollback_ack" in response:
-                _validate_port_rollback_ack(response["port_web_rollback_ack"],intent)
-            if port_rollback_ack is not None and response.get("port_web_rollback_ack")!=port_rollback_ack:
-                raise ValueError("rollback acknowledgement changed")
-        except (ValueError,TypeError,KeyError) as exc:
-            raise MgmtSyncError("Unexpected Port rollback observation") from exc
-    if any(k in response for k in ("port_web_rollback_generation","port_web_rollback_generation_ack",
-            "port_web_rollback_registration_grant","port_web_rollback_child_receipt")):
-        from frp_frontend import (_validate_port_rollback_generation,_validate_port_rollback_generation_ack,
-            _validate_port_rollback_registration_grant,_validate_port_rollback_child_receipt)
-        try:
-            if (not retirement_capable or "epoch_v1" not in response.get("remote_service_negotiated",[])):
-                raise ValueError("rollback generation requires authenticated epoch")
-            stage=_validate_port_rollback_generation(response.get("port_web_rollback_generation"))
-            if stage["intent"]["server_epoch"]!=response.get("server_epoch"):
-                raise ValueError("rollback generation epoch changed")
-            if "port_web_rollback_generation_ack" in response:
-                _validate_port_rollback_generation_ack(response["port_web_rollback_generation_ack"],stage)
-            if (port_rollback_generation_ack is not None and
-                    response.get("port_web_rollback_generation_ack")!=port_rollback_generation_ack):
-                raise ValueError("rollback generation observation changed")
-            if "port_web_rollback_registration_grant" in response:
-                if body.get("port_web_rollback_registration_v1") is not True:
-                    raise ValueError("rollback registration capability not negotiated")
-                _validate_port_rollback_registration_grant(response["port_web_rollback_registration_grant"],
-                    {"stage":stage,"ack":response.get("port_web_rollback_generation_ack")})
-            if "port_web_rollback_child_receipt" in response:
-                if port_rollback_child_receipt is None or response["port_web_rollback_child_receipt"]!=port_rollback_child_receipt:
-                    raise ValueError("rollback child receipt changed")
-                if "port_web_rollback_adoption" not in response:
-                    _validate_port_rollback_child_receipt(port_rollback_child_receipt,{"stage":stage,
-                        "ack":response.get("port_web_rollback_generation_ack"),"grant":response["port_web_rollback_registration_grant"]})
-                # The adoption transition may have committed after this
-                # signed receipt was sent. Exact MAC-authenticated echo is
-                # sufficient; the local adoption ledger validates the lease.
-        except (ValueError,TypeError,KeyError) as exc:
-            raise MgmtSyncError("Unexpected Port rollback generation") from exc
-    if "port_web_rollback_adoption" in response or "port_web_rollback_adoption_receipt" in response:
-        # Full lease validation uses the exact retained local stage/grant.
-        # Here require the negotiated authenticated epoch and exact echo.
-        lease=response.get("port_web_rollback_adoption")
-        if (not retirement_capable or body.get("port_web_rollback_adoption_v1") is not True
-                or "epoch_v1" not in response.get("remote_service_negotiated",[])
-                or not isinstance(lease,dict) or lease.get("server_epoch")!=response.get("server_epoch")
-                or "port_web_rollback_registration_grant" in response
-                or ("port_web_rollback_adoption_receipt" in response and
-                    (port_rollback_adoption_receipt is None or
-                     response["port_web_rollback_adoption_receipt"]!=port_rollback_adoption_receipt))):
-            raise MgmtSyncError("Unexpected Port rollback adoption")
-    if port_rollback_adoption_receipt is not None and response.get("port_web_rollback_adoption_receipt")!=port_rollback_adoption_receipt:
-        raise MgmtSyncError("Port rollback adoption receipt not confirmed")
-    if any(k in response for k in ("port_web_rollback_restart","port_web_rollback_restart_ack",
-            "port_web_rollback_restart_grant","port_web_rollback_restart_proof","port_web_rollback_restart_child")):
-        from frp_frontend import (validate_rollback_restart_request,validate_rollback_restart_ack,
-            validate_rollback_restart_registration,validate_rollback_restart_registration_proof,validate_rollback_restart_child)
-        try:
-            req=validate_rollback_restart_request(response.get("port_web_rollback_restart"))
-            if (not retirement_capable or body.get("port_web_rollback_restart_v1") is not True
-                    or "epoch_v1" not in response.get("remote_service_negotiated",[])
-                    or req["server_epoch"]!=response.get("server_epoch")
-                    or any(k in response for k in ("port_web_rollback_registration_grant","port_web_rollback_adoption","port_web_rollback_generation"))):
-                raise ValueError("rollback restart response authority changed")
-            if "port_web_rollback_restart_ack" in response:
-                validate_rollback_restart_ack(response["port_web_rollback_restart_ack"],req)
-            if any(k in response for k in ("port_web_rollback_restart_grant","port_web_rollback_restart_proof","port_web_rollback_restart_child")):
-                if body.get("port_web_rollback_restart_registration_v1") is not True:
-                    raise ValueError("restart registration capability not negotiated")
-                grant=validate_rollback_restart_registration(response["port_web_rollback_restart_grant"],req,
-                    response["port_web_rollback_restart_ack"])
-                if "port_web_rollback_restart_proof" in response:
-                    validate_rollback_restart_registration_proof(response["port_web_rollback_restart_proof"],req,
-                        response["port_web_rollback_restart_ack"],grant)
-                if "port_web_rollback_restart_child" in response:
-                    validate_rollback_restart_child(response["port_web_rollback_restart_child"],req,
-                        response["port_web_rollback_restart_ack"],grant,response["port_web_rollback_restart_proof"])
-                    if port_rollback_restart_child is None or response["port_web_rollback_restart_child"]!=port_rollback_restart_child:
-                        raise ValueError("restart child receipt changed")
-        except (ValueError,TypeError,KeyError) as exc:
-            raise MgmtSyncError("Unexpected Port restart observation") from exc
-    if port_rollback_restart_ack is not None and response.get("port_web_rollback_restart_ack")!=port_rollback_restart_ack:
-        raise MgmtSyncError("Port restart acknowledgement not confirmed")
-    if port_rollback_restart_proof is not None and response.get("port_web_rollback_restart_proof")!=port_rollback_restart_proof:
-        raise MgmtSyncError("Port restart registration proof not confirmed")
-    superseded=False
-    if any(k in response for k in ("port_web_rollback_restart_continuation","port_web_rollback_restart_continuation_receipt",
-            "port_web_rollback_restart_continuation_superseded")):
-        from frp_frontend import validate_rollback_restart_request,validate_restart_continuation_receipt,_web_ingress_digest
-        try:
-            continuation=response["port_web_rollback_restart_continuation"]
-            if (not retirement_capable or body.get("port_web_rollback_restart_continuation_v1") is not True
-                    or "epoch_v1" not in response.get("remote_service_negotiated",[])
-                    or not isinstance(continuation,dict) or set(continuation)!={"request","lease"}
-                    or any(k in response for k in ("port_web_rollback_restart","port_web_rollback_restart_grant",
-                        "port_web_rollback_registration_grant","port_web_rollback_adoption","port_web_rollback_generation"))):
-                raise ValueError("conflicting restart continuation authority")
-            req=validate_rollback_restart_request(continuation["request"])
-            lease=continuation["lease"]
-            if (req["server_epoch"]!=response.get("server_epoch") or not isinstance(lease,dict)
-                    or lease.get("server_epoch")!=req["server_epoch"] or lease.get("activation")!="NOT_ACTIVE"):
-                raise ValueError("restart continuation epoch changed")
-            if "port_web_rollback_restart_continuation_receipt" in response:
-                echoed=validate_restart_continuation_receipt(response["port_web_rollback_restart_continuation_receipt"],lease)
-                if port_rollback_restart_continuation_receipt is None or echoed!=port_rollback_restart_continuation_receipt:
-                    raise ValueError("restart continuation receipt changed")
-            marker=response.get("port_web_rollback_restart_continuation_superseded")
-            if marker is not None:
-                if (not isinstance(marker,dict) or set(marker)!={"kind","receipt_digest"}
-                        or "port_web_rollback_restart_continuation_receipt" in response):
-                    raise ValueError("ambiguous restart continuation supersession")
-                if marker["kind"]=="CHILD":
-                    sent=port_rollback_restart_child
-                    if (sent is None or port_rollback_restart_continuation_receipt is not None
-                            or lease.get("sequence")!=1 or lease.get("previous_digest") is not None
-                            or req["digest"]!=sent["request_digest"]
-                            or lease.get("grant_digest")!=sent["observation"]["grant_digest"]):
-                        raise ValueError("restart continuation child predecessor changed")
-                elif marker["kind"]=="CONTINUATION":
-                    sent=port_rollback_restart_continuation_receipt
-                    if (sent is None or port_rollback_restart_child is not None
-                            or lease.get("previous_digest")!=sent["lease_digest"]
-                            or lease.get("grant_digest")!=sent["observation"]["grant_digest"]):
-                        raise ValueError("restart continuation lease predecessor changed")
-                else:
-                    raise ValueError("unknown restart continuation supersession")
-                if marker["receipt_digest"]!=_web_ingress_digest(sent):
-                    raise ValueError("restart continuation predecessor receipt changed")
-                superseded=True
-        except (ValueError,TypeError,KeyError) as exc:
-            raise MgmtSyncError("Unexpected Port restart continuation") from exc
-    if port_rollback_restart_child is not None and not superseded and response.get("port_web_rollback_restart_child")!=port_rollback_restart_child:
-        raise MgmtSyncError("Port restart child receipt not confirmed")
-    if port_rollback_restart_continuation_receipt is not None and not superseded and response.get("port_web_rollback_restart_continuation_receipt")!=port_rollback_restart_continuation_receipt:
-        raise MgmtSyncError("Port restart continuation receipt not confirmed")
-    if "port_web_release_receipts" in response:
-        receipts=response["port_web_release_receipts"]
-        if (not retirement_capable or not release_intents or not isinstance(receipts,list)
-                or len(receipts)>len(release_intents)
-                or any(not isinstance(r,dict) or r.get("intent_digest") not in release_intents for r in receipts)
-                or len({r["intent_digest"] for r in receipts})!=len(receipts)
-                or any(type(r.get("version")) is not int or r["version"] not in (1,2)
-                    or (r["version"]==2 and (
-                        body.get("port_web_release_epoch_v2") is not True
-                        or "epoch_v1" not in response.get("remote_service_negotiated",[])
-                        or not isinstance(response.get("server_epoch"),str)
-                        or not response["server_epoch"]
-                        or r.get("server_epoch")!=response["server_epoch"])) for r in receipts)):
-            raise MgmtSyncError("Unexpected Port release receipt")
     if "epoch_v1" in response.get("remote_service_negotiated", []):
         epoch = response.get("server_epoch")
         requests = response.get("remote_service_requests")
@@ -3523,8 +2711,6 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
 
     def write():
         nonlocal endpoint_port, proxy_id, publication, status, reason, desired_hostname
-        from frp_frontend import assert_port_legacy_name_not_retired
-        assert_port_legacy_name_not_retired(plane,client["id"],name)
         if expected_epoch is not None:
             _check_pending_web_epoch(plane, expected_epoch)
         if expected_version is not None:
@@ -3617,18 +2803,11 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
             raise MgmtSyncError("PUBLICATION_CONFLICT: existing endpoint differs from exact restore port")
         # An ordinary Agent synchronization may refresh or disable the old
         # endpoint, but must never allocate a different Port mid-migration.
-        from frp_frontend import _port_web_migrations
-        try:
-            retained = _port_web_migrations(plane).get(existing["id"]) if existing is not None else None
-            retained_port = retained["review"]["source"]["port"] if retained else None
-            if retained and enabled:
-                from frp_frontend import _port_web_execution
-                if _port_web_execution(plane,existing["id"]) is not None:
-                    raise MgmtSyncError("Port retirement is active; ordinary enable or re-publication denied")
-            if retained and endpoint_port != retained_port:
-                raise MgmtSyncError("Port migration is retained; original reservation changed")
-        except (ValueError, TypeError, KeyError) as exc:
-            raise MgmtSyncError("Port migration inventory is invalid") from exc
+        from drlink_web_publication import moving
+        retained = existing is not None and existing["id"] in moving(plane)
+        retained_port = existing["public_port"] if retained else None
+        if retained and endpoint_port != retained_port:
+            raise MgmtSyncError("This Remote Service is being moved to a hostname; its Port cannot change until the move is finished or cancelled")
 
         allocator = getattr(auth, "allocator", None)
         if allocator is not None:
@@ -3668,7 +2847,7 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
                     preserve_port=endpoint_port,
                     extra_used=extra_used,
                     enabled=enabled,
-                    **({"require_exact_port": True} if strict_port or retained is not None else {}),
+                    **({"require_exact_port": True} if strict_port or retained else {}),
                 )
             except Exception as exc:
                 raise MgmtSyncError("Endpoint allocation failed: %s" % exc) from exc
@@ -3685,8 +2864,8 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
 
         if strict_port and endpoint_port != preserve:
             raise MgmtSyncError("PUBLICATION_CONFLICT: exact endpoint restoration not acknowledged")
-        if retained is not None and endpoint_port != retained_port:
-            raise MgmtSyncError("Port migration is retained; exact endpoint allocation not acknowledged")
+        if retained and endpoint_port != retained_port:
+            raise MgmtSyncError("This Remote Service is being moved to a hostname; its Port was not kept")
         if enabled and runtime_verified and endpoint_port is not None:
             try:
                 from drlink_upgrade_reconcile import server_destination_reason
@@ -3906,8 +3085,8 @@ def server_delete_remote_service(plane, auth: MgmtAuthContext, name: str,
         if expected_publication is not None and _publication_receipt(pub) != expected_publication:
             outcome["status"] = "SUPERSEDED"
             raise PublicationChanged()
-        from frp_frontend import assert_port_web_migration_release_unfenced
-        assert_port_web_migration_release_unfenced(plane,owner_id=client["id"],publication_id=pub["id"])
+        from drlink_web_publication import assert_not_moving
+        assert_not_moving(plane,owner_id=client["id"],publication_id=pub["id"])
         allocator = getattr(auth, "allocator", None)
         if allocator is not None:
             try:
@@ -3932,17 +3111,20 @@ def server_delete_remote_service(plane, auth: MgmtAuthContext, name: str,
                     "Server allocator release did not match the published Remote Service port. "
                     "Server publication was not deleted; check endpoint ownership."
                 )
+        from drlink_web_publication import complete_move
         with plane.batch():
             if pub["public_port"] is not None:
                 plane.conn.execute(
                     "UPDATE port_reservations SET released=1 WHERE public_port=? AND client_id=? AND service_id=?",
                     (pub["public_port"], client["id"], pub["id"]),
                 )
-            plane.conn.execute("DELETE FROM remote_service_meta WHERE service_id=?", (pub["id"],))
-            plane.conn.execute(
-                "UPDATE published_services SET released=1, enabled=0, row_version=row_version+1, updated_at=? WHERE id=?",
-                (utc_now_iso(), pub["id"]),
-            )
+            moved = complete_move(plane, pub["id"])
+            if not moved:
+                plane.conn.execute("DELETE FROM remote_service_meta WHERE service_id=?", (pub["id"],))
+                plane.conn.execute(
+                    "UPDATE published_services SET released=1, enabled=0, row_version=row_version+1, updated_at=? WHERE id=?",
+                    (utc_now_iso(), pub["id"]),
+                )
         if managed_id is not None:
             record_managed_request_effect(plane.conn, managed_id)
         outcome.update(status="DELETED", released_port=pub["public_port"])
@@ -4000,17 +3182,14 @@ def server_report_agent_lifecycle(plane, auth: MgmtAuthContext, body: dict) -> d
     # Presence can remain fresh while Server verification is lost during
     # reconciliation. A locally HEALTHY Agent otherwise skips synchronization
     # forever. Request a new runtime report without treating heartbeat as proof.
-    from frp_frontend import _port_web_execution
-    try:
-        verification_missing=any(_port_web_execution(plane,row["id"]) is None
-            for row in plane.conn.execute(
-                "SELECT p.id FROM published_services p "
-                "LEFT JOIN remote_service_meta m ON m.service_id = p.id "
-                "WHERE p.client_id = ? AND p.released = 0 AND p.enabled = 1 "
-                "AND COALESCE(m.delete_pending, 0) = 0 "
-                "AND COALESCE(m.runtime_verified, 0) = 0",(machine_id,)))
-    except (ValueError,TypeError,KeyError):
-        verification_missing=True
+    verification_missing = plane.conn.execute(
+        "SELECT 1 FROM published_services p "
+        "LEFT JOIN remote_service_meta m ON m.service_id = p.id "
+        "WHERE p.client_id = ? AND p.released = 0 AND p.enabled = 1 "
+        "AND COALESCE(m.delete_pending, 0) = 0 "
+        "AND COALESCE(m.runtime_verified, 0) = 0 LIMIT 1",
+        (machine_id,),
+    ).fetchone() is not None
     result = {
         "ok": True,
         "state": client["agent_lifecycle_state"] if client else state,
@@ -4025,204 +3204,32 @@ def server_report_agent_lifecycle(plane, auth: MgmtAuthContext, body: dict) -> d
         "server_epoch": (requests[0]["epoch"] if requests else v24.current_server_epoch(plane))
                         if "epoch_v1" in negotiated else None,
     }
-    # Additive owner-only discovery hint, not a grant or activation receipt.
-    # The signed v3 review still checks exact selection, plan, identity,
-    # retained lease, issuance fence and capacity before reservation.
-    if any(k in body for k in ("port_web_retirement_ack","port_web_retirement_result")) and not (state=="connected"
-            and auth.client.get("mgmt_mac_key") and body.get("port_web_retirement_v1") is True):
-        raise MgmtAuthError("Port retirement acknowledgement requires enrolled capability")
-    if state=="connected" and auth.client.get("mgmt_mac_key") and body.get("port_web_retirement_v1") is True:
-        from frp_frontend import (port_web_retirement_intent,acknowledge_port_web_retirement_intent,
-                                  _PORT_WEB_RETIRE_PREFIX,_unique_json,port_web_execution_delivery,
-                                  acknowledge_port_web_agent_absence,_port_web_execution)
-        try:
-            if "port_web_retirement_ack" in body:
-                result["port_web_retirement_ack"]=acknowledge_port_web_retirement_intent(
-                    plane,auth,body["port_web_retirement_ack"])
-            if "port_web_retirement_result" in body:
-                result["port_web_retirement_result"]=acknowledge_port_web_agent_absence(
-                    plane,auth,body["port_web_retirement_result"])
-            intent=port_web_retirement_intent(plane,auth)
-            if intent is not None:
-                result["port_web_retirement_intent"]=intent
-                receipt=plane.conn.execute("SELECT value FROM system_meta WHERE key=?",
-                    (_PORT_WEB_RETIRE_PREFIX+intent["publication_id"],)).fetchone()
-                if receipt is not None:
-                    stored=json.loads(receipt[0],object_pairs_hook=_unique_json)
-                    if stored["intent"]!=intent:
-                        raise ValueError("Port retirement receipt changed")
-                    result["port_web_retirement_ack"]=stored["ack"]
-                    if body.get("port_web_retirement_execution_v1") is True:
-                        grant=port_web_execution_delivery(plane,auth,intent)
-                        if grant is not None:
-                            result["port_web_retirement_execute"]=grant
-                        else:
-                            executed=_port_web_execution(plane,intent["publication_id"])
-                            if executed is not None and executed["intent"]==intent and executed["result"] is not None:
-                                result["port_web_retirement_result"]=executed["result"]
-        except (ValueError,TypeError,KeyError,OSError) as exc:
-            if any(k in body for k in ("port_web_retirement_ack","port_web_retirement_result")):
-                raise MgmtSyncError("Port retirement acknowledgement not accepted") from exc
-            result.pop("port_web_retirement_intent",None)
-            result.pop("port_web_retirement_ack",None)
-            result.pop("port_web_retirement_execute",None)
-            _LOG.debug("Port retirement delivery withheld: %s",type(exc).__name__)
-    if "port_web_release_intents" in body:
-        if not (state=="connected" and auth.client.get("mgmt_mac_key")
-                and body.get("port_web_retirement_v1") is True):
-            raise MgmtAuthError("Port release requires enrolled lifecycle")
-        from frp_frontend import port_release_delivery
-        try:
-            rebind_epoch=(result["server_epoch"] if body.get("port_web_release_epoch_v2") is True
-                and "epoch_v1" in negotiated else None)
-            result["port_web_release_receipts"]=port_release_delivery(plane,auth,
-                body["port_web_release_intents"],rebind_epoch=rebind_epoch)
-        except (ValueError,OSError,KeyError,TypeError) as exc:
-            raise MgmtSyncError("Port release observation unavailable") from exc
-    rollback_capable=(state=="connected" and auth.client.get("mgmt_mac_key")
-        and body.get("port_web_rollback_observation_v1") is True and "epoch_v1" in negotiated)
-    if "port_web_rollback_ack" in body and (not rollback_capable or not isinstance(body["port_web_rollback_ack"],dict)):
-        raise MgmtAuthError("Port rollback observation requires enrolled capability")
-    if rollback_capable:
-        from frp_frontend import port_rollback_delivery,_PORT_WEB_ROLLBACK_PREFIX
-        try:
-            if ("port_web_rollback_ack" in body or plane.conn.execute("SELECT 1 FROM system_meta "
-                    "WHERE key GLOB ? LIMIT 1",(_PORT_WEB_ROLLBACK_PREFIX+"*",)).fetchone()):
-                result.update(port_rollback_delivery(plane,auth,result["server_epoch"],body.get("port_web_rollback_ack")))
-        except (ValueError,OSError,KeyError,TypeError,ControlPlaneError) as exc:
-            if "port_web_rollback_ack" in body:
-                raise MgmtSyncError("Port rollback observation not accepted") from exc
-            _LOG.debug("Port rollback observation withheld: %s",type(exc).__name__)
-    generation_capable=(rollback_capable and body.get("port_web_rollback_generation_v1") is True)
-    if "port_web_rollback_generation_ack" in body and (not generation_capable or
-            not isinstance(body["port_web_rollback_generation_ack"],dict)):
-        raise MgmtAuthError("Port rollback generation observation requires enrolled capability")
-    if "port_web_rollback_child_receipt" in body and (not generation_capable
-            or body.get("port_web_rollback_registration_v1") is not True
-            or not isinstance(body["port_web_rollback_child_receipt"],dict)):
-        raise MgmtAuthError("Port rollback child receipt requires enrolled capability")
-    if generation_capable:
-        from frp_frontend import port_rollback_generation_delivery,_PORT_WEB_ROLLBACK_GENERATION_PREFIX
-        try:
-            if ("port_web_rollback_generation_ack" in body or "port_web_rollback_child_receipt" in body
-                    or plane.conn.execute("SELECT 1 FROM system_meta "
-                    "WHERE key GLOB ? LIMIT 1",(_PORT_WEB_ROLLBACK_GENERATION_PREFIX+"*",)).fetchone()):
-                result.update(port_rollback_generation_delivery(plane,auth,result["server_epoch"],
-                    body.get("port_web_rollback_generation_ack"),
-                    registration_capable=body.get("port_web_rollback_registration_v1") is True,
-                    child_receipt=body.get("port_web_rollback_child_receipt")))
-        except (ValueError,OSError,KeyError,TypeError,RuntimeError,ControlPlaneError) as exc:
-            if "port_web_rollback_generation_ack" in body or "port_web_rollback_child_receipt" in body:
-                raise MgmtSyncError("Port rollback generation observation not accepted") from exc
-            _LOG.debug("Port rollback generation withheld: %s",type(exc).__name__)
-    adoption_capable=(generation_capable and body.get("port_web_rollback_registration_v1") is True
-        and body.get("port_web_rollback_adoption_v1") is True)
-    if "port_web_rollback_adoption_receipt" in body and (not adoption_capable or
-            not isinstance(body["port_web_rollback_adoption_receipt"],dict)):
-        raise MgmtAuthError("Port rollback adoption requires enrolled capability")
-    if adoption_capable:
-        from frp_frontend import port_rollback_adoption_delivery,_PORT_WEB_ROLLBACK_ADOPTION_PREFIX
-        try:
-            if ("port_web_rollback_adoption_receipt" in body or plane.conn.execute("SELECT 1 FROM system_meta "
-                    "WHERE key GLOB ? LIMIT 1",(_PORT_WEB_ROLLBACK_ADOPTION_PREFIX+"*",)).fetchone()):
-                adopted=port_rollback_adoption_delivery(plane,auth,result["server_epoch"],
-                    body.get("port_web_rollback_adoption_receipt"))
-                if adopted:
-                    result.pop("port_web_rollback_registration_grant",None)
-                    result.update(adopted)
-        except (ValueError,OSError,KeyError,TypeError,RuntimeError,ControlPlaneError) as exc:
-            if "port_web_rollback_adoption_receipt" in body:
-                raise MgmtSyncError("Port rollback adoption receipt not accepted") from exc
-            _LOG.debug("Port rollback adoption withheld: %s",type(exc).__name__)
-    restart_capable=adoption_capable and body.get("port_web_rollback_restart_v1") is True
-    if "port_web_rollback_restart_ack" in body and (not restart_capable
-            or not isinstance(body["port_web_rollback_restart_ack"],dict)):
-        raise MgmtAuthError("Port rollback restart requires enrolled capability")
-    restart_registration_capable=restart_capable and body.get("port_web_rollback_restart_registration_v1") is True
-    if "port_web_rollback_restart_proof" in body and (not restart_registration_capable
-            or not isinstance(body["port_web_rollback_restart_proof"],dict)):
-        raise MgmtAuthError("Port restart registration requires enrolled capability")
-    if "port_web_rollback_restart_child" in body and (not restart_registration_capable
-            or not isinstance(body["port_web_rollback_restart_child"],dict)):
-        raise MgmtAuthError("Port restart child receipt requires enrolled capability")
-    restart_continuation_capable=restart_registration_capable and body.get("port_web_rollback_restart_continuation_v1") is True
-    if "port_web_rollback_restart_continuation_receipt" in body and (not restart_continuation_capable
-            or not isinstance(body["port_web_rollback_restart_continuation_receipt"],dict)):
-        raise MgmtAuthError("Port restart continuation requires enrolled capability")
-    if restart_capable:
-        from frp_frontend import port_rollback_restart_delivery,_PORT_WEB_ROLLBACK_RESTART_PREFIX
-        try:
-            if ("port_web_rollback_restart_ack" in body or "port_web_rollback_restart_proof" in body
-                    or "port_web_rollback_restart_child" in body or "port_web_rollback_restart_continuation_receipt" in body
-                    or plane.conn.execute("SELECT 1 FROM system_meta "
-                    "WHERE key GLOB ? LIMIT 1",(_PORT_WEB_ROLLBACK_RESTART_PREFIX+"*",)).fetchone()):
-                restart=port_rollback_restart_delivery(plane,auth,result["server_epoch"],
-                    body.get("port_web_rollback_restart_ack"),registration_capable=restart_registration_capable,
-                    registration_proof=body.get("port_web_rollback_restart_proof"),
-                    child_receipt=body.get("port_web_rollback_restart_child"),
-                    continuation_capable=restart_continuation_capable,
-                    continuation_receipt=body.get("port_web_rollback_restart_continuation_receipt"))
-                if restart:
-                    if any(k in result for k in ("port_web_rollback_registration_grant","port_web_rollback_adoption","port_web_rollback_generation")):
-                        raise ValueError("conflicting rollback lifecycle authority")
-                    result.update(restart)
-        except (ValueError,OSError,KeyError,TypeError,RuntimeError,ControlPlaneError) as exc:
-            if any(k in body for k in ("port_web_rollback_restart_ack","port_web_rollback_restart_proof","port_web_rollback_restart_child",
-                    "port_web_rollback_restart_continuation_receipt")):
-                raise MgmtSyncError("Port rollback restart observation not accepted") from exc
-            _LOG.debug("Port rollback restart withheld: %s",type(exc).__name__)
-    if state=="connected" and auth.client.get("mgmt_mac_key"):
-        from frp_frontend import _managed_relay_selected,_port_web_migrations
-        from frp_server_config import load_config
-        try:
-            candidate=plane.conn.execute(
-                "SELECT 1 FROM published_services WHERE client_id=? AND released=0 "
-                "AND publication_mode='fqdn' LIMIT 1",(machine_id,)).fetchone()
-            if candidate is None:
-                candidate=any(m["review"]["owner_id"]==machine_id for m in _port_web_migrations(plane).values())
-            if candidate and _managed_relay_selected(plane,load_config(
-                    Path(plane.root or '/')/'etc/drlink/config.json')):
-                result["web_relay_review_v3"]=True
-                result["web_relay_renew_v1"]=True
-                # Existing explicit selected qualification only. Older
-                # Agents ignore the additive hint, no default activation.
-                result["web_relay_promotion_v4"]=True
-                result["web_relay_certificate_v5"]=True
-                # Do not add periodic v6 polling to normal Relay sessions.
-                # This is only a discovery hint; the native owner validates
-                # the complete candidate and the enrolled caller separately.
-                from frp_frontend import _PORT_WEB_SERVER_ABSENCE_PREFIX,_web_relay_leases_locked
-                if (any(plane.conn.execute("SELECT 1 FROM system_meta WHERE key=?",
-                        (_PORT_WEB_SERVER_ABSENCE_PREFIX+sid,)).fetchone()
-                        for sid in _port_web_migrations(plane))
-                        or any(l["scope"]["owner_id"]==machine_id and "port_finalization_authority" in l
-                            for l in _web_relay_leases_locked(plane)[0].values())):
-                    result["web_relay_port_finalization_v6"]=True
-                from frp_frontend import (_PORT_WEB_ROLLBACK_ADOPTION_PREFIX,
-                    _port_rollback_holds,_rollback_effect,_rollback_adoption,_rollback_publication_preparation)
-                if any(l["scope"]["owner_id"]==machine_id and l["phase"]=="RESERVED"
-                        and l.get("rollback_publication_authority",{}).get("state")=="COMMITTED"
-                        for l in _web_relay_leases_locked(plane)[0].values()):
-                    result["web_relay_rollback_publication_v7"]=True
-                if (plane.conn.execute("SELECT 1 FROM system_meta WHERE key GLOB ? LIMIT 1",
-                        (_PORT_WEB_ROLLBACK_ADOPTION_PREFIX+"*",)).fetchone()
-                        and any(l["scope"]["owner_id"]==machine_id and l["phase"]=="RESERVED"
-                            for l in _web_relay_leases_locked(plane)[0].values())):
-                    for sid,hold in _port_rollback_holds(plane).items():
-                        if _rollback_publication_preparation(plane,sid,hold) is not None:
-                            continue
-                        effect=_rollback_effect(plane,sid,hold)
-                        if effect is not None and effect["state"]=="REGISTRY_COMMITTED":
-                            adoption=_rollback_adoption(plane,sid,hold,effect)
-                            if (adoption is not None and adoption["receipt"] is not None
-                                    and adoption["lease"]["expires_at"]>int(time.time())):
-                                result["web_relay_rollback_publication_v7"]=True
-                                break
-        except (OSError,ValueError,TypeError,KeyError) as exc:
-            # Optional discovery must not suppress ordinary presence.
-            _LOG.debug('Managed Relay discovery hint withheld: %s',type(exc).__name__)
+
+    # Additive: a token that changes whenever this Agent's web connection does.
+    if state == "connected" and auth.client.get("mgmt_mac_key"):
+        from drlink_web_publication import agent_connection
+        connection = agent_connection(plane.root, machine_id)
+        result["web_connection"] = connection["digest"] if connection else None
     return result
 
+
+def server_web_connection(plane, auth: MgmtAuthContext, body: dict) -> dict:
+    """An enrolled Agent's own private web connection, and a certificate for its own key."""
+    from drlink_web_publication import agent_connection
+
+    connection = agent_connection(plane.root, auth.machine_id)
+    result = {"ok": True, "connection": connection}
+    if connection is not None and body.get("csr") is not None:
+        import drlink_web_manager
+
+        try:
+            signed = drlink_web_manager.request({"op": "certificate", "owner": auth.machine_id, "csr": body["csr"]})
+        except OSError as exc:
+            raise MgmtUnavailableError("The Server's web manager is not available; retry later") from exc
+        if not signed.get("ok"):
+            raise MgmtSyncError(str(signed.get("error") or "certificate request was refused"))
+        result["certificate"] = signed["certificate"]
+    return result
 
 DEFERRED_CLAIM = object()
 UEI_WORKER_STATES = {'file-v1':'file_ready','native-short-v1':'native_short_ready','native-job-v1':'native_job_ready'}
@@ -4430,7 +3437,6 @@ def server_report_remote_service_status(plane, auth: MgmtAuthContext, body: dict
     """Authenticated Agent runtime/dependency status. Does not allocate ports."""
     from drlink_upgrade_reconcile import (
         effective_remote_service_status,
-        retained_detached_port_status,
         _release_stale_port,
     )
 
@@ -4471,17 +3477,6 @@ def server_report_remote_service_status(plane, auth: MgmtAuthContext, body: dict
                     (client["id"], name),
                 ).fetchone()
                 if pub is None:
-                    continue
-                from frp_frontend import retained_detached_port_publication
-                if retained_detached_port_publication(plane,pub["id"]):
-                    # Legacy status reports cannot rewrite a held detached
-                    # publication or release its reserved endpoint. Native
-                    # continuation is the separate evidence path.
-                    status, reason, _ = retained_detached_port_status(pub, plane)
-                    projection = _canonical_status_projection(name, pub, None, status, reason)
-                    projection.update(runtime_verified=False,publication_id=pub["id"],
-                        publication_generation=int(pub["row_version"]))
-                    updated.append(projection)
                     continue
                 if pub["publication_mode"] == "fqdn":
                     projection = _canonical_status_projection(name, pub, None,
@@ -4929,11 +3924,6 @@ def handle_allocator_http(
     Authentication is mandatory. There is no machine-id-only or shared-token path.
     """
     parsed = urlparse(path).path
-    # Reserve the signing operation names without exposing an installed API.
-    # The qualified relay lifecycle must own dispatch, confidential delivery,
-    # process staging and cleanup together before these routes are registered.
-    if parsed in ("/v1/web-relay/session","/v1/web-relay/material","/v1/web-relay/status","/v1/web-relay/renew","/v1/web-relay/revoke","/v1/web-relay/promote"):
-        return None
     bound = _canonical_operation(method, parsed)
     if bound is None:
         return None
@@ -4984,6 +3974,12 @@ def handle_allocator_http(
             if not isinstance(data, dict):
                 return 400, {"error": "invalid JSON"}
             result = server_report_agent_lifecycle(plane, auth, data)
+            return 200, _with_response_mac(result, auth)
+        if method.upper() == "POST" and parsed == "/v1/web-connection":
+            data = json.loads(raw.decode("utf-8") or "{}") if raw else {}
+            if not isinstance(data, dict) or not auth.client.get("mgmt_mac_key"):
+                return 400, {"error": "invalid web connection request"}
+            result = server_web_connection(plane, auth, data)
             return 200, _with_response_mac(result, auth)
         if method.upper() == "DELETE" and parsed.startswith("/v1/remote-services/"):
             name = unquote(parsed[len("/v1/remote-services/") :])

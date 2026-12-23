@@ -1752,7 +1752,9 @@ frp_write_compatible_systemd_unit() {
   if frp_systemd_supports_service_hardening; then
     cp "$src" "$tmp"
   else
-    grep -vE '^(NoNewPrivileges|ProtectSystem|ReadWritePaths|ReadOnlyPaths)=' "$src" >"$tmp"
+    # Without AmbientCapabilities the capability is given to the program file.
+    grep -vE '^(NoNewPrivileges|ProtectSystem|ReadWritePaths|ReadOnlyPaths|CapabilityBoundingSet)=' "$src" |
+      sed 's#^AmbientCapabilities=CAP_NET_BIND_SERVICE$#ExecStartPre=/usr/sbin/setcap cap_net_bind_service=+ep /usr/local/bin/frps#' >"$tmp"
   fi
   if [[ -n "${_FRP_COMPAT_PYTHON_BIN:-}" ]]; then
     python3 - "$tmp" "$_FRP_COMPAT_PYTHON_BIN" <<'PY' || { rm -f "$tmp"; return 1; }
@@ -2031,27 +2033,6 @@ frp_target_python_mm() {
     return 0
   fi
   printf '\n'
-}
-
-# An Agent needs this only to publish by hostname. A host without the package
-# keeps every other function, so a miss is not an installation failure.
-frp_offer_agent_cryptography() {
-  python3 -c 'import cryptography' >/dev/null 2>&1 && return 0
-  [[ -n "${PACKAGE_MANAGER:-}" ]] || frp_detect_package_manager >/dev/null 2>&1 || return 0
-  local package=python3-cryptography
-  if [[ "${PACKAGE_MANAGER:-}" != apt ]]; then
-    case "$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null)" in
-      3.8) [[ -x /usr/libexec/platform-python ]] && package=python38-cryptography ;;
-      3.9) rpm -q python39 >/dev/null 2>&1 && package=python39-cryptography ;;
-      3.11) package=python3.11-cryptography ;;
-      3.12) package=python3.12-cryptography ;;
-    esac
-  fi
-  (frp_install_package_list "$PACKAGE_MANAGER" "$package") >/dev/null 2>&1 || true
-  if ! python3 -c 'import cryptography' >/dev/null 2>&1; then
-    echo "NOTE: ${package} is not installed; this host cannot publish web services by hostname." >&2
-  fi
-  return 0
 }
 
 # EL8 AppStream PyYAML RPMs follow the interpreter ABI. python3-pyyaml is the

@@ -16,9 +16,11 @@ RuntimeDirectoryPreserve=no
 ExecStart=/usr/local/lib/drlink/drlink-mcp-server
 Environment=DRLINK_MCP_LISTEN=127.0.0.1
 Environment=DRLINK_MCP_PORT=6103
-Environment=DRLINK_MCP_SELECT_NATIVE_RELAY=1
 Environment=DRLINK_MCP_CONTROL_SOCKET=/run/drlink-mcp-control/mcp-control.sock
 Environment=DRLINK_MCP_NATIVE_OWNER_UNIT=drlink-mcp-bridge.service
+# The process that talks to the network gives up root once the local control
+# authority runs. That authority starts commands as the approved accounts.
+Environment=DRLINK_MCP_RUN_AS=drlink-mcp-net
 Restart=on-failure
 RestartSec=2
 # 78: invalid configuration. Restarting cannot fix it; the journal has the fix.

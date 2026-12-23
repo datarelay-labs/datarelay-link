@@ -26,12 +26,17 @@ SNAPSHOT_RELS = tuple(snapshot_rels())
 UNIT_NAMES = (
     'drlink-server.service',
     'drlink-allocator.service',
-    'drlink-native-relay-prepare.service',
     'drlink-access.service',
     'drlink-egress.service',
     'drlink-tcp-egress.service',
     'drlink-frontend.service',
     'drlink-mcp-bridge.service',
+    'drlink-web-manager.socket',
+    'drlink-web-manager.service',
+    'drlink-web-authority.socket',
+    'drlink-web-authority.service',
+    'drlink-relay.socket',
+    'drlink-relay.service',
 )
 
 # Prior-stable names retired by frp_migrate_legacy_systemd_units. They are not

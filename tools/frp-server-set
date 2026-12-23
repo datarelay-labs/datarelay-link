@@ -5,7 +5,6 @@ Supported keys:
   hostname            — published-service access alias (public_hostname)
   bootstrap-hostname  — Zero-Touch public TLS bootstrap hostname
   publication-domain  — suffix for new web publication intent
-  web-relay-pool      — explicit disjoint private relay port interval
   web-publishing      — shared FQDN web publishing on TCP/80 and TCP/443
   managed-job-timeout-cap — maximum Async Job deadline in seconds (1..86400)
 
@@ -61,8 +60,6 @@ def usage():
         '  frp-server-set bootstrap-hostname --unset\n'
         '  frp-server-set publication-domain <fqdn>\n'
         '  frp-server-set publication-domain --unset\n'
-        '  frp-server-set web-relay-pool <start> <end> [--review]\n'
-        '  frp-server-set web-relay-pool --unset [--review]\n'
         '  frp-server-set web-publishing <enabled|disabled> [--review]\n'
         '  frp-server-set managed-job-timeout-cap <1..86400>\n'
         '  frp-server-set managed-job-timeout-cap --unset\n',
@@ -72,61 +69,33 @@ def usage():
 
 
 def set_web_publishing(argv):
-    review=argv[2:]==['--review']
-    if argv[1] not in ('enabled','disabled') or argv[2:] and not review:
+    review = argv[2:] == ['--review']
+    if argv[1] not in ('enabled', 'disabled') or argv[2:] and not review:
         usage()
-    enabled=argv[1]=='enabled'
-    SCFG = _load('frp_server_config', 'frp_server_config.py')
-    LOCKS = _load('frp_control_locks', 'frp_control_locks.py')
-    FRONT = _load('frp_frontend', 'frp_frontend.py')
-    test_root = os.environ.get('FRP_DEPLOY_TEST_ROOT', '')
-    path = SCFG.config_path()
-    if not path.is_file():
-        fail('server config.json is missing')
+    enabled = argv[1] == 'enabled'
+    MANAGER = _load('drlink_web_manager', 'drlink_web_manager.py')
+    root = Path(os.environ.get('FRP_DEPLOY_TEST_ROOT', '') or '/')
     try:
-        with LOCKS.ExclusiveFileLock(LOCKS.lifecycle_lock_path(Path(test_root or '/'))):
-            cfg = SCFG.load_config(path)
-            before = cfg.get('web_relay_public_ingress') is True
-            if enabled and not test_root:
-                FRONT.assert_web_publishing_prerequisites()
-            proposed = FRONT.propose_web_publishing(cfg,enabled,
-                accepts=lambda value: SCFG.atomic_write_config(path,value,review_only=True))
-            changed = proposed != cfg
-            if changed and not review:
-                SCFG.atomic_write_config(path,proposed)
-                if not test_root and not FRONT.restart_web_publishing_services():
-                    SCFG.atomic_write_config(path,cfg)
-                    FRONT.restart_web_publishing_services()
-                    fail('services did not run with web publishing %s; the previous setting was restored'%argv[1])
-    except LOCKS.LockTimeout:
-        fail('timed out waiting for the server lifecycle lock')
+        result = MANAGER.switch(root, enabled, review=review)
     except Exception as exc:
-        text=str(exc)
-        if not enabled and 'private Relay' in text:
-            text+='. Disable or remove every FQDN Remote Service first, then retry'
-        fail(text)
-    pool = (proposed.get('web_relay_port_start'),proposed.get('web_relay_port_end'))
+        fail(str(exc))
     if review:
-        print(json.dumps({'state':'REVIEWED_ONLY','applied':False,'current':'enabled' if before else 'disabled',
-            'proposed':argv[1],'private_relay_pool':list(pool) if None not in pool else None,
-            'restarts':list(FRONT.WEB_PUBLISHING_SERVICES) if changed else []},sort_keys=True))
+        print(json.dumps(result, sort_keys=True))
         return 0
-    if changed:
+    if result['changed']:
         try:
-            _load('frp_audit', 'frp_audit.py').try_emit('server.web_publishing_%s'%argv[1],
-                actor='frp-server-set',details={'pool_start':pool[0],'pool_end':pool[1]})
+            _load('frp_audit', 'frp_audit.py').try_emit(
+                'server.web_publishing_%s' % argv[1], actor='frp-server-set', details={})
         except Exception as exc:
             print('WARNING: server setting audit emission failed: %s' % type(exc).__name__, file=sys.stderr)
-    print('Web publishing %s%s.'%(argv[1],'' if changed else ' already'))
+    print('Web publishing %s%s.' % (argv[1], '' if result['changed'] else ' already'))
     if enabled:
-        print('Private Relay ports: %d-%d (loopback only).'%pool)
-        print('Public ports: TCP/80 and TCP/443 must reach this Server.')
-        if not cfg.get('publication_domain'):
+        print('Public ports: TCP/443%s must reach this Server.' % (' and TCP/80' if result['http'] else ''))
+        for problem in result['problems']:
+            print('Attention: %s' % problem)
+        if not result['publication_domain']:
             print('Next: set server publication-domain <FQDN>')
-        else:
-            print('Next: system certificate remote-service preflight')
     return 0
-
 
 def main(argv):
     if len(argv) < 2:
@@ -135,28 +104,15 @@ def main(argv):
     if key == 'web-publishing':
         return set_web_publishing(argv)
     if key not in ('hostname', 'bootstrap-hostname', 'bootstrap_hostname',
-                   'managed-job-timeout-cap', 'publication-domain', 'web-relay-pool'):
+                   'managed-job-timeout-cap', 'publication-domain'):
         usage()
     normalized = ('bootstrap-hostname' if key.startswith('bootstrap') else
-                  key if key in ('managed-job-timeout-cap', 'publication-domain', 'web-relay-pool') else 'hostname')
-    review_only=normalized=='web-relay-pool' and argv[-1]=='--review'
-    if review_only:
-        argv=argv[:-1]
-        if len(argv)<2:
-            usage()
+                  key if key in ('managed-job-timeout-cap', 'publication-domain') else 'hostname')
     action = argv[1]
     unset = action in ('--unset', 'unset', '')
     hostname = ''
     timeout_cap = None
-    pool_start=pool_end=None
-    if normalized=='web-relay-pool' and not unset:
-        if len(argv)!=3 or not all(value.isascii() and value.isdecimal() for value in argv[1:]):
-            usage()
-        try:
-            pool_start,pool_end=map(int,argv[1:])
-        except ValueError:
-            fail('web-relay-pool requires two decimal port numbers')
-    elif not unset:
+    if not unset:
         if action.startswith('-'):
             usage()
         if normalized == 'managed-job-timeout-cap':
@@ -195,8 +151,6 @@ def main(argv):
                 previous = SCFG.set_bootstrap_hostname(cfg, '' if unset else hostname)
             elif normalized == 'publication-domain':
                 previous = SCFG.set_publication_domain(cfg, '' if unset else hostname)
-            elif normalized == 'web-relay-pool':
-                previous = SCFG.set_web_relay_pool(cfg,pool_start,pool_end)
             else:
                 previous = cfg.get('managed_job_timeout_cap_seconds')
                 if unset:
@@ -208,25 +162,13 @@ def main(argv):
                 proposed = (SCFG.public_hostname(cfg) if normalized == 'hostname'
                             else SCFG.bootstrap_hostname(cfg))
                 frontend.external_ingress_for_root(root, reserved_hosts=(proposed,))
-            if review_only:
-                SCFG.atomic_write_config(cfg_path,cfg,review_only=True)
-            else:
-                SCFG.atomic_write_config(cfg_path,cfg)
+            SCFG.atomic_write_config(cfg_path,cfg)
     except LOCKS.LockTimeout:
         fail('timed out waiting for the server lifecycle lock')
     except SCFG.ConfigError as exc:
         fail(str(exc))
     except Exception as exc:
         fail(str(exc))
-
-    if review_only:
-        print(json.dumps({
-            'state':'REVIEWED_ONLY','applied':False,'live_listener_proof':'NOT_TESTED',
-            'current_pool':[previous['web_relay_port_start'],previous['web_relay_port_end']]
-                if previous else None,
-            'proposed_pool':None if unset else [pool_start,pool_end],
-        },sort_keys=True))
-        return 0
 
     try:
         AUDIT = _load('frp_audit', 'frp_audit.py')
@@ -242,10 +184,6 @@ def main(argv):
                 actor='frp-server-set',
                 details={'domain': SCFG.publication_domain(cfg), 'previous': previous},
             )
-        elif normalized == 'web-relay-pool':
-            AUDIT.try_emit('server.web_relay_pool_%s'%('unset' if unset else 'set'),
-                actor='frp-server-set',
-                details={'start':pool_start,'end':pool_end,'previous':previous})
         else:
             if normalized == 'hostname':
                 event_set = 'server.hostname_set'
@@ -280,11 +218,6 @@ def main(argv):
               ('unset' if unset else 'set: ' + SCFG.publication_domain(cfg)))
         print('Existing endpoints are unchanged. Shared web ingress is not enabled by this setting.')
         print('No services were restarted. DNS remains operator-managed.')
-        return 0
-
-    if normalized == 'web-relay-pool':
-        print('Private Web Relay pool %s.'%('unset' if unset else '%d-%d'%(pool_start,pool_end)))
-        print('Reservation configuration only. No listeners or services were activated or restarted.')
         return 0
 
     if normalized == 'managed-job-timeout-cap':

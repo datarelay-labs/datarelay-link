@@ -302,6 +302,46 @@ def _egress_uid_gid():
     return uid, gid
 
 
+def state_gid() -> Optional[int]:
+    """Group that may read the configuration and the Control DB."""
+    try:
+        import grp
+
+        return grp.getgrnam("drlink-state").gr_gid
+    except (ImportError, KeyError):
+        return None
+
+
+def _share(path: Path, gid: int, mode: int) -> None:
+    """Give the group what ``mode`` says, without a moment in which nobody has it.
+
+    SQLite gives new -wal and -shm files the owner, group and mode of the
+    database, so readers keep their access when those files are made again. A
+    named ACL would not be copied.
+    """
+    info = path.lstat()
+    has_acl = False
+    try:
+        has_acl = "system.posix_acl_access" in os.listxattr(path, follow_symlinks=False)
+    except (AttributeError, OSError):
+        pass
+    if not has_acl and (info.st_uid, info.st_gid, info.st_mode & 0o7777) == (0, gid, mode):
+        return
+    os.chown(path, 0, gid)
+    if has_acl:
+        import subprocess
+
+        bits = "".join(c if mode >> 3 & v else "-" for c, v in (("r", 4), ("w", 2), ("x", 1)))
+        try:
+            kept = subprocess.run(["setfacl", "-m", "g::" + bits, str(path)], stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL, check=False).returncode == 0
+        except OSError:
+            kept = False
+        if not kept:
+            os.removexattr(path, "system.posix_acl_access")
+    os.chmod(path, mode)
+
+
 def ensure_service_parent_traverse(paths: Optional[list] = None) -> list[str]:
     """Grant drlink-egress traverse-only access on shared runtime and log parents.
 
@@ -316,6 +356,8 @@ def ensure_service_parent_traverse(paths: Optional[list] = None) -> list[str]:
     uid, gid = _egress_uid_gid()
     if uid is None or gid is None:
         return repaired
+    shared_gid = state_gid()
+    shared_gid = gid if shared_gid is None else shared_gid
     if paths is None:
         test_root = os.environ.get("FRP_DEPLOY_TEST_ROOT") or os.environ.get("FRP_SERVER_TEST_ROOT") or ""
         if test_root:
@@ -328,7 +370,7 @@ def ensure_service_parent_traverse(paths: Optional[list] = None) -> list[str]:
     for directory in parents:
         try:
             directory.mkdir(parents=True, exist_ok=True)
-            os.chown(directory, 0, gid)
+            os.chown(directory, 0, shared_gid)
             os.chmod(directory, 0o710)
             repaired.append(str(directory))
         except OSError as exc:
@@ -377,6 +419,30 @@ def _setfacl_user(path: Path, perms: str) -> bool:
         return proc.returncode == 0
     except OSError:
         return False
+
+
+def _reapply_state_group(shared_gid, egress_gid, *, directories, config_path, control_path, control_db_path,
+                         runtime_dir, internet_runtime_path, critical_inventory_path, egress_log_dir, conn_log_path):
+    wanted = [(d, shared_gid, 0o710) for d in directories if d.is_dir()]
+    wanted += [(p, shared_gid, 0o640) for p in (
+        config_path, control_path, control_db_path, Path(str(control_db_path) + "-wal"),
+        Path(str(control_db_path) + "-shm"), internet_runtime_path) if p.is_file()]
+    if runtime_dir.is_dir():
+        wanted.append((runtime_dir, shared_gid, 0o710))
+    if critical_inventory_path.is_file():
+        wanted.append((critical_inventory_path, 0, 0o600))
+    if egress_gid is not None and egress_log_dir.is_dir():
+        wanted.append((egress_log_dir, egress_gid, 0o770))
+        if conn_log_path.parent.is_dir():
+            conn_log_path.touch(exist_ok=True)
+            wanted.append((conn_log_path, egress_gid, 0o660))
+    for path, gid, mode in wanted:
+        try:
+            _share(path, gid, mode)
+        except FileNotFoundError:
+            continue  # a -wal or -shm file that was just removed
+        except OSError as exc:
+            sys.stderr.write("[drlink] access for unprivileged services not granted path=%s error=%s\n" % (path, exc))
 
 
 def reapply_egress_runtime_permissions(
@@ -450,6 +516,15 @@ def reapply_egress_runtime_permissions(
                 egress_log_dir.mkdir(parents=True, exist_ok=True)
             except OSError:
                 pass
+
+    shared_gid = state_gid()
+    if shared_gid is not None:
+        _reapply_state_group(shared_gid, gid, directories=(etc_proj, var_lib, var_log, run_dir) if parents else (),
+                             config_path=config_path, control_path=control_path, control_db_path=control_db_path,
+                             runtime_dir=runtime_dir, internet_runtime_path=internet_runtime_path,
+                             critical_inventory_path=critical_inventory_path, egress_log_dir=egress_log_dir,
+                             conn_log_path=conn_log_path)
+        return
 
     parent_dirs = []
     if parents:

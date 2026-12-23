@@ -3029,8 +3029,8 @@ class ControlPlane:
 
     def _retire_client_owned_state(self, client_id: str) -> list[str]:
         """Release reservations and delete Agent-owned published services for a client."""
-        from frp_frontend import assert_port_web_migration_release_unfenced
-        assert_port_web_migration_release_unfenced(self,owner_id=client_id)
+        from drlink_web_publication import assert_not_moving
+        assert_not_moving(self,owner_id=client_id)
         cleaned: list[str] = []
         pubs = list(
             self.conn.execute(
@@ -3639,13 +3639,6 @@ class ControlPlane:
 
         def write():
             nonlocal refresh_sni
-            from frp_frontend import assert_port_legacy_name_not_retired,withdraw_selected_restart_serving_for_disable
-            if enabled is False and all(v is None for v in (service_type,target_mode,target_host,target_port,
-                    public_port,public_hostname,from_preset)):
-                detached=withdraw_selected_restart_serving_for_disable(self,client["id"],name)
-                if detached is not None:
-                    return detached
-            assert_port_legacy_name_not_retired(self,client["id"],name)
             existing = self.conn.execute(
                 "SELECT * FROM published_services WHERE client_id = ? AND name = ?",
                 (client["id"], name),
@@ -3717,16 +3710,10 @@ class ControlPlane:
                     )
             if rport is None:
                 rport = self._allocate_port(client["id"], name)
-            from frp_frontend import web_relay_protected_ports
-            try:
-                if int(rport) in web_relay_protected_ports(self):
-                    raise ControlPlaneError("Public port is reserved by a private web relay lease")
-            except (ValueError,TypeError,KeyError) as exc:
-                raise ControlPlaneError("Private web relay port inventory is invalid") from exc
             if existing:
                 if existing["public_port"] != rport:
-                    from frp_frontend import assert_port_web_migration_release_unfenced
-                    assert_port_web_migration_release_unfenced(self,owner_id=client["id"],publication_id=existing["id"])
+                    from drlink_web_publication import assert_not_moving
+                    assert_not_moving(self,owner_id=client["id"],publication_id=existing["id"])
                 unchanged = (
                     existing["service_type"] == stype
                     and existing["target_mode"] == mode
@@ -3777,11 +3764,6 @@ class ControlPlane:
     def _allocate_port(self, client_id: str, service_name: str) -> int:
         used = {r[0] for r in self.conn.execute("SELECT public_port FROM port_reservations WHERE released = 0")}
         used |= {r[0] for r in self.conn.execute("SELECT public_port FROM published_services WHERE public_port IS NOT NULL AND released = 0")}
-        from frp_frontend import web_relay_protected_ports
-        try:
-            used |= web_relay_protected_ports(self)
-        except (ValueError,TypeError,KeyError) as exc:
-            raise ControlPlaneError("Private web relay port inventory is invalid") from exc
         for port in range(6000, 6099):
             if port not in used:
                 self.conn.execute(
@@ -3808,8 +3790,8 @@ class ControlPlane:
                 raise ControlPlaneError("Pending FQDN publication requires explicit web lifecycle handling")
             refresh_sni = bool(existing["public_hostname"])
             if release:
-                from frp_frontend import assert_port_web_migration_release_unfenced
-                assert_port_web_migration_release_unfenced(self,owner_id=client["id"],publication_id=existing["id"])
+                from drlink_web_publication import assert_not_moving
+                assert_not_moving(self,owner_id=client["id"],publication_id=existing["id"])
                 if existing["public_port"]:
                     self.conn.execute(
                         "UPDATE port_reservations SET released = 1 WHERE public_port = ?",
@@ -3817,10 +3799,6 @@ class ControlPlane:
                     )
                 self.conn.execute("DELETE FROM published_services WHERE id = ?", (existing["id"],))
             else:
-                from frp_frontend import withdraw_selected_restart_serving_for_disable
-                detached=withdraw_selected_restart_serving_for_disable(self,client["id"],name)
-                if detached is not None:
-                    return detached
                 self.conn.execute(
                     "UPDATE published_services SET enabled = 0, updated_at = ? WHERE id = ?",
                     (utc_now_iso(), existing["id"]),
@@ -3882,9 +3860,8 @@ class ControlPlane:
                 "Public Scheme    : %s" % intent["public_scheme"],
                 "TLS Mode         : %s" % (intent["tls_mode"] or "-"),
                 "Desired State    : %s" % ("Enabled" if intent["desired_enabled"] else "Disabled"),
-                "Status           : %s" % ("DISABLED" if not intent["desired_enabled"] else
-                    "INGRESS_READY" if (svc["id"],svc["row_version"]) in
-                    __import__("frp_frontend").published_web_routes(self) else "PENDING_INGRESS"),
+                "Status           : %s" % __import__("drlink_web_publication").status(self).get(
+                    svc["id"], ("PENDING_INGRESS", ""))[0],
             ])
         else:
             lines.append("Status           : %s" % ("Enabled" if svc["enabled"] else "Disabled"))
@@ -9791,14 +9768,12 @@ class ControlPlane:
                     % (meta_revision, db_revision)
                 )
             from drlink_control_db import has_uei_execution_state
-            from frp_frontend import has_port_transition_state
             return {
                 "ok": True,
                 "format": BACKUP_FORMAT,
                 "schema_version": found_schema,
                 "revision": db_revision,
                 "uei_execution_state":has_uei_execution_state(conn),
-                "port_transition_state":has_port_transition_state(conn),
             }
         finally:
             conn.close()
@@ -9851,9 +9826,6 @@ class ControlPlane:
             raise ControlPlaneError("Unable to verify local execution floor") from exc
         if local or info["uei_execution_state"] or has_uei_execution_state(self.conn):
             raise ControlPlaneError("UEI_SECURITY_FLOOR: database-only restore cannot replace account-bound execution authority; reviewed recovery required")
-        from frp_frontend import has_port_transition_state
-        if info["port_transition_state"] or has_port_transition_state(self.conn):
-            raise ControlPlaneError("PORT_TRANSITION_FLOOR: database-only restore cannot replace Port migration authority; reviewed recovery required")
         previous_revision = self.current_revision()
         checkpoint = self._pre_activation_checkpoint()
         try:

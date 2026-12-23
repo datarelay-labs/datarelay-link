@@ -31,9 +31,12 @@ def main() -> int:
         result = mcp_tls.renew_if_due(plane, root, reload=True)
         reason = "renewed" if result.get("renewed") else result.get("reason") or "skipped"
         sys.stdout.write("MCP TLS renewal: %s\n" % reason)
-        web=mcp_tls.renew_remote_service_acme_if_due(plane,reload=True)
-        sys.stdout.write("Remote Service ACME renewal: renewed=%d pending=%d failed=%d deferred=%d\n" %
-                         (web["renewed"],web["pending"],web["failed"],web["deferred"]))
+        web=mcp_tls.renew_remote_service_acme_if_due(plane)
+        sys.stdout.write("Remote Service ACME renewal: renewed=%d failed=%d deferred=%d\n" %
+                         (web["renewed"],web["failed"],web["deferred"]))
+        if web["renewed"]:
+            import drlink_web_manager
+            drlink_web_manager.sync(root)
         return 1 if reason=="failed" or web["failed"] else 0
     finally:
         plane.close()

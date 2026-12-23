@@ -74,26 +74,8 @@ def invoke_tool(bridge, principal, name: str, arguments: dict) -> dict:
         return {"ok": False, "kind": "internal", "correlation_id": correlation_id}
 
 
-def _dispatch(bridge, request: dict, *, native_source_observer=None) -> dict:
+def _dispatch(bridge, request: dict) -> dict:
     op = request.get("op")
-    if op in ("native_source_arm", "native_source_read"):
-        # Private, same-UID control socket only. Not an MCP tool or
-        # HTTP operation. The installed adapter additionally checks the
-        # caller's exact service membership before selecting the observer.
-        if native_source_observer is None or set(request)!={"op","nonce","path"}:
-            return {"ok":False,"kind":"invalid_request"}
-        nonce,path=request["nonce"],request["path"]
-        if path!="/.well-known/oauth-protected-resource/mcp":
-            return {"ok":False,"kind":"invalid_request"}
-        try:
-            if op=="native_source_arm":
-                native_source_observer.arm(nonce,path)
-                return {"ok":True}
-            if not isinstance(nonce,str):
-                return {"ok":False,"kind":"invalid_request"}
-            return {"ok":True,"source":native_source_observer(nonce,path)}
-        except (ValueError,TypeError):
-            return {"ok":False,"kind":"invalid_request"}
     if op == "runtime_metrics":
         from drlink_mcp_runtime import runtime_metrics_snapshot
         return {"ok": True, "runtime_metrics": runtime_metrics_snapshot()}
@@ -113,22 +95,6 @@ def _dispatch(bridge, request: dict, *, native_source_observer=None) -> dict:
             for entry in bridge_module.TOOL_DEFS
         ]}
     if op == "oauth_metadata":
-        probe=request.get("native_source_probe")
-        if native_source_observer is not None and isinstance(probe,dict) and set(probe)=={
-                "nonce","path","peer","forwarded_headers","native_source"}:
-            from email.message import Message
-            forwarded=probe["forwarded_headers"]
-            if (probe["path"]=="/.well-known/oauth-protected-resource/mcp"
-                    and isinstance(probe["nonce"],str) and isinstance(probe["peer"],str)
-                    and isinstance(forwarded,dict)
-                    and all(isinstance(k,str) and isinstance(v,str) for k,v in forwarded.items())
-                    and bridge_module.trusted_oauth_source(probe["peer"],forwarded)==probe["native_source"]):
-                headers=Message()
-                for k,v in forwarded.items():
-                    if k.lower() in bridge_module.PROXY_IDENTITY_HEADERS:
-                        headers[k]=v
-                headers["X-DRLink-Native-Probe"]=probe["nonce"]
-                native_source_observer.observe(probe["peer"],headers,probe["path"])
         return {"ok": True, "resource": bridge.oauth_metadata(), "authorization_server": bridge.as_metadata(),
                 "base": bridge.canonical_public_base()}
     if op == "oauth_register":
@@ -315,20 +281,6 @@ class BoundedControlServer(socketserver.UnixStreamServer):
             self._pool.shutdown(wait=True)
 
 
-def _source_observer_for_peer(observer,pid,request):
-    if observer is None or observer.installed_service is None:
-        return observer
-    from drlink_mcp_tls import installed_native_source_peer_current
-    op=request.get("op")
-    if op in ("native_source_arm","native_source_read"):
-        unit='drlink-allocator.service'
-    elif op=="oauth_metadata" and "native_source_probe" in request:
-        unit='drlink-mcp-bridge.service'
-    else:
-        return None
-    return observer if installed_native_source_peer_current(pid,unit) else None
-
-
 UEI_SECURITY_FLOOR = 2
 
 
@@ -391,7 +343,7 @@ def _native_server_runtime(root,unit,parent_pid):
         raise
 
 
-def serve_control_socket(path: str, root: str | None = None, *, observe_native_source=False,
+def serve_control_socket(path: str, root: str | None = None, *,
                          native_owner_unit=None, native_owner_pid=None) -> None:
     # The Rust listener starts only after this authority creates its private
     # socket. Reject invalid retention before DB recovery or socket creation.
@@ -408,21 +360,6 @@ def serve_control_socket(path: str, root: str | None = None, *, observe_native_s
     if existing is not None:
         raise SystemExit("control socket path already exists; refusing to replace it")
 
-    observer=None
-    if observe_native_source:
-        from drlink_mcp_tls import NativeManagementSourceObserver,_root,_installed_mcp_control_parent
-        base=_root(root).resolve(strict=True)
-        parent=socket_path.parent
-        if base==Path("/"):
-            _installed_mcp_control_parent(socket_path)
-            observer=NativeManagementSourceObserver(base,installed_service='drlink-mcp-bridge.service')
-        else:
-            if root is None or parent.resolve(strict=True)!=parent or base not in parent.parents:
-                raise SystemExit("native source observer requires explicit isolated control socket")
-            info=parent.stat()
-            if info.st_uid!=os.geteuid() or stat.S_IMODE(info.st_mode)!=0o700:
-                raise SystemExit("native source observer requires owner-only socket directory")
-            observer=NativeManagementSourceObserver(base)
     runtime=watchdog=None
     if native_owner_unit is not None or native_owner_pid is not None:
         if not native_owner_unit or native_owner_pid is None:
@@ -441,11 +378,20 @@ def serve_control_socket(path: str, root: str | None = None, *, observe_native_s
         if runtime is not None:runtime.close()
         raise
 
+    # The network-facing owner gives up root after this authority has started.
+    allowed_uids, network_gid = {os.geteuid()}, None
+    if os.geteuid() == 0 and os.environ.get("DRLINK_MCP_RUN_AS"):
+        import pwd
+
+        account = pwd.getpwnam(os.environ["DRLINK_MCP_RUN_AS"])
+        allowed_uids.add(account.pw_uid)
+        network_gid = account.pw_gid
+
     class Handler(socketserver.StreamRequestHandler):
         def handle(self):
             try:
                 peer_pid,peer_uid = _peer_identity(self.request)
-                if peer_uid != os.geteuid():
+                if peer_uid not in allowed_uids:
                     return
                 self.request.settimeout(FRAME_TIMEOUT)
                 raw = self.rfile.readline(MAX_FRAME + 1)
@@ -464,13 +410,12 @@ def serve_control_socket(path: str, root: str | None = None, *, observe_native_s
                     else:
                         response={"ok":True,"proof":watchdog.proof(peer_pid)}
                 else:
-                    selected_observer=_source_observer_for_peer(observer,peer_pid,request)
                     scope = getattr(bridge.plane, "request_scope", None)
                     if scope is None:
-                        response = _dispatch(bridge, request, native_source_observer=selected_observer)
+                        response = _dispatch(bridge, request)
                     else:
                         with scope():
-                            response = _dispatch(bridge, request, native_source_observer=selected_observer)
+                            response = _dispatch(bridge, request)
                 encoded = json.dumps(response, separators=(",", ":")).encode("utf-8") + b"\n"
                 if len(encoded) <= MAX_FRAME:
                     self.request.settimeout(FRAME_TIMEOUT)
@@ -481,7 +426,12 @@ def serve_control_socket(path: str, root: str | None = None, *, observe_native_s
     socket_path.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
     server = BoundedControlServer(str(socket_path), Handler)
     bound = socket_path.lstat()
-    os.chmod(socket_path, 0o600, follow_symlinks=False)
+    if network_gid is None:
+        os.chmod(socket_path, 0o600, follow_symlinks=False)
+    else:
+        for path, mode in ((socket_path.parent, 0o710), (socket_path, 0o660)):
+            os.chown(path, 0, network_gid, follow_symlinks=False)
+            os.chmod(path, mode, follow_symlinks=False)
     previous_handlers = {}
 
     def request_shutdown(_signum, _frame):
@@ -528,7 +478,6 @@ def main(argv=None) -> int:
     mode.add_argument("--check-config", action="store_true",
                       help="validate the service environment and exit without serving")
     parser.add_argument("--root")
-    parser.add_argument("--observe-native-source",action="store_true")
     parser.add_argument("--native-owner-unit")
     parser.add_argument("--native-owner-pid",type=int)
     args = parser.parse_args(argv)
@@ -539,7 +488,7 @@ def main(argv=None) -> int:
     if args.check_config:
         return 0
     try:
-        serve_control_socket(args.socket, args.root,observe_native_source=args.observe_native_source,
+        serve_control_socket(args.socket, args.root,
             native_owner_unit=args.native_owner_unit,native_owner_pid=args.native_owner_pid)
     except ControlPlaneError as exc:
         raise SystemExit("configuration error: %s" % exc) from None

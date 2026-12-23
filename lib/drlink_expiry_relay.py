@@ -1,11 +1,12 @@
 """Root-side relay for the first observation of a lapsed Rule.
 
-Internet enforcement (``drlink-egress`` / ``drlink-tcp-egress``) runs as an unprivileged account on a read-only
-Control DB, so it cannot write the ``rule-expiry-observed`` audit event itself. Instead of widening that
-account's DB access, it asks the root ``drlink-access`` service over a private Unix socket (same JSON-line and
-SO_PEERCRED pattern as the MCP full-control socket). The service never trusts the request: it re-reads the Rule
-from the Control DB and records the event only if that exact Rule is enabled and its stored expiry has passed.
-The audit write itself is the existing ``ControlPlane.record_rule_expiry_observed``.
+The enforcement services (``drlink-access``, ``drlink-egress``, ``drlink-tcp-egress``) run as unprivileged accounts
+on a read-only Control DB, so they cannot write the ``rule-expiry-observed`` audit event themselves. They ask the
+management service over a private Unix socket (same JSON-line and SO_PEERCRED pattern as the MCP full-control
+socket). It never trusts the request: it re-reads the Rule from the Control DB and records the event only if that
+exact Rule is enabled and its stored expiry has passed. The audit write itself is the existing
+``ControlPlane.record_rule_expiry_observed``. While management is stopped only the audit event is missing; the
+decision was made without it.
 """
 from __future__ import annotations
 
@@ -22,7 +23,8 @@ from typing import Iterable, Optional
 
 LOG = logging.getLogger("drlink.expiry_relay")
 SOCKET_NAME = "rule-expiry-relay.sock"
-EGRESS_ACCOUNT = "drlink-egress"
+ACCOUNTS = ("drlink-access", "drlink-egress")
+GROUP = "drlink-state"
 _MAX_REQUEST_BYTES = 4096
 
 
@@ -67,7 +69,7 @@ class _Handler(socketserver.StreamRequestHandler):
             finally:
                 writer.close()
             self._reply({"recorded": bool(recorded)})
-        except Exception as exc:  # the relay must never take the access service down
+        except Exception as exc:  # the relay must never take the management service down
             LOG.warning("rule-expiry relay request failed: %s", exc)
             self._reply({"error": "request failed"})
 
@@ -83,10 +85,10 @@ def serve(
     allowed_uids: Optional[Iterable[int]] = None,
     group: Optional[str] = None,
 ) -> _Server:
-    """Serve the relay on ``socket_path(root)`` from a background thread (the access service calls this).
+    """Serve the relay on ``socket_path(root)`` from a background thread (the management service calls this).
 
-    The socket is 0660 owned by root and ``group`` (the egress account's group) so only root and drlink-egress
-    can connect; ``allowed_uids`` re-checks the peer with SO_PEERCRED.
+    The socket is 0660 owned by root and ``group`` so only root and the enforcement accounts can connect;
+    ``allowed_uids`` re-checks the peer with SO_PEERCRED.
     """
     path = socket_path(root)
     if os.path.lexists(path):
@@ -103,6 +105,25 @@ def serve(
     server.allowed_uids = frozenset(allowed_uids) if allowed_uids is not None else frozenset({os.geteuid()})
     threading.Thread(target=server.serve_forever, name="drlink-expiry-relay", daemon=True).start()
     return server
+
+
+def start(root: Optional[str] = None) -> Optional[_Server]:
+    """Serve the enforcement accounts of this host. Never keeps the caller from starting."""
+    import pwd
+
+    uids = set()
+    for name in ACCOUNTS:
+        try:
+            uids.add(pwd.getpwnam(name).pw_uid)
+        except KeyError:
+            continue
+    if not uids or not os.path.isdir(os.path.dirname(socket_path(root))):
+        return None
+    try:
+        return serve(root, allowed_uids={0, *uids}, group=GROUP)
+    except (OSError, KeyError) as exc:
+        LOG.warning("rule-expiry relay not started: %s", exc)
+        return None
 
 
 def observe(path: str, plane: str, rule_name: str, expires_at: str, *, timeout: float = 1.0) -> bool:

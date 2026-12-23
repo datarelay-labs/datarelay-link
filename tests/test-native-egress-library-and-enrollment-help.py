@@ -45,9 +45,8 @@ class StaticPublicContract(unittest.TestCase):
         start = text.index(name)
         body = text[start : text.index("\n}\n", start) + 2]
         self.assertIn('lib_dir="$(frp_server_fs /usr/local/lib/drlink)"', body)
-        self.assertIn('setfacl -m u:drlink-egress:--x "$lib_dir"', body)
-        self.assertIn('chgrp drlink-egress "$lib_dir"', body)
-        self.assertIn('chmod 0710 "$lib_dir"', body)
+        self.assertIn('for d in "$lib_dir" "$lib_dir/data" "$lib_dir/native"', body)
+        self.assertIn('chmod 0711 "$d"', body)
         self.assertNotIn('chmod 0755 "$lib_dir"', body)
 
 

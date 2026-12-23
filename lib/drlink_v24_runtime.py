@@ -172,22 +172,15 @@ def agent_execution_floor_required(state_path):
     return "execution_identity" in state
 
 
-def assert_agent_execution_candidate_compatible(state_path,candidate,*,bundle=False,
-                                                port_db=None,installed_module=None):
+def assert_agent_execution_candidate_compatible(state_path,candidate,*,bundle=False):
     from drlink_control_db import assert_execution_candidate_contract
-    if port_db is not None:
-        from frp_frontend import assert_port_transition_candidate_compatible
-        assert_port_transition_candidate_compatible(port_db,installed_module,candidate,bundle=bundle)
     if agent_execution_floor_required(state_path):
         assert_execution_candidate_contract(candidate,"agent",bundle=bundle)
 
 
-def assert_agent_execution_payload_compatible(state_path,payload,*,port_db=None,installed_module=None):
+def assert_agent_execution_payload_compatible(state_path,payload):
     """Keep approved/withdrawn Agent state out of incompatible software."""
     from drlink_control_db import payload_floor_constant
-    if port_db is not None:
-        from frp_frontend import assert_port_transition_payload_compatible
-        assert_port_transition_payload_compatible(port_db,installed_module,payload)
     if not agent_execution_floor_required(state_path):return
     lib=Path(payload)/"usr/local/lib/drlink"
     if min(payload_floor_constant(lib/name) for name in ("drlink_v24_runtime.py","drlink_ai_agent.py"))<UEI_SECURITY_FLOOR:
@@ -428,94 +421,6 @@ def render_frpc_toml_text(
     return "\n".join(lines) + "\n"
 
 
-def render_port_rollback_candidate(canonical,state,stage):
-    """Detached single-proxy draft; no config write or start authority.
-
-    Reuse the exact installed common transport. Never copy other proxies or
-    admin listeners, interpolate shell text, or add unreviewed metadata.
-    """
-    from frp_frontend import _validate_port_rollback_generation
-    from drlink_frpc_supervisor import split_config
-    _validate_port_rollback_generation(stage)
-    intent=stage["intent"]
-    candidate=stage["candidate"]["registry_service"]
-    name=intent["candidate_proxy_name"]
-    # Flat canonical TOML only; ordinary supervisor has the same boundary.
-    children=split_config(canonical)
-    common=canonical.split("[[proxies]]",1)[0].strip()
-    if (name in children or intent["candidate_proxy_id"] in state.get("services",{})
-            or re.search(r"^\s*(?:metadatas|user|includes)\b",common,re.M)
-            or state.get("host_id")!=name.rsplit("-"+intent["candidate_proxy_id"],1)[0]):
-        raise ValueError("Port rollback candidate collides with canonical Agent runtime")
-    # Do not permit numeric collision with any surviving native proxy.
-    for child_name,text in children.items():
-        if not child_name:
-            continue
-        ports=re.findall(r"^remotePort\s*=\s*(\d+)\s*$",text,re.M)
-        if len(ports)!=1 or int(ports[0])==intent["candidate_port"]:
-            raise ValueError("Port rollback candidate conflicts with Agent runtime Port")
-    if any(isinstance(item,dict) and item.get("remote_port")==intent["candidate_port"]
-            for item in state.get("services",{}).values()):
-        raise ValueError("Port rollback candidate conflicts with Agent state Port")
-    # Only a digest/challenge marker goes in this inert draft. The enrolled
-    # signature is returned separately over the signed management lifecycle.
-    draft=common+"\n\n"+'metadatas.drlinkRollbackStage = '+json.dumps(stage["digest"])+"\n"
-    draft+='[[proxies]]\nname = '+json.dumps(name)+"\n"
-    draft+='type = "tcp"\nlocalIP = '+json.dumps(candidate["local_ip"])+"\n"
-    draft+="localPort = %d\nremotePort = %d\n"%(candidate["local_port"],candidate["remote_port"])
-    if set(split_config(draft))!={name}:
-        raise ValueError("Port rollback draft identity changed")
-    return draft
-
-
-def render_port_rollback_registration_candidate(canonical,state,record,proof,*,public_key):
-    """Build an exact signed candidate wire config, never write or start it."""
-    import hashlib
-    from frp_frontend import _validate_port_rollback_registration_proof
-    from drlink_frpc_supervisor import split_config
-    _validate_port_rollback_registration_proof(proof,record,public_key=public_key)
-    draft=render_port_rollback_candidate(canonical,state,record["stage"])
-    if hashlib.sha256(draft.encode("utf-8")).hexdigest()!=record["ack"]["configuration_digest"]:
-        raise ValueError("Port rollback registration draft changed")
-    # A bearer proof in native login metadata must never travel over an
-    # unverified control transport. Do not silently repair/fallback to Direct.
-    common,section=draft.split("[[proxies]]",1)
-    if (len(re.findall(r"^transport\.tls\.enable\s*=\s*true\s*$",common,re.M))!=1
-            or len(re.findall(r'^transport\.tls\.trustedCaFile\s*=\s*"[^"\n]+"\s*$',common,re.M))!=1):
-        raise ValueError("Port rollback registration requires verified native TLS")
-    wire=common+'metadatas.drlinkRollbackExecution = '+json.dumps(json.dumps(proof,
-        sort_keys=True,separators=(",",":")))+"\n[[proxies]]"+section
-    if set(split_config(wire))!={proof["proxy_name"]}:
-        raise ValueError("Port rollback registration wire identity changed")
-    return wire
-
-
-def render_port_rollback_restart_registration_candidate(canonical,state,stage,request,ack,grant,proof,*,public_key,fresh=True):
-    """Detached fresh restart wire; old registration proof is not reused."""
-    import hashlib
-    from frp_frontend import validate_rollback_restart_registration_proof
-    from drlink_frpc_supervisor import split_config
-    validate_rollback_restart_registration_proof(proof,request,ack,grant,public_key=public_key,fresh=fresh)
-    intent=stage["intent"]
-    if (stage["digest"]!=request["stage_digest"] or intent["digest"]!=request["intent_digest"]
-            or (proof["proxy_name"],proof["remote_port"])!=(intent["candidate_proxy_name"],intent["candidate_port"])):
-        raise ValueError("restart wire candidate changed")
-    draft=render_port_rollback_candidate(canonical,state,stage)
-    if hashlib.sha256(draft.encode()).hexdigest()!=ack["configuration_digest"]:
-        raise ValueError("restart wire configuration changed")
-    common,section=draft.split("[[proxies]]",1)
-    if (len(re.findall(r"^transport\.tls\.enable\s*=\s*true\s*$",common,re.M))!=1
-            or len(re.findall(r'^transport\.tls\.trustedCaFile\s*=\s*"[^"\n]+"\s*$',common,re.M))!=1):
-        raise ValueError("restart registration requires verified native TLS")
-    # Reuse the authenticated native marker with a distinct proof domain.
-    # Only the new bounded restart gate accepts this shape; no data admission.
-    wire=common+'metadatas.drlinkRollbackExecution = '+json.dumps(json.dumps(proof,
-        sort_keys=True,separators=(",",":")))+"\n[[proxies]]"+section
-    if set(split_config(wire))!={proof["proxy_name"]}:
-        raise ValueError("restart registration wire identity changed")
-    return wire
-
-
 def _load_customer_proxy(root):
     """Return (saved Agent customer proxy or None, error text).
 
@@ -555,10 +460,6 @@ def build_desired_runtime_services(
     only_name: Optional[str] = None,
 ) -> dict:
     """Merge legacy client-state services with v2.4 Remote Services."""
-    from frp_frontend import agent_port_web_executions
-    retired=agent_port_web_executions(plane_db.conn)
-    retired_ports={r["intent"]["port"] for r in retired.values() if "release" not in r}
-    retired_proxy_ids=set(retired)|{remote_service_proxy_id(name).casefold() for name in retired}
     pending_web_names={row["name"].casefold() for row in plane_db.conn.execute(
         "SELECT name FROM agent_object_catalog WHERE kind='pending-web-publication'")}
     pending_web_proxy_ids=pending_web_names|{remote_service_proxy_id(name).casefold() for name in pending_web_names}
@@ -582,12 +483,9 @@ def build_desired_runtime_services(
         # canonical Agent Remote Service catalog, the DB row owns runtime
         # generation. Emitting both forms would bind the same public port twice.
         if (sid_s.strip().lower() in canonical_names
-                or sid_s.strip().lower() in retired_proxy_ids
                 or sid_s.strip().casefold() in pending_web_proxy_ids
                 or str(rec.get("id") or sid_s).strip().casefold() in pending_web_proxy_ids):
             continue
-        if rec.get("remote_port") in retired_ports:
-            raise ControlPlaneError("Retained Port retirement conflicts with legacy projection")
         # Drop prior v2.4 projections; rebuild from desired DB.
         if sid_s.startswith(V24_SERVICE_PREFIX) or rec.get("v24_remote_service"):
             continue
@@ -598,12 +496,8 @@ def build_desired_runtime_services(
     identity = None
     for row in rows:
         name = str(row["name"])
-        if name.casefold() in retired:
-            continue
         if name.casefold() in pending_web_names:
             raise ControlPlaneError("Conflicting Port and FQDN Remote Service identities; synchronize before runtime apply")
-        if row["endpoint_port"] in retired_ports:
-            raise ControlPlaneError("Retained Port retirement conflicts with another service")
         if only_name is not None and name.lower() != only_name.lower():
             continue
         proxy_id = remote_service_proxy_id(name)
@@ -1204,15 +1098,12 @@ def verify_runtime_proxies(
 
 def _agent_runtime_intent_snapshot(plane_db) -> tuple:
     """Fields that authorize the exact Agent proxy set and public endpoints."""
-    from frp_frontend import _PORT_WEB_AGENT_EXECUTION_PREFIX
-    return (tuple(tuple(row) for row in plane_db.conn.execute(
-        "SELECT key,value FROM system_meta WHERE key GLOB ? ORDER BY key",
-        (_PORT_WEB_AGENT_EXECUTION_PREFIX+"*",))),tuple(tuple(row) for row in plane_db.conn.execute(
+    return tuple(tuple(row) for row in plane_db.conn.execute(
         "SELECT name, destination, destination_client_id, service_object, "
         "enabled, endpoint_port, pending_allocation, delete_pending, "
         "pool_class, enrollment_seed, updated_at, rowid "
         "FROM agent_remote_services ORDER BY name"
-    )))
+    ))
 
 
 def _prior_exact_proxy_present(toml_text: str, host_id: str, proxy_id: str,
@@ -1354,9 +1245,6 @@ def _apply_agent_runtime_serialized(
             "enrollment_seed=1 AND enabled=1 AND delete_pending=0 AND "
             "pending_allocation=0 AND endpoint_port IS NOT NULL ORDER BY name"
         ):
-            from frp_frontend import agent_port_web_executions
-            if row["name"].casefold() in agent_port_web_executions(plane_db.conn):
-                continue
             proxy_id = remote_service_proxy_id(row["name"])
             old = previous.get(proxy_id)
             if not isinstance(old, dict) or not old.get("v24_remote_service"):
@@ -1680,89 +1568,6 @@ def _apply_agent_runtime_serialized(
     }
 
 
-def execute_agent_port_web_retirement(plane,intent,grant,*,root=None):
-    """Retire one native supervised proxy; never restart the shared Agent.
-
-    A durable DB guard is committed first. A crash between state and TOML
-    writes leaves the supervisor suppression in force. No old config rollback.
-    """
-    import time
-    import drlink_frpc_supervisor as supervisor
-    from frp_frontend import (agent_port_web_executions,arm_agent_port_web_execution,
-        _validate_port_web_execution,_validate_port_web_agent_absence)
-    from frp_control_locks import ExclusiveFileLock
-    _validate_port_web_execution(grant,intent)
-    if not runtime_should_apply():
-        raise ControlPlaneError("Native Port retirement runtime unavailable")
-    path=_frpc_toml_path(root)
-    state_path=_client_state_path(root)
-    with ExclusiveFileLock(state_path.with_name("client-synchronize.lock"),timeout=0), \
-         ExclusiveFileLock(state_path.with_name("client-runtime-apply.lock"),timeout=0):
-        invocation=_supervised_invocation(root)
-        if not invocation:
-            raise ControlPlaneError("Native per-proxy Agent supervisor required")
-        original=path.read_text(encoding="utf-8")
-        state=load_client_state(root,strict=True)
-        prior=supervisor.live_status(path,invocation)
-        armed=agent_port_web_executions(plane.conn).get(intent["name"].casefold())
-        if armed is None and prior is None:
-            raise ControlPlaneError("Current Agent generation unavailable")
-        if armed is not None and armed["intent"]!=intent:
-            raise ControlPlaneError("Retained Port retirement identity changed")
-        proxy_id=remote_service_proxy_id(intent["name"])
-        old=state.get("services",{}).get(proxy_id)
-        if old is not None and (old.get("local_ip"),old.get("local_port"),old.get("remote_port"))!=(
-                intent["target_host"],intent["target_port"],intent["port"]):
-            raise ControlPlaneError("Installed legacy proxy endpoint changed")
-        if armed is None and old is None:
-            raise ControlPlaneError("Installed legacy proxy unavailable")
-        expected=supervisor.suppress_retired_proxy_config(original,{intent["name"].casefold():{"intent":intent}})
-        if armed is None and expected==original:
-            raise ControlPlaneError("Exact legacy runtime proxy unavailable")
-        arm_agent_port_web_execution(plane,intent,grant,root=root)
-        # Never put an old proxy back, even after the grant expires.
-        desired=dict(state.get("services") or {})
-        for key,rec in list(desired.items()):
-            if key.casefold() in (intent["name"].casefold(),proxy_id.casefold()):
-                if (rec.get("local_ip"),rec.get("local_port"),rec.get("remote_port"))!=(
-                        intent["target_host"],intent["target_port"],intent["port"]):
-                    raise ControlPlaneError("Legacy alias endpoint changed")
-                desired.pop(key)
-            elif rec.get("remote_port")==intent["port"]:
-                raise ControlPlaneError("Retained Port is present under another proxy")
-        if path.read_text(encoding="utf-8")!=original or _supervised_invocation(root)!=invocation:
-            raise ControlPlaneError("Agent generation changed during retirement")
-        if expected!=original:
-            _atomic_write_text(path,expected,durable=True)
-        next_state={**state,"services":desired,"management_only":not any(
-            rec.get("enabled",True) is not False for rec in desired.values())}
-        if state!=next_state:
-            _atomic_write_json(state_path,next_state,durable=True)
-        _transition_runtime_service(plane,intent["name"],"DEGRADED","Legacy Port retirement retained.",utc_now_iso())
-        plane.commit_if_autonomous()
-        # Native supervisor stops the owned child and preserves all siblings.
-        # Verify same invocation, exact current config and sibling process IDs.
-        deadline=time.monotonic()+8
-        while time.monotonic()<deadline:
-            observed=supervisor.live_status(path,invocation)
-            if observed is not None:
-                if (_supervised_invocation(root)!=invocation or path.read_text(encoding="utf-8")!=expected
-                        or intent["proxy_name"] in observed["children"]):
-                    raise ControlPlaneError("Agent retirement generation changed")
-                if prior is not None:
-                    for name,child in prior["children"].items():
-                        if name and name in supervisor.split_config(expected):
-                            current=observed["children"].get(name)
-                            if current is None or (current["pid"],current["start"])!=(child["pid"],child["start"]):
-                                raise ControlPlaneError("Unrelated Agent proxy generation changed")
-                receipt={"version":1,"state":"AGENT_PROXY_ABSENT","publication_id":intent["publication_id"],
-                    "intent_digest":intent["digest"],"invocation":invocation,
-                    "config_sha256":supervisor.digest(expected),"observed_at":int(time.time())}
-                return _validate_port_web_agent_absence(receipt,intent)
-            time.sleep(.2)
-        raise ControlPlaneError("Agent proxy absence not yet verified; suppression retained")
-
-
 def _configured_v24_runtime_ports(root: Optional[str] = None) -> dict:
     """Map the exact Remote Services *included* in the installed frpc generation.
 
@@ -1810,8 +1615,6 @@ def _isolated_skip_fixture(root: Optional[str]) -> bool:
 
 
 def mark_runtime_status(plane_db, *, ok: bool, reason: str = "", generation: int = 0) -> None:
-    from frp_frontend import agent_port_web_executions
-    retired=agent_port_web_executions(plane_db.conn)
     now = utc_now_iso()
     with plane_db.batch():
         if ok:
@@ -1832,9 +1635,6 @@ def mark_runtime_status(plane_db, *, ok: bool, reason: str = "", generation: int
                         installed[str(row["name"]).lower()] = int(row["endpoint_port"])
             for row in rows:
                 name = str(row["name"] or "")
-                if name.casefold() in retired:
-                    _transition_runtime_service(plane_db,name,"DEGRADED","Legacy Port retirement retained.",now)
-                    continue
                 local_port = row["endpoint_port"]
                 bound_port = installed.get(name.lower())
                 in_generation = (
@@ -1956,9 +1756,6 @@ def verified_remote_service_status(
     row = plane_db.conn.execute(
         "SELECT * FROM agent_remote_services WHERE name = ? COLLATE NOCASE", (name,)
     ).fetchone()
-    from frp_frontend import agent_port_web_executions
-    if name.casefold() in agent_port_web_executions(plane_db.conn):
-        return "DEGRADED","Legacy Port retirement retained."
     missing = "Runtime proxy is not present in the verified generation."
     if row is None or not row['enabled'] or row['delete_pending']:
         return 'DEGRADED', missing

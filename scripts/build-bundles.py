@@ -38,6 +38,12 @@ files=[
  'lib/frp_frontend.py',
  'lib/frp_install_txn.py',
  'lib/frp_software_rollback.py',
+ 'lib/frp_service_accounts.py',
+ 'lib/drlink_web_publication.py',
+ 'lib/drlink_web_authority.py',
+ 'lib/drlink_web_manager.py',
+ 'lib/drlink_web_agent.py',
+ 'lib/drlink_web_files.py',
  'lib/frp-server-upgrade.sh',
  'lib/frp_client_registry.py',
  'lib/frp_enrollment_lifecycle.py',
@@ -84,10 +90,12 @@ files=[
  'lib/native/aarch64-unknown-linux-gnu/libdrlink_mcp_runtime.so',
  'lib/native/aarch64-unknown-linux-gnu/runtime-build.json',
  'lib/native/aarch64-unknown-linux-gnu/drlink-egress-worker',
+ 'lib/native/aarch64-unknown-linux-gnu/drlink-relay',
  'lib/native/x86_64-unknown-linux-gnu/libdrlink_egress.so',
  'lib/native/x86_64-unknown-linux-gnu/libdrlink_mcp_runtime.so',
  'lib/native/x86_64-unknown-linux-gnu/runtime-build.json',
  'lib/native/x86_64-unknown-linux-gnu/drlink-egress-worker',
+ 'lib/native/x86_64-unknown-linux-gnu/drlink-relay',
  'lib/drlink_mcp_bridge.py',
  'lib/drlink_mcp_control.py',
  'lib/drlink_mcp_server_executor.py',
@@ -124,7 +132,14 @@ files=[
  'server/migrate_token.py',
  'server/drlink-server.service',
  'server/drlink-allocator.service',
- 'server/drlink-native-relay-prepare.service',
+ 'server/drlink-relay.socket',
+ 'server/drlink-relay.service',
+ 'server/drlink-relay-launch',
+ 'server/drlink-web-authority.socket',
+ 'server/drlink-web-authority.service',
+ 'server/drlink-web-manager.socket',
+ 'server/drlink-web-manager.service',
+ 'server/drlink-web-lane@.service',
  'server/drlink-access.service',
  'server/drlink-egress.service',
  'server/drlink-tcp-egress.service',
@@ -224,7 +239,7 @@ def write_server_bundle(rels):
     if CLIENT_TEMPLATE is not None:
         out.extend(CLIENT_REASSEMBLE_LINES)
     for rel in rels:
-        if rel.endswith('.sh') or rel.startswith('tools/') or rel.endswith('.py') or rel.endswith('/drlink-egress-worker'):
+        if rel.endswith('.sh') or rel.startswith('tools/') or rel.endswith('.py') or rel.endswith(('/drlink-egress-worker', '/drlink-relay', '/drlink-relay-launch')):
             out.append(f'chmod +x "$TMP/{rel}"')
     out.append('_drlink_stop_progress')
     out.append('echo "Installer files received and restored."')
@@ -305,6 +320,7 @@ client_files=[
  'client/drlink-frpc-launch',
  'client/drlink-client.service',
  'client/drlink-ai-agent.service',
+ 'client/drlink-web-client.service',
  'client/drlink-lifecycle.service',
 ]
 client_lines=[
@@ -463,7 +479,7 @@ template = (root / 'scripts/bootstrap-server-online.sh').read_text()
 online = template.replace('@BUNDLE_SHA256@', file_sha(dist / 'bootstrap-server.sh'))
 mcp_rels = [f'lib/native/{target}/{name}'
             for target in ('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu')
-            for name in ('drlink-mcp-server', 'mcp-server-build.json', 'drlink-egress-worker')]
+            for name in ('drlink-mcp-server', 'mcp-server-build.json', 'drlink-egress-worker', 'drlink-relay')]
 download_rels = [rel for rel in server_rels
                  if '/binaries/' in rel or rel in mcp_rels]
 segments = []

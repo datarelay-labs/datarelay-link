@@ -208,12 +208,12 @@ class WebRelayDataPlane(unittest.TestCase):
         code = ("import os,sys\nfds=%r\ntmp=[os.dup(f) for f in fds]\n"
                 "tmp=[__import__('fcntl').fcntl(f,0,20) for f in tmp]\n"
                 "[os.dup2(f,3+i,inheritable=True) for i,f in enumerate(tmp)]\n"
-                "os.environ.update(LISTEN_PID=str(os.getpid()),LISTEN_FDS='4',LISTEN_FDNAMES='tls:http:control:gate')\n"
+                "os.environ.update(LISTEN_PID=str(os.getpid()),LISTEN_FDS='4')\n"
                 "os.execv(sys.argv[1],sys.argv[1:])" % fds)
         uid = str(os.getuid())
         cls.relay = cls.spawn(sys.executable, "-c", code, BIN["relay"], "--inner-tls", cls.dir / "inner.sock",
-                              "--publisher-uids", uid, "--frontend-uids", uid, "--max-connections", 2000,
-                              "--max-per-agent", 1000, "--access-log", cls.dir / "connections.jsonl", pass_fds=fds)
+                              "--publisher-uids", uid, "--frontend-uids", uid,
+                              "--access-log", cls.dir / "connections.jsonl", pass_fds=fds)
         cls.start_authority(epoch)
 
     @classmethod

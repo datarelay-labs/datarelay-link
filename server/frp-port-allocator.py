@@ -15,7 +15,6 @@ import os
 import re
 import secrets
 import select
-import signal
 import socket
 import ssl
 import stat
@@ -1928,7 +1927,7 @@ INFRA = _load_infrastructure_ports()
 def infrastructure_protected_ports(cfg):
     """Canonical infrastructure ports that must never be allocated as services."""
     if INFRA is not None:
-        return set(INFRA.infrastructure_ports(cfg)) | INFRA.web_relay_port_pool(cfg)
+        return set(INFRA.infrastructure_ports(cfg))
     protected = set()
     for port in (
         cfg_allocator_listen_port(cfg) if cfg else None,
@@ -2364,184 +2363,14 @@ class Allocator:
         state['schema_version'] = REGISTRY_SCHEMA_VERSION
         require_registry_v2(state)
         validate_registry_invariants(state, self.cfg)
-        try:
-            from frp_frontend import assert_port_finalization_registry_preserved
-            if RP is None:
-                raise ValueError("SQLite authority unavailable")
-            root=RP.root_from_cfg(self.cfg)
-            from frp_frontend import (read_port_finalization_holds,read_port_rollback_holds,
-                                      assert_port_rollback_registry_preserved)
-            holds=read_port_finalization_holds(root)
-            rollback=read_port_rollback_holds(root)
-            previous=self.load_registry() if (any(h["state"]=="REGISTRY_RETIRING" for h in holds.values())
-                or bool(rollback)) else None
-            assert_port_finalization_registry_preserved(root,state,previous=previous)
-            assert_port_rollback_registry_preserved(root,state,previous=previous)
-        except Exception as exc:
-            raise RegistrySchemaError("Port finalization quarantine registry authority unavailable: %s" % exc) from exc
         Path(self.registry_file).parent.mkdir(parents=True, exist_ok=True)
         atomic_write_json(self.registry_file, state)
-
-    def commit_port_finalization_registry(self,owner,hold,original,successor):
-        """Dedicated, exact CAS; no optional bypass on ordinary save_registry."""
-        from frp_frontend import (NativePortRegistryRetirement,_port_finalization_holds,
-            _port_release_registry_successor,_port_release_registry_projection,_port_rollback_holds)
-        from frp_control_locks import fsync_dir
-        if (type(owner) is not NativePortRegistryRetirement or owner.allocator is not self
-                or getattr(self,"_remote_service_owner",None)!=threading.get_ident()
-                or owner.plane.conn.in_transaction
-                or _port_rollback_holds(owner.plane)
-                or _port_finalization_holds(owner.plane).get(hold["publication_id"])!=hold
-                or owner.proof(hold)!=hold["registry_retirement"]["predecessor_digest"]
-                or self.load_registry()!=original
-                or _port_release_registry_successor(hold,original)!=successor):
-            raise RegistrySchemaError("Port registry retirement exact owner or CAS unavailable")
-        live=Path(self.registry_file)
-        if live.is_symlink() or not live.is_file():
-            raise RegistrySchemaError("Port registry retirement live projection unavailable")
-        require_registry_v2(successor)
-        validate_registry_invariants(successor,self.cfg)
-        # The legacy mirror can be used by load_registry after loss of the
-        # live file. Retire its exact matching endpoint first; leave all
-        # unrelated records as-is. Ambiguous mirror ownership fails closed.
-        legacy=live.resolve().parent.parent/"registry.json"
-        mirrors=[]
-        if legacy!=live.resolve() and os.path.lexists(legacy):
-            if legacy.is_symlink() or not legacy.is_file():
-                raise RegistrySchemaError("Port registry retirement legacy projection unavailable")
-            prior=load_json(legacy)
-            require_registry_v2(prior)
-            projected=_port_release_registry_successor(hold,prior)
-            validate_registry_invariants(projected,self.cfg)
-            mirrors.append((legacy,prior,projected))
-        for path,before,after in [*mirrors,(live,original,successor)]:
-            if load_json(path)!=before:
-                raise RegistrySchemaError("Port registry retirement projection changed")
-            if before!=after:
-                atomic_write_json(path,after)
-            if load_json(path)!=after or not fsync_dir(path.parent):
-                raise RegistrySchemaError("Port registry retirement durability unconfirmed")
-        if (self.load_registry()!=successor or _port_release_registry_projection(hold,successor)["state"]!="ABSENT"
-                or owner.proof(hold)!=hold["registry_retirement"]["predecessor_digest"]):
-            raise RegistrySchemaError("Port registry retirement readback changed")
-
-    def commit_port_rollback_registry(self,owner,hold,original,successor):
-        """Exact reserve-only CAS; never create the candidate proxy/service."""
-        from frp_frontend import (NativePortRollbackReservation,_port_rollback_holds,
-            _port_rollback_registry_successor,assert_port_finalization_registry_preserved)
-        from frp_control_locks import fsync_dir
-        sid=hold["request"]["intent"]["publication_id"]
-        if (type(owner) is not NativePortRollbackReservation or owner.allocator is not self
-                or getattr(self,"_remote_service_owner",None)!=threading.get_ident()
-                or owner.plane.conn.in_transaction
-                or _port_rollback_holds(owner.plane).get(sid)!=hold
-                or self.load_registry()!=original
-                or _port_rollback_registry_successor(hold,original)!=successor):
-            raise RegistrySchemaError("Port rollback reservation exact owner or CAS unavailable")
-        owner.assert_current(hold)
-        live=Path(self.registry_file)
-        if live.is_symlink() or not live.is_file():
-            raise RegistrySchemaError("Port rollback live registry unavailable")
-        require_registry_v2(successor)
-        validate_registry_invariants(successor,self.cfg)
-        assert_port_finalization_registry_preserved(owner.plane.root,successor,previous=original)
-        legacy=live.resolve().parent.parent/"registry.json"
-        projections=[]
-        if legacy!=live.resolve() and os.path.lexists(legacy):
-            if legacy.is_symlink() or not legacy.is_file():
-                raise RegistrySchemaError("Port rollback legacy registry unavailable")
-            prior=load_json(legacy)
-            require_registry_v2(prior)
-            projected=_port_rollback_registry_successor(hold,prior)
-            validate_registry_invariants(projected,self.cfg)
-            assert_port_finalization_registry_preserved(owner.plane.root,projected,previous=prior)
-            projections.append((legacy,prior,projected))
-        for path,before,after in [*projections,(live,original,successor)]:
-            owner.assert_current(hold)
-            if load_json(path)!=before:
-                raise RegistrySchemaError("Port rollback registry projection changed")
-            if before!=after:
-                atomic_write_json(path,after)
-            if load_json(path)!=after or not fsync_dir(path.parent):
-                raise RegistrySchemaError("Port rollback registry durability unconfirmed")
-        owner.assert_current(hold)
-        if self.load_registry()!=successor:
-            raise RegistrySchemaError("Port rollback registry readback changed")
-
-    def commit_port_rollback_effect_registry(self,owner,hold,effect,original,successor,proof,*,reverse=False):
-        """Only exact selected owner may cross the two durable registry sides."""
-        from frp_frontend import (NativePortRollbackReservation,_port_rollback_holds,_rollback_effect,
-            _rollback_effect_registry_views,assert_port_finalization_registry_preserved)
-        from frp_control_locks import fsync_dir
-        sid=hold["request"]["intent"]["publication_id"]
-        if (type(owner) is not NativePortRollbackReservation or owner.allocator is not self
-                or getattr(self,"_remote_service_owner",None)!=threading.get_ident()
-                or owner.plane.conn.in_transaction or _port_rollback_holds(owner.plane).get(sid)!=hold
-                or _rollback_effect(owner.plane,sid,hold)!=effect or self.load_registry()!=original):
-            raise RegistrySchemaError("rollback registry effect exact owner or CAS unavailable")
-        owner.assert_effect_current(hold,effect,proof,reverse=reverse)
-        old,new,_=_rollback_effect_registry_views(hold,effect,original)
-        if successor!=(old if reverse else new):
-            raise RegistrySchemaError("rollback registry effect projection changed")
-        live=Path(self.registry_file)
-        if live.is_symlink() or not live.is_file():
-            raise RegistrySchemaError("rollback registry effect live registry unavailable")
-        mirror=live.resolve().parent.parent/"registry.json"
-        projections=[]
-        if mirror!=live.resolve() and os.path.lexists(mirror):
-            if mirror.is_symlink() or not mirror.is_file():
-                raise RegistrySchemaError("rollback registry effect legacy registry unavailable")
-            prior=load_json(mirror)
-            old,new,_=_rollback_effect_registry_views(hold,effect,prior)
-            projections.append((mirror,prior,old if reverse else new))
-        for path,before,after in [*projections,(live,original,successor)]:
-            require_registry_v2(after)
-            validate_registry_invariants(after,self.cfg)
-            assert_port_finalization_registry_preserved(owner.plane.root,after,previous=before)
-            owner.assert_effect_current(hold,effect,proof,reverse=reverse)
-            if load_json(path)!=before:
-                raise RegistrySchemaError("rollback registry effect CAS changed")
-            if before!=after:
-                atomic_write_json(path,after)
-            if load_json(path)!=after or not fsync_dir(path.parent):
-                raise RegistrySchemaError("rollback registry effect durability unconfirmed")
-        owner.assert_effect_current(hold,effect,proof,reverse=reverse)
-        if self.load_registry()!=successor:
-            raise RegistrySchemaError("rollback registry effect readback changed")
 
     def used_ports(self, state):
         return used_ports_from_state(state)
 
     def protected_ports(self):
-        protected=infrastructure_protected_ports(self.cfg)
-        # The private web relay ledger is operational SQLite state, not an
-        # allocator registry projection. Hold the existing registry transaction
-        # while choosing/reserving a port. Do not infer free from corrupt state.
-        try:
-            from frp_frontend import (read_web_relay_leased_ports,relay_installed_http_port,
-                                      read_port_finalization_quarantined_ports,read_port_rollback_holds)
-            if RP is None:
-                raise ValueError("SQLite authority unavailable")
-            root=RP.root_from_cfg(self.cfg)
-            # Read current pool authority even if the allocator's in-memory
-            # config snapshot predates a canonical config rename.
-            from frp_server_config import load_config
-            path=Path(root or '/')/'etc/drlink/config.json'
-            try:
-                current=load_config(path)
-                protected.update(INFRA.web_relay_port_pool(current))
-                selected=relay_installed_http_port(current)
-                if selected is not None:
-                    protected.add(selected)
-            except FileNotFoundError:
-                # Retain in-memory protected ports and still verify the DB.
-                current=None
-            protected.update(read_web_relay_leased_ports(root))
-            protected.update(read_port_finalization_quarantined_ports(root))
-            protected.update(h["claim"]["public_port"] for h in read_port_rollback_holds(root).values())
-        except Exception as exc:
-            raise RegistrySchemaError("Private web relay port inventory unavailable") from exc
-        return protected
+        return infrastructure_protected_ports(self.cfg)
 
     def allocate_port(self, used, *, start=None, end=None):
         protected = self.protected_ports()
@@ -5048,16 +4877,7 @@ class DeferredAllocatorClaim:
                         self.handler.server.shutdown_request(self.handler.request)
 
 
-def make_handler(allocator,*,native_source_observer=None):
-    if native_source_observer is not None:
-        from drlink_mcp_tls import NativeManagementSourceObserver
-        root=Path(RP.root_from_cfg(allocator.cfg) or '/').resolve()
-        if (not isinstance(native_source_observer,NativeManagementSourceObserver)
-                or native_source_observer.root!=root
-                or (root==Path('/') and (
-                    native_source_observer.installed_service!='drlink-allocator.service'
-                    or Path(allocator.config_path)!=Path('/etc/drlink/config.json')))):
-            raise ValueError('native source observer requires exact allocator authority')
+def make_handler(allocator):
     class Handler(BaseHTTPRequestHandler):
         server_version = 'drlink/1.2'
         timeout = ALLOCATOR_REQUEST_TIMEOUT_SEC
@@ -5392,8 +5212,6 @@ def make_handler(allocator,*,native_source_observer=None):
                 if self._handle_artifact_get(path):
                     return
                 if path == '/healthz':
-                    if native_source_observer is not None:
-                        native_source_observer.observe(self.client_address[0],self.headers,path)
                     try:
                         allocator.load_registry()
                     except RegistrySchemaError as exc:
@@ -5639,10 +5457,7 @@ def make_handler(allocator,*,native_source_observer=None):
                     return
                 length = self._content_length(required=True)
                 # AI job completion may carry bounded file payloads (content_b64).
-                relay_path=path in ('/v1/web-relay/review','/v1/web-relay/session','/v1/web-relay/material',
-                                    '/v1/web-relay/status','/v1/web-relay/renew','/v1/web-relay/revoke','/v1/web-relay/promote')
-                max_len = (4096 if relay_path and native_source_observer is not None else
-                           1200 * 1024 if path == '/v1/ai-jobs/complete' else 65536)
+                max_len = 1200 * 1024 if path == '/v1/ai-jobs/complete' else 65536
                 if length is None or length <= 0 or length > max_len:
                     self._reject_request_body(
                         400, {'error': 'invalid request body length'}, length
@@ -5656,53 +5471,6 @@ def make_handler(allocator,*,native_source_observer=None):
                     )
                     return
                 try:
-                    if relay_path:
-                        native_relay_owner=getattr(self.server,'native_relay_owner',None)
-                        if native_source_observer is None:
-                            native_relay_owner=None
-                        elif native_source_observer.root==Path('/') and native_relay_owner is not None:
-                            # Ordinary installed and recovery-only modes do
-                            # not expose the qualification dispatch.
-                            selected=self.server.native_relay_qualification_http_port
-                            if selected is None or getattr(native_relay_owner.supervisor,'_qualification_http_port',None)!=selected:
-                                native_relay_owner=None
-                        if native_relay_owner is None:
-                            self.send_json(404, {'error':'not found'})
-                            return
-                        if (self.server.native_relay_closing or
-                                (self.server._relay_recovery_required and path in (
-                                    '/v1/web-relay/session','/v1/web-relay/material','/v1/web-relay/renew','/v1/web-relay/promote')) or
-                                Path(RP.root_from_cfg(allocator.cfg) or '/').resolve()!=native_source_observer.root):
-                            self.send_json(503, {'error':'private relay lifecycle unavailable'},close=True)
-                            return
-                        def transport_check():
-                            return (isinstance(self.request,ssl.SSLSocket)
-                                    and self.request.server_side
-                                    and self.request.context is self.server.ssl_context
-                                    and self.request.version() is not None)
-                        from frp_infrastructure_ports import web_relay_port_pool
-                        # The supervisor compares types with the imported
-                        # module; MGMT_SYNC is a separately loaded copy.
-                        import drlink_mgmt_sync
-                        # Serialize with the same owner lock used by reconciliation
-                        # and shutdown. Recheck at the mutation boundary, not only
-                        # before waiting for a busy supervisor.
-                        with native_relay_owner.supervisor._lock:
-                            if (self.server.native_relay_closing or
-                                    self.server.native_relay_owner is not native_relay_owner or
-                                    (self.server._relay_recovery_required and path in (
-                                        '/v1/web-relay/session','/v1/web-relay/material','/v1/web-relay/renew','/v1/web-relay/promote'))):
-                                handled=(503,{'error':'private relay lifecycle unavailable'})
-                            else:
-                                handled=native_relay_owner.supervisor.handle_private_management(
-                                    'POST',path,self.headers,body,
-                                    verifier=drlink_mgmt_sync.AllocatorMgmtVerifier(allocator),
-                                    private_ports=sorted(web_relay_port_pool(allocator.cfg)),
-                                    transport_check=transport_check,shared_frontend=native_relay_owner)
-                        if handled is None:
-                            raise ValueError('private relay dispatch unavailable')
-                        self.send_json(handled[0],handled[1],close=True)
-                        return
                     if path == '/enroll/preflight':
                         code, result = allocator.preflight_enrollment(
                             self.headers.get('X-Enrollment-ID', ''),
@@ -5961,168 +5729,8 @@ def allocator_ssl_context(cfg):
     return context
 
 
-class _InstalledRelayRecoveryFactory:
-    """Own the installed supervisor and generation from the allocator worker.
-
-    Construction is internal. By default derive the exact installed
-    source-observation contract in the existing lifecycle worker, not on
-    the accept loop. This is recovery-only until installed Web resources
-    and Agent admission are qualified; main() does not select it.
-    """
-    def __init__(self, allocator, observer, contract=None, *, qualification_http_port=None):
-        self.allocator=allocator
-        self.observer=observer
-        self.contract=contract
-        self._given_contract=contract
-        if qualification_http_port is not None:
-            from frp_frontend import relay_installed_http_port, installed_relay_selection
-            public=(qualification_http_port==80 and relay_installed_http_port(allocator.cfg)==80
-                    and installed_relay_selection()==80)
-            if type(qualification_http_port) is not int or not (public or 1024<qualification_http_port<=65535):
-                raise ValueError('native relay requires exact installed HTTP selection')
-            from frp_infrastructure_ports import web_relay_port_pool
-            from frp_frontend import _external_reserved_ports
-            if (not web_relay_port_pool(allocator.cfg)
-                    or qualification_http_port in set(_external_reserved_ports(allocator.cfg))|{6443,6103}):
-                raise ValueError('native relay qualification HTTP port conflicts with Server ports')
-        self.qualification_http_port=qualification_http_port
-        self.config_selected_port=None
-        self._attempted=False
-        self._resources=None
-        self.assert_current()
-
-    def assert_current(self):
-        import drlink_mcp_tls as tls
-        if (Path(self.allocator.config_path)!=Path('/etc/drlink/config.json')
-                or Path(RP.root_from_cfg(self.allocator.cfg) or '/').resolve()!=Path('/')
-                or type(self.observer) is not tls.NativeManagementSourceObserver
-                or self.observer.root!=Path('/')
-                or self.observer.installed_service!='drlink-allocator.service'
-                or (self.contract is not None and (
-                    type(self.contract) is not tls.NativeRelayManagementContract
-                    or type(self.contract.source_observer) is not tls.NativeManagementSourceObservers
-                    or self.contract.source_observer.allocator is not self.observer
-                    or self.contract.source_observer.root!=Path('/')))):
-            raise ValueError('installed relay recovery requires canonical allocator observation contract')
-        tls._require_installed_source_service('drlink-allocator.service')
-        if self.config_selected_port is not None:
-            from frp_frontend import installed_relay_selection
-            if installed_relay_selection()!=self.config_selected_port:
-                raise ValueError('installed Relay selection changed; restart required')
-
-    def ready(self):
-        # Startup dependencies may not be ready while this service is
-        # already accepting ordinary management. Observation is read-only;
-        # no recovery attempt is made until the existing owners exist.
-        import drlink_mcp_tls as tls
-        import frp_frontend as frontend
-        try:
-            self.assert_current()
-            tls.NativeSystemdFrontendIdentity._unit()
-            frontend.InstalledNativeSourceTopology()
-            tls.NativeMcpSourceObserverClient('/',tls._INSTALLED_MCP_CONTROL_SOCKET,installed=True)
-            return True
-        except (OSError,ValueError,KeyError,subprocess.SubprocessError):
-            return False
-
-    def __call__(self):
-        import drlink_mcp_tls as tls
-        self.assert_current()
-        if self._attempted:
-            raise ValueError('installed relay recovery cannot be replayed')
-        self._attempted=True
-        if self.contract is None:
-            self.contract=tls.installed_relay_management_contract(self.observer)
-            self.assert_current()
-        path=Path('/usr/local/lib/drlink/frp-access-plugin.py')
-        info=path.lstat()
-        if (path.resolve(strict=True)!=path or not stat.S_ISREG(info.st_mode)
-                or info.st_uid!=0 or info.st_mode&0o022):
-            raise ValueError('installed access plugin identity unavailable')
-        spec=importlib.util.spec_from_file_location('drlink_installed_relay_access',path)
-        if spec is None or spec.loader is None:
-            raise ValueError('installed relay access plugin unavailable')
-        plugin=importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(plugin)
-        plane=RP.open_plane(self.allocator.cfg,root='/')
-        cache=None
-        generation=None
-        try:
-            cache=plugin.PolicyCache(Path('/etc/drlink/config.json'))
-            supervisor=plugin.PrivateWebRelaySupervisor(plane,self.allocator,cache,
-                workspace=Path('/run/drlink/allocator'),frps_binary=Path('/usr/local/bin/frps'),
-                installed_observer=self.observer,
-                qualification_http_port=self.qualification_http_port)
-            supervisor._config_selected_qualification_port=self.config_selected_port
-            proof=tls.NativeRelayRouteProof(port=self.contract.port,management=self.contract.control,
-                relay_peers=supervisor.shared_control_route_peers,
-                retired_names=supervisor.shared_control_retired_names,management_contract=self.contract)
-            generation=tls.NativeInstalledRelayFrontendGeneration(verify_routes=proof)
-            self.assert_current()
-            owner=supervisor.open_recovered_frontend_owner(generation=generation)
-            self._resources=(owner,plane,cache)
-            return owner
-        except BaseException as exc:
-            if type(exc) is tls.RelayBaselineUnconfirmed:
-                # Cold recovery had already settled and only the read-only
-                # proof failed (for example a service still starting).
-                self._attempted=False
-            try:
-                if generation is not None:
-                    generation.close()
-            finally:
-                try:
-                    if cache is not None:
-                        cache._drop_idle()
-                finally:
-                    plane.close()
-            raise
-
-    def renew(self):
-        """Allow one more cold recovery after the previous owner was released.
-
-        The same journal, lease and baseline checks as a service start run
-        again; nothing of the previous owner is carried over.
-        """
-        if self._resources is not None:
-            raise ValueError('installed relay owner has not been released')
-        self.contract=self._given_contract
-        self._attempted=False
-
-    def release(self,owner):
-        # Called after the allocator has fenced and closed this exact owner.
-        resources=self._resources
-        if resources is None or resources[0] is not owner:
-            raise ValueError('installed relay resource ownership mismatch')
-        self._resources=None
-        _,plane,cache=resources
-        try:
-            cache._drop_idle()
-        finally:
-            plane.close()
-
-
-def make_allocator_server(allocator, host, port, context,*,native_source_observer=None,
-                          native_relay_owner_factory=None):
-    # Baseline proof needs an already-serving backend. Construct the owner
-    # from the existing service lifecycle, not the accept loop or an HTTP
-    # request. Installed recovery is selected only by the explicit internal service mode.
-    from drlink_mcp_tls import relay_failure_reason
-    root=Path(RP.root_from_cfg(allocator.cfg) or '/').resolve()
-    installed_factory=None
-    if native_relay_owner_factory is not None:
-        if native_source_observer is None or not callable(native_relay_owner_factory):
-            raise ValueError('native relay startup requires explicit isolated source observer')
-        if root==Path('/'):
-            if (type(native_relay_owner_factory) is not _InstalledRelayRecoveryFactory
-                    or native_relay_owner_factory.allocator is not allocator
-                    or native_relay_owner_factory.observer is not native_source_observer):
-                raise ValueError('native relay startup requires explicit isolated source observer or installed recovery owner')
-            native_relay_owner_factory.assert_current()
-            installed_factory=native_relay_owner_factory
-        elif type(native_relay_owner_factory) is _InstalledRelayRecoveryFactory:
-            raise ValueError('installed relay recovery cannot bind an isolated allocator')
-    handler = make_handler(allocator,native_source_observer=native_source_observer)
+def make_allocator_server(allocator, host, port, context):
+    handler = make_handler(allocator)
     if BOUNDED is None:
         raise SystemExit(BOUNDED_LOAD_ERROR)
 
@@ -6139,335 +5747,18 @@ def make_allocator_server(allocator, host, port, context,*,native_source_observe
         reject_callback = staticmethod(_reject)
         ssl_context = context
         idle_probe_reader = None
-        native_relay_owner = None
-        native_relay_qualification_http_port = (installed_factory.qualification_http_port
-                                                if installed_factory is not None else None)
-        native_relay_closing = False
-        _relay_job = None
-        _relay_next = 0.0
-        _relay_recovery_required = False
-        # Ordinary management keeps running while web publication is fenced.
-        # Repeat the cold recovery of a service start, ever less often.
-        RELAY_RECOVERY_DELAYS = (5.0,60.0,300.0,900.0)
-        RELAY_RECOVERY_SETTLED = 1800.0
-        _relay_recovery_attempts = 0
-        _relay_recovery_due = None
-        # Only a new service invocation proves that every process of a claimed
-        # lane ended. Such a recovery restarts this service, first after this wait.
-        RELAY_RESTART_INTERVAL = 30.0
-        RELAY_STABLE_SECONDS = 120.0
-        _relay_stable_since = None
-
-        def __init__(self,*args,**kwargs):
-            self._relay_state_lock=threading.Lock()
-            self._relay_start_attempted=False
-            super().__init__(*args,**kwargs)
-
-        def attach_native_relay_owner(self,owner):
-            from drlink_mcp_tls import (NativeRelayFrontendGeneration,NativeRelayRouteProof,
-                NativeRelayManagementContract,NativeManagementSourceObservers,
-                NativeInstalledRelayFrontendGeneration,_installed_control_transaction_owner)
-            root=Path(RP.root_from_cfg(allocator.cfg) or '/').resolve()
-            generation=owner.generation
-            supervisor=owner.supervisor
-            if (self.native_relay_owner is not None or self.native_relay_closing
-                    or (root==Path('/') and (installed_factory is None
-                        or type(generation) is not NativeInstalledRelayFrontendGeneration
-                        or installed_factory._resources is None
-                        or installed_factory._resources[0] is not owner
-                        or getattr(supervisor,'_qualification_http_port',None)!=self.native_relay_qualification_http_port))
-                    or native_source_observer is None
-                    or not isinstance(context,ssl.SSLContext) or context.protocol!=ssl.PROTOCOL_TLS_SERVER
-                    or not isinstance(generation,NativeRelayFrontendGeneration)
-                    or generation.base!=root or supervisor._allocator is not allocator
-                    or Path(supervisor._plane.root).resolve()!=root
-                    or not isinstance(generation.verify_routes,NativeRelayRouteProof)
-                    or not isinstance(generation.verify_routes.management_contract,NativeRelayManagementContract)
-                    or not isinstance(generation.verify_routes.management_contract.source_observer,
-                                      NativeManagementSourceObservers)
-                    or generation.verify_routes.management_contract.source_observer.allocator is not native_source_observer
-                    or owner.blocked or owner._web_stage is not None
-                    or generation.reload_pending or generation.verified_generation is None
-                    or not generation.verified_generation[1]
-                    or generation.verified_generation[0]!=owner.sha256):
-                raise ValueError('native relay requires exact verified isolated generation owner')
-            # An empty-generation proof can go stale between construction
-            # and service attachment. Recheck actual owner, workers and bytes
-            # under the supervisor lock before publishing the dispatch owner.
-            with supervisor._lock:
-                try:
-                    if root==Path('/'):
-                        installed_factory.assert_current()
-                        _installed_control_transaction_owner(root,generation.reload_exact,
-                                                             generation.verify_exact)
-                    receipt=generation.verified_generation
-                    current=(not owner.blocked and owner._web_stage is None
-                        and not generation.reload_pending and receipt is not None
-                        and receipt[0]==owner.sha256
-                        and generation._master_current()
-                        and frozenset(generation._workers())==receipt[1]
-                        and hashlib.sha256(generation.path.read_bytes()).hexdigest()==receipt[0]
-                        and generation.verified_generation==receipt
-                        and generation._master_current())
-                except (OSError,ValueError,TypeError,AttributeError):
-                    current=False
-                with self._relay_state_lock:
-                    if (not current or self.native_relay_owner is not None
-                            or self.native_relay_closing or self._relay_recovery_required
-                            or (native_relay_owner_factory is not None
-                                and threading.current_thread() is not self._relay_job)):
-                        raise ValueError('native relay requires exact verified isolated generation owner')
-                    self.native_relay_owner=owner
-
-        def _close_native_relay_owner(self,owner):
-            try:
-                owner.fence_service_shutdown()
-            finally:
-                try:
-                    owner.generation.close()
-                finally:
-                    if installed_factory is not None:
-                        installed_factory.release(owner)
-
-        def _start_native_relay_owner(self):
-            # Factory is private construction code, not configuration input.
-            # It must recover/quarantine before returning an exact owner.
-            owner=None
-            try:
-                if self.native_relay_closing:
-                    return
-                if installed_factory is not None and not installed_factory.ready():
-                    with self._relay_state_lock:
-                        self._relay_start_attempted=False
-                        self._relay_next=time.monotonic()+5
-                    return
-                owner=native_relay_owner_factory()
-                self.attach_native_relay_owner(owner)
-            except Exception as exc:
-                if (installed_factory is not None and owner is None
-                        and type(exc).__name__=='RelayBaselineUnconfirmed'):
-                    with self._relay_state_lock:
-                        self._relay_start_attempted=False
-                        self._relay_next=time.monotonic()+15
-                    print('WARNING: native relay startup deferred (%s)'%relay_failure_reason(exc),flush=True)
-                    return
-                with self._relay_state_lock:
-                    self._relay_recovery_required=True
-                    attached=self.native_relay_owner is owner
-                if owner is not None and not attached:
-                    try:
-                        # Never tear down a returned foreign owner. A factory
-                        # must retain responsibility for resources it has not
-                        # transferred to this exact allocator/root.
-                        root=Path(RP.root_from_cfg(allocator.cfg) or '/').resolve()
-                        if (owner.supervisor._allocator is not allocator
-                                or owner.generation.base!=root
-                                or Path(owner.supervisor._plane.root).resolve()!=root):
-                            raise ValueError('foreign native relay owner')
-                        self._close_native_relay_owner(owner)
-                    except Exception:
-                        print('WARNING: native relay startup cleanup requires recovery',flush=True)
-                # Do not replay an ambiguous cold recovery or attach a
-                # partial owner. Ordinary management remains available.
-                print('WARNING: native relay startup requires recovery (%s)'%relay_failure_reason(exc),flush=True)
-
-        def _relay_recovery_waiting(self):
-            """True while a fenced installed relay is not yet due again."""
-            now=time.monotonic()
-            if self._relay_recovery_due is None:
-                last=getattr(self,'_relay_recovery_last',None)
-                if last is not None and now-last>=self.RELAY_RECOVERY_SETTLED:
-                    self._relay_recovery_attempts=0
-                step=min(self._relay_recovery_attempts,len(self.RELAY_RECOVERY_DELAYS)-1)
-                self._relay_recovery_due=now+self.RELAY_RECOVERY_DELAYS[step]
-            return now<self._relay_recovery_due
-
-        def _relay_lanes_claimed(self):
-            """Whether this service invocation started a process for a recorded lease.
-
-            Lanes of an earlier invocation ended with it, and the ordinary
-            cold recovery releases them.
-            """
-            import frp_frontend as frontend
-            identity=frontend.installed_relay_boot_identity()
-            def ended(claim):
-                boot=claim.get('native_boot',{})
-                return ('service_invocation' in boot
-                        and boot['service_invocation']!=identity['service_invocation'])
-            plane=RP.open_plane(allocator.cfg,root='/')
-            try:
-                with allocator.registry_lock():
-                    leases,_=frontend._web_relay_leases_locked(plane)
-                return any('runtime_claim' in lease and not ended(lease['runtime_claim'])
-                           for lease in leases.values())
-            finally:
-                plane.close()
-
-        def _self_restart_wait(self,*,note=False,settled=False):
-            """Seconds until a recovery may restart this service again.
-
-            The wait doubles with every such restart. A restart by an operator
-            or an update does not count. Two minutes of publication, or half
-            an hour without such a restart, start over.
-            """
-            key='web_relay_self_restart'
-            plane=RP.open_plane(allocator.cfg,root='/')
-            try:
-                row=plane.conn.execute('SELECT value FROM system_meta WHERE key=?',(key,)).fetchone()
-                try:
-                    count,at=(int(v) for v in row[0].split()) if row else (0,0)
-                except ValueError:
-                    count,at=0,0
-                age=time.time()-at
-                # A clock set back says nothing about the past.
-                if not 0<=age<self.RELAY_RECOVERY_SETTLED:
-                    count=0
-                if settled and row is None:
-                    return 0
-                if note or settled:
-                    def writer():
-                        if settled:
-                            plane.conn.execute('DELETE FROM system_meta WHERE key=?',(key,))
-                        else:
-                            plane.conn.execute('INSERT OR REPLACE INTO system_meta(key,value) VALUES(?,?)',
-                                               (key,'%d %d'%(count+1,int(time.time()))))
-                        return {'operation':'web-relay-self-restart'}
-                    plane.operate('web-relay-self-restart',
-                        'Web publication is stable again' if settled else
-                        'Web relay recovery restarts the Allocator',writer)
-                    return 0
-                return max(0,min(900,self.RELAY_RESTART_INTERVAL*2**(count-1))-age) if count else 0
-            finally:
-                plane.close()
-
-        def _relay_settled(self,published):
-            now=time.monotonic()
-            if not published:
-                self._relay_stable_since=None
-            elif self._relay_stable_since is None:
-                self._relay_stable_since=now
-            elif self._relay_stable_since!=0 and now-self._relay_stable_since>=self.RELAY_STABLE_SECONDS:
-                self._self_restart_wait(settled=True)
-                self._relay_stable_since=0  # noted once
-
-        def _recover_native_relay_owner(self):
-            """Release the fenced owner and recover exactly as a restart would."""
-            if self.native_relay_closing:
-                return
-            try:
-                restart=self._relay_lanes_claimed()
-                if not restart:
-                    with self._relay_state_lock:
-                        owner,self.native_relay_owner=self.native_relay_owner,None
-                    if owner is not None:
-                        self._close_native_relay_owner(owner)
-                    installed_factory.renew()
-            except Exception as exc:
-                restart=True
-                print('WARNING: native relay owner was not released (%s)'%relay_failure_reason(exc),flush=True)
-            if restart:
-                # Any other restart, by an operator or an update, costs no wait.
-                wait=self._self_restart_wait()
-                if wait>0:
-                    self._relay_recovery_due=time.monotonic()+wait
-                    return
-                self._self_restart_wait(note=True)
-                print('WARNING: native relay recovery restarts drlink-allocator',flush=True)
-                signal.raise_signal(signal.SIGTERM)
-                return
-            self._relay_recovery_attempts+=1
-            self._relay_recovery_last=time.monotonic()
-            self._relay_recovery_due=None
-            with self._relay_state_lock:
-                self._relay_start_attempted=False
-                self._relay_next=0.0
-                self._relay_recovery_required=False
-            print('native relay recovery attempt %d'%self._relay_recovery_attempts,flush=True)
-
-        def _reconcile_native_relay(self):
-            owner=self.native_relay_owner
-            with owner.supervisor._lock:
-                if self.native_relay_closing:
-                    return
-                try:
-                    result=owner.reconcile_lifecycle()
-                    if result.get('state')=='RECOVERY_REQUIRED':
-                        self._relay_recovery_required=True
-                        owner.blocked=True
-                        owner.retire_ingress()
-                except Exception as exc:
-                    # Publish the recovery fence before releasing the dispatch
-                    # lock. Keep durable records and prohibit new admission.
-                    self._relay_recovery_required=True
-                    owner.blocked=True
-                    owner.retire_ingress()
-                    print('WARNING: native relay reconciliation requires recovery (%s)'%relay_failure_reason(exc),flush=True)
-                if owner.settling():
-                    # Drained lanes and arrived relays are waited for, not polled
-                    # at the pace of a generation that serves.
-                    self._relay_next=time.monotonic()+1
-                try:
-                    owner.record_published_routes()
-                    self._relay_settled(bool(owner.published_routes()))
-                except Exception as exc:
-                    # Only the display depends on it.
-                    print('WARNING: published web routes not recorded (%s)'%relay_failure_reason(exc),flush=True)
 
         def service_actions(self):
             if self.idle_probe_reader is not None:
                 self.idle_probe_reader.retire_idle()
-            if native_source_observer is not None:
-                with self._relay_state_lock:
-                    idle=self._relay_job is None or not self._relay_job.is_alive()
-                    if (not self.native_relay_closing and idle
-                            and (not self._relay_recovery_required
-                                 or installed_factory is not None and not self._relay_recovery_waiting())):
-                        target=None
-                        name=None
-                        if self._relay_recovery_required:
-                            target=self._recover_native_relay_owner
-                            name='drlink-native-relay-recover'
-                        elif (native_relay_owner_factory is not None
-                                and self.native_relay_owner is None and not self._relay_start_attempted
-                                and (installed_factory is None or time.monotonic()>=self._relay_next)):
-                            self._relay_start_attempted=True
-                            target=self._start_native_relay_owner
-                            name='drlink-native-relay-start'
-                        elif self.native_relay_owner is not None and time.monotonic()>=self._relay_next:
-                            self._relay_next=time.monotonic()+5
-                            target=self._reconcile_native_relay
-                            name='drlink-native-relay-reconcile'
-                        if target is not None:
-                            # The same one-job slot covers startup and periodic
-                            # reconciliation. Never block ordinary accepts.
-                            self._relay_job=threading.Thread(target=target,name=name,daemon=True)
-                            try:
-                                self._relay_job.start()
-                            except Exception:
-                                self._relay_recovery_required=True
-                                self._relay_job=None
             super().service_actions()
 
         def server_close(self):
-            with self._relay_state_lock:
-                self.native_relay_closing=True
-                job=self._relay_job
             try:
-                # The startup worker may exist before an owner is attached.
-                # A late attachment cannot pass the closing-state CAS.
-                if job is not None:
-                    job.join(timeout=65)
-                    if job.is_alive():
-                        raise RuntimeError('native relay lifecycle shutdown unconfirmed')
-                owner=self.native_relay_owner
-                if owner is not None:
-                    self._close_native_relay_owner(owner)
+                super().server_close()
             finally:
-                try:
-                    super().server_close()
-                finally:
-                    if self.idle_probe_reader is not None:
-                        self.idle_probe_reader.close()
+                if self.idle_probe_reader is not None:
+                    self.idle_probe_reader.close()
 
         def prepare_request(self, request, client_address):
             """Wrap + handshake in the worker so accept() stays non-blocking."""
@@ -6505,43 +5796,9 @@ def make_allocator_server(allocator, host, port, context,*,native_source_observe
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--config', required=True)
-    parser.add_argument('--observe-native-source',action='store_true')
-    parser.add_argument('--native-relay-recovery',action='store_true',help=argparse.SUPPRESS)
-    parser.add_argument('--native-relay-qualification-http-port',type=int,help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if args.native_relay_qualification_http_port is not None and not args.native_relay_recovery:
-        parser.error('native relay qualification requires explicit native relay recovery mode')
 
     allocator = Allocator(args.config)
-    observer=None
-    factory=None
-    # Only the canonical installed unit consumes the same explicit selection
-    # as MCP and boot preparation. Existing fixture flags retain their scope.
-    from frp_frontend import relay_installed_http_port
-    selected=relay_installed_http_port(allocator.cfg)
-    if selected is not None:
-        from frp_frontend import installed_relay_selection
-        if (Path(args.config)!=Path('/etc/drlink/config.json')
-                or installed_relay_selection()!=selected
-                or args.native_relay_qualification_http_port not in (None,selected)):
-            raise SystemExit('ERROR: installed Relay qualification selection mismatch')
-        args.native_relay_recovery=True
-        args.native_relay_qualification_http_port=selected
-    if args.native_relay_recovery:
-        from frp_infrastructure_ports import web_relay_port_pool
-        if not web_relay_port_pool(allocator.cfg):
-            raise SystemExit('ERROR: native relay requires an explicit private relay pool')
-    if args.observe_native_source or args.native_relay_recovery:
-        from drlink_mcp_tls import NativeManagementSourceObserver
-        root=Path(RP.root_from_cfg(allocator.cfg) or '/').resolve(strict=True)
-        if root!=Path('/') or Path(args.config)!=Path('/etc/drlink/config.json'):
-            raise SystemExit('ERROR: installed source observation requires canonical Server config')
-        observer=NativeManagementSourceObserver(root,installed_service='drlink-allocator.service')
-        if args.native_relay_recovery:
-            options=({'qualification_http_port':args.native_relay_qualification_http_port}
-                     if args.native_relay_qualification_http_port is not None else {})
-            factory=_InstalledRelayRecoveryFactory(allocator,observer,**options)
-            factory.config_selected_port=selected
     try:
         allocator.load_registry()
     except RegistrySchemaError as exc:
@@ -6577,11 +5834,12 @@ def main():
     if port is None:
         raise SystemExit('ERROR: allocator_listen_port is not configured')
     context = allocator_ssl_context(allocator.cfg)
-    server = make_allocator_server(allocator, host, port, context,native_source_observer=observer,
-                                   native_relay_owner_factory=factory)
+    server = make_allocator_server(allocator, host, port, context)
     try:
         server.enable_native_ingress()
         server.enable_native_deferred()
+        import drlink_expiry_relay
+        drlink_expiry_relay.start()
         print(f'FRP allocator listening on https://{host}:{port}', flush=True)
         server.serve_forever()
     finally:

@@ -222,6 +222,13 @@ FRP_MCP_BRIDGE_RUNTIME_HELPERS=(
   frp_policy_fingerprint.py
   frp_state_paths.py
 )
+FRP_RELAY_RUNTIME_FILES=(
+  etc/systemd/system/drlink-relay.service
+  etc/systemd/system/drlink-relay.socket
+  usr/local/lib/drlink/drlink-relay-launch
+  usr/local/lib/drlink/native/x86_64-unknown-linux-gnu/drlink-relay
+  usr/local/lib/drlink/native/aarch64-unknown-linux-gnu/drlink-relay
+)
 _FRP_UPGRADE_MUTATION_STARTED=0
 _FRP_UPGRADE_ROLLBACK_DONE=0
 _FRP_UPGRADE_ROLLBACK_RC=0
@@ -1179,6 +1186,9 @@ frp_server_upgrade_restore_snapshot_files() {
   if frp_server_upgrade_is_single443; then
     frp_server_restart_unit drlink-frontend || return 1
   fi
+  if [[ -f "$(frp_server_fs /usr/local/lib/drlink/drlink_web_manager.py)" ]]; then
+    frp_server_converge_web --restart-relay || return 1
+  fi
   return 0
 }
 
@@ -1700,7 +1710,7 @@ frp_server_apply_project_upgrade() {
   local source="$1" check_only="${2:-0}"
   local version_file previous target staged snapshot backups preserved_before
   local restart_frps=0 restart_alloc=0 restart_access=0 restart_egress=0 restart_tcp_egress=0 restart_frontend=0 restart_mcp=0 rel
-  local frontend_unit_changed=0
+  local frontend_unit_changed=0 converge_web=()
   local resolved_channel resolved_ref
   local candidate_meta target_channel target_ref
   local installed_channel installed_ref installed_bundle target_bundle
@@ -1877,13 +1887,6 @@ frp_server_apply_project_upgrade() {
     return 1
   fi
 
-  if ! python3 "$staged/usr/local/lib/drlink/frp_frontend.py" \
-      --external-root "$(frp_server_fs /)" --assert-web-relay-quiescent; then
-    echo "State mutation             : NO"
-    frp_emit_failure_class STAGING_FAILED
-    return 1
-  fi
-
   # Before mutation: adopt legacy shared marker into the server path when
   # unambiguous. Never inspect or clear the client marker.
   frp_txn_adopt_legacy_marker server || return 1
@@ -1941,6 +1944,10 @@ frp_server_apply_project_upgrade() {
       frontend_unit_changed=1
     fi
   fi
+  # The relay carries published connections: restart it only for a new program.
+  for rel in "${FRP_RELAY_RUNTIME_FILES[@]}"; do
+    frp_server_upgrade_changed "$staged" "$rel" && converge_web=(--restart-relay)
+  done
   frp_server_upgrade_changed "$staged" etc/systemd/system/drlink-mcp-bridge.service && restart_mcp=1
   for rel in "${FRP_MCP_BRIDGE_RUNTIME_HELPERS[@]}"; do
     frp_server_upgrade_changed "$staged" "usr/local/lib/drlink/${rel}" && restart_mcp=1
@@ -1956,13 +1963,6 @@ frp_server_apply_project_upgrade() {
   trap 'if [[ "${_FRP_UPGRADE_ERRTRACE_WAS}" != "1" ]]; then set +E; fi; trap - ERR; frp_server_upgrade_release_locks; rm -rf "'"$staged"'"' RETURN
 
   frp_server_upgrade_acquire_db_guard || return 1
-  if ! python3 "$staged/usr/local/lib/drlink/frp_frontend.py" \
-      --external-root "$(frp_server_fs /)" --assert-web-relay-quiescent; then
-    echo "State mutation             : NO"
-    frp_emit_failure_class STAGING_FAILED
-    return 1
-  fi
-
   preserved_before="$(frp_server_upgrade_preserved_digest)"
 
   FRP_TXN_RELEASE_CHANNEL="$target_channel" \
@@ -2135,6 +2135,11 @@ frp_server_apply_project_upgrade() {
       frp_server_reload_frontend || { frp_server_upgrade_rollback "$snapshot"; return 1; }
     fi
     frp_server_health_frontend || { frp_server_upgrade_rollback "$snapshot"; return 1; }
+  fi
+  if ! frp_server_converge_web ${converge_web[@]+"${converge_web[@]}"}; then
+    frp_server_upgrade_rollback "$snapshot"
+    frp_emit_failure_class SERVICE_START_FAILED
+    return 1
   fi
   frp_server_upgrade_schedule_renewal
   if [[ -s "$external_baseline" ]]; then

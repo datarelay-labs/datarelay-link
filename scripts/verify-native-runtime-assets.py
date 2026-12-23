@@ -117,7 +117,7 @@ def main() -> int:
         if not isinstance(libraries, dict) or set(libraries) != required_names:
             raise SystemExit(f"ERROR: native library inventory incomplete: {target}")
         executables = record.get("executables", {})
-        expected_executables = {"drlink-egress-worker"} if target.endswith("-linux-gnu") else set()
+        expected_executables = {"drlink-egress-worker", "drlink-relay"} if target.endswith("-linux-gnu") else set()
         if not isinstance(executables, dict) or set(executables) != expected_executables:
             raise SystemExit(f"ERROR: native executable inventory mismatch: {target}")
         for name, expected in executables.items():

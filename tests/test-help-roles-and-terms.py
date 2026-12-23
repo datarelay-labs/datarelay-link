@@ -127,12 +127,10 @@ class DecisionFirstHelp(unittest.TestCase):
         revoke = help_of("system", "certificate", "remote-service", "revoke")
         self.assertIn("Local only", revoke)
         self.assertIn("does NOT revoke the certificate at the CA", revoke)
-        discard = help_of("system", "certificate", "remote-service", "discard")
-        self.assertIn("Removes only the retained candidate", discard)
-        self.assertIn("nothing is activated or revoked", discard)
-        for action in ("promote", "rollback"):
-            text = help_of("system", "certificate", "remote-service", action)
-            self.assertIn("a request is not activation", text.lower())
+        self.assertIn("stop being served", revoke)
+        text = help_of("system", "certificate", "remote-service", "rollback")
+        self.assertIn("previous certificate", text)
+        self.assertIn("connections stay", text)
 
     def test_synchronize_impact_mentions_deletes_and_the_preview(self):
         text = help_of("system", "synchronize")

@@ -943,30 +943,6 @@ def rematerialize_published_targets_for_managed_host(
     return changed
 
 
-def retained_detached_port_status(pub, plane=None) -> tuple[str, str, bool]:
-    """Project desired status without asserting detached native health.
-
-    With ``plane`` the already-recorded native restart evidence refines the
-    reason only. It never raises a service to HEALTHY: traffic verification is
-    separate, and nothing here probes or schedules work.
-    """
-    if not pub["enabled"]:
-        return "DISABLED", "", False
-    if plane is not None:
-        from frp_frontend import retained_restart_serving_view
-        view = retained_restart_serving_view(plane, pub["id"])
-        if view is not None:
-            state = view["state"]
-            if state == "OPERATOR_STOPPED":
-                return "DISABLED", "운영자 중지됨 · 재개 전까지 serving 하지 않음", False
-            if state == "FAILED":
-                return "DEGRADED", "복구 실패 · serving 철회됨 (원인: %s)" % view["cause"], False
-            if state == "TRAFFIC_PENDING":
-                observed = datetime.fromtimestamp(view["observed_at"], timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                return "DEGRADED", "복구 확인됨 · 트래픽 검증 대기 (Agent 관측 %s)" % observed, False
-    return "DEGRADED", "Retained detached Port generation; use native verification.", False
-
-
 def effective_remote_service_status(
     plane: ControlPlane,
     pub,
@@ -1000,14 +976,6 @@ def effective_remote_service_status(
         return "DEGRADED", "Shared web ingress not qualified.", False
     if not pub["enabled"]:
         return "DISABLED", "", False
-    from frp_frontend import _port_web_execution,retained_detached_port_publication
-    if retained_detached_port_publication(plane,pub["id"]):
-        # Detached runtime ownership is intentionally not an enabled legacy
-        # Registry proxy. Never free it or claim native health from generic
-        # status evidence.
-        return retained_detached_port_status(pub, plane)
-    if _port_web_execution(plane,pub["id"]) is not None:
-        return "DEGRADED","Legacy Port retirement retained.",False
     dest = str(meta["destination_name"] if meta else "") or ""
     dest_cid = None
     if meta is not None:
@@ -1292,14 +1260,14 @@ def _import_legacy_service(plane: ControlPlane, client_id: str, sid: str, rec: d
 
 def _release_stale_port(plane: ControlPlane, port: int, pub=None, meta=None, reason: str = "") -> None:
     with plane.batch():
-        from frp_frontend import assert_port_web_migration_release_unfenced
+        from drlink_web_publication import assert_not_moving
         for reservation in plane.conn.execute(
                 "SELECT client_id,service_id,service_name FROM port_reservations WHERE public_port=? AND released=0",
                 (port,)):
-            assert_port_web_migration_release_unfenced(plane,owner_id=reservation["client_id"],
+            assert_not_moving(plane,owner_id=reservation["client_id"],
                 publication_id=reservation["service_id"],name=reservation["service_name"])
         if pub is not None:
-            assert_port_web_migration_release_unfenced(plane,owner_id=pub["client_id"],publication_id=pub["id"])
+            assert_not_moving(plane,owner_id=pub["client_id"],publication_id=pub["id"])
         plane.conn.execute(
             "UPDATE port_reservations SET released = 1 WHERE public_port = ?",
             (port,),
@@ -1989,11 +1957,6 @@ def apply_upgrade_reconciliation(
     """
     if not isinstance(registry, dict) or not isinstance(registry.get("clients"), dict):
         raise ControlPlaneError("upgrade reconcile: registry is missing a clients object")
-    from frp_frontend import _port_finalization_holds,_port_rollback_holds
-    if _port_rollback_holds(plane):
-        raise ControlPlaneError("Port rollback quarantine retained; explicit recovery required before reconciliation")
-    if _port_finalization_holds(plane):
-        raise ControlPlaneError("Port finalization quarantine retained; explicit recovery required before reconciliation")
     plan = preview_upgrade_reconciliation(plane, registry)
     if plan["pending_web_conflicts"]:
         raise ControlPlaneError("Pending FQDN conflicts with legacy registry service; no reconciliation applied")
@@ -2004,26 +1967,19 @@ def apply_upgrade_reconciliation(
 
     def write():
         with plane.batch():
-            if _port_rollback_holds(plane):
-                raise ControlPlaneError("Port rollback quarantine retained; explicit recovery required before reconciliation")
-            if _port_finalization_holds(plane):
-                raise ControlPlaneError("Port finalization quarantine retained; explicit recovery required before reconciliation")
             if _pending_web_registry_conflicts(plane, registry):
                 raise ControlPlaneError("Pending FQDN conflicts with legacy registry service; no reconciliation applied")
             # Ordinary upgrade repair must not interpret a missing legacy
             # proxy during a retained migration as permission to free its port.
-            from frp_frontend import _port_web_migrations
+            from drlink_web_publication import moving
             retained_owners = registry_endpoint_owners(registry)
-            try:
-                for sid, migration in _port_web_migrations(plane).items():
-                    review = migration["review"]
-                    source = review["source"]
-                    owner = retained_owners.get(source["port"])
-                    if (owner is None or not _semantic_owner_match(plane,
-                            client_id=review["owner_id"],service_name=source["name"],registry_owner=owner)):
-                        raise ControlPlaneError("Port migration is retained; registry retirement requires explicit cutover")
-            except (ValueError, TypeError, KeyError) as exc:
-                raise ControlPlaneError("Port migration inventory is invalid; reconciliation denied") from exc
+            for sid in moving(plane):
+                source = plane.conn.execute("SELECT client_id,name,public_port FROM published_services WHERE id=?", (sid,)).fetchone()
+                owner = retained_owners.get(source["public_port"]) if source else None
+                if (owner is None or not _semantic_owner_match(plane,
+                        client_id=source["client_id"],service_name=source["name"],registry_owner=owner)):
+                    raise ControlPlaneError("A Remote Service is being moved to a hostname, but its Port is missing "
+                                            "from the registry; finish or cancel the move first")
             clients = registry.get("clients") or {}
             sqlite_ids = {r["id"] for r in plane.conn.execute("SELECT id FROM clients")}
             for cid, rec in clients.items():

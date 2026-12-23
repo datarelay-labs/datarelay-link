@@ -1699,21 +1699,15 @@ def context_help(tokens, role, names=None, clients=None):
                         ("public-hostname", "Optional public DNS hostname for published services"),
                         ("bootstrap-hostname", "Optional Zero-Touch HTTPS entry hostname (inherits public-hostname)"),
                         ("publication-domain", "DNS suffix for new web publication intent"),
-                        ("web-relay-pool", "Disjoint private Relay port interval"),
                         ("web-publishing", "Publish web services by FQDN on TCP/80 and TCP/443"),
                     ]
                 )
             if tokens[2] == "web-publishing":
                 return ("Usage:\n  set server web-publishing <enabled|disabled> [review]\n"
-                        "Enabling needs single443 deployment, the nginx stream module and a free TCP/80.\n"
-                        "A private Relay pool is selected automatically when none is configured.\n"
-                        "drlink-allocator and drlink-mcp-bridge restart; existing port services keep their endpoints.\n"
-                        "Disabling is refused while an FQDN Remote Service still holds a private Relay.\n")
-            if tokens[2] == "web-relay-pool":
-                return ("Usage:\n  set server web-relay-pool <start> <end> [review]\n"
-                        "  unset server web-relay-pool [review]\n"
-                        "Review checks configured ownership without applying changes or testing live listeners.\n"
-                        "Explicit private reservation only; no ingress activation. Retained leases prevent conflicting changes.\n")
+                        "Enabling needs the single443 deployment and the nginx stream module.\n"
+                        "TCP/443 is shared with the existing services. TCP/80 is used when no other program holds it.\n"
+                        "Existing Port services keep their endpoints and connections.\n"
+                        "Disabling ends the connections of names published by hostname; their settings are kept.\n")
             if tokens[2] == "publication-domain":
                 return ("Usage:\n  set server publication-domain <fqdn>\n"
                         "  unset server publication-domain\n"
@@ -1757,7 +1751,6 @@ def context_help(tokens, role, names=None, clients=None):
                 "  unset server public-hostname\n"
                 "  unset server bootstrap-hostname\n"
                 "  unset server publication-domain\n"
-                "  unset server web-relay-pool\n"
             )
         if tokens[1] == "client":
             if len(tokens) == 2:
@@ -3376,7 +3369,6 @@ def _match_set(tokens, role, names=None):
             "public-hostname",
             "bootstrap-hostname",
             "publication-domain",
-            "web-relay-pool",
             "web-publishing",
         ]
         if len(tokens) < 3:
@@ -3386,7 +3378,6 @@ def _match_set(tokens, role, names=None):
                     "set server public-hostname <fqdn>",
                     "set server bootstrap-hostname <fqdn>",
                     "set server publication-domain <fqdn>",
-                    "set server web-relay-pool <start> <end>",
                     "set server web-publishing <enabled|disabled>",
                 ],
                 server_settings,
@@ -3400,7 +3391,6 @@ def _match_set(tokens, role, names=None):
                     "set server public-hostname <fqdn>",
                     "set server bootstrap-hostname <fqdn>",
                     "set server publication-domain <fqdn>",
-                    "set server web-relay-pool <start> <end>",
                     "set server web-publishing <enabled|disabled>",
                 ],
                 server_settings,
@@ -3413,17 +3403,6 @@ def _match_set(tokens, role, names=None):
                                   ["enabled","disabled"])
             return {"status":"ok","value":tokens[3],
                     "action":"review_server_web_publishing" if tokens[4:] else "set_server_web_publishing"}
-        if setting == "web-relay-pool":
-            review=len(tokens)==6 and tokens[-1]=="review"
-            bounds=tokens[3:5] if review else tokens[3:]
-            if len(bounds)!=2 or not all(re.fullmatch(r"[0-9]{1,5}",v) for v in bounds):
-                return incomplete("Expected two decimal port bounds.",
-                                  ["set server web-relay-pool <start> <end>"])
-            start,end=map(int,bounds)
-            if not 1024<start<=end<=65535 or end-start+1<4:
-                return {"status":"error","message":"Invalid private Relay pool bounds (at least four ports)."}
-            action="review_server_web_relay_pool" if review else "set_server_web_relay_pool"
-            return {"status":"ok","action":action,"start":start,"end":end}
         if len(tokens) < 4:
             return incomplete(
                 "Missing hostname.",
@@ -3491,7 +3470,6 @@ def _match_unset(tokens, role, names=None):
             "public-hostname",
             "bootstrap-hostname",
             "publication-domain",
-            "web-relay-pool",
         ]
         if len(tokens) < 3:
             return incomplete(
@@ -3500,7 +3478,6 @@ def _match_unset(tokens, role, names=None):
                     "unset server public-hostname",
                     "unset server bootstrap-hostname",
                     "unset server publication-domain",
-                    "unset server web-relay-pool",
                 ],
                 settings,
                 tip="drlink help unset",
@@ -3513,12 +3490,9 @@ def _match_unset(tokens, role, names=None):
                     "unset server public-hostname",
                     "unset server bootstrap-hostname",
                     "unset server publication-domain",
-                    "unset server web-relay-pool",
                 ],
                 settings,
             )
-        if setting=="web-relay-pool" and tokens[3:]==["review"]:
-            return {"status":"ok","action":"review_unset_server_web_relay_pool"}
         if len(tokens) > 3:
             return {"status": "error", "message": "Too many arguments."}
         if setting == "public-hostname":
@@ -3527,8 +3501,6 @@ def _match_unset(tokens, role, names=None):
             return {"status": "ok", "action": "unset_server_bootstrap_hostname"}
         if setting == "publication-domain":
             return {"status": "ok", "action": "unset_server_publication_domain"}
-        if setting == "web-relay-pool":
-            return {"status":"ok","action":"unset_server_web_relay_pool"}
     if resource == "enrollment":
         if len(tokens) < 3:
             return incomplete(
@@ -4607,7 +4579,6 @@ def _tab_desc_map(line, role, names=None, clients=None):
                 "public-hostname": "Optional public DNS hostname for published services",
                 "bootstrap-hostname": "Optional Zero-Touch HTTPS entry hostname (inherits public-hostname)",
                 "publication-domain": "DNS suffix for new web publication intent",
-                "web-relay-pool": "Disjoint private Relay port interval",
                 "web-publishing": "Publish web services by FQDN on TCP/80 and TCP/443",
             }, "named"
     if verb == "set" and len(filled) >= 2 and filled[1] == "client":
@@ -4630,7 +4601,6 @@ def _tab_desc_map(line, role, names=None, clients=None):
                 "public-hostname": "Remove public DNS hostname",
                 "bootstrap-hostname": "Remove Zero-Touch bootstrap hostname",
                 "publication-domain": "Remove publication suffix",
-                "web-relay-pool": "Remove unused private Relay pool",
             }, "named"
     if verb == "unset" and len(filled) >= 2 and filled[1] == "client":
         if len(filled) == 2:
@@ -5144,9 +5114,11 @@ def _canonical_completion(
                 return _filter(["name", "description"], prefix)
         if filled[1] == "server" and server:
             if len(filled) == 2:
-                return _filter(["public-hostname", "bootstrap-hostname", "publication-domain", "web-relay-pool",
+                return _filter(["public-hostname", "bootstrap-hostname", "publication-domain",
                                 "web-publishing"], prefix)
-            if filled[:3]==["set","server","web-relay-pool"] and len(filled)==5:
+            if filled[:3]==["set","server","web-publishing"] and len(filled)==3:
+                return _filter(["enabled", "disabled"],prefix)
+            if filled[:3]==["set","server","web-publishing"] and len(filled)==4:
                 return _filter(["review"],prefix)
         return []
     if verb == "unset":
@@ -5154,9 +5126,7 @@ def _canonical_completion(
             return _filter(_unset_resources(role), prefix)
         if filled[1] == "server" and server:
             if len(filled) == 2:
-                return _filter(["public-hostname", "bootstrap-hostname", "publication-domain", "web-relay-pool"], prefix)
-            if filled==["unset","server","web-relay-pool"]:
-                return _filter(["review"],prefix)
+                return _filter(["public-hostname", "bootstrap-hostname", "publication-domain"], prefix)
         return []
     if verb == "create":
         if len(filled) == 1:

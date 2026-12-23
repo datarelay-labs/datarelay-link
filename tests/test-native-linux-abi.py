@@ -109,7 +109,7 @@ class LinuxAbiTests(unittest.TestCase):
                     mock.patch("builtins.print") as emit:
                 self.assertEqual(ABI.main(), expected)
                 report = json.loads(emit.call_args.args[0])
-                self.assertEqual(len(report["assets"]), 8)
+                self.assertEqual(len(report["assets"]), 10)
                 self.assertEqual(check.call_count, 8)
         with mock.patch.object(ABI, "inspect_elf", side_effect=ValueError("bad ELF")), \
                 mock.patch.object(sys, "argv", ["check-native-linux-abi.py"]), \

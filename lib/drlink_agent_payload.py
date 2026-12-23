@@ -74,6 +74,10 @@ AGENT_LIB_FILES: tuple[str, ...] = (
     "drlink_agent_payload.py",
     "drlink_agent_residue.py",
     "drlink_mcp_runtime.py",
+    "drlink_web_publication.py",
+    "drlink_web_agent.py",
+    "drlink_web_files.py",
+    "frp_service_accounts.py",
 )
 
 # Subset used for live lineage proof. A mismatch here is a release blocker

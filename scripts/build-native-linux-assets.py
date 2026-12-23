@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the four Linux Rust assets with a pinned GLIBC baseline.
+"""Build the five Linux Rust assets with a pinned GLIBC baseline.
 Uses a fresh private build directory on the native host; no host package changes.
 """
 from __future__ import annotations
@@ -24,6 +24,7 @@ CRATES = ("drlink-egress", "drlink-mcp-runtime", "drlink-mcp-server")
 INPUTS = (SCRIPT, POLICY, ABI, *(f"native/{crate}/{name}"
           for crate in CRATES for name in ("Cargo.toml", "Cargo.lock", "src")))
 ASSETS = {"drlink-egress-worker": ("drlink-egress", 0o755),
+          "drlink-relay": ("drlink-egress", 0o755),
           "libdrlink_egress.so": ("drlink-egress", 0o644),
           "libdrlink_mcp_runtime.so": ("drlink-mcp-runtime", 0o644),
           "drlink-mcp-server": ("drlink-mcp-server", 0o755)}
@@ -83,6 +84,14 @@ def build(target, archive, offline):
         linker.write_text("#!/bin/sh\nexec " + shlex.quote(str(zig)) +
                           " cc -target " + zig_target + ' "$@"\n')
         linker.chmod(0o700)
+        # C and assembly in dependencies get the same compiler and baseline.
+        # Their own --target names the Rust triple, which Zig does not know.
+        compiler, archiver = work / "cc", work / "ar"
+        compiler.write_text("#!/bin/sh\nfor a do shift; case $a in --target=*) ;; *) set -- \"$@\" \"$a\" ;; esac; done\n"
+                            "exec " + shlex.quote(str(zig)) + " cc -target " + zig_target + ' "$@"\n')
+        archiver.write_text("#!/bin/sh\nexec " + shlex.quote(str(zig)) + ' ar "$@"\n')
+        for wrapper in (compiler, archiver):
+            wrapper.chmod(0o700)
         env = dict(os.environ)
         # A fresh target dir and explicit Cargo linker prevent reuse of
         # outputs linked on the host's newer libc. Reject compiler wrappers
@@ -92,12 +101,14 @@ def build(target, archive, offline):
                         "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_RUSTFLAGS",
                         "CARGO_BUILD_TARGET", "CARGO_BUILD_RUSTC", "CARGO_BUILD_RUSTC_WRAPPER",
                         "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER")
-                    or key.startswith("CARGO_TARGET_")):
+                    or key.startswith(("CARGO_TARGET_", "CC", "AR", "CFLAGS", "TARGET_", "HOST_"))):
                 env.pop(key)
         env.update(CARGO_TARGET_DIR=str(work / "cargo"), CARGO_INCREMENTAL="0",
                    CARGO_BUILD_JOBS="4", ZIG_GLOBAL_CACHE_DIR=str(work / "zig-global"),
                    ZIG_LOCAL_CACHE_DIR=str(work / "zig-local"))
         env["CARGO_TARGET_" + target.upper().replace("-", "_") + "_LINKER"] = str(linker)
+        env["CC_" + target.replace("-", "_")] = str(compiler)
+        env["AR_" + target.replace("-", "_")] = str(archiver)
         # Explicit encoded Rust flags take precedence over Cargo config
         # rustflags and ensure the target linker is the pinned wrapper.
         env["CARGO_ENCODED_RUSTFLAGS"] = "-Clinker=" + str(linker)
@@ -125,7 +136,7 @@ def build(target, archive, offline):
                       abi_audit=digest(ROOT / ABI))
         runtime = dict(common, cargo_locks={c: digest(ROOT / "native" / c / "Cargo.lock")
                        for c in CRATES[:2]},
-                       executables={"drlink-egress-worker": digest(staged / "drlink-egress-worker")},
+                       executables={n: digest(staged / n) for n in ("drlink-egress-worker", "drlink-relay")},
                        libraries={n: digest(staged / n) for n in ASSETS if n.endswith(".so")})
         mcp_src = ("native/drlink-mcp-server/Cargo.toml", "native/drlink-mcp-server/Cargo.lock",
                    "native/drlink-mcp-runtime/src/file_ops.rs",

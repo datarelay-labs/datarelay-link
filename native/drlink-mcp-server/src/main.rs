@@ -527,28 +527,7 @@ async fn oauth_metadata(
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
 ) -> Response {
-    let mut request = json!({"op":"oauth_metadata"});
-    // Only the explicitly selected private control adapter can arm/read
-    // this observation. Installed peers must belong to the canonical
-    // services. Never echo it in metadata or change OAuth admission.
-    if env::var("DRLINK_MCP_NATIVE_SOURCE_OBSERVER").as_deref() == Ok("1")
-        && uri.path() == "/.well-known/oauth-protected-resource/mcp"
-    {
-        let probe_values = headers.get_all("x-drlink-native-probe");
-        let mut values = probe_values.iter();
-        if let Some(nonce) = values.next().and_then(|v| v.to_str().ok()) {
-            if values.next().is_none()
-                && nonce.len() == 32
-                && nonce.bytes().all(|v| v.is_ascii_digit() || (b'a'..=b'f').contains(&v))
-            {
-                request["native_source_probe"] = json!({
-                    "nonce":nonce,"path":uri.path(),"peer":peer.ip().to_string(),
-                    "forwarded_headers":forwarded_header_map(&headers),
-                    "native_source":client_source(peer,&headers)
-                });
-            }
-        }
-    }
+    let request = json!({"op":"oauth_metadata"});
     let op = control_call(&state, request).await;
     let Ok(reply) = op else {
         return (
@@ -1375,9 +1354,6 @@ async fn run_control_adapter(socket: &PathBuf, owner: Option<&owner_watchdog::Ow
     if let Ok(root) = env::var("DRLINK_MCP_ROOT") {
         command.arg("--root").arg(root);
     }
-    if env::var("DRLINK_MCP_NATIVE_SOURCE_OBSERVER").as_deref() == Ok("1") {
-        command.arg("--observe-native-source");
-    }
     if let Some(owner) = owner {
         command.arg("--native-owner-unit").arg(owner.unit())
             .arg("--native-owner-pid").arg(std::process::id().to_string())
@@ -1487,6 +1463,12 @@ async fn run_server() {
         }
     };
     let child_pid = child.id().unwrap_or(0);
+    if let Err(error) = drop_privileges() {
+        eprintln!("DRLink MCP startup failed: {error}");
+        terminate_child(child).await;
+        remove_owned_control_socket(&socket, socket_identity);
+        std::process::exit(1);
+    }
     if let Some(watchdog) = owner.as_mut() {
         if let Err(error) = watchdog.activate(&bootstrap.control, child_pid).await {
             eprintln!("DRLink MCP native owner startup failed: {error}");
@@ -1511,6 +1493,33 @@ async fn run_server() {
     }
     terminate_child(child).await;
     remove_owned_control_socket(&socket, socket_identity);
+}
+
+/// The local control authority keeps running as root; from here on this
+/// process, which reads what the network sends, has no privilege left.
+fn drop_privileges() -> Result<(), String> {
+    let Ok(name) = env::var("DRLINK_MCP_RUN_AS") else { return Ok(()) };
+    let account = std::ffi::CString::new(name.clone()).map_err(|_| "invalid service account".to_string())?;
+    // Safety: single call on one thread at startup; the record is copied at once.
+    let (uid, gid) = unsafe {
+        let record = libc::getpwnam(account.as_ptr());
+        if record.is_null() {
+            return Err(format!("system account {name} is missing; run the Server update again"));
+        }
+        ((*record).pw_uid, (*record).pw_gid)
+    };
+    if uid == 0 || gid == 0 {
+        return Err(format!("system account {name} must not be root"));
+    }
+    // Safety: plain system calls; glibc applies the change to every thread.
+    let changed = unsafe {
+        libc::setgroups(0, std::ptr::null()) == 0
+            && libc::setgid(gid) == 0
+            && libc::setuid(uid) == 0
+            && libc::setuid(0) != 0
+            && libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
+    };
+    if changed { Ok(()) } else { Err("cannot give up root".into()) }
 }
 
 async fn bind_listener(listen: &str, port: u16) -> Result<TcpListener, String> {
@@ -1598,7 +1607,11 @@ async fn shutdown_signal() {
 async fn terminate_child(mut child: Child) {
     if let Some(pid) = child.id() {
         unsafe {
-            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            if libc::kill(pid as libc::pid_t, libc::SIGTERM) != 0 {
+                // It runs as root and this process no longer does. It stops by
+                // itself when its owner is gone, and with the service.
+                return;
+            }
         }
         if tokio::time::timeout(Duration::from_secs(5), child.wait())
             .await
