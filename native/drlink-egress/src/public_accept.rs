@@ -110,8 +110,8 @@ pub async fn serve(
     nonblocking(channel.as_raw_fd())?;
     // Drop the listener before closing the credit channel, so EOF is an
     // observable removal acknowledgement to the owner.
-    let channel = AsyncFd::new(channel)?;
-    let tcp_listener = AsyncFd::new(tcp_listener)?;
+    let channel = crate::watch_descriptor(channel)?;
+    let tcp_listener = crate::watch_descriptor(tcp_listener)?;
     ready()?;
     let mut completed = 0u64;
     loop {
@@ -181,7 +181,7 @@ pub async fn serve_registry(
 ) -> io::Result<()> {
     ipc::authenticate(channel.as_fd(), owner_uid)?;
     nonblocking(channel.as_raw_fd())?;
-    let channel = AsyncFd::new(channel)?;
+    let channel = crate::watch_descriptor(channel)?;
     let mut tasks = JoinSet::new();
     let mut listeners = std::collections::HashSet::new();
     let result = loop {
@@ -272,7 +272,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let (a, b) = pair();
         nonblocking(b.as_raw_fd()).unwrap();
-        let broker = AsyncFd::new(b).unwrap();
+        let broker = crate::watch_descriptor(b).unwrap();
         let (stop, rx) = watch::channel(false);
         let task = tokio::spawn(serve(
             listener.into(),

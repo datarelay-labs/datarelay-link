@@ -21,7 +21,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .enable_all()
             .build()?;
         runtime.block_on(async move {
-            let signal = tokio::io::unix::AsyncFd::new(stop_fd)?;
+            let signal = drlink_egress::watch_descriptor(stop_fd)?;
             let (tx, rx) = tokio::sync::watch::channel(false);
             let watcher = tokio::spawn(async move {
                 let _ = signal.readable().await;

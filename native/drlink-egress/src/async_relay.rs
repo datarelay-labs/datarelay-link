@@ -12,10 +12,43 @@ use std::{
 
 use tokio::{
     io::AsyncWriteExt,
-    net::TcpStream,
+    net::{TcpStream, UnixStream},
     sync::watch,
     time::{self, Instant},
 };
+
+/// A connected socket the relay can wait on and use without blocking.
+pub trait Stream: Send + Sync {
+    fn readable(&self) -> impl Future<Output = io::Result<()>> + Send;
+    fn writable(&self) -> impl Future<Output = io::Result<()>> + Send;
+    fn try_read(&self, buf: &mut [u8]) -> io::Result<usize>;
+    fn try_write(&self, buf: &[u8]) -> io::Result<usize>;
+    fn finish(&mut self) -> impl Future<Output = io::Result<()>> + Send;
+}
+
+macro_rules! stream {
+    ($socket:ty) => {
+        impl Stream for $socket {
+            fn readable(&self) -> impl Future<Output = io::Result<()>> + Send {
+                <$socket>::readable(self)
+            }
+            fn writable(&self) -> impl Future<Output = io::Result<()>> + Send {
+                <$socket>::writable(self)
+            }
+            fn try_read(&self, buf: &mut [u8]) -> io::Result<usize> {
+                <$socket>::try_read(self, buf)
+            }
+            fn try_write(&self, buf: &[u8]) -> io::Result<usize> {
+                <$socket>::try_write(self, buf)
+            }
+            fn finish(&mut self) -> impl Future<Output = io::Result<()>> + Send {
+                AsyncWriteExt::shutdown(self)
+            }
+        }
+    };
+}
+stream!(TcpStream);
+stream!(UnixStream);
 
 // Process-local aggregate payload occupancy, not allocated RSS or kernel
 // socket buffers. The single-threaded Worker serves snapshots on its private
@@ -151,9 +184,9 @@ where
 
 /// HTTP response mode never forwards client bytes after the request has
 /// already been framed, authorized and sent by the broker.
-pub async fn run_mode<F, Fut>(
-    mut client: TcpStream,
-    mut upstream: TcpStream,
+pub async fn run_mode<C: Stream, U: Stream, F, Fut>(
+    mut client: C,
+    mut upstream: U,
     interval: Duration,
     idle: Duration,
     mut authority: watch::Receiver<bool>,
@@ -224,13 +257,13 @@ where
         }
 
         if !response_only && !cr && c2u.is_empty() && uw {
-            if upstream.shutdown().await.is_err() {
+            if upstream.finish().await.is_err() {
                 break Outcome::IoError;
             }
             uw = false;
         }
         if !ur && u2c.is_empty() && cw {
-            if client.shutdown().await.is_err() {
+            if client.finish().await.is_err() {
                 break Outcome::IoError;
             }
             cw = false;
@@ -274,7 +307,7 @@ where
                         // Extra/pipelined request bytes are discarded. Never
                         // refresh the response idle deadline with client input.
                         if uw {
-                            let _ = upstream.shutdown().await;
+                            let _ = upstream.finish().await;
                             uw = false;
                         }
                     }

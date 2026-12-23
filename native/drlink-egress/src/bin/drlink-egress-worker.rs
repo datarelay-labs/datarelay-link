@@ -98,7 +98,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     runtime.block_on(async move {
         let mut term = signal(SignalKind::terminate())?;
         let mut interrupt = signal(SignalKind::interrupt())?;
-        let parent = parent.map(tokio::io::unix::AsyncFd::new).transpose()?;
+        let parent = parent.map(drlink_egress::watch_descriptor).transpose()?;
         let (tx, rx) = watch::channel(false);
         let watcher = tokio::spawn(async move {
             tokio::select! {

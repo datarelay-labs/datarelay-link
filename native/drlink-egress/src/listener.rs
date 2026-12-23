@@ -106,7 +106,7 @@ pub async fn serve_ready(
     {
         return Err(io::Error::last_os_error());
     }
-    let listener = AsyncFd::new(fd)?;
+    let listener = crate::watch_descriptor(fd)?;
     ready()?;
     let active = Arc::new(Mutex::new(HashSet::new()));
     let mut tasks = JoinSet::new();

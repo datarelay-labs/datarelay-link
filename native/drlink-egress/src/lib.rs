@@ -18,11 +18,23 @@ pub mod http_io;
 pub mod connect_setup;
 #[cfg(target_os = "linux")]
 pub mod client_hello;
+#[cfg(target_os = "linux")]
+pub mod router;
 
 use libc::{c_int, c_void, pollfd};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::time::{Duration, Instant};
+
+/// Wait for readiness of a descriptor this process owns.
+#[cfg(unix)]
+pub fn watch_descriptor(
+    fd: std::os::fd::OwnedFd,
+) -> std::io::Result<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>> {
+    // Safety: OwnedFd always reports the same descriptor and keeps it open
+    // until it is dropped, which is what registration requires.
+    Ok(unsafe { tokio::io::unix::AsyncFd::register(fd) }?)
+}
 
 const MAX_BUFFER: usize = 256 * 1024;
 const CHUNK: usize = 64 * 1024;

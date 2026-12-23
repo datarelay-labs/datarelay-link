@@ -230,7 +230,7 @@ pub(crate) async fn serve_managed(
     {
         return Err(io::Error::last_os_error());
     }
-    let channel = AsyncFd::new(fd)?;
+    let channel = crate::watch_descriptor(fd)?;
     let received = tokio::select! {
         biased;
         _ = stopped(&mut stop) => return Err(io::Error::new(io::ErrorKind::Interrupted, "egress runtime stopping")),

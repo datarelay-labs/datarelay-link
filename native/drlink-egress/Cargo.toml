@@ -12,4 +12,6 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 libc = "=0.2.191"
 
-tokio = { version = "=1.35.1", features = ["rt", "macros", "net", "time", "sync", "io-util", "signal"] }
+tokio = { version = "=1.51.6", features = ["rt", "rt-multi-thread", "macros", "net", "time", "sync", "io-util", "signal"] }
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = "=1.0.157"

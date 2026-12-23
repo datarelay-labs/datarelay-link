@@ -9,7 +9,7 @@ type Parse<'a> = Result<Option<&'a [u8]>, i32>;
 fn u16_at(b: &[u8], i: usize) -> usize {
     u16::from_be_bytes([b[i], b[i + 1]]) as usize
 }
-fn body(b: &[u8]) -> Parse<'_> {
+fn body(b: &[u8], ech: bool) -> Parse<'_> {
     if b.len() < 34 {
         return Err(-5);
     }
@@ -47,7 +47,7 @@ fn body(b: &[u8]) -> Parse<'_> {
         }
         let ext = &b[i..i + size];
         i += size;
-        if typ == 0xfe0d {
+        if typ == 0xfe0d && !ech {
             return Err(-9);
         }
         if typ != 0 {
@@ -92,7 +92,33 @@ fn body(b: &[u8]) -> Parse<'_> {
     Ok(sni)
 }
 
-fn parse(buf: &[u8], out: &mut [u8]) -> i32 {
+/// The name a visitor asks for. Encrypted ClientHello is accepted here because
+/// current browsers always send its extension; only the outer name routes.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ServerName {
+    Incomplete,
+    Name(String),
+    Absent,
+    Invalid,
+}
+
+pub fn server_name(buf: &[u8]) -> ServerName {
+    let mut out = [0u8; 258];
+    match parse(buf, &mut out, true) {
+        INCOMPLETE => ServerName::Incomplete,
+        NO_SNI => ServerName::Absent,
+        SNI => {
+            let n = u16_at(&out, 0);
+            match std::str::from_utf8(&out[2..2 + n]) {
+                Ok(name) => ServerName::Name(name.to_ascii_lowercase()),
+                Err(_) => ServerName::Invalid,
+            }
+        }
+        _ => ServerName::Invalid,
+    }
+}
+
+fn parse(buf: &[u8], out: &mut [u8], ech: bool) -> i32 {
     // A single complete record needs no handshake copy. Multi-record
     // messages are assembled once per parse under the existing cap.
     let mut pos = 0;
@@ -138,7 +164,7 @@ fn parse(buf: &[u8], out: &mut [u8]) -> i32 {
         if h.len() > size {
             return -4;
         }
-        return match body(&h[4..]) {
+        return match body(&h[4..], ech) {
             Err(code) => code,
             Ok(None) => NO_SNI,
             Ok(Some(name)) => {
@@ -171,5 +197,6 @@ pub unsafe extern "C" fn drlink_parse_client_hello_v1(
     parse(
         std::slice::from_raw_parts(buf, len),
         std::slice::from_raw_parts_mut(out, cap),
+        false,
     )
 }
