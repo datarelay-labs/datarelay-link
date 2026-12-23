@@ -4672,6 +4672,87 @@ class ControlPlane:
             "effective": action,
         }
 
+    def compile_remote_access(self, destination: str, protocol: str, port: int) -> dict:
+        """``evaluate_remote_access`` for one service and every source at once.
+
+        Returns the source networks an enforcement point needs to reach the same
+        decision without the database: ``policy`` is ``open``, ``whitelist`` or
+        ``blacklist``; each source carries the time its Rule stops counting.
+        """
+        from drlink_v24 import get_access_policy, rule_matches_service
+
+        policy = get_access_policy(self, "remote")
+        if policy["mode"] is None:
+            closed = self._legacy_unmigrated("remote")
+            return {"policy": "whitelist" if closed else "open", "sources": []}
+        if str(policy["enforcement"]).strip().lower() == "disabled":
+            return {"policy": "open", "sources": []}
+        mode = str(policy["mode"]).strip().lower()
+        if mode not in ("whitelist", "blacklist"):
+            return {"policy": "whitelist", "sources": []}
+        named = self.get_object(destination)
+        address = destination
+        try:
+            address = str(ipaddress.ip_address(destination))
+        except ValueError:
+            if named and named["type"] == "managed_endpoint":
+                own = [a["address"] for a in self.endpoint_addresses(named["name"])
+                       if membership_eligible(a["address"]) and a["active"]]
+                address = own[0] if own else destination
+        wire = "tcp" if str(protocol).lower() in ("http", "https") else str(protocol).lower()
+        until_by_net = {}
+        for rule in self.conn.execute("SELECT * FROM policy_rules WHERE plane = 'remote' ORDER BY name"):
+            # An expired Rule stays listed with its time: it admits nothing new
+            # and does not end what it admitted. Disabling it does.
+            if not _rule_expiry.rule_in_effect(rule, ignore_expiry=True) or not rule_matches_service(
+                    self, rule["id"], wire, port):
+                continue
+            if not any(
+                self._ref_matches_ip(d["ref_kind"], d["ref_id"], address, role="destination")
+                or (named and d["ref_kind"] == "object" and d["ref_id"] == named["id"])
+                for d in self.conn.execute(
+                    "SELECT ref_kind, ref_id FROM rule_destinations WHERE rule_id = ?", (rule["id"],))
+            ):
+                continue
+            until = _rule_expiry.expires_epoch(rule)
+            for source in self.conn.execute(
+                "SELECT ref_kind, ref_id FROM rule_sources WHERE rule_id = ?", (rule["id"],)
+            ):
+                for net in self._ref_networks(source["ref_kind"], source["ref_id"]):
+                    if net in until_by_net and (until is None or until_by_net[net] is None):
+                        until_by_net[net] = None
+                    else:
+                        until_by_net[net] = max(until, until_by_net.get(net, until)) if until is not None else None
+        return {"policy": mode, "sources": [
+            {"net": net, **({} if until is None else {"until": until})}
+            for net, until in sorted(until_by_net.items())
+        ]}
+
+    def _ref_networks(self, kind: str, ref_id: str) -> set:
+        """Every network ``_ref_matches_ip`` accepts for this reference."""
+        if kind == "object":
+            row = self.conn.execute("SELECT * FROM objects WHERE id = ?", (ref_id,)).fetchone()
+            members = [row] if row else []
+        else:
+            row = self.conn.execute("SELECT id FROM object_groups WHERE id = ?", (ref_id,)).fetchone()
+            members = self._expand_group_members(row["id"], set()) if row else []
+        networks = set()
+        for obj in members:
+            if obj["type"] == "managed_endpoint":
+                values = [a["address"] for a in self.conn.execute(
+                    "SELECT address, scope, active FROM endpoint_addresses WHERE endpoint_object_id = ?", (obj["id"],))
+                    if a["active"] and a["scope"] not in ("loopback", "link-local", "special")]
+            elif obj["type"] in ("host", "network"):
+                values = self._object_values(obj["id"])
+            else:
+                continue
+            for value in values:
+                try:
+                    networks.add(str(ipaddress.ip_network(value, strict=False)))
+                except ValueError:
+                    continue
+        return networks
+
     def _published_for_destination(self, dest_ip: str, proto: str, port: int, dest_obj: Optional[sqlite3.Row]) -> Optional[dict]:
         for svc in self.conn.execute(
             "SELECT * FROM published_services WHERE enabled = 1 AND released = 0"

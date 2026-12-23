@@ -7,7 +7,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         collections::HashMap,
         os::fd::{FromRawFd, OwnedFd},
         path::PathBuf,
-        time::Duration,
     };
     use tokio::{
         signal::unix::{signal, SignalKind},
@@ -31,7 +30,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         frontend_uids: uids(take("frontend-uids")?)?,
         max_connections: take("max-connections")?.parse()?,
         max_per_lane: take("max-per-agent")?.parse()?,
-        max_silence: Duration::from_secs(take("max-silence")?.parse()?),
+        access_log: Some(PathBuf::from(take("access-log")?)),
     };
     if !options.is_empty() || config.max_connections == 0 || config.max_per_lane == 0 {
         return Err("invalid relay configuration".into());

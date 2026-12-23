@@ -1029,6 +1029,37 @@ def decision_integrity_check(conn: sqlite3.Connection) -> None:
             raise DatabaseCorruptError(str(row[0]) if row else "integrity_check failed")
         if conn.execute("PRAGMA foreign_key_check(%s)" % quoted).fetchone():
             raise DatabaseCorruptError("foreign key check failed (%s)" % name)
+    if "access_policies" in tables:
+        blocked = [ref for ref in unresolved_references(conn) if ref["widens"]]
+        if blocked:
+            raise DatabaseCorruptError("rule %(rule)s has a %(part)s that no longer exists" % blocked[0])
+
+
+def unresolved_references(conn: sqlite3.Connection) -> list:
+    """Remote Access Rule references that point at nothing.
+
+    These columns name one of two tables, so no foreign key covers them. In a
+    WHITELIST such a reference matches nobody and can only narrow access. In a
+    BLACKLIST it would let through what the Rule was written to stop, so there
+    ``widens`` is true and no decision may be made from this database.
+    """
+    row = conn.execute("SELECT mode, enforcement FROM access_policies WHERE plane='remote'").fetchone()
+    widens = bool(row) and str(row[0] or "").lower() == "blacklist" and str(row[1] or "").lower() != "disabled"
+    found = []
+    for part, table, one, many in (
+            ("source", "rule_sources", "objects", "object_groups"),
+            ("destination", "rule_destinations", "objects", "object_groups"),
+            ("service", "rule_service_refs", "service_objects", "service_groups")):
+        found += [(row[0], part) for row in conn.execute(
+            "SELECT r.name FROM %s x JOIN policy_rules r ON r.id=x.rule_id WHERE r.plane='remote' AND r.enabled "
+            "AND NOT EXISTS (SELECT 1 FROM %s o WHERE o.id=x.ref_id AND x.ref_kind IN ('object','service_object')) "
+            "AND NOT EXISTS (SELECT 1 FROM %s g WHERE g.id=x.ref_id AND x.ref_kind IN ('group','object_group','service_group'))"
+            % (table, one, many))]
+    found += [(row[0], "group member") for row in conn.execute(
+        "SELECT g.name FROM object_group_members m JOIN object_groups g ON g.id=m.group_id "
+        "WHERE m.member_kind='object' AND NOT EXISTS (SELECT 1 FROM objects o WHERE o.id=m.member_id) "
+        "OR m.member_kind!='object' AND NOT EXISTS (SELECT 1 FROM object_groups o WHERE o.id=m.member_id)")]
+    return [{"rule": name, "part": part, "widens": widens} for name, part in found]
 
 
 @contextmanager

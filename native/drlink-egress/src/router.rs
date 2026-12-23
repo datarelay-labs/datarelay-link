@@ -1,14 +1,15 @@
 //! Public web data plane. It holds visitor connections and nothing else: the
-//! management process publishes one view per Agent, and every admission is
-//! decided from the current view in memory.
+//! authority process publishes one view per Agent, and every admission is
+//! decided from the current view in memory once the authority confirms it.
 //!
 //! * The unit of change is one Agent's lane. Replacing it ends exactly the
 //!   connections the new view no longer allows, and the reply is sent after
 //!   they have ended.
 //! * FRPS asks this process before it serves a proxy or a connection, so a
 //!   local connection that did not pass admission here is refused.
-//! * Nothing is admitted before a view is published, after the publisher has
-//!   been silent for too long, or from a view of another Server epoch.
+//! * Every admission waits for a verification of the current authority that
+//!   started after the connection arrived. Without one it is refused. Nothing
+//!   is admitted on the strength of an earlier answer.
 use crate::{
     async_relay::{self, Mode, Stream},
     client_hello::{server_name, ServerName},
@@ -17,17 +18,28 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
-    io,
+    io::{self, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    os::unix::fs::OpenOptionsExt,
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard,
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpSocket, TcpStream, UnixListener, UnixStream},
     sync::{watch, Notify, Semaphore},
     time::{self, Instant},
+};
+use tokio_rustls::{
+    rustls::{
+        pki_types::{pem::PemObject, CertificateDer, ServerName as OriginName},
+        ClientConfig, RootCertStore,
+    },
+    TlsConnector,
 };
 
 const MAX_HEAD: usize = 64 * 1024;
@@ -35,6 +47,7 @@ const MAX_FRAME: usize = 4 * 1024 * 1024;
 const PREAMBLE: Duration = Duration::from_secs(10);
 const CONNECT: Duration = Duration::from_secs(5);
 const SETTLE: Duration = Duration::from_secs(5);
+const VERIFY: Duration = Duration::from_secs(2);
 const CONTROL_IDLE: Duration = Duration::from_secs(3600);
 
 #[derive(Debug, Clone)]
@@ -44,7 +57,7 @@ pub struct Config {
     pub frontend_uids: Vec<u32>,
     pub max_connections: usize,
     pub max_per_lane: usize,
-    pub max_silence: Duration,
+    pub access_log: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -75,12 +88,29 @@ pub enum Policy {
     Open,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Scheme {
+    Http,
+    Https,
+}
+
+/// A TLS origin is reached with this name and trust only; there is no fallback
+/// to the system's public authorities.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Origin {
+    tls_name: String,
+    trust_pem: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Route {
     id: String,
     host: String,
     serve: Serve,
+    scheme: Scheme,
     proxy: String,
     port: u16,
     idle: u64,
@@ -89,11 +119,16 @@ pub struct Route {
     sources: Vec<Source>,
     #[serde(default)]
     origin_host: Option<String>,
+    #[serde(default)]
+    origin_tls: Option<Origin>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Lane {
+    owner: String,
+    /// Loopback address only this Agent's FRPS listens on.
+    address: Ipv4Addr,
     /// TLS name of this Agent's private control connection.
     control_name: String,
     control_port: u16,
@@ -107,12 +142,15 @@ pub struct Lane {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 enum Command {
+    /// Start a publisher session. Another epoch means the Server's state was
+    /// replaced, so nothing published before may remain.
     Begin { epoch: String },
-    Publish { epoch: String, lane: String, sequence: u64, view: Lane },
-    Withdraw { epoch: String, lane: String, sequence: u64 },
-    Sync { epoch: String, lanes: HashMap<String, u64> },
-    Alive { epoch: String },
+    Publish { lane: String, view: Lane },
+    Withdraw { lane: String },
+    /// Withdraw every lane that is not listed.
+    Sync { lanes: HashSet<String> },
     Status,
+    Verified { id: u64, ok: bool },
 }
 
 #[derive(Clone, Copy)]
@@ -153,6 +191,31 @@ impl Net {
 struct Compiled {
     route: Route,
     sources: Vec<(Net, Option<u64>)>,
+    origin: Option<OriginTls>,
+}
+
+#[derive(Clone)]
+struct OriginTls {
+    connector: TlsConnector,
+    name: OriginName<'static>,
+}
+
+impl OriginTls {
+    fn new(origin: &Origin) -> Option<Self> {
+        let mut trust = RootCertStore::empty();
+        for certificate in CertificateDer::pem_slice_iter(origin.trust_pem.as_bytes()) {
+            trust.add(certificate.ok()?).ok()?;
+        }
+        if trust.is_empty() {
+            return None;
+        }
+        let mut config = ClientConfig::builder().with_root_certificates(trust).with_no_client_auth();
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Some(Self {
+            connector: TlsConnector::from(Arc::new(config)),
+            name: OriginName::try_from(origin.tls_name.clone()).ok()?,
+        })
+    }
 }
 
 impl Compiled {
@@ -172,7 +235,6 @@ impl Compiled {
 
 struct Published {
     view: Lane,
-    sequence: u64,
     routes: HashMap<String, Compiled>,
 }
 
@@ -198,15 +260,20 @@ struct Active {
 struct State {
     epoch: Option<String>,
     lanes: HashMap<String, Published>,
-    /// Highest sequence seen, kept after withdrawal so nothing older returns.
-    seen: HashMap<String, u64>,
     hosts: HashMap<String, (String, String)>,
     controls: HashMap<String, String>,
     gates: HashMap<String, String>,
     expected: HashMap<SocketAddr, (String, String)>,
     active: HashMap<u64, Active>,
     next: u64,
-    alive: Option<Instant>,
+}
+
+/// Which verification requests the authority has answered.
+#[derive(Clone, Copy, Default)]
+struct Answered {
+    connected: bool,
+    confirmed: u64,
+    refused: u64,
 }
 
 pub struct Router {
@@ -214,6 +281,13 @@ pub struct Router {
     state: Mutex<State>,
     ended: Notify,
     preamble: Semaphore,
+    /// Admissions that asked for a verification so far.
+    asked: AtomicU64,
+    ask: Notify,
+    answered: watch::Sender<Answered>,
+    /// The newest publisher connection; an older one stops when this moves.
+    publisher: watch::Sender<u64>,
+    log: Option<std::sync::mpsc::SyncSender<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,14 +296,26 @@ enum Refusal {
     Denied,
     Busy,
     Unavailable,
+    Unverified,
 }
 
 impl Refusal {
+    fn reason(self) -> &'static str {
+        match self {
+            Refusal::Unknown => "SERVICE_NOT_PUBLISHED",
+            Refusal::Denied => "SOURCE_NOT_ALLOWED",
+            Refusal::Busy => "CONNECTION_LIMIT",
+            Refusal::Unavailable => "SERVICE_UNAVAILABLE",
+            Refusal::Unverified => "AUTHORIZATION_UNVERIFIED",
+        }
+    }
+
     fn response(self) -> &'static [u8] {
         match self {
             Refusal::Unknown => b"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 25\r\nConnection: close\r\n\r\nService is not published\n",
             Refusal::Denied => b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 24\r\nConnection: close\r\n\r\nAccess is not permitted\n",
             Refusal::Busy => b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 25\r\nRetry-After: 1\r\nConnection: close\r\n\r\nConnection limit reached\n",
+            Refusal::Unverified => b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 33\r\nRetry-After: 5\r\nConnection: close\r\n\r\nAuthorization cannot be verified\n",
             Refusal::Unavailable => b"HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: 23\r\nConnection: close\r\n\r\nService is unavailable\n",
         }
     }
@@ -240,10 +326,11 @@ struct Ticket {
     router: Arc<Router>,
     id: u64,
     lane: String,
-    port: u16,
+    address: SocketAddr,
     proxy: String,
     idle: Duration,
     origin_host: Option<String>,
+    origin: Option<OriginTls>,
     end: watch::Receiver<bool>,
 }
 
@@ -270,9 +357,10 @@ fn hostname(text: &str) -> bool {
     token(text, 253) && !text.contains('_') && !text.bytes().any(|b| b.is_ascii_uppercase())
 }
 
-fn compile(view: Lane, sequence: u64) -> Result<Published, String> {
+fn compile(view: Lane) -> Result<Published, String> {
     if !hostname(&view.control_name) || view.control_port == 0 || !token(&view.gate, 128)
-        || view.gate.len() < 32 || !token(&view.identity, 128) || view.routes.len() > 4096
+        || view.gate.len() < 32 || !view.address.is_loopback() || view.address == Ipv4Addr::LOCALHOST
+        || !token(&view.owner, 128) || !token(&view.identity, 128) || view.routes.len() > 4096
     {
         return Err("invalid lane".into());
     }
@@ -281,7 +369,10 @@ fn compile(view: Lane, sequence: u64) -> Result<Published, String> {
     for route in &view.routes {
         if !token(&route.id, 128) || !hostname(&route.host) || !token(&route.proxy, 128)
             || route.port == 0 || route.port == view.control_port || route.idle == 0
-            || route.idle > 86_400 || route.origin_host.as_deref().is_some_and(|h| !hostname(h))
+            || route.idle > 86_400
+            || route.serve == Serve::Passthrough && (route.scheme != Scheme::Https || route.origin_tls.is_some())
+            || route.origin_host.as_deref().is_some_and(|h| h.is_empty() || h.len() > 260
+                || !h.bytes().all(|b| b.is_ascii_alphanumeric() || b"-.:[]".contains(&b)))
         {
             return Err(format!("invalid route {}", route.id));
         }
@@ -290,14 +381,18 @@ fn compile(view: Lane, sequence: u64) -> Result<Published, String> {
             let net = Net::parse(&source.net).ok_or_else(|| format!("invalid source in route {}", route.id))?;
             sources.push((net, source.until));
         }
+        let origin = match &route.origin_tls {
+            Some(origin) => Some(OriginTls::new(origin).ok_or_else(|| format!("invalid origin trust in route {}", route.id))?),
+            None => None,
+        };
         if !hosts.insert(route.host.clone()) || !ports.insert(route.port)
             || !proxies.insert(route.proxy.clone())
-            || routes.insert(route.id.clone(), Compiled { route: route.clone(), sources }).is_some()
+            || routes.insert(route.id.clone(), Compiled { route: route.clone(), sources, origin }).is_some()
         {
             return Err(format!("duplicate route {}", route.id));
         }
     }
-    Ok(Published { view, sequence, routes })
+    Ok(Published { view, routes })
 }
 
 impl State {
@@ -316,16 +411,13 @@ impl State {
 
     fn collision(&self, name: &str, lane: &Published) -> Option<String> {
         for (other, current) in self.lanes.iter().filter(|(other, _)| other.as_str() != name) {
-            let ports: HashSet<u16> = current.view.routes.iter().map(|r| r.port)
-                .chain([current.view.control_port]).collect();
             if current.view.control_name == lane.view.control_name || current.view.gate == lane.view.gate
-                || ports.contains(&lane.view.control_port)
-                || lane.view.routes.iter().any(|r| ports.contains(&r.port)
-                    || r.host == current.view.control_name
+                || current.view.address == lane.view.address
+                || lane.view.routes.iter().any(|r| r.host == current.view.control_name
                     || self.hosts.get(&r.host).is_some_and(|(owner, _)| owner == other))
                 || self.hosts.contains_key(&lane.view.control_name)
             {
-                return Some(format!("name or port already belongs to {other}"));
+                return Some(format!("name or address already belongs to {other}"));
             }
         }
         None
@@ -356,12 +448,61 @@ impl State {
 
 impl Router {
     pub fn new(config: Config) -> Arc<Self> {
+        let log = config.access_log.clone().map(access_log);
         Arc::new(Self {
             preamble: Semaphore::new(config.max_connections.max(1)),
             config,
             state: Mutex::new(State::default()),
             ended: Notify::new(),
+            asked: AtomicU64::new(0),
+            ask: Notify::new(),
+            answered: watch::channel(Answered::default()).0,
+            publisher: watch::channel(0).0,
+            log,
         })
+    }
+
+    /// Ask whether the published views are the current authority. The answer
+    /// covers this call only if the authority began to look after it was made.
+    async fn verified(&self) -> bool {
+        let mut answered = self.answered.subscribe();
+        let mine = self.asked.fetch_add(1, Ordering::AcqRel) + 1;
+        self.ask.notify_one();
+        let answer = async {
+            loop {
+                let now = *answered.borrow_and_update();
+                if !now.connected {
+                    return false;
+                }
+                if now.confirmed >= mine {
+                    return true;
+                }
+                if now.refused >= mine || answered.changed().await.is_err() {
+                    return false;
+                }
+            }
+        };
+        time::timeout(VERIFY * 2, answer).await.unwrap_or(false)
+    }
+
+    fn record(&self, host: &str, source: IpAddr, refusal: Option<Refusal>) {
+        let Some(log) = &self.log else { return };
+        let (owner, service, proxy) = {
+            let state = self.lock();
+            state.hosts.get(host).and_then(|(lane, id)| {
+                let lane = state.lanes.get(lane)?;
+                Some((lane.view.owner.clone(), id.clone(), lane.routes.get(id)?.route.proxy.clone()))
+            }).unwrap_or_default()
+        };
+        let line = json!({
+            "timestamp": SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()),
+            "client_id": owner, "service_id": service, "proxy_name": proxy, "hostname": host,
+            "source_ip": source.to_canonical().to_string(),
+            "decision": if refusal.is_none() { "ALLOW" } else { "DENY" },
+            "reason": refusal.map_or("POLICY_ALLOWED", Refusal::reason),
+        });
+        // A full queue must not delay visitors; the file is a record, not a gate.
+        let _ = log.try_send(line.to_string());
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -386,100 +527,78 @@ impl Router {
 
     fn apply(&self, command: Command) -> Result<(Vec<u64>, Value), String> {
         let mut state = self.lock();
-        let known = |state: &State, epoch: &str| {
-            if state.epoch.as_deref() == Some(epoch) { Ok(()) } else { Err("epoch is not current".to_string()) }
-        };
-        let mut extra = json!({});
+        if state.epoch.is_none() && !matches!(command, Command::Begin { .. } | Command::Status) {
+            return Err("no session".into());
+        }
         match command {
             Command::Status => {
-                let now = Instant::now();
                 let lanes: HashMap<&String, Value> = state.lanes.iter().map(|(name, lane)| {
                     let count = |f: fn(&Kind) -> bool| state.active.values()
                         .filter(|a| &a.lane == name && f(&a.kind)).count();
-                    (name, json!({"sequence": lane.sequence, "routes": lane.routes.len(),
+                    (name, json!({"routes": lane.routes.len(),
                         "tunnels": count(|k| *k == Kind::Control),
                         "connections": count(|k| matches!(k, Kind::Visitor(..)))}))
                 }).collect();
-                return Ok((Vec::new(), json!({"epoch": state.epoch, "lanes": lanes,
-                    "silence": state.alive.map(|t| now.saturating_duration_since(t).as_secs())})));
+                return Ok((Vec::new(), json!({"epoch": state.epoch, "lanes": lanes})));
             }
+            Command::Verified { .. } => return Err("unexpected answer".into()),
             Command::Begin { epoch } => {
                 if !token(&epoch, 128) {
                     return Err("invalid epoch".into());
                 }
                 if state.epoch.as_deref() != Some(&epoch) {
                     state.lanes.clear();
-                    state.seen.clear();
                     state.epoch = Some(epoch);
                 }
             }
-            Command::Alive { epoch } => known(&state, &epoch)?,
-            Command::Publish { epoch, lane, sequence, view } => {
-                known(&state, &epoch)?;
+            Command::Publish { lane, view } => {
                 if !token(&lane, 128) {
                     return Err("invalid lane name".into());
                 }
-                let seen = state.seen.get(&lane).copied().unwrap_or(0);
-                let same = state.lanes.get(&lane).is_some_and(|p| p.sequence == sequence && p.view == view);
-                if sequence < seen || sequence == seen && !same {
-                    return Err("lane view is older than the current one".into());
-                }
-                let published = compile(view, sequence)?;
+                let published = compile(view)?;
                 if let Some(reason) = state.collision(&lane, &published) {
                     return Err(reason);
                 }
-                state.seen.insert(lane.clone(), sequence);
                 state.lanes.insert(lane, published);
             }
-            Command::Withdraw { epoch, lane, sequence } => {
-                known(&state, &epoch)?;
-                if sequence < state.seen.get(&lane).copied().unwrap_or(0) {
-                    return Err("withdrawal is older than the current view".into());
-                }
-                state.seen.insert(lane.clone(), sequence);
+            Command::Withdraw { lane } => {
                 state.lanes.remove(&lane);
             }
-            Command::Sync { epoch, lanes } => {
-                known(&state, &epoch)?;
-                state.lanes.retain(|name, _| lanes.contains_key(name));
-                let missing: Vec<&String> = lanes.iter()
-                    .filter(|(name, seq)| state.lanes.get(*name).map_or(true, |p| p.sequence != **seq))
-                    .map(|(name, _)| name).collect();
-                extra = json!({"missing": missing});
-            }
+            Command::Sync { lanes } => state.lanes.retain(|name, _| lanes.contains(name)),
         }
-        state.alive = Some(Instant::now());
         state.index();
-        Ok((state.fence(), extra))
+        Ok((state.fence(), json!({})))
     }
 
-    async fn command(&self, line: &[u8]) -> Value {
-        let result = match serde_json::from_slice::<Command>(line) {
-            Err(error) => Err(format!("invalid command: {error}")),
-            Ok(command) => match self.apply(command) {
-                Err(reason) => Err(reason),
-                Ok((ids, mut extra)) => self.settle(ids).await.map(|ended| {
-                    extra["ok"] = json!(true);
-                    extra["ended"] = json!(ended);
-                    extra
-                }),
-            },
+    async fn command(&self, command: Command) -> Value {
+        let result = match self.apply(command) {
+            Err(reason) => Err(reason),
+            Ok((ids, mut reply)) => self.settle(ids).await.map(|ended| {
+                reply["ok"] = json!(true);
+                reply["ended"] = json!(ended);
+                reply
+            }),
         };
         result.unwrap_or_else(|reason| json!({"ok": false, "error": reason}))
     }
 
-    fn register(self: &Arc<Self>, state: &mut State, lane: &str, kind: Kind, port: u16, proxy: &str,
-                idle: Duration, origin_host: Option<String>) -> Ticket {
+    fn register(self: &Arc<Self>, state: &mut State, lane: &str, kind: Kind, route: Option<&str>) -> Ticket {
         let (end, watch) = watch::channel(true);
         state.next += 1;
         let id = state.next;
-        let identity = state.lanes[lane].view.identity.clone();
+        let published = &state.lanes[lane];
+        let identity = published.view.identity.clone();
+        let found = route.map(|id| &published.routes[id]);
+        let ticket = Ticket {
+            router: self.clone(), id, lane: lane.into(), end: watch,
+            address: (published.view.address, found.map_or(published.view.control_port, |r| r.route.port)).into(),
+            proxy: found.map_or(String::new(), |r| r.route.proxy.clone()),
+            idle: found.map_or(CONTROL_IDLE, |r| Duration::from_secs(r.route.idle)),
+            origin_host: found.and_then(|r| r.route.origin_host.clone()),
+            origin: found.and_then(|r| r.origin.clone()),
+        };
         state.active.insert(id, Active { lane: lane.into(), kind, identity, end, expected: None });
-        Ticket { router: self.clone(), id, lane: lane.into(), port, proxy: proxy.into(), idle, origin_host, end: watch }
-    }
-
-    fn fresh(&self, state: &State) -> bool {
-        state.alive.is_some_and(|at| at.elapsed() <= self.config.max_silence)
+        ticket
     }
 
     /// Visitor TLS and admitted connections have the same limits separately, so
@@ -499,9 +618,6 @@ impl Router {
     fn admit(self: &Arc<Self>, host: &str, serve: Serve, source: IpAddr, outer: bool) -> Result<Ticket, Refusal> {
         let mut state = self.lock();
         let (lane, id) = state.hosts.get(host).cloned().ok_or(Refusal::Unknown)?;
-        if !self.fresh(&state) {
-            return Err(Refusal::Unavailable);
-        }
         let found = &state.lanes[&lane].routes[&id];
         if found.route.serve != serve {
             return Err(Refusal::Unknown);
@@ -509,13 +625,11 @@ impl Router {
         if !outer && !found.allows(source, false) {
             return Err(Refusal::Denied);
         }
-        let (port, proxy) = (found.route.port, found.route.proxy.clone());
-        let (idle, origin) = (Duration::from_secs(found.route.idle), found.route.origin_host.clone());
         if !self.room(&state, &lane, outer) {
             return Err(Refusal::Busy);
         }
-        let kind = if outer { Kind::Outer(id) } else { Kind::Visitor(id, source) };
-        Ok(self.register(&mut state, &lane, kind, port, &proxy, idle, origin))
+        let kind = if outer { Kind::Outer(id.clone()) } else { Kind::Visitor(id.clone(), source) };
+        Ok(self.register(&mut state, &lane, kind, Some(&id)))
     }
 
     /// Open the private relay port. FRPS will ask about exactly this socket.
@@ -529,7 +643,7 @@ impl Router {
             active.expected = Some(local);
             state.expected.insert(local, (ticket.lane.clone(), ticket.proxy.clone()));
         }
-        let stream = Self::while_allowed(ticket, socket.connect(SocketAddr::from((Ipv4Addr::LOCALHOST, ticket.port)))).await?;
+        let stream = Self::while_allowed(ticket, socket.connect(ticket.address)).await?;
         stream.set_nodelay(true)?;
         Ok(stream)
     }
@@ -580,25 +694,33 @@ impl Router {
             }
         }).await??;
         drop(preamble);
-        let control = {
-            let mut state = self.lock();
-            match state.controls.get(&name).cloned() {
-                Some(lane) => {
-                    let port = state.lanes[&lane].view.control_port;
-                    Some(self.register(&mut state, &lane, Kind::Control, port, "", CONTROL_IDLE, None))
-                }
-                None => None,
-            }
+        let (control, passthrough) = {
+            let state = self.lock();
+            let route = state.hosts.get(&name).and_then(|(lane, id)| state.lanes.get(lane)?.routes.get(id));
+            (state.controls.contains_key(&name), route.is_some_and(|r| r.route.serve == Serve::Passthrough))
         };
-        if let Some(ticket) = control {
-            let mut upstream = Self::while_allowed(&ticket, TcpStream::connect((Ipv4Addr::LOCALHOST, ticket.port))).await?;
+        if (control || passthrough) && !self.verified().await {
+            self.record(&name, source, Some(Refusal::Unverified));
+            return Err(io::ErrorKind::ConnectionRefused.into());
+        }
+        if control {
+            let ticket = {
+                let mut state = self.lock();
+                let lane = state.controls.get(&name).cloned().ok_or(io::ErrorKind::ConnectionRefused)?;
+                self.register(&mut state, &lane, Kind::Control, None)
+            };
+            let mut upstream = Self::while_allowed(&ticket, TcpStream::connect(ticket.address)).await?;
             upstream.set_nodelay(true)?;
             Self::while_allowed(&ticket, upstream.write_all(&hello)).await?;
             Self::relay(ticket, client, upstream).await;
             return Ok(());
         }
         let refused = |_| io::Error::from(io::ErrorKind::ConnectionRefused);
-        match self.admit(&name, Serve::Passthrough, source, false) {
+        let admitted = self.admit(&name, Serve::Passthrough, source, false);
+        if passthrough {
+            self.record(&name, source, admitted.as_ref().err().copied());
+        }
+        match admitted {
             Ok(ticket) => {
                 let mut upstream = self.upstream(&ticket).await?;
                 Self::while_allowed(&ticket, upstream.write_all(&hello)).await?;
@@ -627,19 +749,65 @@ impl Router {
         let Some(head) = Head::parse(&buf[..end]) else {
             return Err(io::ErrorKind::InvalidData.into());
         };
-        let ticket = match self.admit(&head.host, Serve::Http, head.source, false) {
-            Ok(ticket) => ticket,
-            Err(reason) => return client.write_all(reason.response()).await,
+        let admitted = if self.verified().await {
+            self.admit(&head.host, Serve::Http, head.source, false)
+        } else {
+            Err(Refusal::Unverified)
         };
-        let mut upstream = match self.upstream(&ticket).await {
-            Ok(stream) => stream,
-            Err(_) => return client.write_all(Refusal::Unavailable.response()).await,
+        let ticket = match (admitted, self.scheme(&head.host)) {
+            (Ok(_), Some(Scheme::Https)) if !head.secure => {
+                let reply = format!("HTTP/1.1 308 Permanent Redirect\r\nLocation: https://{}{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    head.host, head.target());
+                return client.write_all(reply.as_bytes()).await;
+            }
+            (Ok(_), Some(Scheme::Http)) if head.secure => {
+                self.record(&head.host, head.source, Some(Refusal::Unknown));
+                return client.write_all(Refusal::Unknown.response()).await;
+            }
+            (Ok(ticket), _) => ticket,
+            (Err(reason), _) => {
+                self.record(&head.host, head.source, Some(reason));
+                return client.write_all(reason.response()).await;
+            }
         };
+        let connected = match self.upstream(&ticket).await {
+            Ok(stream) => match &ticket.origin {
+                Some(origin) => {
+                    let step = async { origin.connector.connect(origin.name.clone(), stream).await };
+                    Self::while_allowed(&ticket, step).await.map(|s| Err(Box::new(s)))
+                }
+                None => Ok(Ok(stream)),
+            },
+            Err(error) => Err(error),
+        };
+        let Ok(connected) = connected else {
+            self.record(&head.host, head.source, Some(Refusal::Unavailable));
+            return client.write_all(Refusal::Unavailable.response()).await;
+        };
+        self.record(&head.host, head.source, None);
         let mut out = head.forward(ticket.origin_host.as_deref());
         out.extend_from_slice(&buf[end..]);
-        Self::while_allowed(&ticket, upstream.write_all(&out)).await?;
-        Self::relay(ticket, client, upstream).await;
+        match connected {
+            Ok(mut plain) => {
+                Self::while_allowed(&ticket, plain.write_all(&out)).await?;
+                Self::relay(ticket, client, plain).await;
+            }
+            Err(mut origin) => {
+                Self::while_allowed(&ticket, async {
+                    origin.write_all(&out).await?;
+                    origin.flush().await
+                }).await?;
+                relay_tls(client, *origin, ticket.idle, ticket.end.clone()).await;
+                drop(ticket);
+            }
+        }
         Ok(())
+    }
+
+    fn scheme(&self, host: &str) -> Option<Scheme> {
+        let state = self.lock();
+        let (lane, id) = state.hosts.get(host)?;
+        Some(state.lanes.get(lane)?.routes.get(id)?.route.scheme)
     }
 
     /// FRPS plugin decision. Anything not positively expected is refused.
@@ -690,7 +858,7 @@ impl Router {
                     return Ok(());
                 }
             }
-            let reply: &str = if self.gate(&path, &buf[end..end + length]) {
+            let reply: &str = if self.verified().await && self.gate(&path, &buf[end..end + length]) {
                 r#"{"reject":false,"unchange":true}"#
             } else {
                 r#"{"reject":true,"reject_reason":"not authorized"}"#
@@ -702,17 +870,80 @@ impl Router {
         }
     }
 
-    async fn publisher(self: Arc<Self>, mut client: UnixStream) -> io::Result<()> {
+    /// The authority's one connection: it publishes views and answers whether
+    /// they are current. A newer connection replaces it, its loss or silence
+    /// leaves nothing to admit by, and admitted connections are not affected.
+    async fn publisher(self: Arc<Self>, client: UnixStream) {
+        let mut session = self.publisher.subscribe();
+        let mut mine = 0;
+        self.publisher.send_modify(|current| {
+            *current += 1;
+            mine = *current;
+        });
+        session.mark_unchanged();
+        let refuse = |router: &Self| router.answered.send_modify(|a| {
+            a.connected = false;
+            a.refused = router.asked.load(Ordering::Acquire);
+        });
+        refuse(&self);
+        let result = tokio::select! {
+            _ = session.changed() => return,
+            result = self.converse(client) => result,
+        };
+        if let Err(error) = result {
+            eprintln!("authority connection ended: {error}");
+        }
+        if *self.publisher.borrow() == mine {
+            refuse(&self);
+        }
+    }
+
+    async fn converse(&self, mut client: UnixStream) -> io::Result<()> {
         let mut buf = Vec::new();
+        let mut question: Option<(u64, u64, Instant)> = None;
+        let (mut number, mut sent) = (0u64, 0u64);
         loop {
             while let Some(at) = buf.iter().position(|b| *b == b'\n') {
                 let line: Vec<u8> = buf.drain(..=at).collect();
-                let mut reply = self.command(&line).await.to_string();
-                reply.push('\n');
-                client.write_all(reply.as_bytes()).await?;
+                let reply = match serde_json::from_slice::<Command>(&line) {
+                    Err(error) => json!({"ok": false, "error": format!("invalid command: {error}")}),
+                    Ok(Command::Verified { id, ok }) => {
+                        let Some((_, upto, _)) = question.take().filter(|(n, _, _)| *n == id) else {
+                            return Err(io::Error::new(io::ErrorKind::InvalidData, "answer to another question"));
+                        };
+                        self.answered.send_modify(|a| if ok { a.confirmed = upto } else { a.refused = upto });
+                        continue;
+                    }
+                    // Views are complete once the authority says so; until then
+                    // there is nothing to verify against.
+                    Ok(Command::Sync { lanes }) => {
+                        let reply = self.command(Command::Sync { lanes }).await;
+                        // Whoever asked before this was already refused.
+                        sent = self.asked.load(Ordering::Acquire);
+                        self.answered.send_modify(|a| a.connected = true);
+                        reply
+                    }
+                    Ok(command) => self.command(command).await,
+                };
+                client.write_all(format!("{reply}\n").as_bytes()).await?;
             }
-            if buf.len() > MAX_FRAME || client.read_buf(&mut buf).await? == 0 {
-                return Ok(());
+            if buf.len() > MAX_FRAME {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let asked = self.asked.load(Ordering::Acquire);
+            if question.is_none() && asked > sent && self.answered.borrow().connected {
+                number += 1;
+                sent = asked;
+                question = Some((number, asked, Instant::now() + VERIFY));
+                client.write_all(format!("{{\"verify\":{number}}}\n").as_bytes()).await?;
+            }
+            let deadline = question.map(|(_, _, at)| at);
+            tokio::select! {
+                read = client.read_buf(&mut buf) => if read? == 0 { return Ok(()) },
+                _ = self.ask.notified(), if question.is_none() => {}
+                _ = async { time::sleep_until(deadline.unwrap_or_else(Instant::now)).await }, if deadline.is_some() => {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "no answer to a verification"));
+                }
             }
         }
     }
@@ -781,13 +1012,18 @@ struct Head<'a> {
     fields: Vec<(&'a str, &'a str)>,
     host: String,
     source: IpAddr,
+    secure: bool,
 }
 
 impl<'a> Head<'a> {
+    fn target(&self) -> &str {
+        self.request.split(' ').nth(1).filter(|t| t.starts_with('/')).unwrap_or("/")
+    }
+
     fn parse(head: &'a [u8]) -> Option<Self> {
         let mut lines = std::str::from_utf8(head).ok()?.trim_end_matches("\r\n").split("\r\n");
         let request = lines.next()?;
-        let (mut host, mut source, mut fields) = (None, None, Vec::new());
+        let (mut host, mut source, mut secure, mut fields) = (None, None, None, Vec::new());
         for line in lines {
             let (name, value) = line.split_once(':')?;
             let value = value.trim();
@@ -796,6 +1032,12 @@ impl<'a> Head<'a> {
             }
             if name.eq_ignore_ascii_case("x-drlink-source") {
                 if source.replace(value.parse::<IpAddr>().ok()?).is_some() {
+                    return None;
+                }
+                continue;
+            }
+            if name.eq_ignore_ascii_case("x-drlink-scheme") {
+                if secure.replace(match value { "https" => true, "http" => false, _ => return None }).is_some() {
                     return None;
                 }
                 continue;
@@ -810,7 +1052,7 @@ impl<'a> Head<'a> {
             port.parse::<u16>().ok()?;
             host = name.to_string();
         }
-        Some(Self { request, fields, host, source: source? })
+        Some(Self { request, fields, host, source: source?, secure: secure? })
     }
 
     fn forward(&self, origin_host: Option<&str>) -> Vec<u8> {
@@ -829,6 +1071,75 @@ impl<'a> Head<'a> {
         out.push_str("\r\n\r\n");
         out.into_bytes()
     }
+}
+
+/// Relay one admitted request to a TLS origin.
+async fn relay_tls<U>(client: UnixStream, origin: U, idle: Duration, mut end: watch::Receiver<bool>)
+where
+    U: AsyncRead + AsyncWrite + Send,
+{
+    async fn pump<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(mut from: R, mut to: W, used: &watch::Sender<Instant>) -> io::Result<()> {
+        let mut buf = vec![0u8; 32 * 1024];
+        loop {
+            let n = from.read(&mut buf).await?;
+            if n == 0 {
+                return to.shutdown().await;
+            }
+            to.write_all(&buf[..n]).await?;
+            to.flush().await?;
+            used.send_replace(Instant::now());
+        }
+    }
+    let used = watch::channel(Instant::now()).0;
+    let (client_read, client_write) = tokio::io::split(client);
+    let (origin_read, origin_write) = tokio::io::split(origin);
+    let quiet = async {
+        loop {
+            let until = *used.borrow() + idle;
+            if Instant::now() >= until {
+                return;
+            }
+            time::sleep_until(until).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = end.wait_for(|allowed| !*allowed) => {}
+        _ = quiet => {}
+        // The response decides the exchange: once it is complete, an unread
+        // request body no longer matters.
+        _ = async {
+            let up = pump(client_read, origin_write, &used);
+            let down = pump(origin_read, client_write, &used);
+            tokio::pin!(up, down);
+            tokio::select! {
+                _ = &mut down => {}
+                result = &mut up => if result.is_ok() { let _ = (&mut down).await; },
+            }
+        } => {}
+    }
+}
+
+fn access_log(path: PathBuf) -> std::sync::mpsc::SyncSender<String> {
+    const LIMIT: u64 = 5 * 1024 * 1024;
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<String>(4096);
+    std::thread::spawn(move || {
+        let open = || std::fs::OpenOptions::new().create(true).append(true).mode(0o640).open(&path);
+        let mut file = open().ok();
+        for line in receiver {
+            if file.as_ref().and_then(|f| f.metadata().ok()).is_some_and(|m| m.len() >= LIMIT) {
+                for n in (1..5).rev() {
+                    let _ = std::fs::rename(path.with_extension(format!("jsonl.{n}")), path.with_extension(format!("jsonl.{}", n + 1)));
+                }
+                let _ = std::fs::rename(&path, path.with_extension("jsonl.1"));
+                file = open().ok();
+            }
+            if file.as_mut().map_or(true, |f| writeln!(f, "{line}").is_err()) {
+                file = open().ok();
+            }
+        }
+    });
+    sender
 }
 
 #[cfg(test)]

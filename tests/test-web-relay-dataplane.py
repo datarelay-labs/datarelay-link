@@ -9,6 +9,7 @@ stream module. Without them nothing is executed and the test says so.
 """
 import json
 import os
+import queue
 import shutil
 import socket
 import ssl
@@ -80,28 +81,80 @@ class Origin:
             conn.close()
 
 
+class Authority:
+    """The relay's publisher: sends views and answers "is this still current?"."""
+
+    def __init__(self, path, epoch):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(20)
+        self.sock.connect(str(path))
+        self.current, self.asked, self.replies, self.closed = True, 0, queue.Queue(), False
+        self.lock, self.calls = threading.Lock(), threading.Lock()
+        threading.Thread(target=self.read, daemon=True).start()
+        assert self.call({"op": "begin", "epoch": epoch})["ok"]
+
+    def send(self, message):
+        with self.lock:
+            self.sock.sendall(json.dumps(message).encode() + b"\n")
+
+    def read(self):
+        self.sock.settimeout(None)
+        try:
+            for line in self.sock.makefile("rb"):
+                message = json.loads(line)
+                if "verify" in message:
+                    self.asked += 1
+                    if self.current is not None:
+                        self.send({"op": "verified", "id": message["verify"], "ok": self.current})
+                else:
+                    self.replies.put(message)
+        except OSError:
+            pass
+        self.closed = True
+
+    def call(self, command):
+        with self.calls:
+            self.send(command)
+            return self.replies.get(timeout=20)
+
+    def close(self):
+        self.sock.shutdown(socket.SHUT_RDWR)
+        self.sock.close()
+
+
 @unittest.skipIf(MISSING, "NOT_RUN: missing " + ", ".join(MISSING))
 class WebRelayDataPlane(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.dir = Path(tempfile.mkdtemp(prefix="drlink-dp-"))
-        cls.procs, cls.lanes, cls.sequence = [], {}, 0
+        cls.procs, cls.lanes = [], {}
         cls.cert("web", "*.apps.test")
         cls.cert("pass", "secret.pass.test")
-        cls.front, cls.gate = port(), port()
+        cls.front, cls.plain, cls.gate = port(), port(), port()
         cls.relay_sockets()
         cls.start_relay()
         cls.start_nginx()
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(cls.dir / "pass.pem", cls.dir / "pass.key")
-        cls.origins = {n: Origin(n) for n in ("a1", "a2", "b1", "b2")}
+        cls.origins = {n: Origin(n) for n in ("a1", "a2", "an", "b1", "b2")}
         cls.origins["ap"] = Origin("ap", ctx)
-        cls.add_lane("a", {"a1": "a1.apps.test", "a2": "a2.apps.test", "ap": "secret.pass.test"})
+        cls.cert("ca-origin", "ca-origin")
+        cls.cert("inside", "inside.corp.test", "ca-origin")
+        inside = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        inside.load_cert_chain(cls.dir / "inside.pem", cls.dir / "inside.key")
+        cls.origins["as"] = Origin("as", inside)
+        cls.add_lane("a", {"a1": "a1.apps.test", "a2": "a2.apps.test", "ap": "secret.pass.test", "as": "as.apps.test", "an": "an.plain.test"})
         cls.add_lane("b", {"b1": "b1.apps.test"})
         cls.client = ssl.create_default_context()
         cls.client.check_hostname, cls.client.verify_mode = False, ssl.CERT_NONE
-        for host in ("a1", "a2", "b1"):
-            cls.wait(host + ".apps.test")
+        try:
+            for host in ("a1", "a2", "as", "b1"):
+                cls.wait(host + ".apps.test")
+        except AssertionError:
+            for name in ("log", "nginx.log", "connections.jsonl"):
+                print("---", name, "\n".join((cls.dir / name).read_text().splitlines()[-25:]), file=sys.stderr)
+            cls.tearDownClass()
+            raise
 
     @classmethod
     def tearDownClass(cls):
@@ -160,23 +213,20 @@ class WebRelayDataPlane(unittest.TestCase):
         uid = str(os.getuid())
         cls.relay = cls.spawn(sys.executable, "-c", code, BIN["relay"], "--inner-tls", cls.dir / "inner.sock",
                               "--publisher-uids", uid, "--frontend-uids", uid, "--max-connections", 2000,
-                              "--max-per-agent", 1000, "--max-silence", 60, pass_fds=fds)
-        cls.epoch = epoch
-        assert cls.control({"op": "begin", "epoch": epoch})["ok"]
+                              "--max-per-agent", 1000, "--access-log", cls.dir / "connections.jsonl", pass_fds=fds)
+        cls.start_authority(epoch)
+
+    @classmethod
+    def start_authority(cls, epoch="one"):
+        cls.authority = Authority(cls.dir / "control.sock", epoch)
+        for name in cls.lanes:
+            cls.publish(name)
+        reply = cls.authority.call({"op": "sync", "lanes": sorted(cls.lanes)})
+        assert reply["ok"], reply
 
     @classmethod
     def control(cls, command):
-        with socket.socket(socket.AF_UNIX) as s:
-            s.settimeout(10)
-            s.connect(str(cls.dir / "control.sock"))
-            s.sendall(json.dumps(command).encode() + b"\n")
-            data = b""
-            while not data.endswith(b"\n"):
-                part = s.recv(65536)
-                if not part:
-                    raise OSError("relay closed the control connection")
-                data += part
-        return json.loads(data)
+        return cls.authority.call(command)
 
     @classmethod
     def start_nginx(cls):
@@ -192,23 +242,27 @@ http { access_log off; client_body_temp_path %(d)s/t1; proxy_temp_path %(d)s/t2;
     ssl_certificate %(d)s/web.pem; ssl_certificate_key %(d)s/web.key;
     location / { proxy_pass http://unix:%(d)s/http.sock:; proxy_http_version 1.1; proxy_buffering off;
       proxy_set_header Host $host; proxy_set_header X-DRLink-Source $proxy_protocol_addr;
-      proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection $up; proxy_read_timeout 1h; } } }
-""" % {"d": d, "p": cls.front})
+      proxy_set_header X-DRLink-Scheme https;
+      proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection $up; proxy_read_timeout 1h; } }
+  server { listen 127.0.0.1:%(plain)d;
+    location / { proxy_pass http://unix:%(d)s/http.sock:; proxy_http_version 1.1;
+      proxy_set_header Host $host; proxy_set_header X-DRLink-Source $remote_addr; proxy_set_header X-DRLink-Scheme http; } } }
+""" % {"d": d, "p": cls.front, "plain": cls.plain})
         subprocess.run([NGINX, "-p", str(d), "-c", str(d / "n.conf")], check=True, capture_output=True)
 
     @classmethod
     def add_lane(cls, name, services):
         cls.cert("ca-" + name, "ca-" + name)
-        lane = {"name": name, "control": port(), "admin": port(), "ports": {}, "services": dict(services),
+        lane = {"name": name, "address": "127.80.0.%d" % (len(cls.lanes) + 2), "control": port(), "admin": port(), "ports": {}, "services": dict(services),
                 "gate": name + "-" + os.urandom(24).hex(), "sources": ["127.0.0.0/8"]}
         cls.cert("srv-" + name, name + ".lane.test", "ca-" + name)
         cls.cert("cli-" + name, "agent-" + name, "ca-" + name)
         (cls.dir / ("tok-" + name)).write_text(os.urandom(24).hex())
         # A fixed pool: adding a service must not touch the FRPS process.
         lane["pool"] = [port() for _ in range(8)]
-        (cls.dir / ("frps-%s.toml" % name)).write_text("""bindAddr="127.0.0.1"
+        (cls.dir / ("frps-%s.toml" % name)).write_text("""bindAddr="%(address)s"
 bindPort=%(control)d
-proxyBindAddr="127.0.0.1"
+proxyBindAddr="%(address)s"
 allowPorts=[%(allow)s]
 %(auth)s
 transport.tls.force=true
@@ -221,6 +275,7 @@ ops=["Login","NewProxy","NewUserConn"]
         cls.lanes[name] = lane
         lane["frps"] = cls.spawn(BIN["frps"], "-c", "frps-%s.toml" % name)
         cls.publish(name)
+        assert cls.control({"op": "sync", "lanes": sorted(cls.lanes)})["ok"]
         lane["frpc"] = cls.spawn(BIN["frpc"], "-c", "frpc-%s.toml" % name)
         return lane
 
@@ -239,11 +294,15 @@ transport.tls.trustedCaFile="%(d)s/ca-%(n)s.pem" """ % {"d": cls.dir, "n": name,
         lane = cls.lanes[name]
         for service in lane["services"]:
             lane["ports"].setdefault(service, next(p for p in lane["pool"] if p not in lane["ports"].values()))
-        cls.sequence += 1
         routes = [{"id": s, "host": h, "serve": "passthrough" if h.endswith("pass.test") else "http", "proxy": s,
+                   "scheme": "http" if h.endswith("plain.test") else "https",
                    "port": lane["ports"][s], "idle": 600, "policy": "whitelist",
-                   "sources": [{"net": n} for n in lane["sources"]]} for s, h in lane["services"].items()]
-        reply = cls.control({"op": "publish", "epoch": cls.epoch, "lane": name, "sequence": cls.sequence, "view": {
+                   "sources": [{"net": n} for n in lane["sources"]],
+                   **({"origin_tls": {"tls_name": lane.get("tls_name", "inside.corp.test"),
+                                      "trust_pem": (cls.dir / "ca-origin.pem").read_text()}} if s == "as" else {})}
+                  for s, h in lane["services"].items()]
+        reply = cls.control({"op": "publish", "lane": name, "view": {
+            "owner": "agent-" + name, "address": lane["address"],
             "control_name": name + ".lane.test", "control_port": lane["control"], "identity": lane.get("identity", "one"),
             "gate": lane["gate"], "routes": routes}})
         assert reply["ok"], reply
@@ -371,7 +430,7 @@ webServer.password="local-only-admin"
             self.publish("a")
 
     def test_2_local_account_cannot_bypass_policy(self):
-        with socket.create_connection(("127.0.0.1", self.lanes["a"]["ports"]["a1"]), 5) as s:
+        with socket.create_connection((self.lanes["a"]["address"], self.lanes["a"]["ports"]["a1"]), 5) as s:
             s.settimeout(5)
             try:
                 s.sendall(b"GET / HTTP/1.1\r\nHost: a1.apps.test\r\n\r\n")
@@ -441,8 +500,7 @@ webServer.password="local-only-admin"
 
     def test_7_revocation_ends_the_tunnel(self):
         held = self.websocket("b1.apps.test")
-        type(self).sequence += 1
-        reply = self.control({"op": "withdraw", "epoch": self.epoch, "lane": "b", "sequence": self.sequence})
+        reply = self.control({"op": "withdraw", "lane": "b"})
         self.assertTrue(reply["ok"], reply)
         self.assertGreaterEqual(reply["ended"], 3, "tunnel, visitor TLS and stream")
         held.settimeout(1)
@@ -455,11 +513,126 @@ webServer.password="local-only-admin"
         self.relay.wait()
         began = time.monotonic()
         self.start_relay()
-        for name in self.lanes:
-            self.publish(name)
         for host in ("a1.apps.test", "b1.apps.test"):
             self.wait(host)
         print("\nrecovery after relay SIGKILL: %.1f s" % (time.monotonic() - began))
+
+    def plain_get(self, host):
+        with socket.create_connection(("127.0.0.1", self.plain), 10) as s:
+            s.sendall(b"GET /x?y=1 HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n" % host.encode())
+            return b"".join(iter(lambda: s.recv(65536), b""))
+
+    def test_81_schemes_and_tls_origin(self):
+        self.assertEqual(self.get("as.apps.test")[1], b"as|")
+        self.lanes["a"]["tls_name"] = "other.corp.test"
+        try:
+            self.publish("a")
+            self.assertEqual(self.get("as.apps.test")[0], 502, "a different origin name is not accepted")
+        finally:
+            del self.lanes["a"]["tls_name"]
+            self.publish("a")
+        self.assertIn(b"200 OK", self.plain_get("an.plain.test").split(b"\r\n")[0])
+        self.assertEqual(self.get("a1.apps.test", extra=b"X-DRLink-Scheme: http\r\n")[1], b"a1|")
+        redirect = self.plain_get("as.apps.test")
+        self.assertIn(b"308", redirect.split(b"\r\n")[0])
+        self.assertIn(b"location: https://as.apps.test/x?y=1\r\n", redirect.lower())
+
+    def test_82_no_admission_without_current_authority(self):
+        """Existing streams stay; nothing new is admitted, whatever way the authority fails."""
+        held = self.websocket("a1.apps.test")
+        opaque = self.connect("secret.pass.test")
+        self.addCleanup(opaque.close)
+
+        def refused(limit):
+            began = time.monotonic()
+            self.assertEqual(self.get("a1.apps.test")[0], 503)
+            with self.assertRaises((OSError, IndexError)):
+                self.get("secret.pass.test")
+            self.assertLess(time.monotonic() - began, limit)
+            held.sendall(b"still")
+            self.assertEqual(held.recv(16), b"still")
+
+        self.authority.current = False
+        refused(1)
+        self.authority.current = True
+        self.assertEqual(self.get("a1.apps.test")[0], 200)
+        self.authority.current = None
+        refused(9)
+        time.sleep(0.2)
+        self.assertTrue(self.authority.closed, "an authority that does not answer is dropped")
+        refused(1)
+        self.start_authority()
+        self.assertEqual(self.get("a1.apps.test")[0], 200)
+        self.authority.close()
+        refused(1)
+        self.start_authority()
+        self.assertEqual(self.get("a1.apps.test")[0], 200)
+        held.sendall(b"same stream")
+        self.assertEqual(held.recv(16), b"same stream")
+        opaque.sendall(b"GET / HTTP/1.1\r\nHost: secret.pass.test\r\n\r\n")
+        self.assertIn(b"200 OK", opaque.recv(4096), "a passthrough connection survived too")
+
+    def test_83_withdrawal_races_with_arrivals(self):
+        """Once a withdrawal is acknowledged, no request may reach the origin and no stream may live."""
+        for _ in range(15):
+            stop, late, acknowledged = threading.Event(), [], [None]
+
+            def arrive():
+                while not stop.is_set():
+                    try:
+                        s = self.connect("b1.apps.test")
+                    except OSError:
+                        continue
+                    try:
+                        s.sendall(b"GET /ws HTTP/1.1\r\nHost: b1.apps.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+                        if b"101" not in s.recv(4096):
+                            continue
+                        while True:
+                            began = time.monotonic()
+                            s.sendall(b"x")
+                            if not s.recv(16):
+                                break
+                            if acknowledged[0] and began > acknowledged[0]:
+                                late.append(began - acknowledged[0])
+                                break
+                    except OSError:
+                        pass
+                    finally:
+                        s.close()
+
+            threads = [threading.Thread(target=arrive) for _ in range(12)]
+            for t in threads:
+                t.start()
+            time.sleep(0.15)
+            sources, self.lanes["b"]["sources"] = self.lanes["b"]["sources"], ["192.0.2.0/24"]
+            self.publish("b")
+            acknowledged[0] = time.monotonic()
+            time.sleep(0.1)
+            stop.set()
+            for t in threads:
+                t.join(20)
+            self.assertEqual(late, [])
+            self.lanes["b"]["sources"] = sources
+            self.publish("b")
+        self.wait("b1.apps.test")
+
+    def test_84_access_log(self):
+        self.lanes["a"]["sources"] = ["127.0.0.3/32"]
+        try:
+            self.publish("a")
+            self.get("a1.apps.test")
+            self.get("a1.apps.test", source="127.0.0.3")
+        finally:
+            self.lanes["a"]["sources"] = ["127.0.0.0/8"]
+            self.publish("a")
+        time.sleep(0.3)
+        path = self.dir / "connections.jsonl"
+        self.assertEqual(path.stat().st_mode & 0o027, 0)
+        rows = [json.loads(l) for l in path.read_text().splitlines()]
+        last = [(r["client_id"], r["service_id"], r["hostname"], r["source_ip"], r["decision"], r["reason"]) for r in rows[-2:]]
+        self.assertEqual(last, [("agent-a", "a1", "a1.apps.test", "127.0.0.1", "DENY", "SOURCE_NOT_ALLOWED"),
+                                ("agent-a", "a1", "a1.apps.test", "127.0.0.3", "ALLOW", "POLICY_ALLOWED")])
+        self.assertIn("AUTHORIZATION_UNVERIFIED", {r["reason"] for r in rows})
 
     def test_9_concurrency(self):
         for users in (1, 30, 100, 300):
