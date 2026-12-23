@@ -676,17 +676,25 @@ class RequestSpoolMaintenance:
         itself on a large database. The service repeats it once per interval
         and whenever the file or its schema changed.
         """
+        now = time.monotonic()
         with self._lock:
             checked = self._checked
-        if (checked is not None and checked[0] == str(path)
-                and time.monotonic() - checked[2] < self.INTERVAL_SECONDS):
+            due = checked is not None and now - checked[2] >= self.INTERVAL_SECONDS
+            if due:
+                # One request repeats it; those beside it go on with the last receipt.
+                self._checked = (checked[0], checked[1], now)
+        if checked is not None and checked[0] == str(path) and not due:
             conn = open_unchanged_control_db(path, checked[1])
             if conn is not None:
                 return conn
-        started = time.monotonic()
-        conn = open_control_db(root)
+        try:
+            conn = open_control_db(root)
+        except BaseException:
+            with self._lock:
+                self._checked = None
+            raise
         with self._lock:
-            self._checked = (str(path), control_db_receipt(path, conn), started)
+            self._checked = (str(path), control_db_receipt(path, conn), now)
         return conn
 
     def maintain(self, plane):

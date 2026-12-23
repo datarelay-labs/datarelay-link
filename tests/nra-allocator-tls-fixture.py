@@ -258,7 +258,7 @@ def install_full_connection_experiment(module, pool):
     import drlink_control_plane as control
     local = threading.local()
     original_open = control.open_control_db
-    original_request = module.Allocator.open_ai_request_plane
+    original_request = module.Allocator.open_request_plane
     original_close = module._close_control_plane
 
     @wraps(original_open)
@@ -314,7 +314,7 @@ def install_full_connection_experiment(module, pool):
         pool.release(*entry)
 
     control.open_control_db = open_db
-    module.Allocator.open_ai_request_plane = open_request
+    module.Allocator.open_request_plane = open_request
     module._close_control_plane = close_request
 
 
@@ -774,7 +774,7 @@ class AllocatorStageProfile:
         import drlink_control_db as db
 
         self.wrap(module, "_open_control_plane", "request_plane_open")
-        self.wrap(module.Allocator, "open_ai_request_plane", "ai_init_admitted")
+        self.wrap(module.Allocator, "open_request_plane", "ai_init_admitted")
         self.wrap(module, "_close_control_plane", "request_plane_close")
         self.wrap(module.Allocator, "load_nonces", "nonce_load")
         self.wrap(module.Allocator, "save_nonces", "nonce_save")

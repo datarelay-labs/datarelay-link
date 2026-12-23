@@ -124,7 +124,7 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
 
         with mock.patch.object(self.mod,"_open_control_plane",side_effect=gated):
             with ThreadPoolExecutor(max_workers=4) as pool:
-                futures = [pool.submit(self.allocator.open_ai_request_plane) for _ in range(4)]
+                futures = [pool.submit(self.allocator.open_request_plane) for _ in range(4)]
                 try:
                     entered.wait(timeout=5)
                     with lock:
@@ -144,7 +144,7 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
                     p.close()
         with mock.patch.object(self.mod,"_open_control_plane",side_effect=RuntimeError("fixture")):
             with self.assertRaisesRegex(RuntimeError,"fixture"):
-                self.allocator.open_ai_request_plane()
+                self.allocator.open_request_plane()
         self.assertTrue(self.allocator._ai_init_gate.acquire(blocking=False))
         self.allocator._ai_init_gate.release()
 
@@ -157,7 +157,7 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
         opened = []
 
         def request():
-            plane = self.allocator.open_ai_request_plane()
+            plane = self.allocator.open_request_plane()
             self.assertIsNotNone(plane)
             opened.append(plane)
             return plane
@@ -189,7 +189,7 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
                 # A complete check that fails still refuses the request.
                 schedule._checked = None
                 check.side_effect = db.DatabaseCorruptError("fixture")
-                self.assertIsNone(self.allocator.open_ai_request_plane())
+                self.assertIsNone(self.allocator.open_request_plane())
                 self.assertIsNone(schedule._checked)
         finally:
             for plane in opened:
@@ -489,7 +489,7 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
                 opened._db_file_ident.return_value = (
                     (-1, -1) if case == "changed-live-inode" else
                     None if case == "unknown-inode" else opened._db_ident)
-                with mock.patch.object(self.allocator, "open_ai_request_plane",
+                with mock.patch.object(self.allocator, "open_request_plane",
                                        return_value=opened), \
                      mock.patch.object(self.mod.MGMT_SYNC, "resume_deferred_ai_claim",
                                        return_value=(200, {"jobs": []})) as resume:
@@ -530,7 +530,7 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
             resume.assert_not_called()
         self.assertEqual(handler.send_json.call_args.args[0], 503)
         # The new DB itself remains usable; the old admission alone is refused.
-        opened = self.allocator.open_ai_request_plane()
+        opened = self.allocator.open_request_plane()
         self.assertIsNotNone(opened)
         try:
             self.assertEqual(opened.conn.execute(

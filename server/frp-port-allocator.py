@@ -2268,7 +2268,13 @@ class Allocator:
         ensure_secret_dir(self.enrollments_dir, 0o700)
         ensure_secret_dir(self.bootstrap_dir, 0o700)
 
-    def open_ai_request_plane(self):
+    def open_request_plane(self):
+        """The plane of one request, on a connection of its own.
+
+        A complete open reads the whole database, history included, and happens
+        before the caller is known. So the service repeats it on a schedule and
+        when the file or schema changed, not for every request.
+        """
         # Existing bounded ingress owns the waiting request. Only serialize
         # initialization, not signature verification, claims or completions.
         with self._ai_init_gate:
@@ -3442,7 +3448,7 @@ class Allocator:
                 return True
             holder_id = str(record.get('install_grant_holder_id') or '')
             if holder_id and INSTALL_GRANT is not None:
-                plane = _open_control_plane(self.cfg)
+                plane = self.open_request_plane()
                 if plane is None:
                     return False
                 try:
@@ -4834,7 +4840,7 @@ class DeferredAllocatorClaim:
             self._first_step = False
             if not first and time.monotonic() < self.deadline and self._idle_probe():
                 return max(0, min(1.0, self.deadline-time.monotonic()))
-            plane = self.allocator.open_ai_request_plane()
+            plane = self.allocator.open_request_plane()
             if plane is None:
                 result = (503, api_error('control plane unavailable', 'SERVER_MUTATION_FAILED'))
             else:
@@ -5292,7 +5298,7 @@ def make_handler(allocator):
                         )
                         return
                 if path == '/v1/catalog' and MGMT_SYNC is not None:
-                    plane = _open_control_plane(allocator.cfg)
+                    plane = allocator.open_request_plane()
                     if plane is None:
                         self.send_json(
                             503,
@@ -5360,7 +5366,7 @@ def make_handler(allocator):
             try:
                 module, gateway = _install_egress_gateway(allocator)
                 hostname, port = module.EG.parse_authority_host_port(targets[0])
-                plane = _open_control_plane(allocator.cfg)
+                plane = allocator.open_request_plane()
                 if plane is None:
                     self.send_error(503, 'Controlled Egress unavailable')
                     return
@@ -5419,7 +5425,7 @@ def make_handler(allocator):
             try:
                 module, gateway = _install_egress_gateway(allocator)
                 hostname, port = module.EG.parse_authority_host_port(self.path)
-                plane = _open_control_plane(allocator.cfg)
+                plane = allocator.open_request_plane()
                 if plane is None:
                     self.send_error(503, 'Controlled Egress unavailable')
                     return
@@ -5521,7 +5527,7 @@ def make_handler(allocator):
                                 json.dumps(api_error('bootstrap unavailable', 'BOOTSTRAP_RATE_LIMIT')),
                             )
                             return
-                        plane = _open_control_plane(allocator.cfg)
+                        plane = allocator.open_request_plane()
                         if plane is None:
                             self.send_json(503, api_error(
                                 'control plane unavailable', 'SERVER_MUTATION_FAILED'))
@@ -5546,11 +5552,7 @@ def make_handler(allocator):
                         '/v1/install-grant',
                         '/v1/install-grant/close',
                     ) and MGMT_SYNC is not None:
-                        maintenance = (allocator._request_spool_maintenance
-                                       if path in ('/v1/ai-jobs/claim', '/v1/ai-jobs/complete')
-                                       else None)
-                        plane = (allocator.open_ai_request_plane()
-                                 if maintenance is not None else _open_control_plane(allocator.cfg))
+                        plane = allocator.open_request_plane()
                         if plane is None:
                             self.send_json(
                                 503,
@@ -5667,7 +5669,7 @@ def make_handler(allocator):
                             413, api_error('request body is too large', 'INVALID_REQUEST'),
                             length)
                         return
-                    plane = _open_control_plane(allocator.cfg)
+                    plane = allocator.open_request_plane()
                     if plane is None:
                         self._reject_request_body(
                             503,

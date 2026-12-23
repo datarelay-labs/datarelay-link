@@ -9,16 +9,20 @@ the result does not depend on how busy the machine is.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
 import drlink_control_db as cdb  # noqa: E402
+import drlink_control_plane as cp  # noqa: E402
 from drlink_control_plane import ControlPlane  # noqa: E402
 
 MACHINE = "a" * 32
@@ -125,6 +129,59 @@ class AiJobHistoryCostTests(unittest.TestCase):
         self.assertEqual(set(made), {"idx_ai_jobs_output_state", "idx_ai_jobs_output_stage"})
         # Amazon Linux 2 has SQLite 3.7.17, which cannot create partial indexes.
         self.assertFalse([sql for sql in made.values() if " WHERE " in sql.upper()])
+
+    # -- opening the database for a request -----------------------------------
+    def _open(self, maintenance):
+        ControlPlane(self.tmp, spool_maintenance=maintenance).close()
+
+    def test_requests_share_one_complete_open_per_interval(self):
+        maintenance, clock = cp.RequestSpoolMaintenance(), [1000.0]
+        with mock.patch.object(cdb, "integrity_check", wraps=cdb.integrity_check) as check, \
+             mock.patch.object(cp.time, "monotonic", side_effect=lambda: clock[0]):
+            for _ in range(5):
+                self._open(maintenance)
+            self.assertEqual(check.call_count, 1)
+            clock[0] += maintenance.INTERVAL_SECONDS
+            for _ in range(5):
+                self._open(maintenance)
+            self.assertEqual(check.call_count, 2)
+
+    def test_requests_beside_the_repeated_open_do_not_repeat_it_too(self):
+        maintenance, clock = cp.RequestSpoolMaintenance(), [1000.0]
+        with mock.patch.object(cp.time, "monotonic", side_effect=lambda: clock[0]):
+            self._open(maintenance)
+            clock[0] += maintenance.INTERVAL_SECONDS
+            inside, leave, real, opens = threading.Event(), threading.Event(), cp.open_control_db, []
+
+            def slow(root):
+                opens.append(1)
+                inside.set()
+                leave.wait(20)
+                return real(root)
+
+            with mock.patch.object(cp, "open_control_db", side_effect=slow):
+                first = threading.Thread(target=self._open, args=(maintenance,))
+                first.start()
+                self.assertTrue(inside.wait(20))
+                for _ in range(3):
+                    maintenance.open_connection(self.tmp, self.plane.db_file).close()
+                self.assertEqual(len(opens), 1)
+                leave.set()
+                first.join(20)
+
+    def test_a_failed_complete_open_is_not_taken_for_a_good_one(self):
+        maintenance, clock = cp.RequestSpoolMaintenance(), [1000.0]
+        with mock.patch.object(cp.time, "monotonic", side_effect=lambda: clock[0]):
+            self._open(maintenance)
+            clock[0] += maintenance.INTERVAL_SECONDS
+            with mock.patch.object(cp, "open_control_db", side_effect=cdb.DatabaseCorruptError("damaged")):
+                for _ in range(3):
+                    with self.assertRaises(cdb.DatabaseCorruptError):
+                        maintenance.open_connection(self.tmp, self.plane.db_file)
+
+    def test_every_request_of_the_allocator_opens_it_that_way(self):
+        source = (ROOT / "server/frp-port-allocator.py").read_text(encoding="utf-8")
+        self.assertEqual(len(re.findall(r"(?<!def )\b_open_control_plane\(", source)), 1)
 
 
 if __name__ == "__main__":
