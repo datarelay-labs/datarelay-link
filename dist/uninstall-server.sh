@@ -728,6 +728,9 @@ try_rm_file "$(frp_u_path /run/drlink-web-manager.sock)"
 rmdir "$(frp_u_path /usr/local/share/drlink)" 2>/dev/null || true
 # The approval to run commands on this Server must not come back with a later installation.
 try_rm_rf "$(frp_u_path /etc/systemd/system/drlink-mcp-bridge.service.d)"
+if [[ "$(frp_u_path /)" == / ]] && command -v semodule >/dev/null 2>&1 && semodule -l 2>/dev/null | grep -q '^drlink-frontend\b'; then
+  semodule -r drlink-frontend || echo "WARNING: remove the SELinux policy module with: semodule -r drlink-frontend" >&2
+fi
 try_rm_rf "$var_lib"
 try_rm_rf "$libdir"
 try_rm_rf "$(frp_u_path /etc/drlink)"
