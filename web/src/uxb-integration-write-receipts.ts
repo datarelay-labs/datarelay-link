@@ -6,12 +6,15 @@
 type Raw=Record<string,unknown>;
 export type ObservedIntegrationReceipt=
  | {status:"secret",kind:"Service Account token"|"Webhook signing secret",id:string,secret:string}
- | {status:"disabled",id:string};
+ | {status:"disabled",id:string}
+ | {status:"enabled",id:string}
+ | {status:"queued",id:string,event_id:string};
 const UNSAFE=/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/;
 const REFS={
  account:/^msa_[0-9a-f]{24}$/,
  credential:/^msc_[0-9a-f]{24}$/,
- webhook:/^wh_[0-9a-f]{24}$/
+ webhook:/^wh_[0-9a-f]{24}$/,
+ event:/^whe_[0-9a-f]{32}$/
 };
 const SA=/^drlink_sa_[A-Za-z0-9_-]{43}$/;
 const WH=/^drlink_wh_[A-Za-z0-9_-]{43}$/;
@@ -76,6 +79,17 @@ export function observedIntegrationWriteReceipt(
    if(!safeRef("webhook",body.webhook_id)||received.id!==body.webhook_id
      ||received.enabled!==false)return null;
    return {status:"disabled",id:body.webhook_id};
+ }
+ if(path==="/api/v1/webhooks/enable"){
+   if(!safeRef("webhook",body.webhook_id)||received.id!==body.webhook_id
+     ||received.enabled!==true)return null;
+   return {status:"enabled",id:body.webhook_id};
+ }
+ // QUEUED is only a Core outbox write. Delivery is observed later.
+ if(path==="/api/v1/webhooks/test"){
+   if(!safeRef("webhook",body.webhook_id)||received.webhook_id!==body.webhook_id
+     ||!safeRef("event",received.event_id)||received.status!=="QUEUED")return null;
+   return {status:"queued",id:body.webhook_id,event_id:received.event_id};
  }
  return null;
 }

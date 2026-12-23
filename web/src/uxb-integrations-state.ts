@@ -149,6 +149,22 @@ function observedCounts(input:unknown):Record<string,number>|undefined{
  }
  return result;
 }
+/** null: Core retains no such attempt. undefined: Core evidence is invalid. */
+function observedInstant(value:unknown):string|null|undefined{
+ if(value===null)return null;
+ return isObservedAbsoluteTime(value)?value:undefined;
+}
+/** Retained attempt times only; an absent line is not proof of delivery. */
+export function webhookDeliveryTimes(value:unknown):string[]{
+ const data=row(value),out:string[]=[];
+ for(const [key,label] of [["last_success_at","Last delivered: "],
+   ["last_failure_at","Last failed: "],["next_retry_at","Next retry: "]] as const){
+   const at=data[key];
+   if(at===null)continue;
+   out.push(label+(isObservedAbsoluteTime(at)?new Date(at).toLocaleString():"UNKNOWN"));
+ }
+ return out;
+}
 export function observedIntegrationInventory(
  kind:unknown,input:unknown
 ):Record<string,unknown>[]|null{
@@ -183,7 +199,10 @@ export function observedIntegrationInventory(
      result.push({id,name:entry.name,url:entry.url,
        event_classes:[...entry.event_classes],
        enabled:enabled===null?undefined:enabled,
-       delivery_counts:observedCounts(entry.delivery_counts)});
+       delivery_counts:observedCounts(entry.delivery_counts),
+       last_success_at:observedInstant(entry.last_success_at),
+       last_failure_at:observedInstant(entry.last_failure_at),
+       next_retry_at:observedInstant(entry.next_retry_at)});
    }
  }
  return result;

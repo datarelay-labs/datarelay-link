@@ -319,7 +319,14 @@ class ManagementCoreService:
     def _invoke_drlink_job_get(self, actor: ManagementActor, data: dict) -> dict:
         del actor
         with ManagementQueryService(self.root) as service:
-            return service.job_get(data["job_id"])
+            detail = service.job_get(data["job_id"])
+            if detail.get("job_type") == "agent-update-rollout":
+                from drlink_v30_jobs import rollout_progress_for_query
+                detail["rollout_progress"] = rollout_progress_for_query(
+                    service.conn, detail["id"], detail["targets"],
+                    detail["target_count"],
+                )
+            return detail
 
     def _invoke_drlink_diagnostic_job_start(
         self, actor: ManagementActor, data: dict
@@ -380,7 +387,7 @@ class ManagementCoreService:
     def rollout_preview(
         self, *, actor: ManagementActor, targets: list[str],
         artifact: dict[str, Any], canary_targets: list[str] | None = None,
-        wave_size: int = 10, failure_threshold_percent: int = 20,
+        wave_size: int = 10, failure_threshold_percent: int = 0,
     ) -> dict[str, Any]:
         """Read-only bounded preview; never grants update authority or starts work."""
         from drlink_v30_jobs import ManagementJobEngine

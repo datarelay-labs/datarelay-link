@@ -31,7 +31,7 @@ import {observedCoreCertificatePreflight} from "./uxb-certificate-preflight";
 import {observedCoreCertificateActionReceipt,observedCoreCertificateRenewalReceipt} from "./uxb-certificate-actions";
 import {observedCoreSupportBundleReceipt} from "./uxb-support-bundle";
 import {observedCoreJobDisplay,observedJobCancelAvailable} from "./uxb-jobs-display";
-import {observedRolloutPreviewDisplay} from "./uxb-rollout-display";
+import {observedRolloutPreviewDisplay,observedRolloutProgress,type ObservedRolloutProgress} from "./uxb-rollout-display";
 import {filterLoadedServiceFacets,type ServiceTypeFacet,type ServiceConfigFacet} from "./uxb-service-facets";
 import {operatorAccountState,operatorMfaState,operatorMfaAction,operatorLastLogin} from "./uxb-users-state";
 import {observedOperatorInventory,observedOperatorMfaReceipt,observedOperatorCreateReceipt} from "./uxb-users-state";
@@ -47,7 +47,7 @@ import {observedPolicyCardSummary} from "./uxb-policy-cards";
 import {AiPolicyMappingCell} from "./uxb-policy-table-ai-mapping";
 import {observedPolicyTableDisplayCells} from "./uxb-policy-table-display";
 import {policyAuditInvestigationTarget} from "./uxb-policy-audit-action";
-import {serviceAccountOperationalStatus,serviceAccountExpiry,serviceAccountPermissions,webhookStatus,webhookDeliverySummary,observedWebhookDeliveryPulse} from "./uxb-integrations-state";
+import {serviceAccountOperationalStatus,serviceAccountExpiry,serviceAccountPermissions,webhookStatus,webhookDeliverySummary,observedWebhookDeliveryPulse,webhookDeliveryTimes} from "./uxb-integrations-state";
 import {observedIntegrationWriteReceipt,integrationLocalExpiryToUtc} from "./uxb-integration-write-receipts";
 import {observedIntegrationInventory} from "./uxb-integrations-state";
 import {filterObservedHosts} from "./uxb-host-search";
@@ -1683,7 +1683,7 @@ function AuditExplorer({operator,context,onNavigate}:{operator:any,context?:any,
 
 function AgentRolloutPreviewPanel(){
   const [hosts,setHosts]=useState(""),[canaries,setCanaries]=useState(""),[version,setVersion]=useState(""),[sourceRef,setSourceRef]=useState(""),[digest,setDigest]=useState("");
-  const [wave,setWave]=useState("1"),[threshold,setThreshold]=useState("20"),[preview,setPreview]=useState<any>(null),[error,setError]=useState("");
+  const [wave,setWave]=useState("1"),[threshold,setThreshold]=useState("0"),[preview,setPreview]=useState<any>(null),[error,setError]=useState("");
   const [busy,setBusy]=useState(false);
   const previewGeneration=useRef(0);
   const previewInFlight=useRef(false);
@@ -1725,7 +1725,7 @@ function AgentRolloutPreviewPanel(){
       <label className="dr-field"><span>Source commit (40-character SHA)</span><input value={sourceRef} onChange={e=>edit(setSourceRef,e.target.value)} placeholder="Immutable Git commit"/></label>
       <label className="dr-field"><span>Artifact SHA256 (64 hex characters)</span><input value={digest} onChange={e=>edit(setDigest,e.target.value)} placeholder="SHA256 digest"/></label>
       <label className="dr-field"><span>Wave size</span><input type="number" min="1" max="25" value={wave} onChange={e=>edit(setWave,e.target.value)}/></label>
-      <label className="dr-field"><span>Failure threshold (%)</span><input type="number" min="0" max="100" value={threshold} onChange={e=>edit(setThreshold,e.target.value)}/></label>
+      <label className="dr-field"><span>Failure threshold (%) · 0 = halt on first failure</span><input type="number" min="0" max="100" value={threshold} onChange={e=>edit(setThreshold,e.target.value)}/></label>
     </div>
     <div className="dr-form-actions"><button className="secondary" disabled={busy||!hosts.trim()||!version.trim()||!sourceRef.trim()||!digest.trim()} onClick={inspect}>{busy?"Inspecting Core…":"Preview only · No updates"}</button></div>
     {busy&&<p role="status" className="muted">Waiting for the current read-only Core preview. Editing any field invalidates this response.</p>}
@@ -1733,14 +1733,47 @@ function AgentRolloutPreviewPanel(){
     {preview&&<div className="dr-preview-panel">
       <p className="muted"><strong>Qualification: {preview.artifact_qualification}</strong> · Ready to apply: NO. Preview is advisory and must be revalidated before any future Apply.</p>
       <div className="dr-table-scroll"><table className="dr-resource-table">
-        <thead><tr><th>Host</th><th>Platform</th><th>Observed version</th><th>Target version</th><th>Version comparison</th><th>Provenance</th><th>Update available</th></tr></thead>
+        <thead><tr><th>Host</th><th>Platform</th><th>Agent heartbeat</th><th>Observed version</th><th>Target version</th><th>Version comparison</th><th>Provenance</th><th>Update available</th></tr></thead>
         <tbody>{(preview.target_observations||[]).map((host:any)=><tr key={host.target_id}>
-          <td>{host.target_id}</td><td>{host.platform}</td><td>{host.current_version}</td><td>{host.target_version}</td>
+          <td>{host.target_id}</td><td>{host.platform}</td>
+          <td>{host.agent_heartbeat_fresh ? "Recent report" : "Stale / unknown"}</td>
+          <td>{host.current_version}</td><td>{host.target_version}</td>
           <td>{host.version_relation}</td><td>{host.provenance}</td><td>{host.update_available}</td>
         </tr>)}</tbody>
       </table></div>
-      <p className="muted">Version comparison comes only from previously recorded inventory, not current Agent health or signed package provenance. Update availability remains UNKNOWN.</p>
+      <p className="muted"><strong>Planned Canary/Wave batches · read-only:</strong> Every prior batch must reach a terminal outcome before the next one starts. These groups are not approval to Apply an unqualified artifact.</p>
+      <div className="dr-table-scroll"><table className="dr-resource-table">
+        <thead><tr><th>Phase</th><th>Batch</th><th>Exact Managed Host IDs</th></tr></thead>
+        <tbody>{!preview.planned_batches&&<tr><td colSpan={3}>UNKNOWN · Core did not report planned batches</td></tr>}{(preview.planned_batches||[]).map((batch:any,index:number)=><tr key={batch.phase+"-"+batch.batch+"-"+index}><td>{batch.phase}</td><td>{batch.batch}</td><td>{(batch.targets||[]).join(", ")}</td></tr>)}</tbody>
+      </table></div>
+      <p className="muted">Heartbeat freshness comes from the last authenticated Agent lifecycle report. Even a recent report does not prove current reachability, signed package provenance, or rollback readiness. Update availability remains UNKNOWN.</p>
       <pre className="plan">{JSON.stringify({targets:preview.targets,canaries:preview.canary_targets,blocked:preview.blocked_targets,wave_size:preview.wave_size,artifact:preview.artifact,qualification_note:preview.qualification_note},null,2)}</pre>
+    </div>}
+  </section>;
+}
+
+function AgentRolloutRecoveryDetail({detail,progress}:{detail:any,progress:ObservedRolloutProgress|null}){
+  if(!progress)return <p role="alert" className="warning-box">UNKNOWN · Core rollout progress is unavailable or unverified. No wave, Agent Health or rollback state is inferred.</p>;
+  const failed=(detail.targets||[]).filter((host:any)=>host.status==="FAILED");
+  return <section className="dr-preview-panel" aria-label="Agent rollout recovery">
+    <h4>Agent rollout recovery · {progress.phase||"UNKNOWN"}</h4>
+    <p className="muted">Status counts are not proof of an installed Agent update. Live Agent validation and independent release signing remain separate gates.</p>
+    <div className="grid">
+      <Metric label="Job-reported success" value={progress.reported_success_count||0}/>
+      <Metric label="Failed targets" value={progress.failed_count||0}/>
+      <Metric label="Queued targets" value={progress.queued_count||0}/>
+      <Metric label="In-flight targets" value={progress.running_count||0}/>
+    </div>
+    <p><strong>Agent update qualification:</strong> {progress.update_outcome_qualification||"NOT_VERIFIED"}</p>
+    <p><strong>Post-update Agent Health:</strong> {progress.post_update_health_verified?"VERIFIED":"NOT VERIFIED"}</p>
+    <p><strong>Rollback verification:</strong> {progress.rollback_verified?"VERIFIED":"NOT VERIFIED"}</p>
+    {progress.halt_reason&&<p><strong>Halt reason:</strong> {progress.halt_reason}</p>}
+    {progress.operator_reconciliation_required&&<div className="notice" role="status">
+      <strong>Operator reconciliation required</strong>
+      <p>{progress.recovery_guidance||"Inspect affected Agents before a new qualified rollout."}</p>
+      {failed.length>0&&<ul>{failed.map((host:any)=><li key={host.target_id}>
+        {host.target_id}: {host.error||"Agent failure reported"} · Rollback NOT VERIFIED
+      </li>)}</ul>}
     </div>}
   </section>;
 }
@@ -1990,6 +2023,7 @@ function JobOperations({operator}:{operator:any}){
     {safeDetail&&<div className="card">
       <h3>Job Detail</h3>
       <div className="grid"><Metric label="Status" value={safeDetail.status}/><Metric label="Targets" value={safeDetail.target_count}/><Metric label="Type" value={safeDetail.job_type}/></div>
+      {detail.job_type==="agent-update-rollout"&&<AgentRolloutRecoveryDetail detail={safeDetail} progress={observedRolloutProgress(detail.rollout_progress,safeDetail.target_count)}/>}
       {observedJobCancelAvailable(safeDetail,operator.role)&&<button className="danger" onClick={cancelJob} disabled={cancelBusy||detailBusy}>{cancelBusy?"Requesting Core cancellation…":"Cancel Job"}</button>}
       <Table items={safeDetail.targets.map(x=>({target_id:x.target_id,status:x.status,attempt:x.attempt,error:x.error,updated_at:x.updated_at}))}/>
       <p className="muted">Core and Agent raw results, worker identity, nested payloads and arbitrary error text are not displayed here. Only bounded job progress and known error codes are shown.</p>
@@ -2667,6 +2701,7 @@ function IntegrationsPanel(){
   const [inventoryState,setInventoryState]=useState<"loading"|"ready"|"unknown">("loading");
   const [error,setError]=useState(""),[busy,setBusy]=useState(false),[once,setOnce]=useState<any>(null);
   const integrationMutationInFlight=useRef(false);
+  const [notice,setNotice]=useState("");
   const [accountName,setAccountName]=useState(""),[accountExpiry,setAccountExpiry]=useState("");
   const [permissions,setPermissions]=useState<string[]>(["management-read"]);
   const [hookName,setHookName]=useState(""),[hookUrl,setHookUrl]=useState("");
@@ -2698,12 +2733,13 @@ function IntegrationsPanel(){
       return false;
     }
     integrationMutationInFlight.current=true;
-    setBusy(true);setError("");
+    setBusy(true);setError("");setNotice("");
     try{
       const result=await api(path,{method:"POST",body:JSON.stringify(body)});
       const receipt=observedIntegrationWriteReceipt(path,body,result);
       if(!receipt)throw new Error("Unverified Core integration write receipt.");
       if(receipt.status==="secret")setOnce({kind:receipt.kind,secret:receipt.secret,id:receipt.id});
+      if(receipt.status==="queued")setNotice("Signed test event queued: "+receipt.event_id+". Check delivery status after the worker runs.");
       await refresh();
       return true;
     }catch(e:any){
@@ -2732,9 +2768,15 @@ function IntegrationsPanel(){
     if(!ok)return;
     setHookName("");setHookUrl("");
   }
+  // The test event is a real signed Core outbox write, so it uses the same
+  // single-flight guard and exact receipt check as every other mutation.
+  async function testWebhook(webhookId:string){
+    await mutate("/api/v1/webhooks/test",{webhook_id:webhookId});
+  }
   return <div>
     <section className="dr-page-intro"><div><p className="dr-eyebrow">Administration</p><h2>Integrations</h2><p className="muted">Manage scoped non-human API access and optional signed HTTPS events. Web login credentials and these integration secrets are never shared.</p></div></section>
     {error&&<div className="error">{error}</div>}
+    {notice&&<div className="card" role="status">{notice}</div>}
     {once&&<div className="card" role="status"><h3>Copy once: {once.kind}</h3><p className="muted">This value will not appear in inventory or after a refresh. Store it in an approved secret manager.</p>
       <div className="toolbar"><input aria-label="One-time integration secret" readOnly value={once.secret} style={{minWidth:320,flex:1}}/><button className="secondary" onClick={()=>navigator.clipboard?.writeText(once.secret)}>Copy</button><button className="primary" onClick={()=>setOnce(null)}>Done</button></div></div>}
     {inventoryState!=="ready"?<section className="card" role={inventoryState==="loading"?"status":"alert"}>
@@ -2772,8 +2814,8 @@ function IntegrationsPanel(){
       <p className="muted" role="note">Core HTTP-acknowledged does not prove the receiver processed the event. Core outbox observations can be incomplete or expire under retention; missing history is UNKNOWN, not proof of successful delivery.</p>
       <form className="toolbar" onSubmit={createWebhook}><input value={hookName} onChange={e=>setHookName(e.target.value)} placeholder="Endpoint name" required/><input value={hookUrl} onChange={e=>setHookUrl(e.target.value)} placeholder="https://hooks.example.com/events" required type="url"/><select value={hookEvent} onChange={e=>setHookEvent(e.target.value)}><option value="attention">Attention</option><option value="security.lifecycle">Security lifecycle</option><option value="policy.change">Policy change</option><option value="managed_host.lifecycle">Managed Host lifecycle</option></select><button className="primary" disabled={busy||!!once||!hookName||!hookUrl} type="submit">Add webhook</button></form>
       <table><thead><tr><th>Endpoint</th><th>URL</th><th>Events</th><th>Status</th><th>Delivery</th><th>Transport evidence</th><th>Actions</th></tr></thead><tbody>{hooks.map(h=><tr key={h.id}><td>{h.name}</td><td>{h.url}</td><td>{(h.event_classes||[]).join(", ")}</td><td>{webhookStatus(h)}</td><td>{webhookDeliverySummary(h)}</td>
-    <td>{observedWebhookDeliveryPulse(h).state}</td>
-    <td>{webhookStatus(h)==="Enabled"&&<><button type="button" className="secondary" disabled={busy||!!once} onClick={()=>void mutate("/api/v1/webhooks/rotate",{webhook_id:h.id})}>Rotate</button><button type="button" className="danger" disabled={busy||!!once} onClick={()=>{if(window.confirm("Disable this webhook and fail queued deliveries?"))void mutate("/api/v1/webhooks/disable",{webhook_id:h.id})}}>Disable</button></>}</td></tr>)}</tbody></table>
+    <td><div>{observedWebhookDeliveryPulse(h).state}</div>{webhookDeliveryTimes(h).map(line=><div className="muted" key={line}>{line}</div>)}</td>
+    <td>{webhookStatus(h)==="Enabled"&&<><button type="button" className="secondary" disabled={busy||!!once} onClick={()=>void testWebhook(h.id)}>Send test</button><button type="button" className="secondary" disabled={busy||!!once} onClick={()=>void mutate("/api/v1/webhooks/rotate",{webhook_id:h.id})}>Rotate</button><button type="button" className="danger" disabled={busy||!!once} onClick={()=>{if(window.confirm("Disable this webhook and fail queued deliveries?"))void mutate("/api/v1/webhooks/disable",{webhook_id:h.id})}}>Disable</button></>}{webhookStatus(h)==="Disabled"&&<button type="button" className="secondary" disabled={busy||!!once} onClick={()=>void mutate("/api/v1/webhooks/enable",{webhook_id:h.id})}>Enable</button>}</td></tr>)}</tbody></table>
     </section>
     </>}
   </div>;

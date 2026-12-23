@@ -39,7 +39,8 @@ test("M2 Core Webhook inventory exposes only vetted endpoint/classes and known d
  assert.deepEqual(inventory("webhooks",[webhook]),[{
   id:wh,name:"Alert hook",url:"https://hooks.example.test/events",
   event_classes:["attention","security.lifecycle"],enabled:true,
-  delivery_counts:{PENDING:0,DELIVERED:3}
+  delivery_counts:{PENDING:0,DELIVERED:3},
+  last_success_at:undefined,last_failure_at:undefined,next_retry_at:undefined
  }]);
  assert.equal(helper.webhookStatus(inventory("webhooks",[webhook])[0]),"Enabled");
  assert.equal(helper.webhookDeliverySummary(inventory("webhooks",[webhook])[0]),
@@ -143,4 +144,15 @@ test("M2/R4 Admin Webhook delivery UI labels HTTP2xx-only vs real downstream pro
  assert.match(panel,/HTTP-acknowledged does not prove the receiver processed the event/);
  assert.match(panel,/Core outbox observations can be incomplete or expire under retention/);
  assert.doesNotMatch(panel,/Webhook delivery healthy/);
+});
+
+test("Core Webhook attempt times are shown only as verified instants",()=>{
+ const at="2026-12-23T01:02:03Z";
+ const [seen]=inventory("webhooks",[{...webhook,last_success_at:at,last_failure_at:null,next_retry_at:"soon <b>"}]);
+ assert.equal(seen.last_success_at,at);
+ assert.equal(seen.last_failure_at,null);
+ assert.equal(seen.next_retry_at,undefined);
+ assert.deepEqual(helper.webhookDeliveryTimes(seen),
+  ["Last delivered: "+new Date(at).toLocaleString(),"Next retry: UNKNOWN"]);
+ assert.deepEqual(helper.webhookDeliveryTimes({last_success_at:null,last_failure_at:null,next_retry_at:null}),[]);
 });

@@ -477,9 +477,14 @@ class WebApplication:
                     raise ControlPlaneError("Webhook ID is required.")
                 if path == "/api/v1/webhooks/rotate":
                     return store.rotate_secret(webhook_id, actor_id="web:" + principal.operator_id)
+                if path == "/api/v1/webhooks/test":
+                    return store.test_delivery(webhook_id, actor_id="web:" + principal.operator_id)
                 if path == "/api/v1/webhooks/disable":
                     store.disable(webhook_id, actor_id="web:" + principal.operator_id)
                     return {"id": webhook_id, "enabled": False}
+                if path == "/api/v1/webhooks/enable":
+                    store.enable(webhook_id, actor_id="web:" + principal.operator_id)
+                    return {"id": webhook_id, "enabled": True}
             raise ControlPlaneError("Webhook operation was not found.")
         if path.startswith("/api/v1/service-accounts"):
             if principal.role != ROLE_ADMIN:
@@ -551,7 +556,7 @@ class WebApplication:
                 actor=self._actor(principal),
                 targets=targets, canary_targets=canaries, artifact=artifact,
                 wave_size=body.get("wave_size", 10),
-                failure_threshold_percent=body.get("failure_threshold_percent", 20),
+                failure_threshold_percent=body.get("failure_threshold_percent", 0),
             )
         if path == "/api/v1/jobs/agent-update-rollout":
             if principal.role != ROLE_ADMIN:

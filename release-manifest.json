@@ -66,7 +66,7 @@
     "bootstrap-client.sh": {
       "path": "dist/bootstrap-client.sh",
       "url_path": "dist/bootstrap-client.sh",
-      "sha256": "ea8807fffd84520068e68830378ad2923151a7604023346620c4471e41891c3f"
+      "sha256": "139feb33c379ad2ee662327c704b20e2b87e657bfa24624d4f0478dde4c7ec11"
     },
     "bootstrap-client.ps1": {
       "path": "dist/bootstrap-client.ps1",
@@ -76,7 +76,7 @@
     "bootstrap-server.sh": {
       "path": "dist/bootstrap-server.sh",
       "url_path": "dist/bootstrap-server.sh",
-      "sha256": "d86fcf9477eec3243cc8dd61841dbad03348be2a913ffc2ce804379247a5b5ef"
+      "sha256": "5c852e7496105a81fafb8a0a77c1c8e7ec17430a309207ca428a3fb4fe10cc55"
     },
     "uninstall-client.sh": {
       "path": "dist/uninstall-client.sh",

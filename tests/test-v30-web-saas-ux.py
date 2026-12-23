@@ -585,6 +585,21 @@ class V30WebSaasUxContractTests(unittest.TestCase):
             self.assertIn(marker, P0_ENROLL_SOURCE)
         self.assertNotIn('localStorage', P0_ACCESS_SOURCE + P0_ENROLL_SOURCE)
 
+    def test_signed_webhook_ui_offers_explicit_test_with_queued_feedback(self):
+        self.assertIn('async function testWebhook(webhookId:string)', SOURCE)
+        # A test event is a Core write: same single-flight guard and receipt.
+        self.assertIn('await mutate("/api/v1/webhooks/test",{webhook_id:webhookId});', SOURCE)
+        self.assertIn('onClick={()=>void testWebhook(h.id)}>Send test</button>', SOURCE)
+        self.assertIn('mutate("/api/v1/webhooks/enable",{webhook_id:h.id})', SOURCE)
+        self.assertIn('>Enable</button>', SOURCE)
+        self.assertIn("Signed test event queued:", SOURCE)
+        self.assertIn("Check delivery status after the worker runs.", SOURCE)
+        self.assertIn('notice&&<div className="card" role="status">', SOURCE)
+        self.assertIn('webhookDeliveryTimes(h).map(', SOURCE)
+        state = (ROOT / 'web/src/uxb-integrations-state.ts').read_text(encoding='utf-8')
+        for label in ("Last delivered:", "Last failed:", "Next retry:"):
+            self.assertIn(label, state)
+
     def test_agent_update_preview_is_admin_only_and_not_an_apply_surface(self):
         self.assertIn("function AgentRolloutPreviewPanel()", SOURCE)
         self.assertIn(
@@ -598,6 +613,12 @@ class V30WebSaasUxContractTests(unittest.TestCase):
         self.assertIn("preview.artifact_qualification", SOURCE)
         self.assertIn("preview.blocked_targets", SOURCE)
         self.assertIn("preview.target_observations", SOURCE)
+        self.assertIn("Planned Canary/Wave batches", SOURCE)
+        self.assertIn('[threshold,setThreshold]=useState("0")', SOURCE)
+        self.assertIn("0 = halt on first failure", SOURCE)
+        self.assertIn("preview.planned_batches||[]", SOURCE)
+        self.assertIn("Every prior batch must reach a terminal outcome", SOURCE)
+        self.assertIn("Exact Managed Host IDs", SOURCE)
         self.assertIn("Observed version", SOURCE)
         self.assertIn("Update availability remains UNKNOWN", SOURCE)
 
@@ -621,6 +642,18 @@ class V30WebSaasUxContractTests(unittest.TestCase):
             self.assertIn(expected,preview,expected)
         self.assertNotIn('setPreview(await api(',preview)
         self.assertIn('if(epoch===previewGeneration.current){previewInFlight.current=false;setBusy(false)}',preview)
+
+    def test_agent_rollout_job_detail_shows_truthful_health_rollback_and_recovery(self):
+        self.assertIn('detail.job_type==="agent-update-rollout"', SOURCE)
+        self.assertIn('observedRolloutProgress(detail.rollout_progress,safeDetail.target_count)', SOURCE)
+        self.assertIn('Agent rollout recovery', SOURCE)
+        self.assertIn('Agent update qualification', SOURCE)
+        self.assertIn('Post-update Agent Health', SOURCE)
+        self.assertIn('Rollback verification', SOURCE)
+        self.assertIn('Operator reconciliation required', SOURCE)
+        self.assertIn('progress.recovery_guidance', SOURCE)
+        self.assertIn('Status counts are not proof of an installed Agent update.', SOURCE)
+        self.assertNotIn("public rollout Apply enabled", SOURCE)
 
     def test_access_hygiene_orphan_filter_and_resource_navigation(self):
         helper=(ROOT / "web/src/uxb-menu-evidence.ts").read_text(encoding="utf-8")

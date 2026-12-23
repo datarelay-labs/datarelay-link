@@ -113,6 +113,7 @@ def write_env(tmp, listen_port, public_host='127.0.0.1', extra_hosts=None, publi
         'control_plane_root': str(Path(tmp)),
         'enrollments_dir': str(Path(tmp) / 'enrollments'),
         'token_file': str(Path(tmp) / 'server_token'),
+        'control_plane_root': str(Path(tmp)),
     }
     assert cfg.get('control_plane_root') == str(Path(tmp)), 'PKI fixture must not open live Core'
     Path(cfg['enrollments_dir']).mkdir(parents=True, exist_ok=True)
@@ -377,6 +378,7 @@ def test_enroll_uses_public_control_port():
             'control_plane_root': str(tmp),
             'enrollments_dir': str(tmp / 'enrollments'),
             'token_file': str(tmp / 'token'),
+            'control_plane_root': str(tmp),
         }
         assert cfg.get('control_plane_root') == str(tmp), 'PKI fixture must not open live Core'
         Path(cfg['enrollments_dir']).mkdir()
@@ -441,6 +443,7 @@ def test_enroll_single443_transport():
             'control_plane_root': str(tmp),
             'enrollments_dir': str(tmp / 'enrollments'),
             'token_file': str(tmp / 'token'),
+            'control_plane_root': str(tmp),
         }
         assert cfg.get('control_plane_root') == str(tmp), 'PKI fixture must not open live Core'
         Path(cfg['enrollments_dir']).mkdir()

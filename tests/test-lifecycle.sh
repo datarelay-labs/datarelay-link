@@ -105,6 +105,8 @@ pki = root / 'pki'
     'control_plane_root': str(root),
     'enrollments_dir': str(root / 'enrollments'),
     'token_file': str(root / 'server_token'),
+    # Bind the HTTPS allocator's actual Core DB to this disposable test root.
+    'control_plane_root': str(root),
 }, indent=2) + '\n')
 PY
 start_allocator "$ALLOC_ROOT/config.json"

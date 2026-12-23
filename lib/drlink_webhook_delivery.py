@@ -93,6 +93,10 @@ def send_signed_event(url: str, body_json: str, event_id: str, secret: str) -> i
 
 def delivery_tick(root: Optional[str] = None, *, limit: int = MAX_TICK) -> dict[str, int]:
     """Run a bounded independent worker tick. Never affects policy enforcement."""
+    # A zero/negative or coerced limit must never silently claim one delivery.
+    # Reject before retention, audit-cursor staging, or any outbox mutation.
+    if type(limit) is not int or limit < 1:
+        raise ControlPlaneError("Webhook delivery limit must be a positive integer.")
     result = {"claimed": 0, "delivered": 0, "failed": 0}
     from drlink_webhook_events import stage_audit_events
     with WebhookStore(root) as store:
@@ -111,22 +115,35 @@ def delivery_tick(root: Optional[str] = None, *, limit: int = MAX_TICK) -> dict[
                 )
                 if status < 200 or status >= 300:
                     raise ControlPlaneError("Webhook HTTP delivery was not accepted.")
-                store.record_attempt(job["event_id"], delivered=True)
-                result["delivered"] += 1
+                if store.record_attempt(
+                    job["event_id"], lease_token=job["lease_token"], delivered=True
+                ):
+                    result["delivered"] += 1
             except Exception as exc:
-                # Only error categories leave this boundary; neither URL nor
-                # credentials nor raw response content are stored in diagnostics.
-                store.record_attempt(
-                    job["event_id"], delivered=False, error=type(exc).__name__,
-                )
-                result["failed"] += 1
+                # Late workers must not overwrite a reclaimed or disabled lease.
+                # Only error categories are recorded, never URLs or raw data.
+                if store.record_attempt(
+                    job["event_id"], lease_token=job["lease_token"],
+                    delivered=False, error=type(exc).__name__,
+                ):
+                    result["failed"] += 1
     return result
+
+
+def _positive_limit(raw: str) -> int:
+    try:
+        parsed = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("limit must be a positive integer") from exc
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("limit must be a positive integer")
+    return parsed
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="DRLink bounded signed Webhook delivery tick")
     parser.add_argument("--root")
-    parser.add_argument("--limit", type=int, default=MAX_TICK)
+    parser.add_argument("--limit", type=_positive_limit, default=MAX_TICK)
     args = parser.parse_args(argv)
     result = delivery_tick(args.root, limit=args.limit)
     print("Webhook delivery: claimed=%d delivered=%d failed=%d" % (

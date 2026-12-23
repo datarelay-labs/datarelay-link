@@ -466,6 +466,159 @@ canary/first wave, bounded concurrency, and failure-pause policy. CLI/Web can st
 control the rollout with `management-update`; Plugin is limited to status/diagnosis in
 3.0. No adapter may turn rollout into arbitrary command/package execution.
 
+The read-only rollout preview may show a recent authenticated Agent lifecycle
+heartbeat from stored inventory. A recent report does not prove current network
+reachability, installed binary provenance, a qualified signed update artifact, or
+rollback readiness. Neither matching version strings nor heartbeat freshness
+may enable Apply; staged rollout remains unavailable until the signed Agent
+updater, post-update health checks, and rollback are qualified on the exact
+candidate.
+
+Rollout recovery must not interpret an expired Worker lease, server restart,
+or missed Job deadline as an Agent update success. Those failures halt further
+waves and preserve the failure reason in durable Job state. An already HALTED
+rollout or a cancelled rollout with an in-flight target cannot be resumed by
+changing its pause flag: the operator must inspect the uncertain Agent outcome
+and use a new, independently qualified Change Plan. This rule does not certify
+that canonical signed Agent update or rollback execution is implemented.
+
+The internal Linux Agent release preflight accepts only a detached ECDSA P-256
+signature over the exact Server-local qualified manifest bytes, verified with
+a separate caller-pinned release public key (never the Agent enrollment key or
+a key embedded in the manifest). Before any update is eligible for execution,
+the signed manifest must bind one unique Linux Agent installer entry, a full
+immutable Git SHA, release version/channel, SHA-256 and actual downloaded file
+size and digest to the requested rollout target. A PASS label or HTTPS
+transport without the independent release signature is insufficient. An
+installed-runtime preflight also checks the persisted source/version/bundle
+identity and critical Agent module hashes; it must not be reported as a live
+health check, update completion, or rollback verification.
+
+This cryptographic validation is an internal prerequisite only. Distribution
+of the trusted release verification key, signed artifact publication, an
+Agent-owned updater execution/health/rollback path, and real Host qualification
+are still required before changing the public fail-closed Apply gate. No
+production signing key is generated or stored by this preliminary component;
+Windows/macOS platform-specific qualification remains separate. The internal
+read-only verifier `python3 lib/drlink_v30_agent_artifact.py --help` accepts
+manifest, detached signature, pinned release public key, Agent bundle, exact
+source HEAD, version, digest and channel; it never installs or rolls back files
+and is not a public `drlink` command.
+
+The Server-side **offline signed candidate stage** builds on the existing
+qualified artifact manifest and `SHA256SUMS`, without changing the ordinary
+v2.4 update behavior. The release owner signs the **exact manifest bytes**
+outside the Server; the offline stage only accepts this pre-existing detached
+signature, the independently installed ECDSA P-256 release verification public
+key, and its operator-pinned SHA-256 public-key fingerprint. The stage verifies
+all existing Server-local artifact hashes plus exact Agent SHA/version/channel
+and writes a fresh **unpublished** candidate tree containing
+`agent/manifest.sig`. The stage rejects extra unlisted Agent and FRP
+distribution files that could otherwise be reachable through
+`/artifacts/agent/` or `/artifacts/frp/`. This sidecar is addressable at
+`/artifacts/agent/manifest.sig` only **after** a separately approved publish
+copies the reviewed distribution to the Server. No private release-signing key
+may appear in the repository, Agent payload, Server distribution or stage;
+the enrollment/machine identity key never serves as a signing root. Never
+infer the trusted release key from bytes downloaded with the candidate.
+
+The internal `lib/drlink_v30_signed_distribution.py` APIs
+`stage_signed_candidate` and `verify_signed_server_tree` are offline
+tools and have no effect on installed Server artifact directories, HTTP
+publication, update authority or Agent lifecycle. Staged file contents,
+release-key fingerprint, signing provenance, protected key rotation, the
+release-controlled publish step, Agent-owned updater execution, and real
+health/rollback must all pass separate qualification before staged rollout
+Apply becomes available. This feature does not grant permission to publish
+artifacts or provision keys.
+
+The Agent-side read-only network preflight is
+`lib/drlink_v30_agent_artifact_transport.py`. Only the canonical enrolled
+Server HTTPS origin and persisted enrollment CA may be supplied by its
+future Agent lifecycle caller; the Server/Job payload cannot select a new
+download origin or signing key. The module fetches exactly
+`/artifacts/manifest.json`, `/artifacts/agent/manifest.sig`, and
+`/artifacts/agent/bootstrap-client.sh` with bounded TLS-verified GETs.
+Redirects, missing signatures, untrusted TLS certificates, key-fingerprint
+mismatches, wrong immutable target identities and altered bundle bytes fail
+closed. The independent pinned release public key and its expected
+fingerprint are installed outside the downloaded artifacts; neither can be
+selected from Server-supplied metadata. Successful read-only verification
+does **not** persist/download an executable Agent updater, install software,
+assert health, or authorize the next rollout wave. The verified candidate
+must be re-bound at the authorized Agent-side Apply boundary, followed by
+actual runtime/health and rollback qualification.
+
+An optional **Agent-owned private signed-candidate stage** is implemented by
+`stage_enrolled_server_candidate` in
+`lib/drlink_v30_agent_artifact_transport.py`. It uses the same one-time
+CA-authenticated HTTPS fetch and pinned signer/source/artifact verification
+as the read-only preflight, and writes the *exact verified downloaded bytes*
+to a caller-selected, pre-existing private (0700) staging parent. Each
+new candidate directory and its `agent/` directory are private (0700);
+manifest, detached signature and Agent bundle files are mode 0600.
+The stage does not include an installer invocation, a shell command, a
+service restart, a rollback mutation, or a public API operation. The
+candidate path is returned only after both cryptographic checks pass.
+Failures discard the new candidate, while existing staged candidates are
+left unchanged. A private per-Agent staging parent accepts at most three
+pending signed candidate directories; a nonblocking local directory lock
+serializes slot reservation across Agent workers. When the limit is reached
+the new request fails before downloading files. Existing candidates are never
+automatically removed, because an interrupted update might still require
+operator recovery and immutable provenance inspection.
+
+An installer must never trust the path or its receipt alone: immediately
+before any separately authorized update, it must call
+`verify_staged_enrolled_candidate` with an independently configured release
+public key, pinned key fingerprint, expected immutable target SHA/version/
+channel, and the private candidate directory. The recheck rejects modified
+files, unexpected entries, permissive modes and symlinked directories/files.
+Staging, its receipt, or this recheck still cannot set
+`update_completed`, `post_update_health_verified` or
+`rollback_verified`; future real updater and health/rollback validation
+are separate release gates.
+
+### 9.6.1 Linux Agent persisted signed-update trust
+
+The internal Linux-only module `drlink_v30_agent_local_trust.py` resolves
+update trust from the **existing local Agent enrollment**, not from a remote
+Management Job, Web request, environment override or downloaded manifest:
+
+- enrolled Agent identity: `/etc/frp/client-state.json`, identity key,
+  public key and MAC under `/etc/frp/`;
+- persisted management CA: `/etc/drlink/allocator-ca.crt`;
+- independently provisioned release verification public key:
+  `/etc/drlink/agent-release-verification.pub`;
+- independently pinned release-key DER SHA-256:
+  `/etc/drlink/agent-release-verification.sha256`;
+- private candidate parent:
+  `/var/lib/drlink/signed-agent-candidates/`, pre-existing and mode 0700.
+
+The resolver never provisions or rotates a release signer, trusts a remote
+key/fingerprint or writes enrollment state. File existence alone is
+insufficient: reject missing/malformed enrollment identity, invalid local
+key/fingerprint pairing, unsafe ownership/modes or untrusted HTTPS origins.
+A pre-migration WSS Agent holding the historical allocator :6099 endpoint
+may use the previously enrolled `frp_server_port` as the HTTPS public
+frontend port, matching the canonical Client update rule; absent/ambiguous
+public port fails closed rather than contacting a private legacy backend.
+`DRLINK_MGMT_URL` and `DRLINK_MGMT_INSECURE` must not influence this
+signed-update path. Production release-key installation/rotation remains
+subject to separate owner and trusted-boundary authorization; absence
+means the signed-update check is unavailable, not that the Agent should
+fall back to public GitHub, unsigned installers or another signer.
+
+The local-only `preflight_local_enrolled_agent_update`,
+`stage_local_enrolled_agent_update` and
+`reverify_local_staged_agent_update` functions bind the pre-existing
+cryptographic and HTTPS checks to those exact local paths. Staged
+candidate rechecks only accept children of this Agent's private
+candidate parent. None of these operations perform a software update,
+claim post-install health, or report rollback success. Public rollout
+Apply remains disabled until real Agent updater/health/rollback
+qualification, exact-source artifact/CI integrity and owner authority.
+
 ### 9.7 Public Automation API / Service Accounts
 
 Automation clients authenticate as Service Accounts and receive only their configured

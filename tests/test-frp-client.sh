@@ -99,6 +99,8 @@ pki = root / 'pki'
     'control_plane_root': str(root),  # Never open /var/lib/drlink on the host.
     'enrollments_dir': str(root / 'enrollments'),
     'token_file': str(root / 'server_token'),
+    # The real HTTPS allocator must never open host /var/lib/drlink in tests.
+    'control_plane_root': str(root),
 }, indent=2) + '\n')
 PY
 start_allocator "$ALLOC_ROOT/config.json"

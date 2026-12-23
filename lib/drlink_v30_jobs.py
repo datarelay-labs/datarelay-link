@@ -43,6 +43,8 @@ MAX_JOB_TIMEOUT_SECONDS = 3600
 DEFAULT_LEASE_SECONDS = 60
 MAX_ACTIVE_JOBS = 128
 MAX_JOB_TARGETS = 100
+MAX_AGENT_RPC_WORKERS = 32
+MAX_AGENT_RPC_PENDING = MAX_ACTIVE_JOBS - MAX_AGENT_RPC_WORKERS
 MAX_CLAIM_BATCH = 32
 
 
@@ -51,6 +53,12 @@ def _utc_now() -> datetime:
 
 
 def _utc_text(value: datetime) -> str:
+    if (
+        not isinstance(value, datetime)
+        or value.tzinfo is None
+        or value.utcoffset() is None
+    ):
+        raise ControlPlaneError("Management Job timestamp requires a timezone.")
     return value.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace(
         "+00:00", "Z"
     )
@@ -79,9 +87,7 @@ def _unexpired_claim_clock(value: Any, now: datetime) -> bool:
 
 def _json(value: Any, *, max_bytes: int = 16384, field: str = "Management Job JSON") -> str:
     try:
-        raw = json.dumps(
-            value, sort_keys=True, separators=(",", ":"), allow_nan=False,
-        )
+        raw = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
     except (TypeError, ValueError) as exc:
         raise ControlPlaneError("%s is not JSON serializable." % field) from exc
     if len(raw.encode("utf-8")) > max_bytes:
@@ -130,30 +136,30 @@ def _strict_queued_job_payload(raw: Any) -> Optional[dict[str, Any]]:
 
 
 def _bounded_text(value: Any, *, field: str, max_len: int = 256) -> str:
-    text = str(value or "").strip()
+    # Actor, worker and target identity must not be synthesized by str(...)
+    # from a bool, number or container before an authorized queue/claim.
+    if not isinstance(value, str):
+        raise ControlPlaneError("%s must be a string." % field)
+    text = value.strip()
     if not text:
         raise ControlPlaneError("%s is required." % field)
     if len(text) > max_len:
         raise ControlPlaneError("%s is too long." % field)
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise ControlPlaneError("%s contains control characters." % field)
     return text
 
 
 def _normalize_targets(targets: Iterable[str], *, max_targets: int) -> tuple[str, ...]:
-    # Strings iterate individual characters and mappings iterate keys; neither
-    # represents an explicit collection of immutable Managed Host targets.
-    if targets is None or isinstance(targets, (str, bytes, bytearray, Mapping)):
-        raise ControlPlaneError("Management Job targets must be an iterable of text IDs.")
-    try:
-        iterator = iter(targets)
-    except TypeError as exc:
-        raise ControlPlaneError(
-            "Management Job targets must be an iterable of text IDs."
-        ) from exc
+    # Strings and mappings are iterable but never a valid explicit Host set.
+    if (isinstance(targets, (str, bytes, bytearray, Mapping))
+        or not isinstance(targets, Iterable)):
+        raise ControlPlaneError("Management Job targets must be a Host ID collection.")
     seen: set[str] = set()
     ordered: list[str] = []
-    for raw in iterator:
+    for raw in targets:
         if not isinstance(raw, str):
-            raise ControlPlaneError("Management Job target must be text.")
+            raise ControlPlaneError("Management Job target must be a string Host ID.")
         target = _bounded_text(raw, field="Management Job target")
         if target in seen:
             continue
@@ -166,6 +172,27 @@ def _normalize_targets(targets: Iterable[str], *, max_targets: int) -> tuple[str
     if not ordered:
         raise ControlPlaneError("Management Job requires at least one target.")
     return tuple(ordered)
+
+
+def _planned_rollout_batches(
+    target_ids: Iterable[str], canary_targets: Iterable[str], wave_size: int,
+) -> list[dict[str, Any]]:
+    """Expose the exact deterministic Canary/Wave groups without queue mutation.
+
+    Batch order matches the persisted-ID ordering used by the claim barrier;
+    it is not a signed artifact qualification or permission to Apply.
+    """
+    canaries = set(canary_targets)
+    stages = (
+        ("CANARY", sorted(canaries)),
+        ("WAVE", sorted(host for host in target_ids if host not in canaries)),
+    )
+    return [
+        {"phase": phase, "batch": index // wave_size + 1,
+         "targets": hosts[index:index + wave_size]}
+        for phase, hosts in stages
+        for index in range(0, len(hosts), wave_size)
+    ]
 
 
 def job_operational_summary(conn, *, max_active_jobs: int = MAX_ACTIVE_JOBS) -> dict[str, Any]:
@@ -200,6 +227,102 @@ def job_operational_summary(conn, *, max_active_jobs: int = MAX_ACTIVE_JOBS) -> 
     }
 
 
+def rollout_progress_summary(
+    job_type: str, payload: Mapping[str, Any],
+    targets: list[Mapping[str, Any]], target_count: int,
+) -> Optional[dict[str, Any]]:
+    """Bounded read model of persisted scheduler facts, not update verification.
+
+    Web and Core consumers share one interpretation of Canary/Wave progress.
+    An unqualified Agent updater cannot turn a synthetic SUCCEEDED job row
+    into a proven installed build or a proven successful rollback.
+    """
+    if str(job_type) != ROLLOUT_JOB_TYPE:
+        return None
+    body = payload if isinstance(payload, Mapping) else {}
+    count = max(0, min(int(target_count), MAX_JOB_TARGETS))
+    actual = list(targets[:MAX_JOB_TARGETS])
+    totals = {name: 0 for name in JOB_STATUSES}
+    for item in actual:
+        status = str(item.get("status") or "").upper()
+        if status in totals:
+            totals[status] += 1
+    canaries = body.get("canary_targets")
+    if not isinstance(canaries, list):
+        canaries = []
+    canaries = [
+        value for value in canaries[:MAX_JOB_TARGETS]
+        if isinstance(value, str) and value
+    ]
+    by_host = {
+        str(item.get("target_id") or ""): str(item.get("status") or "").upper()
+        for item in actual
+    }
+    phase = str(body.get("rollout_state") or "UNKNOWN")
+    if phase not in ("CANARY", "WAVE", "PAUSED", "HALTED"):
+        phase = "UNKNOWN"
+    return {
+        "phase": phase,
+        "halt_reason": str(body.get("halt_reason") or "")[:128],
+        "target_count": count,
+        "observed_count": len(actual),
+        "completed_count": sum(totals[s] for s in TERMINAL_STATUSES),
+        "queued_count": totals[QUEUED],
+        "running_count": totals[RUNNING],
+        "reported_success_count": totals[SUCCEEDED],
+        "failed_count": totals[FAILED],
+        "cancelled_count": totals[CANCELLED],
+        "canary_count": len(canaries),
+        "canary_reported_success_count": sum(
+            by_host.get(host) == SUCCEEDED for host in canaries
+        ),
+        "operator_paused": bool(body.get("operator_paused", False)),
+        # Job rows reflect scheduler outcomes, not a signed installed Agent,
+        # a live Health probe, or proof of rollback on the affected Host.
+        "update_outcome_qualification": "NOT_VERIFIED",
+        "signed_agent_update_verified": False,
+        "post_update_health_verified": False,
+        "rollback_verified": False,
+        "operator_reconciliation_required": (
+            phase == "HALTED" or totals[FAILED] > 0
+        ),
+        "recovery_guidance": (
+            "Inspect the installed Agent identity, live Health, and rollback "
+            "on affected Hosts before creating a new qualified rollout plan."
+            if phase == "HALTED" or totals[FAILED] > 0 else ""
+        ),
+    }
+
+
+def rollout_progress_for_query(
+    conn, job_id: str, targets: list[Mapping[str, Any]], target_count: int
+) -> dict[str, Any]:
+    """Project read-only rollout facts from the same query connection.
+
+    The public management query view omits internal job payloads. Only
+    scheduler fields needed for this bounded progress summary are decoded;
+    neither the immutable artifact nor a release-signing trust root is
+    exposed to Web/MCP consumers. Never upgrades reported Job success to
+    installed-Agent, Health or rollback qualification.
+    """
+    row = conn.execute(
+        "SELECT job_type,payload_json FROM management_jobs WHERE id=?",
+        (job_id,),
+    ).fetchone()
+    if not row or str(row["job_type"]) != ROLLOUT_JOB_TYPE:
+        raise ControlPlaneError("Agent rollout Job was not found.")
+    try:
+        payload = json.loads(str(row["payload_json"] or "{}"))
+    except (TypeError, ValueError):
+        payload = {}
+    progress = rollout_progress_summary(
+        ROLLOUT_JOB_TYPE, payload, targets, target_count,
+    )
+    if progress is None:
+        raise ControlPlaneError("Agent rollout progress is unavailable.")
+    return progress
+
+
 class ManagementJobEngine:
     """Short-transaction operational Job store and claim/complete boundary."""
 
@@ -211,14 +334,30 @@ class ManagementJobEngine:
         max_targets: int = MAX_JOB_TARGETS,
         lease_seconds: int = DEFAULT_LEASE_SECONDS,
     ):
+        # Resource limits are configuration security boundaries. Reject
+        # coercion and unsafe ranges before creating or migrating SQLite state.
+        for name, value in (
+            ("max_active_jobs", max_active_jobs),
+            ("max_targets", max_targets),
+            ("lease_seconds", lease_seconds),
+        ):
+            if type(value) is not int or value < 1:
+                raise ControlPlaneError(
+                    "Management Job %s must be a positive integer." % name
+                )
+        if max_active_jobs > MAX_ACTIVE_JOBS:
+            raise ControlPlaneError(
+                "Management Job max_active_jobs exceeds the %d-job bound."
+                % MAX_ACTIVE_JOBS
+            )
         self.root = root
         self.conn = open_control_db(root)
         # One engine connection may be completed from several RPC workers.
         # Serialize only short SQLite state transitions; remote work never holds it.
         self._lock = threading.RLock()
-        self.max_active_jobs = max(1, int(max_active_jobs))
-        self.max_targets = max(1, min(int(max_targets), MAX_JOB_TARGETS))
-        self.lease_seconds = max(5, min(int(lease_seconds), MAX_JOB_TIMEOUT_SECONDS))
+        self.max_active_jobs = max_active_jobs
+        self.max_targets = min(max_targets, MAX_JOB_TARGETS)
+        self.lease_seconds = max(5, min(lease_seconds, MAX_JOB_TIMEOUT_SECONDS))
 
     def close(self) -> None:
         self.conn.close()
@@ -392,6 +531,12 @@ class ManagementJobEngine:
                 raise ControlPlaneError("Management Job stored result is malformed.")
             item["result"] = result
             out["targets"].append(item)
+        progress = rollout_progress_summary(
+            str(job["job_type"]), out["payload"], out["targets"],
+            int(job["target_count"]),
+        )
+        if progress is not None:
+            out["rollout_progress"] = progress
         return out
 
     def _cancel_unlocked(self, job_id: str, *, now: Optional[datetime] = None) -> dict[str, Any]:
@@ -428,6 +573,48 @@ class ManagementJobEngine:
             "SELECT cancel_requested FROM management_jobs WHERE id=?", (str(job_id),)
         ).fetchone()
         return bool(row and int(row[0] or 0))
+
+    def _halt_rollout_unlocked(
+        self, job_id: str, reason: str, *, now_text: str
+    ) -> bool:
+        """Fence unfinished waves when a rollout loses trusted completion evidence.
+
+        Caller holds the current SQLite write transaction. A failed/unknown
+        Agent operation is never promoted to success or silently rescheduled.
+        Previously running targets may still report a terminal outcome, but
+        no queued target is dispatched after the rollout is halted.
+        """
+        row = self.conn.execute(
+            "SELECT job_type,payload_json FROM management_jobs WHERE id=?",
+            (str(job_id),),
+        ).fetchone()
+        if not row or str(row["job_type"]) != ROLLOUT_JOB_TYPE:
+            return False
+        try:
+            payload = json.loads(str(row["payload_json"] or "{}"))
+        except (TypeError, ValueError):
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        # The first reason is authoritative. A later lease timeout cannot
+        # conceal the original failed canary or threshold breach.
+        if payload.get("rollout_state") == "HALTED":
+            return True
+        payload["rollout_state"] = "HALTED"
+        payload["halt_reason"] = str(reason)[:128]
+        self.conn.execute(
+            "UPDATE management_jobs SET payload_json=?,last_error=?,updated_at=? WHERE id=?",
+            (_json(payload, field="Managed Update rollout payload"),
+             str(reason)[:128], now_text, str(job_id)),
+        )
+        self.conn.execute(
+            "UPDATE management_job_targets SET status='CANCELLED',finished_at=?,"
+            "lease_expires_at=NULL,updated_at=?,error=? "
+            "WHERE job_id=? AND status='QUEUED'",
+            (now_text, now_text, str(reason)[:128], str(job_id)),
+        )
+        self._refresh_job_status(str(job_id), now_text=now_text)
+        return True
 
     def _rollout_claim_allowed_unlocked(self, row, *, now_text: str) -> bool:
         """Enforce canary-first, pause and per-wave concurrency within the claim lock.
@@ -495,18 +682,7 @@ class ManagementJobEngine:
             return False
 
         def halt(reason: str) -> bool:
-            payload["rollout_state"] = "HALTED"
-            payload["halt_reason"] = reason
-            self.conn.execute(
-                "UPDATE management_jobs SET payload_json=?,last_error=?,updated_at=? WHERE id=?",
-                (_json(payload, field="Managed Update rollout payload"), reason, now_text, job_id),
-            )
-            self.conn.execute(
-                "UPDATE management_job_targets SET status='CANCELLED',finished_at=?,"
-                "updated_at=?,error=? WHERE job_id=? AND status='QUEUED'",
-                (now_text, now_text, reason, job_id),
-            )
-            self._refresh_job_status(job_id, now_text=now_text)
+            self._halt_rollout_unlocked(job_id, reason, now_text=now_text)
             return False
 
         if any(states[host] in (FAILED, CANCELLED) for host in canaries):
@@ -529,6 +705,23 @@ class ManagementJobEngine:
         running = sum(s == RUNNING for s in states.values())
         if running >= wave_size:
             return False
+
+        # A staged wave is a bounded *batch*, not a sliding concurrency
+        # window. A fast completion must not admit the next wave while
+        # another Host in the current wave remains in flight. Apply the
+        # barrier both to multi-batch canaries and to ordinary Host waves.
+        # Sorting persisted target IDs keeps the boundary stable across
+        # independent worker connections and Server restarts.
+        group = sorted(
+            canaries if target in canaries
+            else (host for host in states if host not in canaries)
+        )
+        if target not in group:
+            return False
+        preceding_count = (group.index(target) // wave_size) * wave_size
+        if any(states[host] not in TERMINAL_STATUSES
+               for host in group[:preceding_count]):
+            return False
         return True
 
     def _claim_targets_unlocked(
@@ -540,12 +733,8 @@ class ManagementJobEngine:
         now: Optional[datetime] = None,
     ) -> list[dict[str, Any]]:
         worker = _bounded_text(worker_id, field="Management Job worker")
-        # Claiming reserves Core leases. Reject invalid or coerced counts
-        # before any deadline recovery, transaction or target state mutation.
         if type(limit) is not int or limit < 1:
-            raise ControlPlaneError(
-                "Management Job claim limit must be a positive integer."
-            )
+            raise ControlPlaneError("Management Job claim limit must be a positive integer.")
         count = min(limit, MAX_CLAIM_BATCH)
         # A small requested claim batch must not hide eligible canaries behind
         # alphabetically earlier non-canary targets or other paused jobs.
@@ -789,6 +978,9 @@ class ManagementJobEngine:
                     "last_error='DEADLINE_EXCEEDED' WHERE id=?",
                     (current, current, job_id),
                 )
+                self._halt_rollout_unlocked(
+                    job_id, "DEADLINE_EXCEEDED", now_text=current
+                )
             self.conn.execute("COMMIT")
             return len(ids)
         except Exception:
@@ -820,6 +1012,11 @@ class ManagementJobEngine:
                     (current, job_id),
                 )
                 self._refresh_job_status(job_id, now_text=current)
+                # An expired claim may have already changed its Agent runtime;
+                # never continue another wave without reconciling that Host.
+                self._halt_rollout_unlocked(
+                    job_id, "WORKER_LEASE_EXPIRED", now_text=current
+                )
             self.conn.execute("COMMIT")
             return len(job_ids)
         except Exception:
@@ -851,6 +1048,9 @@ class ManagementJobEngine:
                     "last_error='SERVER_RESTART_INTERRUPTED' WHERE id=?",
                     (current, current, job_id),
                 )
+                self._halt_rollout_unlocked(
+                    job_id, "SERVER_RESTART_INTERRUPTED", now_text=current
+                )
             self.conn.execute("COMMIT")
             return len(job_ids)
         except Exception:
@@ -860,15 +1060,13 @@ class ManagementJobEngine:
     def _rollout_arguments(
         self, *, targets: Iterable[str], artifact: Mapping[str, Any],
         canary_targets: Iterable[str] = (), wave_size: int = 10,
-        failure_threshold_percent: int = 20,
+        failure_threshold_percent: int = 0,
     ) -> tuple[tuple[str, ...], dict[str, Any]]:
         """Validate one immutable request shape for both preview and apply."""
         target_ids = _normalize_targets(targets, max_targets=self.max_targets)
-        # Do not reinterpret string characters or mapping keys as canaries.
-        if canary_targets is None or isinstance(
-            canary_targets, (str, bytes, bytearray, Mapping)
-        ):
-            raise ControlPlaneError("Rollout canary targets must be a collection of IDs.")
+        if (isinstance(canary_targets, (str, bytes, bytearray, Mapping))
+            or not isinstance(canary_targets, Iterable)):
+            raise ControlPlaneError("Rollout canary targets must be a Host ID collection.")
         requested_canaries = tuple(canary_targets)
         canaries = (
             _normalize_targets(requested_canaries, max_targets=self.max_targets)
@@ -876,7 +1074,6 @@ class ManagementJobEngine:
         )
         if set(canaries) - set(target_ids):
             raise ControlPlaneError("Rollout canary target is outside the explicit target set.")
-        # A coerced bool, string or fraction must never alter a canary wave.
         if type(wave_size) is not int or type(failure_threshold_percent) is not int:
             raise ControlPlaneError("Rollout wave size and failure threshold must be integers.")
         size = wave_size
@@ -921,7 +1118,7 @@ class ManagementJobEngine:
     def preview_rollout(
         self, *, targets: Iterable[str], requested_by: str,
         artifact: Mapping[str, Any], canary_targets: Iterable[str] = (),
-        wave_size: int = 10, failure_threshold_percent: int = 20,
+        wave_size: int = 10, failure_threshold_percent: int = 0,
     ) -> dict[str, Any]:
         """Read-only assessment, not an Apply plan or approval to update Agents."""
         _bounded_text(requested_by, field="Management Job actor")
@@ -930,17 +1127,27 @@ class ManagementJobEngine:
             wave_size=wave_size,
             failure_threshold_percent=failure_threshold_percent,
         )
+        from drlink_control_plane import agent_heartbeat_fresh
+
         with self._lock:
             blocked = [host for host in target_ids if not self._rollout_target_approved(host)]
             observations = []
             target_version = str(payload["artifact"]["version"])
             for host_id in target_ids:
                 row = self.conn.execute(
-                    "SELECT agent_version,agent_platform,agent_heartbeat_at "
+                    "SELECT agent_version,agent_platform,agent_heartbeat_at,agent_lifecycle_state "
                     "FROM clients WHERE id=?", (host_id,),
                 ).fetchone()
                 installed = str(row["agent_version"] or "").strip() if row else ""
                 platform = str(row["agent_platform"] or "").strip() if row else ""
+                lifecycle = (
+                    str(row["agent_lifecycle_state"] or "legacy").strip().lower()
+                    if row else "unknown"
+                )
+                heartbeat = row["agent_heartbeat_at"] if row else None
+                recent = bool(
+                    lifecycle == "connected" and agent_heartbeat_fresh(heartbeat)
+                )
                 relation = (
                     "UNKNOWN" if not installed
                     else "SAME_VERSION" if installed == target_version
@@ -952,9 +1159,11 @@ class ManagementJobEngine:
                     "target_version": target_version,
                     "platform": platform or "unknown",
                     "version_relation": relation,
-                    "last_heartbeat": row["agent_heartbeat_at"] if row else None,
-                    # Version alone is not signed artifact identity and can be
-                    # stale or represent different commits with equal labels.
+                    "last_heartbeat": heartbeat,
+                    "agent_lifecycle_state": lifecycle,
+                    "agent_heartbeat_fresh": recent,
+                    # A recent authenticated heartbeat is not current reachability,
+                    # signed release provenance or a verified update capability.
                     "provenance": "NOT_VERIFIED",
                     "update_available": "UNKNOWN",
                 })
@@ -965,6 +1174,9 @@ class ManagementJobEngine:
             "blocked_targets": blocked,
             "canary_targets": list(payload["canary_targets"]),
             "wave_size": payload["wave_size"],
+            "planned_batches": _planned_rollout_batches(
+                target_ids, payload["canary_targets"], payload["wave_size"]
+            ),
             "failure_threshold_percent": payload["failure_threshold_percent"],
             "artifact": dict(payload["artifact"]),
             "artifact_qualification": "NOT_VERIFIED",
@@ -985,7 +1197,7 @@ class ManagementJobEngine:
         artifact: Mapping[str, Any],
         canary_targets: Iterable[str] = (),
         wave_size: int = 10,
-        failure_threshold_percent: int = 20,
+        failure_threshold_percent: int = 0,
         timeout_seconds: int = DEFAULT_JOB_TIMEOUT_SECONDS,
         now: Optional[datetime] = None,
     ) -> dict[str, Any]:
@@ -995,12 +1207,11 @@ class ManagementJobEngine:
         Agent-owned and no SQLite transaction is held while an Agent updates.
         """
         target_ids = _normalize_targets(targets, max_targets=self.max_targets)
-        # Preserve iterator-backed canaries while rejecting a mapping or
-        # scalar masquerading as an explicit list of Host identities.
-        if canary_targets is None or isinstance(
-            canary_targets, (str, bytes, bytearray, Mapping)
-        ):
-            raise ControlPlaneError("Rollout canary targets must be a collection of IDs.")
+        # Materialize a caller-provided iterator once; consuming it to check
+        # emptiness must not silently discard the actual canary selection.
+        if (isinstance(canary_targets, (str, bytes, bytearray, Mapping))
+            or not isinstance(canary_targets, Iterable)):
+            raise ControlPlaneError("Rollout canary targets must be a Host ID collection.")
         requested_canaries = tuple(canary_targets)
         canaries = (
             _normalize_targets(requested_canaries, max_targets=self.max_targets)
@@ -1074,12 +1285,17 @@ class ManagementJobEngine:
             self._begin()
             try:
                 row = self.conn.execute(
-                    "SELECT job_type,status,payload_json FROM management_jobs WHERE id=?", (str(job_id),)
+                    "SELECT job_type,status,payload_json,cancel_requested "
+                    "FROM management_jobs WHERE id=?", (str(job_id),)
                 ).fetchone()
                 if not row or str(row["job_type"]) != ROLLOUT_JOB_TYPE:
                     raise ControlPlaneError("Managed Update rollout was not found.")
                 if str(row["status"]) in TERMINAL_STATUSES:
                     raise ControlPlaneError("Completed rollout cannot be paused or resumed.")
+                if int(row["cancel_requested"] or 0):
+                    raise ControlPlaneError(
+                        "Cancelled Agent rollout cannot be paused or resumed."
+                    )
                 # Pause/resume is not permission to repair or reinterpret a
                 # corrupted Core rollout plan. Preserve the original bytes
                 # and target state until the persisted intent is investigated.
@@ -1120,6 +1336,11 @@ class ManagementJobEngine:
                     or type(payload.get("operator_paused", False)) is not bool
                 ):
                     raise ControlPlaneError("Management Job stored rollout payload is malformed.")
+                if payload["rollout_state"] == "HALTED" or payload.get("halt_reason"):
+                    raise ControlPlaneError(
+                        "Halted Agent rollout cannot be paused or resumed. "
+                        "Inspect failed targets and start a new qualified plan."
+                    )
                 payload["operator_paused"] = verb == "pause"
                 if verb == "pause":
                     payload["rollout_state"] = "PAUSED"
@@ -1210,8 +1431,19 @@ class BoundedAgentRpcWorkerPool:
     """Bound ThreadPoolExecutor's otherwise-unbounded pending-work queue."""
 
     def __init__(self, *, max_workers: int = 8, max_pending: int = 16):
-        self.max_workers = max(1, int(max_workers))
-        self.max_pending = max(0, int(max_pending))
+        # Reject unbounded or coerced concurrency before allocating the pool.
+        if type(max_workers) is not int or not 1 <= max_workers <= MAX_AGENT_RPC_WORKERS:
+            raise ControlPlaneError(
+                "Agent RPC max_workers must be an integer between 1 and %d."
+                % MAX_AGENT_RPC_WORKERS
+            )
+        if type(max_pending) is not int or not 0 <= max_pending <= MAX_AGENT_RPC_PENDING:
+            raise ControlPlaneError(
+                "Agent RPC max_pending must be an integer between 0 and %d."
+                % MAX_AGENT_RPC_PENDING
+            )
+        self.max_workers = max_workers
+        self.max_pending = max_pending
         self.capacity = self.max_workers + self.max_pending
         self._slots = threading.BoundedSemaphore(self.capacity)
         self._executor = ThreadPoolExecutor(
@@ -1320,11 +1552,10 @@ class BoundedAgentRpcWorkerPool:
     ) -> list[Future]:
         if self._closed:
             raise ControlPlaneError("Agent RPC worker pool is closed.")
-        # Reserving work changes Core leases. Reject invalid caller bounds
-        # before acquiring any worker slot or requesting a mutable claim.
-        if limit is not None and (type(limit) is not int or limit < 1):
-            raise ControlPlaneError("Agent RPC worker dispatch limit must be a positive integer.")
-        wanted = min(self.capacity, limit if limit is not None else self.max_workers)
+        requested = self.max_workers if limit is None else limit
+        if type(requested) is not int or requested < 1:
+            raise ControlPlaneError("Agent RPC dispatch limit must be a positive integer.")
+        wanted = min(self.capacity, requested)
         reserved = 0
         for _ in range(wanted):
             if not self._slots.acquire(blocking=False):
@@ -1344,14 +1575,32 @@ class BoundedAgentRpcWorkerPool:
         for index, claim in enumerate(claims):
             try:
                 future = self._executor.submit(self._run_claim, engine, claim, handler)
-            except Exception:
-                # A concurrent shutdown/rejected submission must not leak
-                # reservations for work never accepted by the executor.
-                # Core retains the claimed targets for lease recovery; do not
-                # fabricate a completed Agent execution or release its claim.
-                for _ in range(len(claims) - index):
-                    self._slots.release()
-                raise
+            except Exception as exc:
+                # A shutdown/resource failure after the SQLite claim must not
+                # strand unsubmitted work as RUNNING or leak reserved slots.
+                # Already-submitted futures retain their completion callbacks.
+                recovery_failed = False
+                for unsubmitted in claims[index:]:
+                    try:
+                        engine.complete_target(
+                            job_id=unsubmitted["job_id"],
+                            target_id=unsubmitted["target_id"],
+                            claim_token=unsubmitted["claim_token"],
+                            status=FAILED,
+                            error="AGENT_RPC_DISPATCH_UNAVAILABLE",
+                        )
+                    except Exception:
+                        # Lease/deadline recovery remains the fallback if a
+                        # concurrent actor invalidated this claim.
+                        recovery_failed = True
+                    finally:
+                        self._slots.release()
+                reason = (
+                    "Agent RPC dispatch failed; reconcile unsubmitted claims."
+                    if recovery_failed
+                    else "Agent RPC dispatch unavailable; unsubmitted claims failed closed."
+                )
+                raise ControlPlaneError(reason) from exc
             future.add_done_callback(lambda _f: self._slots.release())
             futures.append(future)
         return futures

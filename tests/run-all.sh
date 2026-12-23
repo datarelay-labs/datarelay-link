@@ -297,8 +297,12 @@ python3 tests/test-v30-emergency-cutoff.py
 python3 tests/test-v30-management-jobs.py
 python3 tests/test-v30-management-job-transport.py
 # Freeze the management surface contract on every native full-run invocation.
-# This suite is independent of the protected Client/Core fixture.
+python3 tests/test-v30-agent-http-framing.py
+python3 tests/test-v30-agent-origin-authority.py
 python3 tests/test-v30-contract-freeze.py
+python3 tests/test-v30-agent-intent-fail-closed.py
+python3 tests/test-package-import-closure.py
+python3 tests/test-tmp-worktree-cleanup.py
 python3 tests/test-v30-rollout-waves.py
 python3 tests/test-v30-host-admission-runtime.py
 python3 tests/test-v30-internet-admission-runtime.py

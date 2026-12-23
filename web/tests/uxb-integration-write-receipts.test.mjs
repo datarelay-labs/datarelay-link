@@ -124,3 +124,16 @@ test("M2 non-idempotent Core integration changes refuse overlapping writes and p
  assert.doesNotMatch(panel,/\.then\(\(\)=>mutate\(/);
  assert.doesNotMatch(panel,/setTimeout\(/);
 });
+
+test("Webhook enable and test receipts bind to the requested Webhook and never imply delivery",()=>{
+ const event="whe_"+"e".repeat(32);
+ assert.deepEqual(receipt("/api/v1/webhooks/enable",{webhook_id:wh},{id:wh,enabled:true}),{status:"enabled",id:wh});
+ for(const enabled of [undefined,null,1,"true",false])
+  assert.equal(receipt("/api/v1/webhooks/enable",{webhook_id:wh},{id:wh,enabled}),null);
+ const queued={webhook_id:wh,event_id:event,status:"QUEUED"};
+ assert.deepEqual(receipt("/api/v1/webhooks/test",{webhook_id:wh},queued),
+  {status:"queued",id:wh,event_id:event});
+ for(const bad of [{...queued,status:"DELIVERED"},{...queued,event_id:"whe_x"},
+  {...queued,webhook_id:"wh_"+"d".repeat(24)},{}])
+  assert.equal(receipt("/api/v1/webhooks/test",{webhook_id:wh},bad),null);
+});

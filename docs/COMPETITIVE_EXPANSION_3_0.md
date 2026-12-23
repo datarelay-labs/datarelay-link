@@ -184,6 +184,17 @@ A rollout is a Management Job with per-target states and durable progress. Each 
 uses the canonical verified Agent updater and keeps identity/state preservation and
 rollback semantics.
 
+- **Default failure threshold = 0%**: halt upon the first failed target. A
+  nonzero threshold is an explicit operator-selected tolerance; Canary failure
+  always halts regardless of the selected percentage.
+- Canary and ordinary Host groups are divided into fixed-size deterministic
+  batches. A new batch may start only after **every Host** in the preceding
+  batch has a terminal outcome and the failure policy has been evaluated.
+  Completed Hosts do not create sliding-window capacity for the next batch.
+- Preview displays the exact planned batch membership and remains read-only.
+  Signature, running-Agent Health, real Rollback and release qualification
+  must be independently verified before enabling any live Apply.
+
 ### 5.2 UX acceptance
 
 - Update Center shows current/target version, provenance, update availability, and drift.
@@ -192,7 +203,12 @@ rollback semantics.
 - Any canary/update verification failure halts further rollout by default.
 - Operator can pause, resume, or cancel queued future targets.
 - Already-running target work is never falsely reported as forcibly cancelled.
-- Failed target shows rollback result and recovery guidance.
+- Failed target shows rollback result and recovery guidance. Until an
+  independently qualified live Agent update/rollback reports trusted evidence,
+  the Job Detail read model must explicitly show **NOT_VERIFIED** for signed
+  update, post-update Agent Health and rollback, even if Job target rows say
+  SUCCEEDED. Halted or failed targets require clear operator reconciliation
+  guidance. This read-only view must not grant public rollout Apply authority.
 - No "Update All" action exists without bounded target preview and concurrency limits.
 
 ### 5.3 CLI acceptance

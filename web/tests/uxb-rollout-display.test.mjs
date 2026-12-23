@@ -42,7 +42,7 @@ test('M2 R6 Preview keeps bounded public evidence only, never raw nested Agent m
  assert.equal(result.target_observations.length,2);
  assert.deepEqual(result.target_observations[0],{
   target_id:'host-a',current_version:'3.0.0',target_version:'3.0.0-rc.1',
-  platform:'linux-amd64',version_relation:'DIFFERENT',
+  platform:'linux-amd64',agent_heartbeat_fresh:false,version_relation:'DIFFERENT',
   provenance:'NOT_VERIFIED',update_available:'UNKNOWN'
  });
  assert.match(result.qualification_note,/not verified|NOT VERIFIED/i);
@@ -74,11 +74,39 @@ test('Malformed or secret-shaped Core Agent labels are UNKNOWN, never a trusted 
 test('R6 rollout Web calls a redacted Preview projector before React, never posts an Apply',()=>{
  const source=readFileSync(join(root,'src','main.tsx'),'utf8');
  const panel=source.split('function AgentRolloutPreviewPanel()',2)[1]?.split('function JobOperations(',1)[0]||'';
- assert.match(source,/import \{observedRolloutPreviewDisplay\} from "\.\/uxb-rollout-display"/);
+ assert.match(source,/import \{observedRolloutPreviewDisplay,[^}]*\} from "\.\/uxb-rollout-display"/);
  assert.match(panel,/const verified=requireObservedRolloutPreview\(await api\("/);
  assert.match(panel,/const projected=observedRolloutPreviewDisplay\(verified,body\);/);
  assert.match(panel,/if\(!projected\)throw new Error\(/);
  assert.match(panel,/setPreview\(projected\);/);
  assert.doesNotMatch(panel,/setPreview\(result\);/);
  assert.doesNotMatch(panel,/\/api\/v1\/jobs\/agent-update-rollout"\s*,\s*\{method:"POST"/);
+});
+
+test('Planned batches are shown only when they match the exact requested Canary and wave plan',()=>{
+ const batches=[{phase:'CANARY',batch:1,targets:['host-a']},{phase:'WAVE',batch:1,targets:['host-b']}];
+ assert.equal(view.observedRolloutPreviewDisplay(proof,request).planned_batches,null);
+ assert.deepEqual(view.observedRolloutPreviewDisplay({...proof,planned_batches:batches},request).planned_batches,batches);
+ for(const planned_batches of [null,{},[],[...batches].reverse(),
+   [batches[0],{...batches[1],targets:['host-b','host-c']}]])
+  assert.equal(view.observedRolloutPreviewDisplay({...proof,planned_batches},request),null);
+ assert.deepEqual(view.expectedRolloutBatches(['e','d','c','b','a'],['e','d','c'],2),[
+  {phase:'CANARY',batch:1,targets:['c','d']},{phase:'CANARY',batch:2,targets:['e']},
+  {phase:'WAVE',batch:1,targets:['a','b']}]);
+});
+test('Rollout progress must add up and can never claim a verified update, Health or rollback',()=>{
+ const progress={phase:'HALTED',halt_reason:'CANARY_FAILED',target_count:3,observed_count:3,
+  queued_count:1,running_count:0,reported_success_count:1,failed_count:1,cancelled_count:0,
+  update_outcome_qualification:'NOT_VERIFIED',post_update_health_verified:false,rollback_verified:false,
+  operator_reconciliation_required:true,recovery_guidance:'Inspect affected Hosts.',worker_token:'DO_NOT_COPY'};
+ const seen=view.observedRolloutProgress(progress,3);
+ assert.equal(seen.halt_reason,'CANARY_FAILED');
+ assert.equal(seen.failed_count,1);
+ assert.doesNotMatch(JSON.stringify(seen),/DO_NOT_COPY/);
+ for(const bad of [null,[],{...progress,failed_count:2},{...progress,target_count:4},
+  {...progress,rollback_verified:true},{...progress,post_update_health_verified:true},
+  {...progress,update_outcome_qualification:'VERIFIED'},{...progress,phase:'DONE'},
+  {...progress,halt_reason:'<script>'},{...progress,operator_reconciliation_required:false},
+  {...progress,queued_count:'1'}])
+  assert.equal(view.observedRolloutProgress(bad,3),null);
 });
