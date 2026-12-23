@@ -169,7 +169,7 @@ function Invoke-FrpInteractivePendingWebWizard {
             return
         }
         Write-Host ''
-        Write-Host ('Review pending FQDN: {0}' -f $Name)
+        Write-Host ('Review publication by hostname: {0}' -f $Name)
         Write-Host ('  Destination: {0}; Service: {1}; Desired: {2}' -f $plan.item.destination,$plan.item.service,$plan.item.enabled)
         Write-Host ('  Application: {0}; Public scheme: {1}; TLS: {2}' -f $plan.item.application,$plan.item.publicScheme,$plan.item.tlsMode)
         foreach ($field in @('originHost','originTlsName','originTrustRef')) {

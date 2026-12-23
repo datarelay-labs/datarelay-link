@@ -1807,7 +1807,7 @@ function Invoke-FrpV24PendingWebChange {
     $body = [ordered]@{protocol_version=1;expected_publication_version=$version;expected_server_epoch=$epoch}
     if ($Cancel) {
         if (-not $current) { throw 'ERROR: no observed pending FQDN reservation to cancel' }
-        if (-not $NoConfirm -and -not (Confirm-FrpV24Destructive -Prompt ('Cancel pending FQDN {0} ({1})?' -f $Name,$current.public_hostname))) {
+        if (-not $NoConfirm -and -not (Confirm-FrpV24Destructive -Prompt ('Delete Remote Service {0}? Visitors can then no longer reach {1}.' -f $Name,$current.public_hostname))) {
             if (-not $Quiet) { Write-Host 'Cancelled. No changes were applied.' }
             return 0
         }
@@ -1895,7 +1895,7 @@ function Invoke-FrpV24PendingWebChange {
     }
     if ($Reviewed -and (Test-FrpObjectHasProperty -Object $Reviewed -Name 'appliedVersion')) { $Reviewed.appliedVersion=$expected }
     if (-not $Quiet) {
-        if ($Cancel) { Write-Host ('Cancelled pending FQDN {0}.' -f $Name) }
+        if ($Cancel) { Write-Host ('Remote Service deleted: {0}' -f $Name) }
         else {
             if ($Connect) { Publish-FrpWebNow -Name $(if ($projected.desired_enabled) {$Name} else {''}) }
             if ((Test-FrpObjectHasProperty -Object $ack -Name 'dns') -and $ack.dns) {
@@ -2973,7 +2973,7 @@ function Write-FrpV24BundlePlan {
     foreach ($c in @($Changes)) {
         Write-Host ('  [{0}] remoteServices/{1}' -f $c.op, $c.name)
         if ($c.kind -eq 'pending-web' -and $c.op -ne 'DELETE' -and $c.item.state -ne 'absent') {
-            Write-Host ('      {0} {1} -> {2}/{3} (PENDING_INGRESS; not exposed)' -f
+            Write-Host ('      {0} {1} -> {2}/{3} (published by hostname)' -f
                 $c.item.publicScheme,$(if ($c.item.publicHostname) {$c.item.publicHostname} else {'auto'}),$c.item.destination,$c.item.service)
         }
     }

@@ -3619,7 +3619,7 @@ class ControlPlane:
                 "VALUES(?,'DEGRADED','normal',?,?,?,1,0,'Shared web ingress not qualified.',0)",
                 (sid,sobj["id"],destination,target.get("destination_client_id")))
             return {"entity":{"type":"published-service","id":sid,"name":name},"operation":"reserve-fqdn",
-                    "after":"Pending FQDN %s; no public port or active route" % assigned}
+                    "after":"Hostname %s; no public port" % assigned}
         try:
             self._mutate("reserve pending web publication %s" % name, "reserve pending web publication", write)
         except NoOpMutation:
@@ -3629,7 +3629,7 @@ class ControlPlane:
     def cancel_pending_web_publication(self, client_id: str, name: str, *, expected_version: dict,
                                        expected_epoch: str, expected_prior_selector: Optional[dict] = None,
                                        origin_contract: bool = False) -> dict:
-        """Cancel an unexposed reservation only, under mandatory publication CAS."""
+        """Remove a service that is published by hostname, under mandatory publication CAS."""
         from drlink_mgmt_sync import _parse_expected_publication_version, _check_expected_publication_version
         from drlink_v24 import validate_public_name
         name = validate_public_name(name, "Remote Service name")
@@ -3646,7 +3646,7 @@ class ControlPlane:
                 "AND name=? COLLATE NOCASE AND released=0", (client_id,name)).fetchone()
             _check_expected_publication_version(expected, row)
             if row["publication_mode"] != "fqdn" or row["enabled"] or row["public_port"] is not None:
-                raise ControlPlaneError("Only an unexposed pending FQDN can be cancelled")
+                raise ControlPlaneError("Only a service published by hostname can be removed this way")
             from frp_hostname import WEB_ORIGIN_FIELDS
             prior=json.loads(row["publication_intent_json"])
             if any(k in prior for k in WEB_ORIGIN_FIELDS) and origin_contract is not True:
@@ -3661,7 +3661,7 @@ class ControlPlane:
             from drlink_web_names import forget
             forget(self.conn, row["id"])
             return {"entity":{"type":"published-service","id":row["id"],"name":row["name"]},
-                    "operation":"cancel-fqdn","after":"Cancelled unexposed FQDN reservation"}
+                    "operation":"cancel-fqdn","after":"Hostname publication removed"}
         self._mutate("cancel pending web publication %s" % name, "cancel pending web publication", write)
         return result
 

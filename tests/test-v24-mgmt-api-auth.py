@@ -1752,7 +1752,7 @@ class MgmtApiAuthTests(unittest.TestCase):
         initial=self._snapshot()
         plan=prepare_v24_plan(agent,text)
         self.assertEqual(self._snapshot(),initial)
-        self.assertIn("PENDING_INGRESS; not exposed",format_v24_plan(plan))
+        self.assertIn("(published by hostname)",format_v24_plan(plan))
         with mock.patch("drlink_v24_runtime.apply_agent_runtime") as activate:
             self.assertEqual(apply_v24_plan(agent,plan,confirm=True)["status"],"APPLIED")
             activate.assert_not_called()

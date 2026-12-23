@@ -2102,7 +2102,7 @@ def format_v24_plan(plan: V24Plan) -> str:
             lines.append("  %s %s %s" % (c["op"], c["kind"], c.get("name") or ""))
             if c["kind"] == "pending-web-publication" and c["op"] == "SET":
                 item = c["item"]
-                lines.append("    %s %s -> %s/%s (PENDING_INGRESS; not exposed)" %
+                lines.append("    %s %s -> %s/%s (published by hostname)" %
                              (item["publicScheme"], item.get("publicHostname", "auto"),
                               item["destination"], item["service"]))
     if plan.security_impact:

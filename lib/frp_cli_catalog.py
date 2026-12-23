@@ -828,7 +828,7 @@ def find(tokens, role=None, include_aliases=False):
                     confirmation="none" if setting else "y_n",
                     summary=("Create or edit" if setting else "Delete") + " an owned Remote Service from the Server",
                     detail="Port requests are applied by the authenticated owning Agent. "
-                           "Explicit FQDN reservations are Server-owned and not exposed. "
+                           "A service published by hostname takes effect on the Server at once. "
                            "New services default to this-host; existing edits preserve destination. "
                            "Remote Access policy is unchanged.",
                     examples=(("set managed-host ubuntu-prod remote-service https",
@@ -1597,8 +1597,9 @@ def domain_help(topic, role):
             return "Managed Services inventory is available on a Data Relay Link server.\n"
         return ("Managed Services\n================\n\n"
                 "  show managed-services\n\n"
-                "List Server port mappings and pending FQDN reservations with host, service, target and status.\n"
-                "Public connection: SSH command, HTTP/HTTPS URL, RDP command or host:port. Replace <username> before SSH. Pending FQDNs are not exposed.\n"
+                "List Port and hostname publications with host, service, target and status.\n"
+                "Public connection: SSH command, HTTP/HTTPS URL, RDP command or host:port. Replace <username> before SSH.\n"
+                "INGRESS_READY: visitors reach the hostname. UNVERIFIED: the Server serves it, not confirmed from outside. PENDING_INGRESS: not served yet.\n"
                 "Disabled and pending mappings are included; released mappings are excluded.\n")
     if topic in ("remote-service", "remote-services"):
         if server:
@@ -1612,8 +1613,9 @@ def domain_help(topic, role):
                 "  unset managed-host <HOST> remote-service <NAME>\n"
                 "  set managed-host <HOST> remote-service <NAME> service <SERVICE> enabled|disabled\n"
                 "  set managed-host <HOST> remote-service <NAME> service https publication fqdn enabled\n"
-                "Port requests are applied by the owning Agent; pending FQDNs are Server reservations.\n"
-                "New services default to this-host; PENDING is not active.\n\n"
+                "Port requests are applied by the owning Agent; PENDING is not active yet.\n"
+                "With publication fqdn the Server serves the hostname at once when web publishing is enabled.\n"
+                "New services default to this-host.\n\n"
                 "On an Agent Host:\n"
                 "  show remote-services\n"
                 "  set remote-service <NAME>\n"
@@ -1636,7 +1638,7 @@ def domain_help(topic, role):
             "  set remote-service <NAME> service https publication fqdn enabled\n"
             "  New services default to this-host. Optional destination <DEST>, hostname <FQDN|none> (port) or <auto|FQDN> (FQDN).\n"
             "  Existing edits preserve omitted fields.\n"
-            "  FQDN is a pending Server reservation only; online changes require authenticated Server support.\n"
+            "  With publication fqdn the Server serves the hostname at once when web publishing is enabled there.\n"
             "  unset remote-service <NAME>   (interactive y/N confirmation required)\n"
         )
     if topic == "internet-access":

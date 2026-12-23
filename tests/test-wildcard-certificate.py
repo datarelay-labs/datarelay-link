@@ -31,6 +31,7 @@ from web_publishing_fixture import Publications  # noqa: E402
 
 try:
     import acme.challenges as challenges
+    import acme.messages as messages
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import rsa
@@ -110,6 +111,7 @@ class Authority:
 
     def __init__(self, cloud, days=90):
         self.cloud, self.days, self.orders, self.before = cloud, days, 0, lambda: None
+        self.proved = False     # an authorization stays valid for a while; a new order then comes with it
         self.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
     def new_order(self, csr):
@@ -120,15 +122,19 @@ class Authority:
         def respond(key):
             self.shown = challenge.validation(key)
             return object(), self.shown
-        entry = SimpleNamespace(chall=challenge, response_and_validation=respond)
-        return SimpleNamespace(csr=csr, authorizations=[SimpleNamespace(body=SimpleNamespace(challenges=[entry]))])
+        entries = [SimpleNamespace(chall=kind, response_and_validation=respond)
+                   for kind in (challenge, challenges.HTTP01(token=os.urandom(32)))]
+        status = messages.STATUS_VALID if self.proved else messages.STATUS_PENDING
+        return SimpleNamespace(csr=csr, authorizations=[SimpleNamespace(body=SimpleNamespace(status=status, challenges=entries))])
 
     def answer_challenge(self, *_):
-        pass
+        if self.proved:
+            raise messages.Error(typ="urn:ietf:params:acme:error:malformed",
+                                 detail="Cannot update challenge with status valid, only status pending")
 
     def poll_and_finalize(self, order, deadline=None):
         self.before()
-        if self.shown not in self.cloud.values():
+        if not self.proved and self.shown not in self.cloud.values():
             from acme import errors
             raise errors.ValidationError([])
         request, now = x509.load_pem_x509_csr(order.csr), datetime.now(timezone.utc)
@@ -218,6 +224,33 @@ class Wildcard(Publications, unittest.TestCase):
         last = self.state()["certificate"]
         self.assertGreater(last["days_remaining"], 80)
         self.assertEqual(last["scope_id"], first["scope_id"])
+        self.assertEqual(self.cloud.values(), [])
+
+    def test_a_name_that_is_still_proved_is_not_proved_again(self):
+        self.authority.days = 20
+        self.cli("set", "cloudflare")
+        self.authority.days, self.authority.proved = 90, True
+        del self.cloud.calls[:]
+        self.assertEqual(tls.renew_remote_service_acme_if_due(self.plane), {"renewed": 1, "failed": 0, "deferred": 0})
+        self.assertNotIn("POST", [method for method, _ in self.cloud.calls], "no record is made for nothing")
+        code, text = self.cli("renew")
+        self.assertEqual((code, self.state()["state"]), (0, "ACTIVE"), text)
+        with mock.patch.object(tls, "_write_http01_challenge") as written:
+            made = tls.issue_acme_certificate(self.root, hostname="mcp.example.com", directory_url="https://ca.example/dir")
+        written.assert_not_called()
+        self.assertIn(b"BEGIN CERTIFICATE", made["fullchain_pem"])
+
+    def test_an_answer_that_the_authority_refuses_is_a_failure_like_any_other(self):
+        self.authority.days = 20
+        self.cli("set", "cloudflare")
+        good, now = self.state()["certificate"]["revision"], int(time.time())
+        refusal = messages.Error(typ="urn:ietf:params:acme:error:serverInternal", detail="try later")
+        with mock.patch.object(self.authority, "answer_challenge", side_effect=refusal):
+            self.assertEqual(tls.renew_remote_service_acme_if_due(self.plane, now=now)["failed"], 1)
+            self.assertEqual(tls.renew_remote_service_acme_if_due(self.plane, now=now + 1)["deferred"], 1)
+            code, text = self.cli("renew")
+        self.assertEqual((code, self.state()["state"]), (1, "RENEWAL_FAILED"), text)
+        self.assertEqual(self.state()["certificate"]["revision"], good)
         self.assertEqual(self.cloud.values(), [])
 
     def test_the_token_is_nowhere_but_in_its_file(self):

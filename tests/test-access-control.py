@@ -996,17 +996,22 @@ class PolicyCacheFailClosedTests(unittest.TestCase):
                 with mock.patch.object(self.plugin.RP, "authorize_remote", side_effect=observed):
                     with ThreadPoolExecutor(max_workers=16) as pool:
                         results = list(pool.map(one, range(16)))
-            request_elapsed = time.monotonic() - started
+                    request_elapsed = time.monotonic() - started
+                    parallel_peak = peak
+                    started = time.monotonic()
+                    results += [one(index) for index in range(16)]
+                    serial_elapsed = time.monotonic() - started
         finally:
             server.shutdown()
             server.server_close()
             thread.join(timeout=3)
         after_fds = db_fds()
 
-        self.assertEqual(peak, self.plugin.ACCESS_DB_MAX_CONCURRENT, peak)
-        # This measures implementation parallelism, not a product latency SLO.
+        self.assertEqual(parallel_peak, self.plugin.ACCESS_DB_MAX_CONCURRENT, parallel_peak)
+        # This measures implementation parallelism, not a product latency SLO: the same requests, one
+        # after the other on the same machine, are what the parallel ones must beat.
         self.assertGreaterEqual(request_elapsed, 0.09, request_elapsed)
-        self.assertLess(request_elapsed, 0.80, request_elapsed)
+        self.assertLess(request_elapsed, serial_elapsed, (request_elapsed, serial_elapsed))
         if before_fds is not None and after_fds is not None:
             self.assertLessEqual(after_fds, before_fds + 1, (before_fds, after_fds))
         for status, body in results:

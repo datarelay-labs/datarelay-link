@@ -2359,12 +2359,12 @@ def handle_unset(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             name = v24.validate_public_name(rest[3], "Remote Service name")
             pending = v24.pending_web_managed_record(plane,host["id"],name)
             if pending:
-                if not _confirm_from_stdin("Cancel unexposed FQDN reservation %s (%s)? [y/N]:" %
+                if not _confirm_from_stdin("Delete Remote Service %s? Visitors can then no longer reach %s. [y/N]:" %
                                            (name,pending["public_hostname"])):
                     sys.stdout.write("Cancelled.\nNo changes were applied.\n")
                     return 1
                 v24.change_pending_web_managed(plane,host["id"],name,{},cancel=True,observed=pending)
-                sys.stdout.write("Pending FQDN reservation cancelled: %s\n" % name)
+                sys.stdout.write("Remote Service deleted: %s\n" % name)
                 return 0
             existing = v24._managed_remote_service_definition(plane, host["id"], name)
             if existing is None:
@@ -2403,12 +2403,22 @@ def handle_unset(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         pending = v24.resolve_agent_pending_web_for_edit(plane,name)
         if pending:
             if not _stdin_is_interactive():
-                raise ControlPlaneError("Cancel pending FQDN requires interactive y/N confirmation")
-            sys.stdout.write("Cancel unexposed FQDN reservation: %s (%s)\n" % (name,pending["public_hostname"]))
+                raise ControlPlaneError(
+                    "unset remote-service requires interactive confirmation.\n"
+                    "This deletes %s, and visitors can then no longer reach %s.\n"
+                    "Run interactively and answer y.\n"
+                    "No changes were applied." % (name,pending["public_hostname"]))
+            sys.stdout.write(
+                "Delete Remote Service\n"
+                "=====================\n\n"
+                "Remote Service: %s\n"
+                "Hostname: %s\n"
+                "Visitors can then no longer reach this hostname.\n\n" % (name,pending["public_hostname"]))
             if not _confirm_from_stdin("Continue? [y/N]:"):
+                sys.stdout.write("Cancelled.\nNo changes were applied.\n")
                 return 1
             v24.change_pending_web_agent(plane,name,{},cancel=True,observed=pending)
-            sys.stdout.write("Pending FQDN reservation cancelled: %s\n" % name)
+            sys.stdout.write("Remote Service deleted: %s\n" % name)
             return 0
         if not plane.conn.execute(
             "SELECT 1 FROM agent_remote_services WHERE name = ? COLLATE NOCASE", (name,)

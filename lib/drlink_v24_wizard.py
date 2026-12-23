@@ -655,7 +655,7 @@ def _review_menu(io: WizardIO, session: WizardSession, lines: list[str], *, offe
     _emit(io, "2) Edit")
     _emit(io, "3) Cancel")
     if offer_web:
-        _emit(io, "4) Reserve FQDN instead (web, not exposed)")
+        _emit(io, "4) Publish by hostname instead (web)")
     _emit(io, "0) Cancel (same as 3)")
     _emit(io, "? Help")
     while True:
@@ -668,7 +668,7 @@ def _review_menu(io: WizardIO, session: WizardSession, lines: list[str], *, offe
                     "  1  Apply the change shown above.",
                     "  2  Edit the values again.",
                     "  3  Cancel without applying.",
-                ] + (["  4  Review an unexposed FQDN reservation instead."] if offer_web else []),
+                ] + (["  4  Review publication by hostname instead of a Port."] if offer_web else []),
             )
             continue
         if offer_web and raw == "4":

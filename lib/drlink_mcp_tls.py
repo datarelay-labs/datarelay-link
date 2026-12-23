@@ -2208,6 +2208,29 @@ def _acme_validation_reason(exc) -> str:
     return ""
 
 
+def _answer_acme_challenge(root, acme_client, authz, account_key, solver, host: str) -> None:
+    """Prove one name: by HTTP-01, or by DNS-01 when there is a ``solver``."""
+    from acme import challenges
+
+    kind, label = (challenges.HTTP01, "HTTP-01") if solver is None else (challenges.DNS01, "DNS-01")
+    challenge = next((c for c in authz.body.challenges if isinstance(c.chall, kind)), None)
+    if challenge is None:
+        raise McpTlsError("ACME server did not offer %s" % label, failure_class="ACME_CHALLENGE_UNSUPPORTED")
+    response, validation = challenge.response_and_validation(account_key)
+    if solver is not None:
+        _dns01_step(lambda: solver.show(host, validation))
+    else:
+        path = str(getattr(challenge.chall, "path", "") or "")
+        if not path:
+            raise McpTlsError("ACME HTTP-01 challenge path missing", failure_class="ACME_CHALLENGE_UNSUPPORTED")
+        try:
+            _write_http01_challenge(root, path.rstrip("/").split("/")[-1], validation)
+        except OSError as exc:
+            raise McpTlsError("the HTTP-01 proof could not be written: %s" % exc,
+                              failure_class="ACME_AUTHORIZATION_FAILED") from exc
+    acme_client.answer_challenge(challenge, response)
+
+
 def issue_acme_certificate(
     root,
     *,
@@ -2223,7 +2246,7 @@ def issue_acme_certificate(
     wildcard ``hostname``.
     """
     _require_acme()
-    from acme import challenges, errors, messages
+    from acme import errors, messages
     from cryptography.hazmat.primitives.asymmetric import rsa
     from cryptography.hazmat.primitives import serialization
     from cryptography import x509
@@ -2291,32 +2314,15 @@ def issue_acme_certificate(
         raise McpTlsError("ACME new order failed", failure_class=failure) from exc
 
     try:
-        for authz in order.authorizations if solver is not None else ():
-            chall = next((c for c in authz.body.challenges if isinstance(c.chall, challenges.DNS01)), None)
-            if chall is None:
-                raise McpTlsError("ACME server did not offer DNS-01", failure_class="ACME_CHALLENGE_UNSUPPORTED")
-            response, validation = chall.response_and_validation(account_key)
-            _dns01_step(lambda: solver.show(host[2:] if wildcard else host, validation))
-            acme_client.answer_challenge(chall, response)
-        for authz in order.authorizations if solver is None else ():
-            http_chall = None
-            for challb in authz.body.challenges:
-                if isinstance(challb.chall, challenges.HTTP01):
-                    http_chall = challb
-                    break
-            if http_chall is None:
-                raise McpTlsError("ACME server did not offer HTTP-01", failure_class="ACME_CHALLENGE_UNSUPPORTED")
-            response, validation = http_chall.response_and_validation(account_key)
-            chall_path = str(getattr(http_chall.chall, "path", "") or "")
-            if not chall_path:
-                raise McpTlsError("ACME HTTP-01 challenge path missing", failure_class="ACME_CHALLENGE_UNSUPPORTED")
-            token_s = chall_path.rstrip("/").split("/")[-1]
-            _write_http01_challenge(root, token_s, validation)
-            acme_client.answer_challenge(http_chall, response)
-
-        deadline = datetime.now() + timedelta(seconds=timeout_sec)
         try:
+            for authz in order.authorizations:
+                # The authority remembers a proof for some time. It accepts no second answer then.
+                if authz.body.status != messages.STATUS_VALID:
+                    _answer_acme_challenge(root, acme_client, authz, account_key, solver, host[2:] if wildcard else host)
+            deadline = datetime.now() + timedelta(seconds=timeout_sec)
             order = acme_client.poll_and_finalize(order, deadline=deadline)
+        except McpTlsError:
+            raise
         except errors.TimeoutError as exc:
             raise McpTlsError("ACME certificate issuance timed out", failure_class="ACME_TIMEOUT") from exc
         except errors.ValidationError as exc:

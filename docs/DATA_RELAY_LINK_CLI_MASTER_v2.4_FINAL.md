@@ -271,7 +271,7 @@ show managed-host ubuntu-prod addresses
 show managed-host ubuntu-prod remote-services
 ```
 
-Managed Services and Remote Service inspection displays a client-ready public connection: SSH command with `<username>`, HTTP/HTTPS URL with the allocated public port or configured public-scheme FQDN, RDP command, or generic host:port. Pending FQDN URLs are proposed and not exposed; statuses remain authoritative. Standard origin-port hints are display-only for legacy unclassified TCP; they must not classify Service Objects or change publication behavior.
+Managed Services and Remote Service inspection displays a client-ready public connection: SSH command with `<username>`, HTTP/HTTPS URL with the allocated public port or configured public-scheme FQDN, RDP command, or generic host:port. A URL shown as proposed is not confirmed from outside yet: with `UNVERIFIED` the Server already serves the hostname, with `PENDING_INGRESS` it does not. Statuses remain authoritative. Standard origin-port hints are display-only for legacy unclassified TCP; they must not classify Service Objects or change publication behavior.
 
 Agent lifecycle is local to the Agent Host.
 
