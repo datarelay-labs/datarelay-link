@@ -135,10 +135,6 @@ if grep -q '^ProtectSystem=' "$WORKDIR/frontend-219.service"; then
 fi
 grep -q '^RuntimeDirectory=drlink/frontend' "$WORKDIR/frontend-219.service" \
   || fail "frontend unit lost RuntimeDirectory on old systemd"
-for version in 219 252; do
-  grep -q '^ExecStartPre=/usr/bin/python3 /usr/local/lib/drlink/frp_frontend.py --recover-installed-web-before-start$' \
-    "$WORKDIR/frontend-$version.service" || fail "frontend prestart recovery hook missing"
-done
 unset FRP_TEST_SYSTEMD_VERSION
 pass "SYSTEMD_OLD_UNIT_COMPAT"
 

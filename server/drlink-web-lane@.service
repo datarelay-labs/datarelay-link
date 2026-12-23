@@ -2,12 +2,16 @@
 Description=Data Relay Link private web connection of one Agent (%i)
 After=network.target drlink-relay.socket
 Wants=drlink-relay.socket
+# Keep trying: nobody has to come and start it again.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-# An account of its own for as long as it runs, and a file system in which no
+# An account of its own (named here: the default name is the same for every
+# instance) for as long as it runs, and a file system in which no
 # other Agent's connection exists.
 DynamicUser=yes
+User=drlink-lane-%i
 SupplementaryGroups=drlink-web-lane
 TemporaryFileSystem=/var/lib/drlink:ro
 BindReadOnlyPaths=/var/lib/drlink/web/lanes/%i

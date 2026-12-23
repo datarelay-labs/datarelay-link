@@ -210,6 +210,7 @@ class Supervisor:
         self._fingerprint = None
         self._reconcile_needed = True
         self._last_status = None
+        self._problem = None
         self._next_status = 0.0
         self._next_check = 0.0
 
@@ -253,6 +254,7 @@ class Supervisor:
         self.config_hash=digest(text) if set(self.children)==set(desired) else ''
         self._fingerprint = fingerprint
         self._reconcile_needed = False
+        self._problem = None
 
     def snapshot(self):
         return dict(pid=os.getpid(),start=process_start(os.getpid()),invocation=os.environ.get('INVOCATION_ID',''),config_hash=self.config_hash,updated=time.time(),children={name:dict(pid=c.process.pid,start=c.start,ready=bool(c.connected and c.ready and c.process.poll() is None)) for name,c in self.children.items()})
@@ -280,7 +282,10 @@ class Supervisor:
         if self._reconcile_needed or any(t <= now for t in self.retry_after.values()):
             try:
                 self.reconcile()
-            except (OSError, ValueError):
+            except (OSError, ValueError) as exc:
+                if str(exc) != self._problem:
+                    self._problem = str(exc)
+                    print('ERROR: the configuration is not in effect: %s' % exc, flush=True)
                 # Preserve existing children but never announce invalid config
                 # as ready. Retry at the next bounded timer or config event.
                 self.config_hash = ''

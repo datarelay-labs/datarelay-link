@@ -2,10 +2,12 @@
 Description=Data Relay Link Agent web connection
 After=network-online.target
 Wants=network-online.target
+# Keep trying: nobody has to come and start it again.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/frpc -c /var/lib/drlink/web-agent/frpc.toml
+ExecStart=/usr/local/bin/frpc -c /var/lib/drlink-web/frpc.toml
 Restart=always
 RestartSec=2
 User=drlink-web

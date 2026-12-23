@@ -233,7 +233,7 @@ def _worker_loop(root: Optional[str] = None) -> int:
             else:
                 backoff = retry
                 # A name published on the Server should not wait for a slow round.
-                time.sleep(min(idle, 10) if os.path.isdir("/var/lib/drlink/web-agent") and not root else idle)
+                time.sleep(min(idle, 10) if os.path.isdir("/var/lib/drlink-web") and not root else idle)
         except KeyboardInterrupt:
             return 0
         except Exception:

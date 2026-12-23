@@ -2,6 +2,8 @@
 Description=Data Relay Link web manager
 Requires=drlink-web-manager.socket
 After=drlink-web-manager.socket drlink-frontend.service
+# Keep trying: nobody has to come and start it again.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple

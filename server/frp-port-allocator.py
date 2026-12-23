@@ -5538,6 +5538,7 @@ def make_handler(allocator):
                     if path in (
                         '/v1/remote-services',
                         '/v1/web-publications',
+                        '/v1/web-connection',
                         '/v1/remote-services-status',
                         '/v1/agent-lifecycle',
                         '/v1/ai-jobs/claim',

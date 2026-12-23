@@ -644,6 +644,7 @@ frp_u_safe_rm_rf "$(frp_u_path /usr/local/lib/drlink)"
 frp_u_safe_rm_rf "$(frp_u_path /etc/frp)"
 frp_u_safe_rm_rf "$(frp_u_path /etc/drlink)"
 frp_u_safe_rm_rf "$(frp_u_path /var/lib/drlink)"
+frp_u_safe_rm_rf "$(frp_u_path /var/lib/drlink-web)"
 if [[ -z "${FRP_UNINSTALL_TEST_ROOT:-}${FRP_CLIENT_TEST_ROOT:-}" && "$EUID" -eq 0 ]] && command -v userdel >/dev/null 2>&1; then
   rm -rf -- /run/drlink-frpc
   for acct in drlink-frpc drlink-web; do

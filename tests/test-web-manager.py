@@ -2,6 +2,7 @@
 """The web manager and the Agent's web connection: files, certificates, order of steps."""
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -205,6 +206,14 @@ class Manager(Base):
         self.manager.reconcile()
         self.assertEqual(settings, publication.frontend_settings(self.root, self.manager.config()))
 
+    def test_the_agent_request_passes_nginx_and_the_allocator(self):
+        path = "/v1/web-connection"
+        text = frontend.render_nginx_conf(public_host="server.example.com", frontend_port=443, allocator_listen_port=6099,
+                                          control_listen_port=7000, ca_cert="/ca", server_cert="/c", server_key="/k")
+        routes = re.findall(r"location ~ (\^/v1/\S+) \{", text)
+        self.assertTrue(any(re.match(route, path) for route in routes), routes)
+        self.assertIn(repr(path), (ROOT / "server/frp-port-allocator.py").read_text())
+
     def test_switching_off_ends_connections_and_keeps_the_settings(self):
         self.manager.reconcile()
         self.configure(web_publishing=False)
@@ -255,7 +264,7 @@ class Agent(Base):
         self.units, self.requests, self.admin_calls, self.active = [], [], [], False
         self.connection = agent_module.Connection(self.root / "agent", systemctl=self.agent_systemctl,
                                                   request=self.management, admin=self.admin)
-        self.dir = self.root / "agent/var/lib/drlink/web-agent"
+        self.dir = self.root / "agent/var/lib/drlink-web"
 
     def agent_systemctl(self, *args, check=True):
         if args[0] == "is-active":

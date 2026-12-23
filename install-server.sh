@@ -1814,6 +1814,10 @@ frp_frontend_validate_config() {
     echo "ERROR: nginx is required to validate the single-443 frontend" >&2
     return 1
   fi
+  # The check also creates the temporary directories the configuration names.
+  if ! frp_server_test_mode && [[ "$EUID" -eq 0 ]]; then
+    python3 "$py" --prepare-runtime || return 1
+  fi
   # nginx -t binds listen sockets. Never target production TCP/443: isolated
   # tests get EACCES, and live reinstall/migration hit EADDRINUSE while frps
   # or the running frontend still owns the public port.

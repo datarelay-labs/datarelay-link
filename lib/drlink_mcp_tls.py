@@ -2222,6 +2222,23 @@ def refresh_frontend_config(root, *, enabled: Optional[bool] = None,
         raise McpTlsError('frontend lifecycle busy',failure_class='TLS_LOCK_TIMEOUT') from exc
 
 
+def _management_path_answers(base, *, attempts=1):
+    """Agents and the CLI reach this Server through the frontend. Exit reason, or '' when it answers."""
+    import frp_frontend as frontend
+    import frp_server_config as server_config
+    cfg = server_config.load_config(base / 'etc/drlink/config.json')
+    reason = ''
+    for attempt in range(attempts):
+        if attempt:
+            time.sleep(0.5)
+        answered, reason = frontend.verify_frontend_proxy(
+            cfg.get('public_host'), cfg.get('frp_control_public_port') or frontend.DEFAULT_FRONTEND_PORT,
+            cfg.get('tls_ca_cert') or '/etc/drlink/pki/ca.crt', None, timeout=3)
+        if answered:
+            return ''
+    return reason
+
+
 def converge_service_sni_frontend(root):
     """Apply committed legacy SNI intent through the ordinary frontend owner.
 
@@ -2236,6 +2253,7 @@ def converge_service_sni_frontend(root):
         if receipt.exists() or receipt.is_symlink():
             raise McpTlsError('TLS issuance recovery required before SNI refresh',
                               failure_class='TLS_ISSUANCE_RECOVERY_REQUIRED')
+        answered = base == Path('/') and not _management_path_answers(base)
         snapshot = refresh_frontend_config(root)
         if snapshot is None:
             return None
@@ -2244,6 +2262,10 @@ def converge_service_sni_frontend(root):
             reload_frontend(base)
             _assert_ordinary_frontend_candidate(base, snapshot)
             verify_external_frontend_after_reload(base, snapshot)
+            reason = answered and _management_path_answers(base, attempts=10)
+            if reason:
+                raise McpTlsError('the management path stopped answering after the change: ' + reason,
+                                  failure_class='PROXY_RELOAD_FAILED')
         except Exception:
             _restore_ordinary_frontend(base, snapshot, reload=True)
             raise

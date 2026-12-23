@@ -43,7 +43,7 @@ class Connection:
     def __init__(self, root=None, systemctl=None, request=None, admin=None):
         self.root = Path(root or "/")
         self.installed = self.root == Path("/")
-        self.dir = self.root / "var/lib/drlink/web-agent"
+        self.dir = self.root / "var/lib/drlink-web"
         self.systemctl = systemctl or self._systemctl
         self.request = request or self._request
         self.admin = admin or self._admin
@@ -132,7 +132,7 @@ class Connection:
 
     # -- applying ----------------------------------------------------------
     def config(self, connection, state) -> str:
-        path = "/var/lib/drlink/web-agent" if self.installed else str(self.dir)
+        path = "/var/lib/drlink-web" if self.installed else str(self.dir)
         text = """# Generated. This Agent's private web connection.
 serverAddr = %s
 serverPort = %d
@@ -179,8 +179,8 @@ webServer.password = %s
 
         if digest is None and not self.dir.exists():
             return "NONE"
-        self.dir.parent.mkdir(parents=True, exist_ok=True)
-        with ExclusiveFileLock(self.dir.parent / "web-agent.lock", timeout=60):
+        (self.root / "var/lib/drlink").mkdir(parents=True, exist_ok=True)
+        with ExclusiveFileLock(self.root / "var/lib/drlink/web-agent.lock", timeout=60):
             if digest is None:
                 self.remove()
                 return "REMOVED"

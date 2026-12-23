@@ -2,6 +2,8 @@
 Description=Data Relay Link web relay
 Requires=drlink-relay.socket
 After=network.target drlink-relay.socket
+# Keep trying: nobody has to come and start it again.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple

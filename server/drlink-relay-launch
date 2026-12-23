@@ -8,7 +8,7 @@ case "$(uname -m)" in
   *) echo "ERROR: unsupported web relay architecture" >&2; exit 1 ;;
 esac
 exec "$root/native/$target/drlink-relay" \
-  --inner-tls /run/drlink-frontend/web-tls.sock \
+  --inner-tls /run/drlink-frontend/web/web-tls.sock \
   --publisher-uids "$(id -u drlink-web-authority)" \
   --frontend-uids "$(id -u drlink-frontend)" \
   --access-log /var/log/drlink-web/connections.jsonl

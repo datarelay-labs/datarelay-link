@@ -5494,6 +5494,28 @@ frp_client_capture_ai_agent_service_state() {
   fi
 }
 
+# Exit 0 when every connection of the running Agent service is up now.
+frp_client_connection_ready() {
+  if frp_client_ai_agent_systemd_skipped; then
+    return 1
+  fi
+  python3 - "$(frp_client_lib_dir)" "$(frp_client_toml_path)" <<'PY' >/dev/null 2>&1
+import subprocess, sys
+sys.path.insert(0, sys.argv[1])
+from drlink_frpc_supervisor import live_status
+shown = subprocess.check_output(["systemctl", "show", "drlink-client", "-p", "InvocationID"], timeout=10)
+sys.exit(0 if live_status(sys.argv[2], shown.decode().strip().partition("=")[2]) else 1)
+PY
+}
+
+frp_client_wait_connection_ready() {
+  local deadline=$((SECONDS + $1))
+  until frp_client_connection_ready; do
+    (( SECONDS < deadline )) || return 1
+    sleep 1
+  done
+}
+
 frp_client_activate_linux_runtime_units() {
   local restart_client="${1:-0}"
   if declare -F frp_is_darwin >/dev/null 2>&1 && frp_is_darwin; then
@@ -7661,6 +7683,10 @@ PY
       _restart_client_unit=1
     fi
   fi
+  _connection_before=0
+  if [[ "$_restart_client_unit" == "1" ]] && frp_client_connection_ready; then
+    _connection_before=1
+  fi
 
   echo "Installing management files..."
   if ! frp_client_upgrade_install_staged "$staged"; then
@@ -7684,8 +7710,15 @@ PY
     fi
     _lifecycle_converged=1
   else
-    if ! frp_client_activate_linux_runtime_units "$_restart_client_unit"; then
+    if ! frp_client_prepare_unprivileged "$source" ||
+       ! frp_client_activate_linux_runtime_units "$_restart_client_unit"; then
       echo "ERROR: failed to converge Linux Agent units; restoring previous management files." >&2
+      frp_client_upgrade_rollback "$backup" HEALTH_CHECK_FAILED || return 2
+      return 1
+    fi
+    # A working connection must work again before the update counts as done.
+    if [[ "$_connection_before" == "1" ]] && ! frp_client_wait_connection_ready 60; then
+      echo "ERROR: the Agent did not reconnect after the update; restoring the previous version." >&2
       frp_client_upgrade_rollback "$backup" HEALTH_CHECK_FAILED || return 2
       return 1
     fi

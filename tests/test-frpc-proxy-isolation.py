@@ -139,6 +139,16 @@ class Isolation(unittest.TestCase):
         self.assertIn('b',self.s.children)
         self.assertEqual(self.s.children['a'].process.pid,original)
 
+    def test_a_configuration_that_cannot_be_applied_is_reported_once(self):
+        import contextlib,io
+        self.config.write_text(HEADER+proxy('a',6000));out=io.StringIO()
+        with contextlib.redirect_stdout(out),patch('drlink_frpc_supervisor.Child',side_effect=ValueError('system account is missing')):
+            for _ in range(3):
+                self.s._next_check=0;self.s._reconcile_needed=True;self.s._tick()
+        self.assertEqual(out.getvalue().count('system account is missing'),1)
+        self.assertEqual(self.s.config_hash,'')
+        self.s._reconcile_needed=True;self.s._tick()
+        self.assertIsNone(self.s._problem)
     def test_dead_child_restarts_only_after_backoff(self):
         self.apply(HEADER+proxy('a',6000)+proxy('b',6001))
         a=self.s.children['a'].process.pid

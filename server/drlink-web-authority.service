@@ -3,6 +3,8 @@ Description=Data Relay Link web authorization
 Requires=drlink-web-authority.socket
 Wants=drlink-relay.service
 After=drlink-web-authority.socket drlink-relay.socket
+# Keep trying: nobody has to come and start it again.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple

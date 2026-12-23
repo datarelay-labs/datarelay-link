@@ -1524,7 +1524,9 @@ def external_vhost_blocks(entries, port, *, source_restore="", host_binding="", 
 
 
 WEB_FRONTEND_ACCOUNT = 'drlink-frontend'
-WEB_FRONTEND_RUNTIME = '/run/drlink-frontend'
+# Below the frontend's runtime directory. systemd gives that directory itself
+# back to root on every start and reload.
+WEB_FRONTEND_RUNTIME = '/run/drlink-frontend/web'
 WEB_RELAY_RUNTIME = '/run/drlink-relay'
 
 
@@ -1536,7 +1538,7 @@ def prepare_runtime(root='/'):
     if _web_publishing_settings(root) is None:
         return
     worker=pwd.getpwnam(WEB_FRONTEND_ACCOUNT)
-    base.mkdir(mode=0o700,exist_ok=True)
+    base.mkdir(mode=0o700,parents=True,exist_ok=True)
     os.chown(base,worker.pw_uid,grp.getgrnam('drlink-relay').gr_gid)
     os.chmod(base,0o710)
     (base/'tmp').mkdir(mode=0o700,exist_ok=True)
