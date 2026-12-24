@@ -171,6 +171,7 @@ done
 ./tests/test-portability.sh
 ./tests/test-systemd-runtime-prep.sh
 ./tests/test-server-install-config.sh
+./tests/test-http-readiness.sh
 ./tests/test-qualified-artifacts.sh
 bash tests/test-fresh-client-source-provenance.sh
 bash tests/test-archive-source-stamp.sh

@@ -884,6 +884,33 @@ frp_wait_allocator_ready() {
   done
 }
 
+frp_wait_http_ready() {
+  # UNIT LABEL URL: the unit answers /healthz with 200, or it stopped, or the time is over. One request a try.
+  local unit="$1" label="$2" url="$3" timeout interval start reply code body
+  timeout="$(frp_allocator_ready_timeout_sec)"
+  interval="$(frp_allocator_ready_interval_sec)"
+  start="$(date +%s)"
+  frp_wait_unit_active "$unit" || return 1
+  while true; do
+    reply="$(frp_server_curl -sS -w '\n%{http_code}' --connect-timeout 2 --max-time 5 "$url" 2>/dev/null || true)"
+    code="${reply##*$'\n'}"
+    body="${reply%$'\n'*}"
+    [[ "$code" != "200" ]] || return 0
+    if ! frp_server_systemctl is-active --quiet "$unit"; then
+      echo "ERROR: ${label} stopped before /healthz answered" >&2
+      break
+    fi
+    if (( $(date +%s) - start >= timeout )); then
+      echo "ERROR: ${label} /healthz was not ready within ${timeout}s (last HTTP ${code:-000}, expected 200)" >&2
+      break
+    fi
+    frp_server_sleep "$interval"
+  done
+  [[ -z "$body" || "$body" == "$code" ]] || echo "ERROR: ${label} /healthz body: ${body}" >&2
+  frp_print_unit_diagnostics "$unit"
+  return 1
+}
+
 frp_server_prepare_host() {
   frp_require_bash || exit 1
   frp_detect_architecture || exit 1
@@ -2511,7 +2538,6 @@ frp_server_health_allocator() {
 
 frp_server_health_mcp_bridge() {
   # MCP bridge readiness: unit active AND GET /healthz == 200.
-  local url code attempt
   if [[ "${FRP_INSTALL_HOOK_HEALTH_FAIL:-}" == "1" ]]; then
     echo "ERROR: simulated health check failure" >&2
     return 1
@@ -2523,23 +2549,12 @@ frp_server_health_mcp_bridge() {
   if frp_server_skip_systemd; then
     return 0
   fi
-  frp_wait_unit_active drlink-mcp-bridge || return 1
-  url="http://127.0.0.1:6103/healthz"
-  code="000"
-  for attempt in 1 2 3 4 5 6 7 8 9 10; do
-    code="$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 5 "$url" 2>/dev/null || echo 000)"
-    if [[ "$code" == "200" ]]; then
-      return 0
-    fi
-    sleep 0.5
-  done
-  echo "ERROR: MCP bridge /healthz returned ${code} (expected 200)" >&2
-  return 1
+  frp_wait_http_ready drlink-mcp-bridge "MCP bridge" "http://127.0.0.1:6103/healthz"
 }
 
 frp_server_health_access() {
   # Access plugin readiness: unit active AND GET /healthz == 200.
-  local addr url code attempt
+  local addr
   if [[ "${FRP_INSTALL_HOOK_HEALTH_FAIL:-}" == "1" ]]; then
     echo "ERROR: simulated health check failure" >&2
     return 1
@@ -2547,7 +2562,6 @@ frp_server_health_access() {
   if frp_server_skip_systemd; then
     return 0
   fi
-  frp_wait_unit_active drlink-access || return 1
   addr="${FRP_ACCESS_PLUGIN_ADDR:-127.0.0.1:6101}"
   if [[ -r "$(frp_server_fs /etc/drlink/config.json)" ]]; then
     addr="$(python3 - "$(frp_server_fs /etc/drlink/config.json)" <<'PY' 2>/dev/null || true
@@ -2562,24 +2576,7 @@ PY
 )"
   fi
   [[ -n "$addr" ]] || addr="127.0.0.1:6101"
-  url="http://${addr}/healthz"
-  # systemd can report active before the plugin binds; retry briefly.
-  code="000"
-  body=""
-  for attempt in 1 2 3 4 5 6 7 8 9 10; do
-    body="$(curl -sS -w '\n%{http_code}' --connect-timeout 2 --max-time 5 "$url" 2>/dev/null || true)"
-    code="${body##*$'\n'}"
-    body="${body%$'\n'*}"
-    if [[ "$code" == "200" ]]; then
-      return 0
-    fi
-    sleep 0.5
-  done
-  echo "ERROR: access plugin /healthz returned ${code} (expected 200)" >&2
-  if [[ -n "$body" ]]; then
-    echo "ERROR: access plugin /healthz body: ${body}" >&2
-  fi
-  return 1
+  frp_wait_http_ready drlink-access "access plugin" "http://${addr}/healthz"
 }
 
 frp_server_health_egress() {

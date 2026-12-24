@@ -89,6 +89,7 @@ bash tests/test-frp-update.sh
 bash tests/test-cli-information-architecture.sh
 python3 tests/test-worktree-audit.py
 bash tests/test-server-install-config.sh
+bash tests/test-http-readiness.sh
 ./tests/test-cli-catalog-parity.sh
 python3 tests/test-public-cli-grammar-parity.py
 python3 tests/test-ai-access-rule-discovery.py
