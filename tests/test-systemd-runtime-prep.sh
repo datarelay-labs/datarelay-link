@@ -196,9 +196,7 @@ EOF
   pass "LIVE_${base}"
 }
 
-for unit in "${units[@]}"; do
-  if grep -q '/run/drlink' "$unit" && grep -q '^ProtectSystem=strict$' "$unit"; then
-    live_unit "$unit"
-  fi
+for name in $expected; do
+  live_unit "$ROOT/server/$name"
 done
 pass "LIVE_RUNTIME_PREP"
