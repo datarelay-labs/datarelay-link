@@ -63,6 +63,14 @@ class AccountRoleWording(unittest.TestCase):
                 self.assertIn(needle, text, (name, needle))
 
 
+class ToolDocumentationTests(unittest.TestCase):
+    def test_every_tool_a_client_sees_is_documented(self):
+        import drlink_mcp_bridge
+        text = (ROOT / "docs/AI_ACCESS_MCP.md").read_text(encoding="utf-8")
+        section = text[text.index("### 8.1 Tools"):text.index("## 9. Secrets")]
+        self.assertEqual([entry[0] for entry in drlink_mcp_bridge.TOOL_DEFS if "`%s`" % entry[0] not in section], [])
+
+
 class AccountSourceLinkTests(unittest.TestCase):
     """Enterprise Linux 8 links nsswitch.conf into /etc/authselect; approval must still work there."""
 

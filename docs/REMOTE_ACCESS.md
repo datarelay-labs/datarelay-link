@@ -20,6 +20,8 @@ Remote Access
 
 A policy Rule never creates a Remote Service.
 
+A published TCP or UDP port listens on the IPv4 addresses of the Server; visitors cannot reach it over IPv6.
+
 ## 2. Remote Service ownership
 
 Remote Service mutation is local to the owning Agent Host.

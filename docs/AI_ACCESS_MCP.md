@@ -315,6 +315,24 @@ Command execution is stronger than direct read/write permissions because a shell
 
 Unknown or ungranted operations are denied.
 
+### 8.1 Tools
+
+A client sees these tools. Each call is checked against the AI Access rules at that moment; a tool in the list is
+not a permission.
+
+| Permission | On a Managed Host (`endpoint`) | On this Server |
+|---|---|---|
+| `host-info` | `list_hosts`, `get_host`, `get_system_info` | `get_server` |
+| `process-read` | `list_processes` | |
+| `file-read` | `read_file` | `server_read_file` |
+| `file-download` | `download_file` | |
+| `file-write` | `write_file`, `delete_file` | `server_write_file`, `server_delete_file` |
+| `file-upload` | `upload_file` | |
+| `command-exec` | `exec` for a short command; `job_start`, then `job_poll`, `job_input`, `job_stop` | `server_exec` (shell), `server_run` and `server_git` (argument list), then `server_job_poll`, `server_job_input`, `server_job_stop` |
+
+A command that outlasts the wait time of its call goes on as a job: poll it with the returned `job_id`. The tool
+descriptions give the size and time limits.
+
 ## 9. Secrets
 
 Do not expose or place in ConfigurationBundle/AI copy-paste output:
