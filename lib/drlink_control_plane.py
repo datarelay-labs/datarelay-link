@@ -25,7 +25,6 @@ import tempfile
 import threading
 import time
 from datetime import datetime, timedelta, timezone
-from fnmatch import fnmatch
 from functools import wraps
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
@@ -8496,9 +8495,7 @@ class ControlPlane:
     def set_ai_rule_path(self, rule: str, pattern: str) -> dict:
         self.set_ai_rule(rule)
         r = self._require_ai_rule(rule)
-        pattern = str(pattern or "").strip()
-        if not pattern.startswith("/"):
-            raise ControlPlaneError("path pattern must be absolute")
+        pattern = canonical_path_scope(pattern)
 
         def write():
             self.conn.execute(
@@ -10107,10 +10104,57 @@ def _walk_no_symlink(raw: str) -> Optional[Path]:
         return None
 
 
+def _canonical_posix_path(value) -> bool:
+    return (isinstance(value, str) and value.startswith('/') and not value.startswith('//')
+            and len(value) <= 4096 and '%' not in value and '\\' not in value
+            and not any(ord(c) < 32 for c in value)
+            and (value == '/' or all(part not in ('', '.', '..') for part in value[1:].split('/'))))
+
+
+def canonical_path_scope(pattern: str) -> str:
+    """The path scope as it is stored, or an error that says what to write instead.
+
+    A scope is one absolute path, or a directory with everything below it
+    ('/app/**', 'C:/Data/**'). Server and Agent match exactly these two forms, so
+    any other wildcard would mean one thing on the Server and nothing on a host.
+    """
+    text = str(pattern or "").strip()
+    tree = text.endswith(("/**", "\\**"))
+    base = text[:-3] if tree else text
+    if re.match(r"[A-Za-z]:", base):
+        drive = base + "/" if len(base) == 2 else base
+        valid = windows_absolute_path(drive) is not None and (tree or len(base) > 2)
+    else:
+        valid = _canonical_posix_path(base or "/" if tree else base) and not any(c in "*?[]" for c in base)
+    if valid:
+        return text
+    if not re.match(r"/|[A-Za-z]:", text):
+        reason = "it is not an absolute path"
+    elif any(c in "*?[]" for c in base):
+        reason = "a wildcard is only possible as '/**' at the end"
+    elif {".", ".."} & set(re.split(r"[/\\]", base)):
+        reason = "'.' and '..' are not allowed"
+    else:
+        reason = "it is not a plain path"
+    raise ControlPlaneError(
+        "Path scope '%s' was not accepted: %s. Use an exact path (/app/a.log) or a directory with everything "
+        "below it (/app/**)." % (text, reason))
+
+
+def path_scope_is_canonical(pattern) -> bool:
+    try:
+        canonical_path_scope(pattern)
+    except ControlPlaneError:
+        return False
+    return True
+
+
 def _pattern_prefixes(patterns: list[str]) -> list[tuple[str, str]]:
     out = []
     for pattern in patterns:
         patt = str(pattern or "")
+        if not patt.startswith("/") or not path_scope_is_canonical(patt):
+            continue  # stored by a release that did not check it: it opens nothing, as on an Agent
         if patt.endswith("/**"):
             prefix = patt[:-3].rstrip("/")
             kind = "tree"
@@ -10138,7 +10182,7 @@ def path_allowed(operand: str, patterns: list[str]) -> bool:
             boundary = prefix if prefix == "/" else prefix + "/"
             if text == prefix or text.startswith(boundary):
                 return True
-        elif text == prefix or fnmatch(text, prefix):
+        elif text == prefix:
             return True
     return False
 
@@ -10149,19 +10193,14 @@ def posix_execution_path_allowed(operand: str, patterns: list[str]) -> bool:
     Only canonical absolute POSIX paths and existing exact/tree rule scopes.
     The selected target independently enforces real no-follow/OS checks.
     """
-    def canonical(value):
-        return (isinstance(value, str) and value.startswith('/') and not value.startswith('//')
-                and len(value) <= 4096 and '%' not in value and '\\' not in value
-                and not any(ord(c)<32 or c in '*?[]' for c in value)
-                and (value == '/' or all(part not in ('','.','..') for part in value[1:].split('/'))))
-    if not canonical(operand):
+    if not _canonical_posix_path(operand):
         return False
     for pattern in patterns:
         if not isinstance(pattern, str):
             continue
         tree = pattern.endswith('/**')
         base = (pattern[:-3] or '/') if tree else pattern
-        if canonical(base) and (operand == base or (tree and operand.startswith(base.rstrip('/')+'/'))):
+        if path_scope_is_canonical(pattern) and (operand == base or (tree and operand.startswith(base.rstrip('/')+'/'))):
             return True
     return False
 

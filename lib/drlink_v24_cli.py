@@ -1184,9 +1184,10 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         return _show_policy(plane, "internet", rest)
     if res == "ai-access":
         _require_server(plane, "AI Access policy")
-        if len(rest) > 2:
-            raise ControlPlaneError("Usage: show ai-access [RULE]")
-        return _show_ai_policy(plane, rest)
+        # A named rule is always shown with its impact; the word is accepted as on the other policies.
+        if len(rest) > 3 or (len(rest) == 3 and rest[2] != "impact"):
+            raise ControlPlaneError("Usage: show ai-access [RULE [impact]]")
+        return _show_ai_policy(plane, rest[:2])
     if res == "ai-access-log":
         _require_server(plane, "AI Access Log")
         return _show_ai_log(plane, rest[1:])
@@ -2138,7 +2139,7 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
 
         paths = None
         if "paths" in kv:
-            paths = v24.parse_ai_paths_field(kv.get("paths"))
+            paths = v24._normalize_path_scope_patterns(v24.parse_ai_paths_field(kv.get("paths")))
         execution = None
         if "execution" in kv:
             if kv["execution"]!="host-default" or "accounts" in kv or "default-account" in kv:

@@ -682,9 +682,9 @@ def _validate_access_rule(item: dict, *, family: str) -> dict:
         if "paths" in item:
             raw_paths = item.get("paths")
             if raw_paths is None:
-                out["paths"] = []
+                cleaned = []
             elif isinstance(raw_paths, str):
-                out["paths"] = v24.parse_ai_paths_field(raw_paths)
+                cleaned = v24.parse_ai_paths_field(raw_paths)
             elif isinstance(raw_paths, list):
                 cleaned = []
                 for entry in raw_paths:
@@ -693,12 +693,15 @@ def _validate_access_rule(item: dict, *, family: str) -> dict:
                             "Rule '%s' paths entries must be non-empty strings." % name
                         )
                     cleaned.append(entry.strip())
-                out["paths"] = v24._normalize_path_scope_patterns(cleaned)
             else:
                 _bundle_error(
                     "Rule '%s' paths must be a list of strings or a comma-separated string."
                     % name
                 )
+            try:
+                out["paths"] = v24._normalize_path_scope_patterns(cleaned)
+            except ControlPlaneError as exc:
+                _bundle_error("Rule '%s': %s" % (name, exc))
     else:
         svc = item.get("service")
         if not isinstance(svc, str) or not svc.strip():

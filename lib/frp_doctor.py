@@ -4120,6 +4120,14 @@ def check_mcp_tls(report, paths):
                     report.add('mcp_native_executor', severity,
                                native['readiness'] + ' — ' + native['reason'], '',
                                'Run sudo drlink system diagnostics without a scope to verify installation and Bridge health; review set mcp-server for optional Server execution.', 'security')
+                    from drlink_v24 import unusable_path_scopes
+                    unusable = unusable_path_scopes(plane)
+                    if unusable:
+                        report.add('ai_path_scopes', WARN,
+                                   '%d AI Access path scope(s) open nothing' % len(unusable),
+                                   ', '.join('%s: %s' % item for item in unusable[:20]),
+                                   'Use an exact path or a directory with everything below it: '
+                                   'set ai-access <RULE> paths /app/**', 'security')
                     inherited = plane.hosts_with_inherited_execution()
                     if inherited:
                         report.add('ai_execution_inherited', INFO,

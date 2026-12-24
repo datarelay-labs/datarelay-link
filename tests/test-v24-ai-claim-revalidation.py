@@ -177,7 +177,7 @@ class ClaimRevalidation(unittest.TestCase):
 
     def test_permission_group_member_permission_edit_expires_queued_job(self):
         v24.set_permission_group(self.plane, "read-group", members=["rd"], oneshot=True)
-        self._rule("allow-group-read", permission="read-group", paths=["/srv/data/*"])
+        self._rule("allow-group-read", permission="read-group", paths=["/srv/data/**"])
         job = self._enqueue(capability="read_file", operand="/srv/data/file.txt")
         v24.set_permission_object(
             self.plane, "rd", permissions=["file-read", "command-exec"], oneshot=True, confirm=True
@@ -301,8 +301,8 @@ class ClaimRevalidation(unittest.TestCase):
     # -- IA-02: operand-specific validity -------------------------------------------------
     def test_lapsed_temporary_path_rule_is_not_rescued_by_a_permanent_rule_for_another_path(self):
         with mock.patch.object(rx, "utcnow", return_value=T0):
-            self._rule("temp-a", permission="rd", paths=["/srv/a/*"], expires="1h")
-            self._rule("perm-b", permission="rd", paths=["/srv/b/*"])
+            self._rule("temp-a", permission="rd", paths=["/srv/a/**"], expires="1h")
+            self._rule("perm-b", permission="rd", paths=["/srv/b/**"])
             job = self._enqueue(capability="read_file", operand="/srv/a/data.txt")
         with mock.patch.object(rx, "utcnow", return_value=T0 + timedelta(hours=2)):
             self.assertEqual(self._claim_ids(), [])
@@ -310,8 +310,8 @@ class ClaimRevalidation(unittest.TestCase):
 
     def test_equivalent_replacement_rule_does_not_rescue_a_queued_job(self):
         with mock.patch.object(rx, "utcnow", return_value=T0):
-            self._rule("temp-a", permission="rd", paths=["/srv/a/*"], expires="1h")
-            self._rule("perm-a", permission="rd", paths=["/srv/a/*"])
+            self._rule("temp-a", permission="rd", paths=["/srv/a/**"], expires="1h")
+            self._rule("perm-a", permission="rd", paths=["/srv/a/**"])
             job = self._enqueue(capability="read_file", operand="/srv/a/data.txt")
         with mock.patch.object(rx, "utcnow", return_value=T0 + timedelta(hours=2)):
             self.assertEqual(self._claim_ids(), [])

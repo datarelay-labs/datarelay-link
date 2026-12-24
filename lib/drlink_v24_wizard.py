@@ -1438,20 +1438,11 @@ def run_ai_access_wizard(plane: ControlPlane, name: str, *, source_identity=None
                     "/**" if existing is None and capabilities == set(v24.PERMISSIONS) else None)
                 def valid_scope(value):
                     patterns = v24.parse_ai_paths_field(value)
-                    from drlink_control_plane import windows_absolute_path
-                    def valid_pattern(p):
-                        if p.startswith("/"):
-                            return ".." not in p.split("/")
-                        if native:
-                            return False
-                        base = p.replace(chr(92), "/")
-                        if base.endswith("/**"):
-                            base = base[:-3]
-                        if len(base) == 2 and base[1] == ":":
-                            base += "/"
-                        return windows_absolute_path(base) is not None
-                    if not patterns or not all(valid_pattern(p) for p in patterns):
-                        return "Input is not a valid absolute path scope. Use /** for all files, /home/** or C:/Data/** (no parent traversal)."
+                    from drlink_control_plane import path_scope_is_canonical
+                    if not patterns or not all(path_scope_is_canonical(p) and (p.startswith("/") or not native)
+                                               for p in patterns):
+                        return ("Input is not a valid absolute path scope. Use /** for all files, /home/** or C:/Data/** "
+                                "(no parent traversal, no other wildcard).")
                     return None
                 examples = "All files: /**; specific directory: /home/**; multiple directories: /home/**,/opt/**"
                 _emit(io, examples)

@@ -424,7 +424,7 @@ class OAuthAuthenticationSeparation(unittest.TestCase):
         v24.set_network_group(self.plane, v24.MCP_OWNER_HOST_GROUP, members=[host], oneshot=True)
         v24.set_ai_access_rule(self.plane, v24.MCP_OWNER_RULE, mode="whitelist",
                                source="chatgpt", destination=v24.MCP_OWNER_HOST_GROUP,
-                               permission=v24.MCP_OWNER_PERMISSION, paths=["/*"], enabled=True, oneshot=True)
+                               permission=v24.MCP_OWNER_PERMISSION, paths=["/**"], enabled=True, oneshot=True)
         self.plane.conn.execute("INSERT INTO system_meta(key,value) VALUES(?,?)",
                                 (v24.MCP_OWNER_PRINCIPAL_META, self.plane.get_principal("chatgpt")["id"]))
         self.check_caps("chatgpt", "First Test Agent", "ALLOW")

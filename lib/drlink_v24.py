@@ -5996,18 +5996,29 @@ def list_ai_policy_path_scopes(plane_db, rule_name: str) -> list[str]:
 
 
 def _normalize_path_scope_patterns(patterns: Optional[list[str]]) -> list[str]:
+    from drlink_control_plane import canonical_path_scope
+
     cleaned: list[str] = []
     seen = set()
     for raw in patterns or []:
         text = str(raw or "").strip()
         if not text or text in ("-", "none"):
             continue
-        key = text.lower()
-        if key in seen:
+        text = canonical_path_scope(text)
+        if text in seen:
             continue
-        seen.add(key)
+        seen.add(text)
         cleaned.append(text)
     return cleaned
+
+
+def unusable_path_scopes(plane_db) -> list[tuple[str, str]]:
+    """(rule, pattern) stored by a release that did not check patterns; they open nothing."""
+    from drlink_control_plane import path_scope_is_canonical
+
+    return [(row["name"], row["pattern"]) for row in plane_db.conn.execute(
+        "SELECT r.name, s.pattern FROM ai_policy_path_scopes s JOIN ai_policy_rules r ON r.id = s.rule_id "
+        "ORDER BY r.name COLLATE NOCASE, s.pattern") if not path_scope_is_canonical(row["pattern"])]
 
 
 def _replace_ai_policy_path_scopes(plane_db, rule_id: str, patterns: list[str]) -> list[str]:
