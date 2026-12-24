@@ -534,39 +534,19 @@ def _decide_together(cache, asked):
         unavailable = {"decision": RP.DECISION_DENY, "reason": RP.REASON_DB_UNAVAILABLE, "unavailable": True}
         return {key: dict(unavailable, proxy_name=key[0], source_ip=addr,
                           timestamp=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())) for key, addr in asked}, cfg
-    verdicts, reusable = {}, False
+    verdicts = {}
     try:
         validated = getattr(plane, "_access_validated_revision", None)
-        if len(asked) > 1:
-            plane.conn.execute("BEGIN")  # one snapshot, so verifying it once covers every decision below
-        failed = None
-        for key, addr in asked:
-            if failed is not None:
-                verdicts[key] = dict(failed, proxy_name=key[0], source_ip=key[1])
-                continue
-            extra = {} if validated is None else {"validated_revision": validated}
-            try:
-                verdict = RP.authorize_remote(plane, proxy_name=key[0], source_ip=addr, **extra)
-            except Exception as exc:
+        requests = [(key[0], addr) for key, addr in asked]
+        for (key, _addr), verdict in zip(asked, RP.authorize_remote_together(plane, requests, validated)):
+            if isinstance(verdict, Exception):
                 # A DB/API fault must reject this connection, not drop the plugin response or fail open.
-                _LOG.warning("access decision failed (%s)", type(exc).__name__)
-                continue
-            verdicts[key] = verdict
-            reason = str(verdict.get("reason") or "")
-            if len(asked) > 1 and reason in (RP.REASON_DB_UNAVAILABLE, RP.REASON_GENERATION_MISMATCH):
-                failed = verdict  # the snapshot itself is not usable
-            elif len(asked) > 1 and validated is None and reason not in _REUSE_FAULT_REASONS:
-                validated = verdict.get("db_revision")
-        reusable = len(verdicts) == len(asked) and not any(
-            str(v.get("reason") or "") in _REUSE_FAULT_REASONS for v in verdicts.values())
+                _LOG.warning("access decision failed (%s)", type(verdict).__name__)
+            else:
+                verdicts[key] = verdict
     finally:
-        try:
-            if len(asked) > 1 and plane.conn.in_transaction:
-                plane.conn.execute("ROLLBACK")
-        except Exception as exc:
-            reusable = False
-            _LOG.warning("access snapshot was not closed (%s)", type(exc).__name__)
-        _release_plane(cache, plane, reusable)
+        _release_plane(cache, plane, len(verdicts) == len(asked) and not any(
+            str(v.get("reason") or "") in _REUSE_FAULT_REASONS for v in verdicts.values()))
     return verdicts, cfg
 
 

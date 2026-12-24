@@ -429,6 +429,42 @@ def authorize_remote(
     return result
 
 
+def authorize_remote_together(plane: ControlPlane, requests: list, validated_revision: Optional[int] = None) -> list:
+    """One verdict, or the exception that prevented it, for each ``(proxy_name, source_ip)``.
+
+    All are decided on one read snapshot. It is verified as completely as for a single decision, by the first of
+    them; the others are bound to the revision that verification covered.
+    """
+    if len(requests) != 1:
+        return _authorize_remote_on_snapshot(plane, requests, validated_revision)
+    extra = {} if validated_revision is None else {"validated_revision": validated_revision}
+    try:
+        return [authorize_remote(plane, proxy_name=requests[0][0], source_ip=requests[0][1], **extra)]
+    except Exception as exc:
+        return [exc]
+
+
+@coherent_read
+def _authorize_remote_on_snapshot(plane: ControlPlane, requests: list, validated_revision: Optional[int]) -> list:
+    verdicts, unusable = [], None
+    for proxy_name, source_ip in requests:
+        if unusable is not None:
+            verdicts.append(dict(unusable, proxy_name=proxy_name, source_ip=source_ip))
+            continue
+        try:
+            verdict = authorize_remote(
+                plane, proxy_name=proxy_name, source_ip=source_ip, validated_revision=validated_revision)
+        except Exception as exc:
+            verdicts.append(exc)
+            continue
+        verdicts.append(verdict)
+        if verdict.get("reason") in (REASON_DB_UNAVAILABLE, REASON_GENERATION_MISMATCH):
+            unusable = verdict  # the snapshot itself; do not read it again for every visitor
+        elif verdict.get("reason") != REASON_AUTHORIZATION_ERROR:
+            validated_revision = verdict.get("db_revision")
+    return verdicts
+
+
 @coherent_read
 def authorize_internet(
     plane: ControlPlane,
