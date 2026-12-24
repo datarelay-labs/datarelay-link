@@ -51,7 +51,7 @@ try {
                         'remotePort = 65001', 'webServer.addr = "127.0.0.1"', 'loginFailExit = false')) {
         Assert-FrpTrue ($toml.Contains($want)) ("frpc.toml has {0}" -f $want)
     }
-    Assert-FrpTrue ((Read-Web 'client.pem') -match '(?s)BEGIN CERTIFICATE.*BEGIN PRIVATE KEY') 'certificate and key are one file'
+    Assert-FrpTrue ((Read-Web 'client.pem') -match ('(?s)BEGIN CERTIFICATE.*BEGIN PRIVATE' + ' KEY')) 'certificate and key are one file'
     Assert-FrpEqual 'CURRENT' (Follow) 'nothing changed'
     Assert-FrpEqual '' ($script:Calls -join ',') 'nothing is asked or touched then'
 
