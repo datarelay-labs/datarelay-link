@@ -25,7 +25,19 @@ TABLE_COLUMNS = {
     "rule_destinations": ("rule_id", "ref_kind", "ref_id"),
     "rule_services": ("rule_id", "protocol", "port"),
 }
-V30_TABLES = {"management_change_plans", "management_jobs", "audit_ingest_checkpoints"}
+# Read when the earlier version has them. The internal sign-in placeholder and the
+# request rows an upgrade closes on purpose are left out.
+OPTIONAL_COLUMNS = {
+    "ai_principals": (("id", "name", "description", "provider", "enabled", "auth_mode"), "substr(name,1,2)<>'__'"),
+    "ai_policy_rules": (("id", "name", "enabled", "source_identity_id", "destination_ref_kind", "destination_ref_id", "permission_ref_kind", "permission_ref_id", "description"), "1"),
+    "ai_policy_path_scopes": (("rule_id", "pattern"), "1"),
+    "ai_oauth_tokens": (("token_hash", "principal_id", "client_id", "expires_at"), "revoked_at IS NULL"),
+    "service_objects": (("id", "name", "type", "port", "description"), "1"),
+    "rule_service_refs": (("rule_id", "ref_kind", "ref_id"), "1"),
+    "access_policies": (("plane", "mode"), "1"),
+}
+V30_TABLES = {"management_change_plans", "management_jobs", "audit_ingest_checkpoints",
+              "proxy_users", "ai_oauth_connections"}
 
 
 def collect(root: str = "/") -> dict:
@@ -40,8 +52,11 @@ def collect(root: str = "/") -> dict:
             raise ValueError("control database integrity check failed")
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         result = {}
-        for table, columns in TABLE_COLUMNS.items():
-            rows = list(conn.execute("SELECT " + ",".join(columns) + " FROM " + table))
+        wanted = {table: (columns, "1") for table, columns in TABLE_COLUMNS.items()}
+        wanted.update({t: spec for t, spec in OPTIONAL_COLUMNS.items() if t in tables})
+        for table, (columns, where) in wanted.items():
+            rows = list(conn.execute(
+                "SELECT " + ",".join(columns) + " FROM " + table + " WHERE " + where))
             # Stable order without leaking identities or configuration values.
             encoded = sorted(json.dumps(list(row), ensure_ascii=True, separators=(",", ":")) for row in rows)
             result[table] = {"count": len(rows), "sha256": hashlib.sha256("\n".join(encoded).encode()).hexdigest()}
@@ -61,8 +76,11 @@ def compare(before: dict, after: dict) -> dict:
                 raise ValueError("missing/invalid table observation: " + table)
     bt, at = before["tables"], after["tables"]
     changed = [table for table in TABLE_COLUMNS if bt[table] != at[table]]
+    # A table the earlier version had must still hold the same rows.
+    optional = [table for table in OPTIONAL_COLUMNS if table in bt]
+    changed += [table for table in optional if bt[table] != at.get(table)]
     host_tables = {"clients", "client_groups", "client_group_members", "client_tags", "published_services", "port_reservations"}
-    policies = set(TABLE_COLUMNS) - host_tables
+    policies = (set(TABLE_COLUMNS) | set(optional)) - host_tables
     host_result = "PASS" if not host_tables.intersection(changed) else "FAIL"
     if bt["clients"]["count"] == 0 or bt["published_services"]["count"] == 0:
         host_result = "BLOCKED"  # Empty inventories are not preservation proof.

@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Shared steps of the 3.0 qualification scripts that work on disposable hosts.
+# Needs tests/lib/prod-qual-common.sh (pq_ssh). Sourced, never run alone.
+
+# Run a check of v30_host_check.py on a host: v30_check HOST OUT_FILE COMMAND [ARG...]
+v30_check() {
+  local host="$1" out="$2"; shift 2
+  local arg quoted=""
+  for arg in "$@"; do quoted+=" $(printf '%q' "$arg")"; done
+  pq_ssh "$host" "sudo python3 -$quoted" <"$V30_ROOT/tests/lib/v30_host_check.py" >"$out" 2>&1
+}
+
+# Save counts and hashes of the configuration: v30_observe HOST OUT_FILE
+v30_observe() {
+  pq_ssh "$1" "sudo python3 - collect" <"$V30_ROOT/tests/lib/v30_upgrade_observations.py" >"$2"
+}
+
+# Copy a file to a host and run it with sudo: v30_run_script HOST FILE LOG 'ENV=..' [ARG...]
+v30_run_script() {
+  local host="$1" file="$2" log="$3" env="$4"; shift 4
+  local remote; remote="/var/tmp/drlink-qual-$(basename "$file")"
+  pq_ssh "$host" "cat > '$remote' && chmod 700 '$remote'" <"$file" || return 1
+  pq_ssh "$host" "sudo env $env bash '$remote' $*; rc=\$?; rm -f '$remote'; exit \$rc" >"$log" 2>&1
+}
+
+# Register HOST as an Agent of SERVER with one Remote Service.
+# The one-time install command is a secret: it stays in a variable and in no log.
+v30_enroll_agent() {
+  local server="$1" agent="$2" name="$3" log="$4" command
+  command="$(pq_ssh "$server" "sudo /usr/local/lib/drlink/frp-create-client --one-line --client-name '$name'" 2>/dev/null \
+    | grep -E "sudo bash -s -- '|\| *sudo bash" | head -1)"
+  [[ -n "$command" ]] || { echo "no install command was issued" >"$log"; return 1; }
+  pq_ssh "$agent" "bash -s" <<<"$command" 2>&1 | sed -E "s/zt1\.[A-Za-z0-9._-]+/zt1.REDACTED/g" >"$log"
+  [[ "${PIPESTATUS[0]}" == 0 ]] || return 1
+  pq_ssh "$agent" "sudo drlink set remote-service qual-ssh destination this-host service ssh enabled" >>"$log" 2>&1 || return 1
+  for _ in $(seq 1 30); do
+    pq_ssh "$server" "sudo drlink show managed-host '$name' remote-services" 2>/dev/null | grep -q qual-ssh && return 0
+    sleep 2
+  done
+  echo "the Remote Service did not reach the Server" >>"$log"
+  return 1
+}
+
+v30_boot_id() { pq_ssh "$1" 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null; }
+
+# Wait until HOST has another boot ID than OLD, print the new one.
+v30_wait_reboot() {
+  local now
+  for _ in $(seq 1 60); do
+    sleep 5
+    now="$(v30_boot_id "$1" || true)"
+    if [[ -n "$now" && "$now" != "$2" ]]; then printf '%s\n' "$now"; return 0; fi
+  done
+  return 1
+}
+
+v30_wait_running() {
+  for _ in $(seq 1 30); do v30_check "$1" "$2" running && return 0; sleep 3; done
+  return 1
+}

@@ -728,6 +728,13 @@ if [[ "$PURGE_FAILED" == "1" ]]; then
   exit 1
 fi
 
+# The gateway account belongs to the Server role only. The Agent does not use it.
+if [[ "$SKIP_SYSTEMD" != "1" && ${EUID} -eq 0 && -z "$(frp_u_path '')" ]] \
+    && getent passwd drlink-egress >/dev/null 2>&1; then
+  userdel drlink-egress >/dev/null 2>&1 \
+    || echo "NOTE: the account drlink-egress is still in use and was left in place." >&2
+fi
+
 if [[ "$CLIENT_PRESENT" == "1" ]]; then
   echo 'Data Relay Link server removed from this host. Client role was left in place.'
 else

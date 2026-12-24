@@ -42,6 +42,9 @@ python3 tests/qualify-100-host.py --seconds 60 --out qualify-100.json
 
 ### Stage 1: native install and privileges
 
+`tests/run-v30-native-install-acceptance.sh` does I-01 to I-05, I-07 to I-09 and R-05 on one
+disposable Server host. I-06 is `tests/test-web-host-lifecycle.sh`.
+
 | ID | Check | Expected |
 |---|---|---|
 | I-01 | Install Core without the Web package | CLI, MCP and all access planes work; no Web unit, account or port |
@@ -55,6 +58,12 @@ python3 tests/qualify-100-host.py --seconds 60 --out qualify-100.json
 | I-09 | Remove everything, install again | no leftovers; clean first start |
 
 ### Stage 2: upgrade and recovery
+
+`tests/run-v240-to-v300-upgrade-e2e.sh` does R-01 to R-03 and the Server part of R-06. It
+needs the published tag `v2.4.0`, one disposable Server host and one disposable Agent host.
+With another 2.4 tree (`FRP_V240_TREE`) it is a rehearsal and cannot qualify a release. For
+the MCP sign-in of R-01, set `FRP_E2E_PAUSE_FOR_AI_SIGN_IN=YES` and connect a real client when
+it asks. R-04 needs a second Server host and is done by hand.
 
 | ID | Check | Expected |
 |---|---|---|
