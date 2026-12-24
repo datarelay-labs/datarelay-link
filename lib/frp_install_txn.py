@@ -387,7 +387,13 @@ def restore(root, dest):
         if target.is_file() or target.is_symlink():
             target.unlink()
     import sqlite3
+    from frp_frontend import return_external_intent
     from frp_server_config import undo_unused_execution_cutover
+    try:
+        return_external_intent(root, files_dir)
+    except (OSError, ValueError) as exc:
+        print('WARNING: %s could not be returned to the older format (%s)'
+              % ('/etc/drlink/frontend-external-vhosts.json', exc), file=sys.stderr)
     try:
         undo_unused_execution_cutover(root, files_dir)
     except sqlite3.Error as exc:

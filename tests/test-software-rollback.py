@@ -430,5 +430,47 @@ class SoftwareRollbackTest(unittest.TestCase):
         self.assertEqual(result["status"], "ROLLED_BACK")
 
 
+class OlderReleaseStateTests(unittest.TestCase):
+    """A release that comes back must be able to read what the newer one left behind."""
+
+    def setUp(self):
+        patcher = mock.patch.object(frp_server_config, "_read_server_execution_config", _fake_read_config)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.fx = Fixture()
+        self.addCleanup(self.fx.cleanup)
+        self.intent = self.fx.root / "etc/drlink/frontend-external-vhosts.json"
+        self.older = self.fx.snap / "files" / LIB / "frp_frontend.py"
+
+    def leave(self, **doc):
+        write(self.intent, json.dumps(dict({"schema_version": 2, "includes": ["/etc/app/nginx.conf"],
+                                            "health_checks": {}, "vhosts": []}, **doc)), 0o600)
+
+    def restore(self):
+        frp_install_txn.restore(self.fx.root, self.fx.snap)
+
+    def test_an_intent_the_older_release_cannot_read_is_set_aside(self):
+        write(self.older, "# knows schema 1 only\n")
+        self.leave()
+        self.restore()
+        self.assertFalse(self.intent.exists())
+        kept = json.loads(self.intent.with_name(self.intent.name + ".newer-release").read_text())
+        self.assertEqual(kept["includes"], ["/etc/app/nginx.conf"])
+
+    def test_its_virtual_hosts_stay(self):
+        write(self.older, "# knows schema 1 only\n")
+        host = {"hostname": "app.example.com", "backend_port": 18544}
+        self.leave(vhosts=[host])
+        self.restore()
+        self.assertEqual(json.loads(self.intent.read_text()), {"schema_version": 1, "vhosts": [host]})
+        self.assertEqual(self.intent.stat().st_mode & 0o777, 0o600)
+
+    def test_a_release_that_reads_it_keeps_it(self):
+        self.leave()
+        before = self.intent.read_bytes()
+        self.restore()
+        self.assertEqual(self.intent.read_bytes(), before)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
