@@ -178,6 +178,17 @@ def withdraw(plane, name):
                          "withdraw execution exception", write)
 
 
+def refused_here(database):
+    """Accounts approved on this Server that this release refuses, with the reason."""
+    from drlink_mcp_full_control import approved_accounts
+    from frp_server_config import ConfigError, load_server_execution_record
+    try:
+        record = load_server_execution_record(database.resolve().parents[3])
+    except (ConfigError, OSError, ValueError) as exc:
+        return {"approval record": str(exc)}
+    return approved_accounts(record["profile"])[1] if record and record["profile"] else {}
+
+
 def before_upgrade(database, *, check, ask=None):
     """Show what an upgrade to this release changes for AI execution. False: do not go on.
 
@@ -194,6 +205,9 @@ def before_upgrade(database, *, check, ask=None):
         conn.close()
     if hosts:
         sys.stdout.write(format_review(hosts))
+    for name, reason in sorted(refused_here(Path(database)).items()):
+        sys.stdout.write("AI execution on this Server:\n  REFUSED   %s: %s\n            after the upgrade, review the account and run: "
+                         "sudo drlink system execution configure\n" % (name, reason))
     lost = [] if switched else unapproved(hosts)
     if not lost:
         return True

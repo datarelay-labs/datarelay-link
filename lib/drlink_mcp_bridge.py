@@ -1040,6 +1040,9 @@ class MCPBridge:
             if decision["action"] != "ALLOW":
                 if job_context is not None:
                     runtime.revoke(owner, arguments["job_id"])
+                changed = self._changed_approval(full, profile, requested, decision)
+                if changed:
+                    raise full.FullControlDenied(changed)
                 choices = decision.get("accounts") or []
                 hint = ("; choose an authorized run_as: " + ", ".join(choices)
                         if decision["reason_code"] == "AMBIGUOUS_DEFAULT" and choices else
@@ -1098,6 +1101,16 @@ class MCPBridge:
             return _text_result(result + ": " + failure, is_error=True)
         return _structured_result(payload)
 
+    @staticmethod
+    def _changed_approval(full, profile, requested, decision):
+        """Why the approved account itself is refused. AI Access allows the operation, so its rules are not the cause."""
+        if profile is None or decision["reason_code"] != "NO_COMPLETE_EXECUTION_GRANT":
+            return None
+        name = requested or profile["default"]
+        reason = full.approved_accounts(profile)[1].get(name)
+        return reason and ("This Server no longer accepts its approval of account '%s': %s. AI Access is not the cause. "
+                           "The owner reviews the account and runs 'sudo drlink system execution configure' there." % (name, reason))
+
     def _native_execution_context(self, principal, target: str) -> dict:
         """Expose only accounts with a complete command grant, not all local users."""
         import drlink_mcp_full_control as full
@@ -1139,7 +1152,8 @@ class MCPBridge:
                 if choices:
                     return {"state": default["reason_code"], "accounts": choices,
                             "command_authorized": True, "os_access_verified": False}
-                return denied
+                changed = self._changed_approval(full, profile, None, default)
+                return dict(denied, state="approval_no_longer_holds", reason=changed) if changed else denied
             account = accounts[default["account"]]
             return {"state": "configured", "default_account": account.name, "uid": account.uid,
                     "default_cwd": full.allowed_cwd(full.default_cwd(account), default["patterns"], account),

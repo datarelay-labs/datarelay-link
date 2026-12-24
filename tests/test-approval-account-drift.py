@@ -8,7 +8,7 @@ operator action) invalidated the approval of an unrelated, unchanged account suc
 Link execution account. The evidence now binds only what defines the approved account.
 
 The deterministic cases need no privilege and change no account. The live cases create
-and delete real OS accounts, so they run only on a dedicated CI runner or test VM that
+and delete real OS accounts, so they run only on a dedicated CI runner or test host that
 is explicitly marked and has no Link installation; they never run on a shared host.
 """
 from __future__ import annotations
@@ -153,16 +153,67 @@ class ApprovalVerificationTests(unittest.TestCase):
         with self.assertRaisesRegex(full.FullControlDenied, "identity changed"):
             full.approved_execution_account(tampered)
 
-    def test_legacy_metadata_approval_is_honoured_only_while_it_still_matches(self):
-        legacy_identity = full._local_account_identity(self.name, legacy_source=True)
-        legacy = copy.deepcopy(self.profile)
-        legacy["accounts"][self.name]["identity"] = legacy_identity
-        full.approved_execution_account(legacy).launch_options()
-        drifted = dict(legacy_identity, source="0" * 64)
-        stale = copy.deepcopy(self.profile)
-        stale["accounts"][self.name]["identity"] = drifted
-        with self.assertRaisesRegex(full.FullControlDenied, "identity changed"):
-            full.approved_execution_account(stale).launch_options()
+    def refused(self, **change):
+        profile = copy.deepcopy(self.profile)
+        profile["accounts"][self.name]["identity"].update(change)
+        accounts, refused = full.approved_accounts(profile)
+        self.assertEqual((accounts, list(refused)), ({}, [self.name]))
+        return profile, refused[self.name]
+
+    def test_an_approval_bound_to_the_account_files_is_refused_at_once(self):
+        """It would hold until any other account changes, and then end without a visible reason."""
+        _profile, reason = self.refused(source=full.identity_digest(full._local_account_source()))
+        self.assertIn("an earlier test build recorded the approval", reason)
+
+    def test_a_refusal_says_what_changed(self):
+        self.assertEqual(full.approved_accounts(self.profile)[1], {})
+        self.assertIn("(login shell)", self.refused(shell="/bin/other")[1])
+        self.assertIn("(groups)", self.refused(groups=sorted({os.getegid(), 4242424}))[1])
+
+    def test_the_caller_is_not_sent_to_the_access_rules(self):
+        import drlink_mcp_bridge as bridge
+        service = next(kind for kind in vars(bridge).values() if hasattr(kind, "_changed_approval"))
+        profile, _reason = self.refused(shell="/bin/other")
+        denied = {"reason_code": "NO_COMPLETE_EXECUTION_GRANT"}
+        text = service._changed_approval(full, profile, None, denied)
+        self.assertIn("login shell", text)
+        self.assertIn("AI Access is not the cause", text)
+        self.assertIn("sudo drlink system execution configure", text)
+        for approved, decision in ((self.profile, denied), (profile, {"reason_code": "AI_ACCESS_DENIED"}), (None, denied)):
+            self.assertIsNone(service._changed_approval(full, approved, None, decision))
+
+    def screen(self, action, profile, answers=()):
+        import drlink_v24_wizard as wizard
+        saved, lines, answers = [], [], list(answers)
+
+        class Screen(wizard.WizardIO):
+            def ask(self, prompt):
+                lines.append(prompt)
+                return answers.pop(0)
+
+            def write(self, text):
+                lines.append(text)
+        record = {"generation": profile["generation"], "profile": profile}
+        store = (None, lambda _root, **given: saved.append(given), ValueError)
+        with patch.object(wizard, "_local_execution_record", return_value=("server", record)), \
+                patch.object(wizard, "_local_execution_store", return_value=store):
+            result = wizard._local_execution_review(type("Plane", (), {"root": None})(), Screen(), action)
+        return result, "".join(lines), saved
+
+    def test_the_owner_sees_a_refused_approval_and_renews_it_with_the_same_scope(self):
+        text = self.screen("status", self.profile)[1]
+        self.assertIn("Current approval: approved\n", text)
+        self.assertNotIn("REFUSED", text)
+        profile, reason = self.refused(shell="/bin/other")
+        text = self.screen("status", profile)[1]
+        self.assertIn("Current approval: approved, but refused now", text)
+        self.assertIn("REFUSED %s: %s" % (self.name, reason), text)
+        self.assertIn("roots %s; initial directory %s" % (self.root, self.root), text)
+        administrative = "y" if os.geteuid() == 0 else "n"
+        result, text, saved = self.screen("configure", profile, ["", "1", administrative, "", "", "y"])
+        self.assertEqual(result, 0, text)
+        self.assertEqual(saved[0]["accounts"][self.name]["roots"], [str(self.root)])
+        self.assertEqual(saved[0]["accounts"][self.name]["cwd"], str(self.root))
 
 
 def _dedicated_host() -> str | None:
@@ -170,7 +221,7 @@ def _dedicated_host() -> str | None:
     if not sys.platform.startswith("linux") or os.geteuid() != 0:
         return "needs a Linux root fixture"
     if os.environ.get("GITHUB_ACTIONS") != "true" and os.environ.get("DRLINK_DEDICATED_TEST_HOST") != "1":
-        return "creates and deletes real OS accounts: only on a dedicated CI runner or test VM"
+        return "creates and deletes real OS accounts: only on a dedicated CI runner or test host"
     for marker in ("/etc/drlink/config.json", "/usr/local/lib/drlink/frp_frontend.py"):
         if os.path.exists(marker):
             return "Link is installed on this host"

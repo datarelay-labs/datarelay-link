@@ -230,7 +230,9 @@ def ai_access_stages(
 
 def collect_executor_readiness(plane) -> Optional[str]:
     try:
-        return str(plane.native_mcp_runtime_status().get("readiness"))
+        status = plane.native_mcp_runtime_status()
+        readiness = str(status.get("readiness"))
+        return "%s (%s)" % (readiness, status.get("reason")) if readiness == "Not ready" else readiness
     except Exception:
         return None
 

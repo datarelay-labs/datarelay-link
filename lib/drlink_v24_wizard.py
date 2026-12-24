@@ -1755,16 +1755,22 @@ def _emit_execution_account_roles(io):
 
 def _local_execution_review(plane,io,action):
     """Shared reviewed local workflow. The public caller owns the TTY/root gate."""
-    from drlink_mcp_full_control import approve_execution_profile,FullControlDenied
+    from drlink_mcp_full_control import approve_execution_profile,approved_accounts,FullControlDenied
     role,current=_local_execution_record(plane)
     _load,persist,store_error=_local_execution_store(role)
     generation=current["generation"] if current else None
     old=current["profile"] if current else None
     _emit(io,"Local execution identity — "+v24.role_label(role))
     _emit_execution_account_roles(io)
-    _emit(io,"Current approval: "+("approved" if old else "withdrawn" if current else "not configured"))
+    refused=approved_accounts(old)[1] if old else {}
+    _emit(io,"Current approval: "+("approved, but refused now" if refused else "approved" if old else
+        "withdrawn" if current else "not configured"))
     if old:
         _emit(io,"Default: "+old["default"]+"; Accounts: "+", ".join(old["accounts"]))
+        for name,spec in old["accounts"].items():
+            _emit(io,"%s: roots %s; initial directory %s"%(name,":".join(spec["roots"]),spec["cwd"]))
+        for name,reason in refused.items():
+            _emit(io,"REFUSED "+name+": "+reason+". Review the account, then: system execution configure")
     if action=="status":
         _emit(io,"Stored approval only; live OS execution: NOT TESTED")
         return 0
@@ -1784,7 +1790,9 @@ def _local_execution_review(plane,io,action):
                 for name in names:pwd.getpwnam(name)
             except KeyError:return "Account does not exist."
             return None
-        names=_ask_text(io,"Approved existing OS accounts (comma separated)",validate=valid_names).split(",")
+        before=old["accounts"] if old else {}
+        names=_ask_text(io,"Approved existing OS accounts (comma separated)",validate=valid_names,
+            default=",".join(before) or None).split(",")
         selected=_ask_choice(io,"Default execution account",names)
         settings={}
         for name in names:
@@ -1794,8 +1802,10 @@ def _local_execution_review(plane,io,action):
                 raise ControlPlaneError("UID 0 requires explicit administrative approval. No changes were applied.")
             def valid_roots(raw):
                 return None if raw and all(Path(path).is_absolute() and Path(path).is_dir() for path in raw.split(":")) else "Enter existing absolute directories."
-            roots=_ask_text(io,"Approved roots for "+name+" (colon separated)",validate=valid_roots).split(":")
-            cwd=_ask_text(io,"Default initial directory for "+name,
+            spec=before.get(name)
+            roots=_ask_text(io,"Approved roots for "+name+" (colon separated)",validate=valid_roots,
+                default=":".join(spec["roots"]) if spec else None).split(":")
+            cwd=_ask_text(io,"Default initial directory for "+name,default=spec["cwd"] if spec else None,
                 validate=lambda raw:None if raw and Path(raw).is_absolute() and Path(raw).is_dir() else "Enter an existing absolute directory.")
             settings[name]={"administrative":admin,"roots":roots,"cwd":cwd}
         try:review=approve_execution_profile(selected,settings)

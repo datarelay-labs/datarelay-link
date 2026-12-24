@@ -9449,13 +9449,9 @@ class ControlPlane:
         try:
             if not server_execution_migration_required(self.root):return None,{}
             record=load_server_execution_record(self.root)
-            accounts={}
-            if record and record["profile"]:
-                for name in record["profile"]["accounts"]:
-                    try:accounts[name]=full.approved_execution_account(record["profile"],name)
-                    except (full.FullControlDenied,OSError) as exc:
-                        logging.getLogger(__name__).debug('Approved account is not currently eligible: %s',type(exc).__name__)
-            return record,accounts
+            if not record or not record["profile"]:return record,{}
+            accounts,refused=full.approved_accounts(record["profile"])
+            return dict(record,refused=refused),accounts
         except (ConfigError,OSError,ValueError,ControlPlaneError):
             # An invalid record must not be mistaken for legacy eligibility.
             return {"profile":None,"invalid":True},{}
@@ -9469,7 +9465,8 @@ class ControlPlane:
             "profile_reason":"Protected local execution approval",
             "readiness":"Unknown" if accounts else "Not ready",
             "reason":"Stored approval; live owner/AI operation NOT TESTED" if accounts else
-                     "No current approved local execution account"}
+                     "; ".join("%s: %s"%item for item in sorted((record.get("refused") or {}).items()))
+                     or "No current approved local execution account"}
         if settings is not None:
             for key,suffix in (("self","SELF_ENABLED"),("local","LOCAL_EXEC_ENABLED"),
                                ("full","FULL_CONTROL_ENABLED"),("admin","ADMIN_ENABLED")):

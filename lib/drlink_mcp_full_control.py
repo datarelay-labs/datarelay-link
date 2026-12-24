@@ -91,13 +91,6 @@ class Account:
     def launch_options(self) -> dict:
         if self.approved_identity is not None:
             identity = _local_account_identity(self.name)
-            if identity_digest(identity) != self.approved_identity:
-                # Approvals recorded before account-scoped evidence bound the raw
-                # passwd/group/nsswitch file metadata. Accept such a record only while
-                # that exact legacy evidence still matches; any drift stays denied.
-                legacy = _local_account_identity(self.name, legacy_source=True)
-                if identity_digest(legacy) == self.approved_identity:
-                    identity = legacy
             if (identity_digest(identity) != self.approved_identity or
                     identity['uid'] != self.uid or identity['gid'] != self.gid or
                     identity['home'] != self.home or
@@ -222,7 +215,7 @@ def _account_evidence(name: str, passwd_text: str, group_text: str, nss_text: st
                             "nss": sorted(nss), "home": home_identity})
 
 
-def _local_account_identity(name: str, *, legacy_source: bool = False) -> dict:
+def _local_account_identity(name: str) -> dict:
     """Resolve actual local POSIX identity under one observed account-source snapshot."""
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}[$]?", name):
         raise FullControlDenied("Invalid execution account name")
@@ -258,7 +251,7 @@ def _local_account_identity(name: str, *, legacy_source: bool = False) -> dict:
         raise FullControlDenied("Local execution account source changed during resolution")
     return {"name": name, "uid": entry.pw_uid, "gid": entry.pw_gid,
             "home": entry.pw_dir, "groups": groups, "shell": entry.pw_shell,
-            "source": identity_digest(after) if legacy_source else evidence}
+            "source": evidence}
 
 
 def approve_execution_profile(default: str, accounts: dict, *, generation: str | None = None) -> dict:
@@ -322,6 +315,33 @@ def approved_execution_account(profile: dict, name: str | None = None) -> Accoun
     account.launch_options()
     allowed_cwd(spec['cwd'],[root.rstrip('/')+'/**' for root in spec['roots']],account)
     return account
+
+
+def approved_accounts(profile: dict) -> tuple[dict[str, Account], dict[str, str]]:
+    """The accounts that still are what was approved, and for each other one why it is refused."""
+    accounts, refused = {}, {}
+    for name in profile["accounts"]:
+        try:
+            accounts[name] = approved_execution_account(profile, name)
+        except OSError:
+            refused[name] = "its home or an approved directory cannot be read"
+        except FullControlDenied as exc:
+            refused[name] = _refusal(profile["accounts"][name]["identity"], name, str(exc))
+    return accounts, refused
+
+
+def _refusal(approved: dict, name: str, reason: str) -> str:
+    if "identity changed" not in reason:
+        return reason
+    try:
+        now = _local_account_identity(name)
+    except (FullControlDenied, OSError):
+        return reason
+    changed = [label for key, label in (("uid", "UID"), ("gid", "primary group"), ("groups", "groups"),
+                                        ("home", "home directory"), ("shell", "login shell")) if approved[key] != now[key]]
+    return "the account changed after its approval (%s)" % (
+        ", ".join(changed) or "its home directory was replaced, the order of the account databases changed, "
+        "or an earlier test build recorded the approval")
 
 
 PROFILE_PREFIX = "DRLINK_MCP_SERVER_"
@@ -1485,20 +1505,13 @@ class NativeServerRuntime:
             raise FullControlDenied(
                 "Server execution is not approved on this Server; the owner runs "
                 "'sudo drlink system execution configure' there") from exc
-        accounts = {}
-        for name in profile["accounts"]:
-            try:
-                account = approved_execution_account(profile,name)
-                # Native approval explicitly carries administrative intent;
-                # absent legacy flags create no grant. Honor explicit legacy
-                # disable as an additional ceiling without requiring a drop-in.
-                if account.uid==0 and (not account.approved_administrative
-                        or os.environ.get("DRLINK_MCP_SERVER_ADMIN_ENABLED","1")!="1"):
-                    continue
-                accounts[name] = account
-            except (FullControlDenied,OSError) as exc:
-                _LOG.debug('Approved native account excluded from current snapshot: %s',type(exc).__name__)
-        return profile,accounts
+        accounts, _refused = approved_accounts(profile)
+        # Native approval explicitly carries administrative intent;
+        # absent legacy flags create no grant. Honor explicit legacy
+        # disable as an additional ceiling without requiring a drop-in.
+        root_allowed = os.environ.get("DRLINK_MCP_SERVER_ADMIN_ENABLED","1")=="1"
+        return profile,{name:account for name,account in accounts.items()
+                        if account.uid!=0 or (account.approved_administrative and root_allowed)}
 
     def _grant(self, owner, account, profile, rule_id, capability, operand):
         import drlink_v24 as v24
