@@ -312,6 +312,37 @@ pass "ENROLLED_PHASE_CACHED_RESUME_NO_NETWORK_CALL"
 pass "ENROLLED_PHASE_PENDING_CLEARED_AFTER_SUCCESS"
 
 # ---------------------------------------------------------------------------
+# 2b. The terminal is lost after the Agent files are installed: before the
+#     local state is written, and after it but before the last steps. The host
+#     then looks installed. Running the installer again must finish the
+#     remaining steps, not answer that the Agent is already installed.
+# ---------------------------------------------------------------------------
+cut=0
+for point in runtime state; do
+  cut=$((cut + 1))
+  issue_ticket "customer-cut-$point" >"$WORKDIR/cut-create.out"
+  CUT_TICKET="$(extract_bootstrap_ticket "$WORKDIR/cut-create.out")"
+  CUT_TREE="$WORKDIR/client-cut-$point"
+  CUT_MACHINE="${cut}444555566667777888899990000aaaa"
+  if run_client "$CUT_TREE" "$CUT_TICKET" "$CUT_MACHINE" "$WORKDIR/cut-a.out" \
+      "FRP_CLIENT_HOOK_INTERRUPT_AT=$point"; then
+    fail "interruption at $point unexpectedly succeeded"
+  fi
+  [[ -x "$CUT_TREE/usr/local/bin/drlink" ]] || { cat "$WORKDIR/cut-a.out" "$WORKDIR/cut-a.err" >&2; fail "interruption at $point came before the Agent files"; }
+  [[ -f "$(pending_path "$CUT_TREE")" ]] || fail "nothing to resume after an interruption at $point"
+  if ! run_client "$CUT_TREE" "$CUT_TICKET" "$CUT_MACHINE" "$WORKDIR/cut-b.out"; then
+    cat "$WORKDIR/cut-b.out" "$WORKDIR/cut-b.err" >&2
+    fail "running the installer again did not finish an installation cut at $point"
+  fi
+  if grep -qi 'already installed' "$WORKDIR/cut-b.out" "$WORKDIR/cut-b.err"; then
+    fail "an installation cut at $point was reported as complete"
+  fi
+  [[ -f "$CUT_TREE/etc/frp/client-state.json" ]] || fail "resume after $point did not commit client-state.json"
+  [[ ! -f "$(pending_path "$CUT_TREE")" ]] || fail "pending file must be cleared after resuming from $point"
+done
+pass "INTERRUPTED_AFTER_FILES_RESUMES_TO_THE_END"
+
+# ---------------------------------------------------------------------------
 # 3. Pending file storage properties: root-only 0600 while it exists, and
 #    the enrollment secret it legitimately holds must never leak into the
 #    committed client-state.json.

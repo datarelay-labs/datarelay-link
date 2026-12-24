@@ -444,6 +444,8 @@ python3 tests/test-release-manifest-schema.py
 ./scripts/check-release-governance.sh
 ./tests/test-install-txn-rollback.sh
 python3 tests/test-install-txn-state-query.py
+python3 tests/test-rollback-stale-control-socket.py
+python3 tests/test-port-reservation-identity.py
 ./tests/test-fresh-install-sandbox-rollback.sh
 ./tests/test-install-egress-db-readable.sh
 python3 tests/test-audit-log.py

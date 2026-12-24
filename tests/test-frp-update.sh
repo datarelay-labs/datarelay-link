@@ -869,7 +869,11 @@ ROLE_LOCK_READY="$WORKDIR/shared-host-role.ready"
   flock -n 9
   chmod 600 "$ROLE_LOCK"
   : >"$ROLE_LOCK_READY"
-  sleep 2
+  # Held until both updates have been refused, however long they take to start.
+  for _ in $(seq 1 6000); do
+    [[ ! -f "$ROLE_LOCK_READY" ]] && break
+    sleep 0.05
+  done
 ) &
 role_lock_holder=$!
 for attempt in $(seq 1 100); do
@@ -888,7 +892,7 @@ for update_tree in "$L" "$L_AGENT"; do
     FRP_UPDATE_HOOK_SKIP_SYSTEMD=0 \
     DRLINK_HOST_ROLE_LOCK_FILE="$ROLE_LOCK" \
     "$UPDATE" --check >"$L_OUT" 2>&1; then
-    wait "$role_lock_holder"
+    rm -f "$ROLE_LOCK_READY"; wait "$role_lock_holder"
     fail "FRP update bypassed a concurrent shared host-role operation for $update_tree"
   fi
   grep -Eq 'another Server or Agent .* already running' "$L_OUT" || {
@@ -896,6 +900,7 @@ for update_tree in "$L" "$L_AGENT"; do
     fail "FRP update did not report the shared host-role lock conflict for $update_tree"
   }
 done
+rm -f "$ROLE_LOCK_READY"
 wait "$role_lock_holder"
 python3 - "$ROLE_LOCK" <<'PY'
 import os, stat, sys

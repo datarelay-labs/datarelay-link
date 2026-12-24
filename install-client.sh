@@ -436,6 +436,13 @@ frp_client_note_enrolled_proxies_verified() {
   return 0
 }
 
+# Test-only: the terminal is lost at the named point of the installation.
+frp_client_install_interruption_hook() {
+  [[ "${FRP_CLIENT_HOOK_INTERRUPT_AT:-}" == "$1" ]] || return 0
+  echo "ERROR: simulated interruption ($1)" >&2
+  exit 1
+}
+
 # Pass the flag only into this python3 process. Test roots and FRP_SKIP_SYSTEMD
 # never ran wait_for_proxies, so they stay runtime_verified=False.
 frp_client_activate_enrolled_services() {
@@ -748,7 +755,11 @@ frp_client_main() {
     fi
   fi
 
-  if frp_client_has_existing_install; then
+  # Files alone do not make an install complete: while the enrollment
+  # transaction is pending, the steps after them (lifecycle worker, Remote
+  # Service activation) have not all run, so running it again must finish them.
+  if [[ "$FRP_RESUME_PENDING" != "1" && "$FRP_REPLACE_PENDING" != "1" ]] \
+      && frp_client_has_existing_install; then
     if frp_zero_touch_active && frp_client_installed_agent_payload_damaged; then
       echo "Installed Agent files are missing or damaged; repairing from the qualified DRLink Server bundle." >&2
       frp_client_verify_fresh_source_provenance || {
@@ -1106,6 +1117,7 @@ frp_client_main() {
     fi
   fi
 
+  frp_client_install_interruption_hook runtime
   render_access_info "$ACCESS_INFO" "$FRP_SERVER" "$SERVICES_FILE" "${FRP_PUBLIC_HOSTNAME:-}"
   frp_write_client_state "$(frp_client_state_path)" "$ALLOCATOR_URL" "$FRP_SERVER" \
     "$FRP_SERVER_PORT" "$HOSTNAME_VALUE" "$MACHINE_ID" "$HOST_ID" "$SERVICES_FILE" \
@@ -1129,11 +1141,7 @@ frp_client_main() {
     frp_client_verify_config "$FRPC_TOML" || exit 1
   fi
 
-  # Local state (client-state.json + frpc.toml + management identity, all
-  # written above) is now committed. The crash-safe recovery transaction is
-  # no longer needed; clear it so it is never replayed against a future,
-  # unrelated Enrollment Code.
-  frp_pending_enroll_clear
+  frp_client_install_interruption_hook state
 
   # Agent lifecycle presence is mandatory even for management-only enrollment
   # and must not depend on the optional AI worker. Start it only after the
@@ -1161,6 +1169,11 @@ frp_client_main() {
     frp_client_activate_enrolled_services "${FRP_ENROLLED_PROXIES_VERIFIED:-0}"
   fi
   unset FRP_ENROLLED_PROXIES_VERIFIED
+
+  # Every step has run. Until here a lost terminal or a reboot is finished by
+  # running the same command again; from here the transaction must be gone so
+  # that it is never replayed against a future, unrelated Enrollment Code.
+  frp_pending_enroll_clear
 
   print_complete "$FRP_SERVER" "$SERVICES_FILE" "${FRP_PUBLIC_HOSTNAME:-}"
   if [[ "${_FRP_INSTALL_CLIENT_EXECUTED}" != "1" ]]; then

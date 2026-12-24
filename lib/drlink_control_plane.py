@@ -49,6 +49,7 @@ from drlink_control_db import (
     open_unchanged_control_db,
     open_control_db_readonly,
     pragma_snapshot,
+    reserve_public_port,
     runtime_dir,
     utc_now_iso,
 )
@@ -3833,11 +3834,7 @@ class ControlPlane:
         used |= {r[0] for r in self.conn.execute("SELECT public_port FROM published_services WHERE public_port IS NOT NULL AND released = 0")}
         for port in range(6000, 6099):
             if port not in used:
-                self.conn.execute(
-                    "INSERT OR REPLACE INTO port_reservations(public_port, client_id, service_id, service_name, released, created_at) "
-                    "VALUES (?, ?, '', ?, 0, ?)",
-                    (port, client_id, service_name, utc_now_iso()),
-                )
+                reserve_public_port(self.conn, port, client_id, "", service_name)
                 return port
         raise ControlPlaneError("no public ports remaining")
 
