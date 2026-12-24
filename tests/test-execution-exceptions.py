@@ -111,30 +111,41 @@ class UpgradeTests(Base):
         with self.assertRaisesRegex(ControlPlaneError, "no execution approval"):
             self.enqueue()
 
-    def test_a_refused_host_still_counts_as_seen(self):
+    def beat(self, client, **body):
+        auth = mock.Mock(machine_id=client, client={})
+        return mgmt.server_report_agent_lifecycle(self.plane, auth, {"state": "connected", **body})
+
+    def test_a_host_that_may_not_run_ai_operations_is_still_in_touch(self):
         self.cutover()
-        seen = lambda: self.plane.get_client(OLD)["last_seen"]
-        self.plane.conn.execute("UPDATE clients SET last_seen='2026-01-01T00:00:00Z' WHERE id IN (?,?)", (OLD, OTHER))
+        self.plane.conn.execute("UPDATE clients SET last_seen='2026-01-01T00:00:00Z'")
         self.plane.commit_if_autonomous()
+        self.beat(OLD)  # an Agent from before the platform report
+        self.assertGreater(self.state()["last_seen"], "2026-12-01")
+        self.assertEqual(self.state("other-host")["last_seen"], "2026-01-01T00:00:00Z")
+        self.assertIn("update product", self.state()["remedy"])
+        self.assertEqual(self.plane.get_client(OLD)["last_seen"], "2026-01-01T00:00:00Z", "the AI executor did not call")
+        import drlink_cli_json
+        hosts = {h["name"]: h for h in drlink_cli_json.managed_hosts(self.plane)}
+        self.assertGreater(hosts["old-host"]["last_seen"], "2026-12-01")
+
+    def test_each_platform_gets_the_advice_that_works_there(self):
+        self.cutover()
+        self.beat(OLD, platform="macos")
+        self.beat(OTHER, platform="windows")
+        self.assertEqual((self.state()["state"], self.state()["remedy"]), ("none", ""))
+        self.assertIn("NONE", exceptions.format_review(exceptions.review(self.plane.conn)))
+        with self.assertRaisesRegex(ControlPlaneError, "do not run on macOS"):
+            self.approve()
+        self.assertEqual(self.state("other-host")["state"], "local")
+        for unknown in ("beos", None, ["macos"], {"a": 1}):
+            self.beat(OLD, platform=unknown)
+        self.assertEqual(self.state()["state"], "none")
+        revision = self.plane.conn.execute("SELECT count(*) FROM config_revisions").fetchone()[0]
+        self.beat(OLD, platform="linux")
+        self.assertEqual(self.state()["state"], "missing")
+        self.assertEqual(self.plane.conn.execute("SELECT count(*) FROM config_revisions").fetchone()[0], revision)
         with self.assertRaisesRegex(ControlPlaneError, "account-bound"):
-            self.claim()
-        self.assertGreater(seen(), "2026-12-01")
-        self.assertFalse(self.plane.ai_executor_ready(self.plane.get_client(OLD)))
-        # the updated Agent, before its administrator approved an account
-        self.plane.conn.execute("UPDATE clients SET last_seen='2026-01-01T00:00:00Z' WHERE id=?", (OLD,))
-        self.plane.commit_if_autonomous()
-        auth = mock.Mock(machine_id=OLD, client={"mgmt_pubkey": "key"})
-        with mock.patch.object(mgmt, "_require_response_key"):
-            answer = mgmt.server_claim_ai_jobs(self.plane, auth, {"execution": {"version": 1, "profile": None}})
-        self.assertEqual((answer["execution"]["state"], answer["jobs"]), ("not_ready", []))
-        self.assertGreater(seen(), "2026-12-01")
-        self.assertFalse(self.plane.ai_executor_ready(self.plane.get_client(OLD)))
-        # a revoked host does not come back by calling
-        self.plane.conn.execute("UPDATE clients SET trust_status='revoked' WHERE id=?", (OTHER,))
-        self.plane.commit_if_autonomous()
-        with self.assertRaises(ControlPlaneError):
-            self.claim(OTHER)
-        self.assertEqual(self.plane.get_client(OTHER)["last_seen"], "2026-01-01T00:00:00Z")
+            self.claim()  # what a host says it is decides no operation
 
     def test_a_job_that_already_runs_reports_its_result(self):
         job = self.enqueue()

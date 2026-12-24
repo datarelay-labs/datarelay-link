@@ -21,6 +21,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from drlink_control_db import (
+    AGENT_PLATFORM_KEY,
     EXECUTION_EXCEPTION_MAX_DAYS,
     ControlPlaneError,
     execution_exception,
@@ -75,13 +76,15 @@ def review(conn, now=None):
     if _columns(conn, "ai_execution_exceptions"):
         ended = {row[0]: row[1] or row[2] for row in conn.execute(
             "SELECT client_id,withdrawn_at,expires_at FROM ai_execution_exceptions")}
-    names = ["id", "label", "last_seen", "ai_executor_platform", "ai_execution_version", "ai_execution_profile_json"]
+    platforms = dict(conn.execute("SELECT substr(key,?),value FROM system_meta WHERE key GLOB ?", (
+        len(AGENT_PLATFORM_KEY) + 1, AGENT_PLATFORM_KEY + "*"))) if _columns(conn, "system_meta") else {}
+    names = ["id", "label", "last_seen", "agent_heartbeat_at", "ai_executor_platform", "ai_execution_version", "ai_execution_profile_json"]
     query = "SELECT %s FROM clients WHERE trust_status='trusted' AND lower(status) NOT IN " \
             "('retired','removed','deleted') ORDER BY label" % ",".join(n if n in have else "NULL" for n in names)
     hosts = []
     for row in conn.execute(query).fetchall():
         item = dict(zip(names, row))
-        host = {"id": item["id"], "host": item["label"] or item["id"], "last_seen": item["last_seen"],
+        host = {"id": item["id"], "host": item["label"] or item["id"], "last_seen": max(filter(None, (item["last_seen"], item["agent_heartbeat_at"])), default=None),
                 "named_by_rule": covered is None or item["id"] in covered, "remedy": ""}
         profile = json.loads(item["ai_execution_profile_json"] or "null")
         exception = execution_exception(conn, item["id"], now) if ended and not item["ai_execution_version"] else None
@@ -89,6 +92,8 @@ def review(conn, now=None):
             host.update(state="approved", detail="accounts approved on the host: " + ", ".join(sorted(profile.get("accounts") or {})))
         elif item["ai_execution_version"]:
             host.update(state="missing", detail="no accounts approved on the host", remedy=APPROVE)
+        elif platforms.get(item["id"]) == "macos":
+            host.update(state="none", detail="AI operations do not run on macOS; its other services are not concerned")
         elif item["ai_executor_platform"] == "windows":
             host.update(state="local", detail="Windows: decided by the protected profile on the host")
         elif exception:
@@ -111,7 +116,7 @@ def format_review(hosts):
     lines = ["AI execution on Managed Hosts:"]
     for host in hosts:
         lines.append("  %-9s %s: %s%s" % (
-            {"approved": "APPROVED", "local": "LOCAL", "exception": "EXCEPTION", "missing": "MISSING"}[host["state"]],
+            {"approved": "APPROVED", "local": "LOCAL", "exception": "EXCEPTION", "missing": "MISSING", "none": "NONE"}[host["state"]],
             host["host"], host["detail"], "" if host["named_by_rule"] else " (no AI Access Rule names it)"))
         if host["remedy"] and host["named_by_rule"]:
             lines.append("            %s (last seen %s)" % (host["remedy"], host["last_seen"] or "never"))
@@ -133,6 +138,8 @@ def approve(plane, name, *, account, permissions, days, approved_by):
         raise ControlPlaneError("This Managed Host is not trusted. No changes were applied.")
     if host["ai_execution_version"] != 0:
         raise ControlPlaneError("The Agent on this host supports approvals: " + APPROVE + ". No changes were applied.")
+    if plane.conn.execute("SELECT 1 FROM system_meta WHERE key=? AND value='macos'", (AGENT_PLATFORM_KEY + host["id"],)).fetchone():
+        raise ControlPlaneError("AI operations do not run on macOS. No changes were applied.")
     if host["ai_executor_platform"] == "windows":
         raise ControlPlaneError("A Windows host decides by its own protected profile. No changes were applied.")
     if account != AGENT_ACCOUNT:

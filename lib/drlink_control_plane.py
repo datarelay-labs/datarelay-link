@@ -33,6 +33,7 @@ from typing import Any, Callable, Iterable, Optional
 from drlink_references import assert_unreferenced
 
 from drlink_control_db import (
+    AGENT_PLATFORM_KEY,
     SCHEMA_VERSION,
     ControlPlaneError,
     ConnectionWriter,
@@ -434,6 +435,13 @@ def _ai_job_deadline_passed(deadline_at: Optional[str], *, now_iso: Optional[str
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
     return now >= deadline
+
+
+def last_contact(client) -> Optional[str]:
+    """The last time the host called, for whatever reason. ``last_seen`` alone is the clock of the AI executor,
+    which stands still on a host that may not run AI operations."""
+    times = [client[k] for k in ("last_seen", "agent_heartbeat_at") if k in client.keys() and client[k]]
+    return max(times) if times else None
 
 
 def managed_host_liveness_fresh(last_seen: Optional[str], *, now_iso: Optional[str] = None) -> bool:
@@ -3124,6 +3132,7 @@ class ControlPlane:
         """Release reservations and delete Agent-owned published services for a client."""
         from drlink_web_publication import assert_not_moving
         assert_not_moving(self,owner_id=client_id)
+        self.conn.execute("DELETE FROM system_meta WHERE key=?", (AGENT_PLATFORM_KEY + client_id,))
         cleaned: list[str] = []
         pubs = list(
             self.conn.execute(
@@ -7208,6 +7217,19 @@ class ControlPlane:
                 and self._managed_host_admitted(client)
                 and managed_host_liveness_fresh(client["last_seen"])
                 and not execution_maintenance_pending(self.root))
+
+    def record_agent_platform(self, client_id: str, platform) -> None:
+        """What a signed heartbeat says the host runs on. It words hints and grants nothing."""
+        if platform not in ("linux", "macos", "windows"):
+            return  # an Agent from before this report
+        key = AGENT_PLATFORM_KEY + client_id
+        known = self.conn.execute("SELECT value FROM system_meta WHERE key=?", (key,)).fetchone()
+        if known is not None and known[0] == platform:
+            return
+        self.conn.execute("INSERT OR REPLACE INTO system_meta(key,value) VALUES (?,?)", (key, platform))
+        if platform == "windows":
+            self.conn.execute("UPDATE clients SET ai_executor_platform='windows' WHERE id=?", (client_id,))
+        self.commit_if_autonomous()
 
     def refresh_managed_host_liveness(self, client_id: str) -> bool:
         """Record signed management activity on the AI-executor clock only.

@@ -134,8 +134,10 @@ def _each(names, one):
 # ---- hosts and services ----------------------------------------------------
 
 def _host(plane, row):
+    from drlink_control_plane import last_contact
+
     return {"id": row["id"], "name": row["label"] or row["hostname"] or row["id"][:8], "hostname": row["hostname"] or None,
-            "status": plane.managed_host_connectivity(row), "last_seen": row["last_seen"] or None}
+            "status": plane.managed_host_connectivity(row), "last_seen": last_contact(row)}
 
 
 def managed_hosts(plane):

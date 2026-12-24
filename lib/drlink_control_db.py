@@ -1053,6 +1053,7 @@ def retain_uei_security_floor(conn: sqlite3.Connection) -> None:
         conn.execute("DELETE FROM system_meta WHERE key='uei_floor_unused'")
 
 
+AGENT_PLATFORM_KEY = "agent_platform:"
 EXECUTION_EXCEPTION_MAX_DAYS = 14
 EXECUTION_EXCEPTIONS_SQL = """
 CREATE TABLE IF NOT EXISTS ai_execution_exceptions (

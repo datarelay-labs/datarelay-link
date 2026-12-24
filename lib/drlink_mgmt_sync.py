@@ -1302,7 +1302,8 @@ def report_agent_lifecycle_on_server(
     lifecycle = str(state or "").strip().lower()
     if lifecycle not in ("connected", "disconnected"):
         raise MgmtSyncError("Agent lifecycle state must be connected or disconnected")
-    body = {"state": lifecycle, "remote_service_capabilities": list(v24.MANAGED_REQUEST_CAPABILITIES)}
+    body = {"state": lifecycle, "remote_service_capabilities": list(v24.MANAGED_REQUEST_CAPABILITIES),
+            "platform": "macos" if sys.platform == "darwin" else "linux"}
     if remote_service_results is not None:
         body["remote_service_results"] = remote_service_results
     response = _request_json("POST", base + "/v1/agent-lifecycle", body, root=root)
@@ -3213,6 +3214,7 @@ def server_report_agent_lifecycle(plane, auth: MgmtAuthContext, body: dict) -> d
     was_fresh = old_state == "connected" and agent_heartbeat_fresh(old_heartbeat)
     if not plane.refresh_agent_lifecycle(machine_id, state):
         raise MgmtAuthError("unknown Managed Host")
+    plane.record_agent_platform(machine_id, (body or {}).get("platform"))
     client = plane.conn.execute(
         "SELECT agent_heartbeat_at, agent_lifecycle_state FROM clients WHERE id = ?",
         (machine_id,),
@@ -3335,7 +3337,6 @@ def server_claim_ai_jobs(plane, auth: MgmtAuthContext, body: dict, defer_claim=N
         with plane.batch():
             plane.record_uei_executor(machine_id,enrollment=enrollment,profile=report['profile'],worker=worker)
             if worker not in UEI_WORKER_STATES:
-                plane.refresh_managed_host_liveness(machine_id)
                 return {'execution':{'version':1,'state':'not_ready'},'jobs':[]}
             jobs=plane.claim_uei_jobs(machine_id,enrollment=enrollment)
         if not jobs and defer_claim is not None and (body or {}).get('wait_ms'):
@@ -3349,12 +3350,7 @@ def server_claim_ai_jobs(plane, auth: MgmtAuthContext, body: dict, defer_claim=N
         raise MgmtSyncError("unsupported AI executor platform")
     # A Windows host approves by its own protected profile; it claims only with one.
     plane.record_ai_executor_platform(machine_id, platform)
-    try:
-        plane.assert_legacy_ai_claim_allowed(machine_id)
-    except ControlPlaneError:
-        # No work for this host, but it did call: otherwise it reads as gone since the upgrade.
-        plane.refresh_managed_host_liveness(machine_id)
-        raise
+    plane.assert_legacy_ai_claim_allowed(machine_id)
     limit = int((body or {}).get("limit") or 4)
     wait_ms = (body or {}).get("wait_ms")
     if defer_claim is not None and wait_ms:

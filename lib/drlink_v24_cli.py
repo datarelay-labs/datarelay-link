@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from typing import Optional
 
 from drlink_control_db import ControlPlaneError
-from drlink_control_plane import ControlPlane
+from drlink_control_plane import ControlPlane, last_contact
 import drlink_v24 as v24
 import drlink_web_publication as web_publication
 import drlink_rule_expiry as rx
@@ -1067,7 +1067,7 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             host_label = client["label"] or client["hostname"] or client["id"][:8]
             connectivity = plane.managed_host_connectivity(client)
             connection = _presence_word(connectivity)
-            last_seen = client["last_seen"] or "Never"
+            last_seen = last_contact(client) or "Never"
             lines = [
                 "Managed Host Agent: %s" % host_label,
                 "Connection   : %s" % connection,
