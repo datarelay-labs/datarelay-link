@@ -633,18 +633,15 @@ class CallbackServer:
 
     def _wake(self):
         try:
-            self._waker.send(b"\0")
-        except BlockingIOError:
-            pass  # a wake-up is already on its way
+            with contextlib.suppress(BlockingIOError):  # full: a wake-up is already on its way
+                self._waker.send(b"\0")
         except OSError as exc:
             _LOG.debug("callback server wake-up failed (%s)", type(exc).__name__)
 
     def _drain_wakeups(self):
-        try:
+        with contextlib.suppress(BlockingIOError):  # empty
             while len(self._woken.recv(4096)) == 4096:
                 pass
-        except BlockingIOError:
-            pass
 
     def _accept(self):
         for _ in range(256):  # then give the answers a turn
