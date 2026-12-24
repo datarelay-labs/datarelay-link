@@ -219,8 +219,12 @@ class WebInstallTransactionTests(unittest.TestCase):
 
     def test_refuses_another_core_schema(self):
         path = self.root / "usr/local/lib/drlink/drlink_control_db.py"
-        path.write_text(path.read_text().replace("\nSCHEMA_VERSION = 4\n", "\nSCHEMA_VERSION = 5\n"))
-        self.refuse_unchanged("uses database schema 5")
+        current = drlink_control_db.SCHEMA_VERSION
+        text = path.read_text()
+        other = text.replace("\nSCHEMA_VERSION = %d\n" % current, "\nSCHEMA_VERSION = %d\n" % (current + 1))
+        self.assertNotEqual(other, text)
+        path.write_text(other)
+        self.refuse_unchanged("uses database schema %d" % (current + 1))
 
     def test_refuses_a_newer_database(self):
         conn = sqlite3.connect(self.root / subject.CORE_DB)

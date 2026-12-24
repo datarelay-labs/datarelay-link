@@ -25,6 +25,8 @@ READABLE = {
         "/etc/drlink/config.json",
         "/etc/drlink/egress-tls/",
         "/var/lib/drlink/egress-control.json",
+        # The gateway decides each connection from the database, read only.
+        "/var/lib/drlink/drlink.db", "/var/lib/drlink/drlink.db-wal", "/var/lib/drlink/drlink.db-shm",
         "/var/lib/drlink/runtime/internet-access.json",
     ),
     "drlink-console": (),

@@ -79,9 +79,9 @@ class HostCheckTests(unittest.TestCase):
     def test_only_listed_files_are_readable(self):
         paths = ["/etc/drlink/config.json", "/var/lib/drlink/drlink.db", "/etc/drlink/pki/ca.key",
                  "/etc/drlink/egress-tls/server.key"]
-        self.assertEqual(H.file_problems(paths, ["drlink-egress"], lambda a, p: p in (paths[0], paths[3])), [])
+        self.assertEqual(H.file_problems(paths, ["drlink-egress"], lambda a, p: p in (paths[0], paths[1], paths[3])), [])
         found = H.file_problems(paths, ["drlink-egress", "drlink-console"], lambda a, p: True)
-        self.assertIn("drlink-egress can read /var/lib/drlink/drlink.db", found)
+        self.assertIn("drlink-console can read /var/lib/drlink/drlink.db", found)
         self.assertIn("drlink-egress can read /etc/drlink/pki/ca.key", found)
         self.assertIn("drlink-console can read /etc/drlink/config.json", found)
         self.assertNotIn("drlink-egress can read /etc/drlink/egress-tls/server.key", found)
