@@ -291,6 +291,16 @@ def _principal(plane: Any, name: Any) -> sqlite3.Row:
     return row
 
 
+def identity_name(plane: Any, identity_id: Any) -> str:
+    """Name of an identity by its id; the placeholder for unnamed requests is none."""
+    row = plane.conn.execute(
+        "SELECT name FROM ai_principals WHERE id = ?", (str(identity_id or ""),)
+    ).fetchone()
+    if row is None or plane.get_principal(str(row["name"])) is None:
+        raise _error("AI Identity was not found.")
+    return str(row["name"])
+
+
 def _expiry(value: Any) -> Optional[str]:
     text = str(value or "").strip()
     if not text or text.lower() == "never":

@@ -1311,6 +1311,8 @@ Every supported management capability must be classified during implementation:
 | Remote Access policy | Required | Full parity + visual explain |
 | Internet Access policy | Required | Full parity + visual explain |
 | AI Identity / AI Access | Required | Full parity + auth-state UX |
+| MCP accounts, sign-in approval, connections | Required | Full Admin parity; creating a static credential stays in the CLI |
+| Proxy Users | Required | Full Admin parity, no password readback |
 | ConfigurationBundle | Required | Test/diff/apply/export UX |
 | Audit / revisions / diff / rollback | Required | Full parity + explorer |
 | Doctor / health / support bundle | Required | Full parity + structured visualization |

@@ -68,6 +68,12 @@ OAUTH_TOOL_SECURITY_SCHEMES = ({"type": "oauth2", "scopes": ["drlink.ai"]},)
 # other peer are ignored.
 OAUTH_AUTHORIZE_RATE_LIMIT = 12
 OAUTH_AUTHORIZE_RATE_WINDOW_S = 60
+# Signed-in calls are counted per connection. People who use the same hosted MCP
+# client reach the server from the same addresses, so a per-address budget would
+# let one of them use up everybody's. The number covers a few calls to each of
+# 100 Managed Hosts within a minute.
+MCP_CALLS_PER_MINUTE = 300
+RATE_KEYS_MAX = 4096
 REJECTED_AUDIT_SECONDS = 60.0
 REJECTED_AUDIT_KEYS = 1024
 
@@ -1083,12 +1089,21 @@ def make_handler(bridge: MCPBridge):
                 if hits is None:
                     bridge._rate_hits = {}
                     hits = bridge._rate_hits
+                if len(hits) >= RATE_KEYS_MAX and key not in hits:
+                    for old in [name for name, seen in hits.items() if now - seen[0] >= 60]:
+                        del hits[old]
                 window = hits.get(key)
                 if not window or now - window[0] >= window_s:
                     hits[key] = [now, 1]
                     return False
                 window[1] += 1
                 return window[1] > limit
+
+        def _send_rate_limited(self):
+            # The request body may still be unread, so this connection cannot
+            # carry another request.
+            self.close_connection = True
+            self._send(429, {"error": "rate_limited"}, {"Retry-After": "60", "Connection": "close"})
 
         def _origin_denied(self):
             bad = bridge.validate_origin(self.headers)
@@ -1311,14 +1326,28 @@ def make_handler(bridge: MCPBridge):
             # Agent claim/complete polls ~20Hz per Managed Host. Those POSTs must
             # not share the public 120/min budget with MCP clients, or official
             # SDK sessions 429 within a few seconds of bridge start.
-            if not parsed.path.startswith("/agent/v1/") and self._rate_limited(
-                "post", limit=120, window_s=60
-            ):
-                self._send(429, {"error": "rate_limited"})
+            principal = bridge.authenticate(self.headers) if parsed.path == "/mcp" else None
+            if principal is not None:
+                limited = self._rate_limited(
+                    "mcp",
+                    limit=MCP_CALLS_PER_MINUTE,
+                    source=principal["connection_id"] or principal["id"],
+                )
+            else:
+                limited = not parsed.path.startswith("/agent/v1/") and self._rate_limited(
+                    "post", limit=120, window_s=60
+                )
+            if limited:
+                self._send_rate_limited()
                 return
             length = int(self.headers.get("Content-Length") or 0)
             if length > 2_000_000:
-                self._send(413, _jsonrpc_error(None, -32700, "payload too large"))
+                self.close_connection = True
+                self._send(
+                    413,
+                    _jsonrpc_error(None, -32700, "payload too large"),
+                    {"Connection": "close"},
+                )
                 return
             raw = self.rfile.read(length) if length else b"{}"
             if parsed.path in ("/oauth/register", "/register"):
@@ -1465,7 +1494,6 @@ def make_handler(bridge: MCPBridge):
             except Exception:
                 self._send(400, _jsonrpc_error(None, -32700, "parse error"))
                 return
-            principal = bridge.authenticate(self.headers)
             if principal is None:
                 if self._rate_limited("authfail", limit=30, window_s=60):
                     self._send(429, {"error": "rate_limited"})

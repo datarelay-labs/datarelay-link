@@ -6,7 +6,7 @@ import secrets
 from typing import Any, Optional
 
 from drlink_control_db import ControlPlaneError, utc_now_iso
-from drlink_control_plane import ConcurrencyError, ControlPlane
+from drlink_control_plane import ConcurrencyError, ControlPlane, actor_interface
 from drlink_management_change import CONFIRM_CHANGE, ManagementChangeService
 
 CONFIRM_DELETE_TEST = "DELETE TEST"
@@ -1338,7 +1338,7 @@ class PolicySafetyService(ManagementChangeService):
                 expected_revision=expected_revision,
                 confirm=True,
                 actor=actor_id,
-                interface="WEB",
+                interface=actor_interface(actor_id) or "WEB",
             )
         except ConcurrencyError:
             self._mark_plan(change_plan_id, "stale")

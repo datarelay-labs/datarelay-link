@@ -57,6 +57,7 @@ files=[
  'lib/drlink_v24.py',
  'lib/drlink_v24_bundle.py',
  'lib/drlink_v24_cli.py',
+ 'lib/drlink_v30_cli.py',
  'lib/drlink_v24_wizard.py',
  'lib/drlink_v24_ai_identity.py',
  'lib/drlink_v24_runtime.py',

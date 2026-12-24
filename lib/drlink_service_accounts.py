@@ -88,7 +88,9 @@ class ServiceAccountStore:
             (now, actor, event_type, "service-account", account_id,
              operation or event_type, result, "evt_sa_" + secrets.token_hex(16), 1, "SECURITY_LIFECYCLE",
              event_type, now, "drlink-core", "SERVICE_ACCOUNT" if actor.startswith("msa_")
-             else "WEB_OPERATOR", actor, "AUTOMATION" if actor.startswith("msa_") else "WEB"),
+             else "operator" if actor.startswith("cli:") else "WEB_OPERATOR", actor,
+             "AUTOMATION" if actor.startswith("msa_")
+             else "CLI" if actor.startswith("cli:") else "WEB"),
         )
 
     def list_accounts(self) -> dict[str, Any]:

@@ -8,6 +8,7 @@ from typing import Optional
 from drlink_control_db import ControlPlaneError
 from drlink_control_plane import ControlPlane
 import drlink_v24 as v24
+import drlink_v30_cli as v30cli
 
 try:
     import frp_server_config as _scfg
@@ -60,7 +61,7 @@ SERVER_ONLY = frozenset(
         "enrollment",
         "enrollments",
     }
-)
+) | v30cli.RESOURCES
 
 AGENT_ONLY_MUTATE = frozenset({"remote-service", "remote-services"})
 
@@ -148,6 +149,9 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
     if not rest:
         return None
     res = rest[0]
+    if res in v30cli.SHOW:
+        _require_server(plane, res.replace("-", " ").title())
+        return v30cli.show(plane, rest)
     if _legacy_backend_resource(res):
         return None
     if res == "status":
@@ -1125,6 +1129,9 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
     if not rest:
         return None
     res = rest[0]
+    if res in v30cli.SET:
+        _require_server(plane, res.replace("-", " ").title())
+        return v30cli.set_(plane, rest)
     if _legacy_backend_resource(res):
         return None
     if res == "managed-host" and len(rest) >= 3 and rest[2] == "admission":
@@ -1529,6 +1536,9 @@ def handle_unset(plane: ControlPlane, rest: list[str]) -> Optional[int]:
     if not rest:
         return None
     res = rest[0]
+    if res in v30cli.UNSET:
+        _require_server(plane, res.replace("-", " ").title())
+        return v30cli.unset(plane, rest)
     if _legacy_backend_resource(res):
         return None
     if res in ("remote-access", "internet-access", "ai-access") and len(rest) >= 2 and rest[1] == "policy":
@@ -1732,6 +1742,9 @@ def handle_test(plane: ControlPlane, rest: list[str]) -> Optional[int]:
     if not rest:
         return None
     res = rest[0]
+    if res in v30cli.TEST:
+        _require_server(plane, res.replace("-", " ").title())
+        return v30cli.test(plane, rest)
     extra = rest[1:]
     if extra and not _v24_named_kv(extra):
         return None

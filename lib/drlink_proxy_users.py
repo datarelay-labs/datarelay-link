@@ -377,6 +377,16 @@ def list_proxy_users(plane: Any) -> list[dict[str, Any]]:
     return [_public(plane.conn, row) for row in rows]
 
 
+def proxy_user_name(plane_db: Any, user_id: str) -> str:
+    """Name of a Proxy User by its id."""
+    row = plane_db.conn.execute(
+        "SELECT name FROM proxy_users WHERE id = ?", (str(user_id),)
+    ).fetchone()
+    if row is None:
+        raise ControlPlaneError("Proxy User was not found.\n\nNo changes were applied.")
+    return str(row["name"])
+
+
 def get_proxy_user(plane: Any, name: Any) -> dict[str, Any]:
     return _public(plane.conn, _require(plane.conn, name))
 

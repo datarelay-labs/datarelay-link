@@ -562,6 +562,36 @@ class IsolationTests(Fixture):
         self.assertEqual(self.rpc(self.tokens["carol"], "tools/list")[0], 401)
         self.assertTrue(self.attempt("alice", "get_host", "host-a")[0])
 
+    def test_one_busy_person_does_not_use_up_the_others_budget(self):
+        with mock.patch.object(BRIDGE, "MCP_CALLS_PER_MINUTE", 5):
+            seen = [self.rpc(self.tokens["alice"], "tools/list")[0] for _ in range(7)]
+            self.assertEqual(seen, [200] * 5 + [429] * 2)
+            # Everybody here comes from one address, as with a hosted client.
+            for name in ("bob", "carol"):
+                self.assertTrue(self.works(self.tokens[name]), name)
+        # Calls without a sign-in still share the budget of their address.
+        for _ in range(130):
+            status = self.rpc("drauth_unknown", "tools/list")[0]
+        self.assertEqual(status, 429)
+        self.assertTrue(self.works(self.tokens["bob"]))
+
+    def test_a_refused_request_does_not_garble_the_next_one(self):
+        import http.client
+
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {}})
+        headers = {"Authorization": "Bearer " + self.tokens["alice"], "Content-Type": "application/json"}
+        self.assertTrue(self.works(self.tokens["alice"]))
+        with mock.patch.object(BRIDGE, "MCP_CALLS_PER_MINUTE", 1):
+            conn = http.client.HTTPConnection("127.0.0.1", self.bridge.listen_port, timeout=10)
+            conn.request("POST", "/mcp", body=body, headers=headers)
+            first = conn.getresponse()
+            first.read()
+            self.assertEqual((first.status, first.getheader("Retry-After")), (429, "60"))
+            self.assertEqual(first.getheader("Connection"), "close")
+            conn.request("GET", "/healthz")
+            self.assertEqual(conn.getresponse().status, 200)
+            conn.close()
+
     def test_a_service_account_is_not_an_mcp_identity(self):
         from drlink_service_accounts import ServiceAccountStore
 

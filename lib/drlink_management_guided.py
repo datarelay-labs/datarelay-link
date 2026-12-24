@@ -7,7 +7,7 @@ from typing import Any, Optional
 
 from drlink_control_db import ControlPlaneError
 from drlink_proxy_users import parse_rule_users
-from drlink_control_plane import ConcurrencyError
+from drlink_control_plane import ConcurrencyError, actor_interface
 from drlink_management_change import (
     CONFIRM_CHANGE,
     ManagementChangeService,
@@ -1009,7 +1009,7 @@ class GuidedChangeService(ManagementChangeService):
                 confirm=True,
                 compile_runtime=False,
                 actor=actor_id,
-                interface="WEB",
+                interface=actor_interface(actor_id) or "WEB",
             )
         except ConcurrencyError:
             self._mark_plan(change_plan_id, "stale")
@@ -1186,7 +1186,7 @@ class GuidedChangeService(ManagementChangeService):
                 impact=impact,
                 confirm=True,
                 actor=actor_id,
-                interface="WEB",
+                interface=actor_interface(actor_id) or "WEB",
             )
         except ConcurrencyError:
             self._mark_plan(change_plan_id, "stale")

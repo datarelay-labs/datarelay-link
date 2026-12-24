@@ -101,6 +101,10 @@ What this guarantees:
   refused sign-ins of known connections are security events. Tokens and codes are never
   recorded.
 
+- **One busy person does not block the others.** Each connection may make 300 calls a
+  minute, even when everybody reaches the server through the same hosted client. Beyond
+  that the server answers 429.
+
 Changing an account:
 
 ```text

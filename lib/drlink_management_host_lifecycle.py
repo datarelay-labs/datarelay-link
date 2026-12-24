@@ -5,7 +5,7 @@ import json
 from typing import Any, Optional
 
 from drlink_control_db import ControlPlaneError
-from drlink_control_plane import ConfirmationRequired, ConcurrencyError
+from drlink_control_plane import ConcurrencyError, ConfirmationRequired, actor_interface
 from drlink_management_change import ManagementChangeService
 
 CONFIRM_REVOKE = "REVOKE"
@@ -224,7 +224,7 @@ class ManagedHostLifecycleService(ManagementChangeService):
                     revoke_only=True,
                     expected_revision=expected_revision,
                     actor=actor_id,
-                    interface="WEB",
+                    interface=actor_interface(actor_id) or "WEB",
                 )
             else:
                 result = self.plane.unset_managed_host(
@@ -232,7 +232,7 @@ class ManagedHostLifecycleService(ManagementChangeService):
                     confirm=True,
                     expected_revision=expected_revision,
                     actor=actor_id,
-                    interface="WEB",
+                    interface=actor_interface(actor_id) or "WEB",
                 )
         except ConcurrencyError:
             self._mark_plan(change_plan_id, "stale")
@@ -407,7 +407,7 @@ class ManagedHostAdmissionService(ManagementChangeService):
                 # Core revision must converge with all policy generations.
                 # Without activation even a benign admission update could
                 # globally fail closed on generation mismatch.
-                compile_runtime=True, actor=actor_id, interface="WEB",
+                compile_runtime=True, actor=actor_id, interface=actor_interface(actor_id) or "WEB",
             )
         except ConcurrencyError:
             self._mark_plan(change_plan_id, "stale")

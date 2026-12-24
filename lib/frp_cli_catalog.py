@@ -1625,6 +1625,9 @@ def root_command_overview(role, detailed=False):
                     "  help internet-access",
                     "  help proxy-users",
                     "  help ai-access",
+                    "  help temporary-access",
+                    "  help emergency-cutoff",
+                    "  help automation",
                 ]
             )
         if client or not server:
@@ -1743,6 +1746,49 @@ def domain_help(topic, role):
             "  show remote-services\n"
             "  set remote-service <NAME> destination <DEST|this-host> service <SERVICE> enabled\n"
             "  unset remote-service <NAME>   (interactive y/N confirmation required)\n"
+        )
+    if topic in ("temporary-access", "emergency-cutoff", "live-access", "automation",
+                 "service-accounts", "webhooks", "policy-tests", "connection"):
+        if not server:
+            return "This help is available on a Data Relay Link server.\n"
+        from drlink_v30_cli import USAGE
+
+        title, note, names = {
+            "temporary-access": (
+                "Temporary Access",
+                "Give a WHITELIST rule an end. After it, the rule allows no new access. Connections\n"
+                "that are already open are not closed.",
+                ("temporary-access",),
+            ),
+            "emergency-cutoff": (
+                "Emergency Cutoff",
+                "Deny all new access in a scope at once, whatever the rules say. Clearing it brings\n"
+                "the unchanged rules back. Connections that are already open are not closed.",
+                ("emergency-cutoff", "live-access"),
+            ),
+            "automation": (
+                "Automation: Service Accounts and Webhooks",
+                "A Service Account calls the Automation API with only the permissions you name. A\n"
+                "Webhook sends signed events to an HTTPS address. Secrets are shown once.",
+                ("service-account", "webhook"),
+            ),
+            "policy-tests": (
+                "Policy tests",
+                "Save what must stay allowed or denied. A change that breaks a required test is\n"
+                "refused.",
+                ("policy-test", "connection"),
+            ),
+        }[
+            {
+                "live-access": "emergency-cutoff",
+                "service-accounts": "automation",
+                "webhooks": "automation",
+                "connection": "policy-tests",
+            }.get(topic, topic)
+        ]
+        return "%s\n%s\n\n%s\n\nCommands:\n%s\n" % (
+            title, "=" * len(title), note,
+            "\n".join("  " + line for name in names for line in USAGE[name].split("\n")),
         )
     if topic in ("proxy-user", "proxy-users"):
         if not server:
@@ -2750,6 +2796,17 @@ COMPLETION_DOMAIN_GROUPS = (
             "ai-requests",
             "ai-connections",
             "ai-connection",
+            "temporary-access",
+            "emergency-cutoffs",
+            "emergency-cutoff",
+            "live-access",
+            "policy-tests",
+            "policy-test",
+            "connection",
+            "service-accounts",
+            "service-account",
+            "webhooks",
+            "webhook",
             "ai-principals",
             "ai-principal",
             "ai-activity",

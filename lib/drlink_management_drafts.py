@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from drlink_control_db import ControlPlaneError, utc_now_iso
-from drlink_control_plane import ConcurrencyError
+from drlink_control_plane import ConcurrencyError, actor_interface
 from drlink_management_change import CONFIRM_CHANGE, ManagementChangeService
 from drlink_v24_bundle import (
     BundleError,
@@ -617,7 +617,7 @@ class ManagementDraftService(ManagementChangeService):
                     "change_plan_id": str(change_plan_id),
                 },
                 actor_id=str(row["actor_id"]),
-                interface="WEB",
+                interface=actor_interface(actor_id) or "WEB",
             )
         except ConcurrencyError:
             self._mark_plan(change_plan_id, "stale", now=now)

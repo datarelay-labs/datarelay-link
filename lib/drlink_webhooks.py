@@ -171,7 +171,8 @@ class WebhookStore:
             "actor_type,actor_id,interface) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (now, actor_id, event, "management-webhook", webhook_id, event, "success",
              "evt_wh_" + secrets.token_hex(16), 1, "SECURITY_LIFECYCLE", event, now,
-             "drlink-core", "WEB_OPERATOR", actor_id, "WEB"),
+             "drlink-core", "operator" if actor_id.startswith("cli:") else "WEB_OPERATOR", actor_id,
+             "CLI" if actor_id.startswith("cli:") else "WEB"),
         )
 
     def create(self, name: str, url: str, event_classes: list[str], *,

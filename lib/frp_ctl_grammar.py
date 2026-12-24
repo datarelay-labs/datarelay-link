@@ -68,6 +68,12 @@ CONTROL_PLANE_SHOW = frozenset(
         "ai-identity",
         "ai-connections",
         "ai-requests",
+        "temporary-access",
+        "emergency-cutoffs",
+        "live-access",
+        "service-accounts",
+        "webhooks",
+        "policy-tests",
         "ai-access",
         "ai-access-log",
         "remote-services",
@@ -107,6 +113,11 @@ CONTROL_PLANE_MUTATE = frozenset(
         "proxy-user",
         "ai-identity",
         "ai-connection",
+        "temporary-access",
+        "emergency-cutoff",
+        "service-account",
+        "webhook",
+        "policy-test",
         "ai-access",
         "remote-service",
         "mcp-tls",
@@ -122,7 +133,16 @@ CONTROL_PLANE_MUTATE = frozenset(
     }
 )
 CONTROL_PLANE_TEST = frozenset(
-    {"remote-access", "internet-access", "internet", "ai-access", "configuration", "access-hygiene"}
+    {
+        "remote-access",
+        "internet-access",
+        "internet",
+        "ai-access",
+        "configuration",
+        "access-hygiene",
+        "connection",
+        "policy-tests",
+    }
 )
 CONTROL_PLANE_SYSTEM = frozenset(
     {
@@ -1965,6 +1985,16 @@ def _ownership_error_message(path, need):
         "ai-connection": "AI connection",
         "ai-connections": "AI connections",
         "ai-requests": "AI sign-in requests",
+        "temporary-access": "Temporary Access",
+        "emergency-cutoff": "Emergency Cutoff",
+        "emergency-cutoffs": "Emergency Cutoffs",
+        "live-access": "Live Access",
+        "service-account": "Service Account",
+        "service-accounts": "Service Accounts",
+        "webhook": "Webhook",
+        "webhooks": "Webhooks",
+        "policy-test": "Policy test",
+        "policy-tests": "Policy tests",
         "enrollment": "Enrollment",
         "enrollments": "Enrollments",
     }

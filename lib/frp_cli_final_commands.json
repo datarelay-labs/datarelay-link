@@ -3981,5 +3981,455 @@
     "risk": "none",
     "confirmation": "none",
     "surface": ""
+  },
+  {
+    "path": [
+      "show",
+      "temporary-access"
+    ],
+    "roles": "server",
+    "category": "Remote Access",
+    "summary": "List rules that have an end time",
+    "detail": "List Remote, Internet and AI Access rules that have an end time",
+    "examples": [
+      "show temporary-access"
+    ],
+    "args": [],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "set",
+      "temporary-access"
+    ],
+    "roles": "server",
+    "category": "Remote Access",
+    "summary": "Give a rule an end time",
+    "detail": "Give a WHITELIST rule an end time, or change it. It shows the effect and asks before it applies.",
+    "examples": [
+      "set temporary-access remote contractor-ssh for 2h",
+      "set temporary-access ai alice-logs until 2027-01-31T18:00:00Z"
+    ],
+    "args": [
+      {
+        "name": "ACCESS",
+        "required": true
+      }
+    ],
+    "tail": "any",
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "unset",
+      "temporary-access"
+    ],
+    "roles": "server",
+    "category": "Remote Access",
+    "summary": "Remove the end time of a rule",
+    "detail": "Remove the end time of a rule. The rule stays and no longer ends.",
+    "examples": [
+      "unset temporary-access remote contractor-ssh"
+    ],
+    "args": [
+      {
+        "name": "ACCESS",
+        "required": true
+      }
+    ],
+    "tail": "any",
+    "internal": null,
+    "aliases": [],
+    "destructive": true,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "show",
+      "emergency-cutoffs"
+    ],
+    "roles": "server",
+    "category": "Remote Access",
+    "summary": "List active Emergency Cutoffs",
+    "detail": "List scopes in which new access is denied by an Emergency Cutoff",
+    "examples": [
+      "show emergency-cutoffs"
+    ],
+    "args": [],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "set",
+      "emergency-cutoff"
+    ],
+    "roles": "server",
+    "category": "Remote Access",
+    "summary": "Deny new access in a scope now",
+    "detail": "Deny all new access in a scope at once. Rules are not changed and open connections are not closed.",
+    "examples": [
+      "set emergency-cutoff remote all reason stolen laptop",
+      "set emergency-cutoff ai ai-identity alice"
+    ],
+    "args": [
+      {
+        "name": "ACCESS",
+        "required": true
+      }
+    ],
+    "tail": "any",
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "unset",
+      "emergency-cutoff"
+    ],
+    "roles": "server",
+    "category": "Remote Access",
+    "summary": "Clear an Emergency Cutoff",
+    "detail": "Clear an Emergency Cutoff. The unchanged rules decide again.",
+    "examples": [
+      "unset emergency-cutoff remote all"
+    ],
+    "args": [
+      {
+        "name": "ACCESS",
+        "required": true
+      }
+    ],
+    "tail": "any",
+    "internal": null,
+    "aliases": [],
+    "destructive": true,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "show",
+      "live-access"
+    ],
+    "roles": "server",
+    "category": "Remote Access",
+    "summary": "Show access in use now",
+    "detail": "Show access in use now and how accurate that is: EXACT, AGGREGATE or UNKNOWN",
+    "examples": [
+      "show live-access internet"
+    ],
+    "args": [
+      {
+        "name": "ACCESS",
+        "required": true
+      }
+    ],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "show",
+      "policy-tests"
+    ],
+    "roles": "server",
+    "category": "Remote Access",
+    "summary": "List saved policy tests",
+    "detail": "List saved policy tests: what must stay allowed or denied",
+    "examples": [
+      "show policy-tests"
+    ],
+    "args": [],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "set",
+      "policy-test"
+    ],
+    "roles": "server",
+    "category": "Remote Access",
+    "summary": "Save a policy test",
+    "detail": "Save what must stay allowed or denied. A change that breaks a required test is refused.",
+    "examples": [
+      "set policy-test office-ssh plane remote source office destination web-1 service ssh expect allow"
+    ],
+    "args": [
+      {
+        "name": "NAME",
+        "required": true
+      }
+    ],
+    "tail": "any",
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "unset",
+      "policy-test"
+    ],
+    "roles": "server",
+    "category": "Remote Access",
+    "summary": "Delete a saved policy test",
+    "detail": "Delete a saved policy test",
+    "examples": [
+      "unset policy-test <NAME>"
+    ],
+    "args": [
+      {
+        "name": "NAME",
+        "required": true
+      }
+    ],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": true,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "test",
+      "policy-tests"
+    ],
+    "roles": "server",
+    "category": "Remote Access",
+    "summary": "Run the saved policy tests",
+    "detail": "Run the saved policy tests against the current rules",
+    "examples": [
+      "test policy-tests"
+    ],
+    "args": [],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "test",
+      "connection"
+    ],
+    "roles": "server",
+    "category": "Remote Access",
+    "summary": "Find what blocks a connection",
+    "detail": "Check recorded policy, Host, service and runtime state for one connection. It opens no connection.",
+    "examples": [
+      "test connection remote source office destination web-1 service ssh"
+    ],
+    "args": [
+      {
+        "name": "ACCESS",
+        "required": true
+      }
+    ],
+    "tail": "any",
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "show",
+      "service-accounts"
+    ],
+    "roles": "server",
+    "category": "System",
+    "summary": "List Service Accounts",
+    "detail": "List Service Accounts of the Automation API and their permissions",
+    "examples": [
+      "show service-accounts"
+    ],
+    "args": [],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "set",
+      "service-account"
+    ],
+    "roles": "server",
+    "category": "System",
+    "summary": "Create a Service Account or replace its credential",
+    "detail": "Create a Service Account with named permissions, or replace its credential. The credential is shown once.",
+    "examples": [
+      "set service-account ci permissions management-read",
+      "set service-account ci rotate"
+    ],
+    "args": [
+      {
+        "name": "NAME",
+        "required": true
+      }
+    ],
+    "tail": "any",
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "unset",
+      "service-account"
+    ],
+    "roles": "server",
+    "category": "System",
+    "summary": "Revoke a Service Account",
+    "detail": "Revoke a Service Account. Its credential stops working.",
+    "examples": [
+      "unset service-account <NAME>"
+    ],
+    "args": [
+      {
+        "name": "NAME",
+        "required": true
+      }
+    ],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": true,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "show",
+      "webhooks"
+    ],
+    "roles": "server",
+    "category": "System",
+    "summary": "List Webhooks and their delivery state",
+    "detail": "List Webhooks, their last delivery and what waits",
+    "examples": [
+      "show webhooks"
+    ],
+    "args": [],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "set",
+      "webhook"
+    ],
+    "roles": "server",
+    "category": "System",
+    "summary": "Create or change a Webhook",
+    "detail": "Create a Webhook for signed events, turn it on or off, replace its signing secret or send a test event.",
+    "examples": [
+      "set webhook ops url https://hooks.example.com/drlink events attention,policy.change",
+      "set webhook ops test"
+    ],
+    "args": [
+      {
+        "name": "NAME",
+        "required": true
+      }
+    ],
+    "tail": "any",
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
   }
 ]

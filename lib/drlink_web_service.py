@@ -675,12 +675,7 @@ class WebApplication:
                 user_id = body.get("id")
                 if not isinstance(user_id, str) or not user_id.startswith("pxu_"):
                     raise ControlPlaneError("Proxy User ID is required.")
-                row = plane.conn.execute(
-                    "SELECT name FROM proxy_users WHERE id=?", (user_id,)
-                ).fetchone()
-                if row is None:
-                    raise ControlPlaneError("Proxy User was not found.")
-                name = str(row["name"])
+                name = users.proxy_user_name(plane, user_id)
                 if path == "/api/v1/proxy-users/password":
                     result = users.set_proxy_user_password(
                         plane, name, body.get("password"), **who
@@ -720,12 +715,7 @@ class WebApplication:
         plane = ControlPlane(self.root)
 
         def identity() -> str:
-            row = plane.conn.execute(
-                "SELECT name FROM ai_principals WHERE id=?", (str(body.get("id") or ""),)
-            ).fetchone()
-            if row is None or plane.get_principal(str(row["name"])) is None:
-                raise ControlPlaneError("AI Identity was not found.")
-            return str(row["name"])
+            return accounts.identity_name(plane, body.get("id"))
 
         try:
             if path in ("/api/v1/ai-accounts/approve", "/api/v1/ai-accounts/deny"):

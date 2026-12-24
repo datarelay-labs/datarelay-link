@@ -251,6 +251,15 @@ OPEN_IDENTITY_SQL = (
 )
 
 
+def actor_interface(actor_id: Any) -> str:
+    """Surface an authenticated management actor came through, or ""."""
+    text = str(actor_id or "")
+    for prefix, surface in (("web:", "WEB"), ("cli:", "CLI"), ("msa_", "AUTOMATION"), ("ai:", "MCP")):
+        if text.startswith(prefix):
+            return surface
+    return ""
+
+
 def _actor() -> str:
     return os.environ.get("DRLINK_ACTOR") or os.environ.get("USER") or "root"
 
@@ -350,6 +359,10 @@ class ControlPlane:
         self._batch_mode = False
         self._batch_results: list = []
         self._public_revision_guard_consumed = False
+        # Who changes made through this plane are recorded for, when the call
+        # itself does not say. Services set both from the authenticated actor.
+        self.audit_actor: Optional[str] = None
+        self.audit_interface: Optional[str] = None
         # Serialize threaded MCP Bridge access to the shared SQLite connection.
         self._db_lock = threading.RLock()
         # Agent Bundle / nested Apply: Server-side Remote Service creates to
@@ -428,7 +441,7 @@ class ControlPlane:
     ) -> int:
         rev = self._next_revision()
         now = utc_now_iso()
-        revision_actor = str(actor or "").strip() or _actor()
+        revision_actor = str(actor or self.audit_actor or "").strip() or _actor()
         self.conn.execute(
             "INSERT INTO config_revisions(revision, actor, command, created_at, summary) "
             "VALUES (?, ?, ?, ?, ?)",
@@ -522,9 +535,9 @@ class ControlPlane:
         revision_value = (
             int(revision) if revision is not None and int(revision) > 0 else None
         )
-        audit_actor = str(actor or "").strip() or _actor()
+        audit_actor = str(actor or self.audit_actor or "").strip() or _actor()
         audit_interface = (
-            str(interface or "").strip()
+            str(interface or self.audit_interface or "").strip()
             or os.environ.get("DRLINK_INTERFACE")
             or "UNKNOWN"
         )

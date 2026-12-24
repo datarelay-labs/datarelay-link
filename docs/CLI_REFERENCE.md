@@ -511,6 +511,51 @@ Automation / Custom AI binds through OAuth Client Credentials verification.
 
 Authentication is distinct from AI Access authorization.
 
+## 13A. Temporary Access, Emergency Cutoff, policy tests and automation (3.0)
+
+These work on the Server with or without the optional Web. They use the same preview,
+confirmation and audit as the Web.
+
+```text
+show temporary-access
+set temporary-access <remote|internet|ai> <RULE> for <N>m|h|d
+set temporary-access <remote|internet|ai> <RULE> until <ISO-8601>
+unset temporary-access <remote|internet|ai> <RULE>
+
+show emergency-cutoffs
+set emergency-cutoff <remote|internet|ai> all [reason <TEXT>]
+set emergency-cutoff remote remote-service <ID> [reason <TEXT>]
+set emergency-cutoff internet managed-host <HOST> [reason <TEXT>]
+set emergency-cutoff ai ai-identity <NAME> [reason <TEXT>]
+unset emergency-cutoff <the same scope>
+show live-access <remote|internet|ai>
+
+show policy-tests
+set policy-test <NAME> plane <remote|internet|ai> source <S> destination <D> service <V>|permission <P> expect allow|deny [optional]
+unset policy-test <NAME>
+test policy-tests
+test connection <remote|internet> source <S> destination <D> service <V>
+test connection ai source <IDENTITY> destination <HOST> permission <P>
+
+show service-accounts
+set service-account <NAME> permissions <P[,P]> [expires <ISO-8601>]
+set service-account <NAME> rotate
+unset service-account <NAME>
+show webhooks
+set webhook <NAME> url <HTTPS-URL> events <EVENT[,EVENT]>
+set webhook <NAME> enabled|disabled|rotate|test
+```
+
+- An ended rule and an Emergency Cutoff deny new access only. Open connections are not
+  closed.
+- An Emergency Cutoff asks you to type `CONFIRM CUTOFF`. Other changes ask `y/N`.
+  Without a terminal, set `DRLINK_CONFIRM=yes`.
+- `test policy-tests` and `test connection` return a non-zero code when a test fails or a
+  recorded state blocks the connection. `test connection` opens no connection.
+- Credentials and signing secrets are shown once, when they are created or replaced.
+- Two-person access requests need two signed-in people and are part of the Web. Web
+  operators and their recovery are managed with `drlink-web-operator` of the Web package.
+
 ## 14. ConfigurationBundle
 
 ```text
