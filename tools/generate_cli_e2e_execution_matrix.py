@@ -6,20 +6,40 @@ unmapped public path is a generation failure; do not silently default it.
 """
 import argparse, json, re
 from pathlib import Path
+import e2e_execution_plan as plan
 ROOT=Path(__file__).resolve().parents[1]
 DOC=ROOT/'docs'
-WAVES={
-'W0':'U-013 O-001 O-012 A-016 S-006',
-'W1':'U-001 U-009 O-002 O-003 A-001 A-012 S-023 C-001 C-002',
-'W2':'U-002 U-004 U-005 U-010 O-004 O-007 O-013 O-014 O-015 A-010 A-013 S-002 S-013 S-014 S-018 S-020 C-003 C-010',
-'W3':'U-003 U-006 U-007 U-011 U-012 A-002 A-003 A-004 A-005 A-006 A-007 S-001 C-005 C-006 C-007',
-'W4':'A-018 S-017',
-'W5':'U-008 O-005 O-006 S-007 S-008 S-009 S-011 S-012 S-015 S-021 S-022 S-024 S-025 C-004 C-008 C-009 C-011 C-014 C-015',
-'W6':'O-008 O-009 O-010 O-011 A-008 A-009 A-011 A-014 A-015 A-017 A-019 A-020 S-010 C-012 C-013',
-'W7':'P-001 P-002 P-003 P-004 P-005 P-006 P-007 P-008 P-009 P-010 P-011 P-012 P-013 P-014 P-015 P-016 P-017 P-018 P-019 P-020 P-021 P-022 P-023 P-024',
-'W8':'X-001 X-002 X-003 X-004 X-005 X-007 X-008 X-009 X-010'}
-ASSIGN={sid:w for w,ss in WAVES.items() for sid in ss.split()}
-assert len(ASSIGN)==sum(len(x.split()) for x in WAVES.values())
+CRITERIA_TOTAL=359
+# Current 2.4 functions and the criteria that prove them. A removed criterion
+# or a function without a criterion stops the generation.
+FEATURES=(
+('Install, first screen, roles, help','A-015.01 O-001.01 O-001.02 O-001.03 U-013.02'),
+('Zero-Touch on Linux, Windows, macOS; SSH account, RDP readiness','O-002.01 O-002.02 O-002.04 U-009.03 U-009.05 S-023.03'),
+('Manual and bulk enrollment, ticket limits and expiry','O-003.01 O-003.02 O-003.03 A-012.01 A-012.03'),
+('Port publication: SSH, HTTP, HTTPS, TCP, Fixed TCP, LAN target','U-001.01 U-002.01 U-002.02 U-004.02 U-005.02'),
+('Publication by hostname: domain, automatic and manual names','A-018.04 A-018.05 U-002.04'),
+('Move from Port to hostname: start, finish, cancel','S-017.07'),
+('Wildcard certificate by DNS-01 with Cloudflare','S-017.05'),
+('Certificate import, issue, renew, rollback, revoke; origin trust','S-017.06'),
+('Remote Service managed from the Server','O-004.05'),
+('Remote Access: BLACKLIST, WHITELIST, expiry, reset','U-003.01 U-003.02 U-003.04 A-004.01 A-004.02 S-001.01'),
+('Internet Access: allow, deny, expiry, NAT source, packages','U-006.02 U-006.03 A-005.01 A-005.02 A-005.05 S-001.02'),
+('Agent behind a customer proxy, without and with login','U-012.05 O-002.04'),
+('Managed Host Groups and AI rules that follow membership','A-001.04 DA-05'),
+('AI identities, permissions, rules, path scopes, expiry, job timeout','DA-02 DA-03 DA-04 DA-08'),
+('Execution accounts: approval on the host, withdrawal, exception','A-011.04 DA-06 DA-07'),
+('Configuration Bundle on Server and Agent','O-007.02 O-014.01 A-010.02 S-018.02'),
+('Revisions, audit, rollback of configuration','A-008.01 A-008.02 A-017.03'),
+('Backup, encrypted backup, restore, withdrawn execution','A-009.01 A-009.05 A-009.06 S-010.01 DA-09'),
+('Update, failed update, software rollback, engine update','A-019.02 A-020.01 A-020.05 O-009.02 O-009.03'),
+('Pause, restart, synchronize, autostart, reboot, uninstall','O-006.01 O-006.02 O-005.02 O-010.01 O-011.01'),
+('Enterprise single-443 mode','A-015.04'),
+('Automation: --json, --yes, exit codes','O-013.06'),
+('Diagnostics, support bundle, truthful health','O-008.01 O-008.02 O-004.04 S-008.03'),
+('Concurrent administrators and stale edits','A-014.02 A-017.01 S-024.08'),
+('Whole fleet: traffic, races, reboot, update','C-001.03 C-004.01 C-011.02 C-012.03 C-013.01'),
+('Load, isolation of one flooded port, one-hour soak','P-004.01 P-021.04 P-024.09 P-013.01'),
+)
 # Each path assigns an actual scenario owning its command and effect. Cross-cutting
 # role/flag/variant checks also belong to A-016 and U-013, never replace main effect.
 def command_owner(p,cat):
@@ -48,42 +68,82 @@ def command_owner(p,cat):
     if p=='system uninstall': return 'O-011 / A-015'
     if p in ('system history','system clear'): return 'A-011 / U-013'
     raise ValueError('unmapped public command '+p+' category='+cat)
-def topology(sid,w):
-    if sid.startswith('X-'): return 'M + allocated Agent/client; external conditional'
-    if sid in ('U-007','U-011','A-006','C-006','P-011'):return 'F direct admin; M+Agent actual client separately'
-    if sid.startswith('C-'):return 'F exclusive + all applicable assigned Agents/targets'
-    if sid.startswith('P-'):return 'F measured campaign + E/assigned load hosts; G for egress'
-    if sid in ('U-006','U-012','A-005','S-001'):return 'F/G + assigned protected source + independent sink'
-    if sid in ('A-018','S-017','U-009'):return 'F + L/N + E; exclusive for DNS/TLS/global setting'
-    if sid in ('O-002','O-003','O-004','O-006','O-007','O-009','O-010','O-011','O-012','O-015','A-019','A-020'):return 'F + each applicable L/N platform; serialize Server mutation'
-    if sid in ('U-004','S-008','S-015','S-022'):return 'F + separately assigned Agent and actual LAN target/source'
-    if w in ('W3','W5','W6'):return 'F exclusive for policy/global/outage; actual assigned L/N as needed'
-    return 'F + independent assigned L/N; shared only if lease permits'
+PLATFORM_TEXT={'l':'Linux','a':'apt family','r':'rpm family','w':'Windows','m':'macOS','P':'every platform','-':'Server only'}
+LOCK_TEXT={'S':'shared','IA':'shared, alone on Internet Access','EN':'shared, alone on enrollment','X':'Server alone','D':'Server alone, may use the recovery Server','M':'MCP Server'}
+def hours(m):return f'{m/60:.0f} h'
+def schedule_text(groups):
+    """Planned time, bottleneck and lane layout, computed from the plan."""
+    hosts=plan.estate_hosts(); ids=plan.cli_ids()
+    one=plan.simulate(ids,hosts); two=plan.simulate(ids,hosts,recovery_server=True)
+    short=lambda a:a.replace('frp-e2e-','')
+    out=['## Time and lanes','',
+     f'One pass covers {len(ids)} work items ({sum(1 for s in ids if not s.startswith("DA-"))} scenarios and 10 AI administration cells). P-019 is optional and not included. Times are planning estimates, made before the first run. `e2e_execution_plan.py pace` replaces them with measured values.','',
+     '| Layout | One pass | Server alone | Same work one after another |','|---|---|---|---|',
+     f'| One Server | {hours(one["minutes"])} | {hours(one["server_alone_minutes"])} | {hours(one["serial_minutes"])} |',
+     f'| With a recovery Server for the rebuild scenarios | {hours(two["minutes"])} | {hours(two["server_alone_minutes"])} | {hours(two["serial_minutes"])} |','',
+     f'Bottleneck: {one["server_alone_minutes"]*100//one["minutes"]}% of a pass needs the functional Server alone. More Agent hosts do not shorten it. Release needs two passes on one Source HEAD.','',
+     '| Wave | Purpose | Items | Server alone | Load windows |','|---|---|---|---|---|']
+    alone={}
+    for t in one['log']:
+        if t['mode']=='exclusive':alone[t['sid']]=alone.get(t['sid'],0)+t['min']
+    for w,goal in plan.WAVES.items():
+        mine=[s for s in ids if plan.PLAN[s]['wave']==w]
+        out.append(f"| {w} | {goal} | {len(mine)} | {hours(sum(alone.get(s,0) for s in mine))} | {hours(sum(plan.PLAN[s]['cases']*plan.CASE_MIN for s in mine))} |")
+    use={}
+    for t in one['log']:
+        for h in t['hosts']:use[h]=use.get(h,0)+t['min']
+    out+=['','| Host | Platform | Planned use in one pass | Platform cells only this host can prove |','|---|---|---|---|']
+    for h in hosts:
+        alias=h['ssh_alias']
+        only=[c for c in sorted(plan.host_cells(h)) if sum(c in plan.host_cells(o) for o in hosts)==1]
+        out.append(f"| {alias} | {h['profile']} | {hours(use.get(alias,0))} | {', '.join(only) or '—'} |")
+    return out+['']
+def fixture_text(groups):
+    where={}
+    for cid in [c for g in groups.values() for c in g]+[s for s in plan.PLAN if s not in groups]:
+        for n in plan.needs(cid):where.setdefault(n,[]).append(cid)
+    out=['## Fixtures that a host reset cannot create','','| Fixture | Provided by | Needed for |','|---|---|---|']
+    for n,text in plan.FIXTURE.items():
+        out.append(f"| {text} | {'owner' if n in plan.OWNER_FIXTURES else 'test estate'} | {', '.join(where.get(n,[]))} |")
+    return out+['','Without a fixture only the listed criteria wait. Every other criterion runs.','']
 def esc(s):return str(s).replace('|','\\|').replace('\n',' ')
 def render():
     full=(DOC/'FULL_USER_E2E_SCENARIOS.md').read_text()
     ids=re.findall(r'(?m)^## ([UOASCPX]-\d{3}) [—:-] (.+)$',full)
     assert len(ids)==len(set(s for s,_ in ids))==116
-    assert set(ASSIGN)==set(s for s,_ in ids), (set(ASSIGN)^set(s for s,_ in ids))
     criteria=re.findall(r'(?m)^\| ([UOASCP]-\d{3}\.\d{2}) \| (.*?) \|$',(DOC/'CLI_ONLY_E2E_CRITERIA.md').read_text())
-    assert len(criteria)==len(set(x for x,_ in criteria))==354
+    assert len(criteria)==len(set(x for x,_ in criteria))==CRITERIA_TOTAL
     groups={}
     for cid,label in criteria: groups.setdefault(cid.split('.')[0],[]).append(cid)
     assert len(groups)==102
+    plan.validate([s for s,_ in ids],{c for c,_ in criteria})
+    known={c for c,_ in criteria}|set(plan.PLAN)
+    for name,proof in FEATURES:
+        assert set(proof.split())<=known,(name,sorted(set(proof.split())-known))
     rows=json.loads((ROOT/'lib/frp_cli_final_commands.json').read_text())
     pub=[x for x in rows if not x.get('hidden')]
     paths=[' '.join(x['path']) for x in pub]
     assert len(set(paths))==len(paths)
     out=['# CLI Full User E2E — complete execution matrix','',
-    'Generated from canonical scenarios, updated criterion catalog and public CLI metadata. This is the run-controlling assignment index, not PASS evidence. Read the [finish-first runbook](CLI_E2E_FINISH_FIRST_RUNBOOK.md) and original full scenario bodies; the latter are retained without deleting any assertion. Native L/N variants, exact active role, repeats and actual receiver proof apply for every applicable original assertion. Mapping to one owning wave does not remove later verification or dependency cells. An actual external client remains mandatory where applicable. Private host registry stays outside Git.','',
-    '## 116 original scenario assignments','',
-    '| Original ID | Wave | Scenario goal | Required CLI group IDs | Resource / host role |','|---|---|---|---|---|']
-    for sid,title in ids:
-        w=ASSIGN[sid]
-        detail=', '.join(groups.get(sid,[])) or ('external full profile only' if sid.startswith('X-') else 'direct AI companion + actual full client receipt')
-        out.append(f'| {sid} | {w} | {esc(title)} | {detail} | {topology(sid,w)} |')
+    'Generated by `tools/generate_cli_e2e_execution_matrix.py` from the contract, the criterion catalog, the execution plan and the public CLI catalog. It is an assignment index, not PASS evidence. The [runbook](CLI_E2E_FINISH_FIRST_RUNBOOK.md) says how to run it. The [original scenario bodies](FULL_USER_E2E_SCENARIOS.md) stay authoritative.','']
+    out+=schedule_text(groups)+fixture_text(groups)
+    out+=['## Current 2.4 functions and their proof','','| Function | Criteria |','|---|---|']
+    out+=[f"| {name} | {', '.join(proof.split())} |" for name,proof in FEATURES]
+    out+=['','## Preconditions, completion and resumption by scenario class','','| Class | Before the first action | Complete when | After an interruption |','|---|---|---|---|']
+    out+=[f'| {k} | {b1} | {d} | {r} |' for k,(b1,d,r) in plan.CLASS.items()]
+    out+=['','## 116 original scenario assignments','',
+    'Platforms are the minimum that the ledger enforces for each criterion. `W0→W8` starts in the first wave and closes in the last. Minutes are the main lane plus each further platform.','',
+    '| Original ID | Wave | Class | Scenario goal | Criteria | Platforms | Server | After | Fixtures | Minutes |','|---|---|---|---|---|---|---|---|---|---|']
+    for sid,title in ids+[(s,'AI administration, see runbook') for s in plan.PLAN if s.startswith('DA-')]:
+        r=plan.PLAN[sid]; mine=groups.get(sid,[])
+        detail=f"{mine[0]}–{mine[-1].split('.')[1]}" if mine else ('one cell' if sid.startswith('DA-') else 'full profile')
+        fixtures=sorted({n for c in (mine or [sid]) for n in plan.needs(c)})
+        main,cell=plan.minutes(sid)
+        out.append('| '+' | '.join([sid,r['wave']+('→'+r['close'] if r['close']!=r['wave'] else ''),r['class'],esc(title),detail,
+            ', '.join(PLATFORM_TEXT[c] for c in r['cells'].split(',')),LOCK_TEXT[r['lock']],', '.join(r['after']) or '—',
+            ', '.join(fixtures) or '—',f"{main}{'+'+str(cell) if cell else ''}"])+' |')
     out+=['','## Public paths: command, role, confirmation, owning user journey','',
-    'Every path is mandatory for Direct CLI evidence in ALL_CLI_USER_JOURNEYS. For each path freeze valid subcommands, selectors, documented public flags, argument/default/boundary variants and wizard/REPL/direct forms from the runtime; use actual live help/completion before source reconciliation. A path with no effect argument must not be counted by help alone. Capture wrong-role and invalid input, cancellation and actual allowed effect; read-only at idle+load, state mutation 3 times per contract. Public --json/--yes are cross-cutting where supported; explicit exceptions remain TTY. Hidden legacy options are not public requirements. No private fixture values in the source catalog.','',
+    'Every path and form needs its own receipt in the companion ledger (`tools/cli_e2e_companion.py`). A help screen alone is not use of a command. The acting user finds the path in the installed CLI, not here.','',
     '| CLI path | Role | Public flags from catalog | Confirmation | Owning scenario(s) |','|---|---|---|---|---|']
     for x,p in zip(pub,paths):
         flags=', '.join(f['name'] for f in x.get('flags',[]) if not f.get('hidden')) or '—'

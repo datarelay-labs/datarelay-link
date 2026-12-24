@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 
 from e2e_candidate_identity import bound_installed_head
+import e2e_execution_plan as execution
 import e2e_host_inventory as host_registry
 import e2e_scenario_lifecycle as lifecycle
 import re
@@ -105,8 +106,8 @@ def write_json_atomic(path, data):
         tmp = Path(fh.name)
         try:
             os.chmod(tmp, 0o600)
-            json.dump(data, fh, indent=2, ensure_ascii=False)
-            fh.write("\n")
+            # Written after every receipt: the compact form is many times faster.
+            fh.write(json.dumps(data, ensure_ascii=False) + "\n")
             fh.flush()
             os.fsync(fh.fileno())
         except BaseException:
@@ -129,13 +130,61 @@ def read_criteria(root):
     frozen = data["catalog"]
     if set(frozen) != set(data["results"]) or hashlib.sha256(json.dumps(frozen,sort_keys=True).encode()).hexdigest() != meta["criteria_sha256"]:
         raise ValueError("frozen criterion catalog changed")
+    verified = set()  # one receipt often proves many platforms and criteria
     for cid, item in data["results"].items():
-        if item["result"] == "PASS":
-            receipt = item.get("evidence", "")
+        for proof in item.get("cells", {}).values() if item.get("cells") else [item]:
+            receipt = proof.get("evidence", "")
+            if proof["result"] != "PASS" or (receipt, proof.get("receipt_sha256")) in verified:
+                continue
             if (not evidence_file(root, receipt)
-                    or hashlib.sha256((root / receipt).read_bytes()).hexdigest() != item.get("receipt_sha256")):
+                    or hashlib.sha256((root / receipt).read_bytes()).hexdigest() != proof.get("receipt_sha256")):
                 raise ValueError("frozen criterion evidence changed or missing: %s" % cid)
+            verified.add((receipt, proof["receipt_sha256"]))
     return data
+
+# A blocker is an external limit that was met in an attempt. Unfinished work is
+# not a blocker: it stays open and the scenario is suspended or continued.
+BLOCKER_FIELDS = ("cause", "attempted", "error", "alternative")
+UNFINISHED = re.compile(
+    r"\b(?:out of time|no time|time limit|session (?:end|limit|clos)\w*|context limit|"
+    r"token limit|not (?:yet )?(?:run|started|executed|tested|attempted)|remain(?:s|ing)?|later|deferred|busy|"
+    r"in use by (?:another|other)|occupied by (?:another|other))\b|시간\s*부족|미실행|세션\s*종료|사용\s*중", re.IGNORECASE)
+RETEST = "RETEST_AFTER_TEST_ERROR:"
+
+
+def blocker(reason):
+    """Require 'cause=..; attempted=..; error=..; alternative=..' and refuse unfinished work."""
+    fields = dict(part.split("=", 1) for part in re.split(r";\s*", reason) if "=" in part)
+    fields = {k.strip(): v.strip() for k, v in fields.items()}
+    missing = [k for k in BLOCKER_FIELDS if len(fields.get(k, "")) < 4]
+    if missing:
+        raise ValueError("a blocker needs cause=, attempted=, error= and alternative=; missing: " + ", ".join(missing))
+    if UNFINISHED.search(fields["cause"]):
+        raise ValueError("unfinished work or a host in use is not a blocker; suspend the scenario and continue it")
+
+
+def combine(cells):
+    """One result for a criterion from its platform cells; failures first."""
+    states = [c["result"] for c in cells.values()]
+    for state in ("FAIL", "FAIL_PRECONDITION", "NOT_RUN", "MEASURED_NOT_QUALIFIED"):
+        if state in states:
+            return state
+    return next((s for s in states if s in BLOCKED), "PASS")
+
+
+def open_cells(item):
+    return [name for name, cell in item.get("cells", {}).items() if cell["result"] == "NOT_RUN"]
+
+
+def covered_cells(root, item, target):
+    """Cells of this criterion that the named hosts can prove."""
+    hosts = {h["ssh_alias"]: h for h in host_registry.load(safe_root(root) / "ledger/host-inventory.json")["hosts"]}
+    proven = set().union(*[execution.host_cells(hosts[a]) for a in target.split(";") if a in hosts])
+    covered = [name for name in item["cells"] if name in proven]
+    if not covered:
+        raise ValueError("target does not prove a required platform of this criterion: " + ", ".join(item["cells"]))
+    return covered
+
 
 @serialized
 def record_criterion(root, cid, *, result, installed_head, target, command, evidence, reason):
@@ -150,7 +199,10 @@ def record_criterion(root, cid, *, result, installed_head, target, command, evid
             raise ValueError("observation-only lease cannot qualify product criterion")
         if result == "PARTIAL":
             raise ValueError("record concrete blocked criterion, not unfinished PARTIAL")
-    if plan["results"][cid]["result"] == "PASS":
+        if result in BLOCKED:
+            blocker(reason)
+    item = plan["results"][cid]
+    if item["result"] == "PASS":
         raise ValueError("freeze passed criterion evidence; use a new RUN_ID to retest")
     parent = next(r for r in read_ledger(root) if r["SCENARIO_ID"] == cid.split(".")[0])
     if parent["RESULT"] in POSITIVE | {"NOT_APPLICABLE"}:
@@ -163,9 +215,23 @@ def record_criterion(root, cid, *, result, installed_head, target, command, evid
         bound_installed_head(CANONICAL.parents[1], plan["source_head"], installed_head)
     elif not reason:
         raise ValueError("incomplete criterion needs concrete reason")
-    plan["results"][cid] = {"result": result, "installed_head": installed_head,
+    entry = {"result": result, "installed_head": installed_head,
         "target": target, "command": command, "evidence": evidence,
         "reason": reason, "receipt_sha256": hashlib.sha256((root / evidence).read_bytes()).hexdigest(), "recorded_utc": utc_now()}
+    cells = item.get("cells", {})
+    covered = covered_cells(root, item, target) if cells else []
+    earlier = [cells[name] for name in covered] if cells else [item]
+    if result == "PASS" and any(e["result"] in {"FAIL", "FAIL_PRECONDITION"} for e in earlier) and not reason.startswith(RETEST):
+        raise ValueError("a later PASS does not remove an observed failure of the same candidate; "
+                         "use a new RUN_ID with the fix, or state the proven test error as " + RETEST)
+    # Every attempt stays readable, also when a later one decides the cell.
+    attempts = item.get("attempts", []) + [dict(entry, cells=covered)]
+    if cells:
+        for name in covered:
+            if cells[name]["result"] != "PASS":
+                cells[name] = entry
+        entry = dict(entry, cells=cells, result=combine(cells))
+    plan["results"][cid] = dict(entry, attempts=attempts)
     write_json_atomic(criterion_path(root), plan)
 
 def pending_criteria(root, rows):
@@ -254,7 +320,7 @@ def write_atomic(path: Path, rows: list[dict]):
 
 
 @serialized
-def initialize(root: Path, canonical_text: str, source_head: str, *, extended_soak=False, host_inventory=None):
+def initialize(root: Path, canonical_text: str, source_head: str, *, extended_soak=False, host_inventory=None, extra_ids=()):
     if not HEAD_RE.fullmatch(source_head):
         raise ValueError("source_head must be exact 40-hex Git SHA")
     root = safe_root(root)
@@ -303,8 +369,17 @@ def initialize(root: Path, canonical_text: str, source_head: str, *, extended_so
         os.chmod(meta, 0o600)
         json.dump(receipt, fh, indent=2)
         fh.write("\n")
-    write_json_atomic(criterion_path(root), {"source_head": source_head, "canonical_sha256": receipt["canonical_sha256"], "catalog": catalog, "results": {cid: {"result":"NOT_RUN"} for cid in catalog}})
-    lifecycle.initialize(root,[r["SCENARIO_ID"] for r in rows],host_inventory,"cli",catalog)
+    results, unassigned = {}, {}
+    agents = host_registry.assigned(host_inventory, {"agent", "native-agent"})
+    for cid in catalog:
+        wanted, missing = execution.required_cells(cid, agents) if host_inventory else ([], [])
+        results[cid] = {"result": "NOT_RUN"}
+        if wanted:
+            results[cid]["cells"] = {name: {"result": "NOT_RUN"} for name in wanted}
+        for name in missing:
+            unassigned.setdefault(name, []).append(cid)
+    write_json_atomic(criterion_path(root), {"source_head": source_head, "canonical_sha256": receipt["canonical_sha256"], "catalog": catalog, "platforms_not_assigned": unassigned, "results": results})
+    lifecycle.initialize(root,[r["SCENARIO_ID"] for r in rows]+list(extra_ids),host_inventory,"cli",catalog)
     return dst
 
 
@@ -331,10 +406,22 @@ def read_ledger(root: Path):
 
 
 @serialized
+def suspend(root, sid, *, continuation, cleanup, cleanup_evidence, failed_targets=None):
+    """Free the hosts of an unfinished scenario; its row stays IN_PROGRESS."""
+    rows = read_ledger(root)
+    row = next((r for r in rows if r["SCENARIO_ID"] == sid), None)
+    entry = lifecycle.suspend(root, sid, continuation, cleanup, cleanup_evidence, failed_targets)
+    if row is not None:
+        row.update(RESULT="IN_PROGRESS", NOTES=continuation, START_UTC=row["START_UTC"] or entry["started_utc"], END_UTC="")
+        write_atomic(ledger_path(root), rows)
+    return entry
+
+
+@serialized
 def record(
     root: Path, sid: str, *, result: str, target: str,
     installed_head: str, command: str, cleanup: str,
-    evidence: str, skip_reason: str, notes: str, cleanup_evidence: str = "",
+    evidence: str, skip_reason: str, notes: str, cleanup_evidence: str = "", failed_targets=None,
 ):
     if result not in OUTCOMES - {"NOT_RUN", "EXCLUDED_AI_MCP"}:
         raise ValueError("cannot invent or erase a scenario disposition")
@@ -353,6 +440,12 @@ def record(
     current = matching[0]
     if current["SCOPE"] == "EXCLUDED_AI_MCP":
         raise ValueError("excluded AI/MCP scenario cannot be promoted into CLI-only E2E")
+    # The row is written before the lease ends. When the process stopped in
+    # between, the same command finishes the close instead of being refused.
+    lease = lifecycle.active(root, sid) if lifecycle_enabled(root) else None
+    if lease and current["RESULT"] == result and current["END_UTC"] >= lease["started_utc"] and current["EVIDENCE"] == evidence:
+        lifecycle.close(root, sid, result, cleanup, cleanup_evidence or evidence, skip_reason, failed_targets=failed_targets)
+        return current
     if current["RESULT"] in POSITIVE | {"NOT_APPLICABLE"}:
         raise ValueError("freeze passed evidence; use a new RUN_ID to retest")
     plan = read_criteria(root)
@@ -365,11 +458,12 @@ def record(
                 raise ValueError("finish every runnable criterion; record concrete dependency blockers before leaving scenario")
             failures=any(g["result"] in {"FAIL","FAIL_PRECONDITION"} for g in groups)
             blocked=any(g["result"] in BLOCKED for g in groups)
+            passed=any(g["result"]=="PASS" or any(c["result"]=="PASS" for c in g.get("cells",{}).values()) for g in groups)
             if failures and result not in {"FAIL","FAIL_PRECONDITION"}:
                 raise ValueError("observed product failure cannot be hidden by PARTIAL or BLOCKED")
-            if result == "PARTIAL" and not (blocked and any(g["result"]=="PASS" for g in groups) and not failures):
+            if result == "PARTIAL" and not (blocked and passed and not failures):
                 raise ValueError("PARTIAL requires passed criteria and concrete blocked criteria; incomplete work stays IN_PROGRESS")
-            if result in BLOCKED and (not blocked or any(g["result"]=="PASS" for g in groups)):
+            if result in BLOCKED and (not blocked or passed):
                 raise ValueError("mixed PASS/blocked criteria require PARTIAL; pure BLOCKED requires concrete evidence")
             if result in {"FAIL","FAIL_PRECONDITION"} and not failures and cleanup in lifecycle.CLEAN:
                 raise ValueError("failed scenario requires observed failed criterion or cleanup failure")
@@ -391,7 +485,7 @@ def record(
         if plan is not None:
             if not groups or any(item["result"] != "PASS" for item in groups):
                 raise ValueError("all criterion groups need exact-candidate PASS evidence first")
-            for item in groups:
+            for item in [c for g in groups for c in (g.get("cells") or {"": g}).values()]:
                 if not evidence_file(root, item["evidence"]) or hashlib.sha256((root / item["evidence"]).read_bytes()).hexdigest() != item["receipt_sha256"]:
                     raise ValueError("criterion evidence changed or missing")
         elif result != "PASS":
@@ -417,7 +511,7 @@ def record(
         "NOTES": notes,
     })
     if strict and result != "IN_PROGRESS":
-        lifecycle.close(root,sid,result,cleanup,cleanup_evidence,skip_reason,commit_parent=lambda:write_atomic(ledger_path(root), rows))
+        lifecycle.close(root,sid,result,cleanup,cleanup_evidence,skip_reason,commit_parent=lambda:write_atomic(ledger_path(root), rows),failed_targets=failed_targets)
     else:
         write_atomic(ledger_path(root), rows)
     return current
@@ -483,12 +577,14 @@ def summary(rows: list[dict], plan=None):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("action", choices=["init", "record", "summary", "record-criterion", "remaining"])
+    p.add_argument("action", choices=["init", "record", "suspend", "summary", "record-criterion", "remaining"])
     p.add_argument("--run-root", type=Path, required=True)
     p.add_argument("--source-head")
     p.add_argument("--scenario-id")
     p.add_argument("--criterion-id")
     p.add_argument("--extended-soak", action="store_true")
+    p.add_argument("--continuation", default="", help="next user goal of a suspended scenario")
+    p.add_argument("--failed-targets", default="", help="hosts whose cleanup failed; default is the whole lease")
     p.add_argument("--result")
     p.add_argument("--target", default="")
     p.add_argument("--installed-head", default="")
@@ -499,6 +595,7 @@ def main():
     p.add_argument("--skip-reason", default="")
     p.add_argument("--notes", default="")
     args = p.parse_args()
+    failed = [x for x in args.failed_targets.split(";") if x]
     if args.action == "init":
         if not args.source_head:
             p.error("init needs --source-head")
@@ -510,7 +607,12 @@ def main():
                target=args.target, installed_head=args.installed_head,
                command=args.actual_command, evidence=args.evidence,
                cleanup=args.cleanup, skip_reason=args.skip_reason,
-               notes=args.notes, cleanup_evidence=args.cleanup_evidence)
+               notes=args.notes, cleanup_evidence=args.cleanup_evidence, failed_targets=failed)
+    elif args.action == "suspend":
+        if not args.scenario_id:
+            p.error("suspend requires --scenario-id")
+        suspend(args.run_root, args.scenario_id, continuation=args.continuation, cleanup=args.cleanup,
+                cleanup_evidence=args.cleanup_evidence, failed_targets=failed)
     elif args.action == "record-criterion":
         if not args.criterion_id or not args.result:
             p.error("record-criterion requires --criterion-id and --result")
@@ -518,11 +620,19 @@ def main():
                          installed_head=args.installed_head, target=args.target,
                          command=args.actual_command, evidence=args.evidence, reason=args.skip_reason)
     rows = read_ledger(args.run_root)
-    report = summary(rows, read_criteria(args.run_root))
+    plan = read_criteria(args.run_root)
+    report = summary(rows, plan)
+    if plan is not None:
+        report["PLATFORMS_NOT_ASSIGNED"] = {k: len(v) for k, v in plan.get("platforms_not_assigned", {}).items()}
+        report["PASS_AFTER_TEST_ERROR"] = sorted(cid for cid, item in plan["results"].items()
+            if any(a["reason"].startswith(RETEST) for a in item.get("attempts", [])))
+        if report["PLATFORMS_NOT_ASSIGNED"]:
+            report["ALL_APPLICABLE_CLI_E2E_PASS"] = False
     if lifecycle_enabled(args.run_root):
         with lifecycle.transaction(args.run_root,audit=args.action=="summary") as (state,_):
             report["ACTIVE_SCENARIOS"] = sorted(state["sessions"])
             report["QUARANTINED_RESOURCES"] = sorted(state["quarantine"])
+            report["SUSPENDED_SCENARIOS"] = {s: x["continuation"] for s, x in state.get("suspended", {}).items()}
             if state["sessions"] or state["quarantine"]:
                 for key in ("EXECUTABLE_SCOPE_COMPLETE","CLI_FUNCTIONAL_E2E_PASS","ALL_APPLICABLE_CLI_E2E_PASS"):
                     report[key]=False

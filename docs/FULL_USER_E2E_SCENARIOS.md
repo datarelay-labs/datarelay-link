@@ -22,7 +22,7 @@
 
 ## 2026-12-24 — Finish-first execution revision (new runs only)
 
-The [CLI Full User E2E finish-first runbook](CLI_E2E_FINISH_FIRST_RUNBOOK.md) and [complete execution matrix](CLI_E2E_EXECUTION_MATRIX.md) are the scheduling and coverage authority for all new CLI and Full User E2E campaigns. Read these as controller/auditor, not acting persona. The 116 original IDs, all original scenario bodies, required native/real-user acceptance, repetitions, traffic and two same-HEAD release passes remain intact. The CLI-only projection retains 102 IDs and adds 22 mandatory criterion groups (354 total). For a request for **all CLI features**, execute the direct AI administration companion as well; actual client/OAuth and MCP effects still require the Full User E2E lane, not inferred from CLI results. Freeze the new criterion catalog and variant plan, keep durable checkpoints, schedule oldest runnable continuation before new work, serialize shared mutable state and finish owned cleanup. An unfinished time window is IN_PROGRESS, not terminal PARTIAL. No active run is migrated or reclassified. No production, new VM/container, main/release or 3.0 change is authorized.
+The [CLI Full User E2E finish-first runbook](CLI_E2E_FINISH_FIRST_RUNBOOK.md) and [complete execution matrix](CLI_E2E_EXECUTION_MATRIX.md) are the scheduling and coverage authority for all new CLI and Full User E2E campaigns. Read these as controller/auditor, not acting persona. The 116 original IDs, all original scenario bodies, required native/real-user acceptance, repetitions, traffic and two same-HEAD release passes remain intact. The CLI-only projection retains 102 IDs and adds 27 mandatory criterion groups (359 total). For a request for **all CLI features**, execute the companion ledger as well: every public command form and the AI administration cells DA-01..DA-10; actual client/OAuth and MCP effects still require the Full User E2E lane, not inferred from CLI results. Freeze the new criterion catalog and variant plan, keep durable checkpoints, schedule oldest runnable continuation before new work, serialize shared mutable state and finish owned cleanup. An unfinished time window is IN_PROGRESS, not terminal PARTIAL. No active run is migrated or reclassified. No production, new VM/container, main/release or 3.0 change is authorized.
 
 ## NRA qualification scheduling
 
@@ -614,6 +614,8 @@ Serialize only operations that intentionally mutate shared global state: policy 
 Concurrency contamination is not a product result. Record `INVALIDATED_BY_CONCURRENT_STATE`, allocate fresh namespaced state and rerun that scenario.
 
 ### 1.5.1 Complete each started scenario before reusing its resources
+
+**Suspension (2026-12-24):** when a required platform or a later wave is not available, clean the leased hosts and use the ledger action `suspend` with the next user goal. The scenario stays IN_PROGRESS, its hosts are free, and `e2e_execution_plan.py next` offers it again before new scenarios. Suspension is not a result and never replaces a runnable step.
 
 **Owner directive (2026-12-06): finish-first, parallel independent lanes.** The unit of scheduling is an original scenario ID with its complete applicable assertions, required repeats, native variants and (Full User only) separate Direct/AI receipts. Never move to an easier ID merely because one command worked. Intermediate progress is `IN_PROGRESS`; unfinished work is resumed, not closed as PARTIAL. Before beginning, assign actual hosts, a unique namespace, required target/traffic fixtures and resource ownership from the frozen per-run inventory. Do not fabricate future host availability.
 
@@ -2520,6 +2522,7 @@ Prove:
 - uninstall/preserve behavior matches the documented contract;
 - purge/destructive removal, when supported and explicitly selected, removes only product-owned state according to contract;
 - reinstall creates or restores the correct authoritative state;
+- a Server in Enterprise single-443 mode enrolls Agents and carries real SSH and HTTPS traffic, and returns to Direct mode;
 - real User E2E traffic is revalidated after recovery.
 
 ## A-016 — Retained AI/MCP workflow and CLI traceability audit — MANDATORY
@@ -3530,7 +3533,7 @@ Public DNS and hostname behavior must include U-009/A-018. Enterprise single-443
 
 This section mirrors the public v2.4 CLI Reference. It is a coverage checklist, not a second grammar authority.
 
-FULL_USER_E2E requires every applicable entry below to be executed through the public CLI at least once and linked to scenario evidence. Presence in this list alone does not count as coverage.
+FULL_USER_E2E requires every applicable entry below to be executed through the public CLI at least once and linked to scenario evidence. Presence in this list alone does not count as coverage. `tests/test-e2e-execution-plan.py` fails when a public command path is missing here.
 
 ## 14.1 Server show
 
@@ -3538,10 +3541,12 @@ FULL_USER_E2E requires every applicable entry below to be executed through the p
 show status
 
 show managed-hosts
+show managed-services
 show managed-host <HOST>
 show managed-host <HOST> agent
 show managed-host <HOST> addresses
 show managed-host <HOST> remote-services
+show managed-host <HOST> remote-services moves
 
 show managed-host-groups
 show managed-host-group <GROUP>
@@ -3598,6 +3603,8 @@ set enrollment bulk
 
 set server public-hostname <value>
 set server bootstrap-hostname <value>
+set server publication-domain <FQDN>
+set server web-publishing <enabled|disabled> [review]
 set mcp-server hostname <FQDN>
 set mcp-server mode <MODE>
 set mcp-server contact-email <EMAIL>
@@ -3606,6 +3613,10 @@ set mcp-server acme-directory <URL>
 
 set managed-host-group <GROUP>
 set managed-host <HOST> group <GROUP>
+set managed-host <HOST> remote-service <NAME>
+set managed-host <HOST> remote-service <NAME> move start [hostname <NAME|FQDN|auto>]
+set managed-host <HOST> remote-service <NAME> move finish
+set managed-host <HOST> remote-service <NAME> move cancel
 
 set network-object <OBJECT>
 set network-group <GROUP>
@@ -3636,10 +3647,12 @@ set ai-access disabled
 ~~~text
 unset managed-host <HOST>
 unset managed-host <HOST> group <GROUP>
+unset managed-host <HOST> remote-service <NAME>
 unset managed-host-group <GROUP>
 unset enrollment <ENROLLMENT>
 unset server public-hostname
 unset server bootstrap-hostname
+unset server publication-domain
 unset mcp-server
 unset mcp-server purge
 
@@ -3687,8 +3700,10 @@ system diff <REVISION_A> <REVISION_B>
 system rollback <REVISION>
 
 system backup
+system backup [FILE] encrypted
 system backup validate <FILE>
 system restore <FILE>
+system restore <FILE> withdraw-execution
 
 system export configuration <FILE>
 system diff configuration <FILE|->
@@ -3701,10 +3716,26 @@ system certificate preflight
 system certificate issue
 system certificate renew
 system certificate import <CERT> <KEY> [CHAIN]
+system certificate remote-service status
+system certificate remote-service import <CERT> <KEY> [CHAIN]
+system certificate remote-service issue <FQDN> [auto-renew]
+system certificate remote-service renew <FQDN> <REVISION> [auto-renew]
+system certificate remote-service rollback <SCOPE> <REVISION>
+system certificate remote-service revoke <SCOPE> <REVISION>
+system certificate remote-service import-origin-trust <NAME> <CA>
+system certificate remote-service wildcard set cloudflare [staging]
+system certificate remote-service wildcard status
+system certificate remote-service wildcard check
+system certificate remote-service wildcard renew
+system certificate remote-service wildcard remove
+system execution [status|configure|withdraw]
+system execution exception [status|approve <HOST>|withdraw <HOST>]
 
 system update product
 system update engine
 system update check-engine
+system update check-rollback
+system update rollback
 
 set ai-identity <NAME> rotate
 set ai-identity <NAME> revoke
@@ -3730,6 +3761,10 @@ show remote-service <NAME>
 
 set remote-service <NAME>
 unset remote-service <NAME>
+set proxy <URL>
+show proxy
+unset proxy
+system execution [status|configure|withdraw]
 
 system info
 system pause

@@ -164,8 +164,8 @@ class CLIE2EContractTest(unittest.TestCase):
             root = Path(temp)
             m.initialize(root, CANONICAL.read_text(), "a"*40)
             plan = m.read_criteria(root)
-            self.assertEqual(len(plan["catalog"]), 354)
-            self.assertEqual(len(m.pending_criteria(root, m.read_ledger(root))), 351)
+            self.assertEqual(len(plan["catalog"]), 359)
+            self.assertEqual(len(m.pending_criteria(root, m.read_ledger(root))), 356)
             self.assertEqual(len({x.split(".")[0] for x in plan["catalog"]}), 102)
             plan["catalog"]["U-001.01"] = "silently changed"
             m.write_json_atomic(m.criterion_path(root), plan)

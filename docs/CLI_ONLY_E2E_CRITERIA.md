@@ -1,6 +1,6 @@
 # CLI-only E2E criterion groups
 
-These stable tracking groups cover all 102 original IDs. The 2026-12-24 execution revision adds 22 exact-candidate checks (354 total); the [finish-first runbook](CLI_E2E_FINISH_FIRST_RUNBOOK.md) specifies resources, user missions and the mandatory companion Direct AI administration checks for all-CLI campaigns. The complete original scenario bodies, shared repetition counts, native platform requirements, and real public-action evidence remain authoritative. A group PASS means **all** its corresponding original assertions were exercised with exact-candidate receipts, not one representative command. This is a resumable progress index, not a reduced acceptance contract. A newly discovered applicable variant is recorded within its group. Unsupported subcases are documented within the group; missing claimed features are findings, not exclusions. Record subcase receipts before the parent verdict. Do not consult implementation as the acting persona.
+These stable tracking groups cover all 102 original IDs. The 2026-12-24 revision adds 27 checks for current 2.4 functions (359 total); the [finish-first runbook](CLI_E2E_FINISH_FIRST_RUNBOOK.md) specifies resources, user missions and the mandatory companion Direct AI administration checks for all-CLI campaigns. The complete original scenario bodies, shared repetition counts, native platform requirements, and real public-action evidence remain authoritative. A group PASS means **all** its corresponding original assertions were exercised with exact-candidate receipts, not one representative command. This is a resumable progress index, not a reduced acceptance contract. A newly discovered applicable variant is recorded within its group. Unsupported subcases are documented within the group; missing claimed features are findings, not exclusions. Record subcase receipts before the parent verdict. Do not consult implementation as the acting persona.
 
 Use the owner-configured test host inventory and actual product actions; no standalone connection checks. Reuse compatible same-run evidence across groups. Historical evidence can prioritize retests but cannot qualify a changed HEAD. Record every runnable group before closing the parent. In a new registry-bound run, group PARTIAL is not terminal: record actual PASS, FAIL or a demonstrated BLOCKED_* dependency with evidence; retain completed substeps in the receipt. A parent PARTIAL is allowed only for a mixture of passed and demonstrably blocked groups without an observed product failure. Record verified cleanup and release the scenario lease before reusing its resources.
 
@@ -16,6 +16,7 @@ Use the owner-configured test host inventory and actual product actions; no stan
 | U-003.01 | no policy and blacklist |
 | U-003.02 | whitelist and disabled enforcement |
 | U-003.03 | real allowed denied traffic and restoration |
+| U-003.04 | Remote Access Rule expiry: short, permanent, expired, extended, admitted session kept (see finish-first runbook) |
 | U-004.01 | LAN target and source matching |
 | U-004.02 | real relay traffic |
 | U-004.03 | target outage health and recovery |
@@ -54,6 +55,7 @@ Use the owner-configured test host inventory and actual product actions; no stan
 | O-002.01 | fresh enrollment and launcher |
 | O-002.02 | real identity and traffic |
 | O-002.03 | invalid reuse retry variants |
+| O-002.04 | Zero-Touch options: SSH account and port, Windows RDP readiness, customer proxy without and with login (see finish-first runbook) |
 | O-003.01 | manual and bulk enrollment |
 | O-003.02 | capacity and unique material |
 | O-003.03 | revoke expiry and recovery |
@@ -61,6 +63,7 @@ Use the owner-configured test host inventory and actual product actions; no stan
 | O-004.02 | duplicate UDP cross-pool negatives |
 | O-004.03 | target traffic endpoint preservation |
 | O-004.04 | Target listener actually down gives truthful health (see finish-first runbook) |
+| O-004.05 | Remote Service managed from the Server: PENDING, APPLIED, FAILED, conflict and foreign Agent (see finish-first runbook) |
 | O-005.01 | Server outage and local edit |
 | O-005.02 | synchronization and allocation |
 | O-005.03 | recovery traffic |
@@ -118,6 +121,7 @@ Use the owner-configured test host inventory and actual product actions; no stan
 | A-005.02 | NAT source match and mismatch |
 | A-005.03 | no policy disabled blacklist rejection |
 | A-005.04 | traffic failures and recovery |
+| A-005.05 | Internet Access Rule expiry with a real application, expired WHITELIST stays closed (see finish-first runbook) |
 | A-007.01 | Network Object Group references |
 | A-007.02 | Service Object Group references |
 | A-007.03 | Managed Host references |
@@ -152,6 +156,7 @@ Use the owner-configured test host inventory and actual product actions; no stan
 | A-015.01 | fresh Server install |
 | A-015.02 | uninstall and supported purge |
 | A-015.03 | reinstall and authoritative state |
+| A-015.04 | Enterprise single-443 mode: install, enroll, real traffic, return to Direct mode (see finish-first runbook) |
 | A-016.01 | frozen public command variant catalog |
 | A-016.02 | use-case and scenario mapping |
 | A-016.03 | all applicable direct receipts and last-rule semantics |
@@ -363,7 +368,7 @@ Use the owner-configured test host inventory and actual product actions; no stan
 
 ## Execute and resume
 
-Use the existing private RUN_ID. New runs initialize both the original 116-row TSV and the frozen 354-group JSON; old runs remain readable and unchanged.
+Use the existing private RUN_ID. New runs initialize both the original 116-row TSV and the frozen 359-group JSON; old runs remain readable and unchanged.
 
 - Initialize once: `python3 tools/cli_only_e2e_inventory.py init --run-root <RUN_ID> --source-head <SHA>`. Add `--extended-soak` only when requested.
 - After real actions, record each group with `record-criterion --criterion-id U-001.01 --result PASS --target <HOST> --installed-head <SHA> --actual-command <REDACTED_COMMAND> --evidence <RELATIVE_RECEIPT>` and the same run root. Receipt must contain every applicable assertion, actual exit code, observed effect and cleanup as required by the canonical contract.

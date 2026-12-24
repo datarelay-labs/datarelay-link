@@ -41,7 +41,7 @@ class LifecycleTest(unittest.TestCase):
         self.assertEqual(len(groups),len(statuses))
         with patch.object(cli,'bound_installed_head'):
             for cid,status in zip(groups,statuses):
-                cli.record_criterion(self.root,cid,result=status,installed_head='a'*40,target='agent-a',command='fixture action',evidence='action.txt',reason='' if status=='PASS' else 'actual simulated dependency/error')
+                cli.record_criterion(self.root,cid,result=status,installed_head='a'*40,target='agent-a',command='fixture action',evidence='action.txt',reason='' if status=='PASS' else 'cause=fixture dependency; attempted=fixture action; error=simulated refusal; alternative=none in the fixture')
     def record(self,sid,result,cleanup='DONE',**kwargs):
         args=dict(result=result,target='server;agent-a',installed_head='a'*40,command='fixture action',cleanup=cleanup,evidence='action.txt',skip_reason='observed fixture dependency',notes='',cleanup_evidence='cleanup.txt')
         args.update(kwargs)
@@ -116,7 +116,7 @@ class LifecycleTest(unittest.TestCase):
         (root/'action.txt').write_text('synthetic fixture')
         (root/'cleanup.txt').write_text('synthetic cleanup')
         for role,status in [('direct','PASS'),('ai','NOT_RUN')]:
-            (root/(role+'.json')).write_text(json.dumps({'scenario_id':'U-001','role':role,'criteria':[{'id':cid,'result':status,'reason':'fixture','evidence':'action.txt'} for cid in plan['U-001']['criteria']]}))
+            (root/(role+'.json')).write_text(json.dumps({'scenario_id':'U-001','role':role,'criteria':[{'id':cid,'result':status,'reason':'fixture','evidence':'action.txt','targets':['agent-a']} for cid in plan['U-001']['criteria']]}))
         with self.assertRaisesRegex(ValueError,'unfinished'):life.close(root,'U-001','PARTIAL','DONE','cleanup.txt','fixture',{'direct':'direct.json','ai':'ai.json'})
         (root/'ai.json').write_text(json.dumps({'scenario_id':'U-001','role':'ai','criteria':[{'id':plan['U-001']['criteria'][0],'result':'BLOCKED_ENVIRONMENT','reason':'fixture','evidence':'action.txt'}]}))
         with self.assertRaisesRegex(ValueError,'missing or duplicates'):life.close(root,'U-001','PARTIAL','DONE','cleanup.txt','fixture',{'direct':'direct.json','ai':'ai.json'})

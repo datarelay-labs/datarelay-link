@@ -82,7 +82,7 @@ class CLIDerivationContractTest(unittest.TestCase):
     def test_finish_first_execution_matrix_matches_catalog(self):
         subprocess.run([sys.executable, str(ROOT/"tools/generate_cli_e2e_execution_matrix.py"), "--check"], check=True)
         matrix=(ROOT/"docs/CLI_E2E_EXECUTION_MATRIX.md").read_text()
-        self.assertIn("116 original IDs, 102 CLI-only retained IDs, 354 criterion groups", matrix)
+        self.assertIn("116 original IDs, 102 CLI-only retained IDs, 359 criterion groups", matrix)
         self.assertIn("135 public command paths and 240 catalog example entries", matrix)
 
     def test_generated_file_matches_current_full_source_exactly(self):

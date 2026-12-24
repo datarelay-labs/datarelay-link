@@ -18,16 +18,13 @@ import re
 import stat
 import tempfile
 
+import e2e_execution_plan as execution
 import e2e_host_inventory as registry
 
-# Explicit conservative shared-resource classification. A C/P scenario can
-# itself run all its required hosts/actors concurrently; shared Server/global
-# policy, outage, pool and load operations cannot overlap unrelated scenarios.
-ISOLATED = frozenset({
-    'U-001','U-002','U-004','U-005','U-013',
-    'O-001','O-004','O-007','O-008','O-010','O-011','O-012','O-015',
-    'A-002','A-003','S-002','S-006','S-008','S-012','S-014','S-022',
-})
+# Lock modes come from the execution plan, so the document and the lease tool
+# cannot disagree. '<alias>#<plane>' is a part of one Server that a shared lane
+# can own alone (Internet Access policy, enrollment capacity).
+ISOLATED = frozenset(s for s,r in execution.PLAN.items() if r['lock'] in {'S','IA','EN'})
 AI_ONLY = frozenset({'U-007','U-011','O-013','O-014','A-006','C-006','P-011',
                      'X-001','X-002','X-003','X-004','X-005','X-007','X-008','X-009','X-010'})
 MCP_ONLY = AI_ONLY-{'O-013','O-014'}
@@ -47,7 +44,7 @@ def atomic(path, data):
     with tempfile.NamedTemporaryFile(mode='w',encoding='utf-8',dir=path.parent,delete=False) as f:
         tmp=Path(f.name)
         try:
-            os.chmod(tmp,0o600); json.dump(data,f,indent=2); f.write('\n'); f.flush(); os.fsync(f.fileno())
+            os.chmod(tmp,0o600); f.write(json.dumps(data)+'\n'); f.flush(); os.fsync(f.fileno())
         except BaseException:
             tmp.unlink(missing_ok=True); raise
     os.replace(tmp,path)
@@ -71,12 +68,17 @@ def evidence(root, name):
 def path(root):
     return safe_root(root)/'ledger/scenario-lifecycle.json'
 
+def owned_by(resources, alias):
+    """Lease keys of one host: the host itself and its planes."""
+    return {k for k in resources if k==alias or k.startswith(alias+'#')}
+
 def initialize(root, ids, data, mode, criteria=None):
     if data is None: return None
     root=safe_root(root)
     if mode not in ('cli','full'): raise ValueError('unknown mode')
     rows=registry.assigned(data)
-    func=[r['ssh_alias'] for r in rows if r['role']=='server']
+    recovery=[r['ssh_alias'] for r in rows if r['role']=='server' and 'recovery-server' in r.get('test_roles',[])]
+    func=[r['ssh_alias'] for r in rows if r['role']=='server' and r['ssh_alias'] not in recovery]
     agents=[r['ssh_alias'] for r in rows if r['role'] in ('agent','native-agent')]
     mcp=[r['ssh_alias'] for r in data['hosts'] if r['role']=='mcp-server' or 'mcp-server-candidate' in r.get('test_roles',[]) or 'mcp-server' in r.get('test_roles',[])]
     plan={}
@@ -84,7 +86,10 @@ def initialize(root, ids, data, mode, criteria=None):
         if mode=='cli' and sid in MCP_ONLY: continue
         ai=mode=='full' and sid in MCP_ONLY
         mixed=mode=='full' and sid in MIXED
-        candidates=(mcp+agents if ai else func+agents+(mcp if mixed else []))
+        # A scenario that rebuilds a Server may use the recovery Server instead,
+        # so it does not stop every other lane of the functional Server.
+        servers=func+(recovery if execution.rebuilds_server(sid) else [])
+        candidates=(mcp+agents if ai else servers+agents+(mcp if mixed else []))
         # Discover existing fallback fixtures without granting new mutation rights.
         special={'A-019':{'prior-stable-server-candidate','prior-stable-target'},
                  'U-004':{'lan-target'},'S-008':{'lan-target','fault-recovery'},
@@ -101,11 +106,14 @@ def initialize(root, ids, data, mode, criteria=None):
                    'candidate_aliases':sorted(set(candidates)),
                    'role_candidates':role_candidates,
                    'criteria':sorted(k for k in (criteria or {}) if k.startswith(sid+'.')),
-                   'functional_servers':[] if ai else func,
+                   'cells':{k:execution.required_cells(k,[r for r in rows if r['role'] in ('agent','native-agent')])[0]
+                            for k in (criteria or {}) if k.startswith(sid+'.') and not k.endswith('.AI')},
+                   'functional_servers':[] if ai else servers,
+                   'planes':execution.server_resources(sid)[1],
                    'mcp_servers':mcp if ai or mixed else [],
                    'server_access':'shared' if sid in ISOLATED and not mixed else 'exclusive'}
     state={'version':1,'mode':mode,'plan':plan,'plan_sha256':digest(plan),
-           'inventory_sha256':digest(data),'sessions':{},'history':[],'quarantine':{}}
+           'inventory_sha256':digest(data),'sessions':{},'suspended':{},'history':[],'quarantine':{}}
     p=path(root)
     fd=os.open(p,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
     with os.fdopen(fd,'w') as f: json.dump(state,f,indent=2);f.write('\n')
@@ -204,7 +212,7 @@ def begin(root,sid,targets,namespace,observe_only=False):
             entry=data['sessions'][sid]
             if entry['namespace']==namespace and set(entry['targets'])==set(targets) and entry.get('observe_only')==bool(observe_only):return entry
             raise ValueError('scenario already active; resume its existing lease')
-        if any(x['namespace']==namespace for x in data['history']+list(data['sessions'].values())):
+        if any(x['namespace']==namespace and x['scenario_id']!=sid for x in data['history']+list(data['sessions'].values())):
             raise ValueError('namespace already used; resume existing scenario or use fresh state')
         if not targets or len(set(targets))!=len(targets) or not set(targets)<=set(rule['candidate_aliases']):
             raise ValueError('targets must be actual canonical assigned candidates')
@@ -216,6 +224,8 @@ def begin(root,sid,targets,namespace,observe_only=False):
         if rule['server_lane']=='mcp' and not set(targets)&set(rule['mcp_servers']):
             raise ValueError('MCP-only scenario requires its assigned MCP Server')
         resources={a:('shared' if a in rule['functional_servers'] and rule['server_access']=='shared' else 'exclusive') for a in targets}
+        for a in [a for a in targets if a in rule['functional_servers']]:
+            resources.update({a+'#'+plane:mode for plane,mode in rule.get('planes',{}).items()})
         for a in resources:
             if a in data['quarantine']:raise ValueError('resource requires verified cleanup/recovery: '+a)
         for active in data['sessions'].values():
@@ -226,6 +236,8 @@ def begin(root,sid,targets,namespace,observe_only=False):
         if conflicts:
             raise ValueError('RESOURCE_BUSY: '+repr(conflicts))
         entry={'scenario_id':sid,'namespace':namespace,'targets':targets,'resources':resources,'observe_only':bool(observe_only),'started_utc':now()}
+        previous=data.get('suspended',{}).pop(sid,None)
+        if previous:entry['continues']=previous['continuation']
         data['sessions'][sid]=entry
         index[str(root)]={'sessions':data['sessions'],'quarantine':data['quarantine']}
         return entry
@@ -239,10 +251,12 @@ def available(root,sid):
         for alias in rule['candidate_aliases']:
             if alias not in allowed:
                 candidates.append(alias);continue
-            mode='shared' if alias in rule['functional_servers'] and rule['server_access']=='shared' else 'exclusive'
-            conflict=alias in data['quarantine'] or any(alias in x['resources'] and
-                (mode=='exclusive' or x['resources'][alias]=='exclusive') for x in data['sessions'].values())
-            if conflict or list(conflicting_runs(index,root,{alias:mode})):busy.append(alias)
+            server=alias in rule['functional_servers']
+            want={alias:'shared' if server and rule['server_access']=='shared' else 'exclusive'}
+            if server:want.update({alias+'#'+plane:mode for plane,mode in rule.get('planes',{}).items()})
+            conflict=alias in data['quarantine'] or any(key in x['resources'] and
+                'exclusive' in (mode,x['resources'][key]) for x in data['sessions'].values() for key,mode in want.items())
+            if conflict or list(conflicting_runs(index,root,want)):busy.append(alias)
             else:free.append(alias)
         return {'scenario_id':sid,'free':free,'busy_or_cleanup':busy,'mapped_not_assigned':candidates,
                 'disposition':'SELECT_FREE_OR_QUEUE','readiness':'not-probed'}
@@ -255,7 +269,39 @@ def require_active(root,sid,targets=None):
         if targets and not set(targets)<=set(entry['targets']):raise ValueError('action target outside scenario lease')
         return entry.copy()
 
-def close(root,sid,result,cleanup,cleanup_evidence,reason='',role_receipts=None,commit_parent=None):
+def hold(data,entry,sid,receipt,failed_targets):
+    """Quarantine what was not cleaned: the named hosts, or the whole lease."""
+    failed=set(failed_targets or entry['targets'])
+    if not failed<=set(entry['targets']):raise ValueError('failed cleanup target outside scenario lease')
+    for a in sorted(failed):data['quarantine'][a]={'scenario_id':sid,'receipt':receipt}
+
+def suspend(root,sid,continuation,cleanup,cleanup_evidence,failed_targets=None):
+    """Release the hosts of an unfinished scenario and keep it open.
+
+    A scenario that waits for a sleeping host or for a later wave must neither
+    block the lab nor be closed as PARTIAL.
+    """
+    if not continuation or len(continuation.strip())<12:raise ValueError('state the next user goal of the continuation')
+    if cleanup not in CLEAN|{'FAILED','BLOCKED_HOST'}:raise ValueError('explicit cleanup disposition required')
+    receipt=evidence(root,cleanup_evidence)
+    with transaction(root) as (data,_):
+        entry=data['sessions'].get(sid)
+        if not entry:raise ValueError('no active scenario to suspend')
+        entry.update(result='SUSPENDED',cleanup=cleanup,cleanup_receipt=receipt,reason=continuation,ended_utc=now())
+        data['history'].append(entry)
+        if cleanup not in CLEAN:hold(data,entry,sid,receipt,failed_targets)
+        data.setdefault('suspended',{})[sid]={'continuation':continuation,'last_namespace':entry['namespace'],'since_utc':entry['ended_utc']}
+        del data['sessions'][sid]
+        return entry
+
+def active(root,sid):
+    """The open lease of a scenario, or None."""
+    if not path(root).exists():return None
+    with transaction(root) as (data,_):
+        entry=data['sessions'].get(sid)
+        return entry.copy() if entry else None
+
+def close(root,sid,result,cleanup,cleanup_evidence,reason='',role_receipts=None,commit_parent=None,failed_targets=None):
     if result not in TERMINAL:raise ValueError('terminal disposition required')
     if cleanup not in CLEAN|{'FAILED','BLOCKED_HOST'}:raise ValueError('explicit cleanup disposition required')
     receipt=evidence(root,cleanup_evidence)
@@ -265,7 +311,7 @@ def close(root,sid,result,cleanup,cleanup_evidence,reason='',role_receipts=None,
         raise ValueError('failed cleanup requires non-positive disposition')
     if result=='PARTIAL' and not reason:
         raise ValueError('PARTIAL requires demonstrated environment/tool/product dependency')
-    with transaction(root) as (data,_):
+    with transaction(root) as (data,frozen):
         entry=data['sessions'].get(sid)
         if not entry:raise ValueError('no active scenario to close')
         if entry.get('observe_only') and result not in BLOCKED|{'PARTIAL','FAIL','FAIL_PRECONDITION'}:
@@ -294,6 +340,11 @@ def close(root,sid,result,cleanup,cleanup_evidence,reason='',role_receipts=None,
                     if status!='PASS' and not c.get('reason'):
                         raise ValueError('non-PASS criterion requires reason')
                     evidence(root,c.get('evidence'))
+                    if k=='direct' and status=='PASS':
+                        # The direct persona proves the same platforms as the CLI ledger.
+                        proven=set().union(*[execution.host_cells(h) for h in frozen['hosts'] if h['ssh_alias'] in c.get('targets',[])])
+                        missing=[x for x in data['plan'][sid].get('cells',{}).get(c['id'],[]) if x not in proven]
+                        if missing:raise ValueError('direct criterion %s has no target for: %s'%(c['id'],', '.join(missing)))
                     outcomes.append(status)
             if any(x in {'FAIL','FAIL_PRECONDITION'} for x in outcomes) and result not in {'FAIL','FAIL_PRECONDITION'}:
                 raise ValueError('observed persona failure cannot be hidden')
@@ -305,8 +356,7 @@ def close(root,sid,result,cleanup,cleanup_evidence,reason='',role_receipts=None,
                 raise ValueError('PARTIAL requires completed and concretely blocked criteria')
         entry.update(result=result,cleanup=cleanup,cleanup_receipt=receipt,reason=reason,ended_utc=now())
         data['history'].append(entry)
-        if cleanup not in CLEAN:
-            for a in entry['resources']:data['quarantine'][a]={'scenario_id':sid,'receipt':receipt}
+        if cleanup not in CLEAN:hold(data,entry,sid,receipt,failed_targets)
         if commit_parent is not None:commit_parent()
         del data['sessions'][sid]
         return entry
@@ -315,22 +365,33 @@ def recover(root,target,receipt):
     receipt=evidence(root,receipt)
     with transaction(root) as (data,_):
         if target not in data['quarantine']:raise ValueError('resource is not quarantined')
-        if any(target in e['resources'] for e in data['sessions'].values()):raise ValueError('active resource')
+        if any(owned_by(e['resources'],target) for e in data['sessions'].values()):raise ValueError('active resource')
         data['quarantine'].pop(target)
         data.setdefault('recoveries',[]).append({'target':target,'receipt':receipt,'utc':now()})
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('action',choices=['begin','status','finish-full','recover','available','audit'])
+    p.add_argument('action',choices=['begin','suspend','status','finish-full','recover','available','audit','owners'])
     p.add_argument('--run-root',required=True,type=Path)
     p.add_argument('--scenario-id');p.add_argument('--targets',default='');p.add_argument('--namespace');p.add_argument('--observe-only',action='store_true')
     p.add_argument('--result');p.add_argument('--cleanup');p.add_argument('--cleanup-evidence')
     p.add_argument('--reason',default='');p.add_argument('--direct-receipt');p.add_argument('--ai-receipt');p.add_argument('--target')
+    p.add_argument('--continuation',default='');p.add_argument('--failed-targets',default='')
     a=p.parse_args()
     try:
         if a.action=='begin': out=begin(a.run_root,a.scenario_id,a.targets.split(';') if a.targets else [],a.namespace,a.observe_only)
         elif a.action=='available':out=available(a.run_root,a.scenario_id)
         elif a.action=='recover':out=recover(a.run_root,a.target,a.cleanup_evidence)
+        elif a.action=='suspend':
+            with transaction(a.run_root) as (data,_):
+                if data['mode']!='full':raise ValueError('use CLI inventory suspend, which also marks the scenario row')
+            out=suspend(a.run_root,a.scenario_id,a.continuation,a.cleanup,a.cleanup_evidence,
+                        [x for x in a.failed_targets.split(';') if x])
+        elif a.action=='owners':
+            with controller_index() as index:
+                out={run:{'sessions':{s:sorted(e['resources']) for s,e in state.get('sessions',{}).items()},
+                          'quarantine':sorted(state.get('quarantine',{}))}
+                     for run,state in ((r,_live_ownership(r,s)) for r,s in index.items())}
         elif a.action=='finish-full':
             # CLI verdicts must close through the criterion-aware CLI ledger.
             with transaction(a.run_root) as (data,_):

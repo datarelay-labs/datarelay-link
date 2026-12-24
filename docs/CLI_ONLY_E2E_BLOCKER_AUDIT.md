@@ -1,6 +1,6 @@
 # Data Relay Link v2.4.0 — CLI-only E2E executable-blocker audit
 
-**2026-12-24 reconciliation:** New-run execution is in the [finish-first runbook](CLI_E2E_FINISH_FIRST_RUNBOOK.md). Audit of the c00ff504 catalog found the CLI scenario lifecycle initializer excluded O-013/O-014 via obsolete AI_ONLY membership despite their retained direct-only IDs. The test-tool fix uses MCP_ONLY and a regression verifies both can begin, record all criteria and close; no installed product behavior is changed. The 22 additional groups (354 total) are prospective, not historical PASS. G remains reserved for its explicit dedicated scope; neither unique SSH alias nor historical host inventory alone authorizes mutation.
+**2026-12-24 reconciliation:** New-run execution is in the [finish-first runbook](CLI_E2E_FINISH_FIRST_RUNBOOK.md). Audit of the c00ff504 catalog found the CLI scenario lifecycle initializer excluded O-013/O-014 via obsolete AI_ONLY membership despite their retained direct-only IDs. The test-tool fix uses MCP_ONLY and a regression verifies both can begin, record all criteria and close; no installed product behavior is changed. The additional groups are prospective, not historical PASS. The second review of the same day is at the end of this page. G remains reserved for its explicit dedicated scope; neither unique SSH alias nor historical host inventory alone authorizes mutation.
 
 **Audit date:** 2026-11-25 (historical October findings retained)
 **Source contract:** `docs/FULL_USER_E2E_SCENARIOS.md` (116 original IDs)
@@ -119,3 +119,38 @@ Every new registry-bound RUN_ID has a scenario lifecycle ledger and unique names
 **Owner follow-up (2026-12-06):** Existing configured native hosts are the complete test estate. No substitute test environment other than the configured native hosts, no new host, sandbox fixture, preparation backup/snapshot/old-state restore or repetitive authorization gate. Finish, clean, reset/reinstall and reuse disposable hosts; busy/dirty test fixtures are scheduling/cleanup work, not a missing-host blocker. Retain product backup/restore and security assertions and actual current external enforcement.
 
 **Flow re-audit (2026-12-06):** distinguish actual operation dependencies from aggregate qualification. Resolve omitted functional Server and MCP endpoints from the existing private role inventory; no A-019/ChatGPT evidence or fleet-wide connection precheck can halt independent functional tests. Missing required evidence remains non-PASS at final qualification. The Linux supporting profile runner uses phase-scoped failure boundaries, native listener cleanup, and parallel fleet traffic checks. Full profiles that change shared Server state remain queued. Cooperating RUN_IDs coordinate resource ownership on the controller; existing external actors still require actual ownership awareness. No new test-start approval or substitute infrastructure. A 3600s Soak is retained for qualification; shorter exploratory measurements cannot PASS it.
+
+## 8. December 24 second review: why no run finished
+
+Source: 55 ledgers in `drlink-validation` and `.drlink-e2e-runs` from 10 October to 13 December. 41 use the scenario result format and were counted, 14 use the older Full User format, and two more could not be read by the test account. No run has a result for every scenario. The best runs reached 66 and 61 PASS of 100. In the counted runs 13 mandatory CLI scenarios never passed: O-002, A-016, A-019, A-020, S-021, S-024, U-013, P-012, P-016, P-017, P-021, P-023 and P-024. The counts describe history, not the current candidate.
+
+1,001 rows give a reason. One row can name several causes.
+
+| Cause | Rows | What made it repeat | Correction in the tools |
+|---|---|---|---|
+| Other variants of the scenario were not executed | 677 | One result for a scenario, with nothing that showed which platform was missing | Each criterion lists its platforms. A PASS from one Linux host leaves Windows and macOS open |
+| Load windows, soak or missing numeric limit | 183 | Work that passed was filed as not qualified. Load ran beside other lanes | `FUNCTIONAL_PASS_NUMERIC_UNQUALIFIED` ends a completed case without an approved limit. Load needs the Server alone |
+| Product defect | 183 | A later retry replaced the first result | Every attempt is kept. A failure stays for this Source HEAD |
+| Public name, DNS or certificate missing | 149 | Found in the middle of a run | Fixtures are listed with the criteria that need them. All others run |
+| Windows or macOS missing | 143 | A lease could only be closed with a final result. A sleeping host therefore forced PARTIAL | `suspend` frees the hosts and keeps the scenario open |
+| Earlier package for the update test missing | 104 | An older release was expected | The baseline is the 2.4 package named in VERSION_POLICY.md |
+| Session, tool or time limit | 101 | The reason was accepted as a blocker | Refused as a cause. `next` starts with open work |
+| Server in use by another lane | 81 | All scenarios outside a list of 21 took the Server alone | The lock comes from the plan. 37 of 102 scenarios can share the Server |
+
+Defects found in the tools and corrected with a regression test:
+
+1. A criterion passed without Windows or macOS, although the scenario requires them.
+2. An unfinished scenario could not release its hosts without a final result.
+3. A stop between the scenario row and the end of the lease left the lease open for ever: the repeated command was refused because the row had already passed.
+4. A later PASS replaced an observed failure without a trace.
+5. A blocker accepted any text, also "no time".
+6. Failed cleanup of one Agent held back the shared Server and stopped every lane.
+7. DA-01..DA-10 and the command forms had no ledger and could not reserve the Server, so `ALL_CLI_USER_JOURNEYS` could not be decided.
+8. A-016 was assigned to the first wave although it can only close after the last one.
+
+Defects found in the documents and corrected:
+
+1. The "complete" command list in section 14 of the full contract missed 19 of 135 public command paths: hostname certificates, wildcard certificate, software rollback, `system execution`, the Agent proxy and `show managed-services`.
+2. Rule expiry, Remote Services managed from the Server, Zero-Touch options and Enterprise single-443 mode had no criterion.
+3. The planned time was two windows of 8 to 12 hours. The plan now adds up to about 81 hours for one pass with one Server.
+4. The execution procedure called the AWS and Windows Agents protected, while the inventory assigns them as test hosts.

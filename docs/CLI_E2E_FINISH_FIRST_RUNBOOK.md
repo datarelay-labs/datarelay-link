@@ -1,79 +1,145 @@
-# DataRelay Link 2.4 — CLI Full User E2E: finish-first execution plan
-Revision 2026-12-24 • Scope: currently registered test estate; product candidate reference c00ff504 (generated artifacts, source 1f3bd536; verify full provenance at execution). This is a forward-only execution update, not historical test evidence or release approval. Use a new RUN_ID after integration. 3.0/Web Console is out of scope.
+# DataRelay Link 2.4 — CLI Full User E2E: finish-first runbook
 
-## 1. What must finish
-This is the auditor/controller runbook, mandatory for new User E2E runs in addition to the exact original scenario assertions. Start with [FULL_USER_E2E_SCENARIOS.md](FULL_USER_E2E_SCENARIOS.md), [CLI_ONLY_E2E_SCENARIOS.md](CLI_ONLY_E2E_SCENARIOS.md), [CLI_ONLY_E2E_CRITERIA.md](CLI_ONLY_E2E_CRITERIA.md), [CLI_REFERENCE.md](CLI_REFERENCE.md), product/CLI Masters and the installed CLI discovery. The original 116 scenario IDs are preserved, not reduced. The generated 102-ID non-AI/MCP profile remains separate for compatible historical tools; its current criterion catalog adds new exact-candidate checks. The companion DIRECT-AI-ADMIN cells below test every AI Identity, Permission, AI Access, local execution and MCP setup *CLI command*, including direct `test ai-access` results; they are mandatory when Rick requests **all CLI**. Actual native execution/OAuth/remote MCP client effects still require the separate Full User E2E AI/MCP lane; they may not be asserted from CLI test predictions. Nine external X IDs remain conditional per original contract, not waived. A normal operational journey needs no external AI adviser. Use Direct CLI for administration/setup, independent application clients for actual traffic and actual AI clients only where product behavior requires them. No browser console dependency for Link setup. A login/consent interaction required by an external client is not a product CLI command.
+Revision 2026-12-24, second edition. For new runs only. A run that already started keeps its own frozen contract. 3.0 and the Web Console are out of scope.
 
-Three gates, report separately:
-- **CLI_ONLY_E2E** original 102 IDs plus revised groups via canonical inventory.
-- **ALL_CLI_USER_JOURNEYS** above + every DIRECT-AI-ADMIN cell and every installed public command/variant and applicable platform observed; all must pass or retain precise failure/blocker. No MCP capability or release qualification inferred. Do not wait for external AI client login to perform independent CLI-only checks.
-- **FULL_USER_E2E** 116 IDs, separate actual Direct and applicable AI/MCP receipts, required performance, native matrix, and two complete passes at identical product Source HEAD as required for release. A docs-only commit is a contract SHA, never a replacement for product/artifact Source HEAD.
+This page is for the person or agent who controls the run. The acting user never reads it: that user starts from the installed `drlink` and its own help.
 
-Historical audit: Nov 25 CLI ledger (5 PASS, 24 PARTIAL, 3 FAIL, 1 BLOCKED, 67 NOT_RUN, older 100-ID scope); Nov 28 Full User ledger (68 PARTIAL, 35 NOT_RUN). See blocker audit. Actual causes were unfinished variants, fixture ownership/setup, shared Server conflicts, lost measurement time, and missing client evidence; not proof that the current candidate fails those tests. The old draft application matrix has REVIEW_REQUIRED rows, not an executable allocation. The current catalog contains 135 public command paths, not 135 interchangeable user journeys. Some paths have multiple subcommands, selectors, flags, confirmations and platform-specific semantics. Execute the variant matrix, not just each bare command.
+| Question | Where the answer is |
+|---|---|
+| What must be true for each scenario | [Full contract](FULL_USER_E2E_SCENARIOS.md) and [criterion catalog](CLI_ONLY_E2E_CRITERIA.md) |
+| Which wave, hosts, lock, predecessors, fixtures and minutes | [Execution matrix](CLI_E2E_EXECUTION_MATRIX.md), generated from `tools/e2e_execution_plan.py` |
+| How to run, stop and continue | This page |
+| Why earlier runs did not finish | [Blocker audit](CLI_ONLY_E2E_BLOCKER_AUDIT.md) |
 
-## 2. Existing estate and assignment — no extra hosts required for runnable work
-Read the owner-private inventory and SSH alias mapping **locally**, freeze the aliases/roles at initialization, never print addresses, credentials or token material in Git. No blanket connectivity preflight. First real public action on each assigned host records actual OS, identity, artifact hash, role and response; historical reachability is not current proof. Schedule only canonical alias, not duplicate aliases. Do not create/start new VMs, containers, cloud hosts or alternate lab. Existing registered OS test guests are used as installed native OS targets only when currently owner-authorized; no provisioning or hypervisor mutation. Reconcile actual availability without bypassing restrictions.
+## 1. Three results
 
-| Allocation | Existing inventory role / aliases (controller-only; verify ownership) | Assignment and reuse |
+| Result | Contains | Tool that decides |
 |---|---|---|
-| F functional | frp-e2e-server (functional-performance) | sole shared test Server; all global changes serialized; normal SSH admin is independent of product port |
-| L1 | frp-e2e-ubuntu22, frp-e2e-ubuntu24 | general enrollment, SSH/SCP, web, lifecycle, LAN target; separate source/target where needed |
-| L2 | frp-e2e-debian12, frp-e2e-debian13 | Bundle, backup compatibility, Debian apt, negative/recovery; reuse independently |
-| L3 | frp-e2e-rocky8, frp-e2e-rocky9, frp-e2e-al2023 | clean/native dnf/yum, relay, certificate/origin tests, mixed-version and platform coverage |
-| L4 | frp-e2e-ubuntu26 | compatibility and a spare independent assigned Linux lane; not automatic release support |
-| N1/N2 | frp-e2e-windows, frp-e2e-macos | native Windows PowerShell/Schannel/RDP, Windows service/reboot; macOS arm64/launchd/sleep-wake where supported. Explicit current-run availability; no workstation reset without assigned scope. |
-| E | frp-e2e-aws | independent external source for public DNS, TLS/SNI, WAN and deny source validation; require allocation before mutation; never treat local NAT guests as separate external networks |
-| G egress | dev-drproxy (alias frp-e2e-proxy) + assigned Linux guests | dedicated customer CONNECT/Egress lane only; a reserved host, not a general destructive fixture; existing admin/management permission required; use functional F for other Egress scenarios when supported |
-| R | frp-e2e-linux114, frp-e2e-client, drl-a019-target / candidate fixture | reserved; do not count as allocated until confirmed. Prefer reuse of F and an already allocated disposable Agent for legacy upgrade and recovery rather than assuming R available. |
-| M | mcp-link | marked MCP-only in inventory; verify separately assigned purpose and absence of production workloads before any product mutation. Never assume host is disposable solely from stale inventory. Direct AI admin CLI may be performed on F with isolated identities; real OAuth/MCP endpoint requires a genuinely assigned test endpoint. |
-| protected | frp-e2e-kvm/at-secu-kvm, frp-e2e-proxmox, frp-e2e-proxmox-lan and aliases | management only or compatibility-readonly; no reboot, load, reset or uninstall; Proxmox read-only native observation only |
+| `CLI_ONLY_E2E` | 102 scenarios, 359 criteria, every registered platform a criterion names | `cli_only_e2e_inventory.py summary` |
+| `ALL_CLI_USER_JOURNEYS` | The above, every form of the 135 public commands, and DA-01..DA-10 | `cli_e2e_companion.py summary` |
+| `FULL_USER_E2E` | All 116 scenarios with separate direct and AI evidence, twice on one Source HEAD | Full User ledger |
 
-Eight local Linux guest profiles + external Amazon Linux + Windows + macOS = 11 candidate Agent assignments from the frozen map, not 11 live or simultaneously available hosts. Actual platform/OS support and ownership determine applicability. Physical/VM topology and external source count separately. If macOS/Windows are occupied, queue their native cells, run other lanes, revisit when available; do not substitute Linux. Approved test hostname/domain and wildcard DNS zone, Cloudflare scoped credential, test public TLS and prior-stable artifacts are dependent scenario resources, not assumed available. Use existing configured zone and test certificate material; if unavailable, execute local/direct and unaffected hostname behavior, mark only real DNS-01/external trust cells blocked with receipts; no fabricated external PASS. Do not change unrelated DNS records. Separate existing prod/ISOC/Reach services entirely.
+One result never stands for another. `test ai-access` says what a rule would decide; it does not prove an AI call.
 
-## 3. Time-safe execution controller
-One persistent controller RUN_ID for a frozen product Source/artifact and contract; separate append-only private per-actor evidence. On controller start, initialize inventory once, create plan before mutation, register every criterion×platform×variant×repeat×persona cell and dependency. Read existing leases/other workers once; no edits to another run. Controller is not actor: actor receives **goal, authorized host, initial visible state, and safety boundary**, discovers commands via menu/help/?/Tab/REPL/wizard, no manuals/source. Auditor maps visible evidence to criteria, and supplies missing goal rather than secret implementation. User-facing syntax/error usability is tested, not bypassed by an internal helper, direct DB edit, fake service state, or hidden option. Helper scripts may orchestrate actual commands/traffic/measurements and persist receipts, not impersonate interactive actors. Use public CLI one-shot where valid, PTY only when necessary. Deliberate failure injection only in the assigned fixture and only authorized mechanisms; if behavior cannot be reached by public CLI or actual network/OS fixture, record finding or supporting test separate.
+## 2. Hosts
 
-**Work in bounded missions, not dozens of open scenario IDs.** Each mission below contains complete setup → normal workflow → negative/recovery → repeated variant → independent actual effect → owned cleanup/readback for mapped criteria. A scenario with multiple missions stays open/pending until ALL its cells finish; reuse exactly-compatible evidence. Avoid overlapping parent leases on the same host: begin the currently executable original ID, record its criteria, close only with all dispositions. For reusable earlier receipt under later ID, acquire that ID's lease, independently confirm compatible state and link receipt; no repeat just for another label. If a multi-wave ID needs later state, maintain its unclosed plan/checkpoint; do not hold a stale physical lease across unrelated destructive windows. Where current tooling cannot represent deferred multi-wave cells without releasing an active lease, schedule that entire parent within its own wave and link other compatible evidence; do not force-close PARTIAL. Record cross-ID references; preserve actual per-ID closure.
-- Max independent host lanes by confirmed availability; initial cap 3 active mutating functional lanes plus read-only/traffic lane, with G and M independent only if genuinely separate endpoints and hosts. Increase only when controller/host resource measurements show no contention. Never launch unrelated load against a shared Server while another owner runs regression.
-- Host/target/listener/port/DNS-name/credential/approval and namespace locks, not just names. Shared F can overlap only on independent resources with no policy/global/allocator/restart effect. F exclusive for global policy mode/reset, provisioning last-slot/pool tests, CA/DNS/cert promotion affecting other services, global configuration, backup/restore, outage/update/reboot/uninstall, aggregate load and deliberate races. Intentional stress actor stays inside its mission lock. Reserve Agent + target + load source; use separate management path. If tool lock is stricter, serialize instead of bypass. External actors are not automatically observed by the local coordinator.
-- The next eligible cell is **oldest runnable continuation**, then dependency-unblocking cell, then new scenario. Never optimize by choosing only easy reads. Every actor returns remaining cell IDs, exact last completed command/effect, next public goal, active job IDs/owned resources and continuation point. Queue BUSY (not blocker). One controller owns projection writes; atomic checkpoint after each action/criterion, no worker overwrites another parent ledger.
-- **Timebox individual attempts, never the suite.** Functional command initial expected 60s, enrollment/install/update up to 10–25m depending on artifact/OS, recovery up to observed configured deadline; these are scheduler observation/heartbeat budgets, not relaxed product SLOs. Long work persists in an approved native job/session and is polled, not restarted when the chat/tool returns. Store start timestamp/command/cursors/job ID before waiting; verify no duplicate mutation after timeout. If no progress for two observation intervals: inspect actual job/status; classify completed/failed/unknown, reconcile via CLI readback before retry. For movement of an active mutation, obtain terminal receipt first. Do not rerun an unknown committed action. For a genuine lab failure, attempt permitted repair within scope, then queue one verified alternative or reuse cleaned fixture; never route around explicit refusal.
-- Every 10 min record terminal cells/remaining active IDs/remaining foreground minutes, actual locks and background elapsed. At context/time limit persist checkpoint and continue on next authorized wake/session from same RUN_ID; no demand for new instructions, no partial result for time. A run stops only after each runnable cell terminal, actual blockers evidenced, or user explicitly stops. At least one owner/controller continues until exhausted. Critical product defect: record FAIL, complete independent checks; do not burn hours repeating dependent load. Freeze pass before changing product; fixes create new Source HEAD and new final qualifying run.
-- A lane closes only after all its applicable subcases and original repetition quota have receipts, cleanup readback and next-fixture readiness where relevant. No blanket backup/snapshot for preparation; product backup/restore/rollback remain tests. Do not destroy an unrelated or handoff-owned object. Preserve evidence and management.
+Use only the hosts of the owner-private inventory. Do not create a virtual machine, container or cloud host. Do not check reachability first: the first real action on a host shows whether it answers.
 
-## 4. Wave order and dependency closure
-Scheduling budget is an estimate, not a pass duration or a stopping point. Reserve two 8–12 hour contiguous windows per candidate as a starting plan; expand by measured remaining critical-path work. With single F exclusive court, total duration may be longer. Calculate lower bound as sum of mutually exclusive 60+300 second windows, mandatory repeats, installs/reboots/cert issuance, and 3,600s soak; do not promise all tests in a short chat. Start durable work immediately when dependencies allow. Parallel G/N lanes only while not consuming F exclusive resources. No 8/24h unless selected; separately planned 24h qualification if required by roadmap/release remains separate.
+`python3 tools/e2e_execution_plan.py estate` compares the documented estate, the private inventory and the SSH aliases without contacting a host.
 
-| Wave | Complete user mission / independent oracle | Locks and order | Planning window |
-|---|---|---|---|
-| W0 | first use role/menu/help/Tab, installed candidate/discovery, actual syntax + command catalog reconciliation; new & experienced admin, cancel, wrong context, pipeline and JSON errors | F read and distinct Agents; capture idle; repeat on loaded W7 | 30–60m |
-| W1 | new customer enrolls (public URL/IP, manual, bulk, secure Zero-Touch, Windows/macOS); real SSH/SFTP, identity; create pool/services, assigned group, offline catalog; complete Linux+A/B native onboarding | F for enrollment capacity/race; independent per-agent installation after tickets; G only for restricted proxy variant | 2–4h |
-| W2 | everyday service admin: create/edit/disable/enable/delete SSH, HTTP/HTTPS, RDP where supported, TCP, fixed TCP, LAN relay, selectors; direct wizard and Bundle parity; real application checksum, deny and restore | F shared only where isolated; F exclusive policy mode, pool exhaustion or global publication changes | 2–3h |
-| W3 | security admin: Remote/Internet ACL, objects/group references, expiry, wrong inputs, distinct source allow/deny; AI-admin CLI extension and local approval (separate actual client receipt) | F exclusive for each policy plane/global setting; G protected source uses independent assigned guest; isolate credentials | 2–4h |
-| W4 | web operator: publication domain, auto→manual→auto names, port/FQDN dual move, real DNS/TLS, certificates, origin Host/SNI/trust, wildcard renewal and rollback; cross-Agent continuity | F exclusive when global/cert; E only external actual probe; certificate and DNS resource lease | 1–3h + ACME/DNS wait |
-| W5 | incident responder: stop target/Agent/Server, interrupted network, stale catalog, allocation/activation failures, deliberate mistake and recovery, preserve unrelated paths; all-host concurrent real paths and 3 race rounds | F exclusive for outages/all host; native lanes for isolated lifecycle only; never overlap measurement windows | 2–4h |
-| W6 | maintainer: nonempty previous stable → update → readback → rollback; failure recovery, backup validate/restore including encrypted and execution floor, install/uninstall/reinstall/reboot each native variant, server update/engine separation; transactional concurrency | F exclusive; release Agent after each complete native sequence; use same F sequentially for server lifecycle, create next candidate baseline | 3–6h |
-| W7 | performance: comparable direct baseline then actual application upload/download/duplex, CPS, connection tiers, latency, throughput, egress, fairness, all-host mixed load, collisions, saturation and exact one-hour soak; no conflicting fault by outside lane | F exclusive campaign; reuse continuous measured windows only when workload identical; intentional collisions inside. G can run no-overlap independent Egress. If disruption invalidates sample restart that affected window only | >= 3–5h, compute real windows |
-| W8 | reconcile every source scenario, criterion, discovered variant, platform, repeat, historical major; deferred busy hosts and non-AI direct cells first; exact-candidate actual AI/MCP integration results where required, cleanup and complete ledger | coordinator only; use relevant exclusive resource for unfinished cell; no new feature scope | 30–90m + actual remaining tests |
+| Lane | Hosts | Use |
+|---|---|---|
+| Functional Server | frp-e2e-server | One Server for all CLI scenarios and all load windows |
+| Linux Agents | ubuntu22, ubuntu24, ubuntu26, debian12, debian13, rocky8, rocky9, al2023 | Agents, LAN targets, protected sources, load sources. They share one site network with each other |
+| Windows, macOS | frp-e2e-windows, frp-e2e-macos | The only proof for their platform. Real workstations: no reset beyond the product |
+| Proxy lane | dev-drproxy | Customer proxy and Egress checks. Policy changes there need the existing administrator sign-in |
+| Off-site client | frp-e2e-aws | The only registered Agent host in another network. See section 7 |
+| MCP lane | mcp-link | Full profile only |
+| Recovery Server | none assigned | frp-e2e-linux114 is the candidate. The private inventory still lists it as reserved. See section 7 |
+| Never a target | frp-e2e-kvm, frp-e2e-proxmox and its aliases, frp-e2e-rocky9-rescue, frp-e2e-client, drl-a019-* | Management, or reserved for another purpose |
 
-The companion [CLI_E2E_EXECUTION_MATRIX.md](CLI_E2E_EXECUTION_MATRIX.md) assigns each original ID one owning wave and retains all criterion IDs and full scenario heading. It is a scheduling index, not permission to skip a scenario's other assertions. Predecessors are concrete baseline receipts, not global gates: F installed+visible, authenticated target, real traffic, relevant fixture data, ownership. Begin W0/W1/G and native lanes independently; do not require PASS of entire earlier wave. C and S combined deliberate outages only after actual applicable baseline. P-013 load requires measured working real paths; preserve each P case's 60s warmup + 300s steady and 3 samples. P-024 collision rows explicitly overlap representative load and action with timestamps; no synthetic-only. For 30/100-Agent capacity, current 11 candidate hosts constrain physical fleet; actual max-host simultaneous test mandatory. Distinguish real logical connections/approved isolated component scale from real distinct Agents; do not invent 100 physical hosts, do not claim missing required scale proved. The 500ms preferred/550ms ceiling applies to prescribed MCP mixed-load only (see roadmap; 600ms conditional not adopted), not generic CLI latency. Preserve approved Egress CPU/other thresholds; unknown thresholds do not prevent measurement or functional conclusion.
+The functional Server, the Linux guests' hypervisor and the controller are in one public network. A Linux guest is a real client for traffic, but it does not prove access from another network.
 
-## 5. New exact-candidate acceptance checks (non-AI CLI)
-Each row is an actual journey extension, added to canonical criterion catalog. Setup goal and readback for auditor; actor discovers valid commands. Use current reference and installed help to confirm syntax before effects. Every extension must run on all relevant platform-specific variants already mapped; reuse receipts only for identical assertions and valid comparable state. Do not execute negative cases by deliberately violating real third-party systems.
+## 3. Run
 
-| Criterion | User goal, sequence, real oracle, recovery |
+```sh
+umask 077; mkdir -p "$RUN"            # private directory outside /tmp
+export DRLINK_E2E_HOST_INVENTORY=~/.config/drlink/e2e-hosts.json
+python3 tools/cli_e2e_companion.py init --run-root "$RUN" --source-head "$HEAD"
+```
+
+`init` freezes the hosts, 359 criteria with their platforms, the command forms and DA-01..DA-10. Use `cli_only_e2e_inventory.py init` when only `CLI_ONLY_E2E` is wanted.
+
+Then repeat until `next` is empty:
+
+```sh
+# 1. What can run now. Active and suspended scenarios come first.
+python3 tools/e2e_execution_plan.py next --run-root "$RUN"
+
+# 2. Reserve the hosts. The Server lock comes from the plan.
+python3 tools/e2e_scenario_lifecycle.py begin --run-root "$RUN" --scenario-id U-001 \
+  --targets 'frp-e2e-server;frp-e2e-ubuntu22' --namespace "$NS"
+
+# 3. Act as the user. Save each receipt, then record it at once.
+python3 tools/cli_only_e2e_inventory.py record-criterion --run-root "$RUN" --criterion-id U-001.01 \
+  --result PASS --target frp-e2e-ubuntu22 --installed-head "$HEAD" \
+  --actual-command "$TYPED" --evidence receipts/U-001.01-ubuntu22.txt
+python3 tools/cli_e2e_companion.py record --run-root "$RUN" --id 'show.remote-services#*' \
+  --scenario-id U-001 --result PASS --target frp-e2e-ubuntu22 --installed-head "$HEAD" \
+  --actual-command "$TYPED" --evidence receipts/U-001.01-ubuntu22.txt
+
+# 4a. All criteria and platforms have a result: clean up, then close.
+python3 tools/cli_only_e2e_inventory.py record --run-root "$RUN" --scenario-id U-001 --result PASS \
+  --target 'frp-e2e-server;frp-e2e-ubuntu22' --installed-head "$HEAD" --actual-command "$TYPED" \
+  --evidence receipts/U-001.txt --cleanup DONE --cleanup-evidence receipts/U-001-cleanup.txt
+
+# 4b. A platform is not free, or the session ends: free the hosts, keep the scenario open.
+python3 tools/cli_only_e2e_inventory.py suspend --run-root "$RUN" --scenario-id U-001 \
+  --continuation 'Publish SSH on Windows and log in from a second host' \
+  --cleanup DONE --cleanup-evidence receipts/U-001-cleanup.txt
+```
+
+A DA cell uses `begin`, `cli_e2e_companion.py record --id DA-04 --scenario-id DA-04`, and `cli_e2e_companion.py close --id DA-04`.
+
+Rules that the tools enforce:
+
+- A criterion passes only when each of its platforms has a PASS receipt. The target host decides which platform a receipt proves.
+- A failure stays a failure for this Source HEAD. A later PASS needs `RETEST_AFTER_TEST_ERROR:` and the proof that the test was wrong. A product fix needs a new HEAD and a new run.
+- A blocker needs `cause=…; attempted=…; error=…; alternative=…`. Missing time, a closed session, a host in use or an action not yet run is refused as a cause.
+- `PARTIAL` needs passed work and a proven blocker. Unfinished work stays `IN_PROGRESS` and is suspended.
+- Failed cleanup holds back only the hosts named in `--failed-targets`. `recover` frees them after proof.
+- When the process stops between the result and the end of the lease, the same `record` command finishes the close.
+
+## 4. Lanes, locks and time
+
+| Lock | Meaning |
+|---|---|
+| shared | Up to four lanes at once, each with its own name prefix |
+| shared, alone on Internet Access or enrollment | As shared, but one lane at a time for that policy or for the ten unused tickets |
+| Server alone | Global policy, names and certificates, port exhaustion, outages, fleet and load |
+| Server alone, may use the recovery Server | Restore, reinstall, update and injected failures |
+
+- Start shared lanes first. They need no order between platforms. Then run the scenarios that need the Server alone.
+- When a Windows or macOS host sleeps, suspend that platform and continue with the next scenario.
+- A load window measures only its own load. Planned disturbances belong to the same scenario. Repeat a window that an outside lane disturbed.
+- One load case is 60 s of warm-up and three windows of 300 s. The soak is 3,600 s without a break. A cut soak starts again from zero.
+- One receipt can prove several scenarios when HEAD, state and assertion are the same. Name the same file in each record.
+- Only P-011 has an approved numeric limit (p95 of 550 ms or less). The [last measurement](performance/CONCURRENT_AI_CALLS_20261224.md) missed it, so expect a FAIL there until the product changes. Other completed load cases without an approved limit end as `FUNCTIONAL_PASS_NUMERIC_UNQUALIFIED`: correct work under load is still PASS or FAIL, only the number is not judged.
+- The matrix gives the planned hours. After the first ten scenarios use `e2e_execution_plan.py pace`: it compares measured and planned time and projects the rest.
+
+## 5. Stop and continue
+
+1. Record each criterion right after its receipt. Then a stop loses at most one action.
+2. Start long work as a job on the host that runs it, and save job id, command, start time and log path in the receipt directory before waiting.
+3. After a stop, run `next`, then `e2e_scenario_lifecycle.py status`. Do not repeat a change with an unknown result: read the state with `drlink` first.
+4. The class of the scenario in the matrix says what to restore before the next action.
+5. `e2e_scenario_lifecycle.py owners` lists which run holds which host.
+6. Do not ask the owner again to continue. Stop only when `next` is empty, or when every open row waits for the same proven blocker.
+
+A product defect is recorded as FAIL. Finish the other criteria, do not change the product during the run, and hand over the findings afterwards. A scenario whose predecessor failed is still tried; use `FAIL_PRECONDITION` only when that failure makes its result impossible.
+
+## 6. Checks added for current 2.4 functions
+
+These 27 criteria extend the original scenarios. Each covers the platforms of its row in the ledger.
+
+| Criterion | User goal, real proof, recovery |
 |---|---|
 | U-002.04 | New HTTP/HTTPS Service Object with application explicit: choose default hostname, explicit port, explicit hostname and public scheme; omitted fields preserve; same target works, truly different requests reach correct receiver. Unknown/generic TCP or old numeric port does not imply application. HTTP/HTTPS/RDP if supported/copy endpoint. Linux, Windows, macOS. |
+| U-003.04 | Create one Rule that expires in a few minutes and one permanent Rule for another destination. The list shows absolute and remaining time. After expiry a new connection through the first is refused, the second still works, the Rule shows `expired` and not `disabled`. Extend it: access returns. A session opened before expiry is not claimed as ended. A BLACKLIST Rule refuses an expiry. |
 | U-006.05 | Restricted native install/package/update workflow through permitted DRLink Server with direct upstream blocked on assigned host, no global OS proxy/repo mutation; apt/dnf/yum actual permitted downloads, hash and negative target deny; normal app restored. Use dedicated G where assigned; if provider unavailable classify only that case. |
 | U-009.05 | Zero-touch single-line from actual Server, trusted first fetch and script integrity; wrong cert/server, tampered/truncated artifact, expiration/reuse deny before installation, fresh valid command enrolls once. No insecure fallback; observe unchanged identity/target state. Linux/Windows/macOS per actual support. |
 | U-012.05 | Customer CONNECT proxy no proxy/plain/basic-auth supported variants, Direct and single443 where claimed. Missing dependency via Egress, allowed/denied destination, revoked/expired/closed grant, same-NAT unrelated host denied, no direct external attempt or token in logs. Use owned test proxy; configure/unset with CLI, verify traffic and restore. |
+| O-002.04 | Zero-Touch with another SSH account and port on Linux, with RDP on Windows where the report says truthfully whether RDP is ready, and through the customer proxy without and with login. The login is never in the command, output or log. |
 | O-004.04 | Target listener actually down gives truthful health; turn target back on and confirm payload, no spurious HEALTHY from Agent presence; central and local CLI views match, endpoint unchanged. Windows and Linux; macOS if supported. |
+| O-004.05 | From the Server create, disable, enable, edit and delete a Remote Service of a connected Agent. PENDING is not shown as working. Real HTTPS traffic after APPLIED. A local change at the same time is not overwritten and ends in FAILED with a reason. A disconnected Agent leaves the request pending. Another Agent never receives it. |
 | O-013.06 | One-shot commands vs wizard/REPL, partial edits vs complete creation; `--json` read success and errors (schema, rc, no traceback), `--yes` valid explicit changes vs default No, no silent confirmation by inherited env; invalid options/missing arg rc2, role/refusal rc1. Restore/software rollback/uninstall remain real TTY and default cancel. |
 | O-015.04 | Invalid nested choices, cancel/back/EOF/interruption; verify unchanged revision/no claimed allocation. Complete wizard fresh; actual effect matches equivalent direct command. Test wrong case duplicate vs intentional same-name update, not accidental replacement. |
 | A-001.04 | Group A/B current membership add/remove/rename; group list/current counts, IDs stable; no endpoint/host retirement, same-name recreated group new identity, overlap explicitly displayed; independent users validate actual AI claims in companion/full lane. |
+| A-005.05 | The same with a real application through Internet Access. When the last Rule of the WHITELIST expires, access is denied and never opened. |
 | A-009.05 | Encrypted backup, valid validation and TTY restore to disposable test Server; wrong/missing passphrase or corrupt file refuses before mutation; no secret in command/logs; readback config/runtime and actual traffic. Keep prior archive separate. |
 | A-009.06 | Restore with execution authority history: plain restore rejected if withdrawal required; reviewed `system restore ... withdraw-execution` and explicit TTY; local approval and restored AI rules disabled, old credentials not revived; reapprove intentional test identity only. Actual AI job checks companion lane. |
 | A-011.04 | `system execution status/configure/withdraw` in actual local administrator PTY on supported Server/Agent; choose existing nonadmin default, alternative if approved, reject invalid/nonexistent account/workdir, cancel unchanged, withdraw status; Windows native CLI same contract where supported; separate live execution receipts. |
+| A-015.04 | Install a Server in Enterprise single-443 mode as documented. Enroll Linux and Windows, use SSH and HTTPS, confirm that Agents need only TCP 443 for control, then return to Direct mode. Use the recovery Server when assigned. |
 | A-018.04 | `set/unset server publication-domain`, `set server web-publishing enabled/disabled` and review; exact/wildcard DNS observed independently, wrong IP/NXDOMAIN no ready claim, occupied TCP80 truthful, 443 existing other endpoint unaffected. No automatic A/AAAA edits. Revert only owned publication settings. |
 | A-018.05 | Auto naming host-service sanitized lower-case, collision numeric suffix, label length, manual short/full FQDN, reserved/ambiguous name denial; rename retains old mapping until verified, stale name never silently assigned to another host. Inspect stable ID/ACL/Agent and actual separate receiver. |
 | A-019.04 | Prior installed nonempty Server/Agent, compare actual identities, public ports/DNS, ACLs, approval and traffic before update. Local unapproved execution is not implicitly elevated; explicit per-host 1–14 day exception only approved reviewed account/permissions/expiry; withdraw and verify. Approved state not silently inherited. |
@@ -86,10 +152,11 @@ Each row is an actual journey extension, added to canonical criterion catalog. S
 | P-021.04 | Bounded test-only high rate on one approved test port/source (not public attack); compare unrelated port traffic during queue fullness, fairness, auth/deny, queue/drop reason summaries and recovery; no external targets. Preserve product limits, exact steady windows, measure CPU/p95 errors and no unauthorized connection. |
 | P-024.09 | Real continuing independent HTTPS/WSS/download and port traffic during route/cert/Agent changes, own object mutation and controlled update window; observe legitimate configured interruption target vs unrelated stream, new admissions and final state. Separate policy-denied traffic. No blanket uninterruptible promise where contract permits interruption. |
 
-## 6. DIRECT-AI-ADMIN companion — CLI portion of full AI product acceptance
-Record separate cells DA-01..DA-10 under A-006/U-007/U-011/C-006/P-011 and relevant mixed IDs. Do **not** change the 14 exclusions in old CLI-only projection or claim that actual remote clients/jobs were tested by local evaluation. Need actual public CLI receipts, exact candidate and clean isolated test identities. Use F under exclusive AI policy lock for direct admin/configuration; no live production external network setting change. A fixture OAuth request must come from genuine approved test client, not inserted DB row; if unavailable, do all independent static-bearer test identity settings supported by current contract plus direct policy checks, keep OAuth-dependent cell blocked. Credentials not shared in output; use secret input channel. Full AI product acceptance is separate, explicitly required for release.
+### AI administration by CLI (DA-01..DA-10)
 
-| Cell | CLI user sequence | Required direct oracle and separate real effect |
+Real public commands on isolated test identities. A real AI call, OAuth sign-in and job effect belong to the Full User lane and are not claimed here. DA-02 needs a real client for the OAuth request; its other steps run without one.
+
+| Cell | CLI user sequence | Required direct proof |
 |---|---|---|
 | DA-01 | `set mcp-server`, endpoint/hostname/mode/cert/ACME config, status/help, first-use guided and cancel; reuse existing valid TLS | visible settings/actual TLS check, failed apply unchanged; no external production service; real client discovery separately |
 | DA-02 | `set ai-identity`, listed identity, OAuth selected, approve/deny pending, retry expired/not found; rotate/revoke/remove; static bearer if supported | CLI reflects verified/pending/error and credential lifecycle; actual OAuth callback/token invalidation separately |
@@ -102,24 +169,16 @@ Record separate cells DA-01..DA-10 under A-006/U-007/U-011/C-006/P-011 and relev
 | DA-09 | export/test/diff/apply backup/restore of AI/admin settings with real secret protection; withdrawal history and rollback rejection | direct CLI no secrets, state safety and explicit reauthorization; actual old credential/job refused |
 | DA-10 | `unset mcp-server` vs purge, `unset ai-access policy`, unapproved identity, reference-safe deletion, CLI invalid/malformed/wrong role, exact log filters | review and actual removal only test instance/owned records; state and real TLS/client denial independent; restore next baseline. |
 
-## 7. Exact execution and resumption
-Auditor CLI tooling (not the acting persona's product interface):
-~~~sh
-umask 077
-# choose a unique existing private RUN_ID root outside /tmp
-python3 tools/cli_only_e2e_inventory.py init --run-root "$RUN" --source-head "$PRODUCT_SOURCE_HEAD"
-# freeze installed runtime command variants, original all-116 and actual host plan
-python3 tools/cli_only_e2e_inventory.py remaining --run-root "$RUN"
-python3 tools/e2e_scenario_lifecycle.py available --run-root "$RUN" --scenario-id U-001
-python3 tools/e2e_scenario_lifecycle.py begin --run-root "$RUN" --scenario-id U-001 --targets 'frp-e2e-server;frp-e2e-ubuntu22' --namespace "$NS"
-# actual persona work on owned host, independent traffic, record redacted relative receipt; repeat for all group IDs.
-python3 tools/cli_only_e2e_inventory.py record-criterion --run-root "$RUN" --criterion-id U-001.01 --result PASS --target "$ACTUAL_TARGETS" --installed-head "$PRODUCT_SOURCE_HEAD" --actual-command "$REDACTED_COMMAND" --evidence "$RECEIPT"
-# after all criteria and verified cleanup only:
-python3 tools/cli_only_e2e_inventory.py record --run-root "$RUN" --scenario-id U-001 --result PASS --target "$ACTUAL_TARGETS" --installed-head "$PRODUCT_SOURCE_HEAD" --actual-command "$REDACTED_COMMAND" --evidence "$SCENARIO_RECEIPT" --cleanup DONE --cleanup-evidence "$CLEANUP_RECEIPT"
-python3 tools/e2e_scenario_lifecycle.py status --run-root "$RUN"
-python3 tools/cli_only_e2e_inventory.py remaining --run-root "$RUN"
-python3 tools/cli_only_e2e_inventory.py summary --run-root "$RUN"
-~~~
-The variables/receipt paths above must be populated by observed test actions; never run placeholder PASS commands. Read tool --help and current schema. Preserve actual host alias, artifact identity, stdout/stderr redacted, actual exit status, both-layer oracle, timestamp, repeat/context, original criterion links, cleanup receipt. Do not paste credentials, private keys, enrollment URLs with secrets or production details. Use frozen scoped private inventory and existing coordinator; if helper cannot reserve a mapped reserved G resource, keep explicit separately authorized allocation and reconciled inventory, or use permitted F scope. Do not alter authorization to make tooling green. For older run roots, resume old frozen contract unchanged; no retrofit.
-Controller-side additional ledgers (new run only): `ledger/execution-cells.tsv`, `ledger/command-variants.tsv`, `ledger/direct-ai-admin.tsv`, `ledger/run-checkpoint.json`. Each required row includes original ID/group, platform/alias/role, variant/repeat, expected oracle, dependencies, lease, status, UTC start/end, evidence SHA256, failure or blocker cause, next action. Append attempts without destroying originals. One reducer per RUN_ID compares counts with frozen originals and revised groups; manual companion ledger must be reviewed before combined gate. Companion ledger does not falsely modify generated non-AI exclusions. Every command path in the companion matrix must have current direct evidence; expand installed command arguments/tails using actual help/grammar, not just one command. Hidden/retired aliases should be negative checks, not supported public paths. Distinct Linux/Windows/macOS where implementation differs, all claimed platform variants retained. If runtime has a command missing from source catalog, record mismatch and test actual command; source-only undiscoverable is finding.
-Final check: no unfinished active leases, no quarantined resource, no missing applicable required criteria/command variants, no lost process/owned resources. IN_PROGRESS until every runnable cell terminal. PARTIAL only true mixed PASS+unresolvable BLOCKED, not lost time. Actual required FAIL dominates. Explicit BLOCKED for pure unavailable; unexpected rc0, false HEALTHY, silent policy bypass, data loss, race, documentation/UX gap are findings; not waived by later retry. Keep optional P-019 and conditional external X separate. Report per wave, host and cause, original 116 projection, CLI-only counts, added criteria and direct AI companion, real native AI/full counts, functional vs numeric qualification, unresolved blockers and precise owner actions. Never declare complete just because all root scenario IDs have a row. No production application, main merge, release or 3.0 change in this campaign.
+## 7. Open points of the estate
+
+| Point | Effect | Who |
+|---|---|---|
+| No recovery Server is assigned. frp-e2e-linux114 needs `role: server`, `disposable: true` and the test role `recovery-server` in the private inventory | Rebuild scenarios use the functional Server and stop all other lanes. The matrix shows both times | Owner, one inventory row |
+| No test zone and Cloudflare token are recorded | Only the criteria listed under fixtures in the matrix wait | Owner |
+| frp-e2e-aws did not take part in the last recorded fleet runs of 13, 14 and 20 December | A-018.04 and S-017.07 need a client in another network. mcp-link is in another network, but its role is MCP only | Test estate, then owner |
+| frp-e2e-al2023-ext has an SSH alias and no inventory row | Not used. It is in the same site network and proves no additional platform | None |
+| drl-a019-vm has an inventory row and no SSH alias | Not used. The A-019 baseline is installed on an assigned Server instead | None |
+
+## 8. Final check
+
+Before a result is reported: `next` is empty, no lease or suspended scenario is open, no host is held back, every command form has a receipt, and `summary` of both ledgers was read from the frozen run. A documentation commit is never the product Source HEAD. No merge, deployment, release or 3.0 change follows from this run.
