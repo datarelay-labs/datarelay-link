@@ -127,15 +127,16 @@ power_loss() {
 if [[ "${FRP_E2E_SKIP_POWER_LOSS:-}" == YES ]]; then pq_gate R-05 NOT_RUN; else gate R-05 power_loss; fi
 
 # --- Removal --------------------------------------------------------------------
-agent_survives() {
-  v30_enroll_agent "$HOST" "$HOST" qual-same-host "$OUT/agent-enroll.log" &&
-    v30_run_script "$HOST" "$V30_ROOT/dist/uninstall-server.sh" "$OUT/uninstall-server-1.log" "" --yes &&
-    v30_check "$HOST" "$OUT/removed-agent-stays.json" removed --agent-stays &&
-    pq_ssh "$HOST" 'sudo drlink system version' >"$OUT/agent-after-removal.txt" 2>&1
+# One installation has one role: a Server refuses to become an Agent as well.
+agent_refused() {
+  ! v30_enroll_agent "$HOST" "$HOST" qual-same-host "$OUT/agent-enroll.log" &&
+    grep -q "this host is a Data Relay Link Server" "$OUT/agent-enroll.log" &&
+    pq_ssh "$HOST" 'for f in /etc/frp/client-id /etc/frp/frpc.toml /etc/frp/client-state.json /usr/local/bin/frpc /etc/systemd/system/drlink-client.service; do ! sudo test -e "$f" || { echo "$f"; exit 1; }; done' >"$OUT/agent-refused.txt" 2>&1 &&
+    core_healthy after-agent-refused
 }
-gate I-08 agent_survives
+gate I-08 agent_refused
 removed_and_clean() {
-  v30_run_script "$HOST" "$V30_ROOT/dist/uninstall-client.sh" "$OUT/uninstall-client.log" "" --yes &&
+  v30_run_script "$HOST" "$V30_ROOT/dist/uninstall-server.sh" "$OUT/uninstall-server-1.log" "" --yes &&
     v30_check "$HOST" "$OUT/removed-all.json" removed &&
     install_core "$OUT/reinstall.log" && core_healthy reinstall &&
     [[ "$(pq_ssh "$HOST" "sudo python3 - database /var/lib/drlink/drlink.db" <"$V30_ROOT/tests/lib/v30_host_check.py" | python3 -c 'import json,sys; print(json.load(sys.stdin)["saved"])')" == 0 ]] &&

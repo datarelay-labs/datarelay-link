@@ -108,6 +108,31 @@ grep -q 'RECOVERY_REQUIRED' "$WORKDIR/state-only.out" "$WORKDIR/state-only.err" 
   || fail "state-only recovery class"
 pass "STATE_ONLY_PARTIAL_FAIL_CLOSED"
 
+# --- A Server is not a broken Agent -----------------------------------------
+SERVER_HOST="$WORKDIR/server-host"
+mkdir -p "$SERVER_HOST/etc/drlink" "$SERVER_HOST/etc/frp" "$SERVER_HOST/usr/local/bin"
+echo '{"public_host":"203.0.113.10"}' >"$SERVER_HOST/etc/drlink/config.json"
+echo 'bindPort = 443' >"$SERVER_HOST/etc/frp/frps.toml"
+printf '#!/bin/sh\necho drlink server\n' >"$SERVER_HOST/usr/local/bin/drlink"
+chmod 0755 "$SERVER_HOST/usr/local/bin/drlink"
+export FRP_CLIENT_TEST_ROOT="$SERVER_HOST"
+server_files_before="$(cd "$SERVER_HOST" && find . -type f -exec sha256sum {} + | sort)"
+if frp_client_main >"$WORKDIR/server-host.out" 2>"$WORKDIR/server-host.err"; then
+  fail "an Agent was installed on a Server"
+fi
+grep -q 'this host is a Data Relay Link Server' "$WORKDIR/server-host.err" || fail "server host reason"
+if grep -qiE 'partial or broken|system update product' "$WORKDIR/server-host.err"; then
+  fail "a Server was called a broken Agent"
+fi
+grep -q 'FAILURE_CLASS=INSTALL_PRECHECK_FAILED' "$WORKDIR/server-host.out" || fail "server host class"
+[[ "$(cd "$SERVER_HOST" && find . -type f -exec sha256sum {} + | sort)" == "$server_files_before" ]] \
+  || fail "the refusal changed the Server"
+# Real remains of an Agent on that host still need their recovery.
+write_state "$SERVER_HOST"
+frp_client_main >"$WORKDIR/server-remains.out" 2>"$WORKDIR/server-remains.err" && fail "remains should fail closed"
+grep -qi 'partial or broken' "$WORKDIR/server-remains.err" || fail "remains recovery wording"
+pass "SERVER_HOST_REFUSES_AGENT"
+
 # --- Config + identity, missing CLI/service --------------------------------
 CFG_ID="$WORKDIR/cfg-id"
 write_state "$CFG_ID"

@@ -51,7 +51,10 @@ if "install-web.sh" in command:
 if "uninstall-server.sh" in command: open(os.path.join(state, "purged"), "w").close()
 if "--one-line" in command:
     print("sudo bash -c 'set -e; curl -fsSL https://x/a | bash -s -- zt1.SECRETVALUE'"); sys.exit(0)
-if command == "bash -s": print(data.decode()); sys.exit(1 if wrong == "agent" else 0)
+if command == "bash -s":
+    print(data.decode())
+    if wrong != "agent-reason": print("ERROR: this host is a Data Relay Link Server. An Agent cannot be installed on it.")
+    sys.exit(0 if wrong == "agent" else 1)
 if "remote-services" in command: print("qual-ssh"); sys.exit(0)
 if "%{http_code}" in command: print("200", end=""); sys.exit(0)
 sys.exit(0)
@@ -134,7 +137,7 @@ class InstallScriptTests(unittest.TestCase):
 
     def test_each_wrong_answer_fails_its_item(self):
         cases = (("units", "I-03_CORE"), ("files", "I-04_CORE"), ("web-absent", "I-01"),
-                 ("core-restarted", "I-02"), ("web-removal", "I-07"), ("agent", "I-08"),
+                 ("core-restarted", "I-02"), ("web-removal", "I-07"), ("agent", "I-08"), ("agent-reason", "I-08"),
                  ("removed", "I-09"), ("database", "R-05"))
         with ThreadPoolExecutor(4) as pool:
             results = list(pool.map(lambda case: self.run_script(case[0]), cases))

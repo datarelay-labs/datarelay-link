@@ -564,6 +564,24 @@ frp_client_partial_recovery_guidance() {
   echo "Do not invent a new Enrollment Code for a reserved partial client." >&2
 }
 
+# One installation has one role. A Server shares the `drlink` command with an
+# Agent, so without this a Server looks like an Agent with missing parts.
+frp_client_host_is_server_only() {
+  local file
+  frp_client_has_enrolled_local_state && return 1
+  frp_client_has_service_definition && return 1
+  for file in "$(frp_client_toml_path)" "$(frp_client_identity_key_path)"; do
+    frp_client_file_nonempty "$file" && return 1
+  done
+  [[ -f "$(frp_client_path /etc/drlink/config.json)" && -f "$(frp_client_path /etc/frp/frps.toml)" ]]
+}
+
+frp_client_server_host_message() {
+  echo "ERROR: this host is a Data Relay Link Server. An Agent cannot be installed on it." >&2
+  echo "Run the install command on the host that you want to manage." >&2
+  echo "Nothing was changed, and the Bootstrap Ticket was not used." >&2
+}
+
 frp_client_existing_install_message() {
   if frp_zero_touch_active; then
     echo "This client is already installed." >&2
@@ -650,6 +668,11 @@ frp_client_main() {
 
   if frp_client_has_existing_install; then
     frp_client_existing_install_message
+    return 1
+  fi
+  if [[ "$FRP_RESUME_PENDING" != "1" ]] && frp_client_host_is_server_only; then
+    frp_client_server_host_message
+    frp_emit_failure_class INSTALL_PRECHECK_FAILED
     return 1
   fi
   if frp_client_has_partial_install \

@@ -54,7 +54,7 @@ disposable Server host. I-06 is `tests/test-web-host-lifecycle.sh`.
 | I-05 | Kill the Web network frontend, then the Web core service | access, CLI and MCP keep working; both restart |
 | I-06 | Stop the installer at each step (`tests/test-web-host-lifecycle.sh` lists them) | earlier files, units and accounts are back |
 | I-07 | Remove the Web package | only Web files, units and accounts go; Core data stays |
-| I-08 | Remove Core on a host that also has an Agent | the Agent keeps working |
+| I-08 | Run an Agent install command on the Server host | refused with the reason; no Agent file; Core keeps working (one installation has one role) |
 | I-09 | Remove everything, install again | no leftovers; clean first start |
 
 ### Stage 2: upgrade and recovery

@@ -195,16 +195,12 @@ def check_running():
     return {"pids": pids}, problems
 
 
-def check_removed(agent_stays):
-    paths = SERVER_PATHS if agent_stays else ALL_PATHS
-    problems = ["%s exists" % path for path in paths + WEB_PATHS if os.path.lexists(path)]
+def check_removed():
+    problems = ["%s exists" % path for path in ALL_PATHS + WEB_PATHS if os.path.lexists(path)]
     for account in ("drlink-egress", "drlink-console"):
         if account_exists(account):
             problems.append("the account %s exists" % account)
-    if not agent_stays:
-        problems += ["%s exists" % path for path in sorted(glob.glob("/etc/systemd/system/drlink-*"))]
-    elif run("systemctl", "is-active", "drlink-client.service").stdout.strip() != "active":
-        problems.append("the Agent is not running")
+    problems += ["%s exists" % path for path in sorted(glob.glob("/etc/systemd/system/drlink-*"))]
     return {}, sorted(set(problems))
 
 
@@ -239,7 +235,7 @@ def main(argv):
         "files": check_files,
         "web-absent": check_web_absent,
         "running": check_running,
-        "removed": lambda: check_removed("--agent-stays" in rest),
+        "removed": check_removed,
         "database": lambda: check_database(*rest),
     }
     if command not in checks:
