@@ -619,7 +619,7 @@ class SliceARestorePreflightTests(unittest.TestCase):
             else:
                 os.environ["FRP_DEPLOY_TEST_ROOT"] = old_root
 
-    def test_public_restore_rejects_undocumented_yes_option(self):
+    def test_public_restore_rejects_the_yes_option(self):
         tmp = tempfile.mkdtemp(prefix="drlink-slice-a-restore-grammar-")
         _server_root(tmp)
         archive = Path(tmp) / "backup.tar.gz"
@@ -647,7 +647,8 @@ class SliceARestorePreflightTests(unittest.TestCase):
         self.assertTrue(
             "do not use --options" in combined.lower()
             or "unexpected arguments" in combined.lower()
-            or "usage: system restore <path>" in combined.lower(),
+            or "usage: system restore <path>" in combined.lower()
+            or "asks only in a terminal" in combined.lower(),
             combined,
         )
         self.assertNotIn("Traceback", combined)

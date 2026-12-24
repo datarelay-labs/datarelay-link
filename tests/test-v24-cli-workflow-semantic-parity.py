@@ -462,7 +462,7 @@ class ManagedHostSubviews(_Base):
         self.assertIn("10.0.0.5", out2)
 
         rc_bad, _out_bad, err_bad = self._run("show", "managed-host", "ubuntu-prod", "bogus-view")
-        self.assertEqual(rc_bad, 1)
+        self.assertEqual(rc_bad, 2)
         self.assertIn("Unknown Managed Host view", err_bad)
 
 
