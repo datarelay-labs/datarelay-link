@@ -1364,7 +1364,8 @@ def _append_conn_log(events: list, path: Path) -> None:
     _rotate_conn_log(path)
     lines = "".join(
         json.dumps(dict({field: event.get(field) for field in CONN_LOG_FIELDS},
-                        timestamp=event.get("timestamp") or utc_now_iso()),
+                        timestamp=event.get("timestamp") or utc_now_iso(),
+                        **{field: event[field] for field in ("count", "first_seen") if field in event}),
                    sort_keys=True, separators=(",", ":")) + "\n"
         for event in events)
     fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)

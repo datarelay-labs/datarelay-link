@@ -535,7 +535,7 @@ def _decide_together(cache, asked):
     if load_error is not None or plane is None:
         unavailable = {"decision": RP.DECISION_DENY, "reason": RP.REASON_DB_UNAVAILABLE, "unavailable": True}
         return {key: dict(unavailable, proxy_name=key[0], source_ip=addr,
-                          timestamp=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())) for key, addr in asked}, cfg
+                          timestamp=_utc_now()) for key, addr in asked}, cfg
     verdicts = {}
     try:
         validated = getattr(plane, "_access_validated_revision", None)
@@ -570,12 +570,13 @@ class AccessCallbacks:
 
     def __init__(self, cache, plugin_path):
         self._cache, self._plugin_path = cache, plugin_path.rstrip("/")
-        self._server = self._queue = None
+        self._server = self._queue = self._undecided = None
         self._health_slots = threading.BoundedSemaphore(self.HEALTH_CHECKS)
         self._refused, self._report_at = Counter(), 0.0
 
     def attach(self, server):
         self._server = server
+        self._undecided = UndecidedLog(lambda: getattr(self._cache, "cfg", None))
         self._queue = DecisionQueue(lambda asked: _decide_together(self._cache, asked), self._answer,
                                     deciders=ACCESS_DB_MAX_CONCURRENT, limit=server.max_waiting,
                                     deadline=ACCESS_DECISION_DEADLINE_SECONDS)
@@ -583,11 +584,13 @@ class AccessCallbacks:
     def close(self):
         if self._queue is not None:
             self._queue.close()
+        if self._undecided is not None:
+            self._undecided.close()
 
     def tick(self, now):
         overdue, next_deadline = self._queue.expire(now)
         for req in overdue:
-            self._refuse_undecided(req)
+            self._refuse_undecided(req, RP.REASON_DECISION_TIMEOUT)
         if self._refused and now >= self._report_at:
             self._report_at = now + self.REPORT_SECONDS
             _LOG.warning("access overload: %d connections refused without a decision; most for %s",
@@ -630,16 +633,18 @@ class AccessCallbacks:
             source = RP.parse_remote_addr(remote_addr)
         except Exception:
             source = remote_addr  # refused by the decision itself
-        req.body = proxy  # for the overload report
+        req.body = (proxy, str(source))  # for the overload report
         crowded_out = self._queue.add(agent, proxy, source, remote_addr, req)
         if crowded_out is not None:
-            self._refuse_undecided(crowded_out)
+            self._refuse_undecided(crowded_out, RP.REASON_OVERLOAD)
 
     def _refuse(self, req, reason):
         self._server.reply(req, 200, {"reject": True, "reject_reason": reason, "unchange": True})
 
-    def _refuse_undecided(self, req):
-        self._refused[req.body] += 1
+    def _refuse_undecided(self, req, reason):
+        proxy, source = req.body
+        self._refused[proxy] += 1
+        self._undecided.add(proxy, source, reason)
         self._refuse(req, "server busy")
 
     def _answer(self, answered, cfg):
@@ -650,6 +655,8 @@ class AccessCallbacks:
         except Exception as exc:
             _LOG.warning("access decision connection log failed (%s)", type(exc).__name__)
         for ticket, verdict in answered:
+            if verdict is None:  # the decision failed: there is no verdict to log
+                self._undecided.add(ticket.path[1], str(ticket.path[2]), RP.REASON_AUTHORIZATION_ERROR)
             # Fail closed when the policy could not be read.
             if verdict is None or verdict.get("unavailable"):
                 self._refuse(ticket.request, "authorization unavailable")
@@ -693,6 +700,60 @@ class AccessCallbacks:
                 "published_services": int(state.get("services") or 0), "authority": "sqlite"}
         finally:
             _release_plane(self._cache, plane)
+
+
+class UndecidedLog:
+    """Puts connections that were refused without a decision into the access log.
+
+    An overload must not cost a write for each connection it refuses, so the log gets one line for each (port,
+    source, reason) and interval, with the number of connections. The writer is a thread of its own: neither the
+    callbacks nor the decisions wait for the disk. Beyond ``KEYS`` sources the line names the port only.
+    """
+    INTERVAL_SECONDS = 10.0
+    KEYS = 1000
+
+    def __init__(self, cfg):
+        self._cfg = cfg  # () -> the current configuration
+        self._cond = threading.Condition()
+        self._counts, self._closed = {}, False
+        self._thread = threading.Thread(target=self._run, name="drlink-access-undecided", daemon=True)
+        self._thread.start()
+
+    def add(self, proxy, source, reason):
+        with self._cond:
+            key = (proxy, source, reason)
+            if key not in self._counts and len(self._counts) >= self.KEYS:
+                key = (proxy, "", reason)
+                if key not in self._counts and len(self._counts) >= 2 * self.KEYS:
+                    key = ("", "", reason)
+            count, first = self._counts.get(key) or (0, _utc_now())
+            self._counts[key] = (count + 1, first)
+            if len(self._counts) == 1:
+                self._cond.notify_all()
+
+    def close(self):
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+        self._thread.join(timeout=5)
+
+    def _run(self):
+        closed = False
+        while not closed:
+            with self._cond:
+                self._cond.wait_for(lambda: self._closed or self._counts)
+                self._cond.wait_for(lambda: self._closed, timeout=self.INTERVAL_SECONDS)
+                counts, self._counts, closed = self._counts, {}, self._closed
+            if counts and ACL is not None:
+                now = _utc_now()
+                ACL.emit_conn_logs([{
+                    "decision": RP.DECISION_DENY, "reason": reason, "proxy_name": proxy, "source_ip": source or None,
+                    "count": count, "first_seen": first, "timestamp": now}
+                    for (proxy, source, reason), (count, first) in counts.items()], cfg=self._cfg())
+
+
+def _utc_now():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
 def make_handler(cache: PolicyCache, plugin_path: str):

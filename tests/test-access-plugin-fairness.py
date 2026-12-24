@@ -171,7 +171,8 @@ class CallbackServerTests(unittest.TestCase):
         plugin._decide_together = lambda _cache, asked: decide(asked)
         self.addCleanup(setattr, plugin, "_decide_together", original)
         logger = plugin.ACL.emit_conn_logs
-        plugin.ACL.emit_conn_logs = lambda events, cfg=None: None
+        self.logged = []
+        plugin.ACL.emit_conn_logs = lambda events, cfg=None: self.logged.extend(events)
         self.addCleanup(setattr, plugin.ACL, "emit_conn_logs", logger)
         cls = type("Server", (plugin.AccessServer,), attributes)
         server = cls(("127.0.0.1", 0), plugin.make_handler(None, "/access-auth"))
@@ -283,6 +284,72 @@ class CallbackServerTests(unittest.TestCase):
         decide.go.set()
         until(lambda: not server.application._queue._running)
         self.assertIs(self.answer(self.open(server, callback("p", "192.0.2.99")))["reject"], False)
+
+
+    def undecided(self):
+        return {(e["proxy_name"], e["source_ip"], e["reason"]): e["count"] for e in self.logged if "count" in e}
+
+    def test_connections_refused_without_a_decision_are_in_the_access_log_together(self):
+        for name, value in (("ACCESS_DECISION_DEADLINE_SECONDS", 0.5),):
+            self.addCleanup(setattr, plugin, name, getattr(plugin, name))
+            setattr(plugin, name, value)
+        interval = plugin.UndecidedLog.INTERVAL_SECONDS
+        plugin.UndecidedLog.INTERVAL_SECONDS = 1.5
+        self.addCleanup(setattr, plugin.UndecidedLog, "INTERVAL_SECONDS", interval)
+        decide = Decider()
+        decide.go.clear()
+        server = self.serve(decide, max_waiting=10)
+        socks = [self.open(server, callback("held", "192.0.2.1"))]
+        until(lambda: decide.batches)
+        socks += [self.open(server, callback("flooded", "198.51.100.1")) for _ in range(30)]
+        self.assertEqual({self.answer(sock)["reject_reason"] for sock in socks}, {"server busy"})
+        until(lambda: self.undecided())
+        self.assertEqual(self.undecided(), {
+            ("held", "192.0.2.1", "DECISION_TIMEOUT"): 1,
+            ("flooded", "198.51.100.1", "OVERLOAD"): 20, ("flooded", "198.51.100.1", "DECISION_TIMEOUT"): 10})
+        self.assertEqual(len(self.logged), 3, "a line for each source, not for each connection")
+        self.assertEqual({e["decision"] for e in self.logged}, {"DENY"})
+        decide.go.set()
+
+    def test_a_failed_decision_is_logged_and_what_is_left_is_written_at_the_end(self):
+        def fail(_asked):
+            raise RuntimeError("policy read failed")
+        server = self.serve(fail)
+        self.assertEqual(self.answer(self.open(server, callback("p", "192.0.2.1")))["reject_reason"],
+                         "authorization unavailable")
+        self.assertEqual(self.logged, [], "not before the interval")
+        server.application._undecided.close()
+        self.assertEqual(self.undecided(), {("p", "192.0.2.1", "AUTHORIZATION_ERROR"): 1})
+
+    def test_the_undecided_log_stays_small_whatever_the_number_of_sources(self):
+        self.serve(Decider())
+        log = plugin.UndecidedLog(lambda: None)
+        for port in range(3):
+            for n in range(2000):
+                log.add("port-%d" % port, "198.51.%d.%d" % (n >> 8, n & 255), "OVERLOAD")
+        self.assertLessEqual(len(log._counts), log.KEYS + 3)
+        log.close()
+        self.assertEqual(sum(self.undecided().values()), 6000)
+        self.assertIn(("port-2", None, "OVERLOAD"), self.undecided())
+
+    def test_failures_to_accept_are_reported_once_a_minute(self):
+        server = self.serve(Decider())
+        real = server.socket
+
+        class Exhausted:
+            def __getattr__(self, name):
+                return getattr(real, name)
+
+            def accept(self):
+                raise OSError(24, "Too many open files")
+        with self.assertLogs(level="WARNING") as logs:
+            server.socket = Exhausted()
+            sock = self.open(server)
+            time.sleep(0.4)
+            server.socket = real
+            sock.sendall(callback("p", "192.0.2.1"))
+            self.assertIs(self.answer(sock)["reject"], False)
+        self.assertEqual(sum("could not accept" in line for line in logs.output), 1)
 
 
 class SharedSnapshotTests(unittest.TestCase):

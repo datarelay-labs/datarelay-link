@@ -572,6 +572,7 @@ class CallbackServer:
         self._incomplete = OrderedDict()  # request -> None, oldest first
         self._answers = deque()
         self._thread = None
+        self._accept_failures, self._accept_report_at = 0, 0.0
         self.application = application
         try:
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -650,7 +651,12 @@ class CallbackServer:
             except BlockingIOError:
                 return
             except OSError as exc:
-                _LOG.warning("callback server accept failed (%s)", type(exc).__name__)
+                self._accept_failures += 1
+                if time.monotonic() >= self._accept_report_at:
+                    self._accept_report_at = time.monotonic() + 60.0
+                    _LOG.warning("callback server could not accept (%s); %d failures since the last report",
+                                 type(exc).__name__, self._accept_failures)
+                    self._accept_failures = 0
                 time.sleep(0.01)
                 return
             sock.setblocking(False)
@@ -714,6 +720,8 @@ class CallbackServer:
             head = "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % (
                 status, http.client.responses.get(status, "Status"), len(body))
             try:
+                # A few hundred bytes always fit into the buffer of a new connection; if they do not, the peer gets
+                # no complete answer and refuses its visitor. Waiting for one peer would hold up all others.
                 req.sock.sendall(head.encode("latin-1") + body)
                 req.sock.shutdown(socket.SHUT_WR)
             except OSError as exc:
