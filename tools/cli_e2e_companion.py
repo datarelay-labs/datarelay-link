@@ -8,6 +8,7 @@ It never runs a product command and never turns a missing receipt into a PASS.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import fnmatch
 import hashlib
 import json
@@ -25,7 +26,7 @@ from e2e_candidate_identity import bound_installed_head
 ROOT = Path(__file__).resolve().parents[1]
 CATALOG = ROOT / "lib/frp_cli_final_commands.json"
 REFERENCE = ROOT / "docs/CLI_REFERENCE.md"
-RUNBOOK = ROOT / "docs/CLI_E2E_FINISH_FIRST_RUNBOOK.md"
+RUNBOOK = ROOT / "docs/FULL_USER_E2E_RUNBOOK.md"
 VERBS = ("show", "set", "unset", "test", "system", "menu", "help", "exit")
 # These ask only in a terminal; '--yes' must not answer them.
 TERMINAL_ONLY = {"system restore", "system update rollback", "system uninstall"}
@@ -113,7 +114,7 @@ def _digest(data):
     return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 
-def initialize(root, source_head, *, extended_soak=False, host_inventory=None, proof=False, full_campaign=False):
+def initialize(root, source_head, *, extended_soak=False, host_inventory=None, proof=False, ai_criteria=None, more_ids=()):
     """Start one run: criteria, command variants and AI administration cells."""
     if host_inventory is None:
         raise ValueError("an all-CLI run needs the owner-private host inventory")
@@ -122,7 +123,7 @@ def initialize(root, source_head, *, extended_soak=False, host_inventory=None, p
     commands = variants()
     cells = ai_cells()
     cli.initialize(root, cli.CANONICAL.read_text(encoding="utf-8"), source_head, extended_soak=extended_soak,
-                   host_inventory=host_inventory, extra_ids=sorted(cells), proof=proof, full_campaign=full_campaign)
+                   host_inventory=host_inventory, extra_ids=sorted(cells) + sorted(more_ids), proof=proof, ai_criteria=ai_criteria)
     plan = {"commands": commands, "ai": cells}
     results = {k: {c: {"result": "NOT_RUN"} for c in v["cells"] if c in known} for k, v in commands.items()}
     results.update({k: {"server": {"result": "NOT_RUN"}} for k in cells})
@@ -149,7 +150,7 @@ def _cells_of(root, target):
         row = hosts.get(alias)
         if row is None:
             raise ValueError("target is not in the frozen inventory: " + alias)
-        out |= {"server"} if row["role"] in {"server","mcp-server"} else execution.host_cells(row)
+        out |= {"server"} if row["role"] in proofs.SERVERS else execution.host_cells(row)
     return out
 
 
@@ -333,40 +334,47 @@ def apply(root, name, criteria, *, result="PASS", reason="", failed_forms=()):
     return done
 
 
-def probe(root, scenario, alias, name, installed_head, limit=40):
+def probe(root, scenario, alias, name, installed_head, limit=40, again=False):
     """Type the open mechanical forms of one leased host and record those that behave as planned.
 
     Help, Tab, refusals and JSON output only: these read or must be refused. A
-    form that did not behave is listed for review and stays open.
+    form that did not behave is listed for review and stays open; it is typed
+    again only on request, so that it does not slow down every later part.
     """
+    seen_path = life.safe_root(root) / ("ledger/probe-review-%s.json" % alias)
+    seen = set(json.loads(seen_path.read_text(encoding="utf-8"))) if seen_path.exists() else set()
     data = read(root)
     kind = _cells_of(root, alias)
     commands, folder = data["plan"]["commands"], str(Path(name).with_suffix(""))
     open_rows = [(fid, row, cell) for fid, row in commands.items() for cell in row["cells"]
-                 if cell in kind and data["results"][fid].get(cell, {}).get("result") == "NOT_RUN" and proofs.probe_lines(row, commands)][:limit]
+                 if cell in kind and data["results"][fid].get(cell, {}).get("result") == "NOT_RUN" and proofs.probe_lines(row, commands)]
+    waiting = sorted({"%s@%s" % (fid, cell) for fid, _, cell in open_rows} & seen)
+    if not again:
+        open_rows = [r for r in open_rows if "%s@%s" % (r[0], r[2]) not in seen]
+    open_rows = open_rows[:limit]
     if not open_rows:
-        return {"open": 0}
+        return {"open": 0, "review": waiting}
     with life.transaction(root) as (state, _):
         busy = len(state["sessions"]) > 1
     start, number, tabs = life.now(), 1, []
     steps = [proofs.run_step(root, alias, "system version", folder, number)]
     if not installed_head or installed_head not in (life.safe_root(root) / steps[0]["output"]).read_text(encoding="utf-8"):
         raise ValueError("the host runs another Source HEAD; read its 'system version'")
-    for fid, row, cell in open_rows:
-        for line in proofs.probe_lines(row, commands):
-            number += 1
-            steps.append(proofs.run_step(root, alias, line, folder, number))
-        if row["kind"] == "help":
-            tabs.append(row["path"])
+    lines = [line for _, row, _ in open_rows for line in proofs.probe_lines(row, commands)]
+    with concurrent.futures.ThreadPoolExecutor(execution.PROBE_SESSIONS) as pool:
+        steps += pool.map(lambda job: proofs.run_step(root, alias, job[1], folder, job[0]), enumerate(lines, number + 1))
+    number += len(lines)
+    tabs += [row["path"] for _, row, _ in open_rows if row["kind"] == "help"]
     if tabs:
         steps += proofs.tab_steps(root, alias, tabs, folder, number + 1)
     proofs.save(root, name, {"scenario": scenario, "installed_head": installed_head, "persona": "operator",
-                             "start_state": "installed candidate, no change made", "variant": "shell commands and Tab",
+                             "start_state": "installed candidate, no change made", "variant": "shell commands and Tab", "found_by": "DOC-RECONCILIATION",
                              "context": "contention" if busy else "idle", "repeat": {"kind": "read", "index": 1}, "steps": steps,
                              "observed": {alias: "%d commands answered or refused" % len(steps)},
                              "final_state": "read or refused, nothing applied", "started_utc": start, "ended_utc": life.now()})
     got = apply(root, name, [])
     asked = {"%s@%s" % (fid, cell) for fid, _, cell in open_rows}
+    life.atomic(seen_path, sorted((seen | asked) - set(got["forms"])))
     seconds = sum(s.get("seconds", 0) for s in steps)
     return {"recorded": len(got["forms"]), "review": sorted(asked - set(got["forms"])), "commands": len(steps), "seconds": round(seconds, 1)}
 
@@ -380,16 +388,13 @@ def close(root, sid, cleanup, cleanup_evidence):
     item = data["results"][sid]["server"]
     if item["result"] == "NOT_RUN":
         raise ValueError("record the result first, or suspend the cell")
-    if cli.unified(root):
-        for fid,form in data["plan"]["commands"].items():
-            if form.get("primary")!=sid: continue
-            cells=data["results"][fid]
-            if any(c["result"]=="NOT_RUN" for c in cells.values()):
-                raise ValueError("finish open DA command form: "+fid)
-            if item["result"]=="PASS" and (set(cells)!=set(form["cells"]) or any(c["result"]!="PASS" for c in cells.values())):
-                raise ValueError("DA form incomplete or failed: "+fid)
-    return life.close(root, sid, item["result"], cleanup, cleanup_evidence, item["reason"],
-                      unified_da=cli.unified(root))
+    if cli.campaign(root):
+        forms = {f: v for f, v in data["plan"]["commands"].items() if v["primary"] == sid}
+        cells = {"%s@%s" % (f, c): data["results"][f].get(c, {}).get("result", "NOT_RUN") for f, v in forms.items() for c in v["cells"]}
+        left = sorted(c for c, r in cells.items() if r == "NOT_RUN" or item["result"] == "PASS" and r != "PASS")
+        if left:
+            raise ValueError("%d command forms of this cell are open or did not pass, first: %s" % (len(left), left[0]))
+    return life.close(root, sid, item["result"], cleanup, cleanup_evidence, item["reason"], owner="da")
 
 
 def summary(root):

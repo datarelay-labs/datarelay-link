@@ -127,6 +127,22 @@ class ProofTest(Run):
         self.assertEqual(self.result("U-001.01")["result"], "NOT_RUN")
         self.assertTrue(early)
 
+    def test_a_question_is_no_change_and_a_reader_changes_nothing(self):
+        life.begin(self.root, "U-013", ["server", "ubuntu"], "read")
+        asked = [("server", "set server ?", 0), ("server", "help set remote-access enabled", 0), ("server", "set server", 0, "x", {"key": "tab"})]
+        companion.apply(self.root, self.proof("U-013", asked, {"server": "help was shown"}), [])
+        bad = self.proof("U-013", [("server", "set network-object a type ip", 0)], {"server": "object was made"})
+        with self.assertRaisesRegex(ValueError, "read-only scenario changed"):
+            companion.apply(self.root, bad, [])
+
+    def test_the_soak_leaves_the_server_to_readers_only(self):
+        life.begin(self.root, "P-013", ["server", "ubuntu"], "soak")
+        life.begin(self.root, "O-008", ["server", "rocky"], "look")
+        with self.assertRaisesRegex(ValueError, "server#change"):
+            life.begin(self.root, "U-001", ["server", "windows"], "change")
+        with self.assertRaisesRegex(ValueError, "unfinished scenario"):
+            life.begin(self.root, "P-001", ["server", "windows"], "load")
+
     def test_shared_proof_only_where_the_plan_names_it(self):
         life.begin(self.root, "A-013", ["server", "ubuntu"], "pool")
         p = self.proof("A-013", [("server", "show managed-services", 0)], {"ubuntu": "maximum, refusal, reuse"})
@@ -290,7 +306,7 @@ class ProofTest(Run):
         seen = {a: "effect observed here" for a in hosts}
         steps = [(a, "show status", 0) for a in hosts]
         catalog = cli.criteria_catalog()
-        order = plan.validate([s for s in plan.PLAN if not s.startswith("DA-")], catalog)
+        order = plan.validate([s for s in plan.PLAN if s[:3] not in ("DA-", "AI-")], catalog)
         for sid in sorted(plan.cli_ids(companion=False), key=lambda s: order[s]):
             life.begin(self.root, sid, hosts, sid.lower())
             busy = "load" if plan.needs_load(sid + ".01") else "idle"
@@ -366,7 +382,11 @@ class ProbeTest(Run):
         self.assertEqual(state[by["set server on the wrong role: exit code 1 and where to run it"][:-6]]["linux"]["result"], "PASS")
         self.assertEqual(state[by["show status --json: answer, and refusal with the same form"][:-6]]["linux"]["result"], "PASS")
         with patch.object(proofs, "transport", local), self.assertRaisesRegex(ValueError, "another Source HEAD"):
-            companion.probe(self.root, "U-013", "ubuntu", "other.json", "b" * 40)
+            companion.probe(self.root, "U-013", "ubuntu", "other.json", "b" * 40, again=True)
+        with patch.object(proofs, "transport", local), patch.object(proofs, "tab_steps", return_value=[]):
+            # A form listed for review is not typed again in every later part, and it stays visible.
+            self.assertEqual(companion.probe(self.root, "U-013", "ubuntu", "next.json", HEAD), {"open": 0, "review": out["review"]})
+            self.assertGreater(companion.probe(self.root, "U-013", "ubuntu", "again.json", HEAD, again=True)["commands"], 1)
         text = "".join(p.read_text() for p in (self.root / "probe").iterdir())
         self.assertNotIn("abc123", text)
 
@@ -375,6 +395,8 @@ class ProbeTest(Run):
         for row in rows.values():
             for line in proofs.probe_lines(row, rows):
                 self.assertTrue(row["kind"] in {"help", "json"} or "wrong role" in row["form"] or proofs.UNKNOWN in line, line)
+                if row["kind"] == "refuse":  # the refusal of another command proves nothing about this one
+                    self.assertEqual(proofs.words(line)[:len(row["path"].split())], row["path"].split())
                 if row["kind"] == "json":
                     self.assertTrue(row["path"].startswith("show ") or row["path"] in companion.JSON_PATHS)
 

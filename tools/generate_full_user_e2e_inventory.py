@@ -7,7 +7,6 @@ does NOT decide scenario applicability, product health or PASS.
 """
 from __future__ import annotations
 
-import argparse
 import csv
 import datetime as dt
 import hashlib
@@ -15,7 +14,6 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
 
 import e2e_host_inventory as host_registry
 import e2e_scenario_lifecycle as lifecycle
@@ -115,24 +113,8 @@ def write_inventory(*, root: Path, content: str, repo_head: str,
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--run-root", required=True, type=Path)
-    args = parser.parse_args()
-    source = CANONICAL.read_text(encoding="utf-8")
-    head = subprocess.check_output(
-        ["git", "-C", str(REPO), "rev-parse", "HEAD"],
-        text=True, timeout=8,
-    ).strip()
-    try:
-        outfile = write_inventory(root=args.run_root, content=source,
-                                  repo_head=head, host_inventory=host_registry.load())
-    except (OSError, ValueError) as exc:
-        print("SCENARIO_INVENTORY_BLOCKED=" + type(exc).__name__ + ": " + str(exc))
-        return 2
-    print(json.dumps({"source_head": head, "scenarios": 116,
-                      "inventory_path": str(outfile),
-                      "user_or_ai_test_executed": False}))
-    return 0
+    """This way of starting a run took a typed verdict for each role. It stays readable for old runs only."""
+    raise SystemExit("start a new run with tools/full_e2e_campaign.py init (docs/FULL_USER_E2E_RUNBOOK.md)")
 
 
 if __name__ == "__main__":

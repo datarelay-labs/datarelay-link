@@ -265,7 +265,7 @@ class RunTest(unittest.TestCase):
         full.write_inventory(root=root, content=cli.CANONICAL.read_text(encoding="utf-8"), repo_head=HEAD, host_inventory=data())
         (root / "action.txt").write_text("synthetic fixture")
         first = plan.next_work(root)
-        self.assertEqual({w["scenario_id"] for w in first}, {s for s in plan.PLAN if not s.startswith("DA-")})
+        self.assertEqual({w["scenario_id"] for w in first}, {s for s in plan.PLAN if s[:3] not in ("DA-", "AI-")})
         life.begin(root, "U-001", ["server", "ubuntu", "windows", "macos"], "full-one")
         names = json.loads(life.path(root).read_text())["plan"]["U-001"]["criteria"]
 
@@ -316,7 +316,7 @@ class RunTest(unittest.TestCase):
             for cell in cells:
                 cells[cell] = {"result": "BLOCKED_TOOLING"}  # the command ledger is not under test here
         cli.write_json_atomic(companion.ledger(self.root), book)
-        order = plan.validate([s for s in plan.PLAN if not s.startswith("DA-")], cli.criteria_catalog())
+        order = plan.validate([s for s in plan.PLAN if s[:3] not in ("DA-", "AI-")], cli.criteria_catalog())
         in_run = [s for s in plan.cli_ids(companion=False) if s != "P-019"]
         for sid in sorted(in_run, key=lambda s: order[s]):
             self.begin(sid, *agents)

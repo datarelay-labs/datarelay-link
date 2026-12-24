@@ -1,422 +1,595 @@
 #!/usr/bin/env python3
-"""One Full campaign, one lease registry, Direct CLI sidecar plus actual AI roles.
+"""One Full User E2E campaign: Direct CLI work and AI client work in one run.
 
-Auditor bookkeeping only: never connects to hosts, never awards release PASS.
-Historical Full/CLI ledgers are not migrated. All actual proofs stay in the RUN.
+Direct work uses the criterion and command ledgers unchanged. This tool adds the
+ledger of the AI roles and derives the canonical 116 rows, the command trace and
+the counts from the ledgers. Nobody types a scenario verdict. It never contacts
+a host and never declares a product or release PASS: the release gate does.
 """
 from __future__ import annotations
+
 import argparse
+import ast
 import csv
 import hashlib
+import importlib.util
+import io
 import json
 from pathlib import Path
 import re
-import tempfile
-import os
+import subprocess
 
-import cli_only_e2e_inventory as cli
 import cli_e2e_companion as companion
-import e2e_scenario_lifecycle as life
-import e2e_host_inventory as hosts
+import cli_e2e_mission_plan as missions
+import cli_only_e2e_inventory as cli
+import e2e_execution_plan as execution
+import e2e_host_inventory as registry
 import e2e_proof as proofs
+import e2e_scenario_lifecycle as life
 import generate_full_user_e2e_inventory as full
 from e2e_candidate_identity import bound_installed_head
 
-ROOT=Path(__file__).resolve().parents[1]
-FIELDS=("SCENARIO_ID","USE_CASE_ID","APPLICABLE","MANDATORY","DIRECT_RESULT",
-        "RETAINED_AI_MCP_REQUIRED","RETAINED_AI_MCP_RESULT","FINAL_RESULT","BLOCK_REASON","EVIDENCE")
-DA_OWNER={"DA-01":"A-006","DA-02":"A-006","DA-03":"A-006","DA-04":"A-006","DA-05":"A-006",
-          "DA-06":"A-006","DA-07":"A-006","DA-08":"A-006","DA-09":"A-009","DA-10":"A-006"}
+ROOT = Path(__file__).resolve().parents[1]
+CATALOG = ROOT / "docs/FULL_E2E_AI_CRITERIA.md"
+GATE = ROOT / "scripts/check-pre-release-exhaustive-gates.py"
+FIELDS = ("SCENARIO_ID", "USE_CASE_ID", "APPLICABLE", "MANDATORY", "DIRECT_RESULT", "RETAINED_AI_MCP_REQUIRED",
+          "RETAINED_AI_MCP_RESULT", "FINAL_RESULT", "BLOCK_REASON", "EVIDENCE")
+FINDING_FIELDS = ("FINDING_ID", "SEVERITY", "USER_BLOCKING", "STATUS", "CLASSIFICATION", "SURFACE", "EVIDENCE")
+TRACE_FIELDS = ("PUBLIC_CLI_COMMAND_OR_VARIANT", "DISCOVERY_SOURCE", "USE_CASE_ID", "SCENARIO_ID", "HOST_ROLE", "DIRECT_RESULT",
+                "DIRECT_EVIDENCE", "RETAINED_AI_MCP_RESULT", "RETAINED_AI_MCP_EVIDENCE", "NOT_APPLICABLE_REASON")
+SHOWN = {"cli", "allow", "deny", "both", "two", "refused", "seen"}
+PLATFORMS = {"linux", "windows", "macos", "server"}
+# The AI administration cells are the Direct part of these two scenarios.
+DA_OF = {"A-009": ["DA-09"], "A-006": ["DA-%02d" % n for n in (1, 2, 3, 4, 5, 6, 7, 8, 10)]}
+FAILED = {"FAIL", "FAIL_PRECONDITION"}
+NUMERIC = "PERFORMANCE_NUMERIC_QUALIFICATION=MEASURED_NOT_QUALIFIED"
 
-def path(root):return life.safe_root(root)/"ledger/full-campaign.json"
-def canonical(root):return life.safe_root(root)/"ledger/scenario-results.tsv"
-def digest(data):return hashlib.sha256(json.dumps(data,sort_keys=True).encode()).hexdigest()
+
+# --- catalog and files ---------------------------------------------------------
+def catalog():
+    """Criteria of the AI roles, checked against the scenario lists."""
+    out = {}
+    for cid, cells, shown, sources, text in re.findall(
+            r"(?m)^\| ([UOASCPX]-\d{3}\.[AD]\d{2}) \| ([^|]+) \| ([^|]+) \| ([^|]+) \| (.+) \|$", CATALOG.read_text(encoding="utf-8")):
+        if cid in out:
+            raise ValueError("duplicate AI criterion: " + cid)
+        cells = [] if cells == "-" else list(proofs.CLIENTS) if cells == "clients" else cells.split()
+        shown, sources = shown.split(), [] if sources == "-" else sources.split()
+        if not set(shown) <= SHOWN or not set(cells) <= PLATFORMS | set(proofs.CLIENTS):
+            raise ValueError("unknown cell or kind of proof: " + cid)
+        out[cid] = {"cells": cells, "shown": shown, "from": sources, "text": text}
+    scenarios = {c.split(".")[0] for c in out}
+    if scenarios != set(life.MIXED) | set(cli.EXCLUDED):
+        raise ValueError("AI criteria and AI scenarios differ: %s" % sorted(scenarios ^ (set(life.MIXED) | set(cli.EXCLUDED))))
+    for sid in cli.EXCLUDED:
+        if sid not in DA_OF and sid + ".D01" not in out or sid + ".A01" not in out:
+            raise ValueError("a Full-only scenario needs Direct and AI criteria: " + sid)
+    if any(s != "*" and s not in scenarios for row in out.values() for s in row["from"]):
+        raise ValueError("a proof source is no AI scenario")
+    return out
+
+
+def entry_of(cid):
+    """Ledger entry whose lease covers this criterion."""
+    sid = cid.split(".")[0]
+    return "AI-" + sid if sid in life.MIXED else sid
+
+
+def sources(row):
+    """Entries whose proof this criterion takes besides its own; the DA cells are the Direct work of their scenario."""
+    names = sorted(set(life.MIXED) | set(cli.EXCLUDED)) if row["from"] == ["*"] else row["from"]
+    return {entry_of(s + ".x") for s in names} | {da for s in names for da in DA_OF.get(s, ())}
+
+
+def campaign_path(root):
+    return cli.safe_root(root) / "ledger/full-campaign.json"
+
+
+def ai_path(root):
+    return cli.safe_root(root) / "ledger/ai-roles.json"
+
+
+def digest(data):
+    return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+
+
 def read_campaign(root):
-    m=json.loads(path(root).read_text())
-    if m["schema"]!=1 or m["run_id"]!=Path(root).name or m["plan_sha256"]!=digest(m["plan"]):
-        raise ValueError("Full campaign identity/plan changed")
-    meta=json.loads((root/"ledger/contract-source.json").read_text())
-    if meta["repository_head"]!=m["source_head"] or meta["canonical_sha256"]!=m["contract_sha256"]:
-        raise ValueError("Direct and Full campaign identity differ")
-    return m
-
-def write_tsv(path,rows,fields=FIELDS):
-    with tempfile.NamedTemporaryFile(mode="w",newline="",encoding="utf-8",dir=path.parent,delete=False) as f:
-        tmp=Path(f.name)
-        try:
-            os.chmod(tmp,0o600)
-            writer=csv.DictWriter(f,fieldnames=fields,delimiter="\t")
-            writer.writeheader();writer.writerows(rows);f.flush();os.fsync(f.fileno())
-        except BaseException:
-            tmp.unlink(missing_ok=True);raise
-    os.replace(tmp,path)
-
-def init(root,source_head,pass_name,inventory,extended_soak=False):
-    root=life.safe_root(root)
-    if any(root.iterdir()):raise ValueError("new empty private RUN_ID required; do not migrate a run")
-    if not cli.HEAD_RE.fullmatch(source_head) or pass_name not in ("PASS1","PASS2") or inventory is None:
-        raise ValueError("exact candidate, PASS1/PASS2 and registered inventory required")
-    # Verify actual Git object before any action, not a product-installed proof.
-    import subprocess
-    if subprocess.run(["git","-C",str(ROOT),"cat-file","-e",source_head+"^{commit}"],capture_output=True).returncode:
-        raise ValueError("candidate Git commit unavailable")
-    text=cli.CANONICAL.read_text()
-    rows=full.parse_scenarios(text)
-    plan={r["SCENARIO_ID"]:{"heading":r["HEADING"],"ai_required":r["SCENARIO_ID"] in cli.MIXED or r["SCENARIO_ID"] in cli.EXCLUDED,
-                            "cli_criteria":r["SCENARIO_ID"] not in cli.EXCLUDED} for r in rows}
-    meta={"schema":1,"run_id":root.name,"source_head":source_head,"pass_name":pass_name,
-          "contract_sha256":hashlib.sha256(text.encode()).hexdigest(),"extended_soak":bool(extended_soak),
-          "plan":plan,"plan_sha256":digest(plan)}
-    (root/"ledger").mkdir(mode=0o700)
-    life.atomic(path(root),meta)
-    # One inventory freeze and one lifecycle across both roles, including DA.
-    companion.initialize(root,source_head,extended_soak=extended_soak,host_inventory=inventory,proof=True,full_campaign=True)
-    inv=root/"ledger/scenario-inventory.tsv"
-    write_tsv(inv,rows,full.FIELDS)
-    life.atomic(root/"ledger/scenario-inventory-source.json",{
-        "source_path":"docs/FULL_USER_E2E_SCENARIOS.md","source_head":source_head,"source_sha256":meta["contract_sha256"],
-        "scenario_count":116,"scenario_ledger_sha256":hashlib.sha256(inv.read_bytes()).hexdigest(),
-        "role_counts":full.EXPECTED_COUNTS,"host_inventory_sha256":hashlib.sha256((root/"ledger/host-inventory.json").read_bytes()).hexdigest(),
-        "scenario_lifecycle_required":True,"evidence_kind":"AUDITOR_SUPPORTING_INVENTORY_NOT_ACTUAL_E2E",
-        "actual_codex_persona_test_completed":False})
-    checkpoint(root)
+    meta = json.loads(campaign_path(root).read_text(encoding="utf-8"))
+    source = json.loads((cli.safe_root(root) / "ledger/contract-source.json").read_text(encoding="utf-8"))
+    if meta["schema"] != 2 or meta["run_id"] != cli.safe_root(root).name or source["repository_head"] != meta["source_head"] \
+            or source["canonical_sha256"] != meta["contract_sha256"]:
+        raise ValueError("run identity, candidate or contract changed")
     return meta
 
-def scope_reason(sid):
-    return "Direct-only scenario under original Full contract; no external AI mirror required: "+sid
 
-def read_role(root,name,sid,role,expected,meta,requires_ai):
-    """Review explicit real persona receipt; hashes/shape cannot certify human observation."""
-    ref=life.evidence(root,name);r=json.loads((root/name).read_text())
-    if any(r.get(k)!=v for k,v in {"scenario_id":sid,"role":role,"run_id":meta["run_id"],"source_head":meta["source_head"]}.items()):
-        raise ValueError("wrong role, scenario, RUN or source in persona receipt")
-    bound_installed_head(ROOT,meta["source_head"],r.get("installed_head",""))
-    if not all(str(r.get(k,"")).strip() for k in ("actor","client","actual_action","observed_effect")):
-        raise ValueError("persona receipt requires actual actor/client/action/effect")
-    groups=r.get("criteria",[])
-    if len(groups)!=len(expected) or {g["id"] for g in groups}!=set(expected):
-        raise ValueError("persona receipt does not cover exact frozen criteria")
-    for g in groups:
-        status=g.get("result")
-        if status not in life.TERMINAL-{"PARTIAL"}:raise ValueError("explicit criterion disposition required")
-        if status!="PASS" and not g.get("reason"):raise ValueError("non-PASS needs reason")
-        life.evidence(root,g["evidence"])
-        if role=="ai" and requires_ai and g["id"]==sid+".AI" and status=="NOT_APPLICABLE":
-            raise ValueError("required actual AI/MCP proof cannot be waived")
-        if role=="ai" and requires_ai and status=="PASS":
-            if not g.get("targets"):raise ValueError("actual AI effect requires scoped target(s)")
-    if role=="ai" and sid=="U-007" and any(g["id"]==sid+".AI" and g["result"]=="PASS" for g in groups):
-        clients=r.get("client_witnesses",{})
-        required={"ChatGPT Web","Claude Web","Claude Code","Codex"}
-        if set(clients)!=required or len(set(clients.values()))!=4:raise ValueError("four distinct actual client witnesses required")
-        for n in clients.values():life.evidence(root,n)
-    return r,ref
-
-def seal_role(root,sid,role,report,original):
-    """Keep actual persona evidence plus nested hashes; no synthetic role verdict."""
-    directory=root/"ledger/full-roles";directory.mkdir(mode=0o700,exist_ok=True)
-    f=directory/f"{sid}-{role}-reviewed.json"
-    value={**report,"input_receipt":life.evidence(root,original),
-           "criteria":[dict(g,evidence_sha256=life.evidence(root,g["evidence"])["sha256"]) for g in report["criteria"]],
-           "client_evidence_hashes":{k:life.evidence(root,n) for k,n in report.get("client_witnesses",{}).items()}}
-    if f.exists():
-        if json.loads(f.read_text())!=value:raise ValueError("reviewed role receipt already frozen")
-    else:life.atomic(f,value)
-    return str(f.relative_to(root))
+def read_ai(root):
+    book = json.loads(ai_path(root).read_text(encoding="utf-8"))
+    if digest(book["catalog"]) != read_campaign(root)["ai_catalog_sha256"]:
+        raise ValueError("frozen AI criteria changed")
+    seen = set()
+    for item in book["results"].values():
+        for cell in item.values():
+            key = (cell.get("evidence"), cell.get("receipt_sha256"))
+            if cell["result"] == "PASS" and key not in seen:
+                if life.evidence(root, key[0])["sha256"] != key[1]:
+                    raise ValueError("AI evidence changed: " + key[0])
+                seen.add(key)
+    return book
 
 
-def aggregate(groups):
-    outcomes=[g["result"] for g in groups]
-    if any(v in {"FAIL","FAIL_PRECONDITION"} for v in outcomes):return "FAIL"
-    if any(v in cli.BLOCKED for v in outcomes):
-        return "PARTIAL" if "PASS" in outcomes else next(v for v in outcomes if v in cli.BLOCKED)
-    if any(v in {"MEASURED_NOT_QUALIFIED","FUNCTIONAL_PASS_NUMERIC_UNQUALIFIED"} for v in outcomes):return "MEASURED_NOT_QUALIFIED"
-    return "PASS" if "PASS" in outcomes else "NOT_APPLICABLE"
+def write_table(path, fields, rows):
+    text = io.StringIO()
+    writer = csv.DictWriter(text, fields, delimiter="\t", lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(rows)
+    fresh = path.with_name("." + path.name + ".new")
+    fresh.write_text(text.getvalue(), encoding="utf-8")
+    fresh.chmod(0o600)
+    fresh.replace(path)
 
-def direct_manifest(root,sid,meta,expected,rows,plan,book):
-    row=rows[sid]
-    if row["RESULT"] not in life.TERMINAL:
-        raise ValueError("finish the Direct role through cli inventory record first")
-    if row["RESULT"]=="NOT_APPLICABLE":raise ValueError("record an explicit canonical applicability disposition separately")
-    head=row["INSTALLED_HEAD"]
-    if row["RESULT"] in cli.POSITIVE:bound_installed_head(ROOT,meta["source_head"],head)
-    if any(f["criterion"].startswith(sid+".") for f in plan.get("late_failures",[])):
-        raise ValueError("late Direct failure disqualifies this run")
-    forms={fid:book["results"][fid] for fid,v in book["plan"]["commands"].items() if v["primary"]==sid}
-    if row["RESULT"] in cli.POSITIVE:
-        for fid,cells in forms.items():
-            if set(cells)!=set(book["plan"]["commands"][fid]["cells"]) or any(x["result"]!="PASS" for x in cells.values()):
-                raise ValueError("Direct form failure/gap: "+fid)
-    groups=[];detail={}
-    for cid in expected:
-        if cid.endswith(".AI"):
-            groups.append({"id":cid,"result":"NOT_APPLICABLE","reason":"Separate actual AI role, not a Direct assertion",
-                           "evidence":"ledger/full-campaign.json","targets":[]})
+
+def read_table(path, fields):
+    with path.open(newline="", encoding="utf-8") as fh:
+        reader = csv.DictReader(fh, delimiter="\t")
+        if tuple(reader.fieldnames or ()) != fields:
+            raise ValueError("columns changed: " + path.name)
+        return list(reader)
+
+
+def git(*args):
+    return subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, check=False)
+
+
+def mcp_tools(head):
+    """Tools that the MCP server of the candidate offers, read from its source."""
+    got = git("show", head + ":lib/drlink_mcp_bridge.py")
+    for node in ast.parse(got.stdout).body if not got.returncode else ():
+        if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "TOOL_DEFS":
+            names = [row.elts[0].value for row in node.value.elts]
+            if len(names) == len(set(names)) and names:
+                return names
+    raise ValueError("the MCP tools of the candidate cannot be read")
+
+
+# --- start -----------------------------------------------------------------------
+def init(root, source_head, pass_name, inventory, extended_soak=False):
+    root = cli.safe_root(root)
+    if any(root.iterdir()):
+        raise ValueError("use a new empty private directory; a run is never converted")
+    if pass_name not in ("PASS1", "PASS2") or inventory is None or not cli.HEAD_RE.fullmatch(source_head):
+        raise ValueError("exact candidate, PASS1 or PASS2 and the private host inventory are required")
+    if git("cat-file", "-e", source_head + "^{commit}").returncode:
+        raise ValueError("the candidate commit is not in this repository")
+    text = cli.CANONICAL.read_text(encoding="utf-8")
+    criteria = catalog()
+    scenarios = {r["SCENARIO_ID"]: r["HEADING"] for r in full.parse_scenarios(text)}
+    meta = {"schema": 2, "run_id": root.name, "source_head": source_head, "pass_name": pass_name, "started_utc": life.now(),
+            "contract_sha256": hashlib.sha256(text.encode()).hexdigest(), "extended_soak": bool(extended_soak),
+            "scenarios": scenarios, "use_cases": missions.build()["scenario_owner"], "ai_catalog_sha256": digest(criteria), "scoped_out": {}}
+    (root / "ledger").mkdir(mode=0o700)
+    life.atomic(campaign_path(root), meta)
+    companion.initialize(root, source_head, extended_soak=extended_soak, host_inventory=inventory, proof=True,
+                         ai_criteria={c: v["text"] for c, v in criteria.items()}, more_ids=life.AI_PARTS)
+    life.atomic(ai_path(root), {"catalog": criteria, "attempts": [], "clients": {}, "rows": {},
+                                "tools": {t: "" for t in mcp_tools(source_head)}, "late_failures": [],
+                                "results": {c: {n: {"result": "NOT_RUN"} for n in v["cells"] or ["any"]} for c, v in criteria.items()}})
+    write_table(root / "ledger/findings.tsv", FINDING_FIELDS, [])
+    checkpoint(root)
+    return {k: meta[k] for k in ("run_id", "source_head", "pass_name", "contract_sha256")}
+
+
+# --- AI roles ----------------------------------------------------------------------
+def shows(kinds, calls):
+    """What the claimed calls lack for this kind of proof, or an empty text."""
+    results = {c["result"] for c in calls}
+    allowed = [c for c in calls if c["result"] == "ALLOW"]
+    for kind in kinds:
+        if kind in {"allow", "both"} and not allowed:
+            return "an allowed call in the access log"
+        if kind in {"deny", "both"} and "DENY" not in results:
+            return "a refused call in the access log"
+        if kind == "refused" and "REFUSED" not in results:
+            return "a request that was refused at login"
+        if kind == "two" and len({c["identity"] for c in calls if c["result"] != "REFUSED"}) < 2:
+            return "calls of two identities"
+    return ""
+
+
+def cells_shown(root, row, proof, calls):
+    """Cells of one criterion that this proof covers."""
+    if not row["cells"]:
+        return ["any"]
+    if row["cells"][0] in proofs.CLIENTS:
+        return [proof["client"]["name"]] if proof["client"]["name"] in row["cells"] else []
+    hosts = {h["ssh_alias"]: h for h in registry.load(cli.safe_root(root) / "ledger/host-inventory.json")["hosts"]}
+    kinds = {}
+    for alias in {c.get("on") for c in calls} | (set(proof["observed"]) if row["shown"] == ["seen"] else set()):
+        if alias in hosts and alias in proof["observed"]:
+            for cell in {"server"} if hosts[alias]["role"] in proofs.SERVERS else execution.host_cells(hosts[alias]):
+                kinds.setdefault(cell, set()).add(alias)
+    return [c for c in row["cells"] if c in kinds and
+            (row["shown"] == ["seen"] or not shows(row["shown"], [x for x in calls if x.get("on") in kinds[c]]))]
+
+
+def stage(book, cid, cells, entry):
+    changed = []
+    for cell in cells:
+        old = book["results"][cid][cell]
+        failed = entry["result"] in FAILED
+        if old["result"] == "PASS" and not failed or old == entry:
             continue
-        v=plan["results"][cid]
-        if v["result"] in {"NOT_RUN","IN_PROGRESS","PARTIAL"}:raise ValueError("Direct criterion remains open: "+cid)
-        receipts=list((v.get("cells") or {"server":v}).values())
-        targets=sorted({t for item in receipts for t in item.get("target","").split(";") if t})
-        detail[cid]=v
-        groups.append({"id":cid,"result":v["result"],"reason":v.get("reason","") or row["SKIP_REASON"],
-                       "targets":targets,"evidence":f"ledger/full-roles/{sid}-direct-proof.json"})
-    directory=root/"ledger/full-roles";directory.mkdir(mode=0o700,exist_ok=True)
-    proofpath=directory/f"{sid}-direct-proof.json"
-    payload={"run_id":meta["run_id"],"source_head":meta["source_head"],"direct_row":row,"criteria":detail,"forms":forms}
-    # Rebuild only while not closed, never rewrite an accepted history receipt.
-    if proofpath.exists():
-        if json.loads(proofpath.read_text())!=payload:raise ValueError("Direct role proof already sealed with different content")
-    else:life.atomic(proofpath,payload)
-    rolepath=directory/f"{sid}-direct.json"
-    role={"run_id":meta["run_id"],"source_head":meta["source_head"],"scenario_id":sid,"role":"direct","criteria":groups}
-    if rolepath.exists():
-        if json.loads(rolepath.read_text())!=role:raise ValueError("Direct role receipt changed")
-    else:life.atomic(rolepath,role)
-    return str(rolepath.relative_to(root)),row["RESULT"]
+        if old["result"] in FAILED and entry["result"] == "PASS" and not entry["reason"].startswith(cli.RETEST):
+            raise ValueError("a later PASS does not remove an observed failure: " + cid)
+        book["results"][cid][cell] = entry
+        changed.append("%s@%s" % (cid, cell))
+    return changed
 
-def no_ai_receipt(root,sid,meta,expected):
-    directory=root/"ledger/full-roles";directory.mkdir(mode=0o700,exist_ok=True)
-    f=directory/f"{sid}-ai-not-applicable.json"
-    value={"run_id":meta["run_id"],"source_head":meta["source_head"],"scenario_id":sid,"role":"ai",
-           "criteria":[{"id":k,"result":"NOT_APPLICABLE","reason":scope_reason(sid),"evidence":"ledger/full-campaign.json","targets":[]} for k in expected]}
-    if f.exists():
-        if json.loads(f.read_text())!=value:raise ValueError("AI N/A receipt changed")
-    else:life.atomic(f,value)
-    return str(f.relative_to(root))
 
 @cli.serialized
-def finish(root,sid,use_case,cleanup,cleanup_evidence,reason="",ai_receipt="",direct_receipt=""):
-    """One Full close, no copying an older run or repeating Direct solely for another ledger."""
-    meta=read_campaign(root);rowplan=meta["plan"][sid]
-    if not use_case.strip():raise ValueError("actual use-case ID required")
-    with life.transaction(root) as (state,_):
-        expected=state["plan"][sid]["criteria"]
-        if sid not in state["sessions"]:raise ValueError("Full scenario needs active lease")
-        if state["sessions"][sid].get("observe_only"):raise ValueError("observation-only scenario cannot finish a Full user role")
-        leased={a for e in [state["sessions"][sid],*state["history"]] if e["scenario_id"]==sid and not e.get("observe_only") for a in e.get("lanes",{})}
-    rows={r["SCENARIO_ID"]:r for r in cli.read_ledger(root)};plan=cli.read_criteria(root);book=companion.read(root)
-    if rowplan["cli_criteria"]:
-        if direct_receipt:raise ValueError("Direct role must derive from this run's recorded CLI criteria")
-        direct_receipt,direct_result=direct_manifest(root,sid,meta,expected,rows,plan,book)
-    else:
-        if not direct_receipt:raise ValueError("actual Direct setup/use-case receipt needed for Full-only scenario")
-        direct_data,_=read_role(root,direct_receipt,sid,"direct",expected,meta,False)
-        for g in direct_data["criteria"]:
-            if g["result"]=="PASS" and (not g.get("targets") or not set(g["targets"])<=leased):
-                raise ValueError("Direct MCP setup target outside own scenario lease")
-        direct_result=aggregate(direct_data["criteria"])
-        direct_receipt=seal_role(root,sid,"direct",direct_data,direct_receipt)
-        if direct_result=="NOT_APPLICABLE":raise ValueError("applicable Full-only scenario needs actual Direct setup")
-    if rowplan["ai_required"]:
-        if not ai_receipt:raise ValueError("required actual AI role receipt is missing")
-        ai_data,_=read_role(root,ai_receipt,sid,"ai",expected,meta,True)
-        for g in ai_data["criteria"]:
-            if g["result"]=="PASS" and not set(g.get("targets",[]))<=leased:
-                raise ValueError("actual AI target outside own scenario lease")
-        ai_result=aggregate(ai_data["criteria"])
-        if ai_result=="NOT_APPLICABLE":raise ValueError("required AI role cannot be waived")
-        direct_data=json.loads((root/direct_receipt).read_text())
-        direct_evidence={g["evidence"] for g in direct_data["criteria"] if g["result"]=="PASS"}
-        ai_evidence={g["evidence"] for g in ai_data["criteria"] if g["result"]=="PASS"}
-        direct_digests={life.evidence(root,n)["sha256"] for n in direct_evidence}
-        ai_digests={life.evidence(root,n)["sha256"] for n in ai_evidence}
-        if direct_evidence & ai_evidence or direct_digests & ai_digests:
-            raise ValueError("Direct evidence cannot substitute for actual AI evidence")
-        ai_receipt=seal_role(root,sid,"ai",ai_data,ai_receipt)
-    else:
-        if ai_receipt:raise ValueError("ordinary CLI-only role has no mandatory AI mirror")
-        ai_receipt=no_ai_receipt(root,sid,meta,expected);ai_result="NOT_APPLICABLE"
-    values={direct_result,ai_result}
-    if cleanup not in life.CLEAN or values & {"FAIL","FAIL_PRECONDITION"}:result="FAIL"
-    elif values & {"PARTIAL"} or (values & cli.BLOCKED and "PASS" in values):result="PARTIAL"
-    elif values & cli.BLOCKED:result=next(x for x in sorted(values) if x in cli.BLOCKED)
-    elif values & {"MEASURED_NOT_QUALIFIED","FUNCTIONAL_PASS_NUMERIC_UNQUALIFIED"}:result="MEASURED_NOT_QUALIFIED"
-    elif direct_result=="PASS" and ai_result in {"PASS","NOT_APPLICABLE"}:result="PASS"
-    else:raise ValueError("Full role results cannot be combined")
-    if result!="PASS" and not reason:raise ValueError("non-PASS Full result needs reason")
-    # Canonical row is derived from real role disposition; not a release summary.
-    allrows=read_tsv(root)
-    newrow=next(r for r in allrows if r["SCENARIO_ID"]==sid)
-    newrow.update(USE_CASE_ID=use_case,DIRECT_RESULT=direct_result,RETAINED_AI_MCP_RESULT=ai_result,
-                  FINAL_RESULT=result,BLOCK_REASON=reason,
-                  EVIDENCE=direct_receipt+";"+ai_receipt+";"+cleanup_evidence)
-    out=life.close(root,sid,result,cleanup,cleanup_evidence,reason,{"direct":direct_receipt,"ai":ai_receipt},
-                   commit_parent=lambda:write_tsv(canonical(root),allrows))
-    return {"scenario":sid,"direct":direct_result,"ai":ai_result,"result":out["result"],"release_pass":False}
+def apply(root, name, criteria, result="PASS", reason=""):
+    """Use one proof of an AI entry for the criteria it names."""
+    meta, book = read_campaign(root), read_ai(root)
+    if result not in {"PASS", "FAIL"} or result == "FAIL" and not reason:
+        raise ValueError("a proof shows a PASS, or a FAIL with what was expected and what happened")
+    unknown = [c for c in criteria if c not in book["catalog"]]
+    if unknown or not criteria:
+        raise ValueError("name criteria of the AI roles: " + ", ".join(unknown))
+    with life.transaction(root) as (state, frozen):
+        proof = proofs.load_proof(root, name, state)
+        bound_installed_head(ROOT, meta["source_head"], proof["installed_head"])
+        servers = {h["ssh_alias"] for h in frozen["hosts"] if h["role"] in proofs.SERVERS}
+        calls, acting = proof.get("calls", []), bool(proof.get("client"))
+        rows = proofs.check_calls(root, proof, servers) if acting else []
+        if acting:
+            client = proof["client"]["name"]
+            strange = sorted({c["tool"] for c in calls if c["result"] != "REFUSED"} - set(book["tools"]))
+            if strange:
+                raise ValueError("the candidate has no such MCP tool: " + ", ".join(strange))
+            for identity in sorted({c["identity"] for c in calls if c.get("identity")}):
+                if book["clients"].setdefault(identity, client) != client:
+                    raise ValueError("identity %s belongs to %s; each client has its own" % (identity, book["clients"][identity]))
+            for row in rows:
+                if book["rows"].setdefault(row, client) != client:
+                    raise ValueError("this row of the access log was already used for another client: " + row)
+        entry = {"result": result, "evidence": name, "receipt_sha256": proof["digest"], "reason": reason, "recorded_utc": life.now(),
+                 "client": proof.get("client", {}).get("name", ""), "installed_head": proof["installed_head"],
+                 "target": ";".join(sorted(proof["observed"])), "command": "; ".join(dict.fromkeys(s["typed"] for s in proof["steps"]))[:300]}
+        if result == "PASS":
+            for c in calls:  # a started job is logged as dispatched; polling it shows the rest
+                if c["result"] == "ALLOW" or c.get("tool") == "job_start" and c["result"] == "DISPATCHING":
+                    book["tools"][c["tool"]] = book["tools"][c["tool"]] or name
+        closed = {h["scenario_id"] for h in state["history"] if h["result"] != "SUSPENDED"}
+        changed = []
+        for cid in criteria:
+            row, owner = book["catalog"][cid], entry_of(cid)
+            if proof["scenario"] != owner and proof["scenario"] not in sources(row):
+                raise ValueError("%s takes no proof from %s" % (cid, proof["scenario"]))
+            if result == "PASS":
+                if owner in closed:
+                    raise ValueError("this entry is closed; use a new run to test it again: " + owner)
+                if row["shown"] == ["cli"]:
+                    if not any(s["on"] in servers for s in proof["steps"]):
+                        raise ValueError(cid + " needs commands typed on the Server")
+                elif not acting:
+                    raise ValueError(cid + " needs a real AI client; Server commands do not replace it")
+                lacks = shows(row["shown"], calls)
+                if lacks:
+                    raise ValueError("%s lacks %s" % (cid, lacks))
+            cells = cells_shown(root, row, proof, calls) if acting or not row["cells"] else []
+            if not cells:
+                raise ValueError("no client or platform of %s is shown by this proof" % cid)
+            if owner in closed:
+                book["late_failures"].append(dict(entry, criterion=cid, cells=cells))
+                changed.append(cid + " after close")
+            else:
+                changed += stage(book, cid, cells, entry)
+        book["attempts"].append(dict(entry, scenario=proof["scenario"], cells=changed, criteria=list(criteria)))
+        life.atomic(ai_path(root), book)
+    return {"recorded": changed, "log_rows": len(rows)}
 
-def read_tsv(root):
-    with canonical(root).open(newline="") as f:
-        reader=csv.DictReader(f,delimiter="\t")
-        if tuple(reader.fieldnames or ())!=FIELDS:raise ValueError("canonical Full TSV schema changed")
-        rows=list(reader)
-    if len(rows)!=116 or len({r["SCENARIO_ID"] for r in rows})!=116:raise ValueError("Full ledger coverage changed")
-    return rows
+
+@cli.serialized
+def block(root, criteria, cells, result, evidence, reason):
+    """Record a proven external limit for named criteria. It is never a PASS and never 'not applicable'."""
+    book = read_ai(root)
+    if result not in cli.BLOCKED:
+        raise ValueError("a blocker is one of: " + ", ".join(sorted(cli.BLOCKED)))
+    cli.blocker(reason)
+    receipt = life.evidence(root, evidence)
+    changed = []
+    for cid in criteria:
+        life.require_active(root, entry_of(cid))
+        wanted = [c for c in book["results"][cid] if not cells or c in cells]
+        changed += stage(book, cid, [c for c in wanted if book["results"][cid][c]["result"] not in FAILED],
+                         {"result": result, "evidence": evidence, "receipt_sha256": receipt["sha256"], "reason": reason, "recorded_utc": life.now()})
+    if not changed:
+        raise ValueError("no open cell was named")
+    life.atomic(ai_path(root), book)
+    return {"recorded": changed}
+
+
+def combine(results):
+    """One result from parts; a failure first, then open work, then blockers."""
+    results = list(results)
+    if any(r in FAILED for r in results):
+        return "FAIL"
+    if any(r in {"NOT_RUN", "IN_PROGRESS"} for r in results):
+        return "NOT_RUN" if set(results) <= {"NOT_RUN", "NOT_APPLICABLE"} else "IN_PROGRESS"
+    odd = [r for r in results if r not in {"PASS", "NOT_APPLICABLE"}]
+    if odd:
+        return "PARTIAL" if "PASS" in results or len(set(odd)) > 1 else odd[0]
+    return "PASS" if "PASS" in results else "NOT_APPLICABLE"
+
+
+def own_criteria(book, sid):
+    return [c for c in book["catalog"] if entry_of(c) == sid]
+
+
+@cli.serialized
+def close(root, sid, cleanup, cleanup_evidence, reason="", failed_targets=None):
+    """End one AI entry. Its result follows from its criteria."""
+    book = read_ai(root)
+    mine = own_criteria(book, sid)
+    if not mine:
+        raise ValueError("not an AI entry: " + sid)
+    result = combine(c["result"] for cid in mine for c in book["results"][cid].values())
+    if result in {"NOT_RUN", "IN_PROGRESS"}:
+        left = ["%s@%s" % (cid, n) for cid in mine for n, c in book["results"][cid].items() if c["result"] == "NOT_RUN"]
+        raise ValueError("%d cells have no result yet, first: %s. Suspend the entry to free its hosts" % (len(left), left[0]))
+    if result == "PASS":
+        names = {a["evidence"] for a in book["attempts"] if a["result"] == "PASS" and set(a["criteria"]) & set(mine)}
+        short = proofs.shortfall(sid, [proofs.load_proof(root, n) for n in sorted(names)])
+        if sid == "AI-A-016":
+            short += ["an allowed call of the MCP tool " + t for t, used in book["tools"].items() if not used]
+        if short:
+            raise ValueError("still missing: " + "; ".join(short))
+        if cleanup not in life.CLEAN:
+            result = "FAIL"
+    if result != "PASS" and not reason:
+        reason = next(c["reason"] for cid in mine for c in book["results"][cid].values() if c["result"] != "PASS" and c.get("reason"))
+    life.close(root, sid, result, cleanup, cleanup_evidence, reason, failed_targets=failed_targets, owner="ai")
+    return {"entry": sid, "result": result}
+
+
+# --- derived rows --------------------------------------------------------------------
+def derive(root):
+    """The canonical rows, computed from the ledgers. Repeatable at any time."""
+    meta, book = read_campaign(root), read_ai(root)
+    rows = {r["SCENARIO_ID"]: r for r in cli.read_ledger(root)}
+    plan, forms = cli.read_criteria(root), companion.read(root)
+    with life.transaction(root) as (state, _):
+        closed = {h["scenario_id"]: h["result"] for h in state["history"] if h["result"] != "SUSPENDED"}
+        open_ = set(state["sessions"]) | set(state.get("suspended", {}))
+    late = {f["criterion"].split(".")[0] for f in plan.get("late_failures", [])}
+    late_ai = {entry_of(f["criterion"]) for f in book["late_failures"]}
+
+    def ended(sid, result):
+        """A result counts only when the lease ended with verified cleanup."""
+        if closed.get(sid) in FAILED:
+            return "FAIL"
+        return result if sid in closed and sid not in open_ or result == "FAIL" else "NOT_RUN" if result == "NOT_RUN" and sid not in open_ else "IN_PROGRESS"
+
+    def ai_part(sid, letter):
+        got = [c["result"] for cid in book["catalog"] if cid.startswith(sid + "." + letter) for c in book["results"][cid].values()]
+        entry = entry_of(sid + ".x")
+        return ["FAIL"] if entry in late_ai else [ended(entry, combine(got))] if got else []
+    out = []
+    for sid, heading in meta["scenarios"].items():
+        needs_ai = sid in life.MIXED or sid in cli.EXCLUDED
+        note, evidence = "", []
+        if sid in cli.EXCLUDED:
+            direct = ai_part(sid, "D")
+        else:
+            row = rows[sid]
+            result = "FAIL" if sid in late else row["RESULT"]
+            started = any(v["result"] != "NOT_RUN" or v.get("attempts") for c, v in plan["results"].items() if c.startswith(sid + "."))
+            result = ("IN_PROGRESS" if started or sid in open_ else "NOT_RUN") if result in {"NOT_RUN", "IN_PROGRESS"} else ended(sid, result)
+            if result == "FUNCTIONAL_PASS_NUMERIC_UNQUALIFIED":
+                # Contract sections 12 and 16: the function under load passes or fails; without an
+                # approved limit only the number stays unqualified, and that is reported apart.
+                result, note = "PASS", NUMERIC
+            direct, evidence = [result], [row["EVIDENCE"]] if row["EVIDENCE"] else []
+            note = note or row["SKIP_REASON"]
+        for da in DA_OF.get(sid, ()):
+            item = forms["results"][da]["server"]
+            direct.append(ended(da, item["result"]))
+            evidence += [item["evidence"]] if item.get("evidence") else []
+        direct = combine(direct)
+        ai = combine(ai_part(sid, "A")) if needs_ai else "NOT_APPLICABLE"
+        names = sorted({c["evidence"] for cid in book["catalog"] if cid.startswith(sid + ".") for c in book["results"][cid].values() if c.get("evidence")})
+        optional = sid == "P-019" and not meta["extended_soak"]
+        scoped = meta["scoped_out"].get(sid)
+        final = combine([direct, ai])
+        if final != "PASS" and not note:
+            note = "; ".join(dict.fromkeys(c["reason"] for cid in book["catalog"] if cid.startswith(sid + ".")
+                                           for c in book["results"][cid].values() if c.get("reason") and c["result"] != "PASS"))[:400]
+        out.append(dict(zip(FIELDS, (
+            sid, meta["use_cases"][sid], "YES", "NO" if "CONDITIONAL" in heading else "YES", direct,
+            "YES" if needs_ai else "NO", ai, final, note, ";".join(dict.fromkeys(evidence + names))))))
+        if optional or scoped or direct == "NOT_APPLICABLE":
+            why = scoped["reason"] if scoped else "optional extended endurance not selected" if optional else rows[sid]["SKIP_REASON"]
+            out[-1].update(APPLICABLE="NO", MANDATORY="NO", DIRECT_RESULT="NOT_APPLICABLE", RETAINED_AI_MCP_REQUIRED="NO",
+                           RETAINED_AI_MCP_RESULT="NOT_APPLICABLE", FINAL_RESULT="NOT_APPLICABLE", BLOCK_REASON=why)
+    return out
+
 
 @cli.serialized
 def checkpoint(root):
-    """Incremental projection. A Direct disposition is not a Full verdict."""
-    meta=read_campaign(root)
-    side={r["SCENARIO_ID"]:r for r in cli.read_ledger(root)}
-    plan=cli.read_criteria(root)
-    with life.transaction(root,audit=True) as (state,_):
-        active=set(state["sessions"]);suspended=set(state.get("suspended",{}))
-        ended={x["scenario_id"]:x for x in state["history"] if x["result"]!="SUSPENDED"}
-    if canonical(root).exists():rows=read_tsv(root)
-    else:
-        rows=[]
-        for sid,v in meta["plan"].items():
-            optional=sid=="P-019" and not meta["extended_soak"]
-            rows.append(dict(SCENARIO_ID=sid,USE_CASE_ID="OPTIONAL-P019" if optional else "PENDING",APPLICABLE="NO" if optional else "YES",
-              MANDATORY="NO" if optional or "CONDITIONAL" in v["heading"] else "YES",
-              DIRECT_RESULT="NOT_APPLICABLE" if optional else "NOT_RUN",
-              RETAINED_AI_MCP_REQUIRED="YES" if v["ai_required"] else "NO",
-              RETAINED_AI_MCP_RESULT="NOT_APPLICABLE" if optional or not v["ai_required"] else "NOT_RUN",
-              FINAL_RESULT="NOT_APPLICABLE" if optional else "NOT_RUN",
-              BLOCK_REASON="Optional extended endurance not selected" if optional else "",EVIDENCE=""))
-    for row in rows:
-        sid=row["SCENARIO_ID"]
-        if sid in ended:
-            # A crash after writing the projection but before lifecycle closure leaves
-            # no false close: final readiness also requires all actual history entries.
-            continue
-        if row["APPLICABLE"]=="NO":continue
-        if meta["plan"][sid]["cli_criteria"]:
-            status=side[sid]["RESULT"]
-            if status=="NOT_RUN" and any(v["result"]!="NOT_RUN" or v.get("attempts") for k,v in plan["results"].items() if k.startswith(sid+".")):
-                status="IN_PROGRESS"
-            row["DIRECT_RESULT"]=status
-            if side[sid]["EVIDENCE"]:row["EVIDENCE"]=side[sid]["EVIDENCE"]
-        if row["DIRECT_RESULT"]!="NOT_RUN" or sid in active|suspended:
-            row["FINAL_RESULT"]="IN_PROGRESS"
-    write_tsv(canonical(root),rows)
-    return {"run_id":root.name,"source_head":meta["source_head"],"canonical_rows":len(rows),
-            "pending":[r["SCENARIO_ID"] for r in rows if r["FINAL_RESULT"] in {"NOT_RUN","IN_PROGRESS"}],
-            "full_verdict_not_generated":True}
+    rows = derive(root)
+    write_table(cli.safe_root(root) / "ledger/scenario-results.tsv", FIELDS, rows)
+    count = {}
+    for r in rows:
+        count[r["FINAL_RESULT"]] = count.get(r["FINAL_RESULT"], 0) + 1
+    return {"rows": len(rows), "final": count}
+
 
 @cli.serialized
-def scope_out(root,sid,use_case,notice,cleanup_evidence=""):
-    """Explicit conditional nonapplicability only; never a substitute for absent lab/credentials."""
-    meta=read_campaign(root)
-    if sid!="P-020" and not sid.startswith("X-"):
-        raise ValueError("only the original conditional Plugin or impairment scenario may be scoped out here")
-    if sid not in meta["plan"] or "CONDITIONAL" not in meta["plan"][sid]["heading"] and sid!="P-020":
-        raise ValueError("not an original conditional scenario")
-    if not use_case.strip():raise ValueError("use-case ID required")
-    ref=life.evidence(root,notice);v=json.loads((root/notice).read_text())
-    if any(v.get(k)!=x for k,x in {"run_id":meta["run_id"],"source_head":meta["source_head"],"scenario_id":sid}.items()):
-        raise ValueError("scope decision belongs to another run")
-    if not all(str(v.get(k,"")).strip() for k in ("owner_decision_reference","reason","product_scope_evidence")):
-        raise ValueError("explicit owner-reviewed product scope decision and evidence needed")
-    life.evidence(root,v["product_scope_evidence"])
-    with life.transaction(root) as (state,_):
-        all_history=[h for h in state["history"] if h["scenario_id"]==sid]
-        history=[h for h in all_history if h["result"]!="SUSPENDED"]
-        active=sid in state["sessions"]
-        expected=state["plan"][sid]["criteria"]
-    if history:raise ValueError("cannot waive an observed completed scenario")
-    if sid=="P-020":
-        direct=next(r for r in cli.read_ledger(root) if r["SCENARIO_ID"]==sid)
-        if direct["RESULT"]!="NOT_APPLICABLE" or not direct["SKIP_REASON"].startswith("INFRASTRUCTURE_UNSUPPORTED:") or not active:
-            raise ValueError("impairment requires the original actual unsupported-infrastructure disposition and lease")
-    elif active or all_history:
-        raise ValueError("review and clean an already-started Plugin scenario, do not silently waive it")
-    directory=root/"ledger/full-roles";directory.mkdir(mode=0o700,exist_ok=True)
-    scope=directory/f"{sid}-scope.json"
-    if scope.exists():raise ValueError("scope decision frozen")
-    life.atomic(scope,{"notice":ref,"reason":v["reason"],"run_id":meta["run_id"],"source_head":meta["source_head"]})
-    rows=read_tsv(root)
-    row=next(r for r in rows if r["SCENARIO_ID"]==sid)
-    row.update(USE_CASE_ID=use_case,APPLICABLE="NO",MANDATORY="NO",DIRECT_RESULT="NOT_APPLICABLE",
-               RETAINED_AI_MCP_REQUIRED="NO",RETAINED_AI_MCP_RESULT="NOT_APPLICABLE",
-               FINAL_RESULT="NOT_APPLICABLE",BLOCK_REASON=v["reason"],EVIDENCE=notice)
-    if sid=="P-020":
-        files=[]
-        for role in ("direct","ai"):
-            f=directory/f"{sid}-{role}-scope.json"
-            life.atomic(f,{"scenario_id":sid,"role":role,"criteria":[
-                {"id":k,"result":"NOT_APPLICABLE","reason":v["reason"],"evidence":notice,"targets":[]} for k in expected]})
-            files.append(str(f.relative_to(root)))
-        life.close(root,sid,"NOT_APPLICABLE","DONE",cleanup_evidence,v["reason"],dict(zip(("direct","ai"),files)),
-                   commit_parent=lambda:write_tsv(canonical(root),rows))
-    else:write_tsv(canonical(root),rows)
-    return {"scenario":sid,"scope":"NOT_APPLICABLE","release_pass":False}
+def scope_out(root, sid, decision, evidence):
+    """Leave out one conditional Plugin scenario by a written owner decision. A missing client, host or token is not one."""
+    meta = read_campaign(root)
+    if "CONDITIONAL" not in meta["scenarios"].get(sid, "") or not sid.startswith("X-"):
+        raise ValueError("only a conditional Plugin scenario of the contract can be left out")
+    if not re.search(r"https?://\S+|OWNER-\S+", decision) or len(decision) < 30:
+        raise ValueError("name the owner decision with its link and the product scope that it states")
+    with life.transaction(root) as (state, _):
+        if sid in state["sessions"] or any(h["scenario_id"] == sid for h in state["history"]):
+            raise ValueError("the scenario was started; finish it")
+    meta["scoped_out"][sid] = {"reason": decision, "receipt": life.evidence(root, evidence), "utc": life.now()}
+    life.atomic(campaign_path(root), meta)
+    return {"scoped_out": sorted(meta["scoped_out"])}
 
 
-def status(root):
-    meta=read_campaign(root);rows=read_tsv(root);cli_result=companion.summary(root)
-    with life.transaction(root,audit=True) as (state,_):
-        done={h["scenario_id"]:h["result"] for h in state["history"] if h["result"]!="SUSPENDED"}
-        for h in state["history"]:
-            for rec in h.get("role_receipts",{}).values():
-                rr=json.loads((root/rec["path"]).read_text())
-                if "input_receipt" in rr and life.evidence(root,rr["input_receipt"]["path"])!=rr["input_receipt"]:
-                    raise ValueError("actual persona receipt changed")
-                for g in rr.get("criteria",[]):
-                    if "evidence_sha256" in g and life.evidence(root,g["evidence"])["sha256"]!=g["evidence_sha256"]:
-                        raise ValueError("actual persona effect evidence changed")
-                for e in rr.get("client_evidence_hashes",{}).values():
-                    if life.evidence(root,e["path"])!=e:raise ValueError("actual client witness changed")
-    # Exact contract must belong to candidate for a final submission.
-    import subprocess
-    git=subprocess.run(["git","-C",str(ROOT),"show",meta["source_head"]+":docs/FULL_USER_E2E_SCENARIOS.md"],capture_output=True)
-    contract_bound=git.returncode==0 and hashlib.sha256(git.stdout).hexdigest()==meta["contract_sha256"]
-    scoped=set()
-    for row in rows:
-        sid=row["SCENARIO_ID"]
-        if row["APPLICABLE"]=="NO" and sid!="P-019":
-            f=root/"ledger/full-roles"/(sid+"-scope.json")
-            if not f.is_file():raise ValueError("unverified conditional scope decision")
-            v=json.loads(f.read_text())
-            if v["source_head"]!=meta["source_head"] or v["run_id"]!=root.name or life.evidence(root,v["notice"]["path"])!=v["notice"]:
-                raise ValueError("conditional scope proof changed")
-            scoped.add(sid)
-    expected={s for s in meta["plan"] if (s!="P-019" or meta["extended_soak"]) and s not in scoped}
-    required=expected|set(DA_OWNER)
-    open_cases=sorted(required-set(done))
-    row_gaps=[r["SCENARIO_ID"] for r in rows if r["APPLICABLE"]=="YES" and
-              (r["FINAL_RESULT"]!="PASS" or r["DIRECT_RESULT"]!="PASS" or
-               r["RETAINED_AI_MCP_REQUIRED"]=="YES" and r["RETAINED_AI_MCP_RESULT"]!="PASS")]
-    # No release summary is generated; canonical validator and A-016 findings/trace are still mandatory.
-    return {"run_id":root.name,"pass_name":meta["pass_name"],"source_head":meta["source_head"],
-            "canonical_rows":len(rows),"unfinished_leases":open_cases,"full_role_gaps":row_gaps,
-            "direct_projection":cli_result,"contract_in_candidate":contract_bound,
-            "full_ready_for_existing_audit":contract_bound and not open_cases and not row_gaps and
-                 cli_result["ALL_CLI_USER_JOURNEYS_PASS"] and all(done.get(s)=="PASS" for s in required),
-            "FULL_USER_E2E_PASS":False,"release_pass":False}
+# --- trace, checks and the second pass ----------------------------------------------------
+@cli.serialized
+def trace(root):
+    """Command trace of A-016 from the proofs: one row for each form, and for each AI scenario its own Server commands."""
+    rows = {r["SCENARIO_ID"]: r for r in derive(root)}
+    forms, book = companion.read(root), read_ai(root)
+    cache, merged = {}, {}
 
-def trace_draft(root):
-    """Actual Direct receipt projection for A-016 review; no fabricated AI trace."""
-    meta=read_campaign(root); book=companion.read(root); rows={r["SCENARIO_ID"]:r for r in read_tsv(root)}
-    out=[]
-    for fid,form in book["plan"]["commands"].items():
-        owner=form["primary"]; sid=DA_OWNER.get(owner,owner)
-        row=rows[sid]
-        for cell in form["cells"]:
-            proof=book["results"][fid].get(cell,{"result":"UNASSIGNED"})
-            out.append({"form_id":fid,"form":form["form"],"platform_or_role":cell,
-                "recorded_primary":owner,"canonical_scenario_candidate":sid,
-                "use_case_candidate":row["USE_CASE_ID"],"direct_result":proof["result"],
-                "direct_evidence":proof.get("evidence"),"direct_receipt_sha256":proof.get("receipt_sha256"),
-                "actual_command":proof.get("command"),"observed_target":proof.get("target"),
-                "discovery_source":"REVIEW_REQUIRED","retained_ai_mcp_result":"REVIEW_REQUIRED",
-                "notice":"Auditor must verify actual discovery, same state and applicable actual AI proof; not canonical PASS trace"})
-    return {"run_id":root.name,"source_head":meta["source_head"],"forms":out,"review_required":True}
+    def proof(name):
+        if name not in cache:
+            cache[name] = json.loads((cli.safe_root(root) / name).read_text(encoding="utf-8"))
+        return cache[name]
+
+    def found(names, path):
+        for name in names:
+            for step in proof(name).get("steps", []):
+                if not path or proofs.words(step["typed"])[:len(path)] == path or path == proofs.words(step["typed"])[1:1 + len(path)]:
+                    return step.get("found_by", proof(name).get("found_by", ""))
+        return ""
+
+    def add(text, sid, role, names, path):
+        """The gate wants one row for each command and scenario; equal texts of two forms are joined."""
+        if rows[sid]["APPLICABLE"] == "NO":
+            return
+        item = merged.setdefault((text, sid), {"roles": [], "names": [], "passed": True, "found": ""})
+        item["roles"] += [r for r in role if r not in item["roles"]]
+        item["names"] += [n for n in names if n not in item["names"]]
+        item["passed"] &= bool(names)
+        item["found"] = item["found"] or found(names, path)
+    owner = {da: sid for sid, das in DA_OF.items() for da in das}
+    for fid, form in forms["plan"]["commands"].items():
+        got = forms["results"][fid]
+        passed = all(got.get(c, {}).get("result") == "PASS" for c in form["cells"])
+        add(form["form"], owner.get(form["primary"], form["primary"]), form["cells"],
+            sorted({got[c]["evidence"] for c in form["cells"]}) if passed else [], form["path"].split())
+    have = {sid for _, sid in merged}
+    plan = cli.read_criteria(root)
+    for sid, row in rows.items():
+        if sid in have or row["RETAINED_AI_MCP_REQUIRED"] != "YES" and sid not in {"O-013", "O-014"}:
+            continue
+        names = sorted({c["evidence"] for cid in book["catalog"] if cid.startswith(sid + ".D") for c in book["results"][cid].values() if c["result"] == "PASS"}
+                       | {a["evidence"] for c, v in plan["results"].items() if c.startswith(sid + ".") for a in v.get("attempts", []) if a["result"] == "PASS"})
+        typed = list(dict.fromkeys(" ".join(proofs.words(s["typed"])) for n in names for s in proof(n)["steps"]))
+        for text in typed[:12] or ["(no Server command recorded)"]:
+            add(text, sid, ["server"], names, proofs.words(text) if typed else [])
+    out, gaps = [], []
+    for (text, sid), item in merged.items():
+        needs_ai = rows[sid]["RETAINED_AI_MCP_REQUIRED"] == "YES"
+        ai = sorted({c["evidence"] for cid in book["catalog"] if cid.startswith(sid + ".A") for c in book["results"][cid].values() if c["result"] == "PASS"})
+        direct, retained = "PASS" if item["passed"] else "NOT_RUN", ("PASS" if ai else "NOT_RUN") if needs_ai else "NOT_APPLICABLE_WITH_REASON"
+        out.append(dict(zip(TRACE_FIELDS, (
+            text, item["found"], rows[sid]["USE_CASE_ID"], sid, "+".join(item["roles"]), direct, ";".join(item["names"][:6]), retained,
+            ";".join(ai[:6]) if needs_ai else "", "" if needs_ai else "Direct CLI scenario without AI Identity, AI Access, OAuth or MCP"))))
+        if direct != "PASS" or not item["found"] or retained == "NOT_RUN":
+            gaps.append("%s [%s]" % (text, sid))
+    write_table(cli.safe_root(root) / "ledger/cli-command-traceability.tsv", TRACE_FIELDS, out)
+    return {"rows": len(out), "incomplete": len(gaps), "first": gaps[:10]}
+
+
+def gate():
+    spec = importlib.util.spec_from_file_location("_drlink_release_gate", GATE)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def verify(root):
+    """Everything that would stop the release gate, before anybody writes the final record."""
+    meta, rows = read_campaign(root), derive(root)
+    folder = cli.safe_root(root) / "ledger"
+    problems = []
+    if read_table(folder / "scenario-results.tsv", FIELDS) != rows:
+        problems.append("scenario-results.tsv is not current; run checkpoint")
+    shown = git("show", meta["source_head"] + ":docs/FULL_USER_E2E_SCENARIOS.md")
+    if shown.returncode or hashlib.sha256(shown.stdout).hexdigest() != meta["contract_sha256"]:
+        problems.append("the candidate does not contain the contract of this run")
+    with life.transaction(root, audit=True) as (state, _):
+        problems += ["open lease or suspended work: " + s for s in sorted(set(state["sessions"]) | set(state.get("suspended", {})))]
+        problems += ["cleanup not proven: " + a for a in sorted(state["quarantine"])]
+    findings = read_table(folder / "findings.tsv", FINDING_FIELDS)
+    plan, forms, book = cli.read_criteria(root), companion.read(root), read_ai(root)
+    failures = [a["evidence"] for v in plan["results"].values() for a in v.get("attempts", []) if a["result"] in FAILED]
+    failures += [a["evidence"] for a in [*plan.get("late_failures", []), *forms["attempts"], *book["attempts"], *book["late_failures"]] if a["result"] in FAILED]
+    known = " ".join(f["EVIDENCE"] for f in findings)
+    problems += ["failure without a row in findings.tsv: " + n for n in sorted(set(failures)) if n not in known]
+    check, finals = gate(), [r["FINAL_RESULT"] for r in rows]
+    counts = {"total": len(rows), "pass": finals.count("PASS"), "fail": sum(f in {"FAIL", "PARTIAL", "FAIL_PRECONDITION"} for f in finals),
+              "blocked": sum(f.startswith("BLOCKED") for f in finals)}
+    record = {"evidence_root": str(cli.safe_root(root)), "scenario_counts": counts, "finding_counts": check._finding_counts(findings)}
+    problems += check._validate_full_ledgers(record, ROOT, meta["pass_name"])
+    return {"run_id": meta["run_id"], "pass_name": meta["pass_name"], "source_head": meta["source_head"], "ledgers_ready_for_release_gate": not problems,
+            "problems": len(problems), "first": problems[:25], **record,
+            "numeric_not_qualified": [r["SCENARIO_ID"] for r in rows if r["BLOCK_REASON"] == NUMERIC],
+            "not_decided_here": "Reviewer reads the evidence; scripts/check-pre-release-exhaustive-gates.py decides"}
+
+
+def receipts(root):
+    """Digest of every proof that a run used."""
+    book, plan, forms = read_ai(root), cli.read_criteria(root), companion.read(root)
+    used = [*book["attempts"], *forms["attempts"], *[a for v in plan["results"].values() for a in v.get("attempts", [])]]
+    return {a["receipt_sha256"] for a in used if a["result"] == "PASS"} | {"row " + r for r in book["rows"]}
+
+
+def pair(first, second):
+    """PASS1 and PASS2 must be complete runs of one candidate that share nothing."""
+    one, two = read_campaign(first), read_campaign(second)
+    problems = []
+    if (one["pass_name"], two["pass_name"]) != ("PASS1", "PASS2") or cli.safe_root(first) == cli.safe_root(second):
+        problems.append("name the PASS1 directory first and a different PASS2 directory second")
+    for key in ("source_head", "contract_sha256", "ai_catalog_sha256"):
+        if one[key] != two[key]:
+            problems.append("the runs differ in " + key)
+    same = receipts(first) & receipts(second)
+    if same:
+        problems.append("%d proofs or log rows are used in both runs" % len(same))
+    for root in (first, second):
+        report = verify(root)
+        if not report["ledgers_ready_for_release_gate"]:
+            problems.append("%s has %d open problems, first: %s" % (report["pass_name"], report["problems"], report["first"][0]))
+    return {"independent_and_complete": not problems, "problems": problems}
 
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("action",choices=["init","checkpoint","finish","scope-out","trace-draft","status"])
-    p.add_argument("--run-root",required=True,type=Path);p.add_argument("--source-head",default="")
-    p.add_argument("--pass-name",choices=["PASS1","PASS2"]);p.add_argument("--extended-soak",action="store_true")
-    for n in ("scenario-id","use-case-id","cleanup","cleanup-evidence","reason","ai-receipt","direct-receipt","scope-receipt"):p.add_argument("--"+n,default="")
-    a=p.parse_args();root=life.safe_root(a.run_root)
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("action", choices=["init", "apply", "block", "close", "checkpoint", "scope-out", "trace", "verify", "pair"])
+    p.add_argument("--run-root", required=True, type=Path)
+    p.add_argument("--source-head", default="")
+    p.add_argument("--pass-name", choices=["PASS1", "PASS2"])
+    p.add_argument("--extended-soak", action="store_true")
+    p.add_argument("--second-run", type=Path, help="PASS2 directory for pair")
+    p.add_argument("--result", default="PASS")
+    for name in ("scenario-id", "proof", "criteria", "cells", "evidence", "reason", "cleanup", "cleanup-evidence", "failed-targets"):
+        p.add_argument("--" + name, default="")
+    a = p.parse_args()
+    listed = [c for c in a.criteria.split(",") if c]
     try:
-        if a.action=="init":out=init(root,a.source_head,a.pass_name,hosts.load(),a.extended_soak)
-        elif a.action=="checkpoint":out=checkpoint(root)
-        elif a.action=="finish":out=finish(root,a.scenario_id,a.use_case_id,a.cleanup,a.cleanup_evidence,a.reason,a.ai_receipt,a.direct_receipt)
-        elif a.action=="scope-out":out=scope_out(root,a.scenario_id,a.use_case_id,a.scope_receipt,a.cleanup_evidence)
-        elif a.action=="trace-draft":out=trace_draft(root)
-        else:out=status(root)
-        print(json.dumps(out,ensure_ascii=False))
-    except (ValueError,OSError,KeyError,TypeError) as exc:p.exit(2,"FULL_E2E_CAMPAIGN_ERROR: "+str(exc)+"\n")
-if __name__=="__main__":main()
+        out = {"init": lambda: init(a.run_root, a.source_head, a.pass_name, registry.load(), a.extended_soak),
+               "apply": lambda: apply(a.run_root, a.proof, listed, a.result, a.reason),
+               "block": lambda: block(a.run_root, listed, [c for c in a.cells.split(",") if c], a.result, a.evidence, a.reason),
+               "close": lambda: close(a.run_root, a.scenario_id, a.cleanup, a.cleanup_evidence, a.reason, [x for x in a.failed_targets.split(";") if x]),
+               "checkpoint": lambda: checkpoint(a.run_root),
+               "scope-out": lambda: scope_out(a.run_root, a.scenario_id, a.reason, a.evidence),
+               "trace": lambda: trace(a.run_root), "verify": lambda: verify(a.run_root),
+               "pair": lambda: pair(a.run_root, a.second_run)}[a.action]()
+        print(json.dumps(out, ensure_ascii=False, indent=1))
+    except (ValueError, OSError, KeyError, TypeError) as exc:
+        p.exit(2, "FULL_E2E_CAMPAIGN_ERROR: %s\n" % exc)
+    if a.action == "verify" and not out["ledgers_ready_for_release_gate"] or a.action == "pair" and not out["independent_and_complete"]:
+        return 3
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -24,14 +24,17 @@ import e2e_host_inventory as registry
 # Lock modes come from the execution plan, so the document and the lease tool
 # cannot disagree. '<alias>#<plane>' is a part of one Server that a shared lane
 # can own alone (Internet Access policy, enrollment capacity).
-ISOLATED = frozenset(s for s,r in execution.PLAN.items() if r['lock'] in {'S','IA','EN'})
+ISOLATED = frozenset(s for s,r in execution.PLAN.items() if r['lock'] in {'S','L','IA','EN'})
 AI_ONLY = frozenset({'U-007','U-011','O-013','O-014','A-006','C-006','P-011',
                      'X-001','X-002','X-003','X-004','X-005','X-007','X-008','X-009','X-010'})
 MCP_ONLY = AI_ONLY-{'O-013','O-014'}
-# In a unified campaign these Direct administration cells prepare and use
-# the actual dedicated MCP Server instead of recreating its configuration on F.
-UNIFIED_MCP_DA=frozenset({'DA-01','DA-02','DA-03','DA-04','DA-05','DA-06','DA-08','DA-10'})
 MIXED = frozenset({'U-003','U-009','U-013','A-004','A-007','A-009','A-011','A-012','A-016','S-017','S-024','C-015','P-023','P-024'})
+# One Full campaign gives the AI part of a mixed scenario its own lease, so the
+# Direct part keeps its lock on the functional Server and both run side by side.
+AI_PARTS = {'AI-'+s:s for s in sorted(MIXED)}
+# AI administration that prepares the MCP Server which the AI lane then uses.
+MCP_DA = frozenset({'DA-01','DA-02','DA-03','DA-04','DA-05','DA-06','DA-08','DA-10'})
+WITH_MCP = ('full','campaign')
 BLOCKED = frozenset({'BLOCKED_ENVIRONMENT','BLOCKED_TOOLING','BLOCKED_PLATFORM_DENIAL','BLOCKED_MANAGEMENT_PATH'})
 TERMINAL = BLOCKED | {'PASS','FAIL','PARTIAL','FAIL_PRECONDITION','MEASURED_NOT_QUALIFIED',
                      'FUNCTIONAL_PASS_NUMERIC_UNQUALIFIED','NOT_APPLICABLE'}
@@ -75,10 +78,10 @@ def owned_by(resources, alias):
     """Lease keys of one host: the host itself and its planes."""
     return {k for k in resources if k==alias or k.startswith(alias+'#')}
 
-def initialize(root, ids, data, mode, criteria=None, unified=False):
+def initialize(root, ids, data, mode, criteria=None):
     if data is None: return None
     root=safe_root(root)
-    if mode not in ('cli','full'): raise ValueError('unknown mode')
+    if mode not in ('cli','full','campaign'): raise ValueError('unknown mode')
     rows=registry.assigned(data)
     recovery=[r['ssh_alias'] for r in rows if r['role']=='server' and 'recovery-server' in r.get('test_roles',[])]
     func=[r['ssh_alias'] for r in rows if r['role']=='server' and r['ssh_alias'] not in recovery]
@@ -87,8 +90,11 @@ def initialize(root, ids, data, mode, criteria=None, unified=False):
     plan={}
     for sid in ids:
         if mode=='cli' and sid in MCP_ONLY: continue
-        ai=mode=='full' and (sid in MCP_ONLY or (unified and sid in UNIFIED_MCP_DA))
-        mixed=mode=='full' and (sid in MIXED or (unified and not ai and sid+'.AI' in (criteria or {})))
+        ai=mode in WITH_MCP and sid in MCP_ONLY or mode=='campaign' and (sid in AI_PARTS or bool(mcp) and sid in MCP_DA)
+        mixed=mode=='full' and sid in MIXED
+        # In a campaign each entry owns the criteria of its own role only.
+        mine=[k for k in (criteria or {}) if k.startswith(AI_PARTS.get(sid,sid)+'.') and
+              (mode!='campaign' or sid in MCP_ONLY or k.split('.')[1].startswith('A')==(sid in AI_PARTS))]
         # A scenario that rebuilds a Server may use the recovery Server instead,
         # so it does not stop every other lane of the functional Server.
         servers=func+(recovery if execution.rebuilds_server(sid) else [])
@@ -108,14 +114,14 @@ def initialize(root, ids, data, mode, criteria=None, unified=False):
         plan[sid]={'server_lane':'mcp' if ai else 'functional+mcp' if mixed else 'functional',
                    'candidate_aliases':sorted(set(candidates)),
                    'role_candidates':role_candidates,
-                   'criteria':sorted(k for k in (criteria or {}) if k.startswith(sid+'.')),
+                   'criteria':sorted(mine),
                    'cells':{k:execution.required_cells(k,[r for r in rows if r['role'] in ('agent','native-agent')])[0]
-                            for k in (criteria or {}) if k.startswith(sid+'.') and not k.endswith('.AI')},
+                            for k in mine if k.split('.')[1].isdigit()},
                    'functional_servers':[] if ai else servers,
                    'planes':execution.server_resources(sid)[1],
                    'mcp_servers':mcp if ai or mixed else [],
                    'server_access':'shared' if sid in ISOLATED and not mixed else 'exclusive'}
-    state={'version':1,'mode':mode,'unified_full':bool(unified),'plan':plan,'plan_sha256':digest(plan),
+    state={'version':1,'mode':mode,'plan':plan,'plan_sha256':digest(plan),
            'inventory_sha256':digest(data),'sessions':{},'suspended':{},'history':[],'quarantine':{}}
     p=path(root)
     fd=os.open(p,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
@@ -219,7 +225,7 @@ def claim(data,frozen,index,root,sid,targets,observe_only,prepare=False,first=Fa
     rule=data['plan'][sid]
     if not targets or len(set(targets))!=len(targets) or not set(targets)<=set(rule['candidate_aliases']):
         raise ValueError('targets must be actual canonical assigned candidates')
-    allowed={r['ssh_alias'] for r in registry.assigned(frozen,registry.ACTIVE | (registry.FULL_ONLY if data['mode']=='full' else set()))}
+    allowed={r['ssh_alias'] for r in registry.assigned(frozen,registry.ACTIVE | (registry.FULL_ONLY if data['mode'] in WITH_MCP else set()))}
     if not set(targets)<=allowed and not observe_only:
         raise ValueError('candidate is mapped but not authorized for mutation; select explicit current-run assignment')
     if first and rule['functional_servers'] and not set(targets)&set(rule['functional_servers']):
@@ -339,7 +345,7 @@ def available(root,sid):
     root=safe_root(root)
     with controller_index() as index, local_transaction(root) as (data,frozen):
         rule=data['plan'][sid]
-        allowed={r['ssh_alias']:r for r in registry.assigned(frozen,registry.ACTIVE | (registry.FULL_ONLY if data['mode']=='full' else set()))}
+        allowed={r['ssh_alias']:r for r in registry.assigned(frozen,registry.ACTIVE | (registry.FULL_ONLY if data['mode'] in WITH_MCP else set()))}
         free=[]; busy=[]; candidates=[]
         for alias in rule['candidate_aliases']:
             if alias not in allowed:
@@ -398,7 +404,7 @@ def active(root,sid):
         entry=data['sessions'].get(sid)
         return entry.copy() if entry else None
 
-def close(root,sid,result,cleanup,cleanup_evidence,reason='',role_receipts=None,commit_parent=None,failed_targets=None,unified_da=False):
+def close(root,sid,result,cleanup,cleanup_evidence,reason='',role_receipts=None,commit_parent=None,failed_targets=None,owner='direct'):
     if result not in TERMINAL:raise ValueError('terminal disposition required')
     if cleanup not in CLEAN|{'FAILED','BLOCKED_HOST'}:raise ValueError('explicit cleanup disposition required')
     receipt=evidence(root,cleanup_evidence)
@@ -413,12 +419,9 @@ def close(root,sid,result,cleanup,cleanup_evidence,reason='',role_receipts=None,
         if not entry:raise ValueError('no active scenario to close')
         if entry.get('observe_only') and result not in BLOCKED|{'PARTIAL','FAIL','FAIL_PRECONDITION'}:
             raise ValueError('observation-only lease cannot qualify product completion')
-        if data.get('unified_full'):
-            if sid.startswith('DA-'):
-                if not unified_da: raise ValueError('unified DA closure must use companion')
-            elif commit_parent is None:
-                raise ValueError('unified Full closure must use full_e2e_campaign finish')
-        if data['mode']=='full' and not (data.get('unified_full') and sid.startswith('DA-')):
+        if data['mode']=='campaign' and owner!=('ai' if sid in MCP_ONLY or sid in AI_PARTS else 'da' if sid.startswith('DA-') else 'direct'):
+            raise ValueError('this entry is closed by its own ledger tool')
+        if data['mode']=='full':
             # These are receipts for the separately evaluated personas, not a
             # replacement for the authoritative Full User acceptance validator.
             if not role_receipts or set(role_receipts)!={'direct','ai'}:
@@ -492,7 +495,8 @@ def main():
         elif a.action=='recover':out=recover(a.run_root,a.target,a.cleanup_evidence)
         elif a.action=='suspend':
             with transaction(a.run_root) as (data,_):
-                if data['mode']!='full':raise ValueError('use CLI inventory suspend, which also marks the scenario row')
+                if data['mode']!='full' and a.scenario_id not in {**dict.fromkeys(MCP_ONLY),**AI_PARTS} and not a.scenario_id.startswith('DA-'):
+                    raise ValueError('use CLI inventory suspend, which also marks the scenario row')
             out=suspend(a.run_root,a.scenario_id,a.continuation,a.cleanup,a.cleanup_evidence,
                         [x for x in a.failed_targets.split(';') if x])
         elif a.action=='owners':

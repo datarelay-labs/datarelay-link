@@ -27,11 +27,13 @@ DOC = ROOT / "docs"
 # X    alone on the Server
 # D    alone on a Server that may be reinstalled: the recovery Server when the
 #      owner assigned one, otherwise the functional Server
-# M    MCP Server lane of the full profile
-LOCKS = {"S", "IA", "EN", "X", "D", "M"}
+# L    the soak: shared with scenarios that only read, away from every change.
+#      Contract section 12 asks to overlap read-only work with the soak.
+# M    MCP Server lane of a Full campaign
+LOCKS = {"S", "IA", "EN", "X", "D", "L", "M"}
 # A shared lane that depends on one of these planes takes it shared, so an
 # exclusive owner of the plane keeps it away.
-PLANE = {"IA": "ia", "EN": "enroll"}
+PLANE = {"IA": "ia", "EN": "enroll", "L": "change"}
 USES_PLANE = {"O-002": ("enroll", "ia"), "O-003": ("enroll",), "S-023": ("enroll", "ia"),
               "O-011": ("enroll", "ia"), "O-009": ("ia",)}
 
@@ -146,7 +148,7 @@ P-008  W7  W7  X   l          2 P-002                     10  0 1 load
 P-009  W7  W7  X   P          1 C-004                     20  0 3 load
 P-010  W7  W7  X   l          2 U-006                     15  0 3 load
 P-012  W7  W7  X   P          1 C-008                     30  0 1 load
-P-013  W7  W7  X   P          1 P-008                     75  0 0 load
+P-013  W7  W7  L   P          1 P-008                     75  0 0 load
 P-014  W7  W7  D   l          2 A-009                     45  0 1 load
 P-015  W7  W7  X   P          1 P-009                     15  0 3 load
 P-016  W7  W7  X   P          1 P-015                     10  0 1 load
@@ -158,10 +160,10 @@ P-021  W7  W7  X   l          3 P-005                     25  0 2 load
 P-022  W7  W7  X   P          1 P-015                     15  0 1 load
 P-023  W7  W7  X   P          1 P-022                     30  0 2 load
 P-024  W7  W7  X   P          1 P-013                     30  0 3 load
-A-016  W8  W8  S   l,w,m      1 U-013                     40 15 0 read
-U-007  W3  W3  M   l          1 A-006                     60  0 0 ai
-U-011  W3  W3  M   l,w,m      1 U-007                     80 40 0 ai
-A-006  W3  W3  M   l          1 -                        120  0 0 ai
+A-016  W8  W8  S   l,w,m      1 S-025                     40 15 0 read
+U-007  W3  W3  M   l          1 A-006                     90  0 0 ai
+U-011  W3  W3  M   l,w,m      1 U-007                     90 50 0 ai
+A-006  W3  W3  M   l          1 DA-04                     75  0 0 ai
 C-006  W3  W3  M   l          3 U-007                     40  0 0 ai
 P-011  W7  W7  M   l          3 C-006                     20  0 5 ai
 X-001  W8  W8  M   l          1 U-007                     10  0 0 ai
@@ -183,6 +185,25 @@ DA-07  W6  W6  X   l          1 DA-06,A-019               35  0 0 ai
 DA-08  W3  W3  X   l          1 DA-06                     30  0 0 ai
 DA-09  W6  W6  D   l          1 DA-05,A-009               45  0 0 ai
 DA-10  W3  W3  X   -          1 DA-05,DA-08               30  0 0 ai
+"""
+
+# AI part of each scenario that has a Direct and an AI side. In a Full campaign
+# it is an entry of its own on the MCP Server, beside the Direct part.
+AI_PART_TEXT = """
+AI-U-003  W3  W3  M   l          1 A-006                     15  0 0 ai
+AI-A-004  W3  W3  M   l          1 A-006                     15  0 0 ai
+AI-A-007  W3  W3  M   -          1 A-006                     10  0 0 ai
+AI-A-012  W3  W3  M   l          1 A-006                     20  0 0 ai
+AI-U-009  W4  W4  M   l          1 U-007                     15  0 0 ai
+AI-S-017  W4  W4  M   l          1 AI-U-009                  25  0 0 ai
+AI-A-011  W4  W4  M   l          1 AI-S-017                  25  0 0 ai
+AI-S-024  W5  W5  M   l          1 U-011                     20  0 0 ai
+AI-C-015  W5  W5  M   l          1 C-006                     30  0 0 ai
+AI-A-009  W6  W6  M   l          1 U-011                     30  0 0 ai
+AI-P-023  W7  W7  M   l          1 P-011                     15  0 0 ai
+AI-P-024  W7  W7  M   l          1 P-011                     15  0 0 ai
+AI-U-013  W8  W8  M   -          1 U-007                     25  0 0 ai
+AI-A-016  W8  W8  M   -          1 AI-U-013                  25  0 0 ai
 """
 
 # Criteria whose platforms or fixtures differ from their scenario row.
@@ -359,7 +380,7 @@ ESTATE = {
 
 def _parse():
     rows = {}
-    for line in PLAN_TEXT.strip().splitlines():
+    for line in (PLAN_TEXT.strip() + AI_PART_TEXT).splitlines():
         if line.startswith("#"):
             continue
         sid, wave, close, lock, cells, linux, after, core, cell, cases, kind = line.split()
@@ -378,9 +399,11 @@ def server_resources(sid):
     """Lock mode of the Server and of its planes for one scenario."""
     lock = PLAN[sid]["lock"]
     planes = {name: "shared" for name in USES_PLANE.get(sid, ())}
+    if lock in {"S", "IA", "EN"} and PLAN[sid]["class"] != "read":
+        planes["change"] = "shared"
     if lock in PLANE:
         planes[PLANE[lock]] = "exclusive"
-    return ("shared" if lock in {"S", "IA", "EN"} else "exclusive"), planes
+    return ("shared" if lock in {"S", "IA", "EN", "L"} else "exclusive"), planes
 
 
 def rebuilds_server(sid):
@@ -436,7 +459,7 @@ def minutes(sid):
 
 def validate(scenario_ids, criteria):
     """Fail on any gap between the contract, the catalog and this plan."""
-    planned = {s for s in PLAN if not s.startswith("DA-")}
+    planned = {s for s in PLAN if s[:3] not in {"DA-", "AI-"}}
     if planned != set(scenario_ids):
         raise ValueError("plan and contract differ: %s" % sorted(planned ^ set(scenario_ids)))
     unknown = [c for c in [*CELLS, *NEEDS] if c not in criteria and c not in PLAN]
@@ -479,11 +502,13 @@ OFF_SERVER = {"read": (0, 5), "object": (5, 5), "enroll": (5, 5), "agent": (5, 5
 WAITS = {"S-017": 25, "A-018": 10, "DA-02": 15, "U-007": 40, "U-011": 10, "X-002": 15}
 SETUP_MIN = 60         # clean estate, install the candidate, first enrollments
 RESERVE = 0.25         # failed steps, reinstalls, sleeping hosts
-MIXED_AI_MIN = 15      # AI part of each scenario that has a direct and an AI side
-# Command forms. 18 commands took 0.2 to 4.1 s on three installed hosts on
-# 24 December 2026 (not the candidate).
+MOVE_MIN = 10          # an Agent host changes from the functional to the MCP Server, and back
+# Command forms. Pilot of 24 December 2026 on frp-e2e-rocky9 with the installed
+# 569a5a5b, three commands at a time: 176 commands in 225 s, 3.4 s for one command.
 PROBE_SECONDS = 4
 PROBE_COMMANDS = {"help": 3, "refuse": 1, "json": 2}
+PROBE_SESSIONS = 3     # probe types that many commands of one host at the same time
+PROBE_PART_MIN = 30    # forms are typed in parts that fit beside other shared work and the soak
 TYPED_FORM_MIN = 1.0   # one form typed only for its receipt
 TYPED_IN_SCENARIOS = 0.6   # part of the typed forms that scenario steps already show
 
@@ -507,6 +532,8 @@ def timing(sid, *, share=True, off=True, waits=True, windows=1, factor=None):
         before, after = before * limit / (before + after), after * limit / (before + after)
     scale = (factor or {}).get(row["class"], 1)
     held = (core - before - after) * scale + row["cases"] * (WARMUP_MIN + STEADY_MIN * windows)
+    if row["lock"] == "M" and row["cells"] != "-":
+        before, held = before + MOVE_MIN, held + MOVE_MIN
     before, after = before * scale, after * scale + (WAITS.get(sid, 0) if waits else 0)
     return {"before": round(before), "held": max(1, round(held)), "after": round(after), "cell": round(row["cell"] * scale)}
 
@@ -553,10 +580,11 @@ def form_segments(hosts):
                 typed[cell] = typed.get(cell, 0) + 1
     out = []
     for cell in sorted(set(seconds) | set(typed)):
-        minutes_ = seconds.get(cell, 0) / 60 + typed.get(cell, 0) * (1 - TYPED_IN_SCENARIOS) * TYPED_FORM_MIN
+        minutes_ = seconds.get(cell, 0) / 60 / PROBE_SESSIONS + typed.get(cell, 0) * (1 - TYPED_IN_SCENARIOS) * TYPED_FORM_MIN
         group = [h["ssh_alias"] for h in hosts if cell in host_cells(h)]
-        out.append({"sid": "FORMS-" + cell, "lock": "S", "before": 0, "min": round(minutes_), "after": 0, "cells": [cell],
-                    "need": [group] if group else [], "wait_for": ["O-002"]})
+        parts = max(1, round(minutes_ / PROBE_PART_MIN))
+        out += [{"sid": "FORMS-" + cell, "lock": "S", "before": 0, "min": round(minutes_ / parts), "after": 0, "cells": [cell],
+                 "need": [group] if group else [], "wait_for": ["O-002"]} for _ in range(parts)]
     return out
 
 
@@ -571,21 +599,26 @@ def predecessors(sid, ids):
 
 
 def simulate(ids, hosts, recovery_server=False, **options):
-    """Shortest of four greedy schedules. They differ in how much shared work is collected before it starts."""
-    return min((_simulate(ids, hosts, recovery_server, batch=n, **options) for n in (1, 2, 3, 4)), key=lambda r: r["minutes"])
+    """Shortest of several greedy schedules.
+
+    They differ in how much shared work is collected before it starts, and in how
+    early the work comes that only one lane can do: Windows, macOS and the policy
+    of Internet Access.
+    """
+    return min((_simulate(ids, hosts, recovery_server, batch=n, scarce=m, **options) for n in (1, 3) for m in (0, 400)),
+               key=lambda r: r["minutes"])
 
 
-def _simulate(ids, hosts, recovery_server, batch, lanes=SHARED_LANES, forms=False, full=False, **options):
+def _simulate(ids, hosts, recovery_server, batch, scarce=0, lanes=SHARED_LANES, forms=False, full=False, **options):
     """One schedule with the locks that the lease tool enforces."""
     todo = [s for sid in ids for s in segments(sid, hosts, **options)]
     if full:
         import e2e_scenario_lifecycle as life
-        # Same MCP Server performs its Direct setup and actual AI user tasks.
-        for task in todo:
-            if task["sid"] in life.UNIFIED_MCP_DA:
-                task["lock"]="M"
-        todo += [{"sid": "AI-" + s, "lock": "M", "before": 0, "min": MIXED_AI_MIN, "after": 0, "cells": [], "need": [],
-                  "wait_for": ["A-006"]} for s in sorted(life.MIXED)]
+        for task in todo:  # AI administration prepares the same MCP Server that the AI clients use
+            if task["sid"] in life.MCP_DA:
+                task["lock"] = "M"
+                if task["cells"]:
+                    task.update(before=task["before"] + MOVE_MIN, min=task["min"] + MOVE_MIN)
     if forms:
         todo += form_segments(hosts)
     known = set(ids)
@@ -598,7 +631,7 @@ def _simulate(ids, hosts, recovery_server, batch, lanes=SHARED_LANES, forms=Fals
             rank[sid] = own + max([tail(o) for o in follow if sid in follow[o]], default=0)
         return rank[sid]
     for s in todo:
-        s["rank"] = tail(s["sid"])
+        s["rank"] = tail(s["sid"]) + (scarce if s["lock"] == "IA" or s["lock"] == "S" and set(s["cells"]) & {"windows", "macos"} else 0)
     todo.sort(key=lambda s: (-s["rank"], s["sid"], -s["min"]))
     open_parts = {}
     for s in todo:
@@ -621,8 +654,9 @@ def _simulate(ids, hosts, recovery_server, batch, lanes=SHARED_LANES, forms=Fals
         mine = [r for r in active if r["server"] == task["server"] and r.get("start") is not None]
         if mine and (mode == "exclusive" or any(r["mode"] == "exclusive" for r in mine)) or len(mine) >= lanes:
             return False
+        # The platforms of one scenario share one lease and run side by side.
         return not any(name in r["planes"] and "exclusive" in (want, r["planes"][name])
-                       for name, want in planes.items() for r in mine)
+                       for name, want in planes.items() for r in mine if r["sid"] != task["sid"])
 
     def hosts_for(task):
         busy = {h for r in active for h in r["hosts"]}
@@ -683,10 +717,10 @@ def _simulate(ids, hosts, recovery_server, batch, lanes=SHARED_LANES, forms=Fals
 
 def estimate(hosts, factor=None):
     """Planned time of each result, without and with the recovery Server. Not a time limit."""
-    cli, full = cli_ids(companion=False), [s for s in PLAN if s != "P-019" and not s.startswith("DA-")]
+    cli = cli_ids(companion=False)
     out = {}
     for name, ids, extra in (("CLI_ONLY_E2E", cli, {}), ("ALL_CLI_USER_JOURNEYS", cli_ids(), {"forms": True}),
-                             ("FULL_USER_E2E", cli_ids() + [s for s in full if PLAN[s]["lock"] == "M"], {"forms": True, "full": True})):
+                             ("FULL_USER_E2E", cli_ids() + [s for s in PLAN if PLAN[s]["lock"] == "M"], {"forms": True, "full": True})):
         for recovery in (False, True):
             r = simulate(ids, hosts, recovery, factor=factor, **extra)
             one = SETUP_MIN + r["minutes"]
@@ -723,7 +757,10 @@ def next_work(root):
     if not life.path(root).exists():
         raise ValueError("next needs a run with a frozen host inventory")
     full = not cli.ledger_path(root).exists()
-    unified = cli.unified(root)
+    book = {}
+    if cli.campaign(root):
+        import full_e2e_campaign as joint
+        book, scoped = joint.read_ai(root), joint.read_campaign(root)["scoped_out"]
     rows = {} if full else {r["SCENARIO_ID"]: r for r in cli.read_ledger(root)}
     plan = None if full else cli.read_criteria(root)
     with life.transaction(root) as (state, _frozen):
@@ -732,45 +769,37 @@ def next_work(root):
         frozen_cells = {sid: rule.get("cells", {}) for sid, rule in state["plan"].items()}
     final = {h["scenario_id"]: h["result"] for h in state["history"] if h["result"] != "SUSPENDED"}
     ai, forms, out = {}, {}, []
-    book = life.safe_root(root) / "ledger/companion.json"
-    if book.is_file():
-        ledger = json.loads(book.read_text(encoding="utf-8"))
+    companion_file = life.safe_root(root) / "ledger/companion.json"
+    if companion_file.is_file():
+        ledger = json.loads(companion_file.read_text(encoding="utf-8"))
         ai = {k: ledger["results"][k] for k in ledger["plan"]["ai"]}
+        for cid in book.get("catalog", {}):
+            ai.setdefault(joint.entry_of(cid), {})[cid] = book["results"][cid]
         for fid, row in ledger["plan"]["commands"].items():
             for cell, item in ledger["results"][fid].items():
                 if item["result"] == "NOT_RUN" and "primary" in row:
                     left = forms.setdefault(row["primary"], {})
                     left[cell] = left.get(cell, 0) + 1
-    scoped=set()
-    if unified:
-        import csv
-        with (root/"ledger/scenario-results.tsv").open(newline="") as f:
-            for row in csv.DictReader(f,delimiter="\t"):
-                sid=row["SCENARIO_ID"]
-                if row["APPLICABLE"]!="NO" or sid=="P-019":continue
-                mark=root/"ledger/full-roles"/(sid+"-scope.json")
-                if not mark.is_file():raise ValueError("conditional scope proof missing: "+sid)
-                decision=json.loads(mark.read_text())
-                if decision["run_id"]!=root.name or decision["source_head"]!=plan["source_head"] or life.evidence(root,decision["notice"]["path"])!=decision["notice"]:
-                    raise ValueError("conditional scope proof changed: "+sid)
-                scoped.add(sid)
     for sid in sorted(in_run, key=lambda s: (s not in active, s not in waiting, PLAN[s]["wave"], s)):
-        if sid in scoped:continue
         if sid in final and sid not in active and sid not in waiting:
             continue
         if sid == "P-019" and not full and rows[sid]["PERFORMANCE_PROFILE"] != cli.OPTIONAL_SELECTED:
             continue
+        if book and sid in scoped:
+            continue
         open_cells = frozen_cells[sid] if full else {
+            cid: [n for n, c in cells.items() if c["result"] == "NOT_RUN"] for cid, cells in ai[sid].items()
+            if any(c["result"] == "NOT_RUN" for c in cells.values())} if book and sid in ai and not sid.startswith("DA-") else {
             cid: cli.open_cells(item) for cid, item in plan["results"].items()
             if cid.startswith(sid + ".") and item["result"] == "NOT_RUN"}
-        if unified and sid+".AI" in state["plan"][sid]["criteria"]:
-            open_cells[sid+".AI"]=[]
         wanted = sorted({c for cells in frozen_cells[sid].values() for c in cells})
         pending = [p for p in PLAN[sid]["after"] if p in in_run and p not in final]
 
         def gave(p, cells):
             if full:
                 return False
+            if book and p in ai and not p.startswith("DA-"):
+                return all(c["result"] == "PASS" for v in ai[p].values() for c in v.values())
             if p in ai:
                 return ai[p].get("server", {}).get("result") == "PASS"
             return _proven([v for c, v in plan["results"].items() if c.startswith(p + ".")], cells)
@@ -784,9 +813,7 @@ def next_work(root):
                      "WAITS_FOR" if before else "READY",
             "waits_for": before, "ready_platforms": ready, "proof_can_come_from": share, "open_forms": forms.get(sid, {}), "continuation": waiting.get(sid, {}).get("continuation", ""),
             "failed_predecessors": [p for p in PLAN[sid]["after"] if str(final.get(p, "")).startswith("FAIL")],
-            "open": open_cells, "direct_status": rows.get(sid,{}).get("RESULT","NOT_RUN"),
-            "full_role_pending": unified and sid+".AI" in state["plan"][sid]["criteria"],
-            "lock": PLAN[sid]["lock"], "minutes": minutes(sid),
+            "open": open_cells, "lock": PLAN[sid]["lock"], "minutes": minutes(sid),
             "fixtures": sorted({n for cid in [*open_cells, sid] for n in needs(cid)}),
             "free_hosts": place["free"], "busy_hosts": place["busy_or_cleanup"]})
     return out

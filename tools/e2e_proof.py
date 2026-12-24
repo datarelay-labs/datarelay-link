@@ -10,7 +10,9 @@ who saw the effect does.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import datetime as dt
+import fcntl
 import hashlib
 import json
 import os
@@ -29,6 +31,9 @@ import e2e_scenario_lifecycle as life
 ROOT = Path(__file__).resolve().parents[1]
 CATALOG = ROOT / "lib/frp_cli_final_commands.json"
 SCHEMA = "drlink-e2e-proof/1"
+SERVERS = {"server", "mcp-server"}
+CLIENTS = ("ChatGPT Web", "Claude Web", "Claude Code", "Codex")
+FOUND_BY = {"MENU", "?", "HELP", "TAB", "ERROR", "DOC-RECONCILIATION"}
 CONTEXTS = {"idle", "load", "contention", "outage"}
 REPEATS = {"cycle", "fresh", "refused", "recovery", "fault", "round", "state", "read"}
 TEXT = ("persona", "start_state", "variant", "final_state")
@@ -87,9 +92,15 @@ def lease_of(state, proof):
     return entry
 
 
+def typed_only(step):
+    """A question to the CLI: '?', Tab or help. It exits 0 and changes nothing."""
+    w = words(step["typed"])
+    return step.get("key") == "tab" or "?" in w or w[:1] == ["help"]
+
+
 def global_change(step):
     text = " ".join(words(step["typed"]))
-    return step["exit"] == 0 and bool(GLOBAL_CHANGE.search(text)) and not READ_ONLY.search(text)
+    return step["exit"] == 0 and not typed_only(step) and bool(GLOBAL_CHANGE.search(text)) and not READ_ONLY.search(text)
 
 
 def check_locks(state, proof, entry, servers):
@@ -100,6 +111,11 @@ def check_locks(state, proof, entry, servers):
         raise ValueError("this scenario needs the Server alone during the action; use 'lock' first")
     if alone:
         return
+    if execution.PLAN[proof["scenario"]]["class"] == "read":
+        changed = [s["typed"] for s in proof["steps"] if s["on"] in servers and s["exit"] == 0 and not typed_only(s)
+                   and (words(s["typed"])[:1] in (["set"], ["unset"]) or global_change(s))]
+        if changed:
+            raise ValueError("a read-only scenario changed the Server: " + changed[0])
     for step in proof["steps"]:
         if step["on"] in servers and global_change(step):
             plane = "internet-access" in step["typed"] and entry["resources"].get(step["on"] + "#ia") == "exclusive"
@@ -155,9 +171,147 @@ def load_proof(root, name, state=None):
         with life.transaction(root) as (state, _):
             pass
     inventory = registry.load(root / "ledger/host-inventory.json")["hosts"]
-    servers = {h["ssh_alias"] for h in inventory if h["role"] in {"server","mcp-server"}}
+    servers = {h["ssh_alias"] for h in inventory if h["role"] in SERVERS}
+    if meta.get("host_identity_required"):
+        check_identity(root, proof, inventory)
     check_locks(state, proof, lease_of(state, proof), servers)
     return dict(proof, name=name, digest=digest)
+
+
+# --- which candidate a host really runs --------------------------------------
+def shown_head(text):
+    """Source HEAD in the output of 'system version', or 'none'."""
+    found = re.search(r"(?i)source[ _]head\"?\s*:\s*\"?([0-9a-f]{40})\b", text)
+    return found.group(1) if found else "none"
+
+
+def shown_role(text):
+    """'server' or 'agent' as the product itself states it, or ''."""
+    found = re.search(r"(?i)\brole\"?\s*:\s*\"?(drlink server|server|agent)", text)
+    return "" if not found else "server" if "server" in found.group(1).lower() else "agent"
+
+
+def readings(root):
+    path = life.safe_root(root) / "ledger/host-identity.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else []
+
+
+def add_readings(root, new):
+    root = life.safe_root(root)
+    fd = os.open(root / ".identity.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        known = readings(root)
+        life.atomic(root / "ledger/host-identity.json", known + [r for r in new if r not in known])
+    finally:
+        os.close(fd)
+
+
+def reading(root, step):
+    text = (life.safe_root(root) / step["output"]).read_text(encoding="utf-8", errors="replace")
+    return {"on": step["on"], "head": shown_head(text) if step["exit"] == 0 else "none", "role": shown_role(text), "utc": step["utc"],
+            "output": step["output"], "sha256": life.evidence(root, step["output"])["sha256"]}
+
+
+def is_version(step):
+    return step["exit"] == 0 and step.get("key") != "tab" and words(step["typed"])[:2] == ["system", "version"] and "?" not in step["typed"]
+
+
+def role_conflict(row, got):
+    """The product role of a host against its role in the inventory, or ''."""
+    planned = "server" if row["role"] in SERVERS else "agent"
+    return "" if got["role"] in {"", planned} else "%s is registered as %s but runs as %s" % (row["ssh_alias"], planned, got["role"])
+
+
+def check_identity(root, proof, inventory):
+    """The last version output of each host before the end of the action must name the claimed candidate and its role."""
+    hosts = {h["ssh_alias"]: h for h in inventory}
+    end, last = when(proof["ended_utc"]), {}
+    for r in readings(root):
+        if when(r["utc"]) <= end and (r["on"] not in last or when(r["utc"]) >= when(last[r["on"]]["utc"])):
+            last[r["on"]] = r
+    typed_on = {s["on"] for s in proof["steps"]}
+    for alias in sorted(set(proof["observed"]) | typed_on):
+        got = last.get(alias)
+        if got is None:
+            raise ValueError("no 'system version' of this host in this run yet, use 'identity': " + alias)
+        if life.evidence(root, got["output"])["sha256"] != got["sha256"]:
+            raise ValueError("the version output of a host changed: " + alias)
+        if role_conflict(hosts[alias], got):
+            raise ValueError(role_conflict(hosts[alias], got))
+        if got["head"] != proof["installed_head"] and not (got["head"] == "none" and alias not in typed_on):
+            raise ValueError("%s runs %s, the proof claims %s" % (alias, got["head"][:12], proof["installed_head"][:12]))
+
+
+def identity(root, aliases):
+    """Read the installed version of several hosts at once. A host without the product is a plain client or target."""
+    hosts = {h["ssh_alias"]: h for h in registry.load(life.safe_root(root) / "ledger/host-inventory.json")["hosts"]}
+    bad = [a for a in aliases if a not in hosts or hosts[a]["role"] in registry.PROTECTED]
+    if bad or not aliases:
+        raise ValueError("name assigned test hosts: " + ", ".join(bad))
+    folder = "receipts/identity/" + re.sub(r"\D", "", life.now())[:14]
+
+    def one(item):
+        try:
+            return reading(root, run_step(root, item[1], "system version", folder, item[0])), None
+        except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+            return None, "%s: %s" % (item[1], exc)
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        got = list(pool.map(one, enumerate(aliases, 1)))
+    add_readings(root, [r for r, _ in got if r])
+    return {"installed": {r["on"]: r["head"] for r, _ in got if r}, "role_conflicts": [c for r, _ in got if r for c in [role_conflict(hosts[r["on"]], r)] if c],
+            "no_answer": [e for _, e in got if e]}
+
+
+# --- calls of an AI client ---------------------------------------------------
+def log_rows(root, proof, servers):
+    """Rows of 'show ai-access-log --json' that this proof captured on a Server, each one once."""
+    rows = {}
+    for step in proof["steps"]:
+        w = words(step["typed"])
+        if step["on"] in servers and step["exit"] == 0 and w[:2] == ["show", "ai-access-log"] and "--json" in w:
+            text = (life.safe_root(root) / step["output"]).read_text(encoding="utf-8", errors="replace")
+            try:
+                data = json.loads(text[text.index("{"):text.rindex("}") + 1])["data"]
+            except (ValueError, KeyError, TypeError):
+                raise ValueError("this output is not the JSON of the access log: " + step["output"])
+            count = {}
+            for r in data:
+                key = "|".join(str(r.get(k)) for k in ("time", "identity", "destination", "operation", "result"))
+                count[key] = count.get(key, 0) + 1
+                rows[(key, count[key])] = r
+    return rows
+
+
+def logged_as(tool):
+    """Word that the access log shows for a call of this MCP tool: the job tools of a Managed Host are commands."""
+    return "exec" if tool.startswith("job_") else tool
+
+
+def check_calls(root, proof, servers):
+    """Match every claimed call with its own row of the Server's access log. Returns the rows used."""
+    client = proof.get("client") or {}
+    if any(len(str(client.get(k, "")).strip()) < 2 for k in ("name", "version", "surface")):
+        raise ValueError("name the AI client, its version and its surface")
+    calls = proof.get("calls") or []
+    start, end = when(proof["started_utc"]) - dt.timedelta(seconds=5), when(proof["ended_utc"]) + dt.timedelta(seconds=5)
+    rows = {k: r for k, r in log_rows(root, proof, servers).items() if start <= when(r["time"]) <= end}
+    used = []
+    for call in sorted(calls, key=lambda c: when(c["utc"])):
+        if len(str(call.get("asked", "")).strip()) < 8:
+            raise ValueError("state what the user asked the client for")
+        if life.evidence(root, call["output"])["sha256"] != call["sha256"]:
+            raise ValueError("the client output of a call changed: " + call["output"])
+        if call["result"] == "REFUSED":  # refused before the Server knew who asked; the log has no row
+            continue
+        if call["operation"] != logged_as(str(call.get("tool", ""))):
+            raise ValueError("name the MCP tool of each call; the log shows %s, the call says %s" % (call["operation"], call.get("tool", "nothing")))
+        fits = [k for k, r in rows.items() if k not in used and all(str(r.get(f)) == str(call[f]) for f in ("identity", "destination", "operation", "result"))
+                and abs((when(r["time"]) - when(call["utc"])).total_seconds()) <= 120]
+        if not fits:
+            raise ValueError("the access log of the Server has no row for this call: %(identity)s %(operation)s %(destination)s %(result)s" % call)
+        used.append(min(fits, key=lambda k: abs((when(rows[k]["time"]) - when(call["utc"])).total_seconds())))
+    return ["%s#%d" % k for k in used]
 
 
 def usable_for(proof, cid, target):
@@ -256,7 +410,7 @@ def forms_shown(root, proof, commands):
     hosts = {h["ssh_alias"]: h for h in registry.load(life.safe_root(root) / "ledger/host-inventory.json")["hosts"]}
     out = []
     for alias in sorted({s["on"] for s in proof["steps"]}):
-        cells = {"server"} if hosts[alias]["role"] in {"server","mcp-server"} else execution.host_cells(hosts[alias])
+        cells = {"server"} if hosts[alias]["role"] in SERVERS else execution.host_cells(hosts[alias])
         steps = [dict(s, words=words(s["typed"]), text=(life.safe_root(root) / s["output"]).read_text(encoding="utf-8", errors="replace"))
                  for s in proof["steps"] if s["on"] == alias]
         for fid, row in commands.items():
@@ -280,6 +434,13 @@ def save(root, name, draft, state_entry=None):
     proof = {"schema": SCHEMA, "run_id": root.name, "source_head": meta["repository_head"],
              "namespace": entry["namespace"], **draft}
     proof["steps"] = [dict(s, sha256=life.evidence(root, s["output"])["sha256"]) for s in draft["steps"]]
+    if draft.get("calls"):
+        proof["calls"] = [dict(c, sha256=life.evidence(root, c["output"])["sha256"]) for c in draft["calls"]]
+    if meta.get("host_identity_required"):
+        # The command trace of the release gate needs it, and nobody remembers it at the end of a run.
+        if any(s.get("found_by", draft.get("found_by")) not in FOUND_BY for s in proof["steps"]):
+            raise ValueError("state with found_by how the user found each command: " + ", ".join(sorted(FOUND_BY)))
+        add_readings(root, [reading(root, dict(s, utc=s.get("utc", draft["ended_utc"]))) for s in proof["steps"] if is_version(s)])
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     life.atomic(target, proof)
     return name
@@ -326,10 +487,9 @@ def probe_lines(row, forms):
     path = row["path"]
     if row["kind"] == "refuse":
         if "on the wrong role" in row["form"]:
-            example = next(v["form"] for v in forms.values() if v["path"] == path and v["kind"] == "use" and
-                           (v["form"] != path or not any(o["path"] == path and o["kind"] == "use" and o["form"] != path
-                                                         for o in forms.values())))
-            return [sample(example)]
+            # Another command can be listed with this path; the refusal must come from the path itself.
+            uses = [v["form"] for v in forms.values() if v["path"] == path and v["kind"] == "use" and words(v["form"])[:len(path.split())] == path.split()]
+            return [sample(next((u for u in uses if u != path), path))]
         return [path + UNKNOWN]
     if row["kind"] == "json":
         return [path + " --json", path + UNKNOWN + " --json"]
@@ -387,22 +547,27 @@ def tab_steps(root, alias, paths, folder, number, *, wait=20.0):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("action", choices=["save", "run", "apply", "probe", "check"])
+    p.add_argument("action", choices=["save", "run", "apply", "probe", "check", "identity"])
     p.add_argument("--run-root", type=Path, required=True)
-    p.add_argument("--proof", required=True, help="relative proof path inside the run")
+    p.add_argument("--proof", default="", help="relative proof path inside the run")
     p.add_argument("--draft", type=Path, help="JSON draft: scenario, persona, states, context, repeat, steps, observed")
     p.add_argument("--criteria", default="", help="comma list, also of other scenarios that may share the proof")
     p.add_argument("--result", default="PASS")
     p.add_argument("--reason", default="")
     p.add_argument("--failed-forms", default="", help="exact form ids that did not behave as planned")
     p.add_argument("--scenario-id", default="")
-    p.add_argument("--on", default="")
+    p.add_argument("--on", default="", help="one host for probe, several with ; for identity")
     p.add_argument("--installed-head", default="")
     p.add_argument("--limit", type=int, default=40)
+    p.add_argument("--again", action="store_true", help="probe also types the forms that an earlier part listed for review")
     a = p.parse_args()
     try:
         import cli_e2e_companion as companion
-        if a.action in {"save", "run"}:
+        if a.action != "identity" and not a.proof:
+            p.error("this action needs --proof")
+        if a.action == "identity":
+            out = identity(a.run_root, [x for x in a.on.split(";") if x])
+        elif a.action in {"save", "run"}:
             draft = json.loads(a.draft.read_text(encoding="utf-8"))
             if a.action == "run":
                 folder = str(Path(a.proof).with_suffix(""))
@@ -416,7 +581,7 @@ def main():
             shown = forms_shown(a.run_root, proof, companion.read(a.run_root)["plan"]["commands"])
             out = {"scenario": proof["scenario"], "forms": ["%s@%s" % f[:2] for f in shown]}
         elif a.action == "probe":
-            out = companion.probe(a.run_root, a.scenario_id, a.on, a.proof, a.installed_head, a.limit)
+            out = companion.probe(a.run_root, a.scenario_id, a.on, a.proof, a.installed_head, a.limit, a.again)
         else:
             out = companion.apply(a.run_root, a.proof, [c for c in a.criteria.split(",") if c], result=a.result,
                                   reason=a.reason, failed_forms=[f for f in a.failed_forms.split(",") if f])

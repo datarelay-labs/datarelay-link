@@ -34,7 +34,7 @@ class StaticTest(unittest.TestCase):
         plan=mission.build()
         self.assertEqual(plan["counts"],dict(scenarios=116,cli_scenarios=102,criteria=359,
                              paths=135,forms=1007,form_cells=1655,da=10,steps=51))
-        self.assertEqual(set(plan["scenario_owner"]),set(execution.PLAN))
+        self.assertEqual(set(plan["scenario_owner"]),{s for s in execution.PLAN if not s.startswith("AI-")})
         for name,catalog in (("criteria",plan["criteria"]),("forms",plan["forms"]),("da",plan["da"])):
             assigned=[key for step in plan["steps"].values() for key in step[name]]
             self.assertEqual(len(assigned),len(set(assigned)))

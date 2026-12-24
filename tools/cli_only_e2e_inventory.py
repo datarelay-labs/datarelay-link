@@ -355,15 +355,16 @@ def safe_root(root: Path):
     return root.resolve()
 
 
-def unified(root: Path) -> bool:
-    path=safe_root(root)/"ledger/full-campaign.json"
-    if path.is_symlink(): raise ValueError("unsafe full campaign marker")
+def campaign(root: Path) -> bool:
+    path = safe_root(root) / "ledger/full-campaign.json"
+    if path.is_symlink():
+        raise ValueError("unsafe campaign file")
     return path.is_file()
 
 
 def ledger_path(root: Path) -> Path:
-    # A unified Full run retains the canonical Full TSV at its existing name.
-    return safe_root(root) / ("ledger/direct-results.tsv" if unified(root) else "ledger/scenario-results.tsv")
+    # A Full campaign keeps scenario-results.tsv for the canonical 116 rows of the release gate.
+    return safe_root(root) / ("ledger/direct-results.tsv" if campaign(root) else "ledger/scenario-results.tsv")
 
 
 def write_atomic(path: Path, rows: list[dict]):
@@ -388,12 +389,12 @@ def write_atomic(path: Path, rows: list[dict]):
 
 
 @serialized
-def initialize(root: Path, canonical_text: str, source_head: str, *, extended_soak=False, host_inventory=None, extra_ids=(), proof=False, full_campaign=False):
+def initialize(root: Path, canonical_text: str, source_head: str, *, extended_soak=False, host_inventory=None, extra_ids=(), proof=False, ai_criteria=None):
     if not HEAD_RE.fullmatch(source_head):
         raise ValueError("source_head must be exact 40-hex Git SHA")
     root = safe_root(root)
-    if unified(root)!=full_campaign:
-        raise ValueError("Full campaign initialization requires its own frozen marker")
+    if campaign(root) != (ai_criteria is not None):
+        raise ValueError("a Full campaign is started by tools/full_e2e_campaign.py init")
     dst = ledger_path(root)
     meta = root / "ledger/contract-source.json"
     if dst.exists() or meta.exists() or criterion_path(root).exists():
@@ -428,14 +429,15 @@ def initialize(root: Path, canonical_text: str, source_head: str, *, extended_so
         "excluded_ai_mcp": sum(x["SCOPE"] == "EXCLUDED_AI_MCP" for x in inventory),
         "in_scope": sum(x["SCOPE"] != "EXCLUDED_AI_MCP" for x in inventory),
         "execution_count": 0,
-        "not_a_full_user_e2e": not full_campaign,
-        "direct_projection_not_full_pass": True,
+        "not_a_full_user_e2e": ai_criteria is None,
         "not_product_pass": True,
     }
     if frozen_hosts is not None:
         receipt["scenario_lifecycle_required"] = True
         if proof:
             receipt["proof_schema"] = proofs.SCHEMA
+        if ai_criteria is not None:
+            receipt["host_identity_required"] = True
         receipt["host_inventory_sha256"] = hashlib.sha256(frozen_hosts.read_bytes()).hexdigest()
     meta.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with meta.open("x", encoding="utf-8") as fh:
@@ -452,12 +454,8 @@ def initialize(root: Path, canonical_text: str, source_head: str, *, extended_so
         for name in missing:
             unassigned.setdefault(name, []).append(cid)
     write_json_atomic(criterion_path(root), {"source_head": source_head, "canonical_sha256": receipt["canonical_sha256"], "catalog": catalog, "platforms_not_assigned": unassigned, "results": results})
-    full_groups=dict(catalog)
-    if full_campaign:
-        for sid in set(MIXED)|set(EXCLUDED):
-            full_groups[sid+".AI"]="All applicable original AI/MCP assertions"
-    lifecycle.initialize(root,[r["SCENARIO_ID"] for r in rows]+list(extra_ids),host_inventory,
-                         "full" if full_campaign else "cli",full_groups,unified=full_campaign)
+    lifecycle.initialize(root, [r["SCENARIO_ID"] for r in rows] + list(extra_ids), host_inventory,
+                         "cli" if ai_criteria is None else "campaign", {**catalog, **(ai_criteria or {})})
     return dst
 
 
@@ -489,7 +487,7 @@ def suspend(root, sid, *, continuation, cleanup, cleanup_evidence, failed_target
     rows = read_ledger(root)
     row = next((r for r in rows if r["SCENARIO_ID"] == sid), None)
     entry = lifecycle.suspend(root, sid, continuation, cleanup, cleanup_evidence, failed_targets)
-    if row is not None and not (unified(root) and row["RESULT"] not in {"NOT_RUN","IN_PROGRESS"}):
+    if row is not None:
         row.update(RESULT="IN_PROGRESS", NOTES=continuation, START_UTC=row["START_UTC"] or entry["started_utc"], END_UTC="")
         write_atomic(ledger_path(root), rows)
     return entry
@@ -522,8 +520,7 @@ def record(
     # between, the same command finishes the close instead of being refused.
     lease = lifecycle.active(root, sid) if lifecycle_enabled(root) else None
     if lease and current["RESULT"] == result and current["END_UTC"] >= lease["started_utc"] and current["EVIDENCE"] == evidence:
-        if not unified(root):
-            lifecycle.close(root, sid, result, cleanup, cleanup_evidence or evidence, skip_reason, failed_targets=failed_targets)
+        lifecycle.close(root, sid, result, cleanup, cleanup_evidence or evidence, skip_reason, failed_targets=failed_targets)
         return current
     if current["RESULT"] in POSITIVE | {"NOT_APPLICABLE"}:
         raise ValueError("freeze passed evidence; use a new RUN_ID to retest")
@@ -553,16 +550,10 @@ def record(
             left = open_forms(root, sid)
             if left and result != "NOT_APPLICABLE":
                 raise ValueError("%d command forms of this scenario have no result yet, first: %s" % (len(left), left[0]))
-            if result in POSITIVE and unified(root):
-                if any(c.startswith(sid+".") for ids in plan.get("platforms_not_assigned",{}).values() for c in ids):
-                    raise ValueError("required Direct platform is unassigned")
-                import cli_e2e_companion as companion
-                book=companion.read(root)
-                for fid, form in book["plan"]["commands"].items():
-                    if form.get("primary")!=sid: continue
-                    cells=book["results"][fid]
-                    if set(cells)!=set(form["cells"]) or any(c["result"]!="PASS" for c in cells.values()):
-                        raise ValueError("Direct form incomplete or failed: "+fid)
+            if result in POSITIVE and campaign(root):
+                gaps = positive_gaps(root, sid, plan)
+                if gaps:
+                    raise ValueError("a PASS of this scenario still lacks: " + "; ".join(gaps[:4]))
             if result in POSITIVE and proofs.required(root):
                 short = proofs.shortfall(sid, scenario_proofs(root, groups))
                 if short:
@@ -606,11 +597,22 @@ def record(
         "END_UTC": utc_now() if result != "IN_PROGRESS" else "",
         "NOTES": notes,
     })
-    if strict and result != "IN_PROGRESS" and not unified(root):
+    if strict and result != "IN_PROGRESS":
         lifecycle.close(root,sid,result,cleanup,cleanup_evidence,skip_reason,commit_parent=lambda:write_atomic(ledger_path(root), rows),failed_targets=failed_targets)
     else:
         write_atomic(ledger_path(root), rows)
     return current
+
+
+def positive_gaps(root, sid, plan):
+    """Platforms without a host and command forms that did not pass. The release gate accepts neither."""
+    gaps = ["no host for %s of %s" % (name, c) for name, cids in plan.get("platforms_not_assigned", {}).items()
+            for c in cids if c.startswith(sid + ".")]
+    data = json.loads((safe_root(root) / "ledger/companion.json").read_text(encoding="utf-8"))
+    for fid, row in data["plan"]["commands"].items():
+        if row["primary"] == sid:
+            gaps += ["form %s@%s" % (fid, c) for c in row["cells"] if data["results"][fid].get(c, {}).get("result") != "PASS"]
+    return gaps
 
 
 def open_forms(root, sid):
@@ -761,4 +763,7 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except (ValueError, OSError, KeyError) as exc:
+        raise SystemExit("CLI_E2E_ERROR: %s" % exc)
