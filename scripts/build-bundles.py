@@ -4,6 +4,7 @@ import hashlib
 import io
 import tarfile
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -14,6 +15,13 @@ dist.mkdir(exist_ok=True)
 sys.path.insert(0, str(root / 'lib'))
 from drlink_agent_payload import agent_source_rels
 from frp_zero_touch import windows_current_path_refresh
+
+def put(name, data, mode=None):
+    """Replace one artifact as a whole: whoever reads the old one, as git does, never sees it cut short."""
+    path, new = dist / name, dist / ('.%s.new' % name)
+    new.write_bytes(data if isinstance(data, bytes) else data.encode('utf-8'))
+    new.chmod(mode if mode is not None else path.stat().st_mode & 0o777 if path.exists() else 0o644)
+    os.replace(new, path)
 
 def bundle_payload(rel):
     data = (root / rel).read_bytes()
@@ -355,7 +363,7 @@ for rel in client_files:
 client_lines.append('echo "Preparing installation..."')
 client_lines.append('echo "Installing Data Relay Link Agent Host..."')
 client_lines.append('exec "$TMP/install-client.sh" "$@"')
-(dist/'bootstrap-client.sh').write_text('\n'.join(client_lines)+'\n')
+put('bootstrap-client.sh', '\n'.join(client_lines)+'\n')
 (dist/'bootstrap-client.sh').chmod(0o755)
 
 # Windows PowerShell bootstrap: embed the complete windows/ client tree.
@@ -402,9 +410,7 @@ ps_lines.extend([
     '  Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue',
     '}',
 ])
-(dist/'bootstrap-client.ps1').write_text(
-    '\n'.join(ps_lines)+'\n', encoding='utf-8'
-)
+put('bootstrap-client.ps1', '\n'.join(ps_lines)+'\n')
 
 server_rels = list(files)
 for path in sorted((root / 'third_party' / 'frp').rglob('*')):
@@ -471,7 +477,7 @@ stage = (stage_template.replace('@BODY_SHA256@', hashlib.sha256(body).hexdigest(
          .replace('@BODY_SIZE@', str(len(body)))
          .replace('@SOURCE_REF_SNIPPET@', SERVER_BOOTSTRAP_REF_SNIPPET))
 lines = stage.rstrip('\n').split('\n') + lines
-(dist/'bootstrap-server.sh').write_text('\n'.join(lines)+'\n')
+put('bootstrap-server.sh', '\n'.join(lines)+'\n')
 (dist/'bootstrap-server.sh').chmod(0o755)
 
 # Online transport uses ONE core shared by every CPU. It is the exact offline
@@ -503,11 +509,13 @@ segments.append(('\n'.join(lines[offset:]) + '\n').encode())
 core = dist / 'bootstrap-server-core.tar'
 # USTAR metadata and uncompressed bytes are platform independent. gzip
 # output varies between Linux and macOS zlib implementations.
-with tarfile.open(core, mode='w', format=tarfile.USTAR_FORMAT) as archive:
+packed = io.BytesIO()
+with tarfile.open(fileobj=packed, mode='w', format=tarfile.USTAR_FORMAT) as archive:
     for index, data in enumerate(segments):
         item = tarfile.TarInfo(f'part-{index}')
         item.size, item.mode, item.mtime = len(data), 0o600, 0
         archive.addfile(item, io.BytesIO(data))
+put(core.name, packed.getvalue())
 rows = '\n'.join(
     f'    "{rel}|{file_sha(root / rel)}|{(root / rel).stat().st_size}"'
     for rel in download_rels
@@ -515,10 +523,8 @@ rows = '\n'.join(
 online = (online.replace('@CORE_SHA256@', file_sha(core))
           .replace('@CORE_SIZE@', str(core.stat().st_size))
           .replace('@BINARY_ROWS@', rows))
-(dist / 'bootstrap-server-online.sh').write_text(online)
-(dist / 'bootstrap-server-online.sh').chmod(0o755)
+put('bootstrap-server-online.sh', online, 0o755)
 
 for src,dst in [('uninstall-client.sh','uninstall-client.sh'),('uninstall-server.sh','uninstall-server.sh')]:
-    (dist/dst).write_bytes((root/src).read_bytes())
-    (dist/dst).chmod(0o755)
+    put(dst, (root/src).read_bytes(), 0o755)
 print('Built dist/bootstrap-server.sh, bootstrap-client.sh, and bootstrap-client.ps1')

@@ -115,12 +115,12 @@ LIVE_STARTED=1
 # The guard itself is covered by tests/test-single-role-preflight.sh.
 #
 # The drlink-frontend ExecStartPre that runs the installed frp_frontend.py
-# (--recover-installed-web-before-start) is removed for the same reason: it executes
+# (--recover-installed-web-before-start, --prepare-runtime) is removed for the same reason: it executes
 # /usr/local/lib/drlink/frp_frontend.py from a real Link installation and acts on that
 # installation's state. This proof must be hermetic, so a host without Link installed
 # (a CI runner) must pass and a host with Link installed must not have its installed
 # copy executed. The product unit file is unchanged and is still checked by
-# static_unit(); only the rendered temporary unit drops this one line.
+# static_unit(); only the rendered temporary unit drops these lines.
 live_unit() {
   local src="$1" base rendered
   base="$(basename "$src" .service)"
@@ -143,6 +143,7 @@ live_unit() {
     -e "s#/usr/local/lib/drlink/frp_doctor.py#${ROOT}/lib/frp_doctor.py#g" \
     -e '/^ExecStartPre=.*frp_doctor\.py --require-role/d' \
     -e '/^ExecStartPre=.*frp_frontend\.py --recover-installed-web-before-start/d' \
+    -e '/^ExecStartPre=.*frp_frontend\.py --prepare-runtime/d' \
     -e "s#^ExecStartPre=/bin/sh -c '#ExecStartPre=/bin/sh -c 'set -eu; #" \
     "$src" >"$rendered"
 

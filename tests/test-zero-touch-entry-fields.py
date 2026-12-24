@@ -153,7 +153,8 @@ class EntryFields(unittest.TestCase):
                             self.assertNotIn('ENTRY_', refused.stdout)
                             self.assertRegex(refused.stderr, reason)
 
-    @unittest.skipUnless(os.name == 'posix' and shutil.which('openssl'), 'openssl required')
+    # The Server asks this about itself, and a Server is Linux; other systems have no address 127.0.0.2 either.
+    @unittest.skipUnless(sys.platform.startswith('linux') and shutil.which('openssl'), 'Server side: Linux with openssl')
     def test_the_server_pins_only_its_own_certificate(self):
         import contextlib
         import importlib.util
