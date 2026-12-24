@@ -909,6 +909,28 @@ After IE/AP implementation, exercise real Zero-Touch and manual enrollment on ex
 
 Integrate the affected criteria into the exact-source candidate gate; keep existing full real E2E requirements and historical evidence unchanged. Pending implementation and actual qualification.
 
+### Windows Zero-Touch RDP readiness (P0)
+
+Use the existing native Real E2E harness with FRP_E2E_PROFILE=windows-10,
+FRP_E2E_SCENARIO=rdp-ready and FRP_E2E_SKIP_UNINSTALL=1 on the owner-assigned,
+idle disposable Windows fixture. The candidate Server must already be
+installed; the scenario verifies its exact source and Windows Bootstrap
+digest before issuing any ticket. The fixture must be unused and RDP
+already disabled by its owner; the harness never disables RDP, replaces an
+existing Agent, upgrades the shared Server or reboots the host.
+
+The scenario uses the public Zero-Touch Wizard (Windows RDP, TCP 3389,
+Auto-enable Yes), checks Windows readiness and unchanged relevant
+NLA/firewall/policy configuration, verifies Agent provenance, then performs
+actual RDP protocol negotiation through the assigned relay port. It
+retains only the test deployment for the authorized operator's subsequent
+real RDP client login using an existing permitted Windows account. It
+never treats negotiation as authenticated login: until a real login and
+subsequent update/reboot/reinstall checks are recorded, RDP qualification
+remains BLOCKED/NOT_RUN. After testing, clean up the assigned Agent and
+Server reservation through the ordinary CLI; do not change authentication
+or policy to obtain a passing result.
+
 ## UEI qualification additions (target)
 
 One integrated exact-HEAD campaign after implementation freeze: actual native OS/VM default and alternate account, HOME/Git environment and created-file owner; all command/file/process/job paths; revoked/stale/recreated account and wrong identity/attempt; disconnected expiry, detached-descendant termination and restart; mixed-version old backup and downgrade fail closed without disrupting network access; CLI/Wizard/Bundle and MCP discovery/schema parity. Record latency/resource impact and real supported-client behavior. Existing release acceptance criteria and same-HEAD Full Real/Full User E2E gates remain unchanged. Distinguish fixtures, installed native proof and NOT_RUN.

@@ -595,7 +595,8 @@ function Save-FrpClientState {
         [string]$ProjectVersion,
         [string]$FrpVersion,
         [string]$InstallStatus,
-        [string]$PublicHostname
+        [string]$PublicHostname,
+        [Nullable[bool]]$AutoEnableRdp
     )
     # Inspect existing persisted schema before any write, even when the
     # caller explicitly supplies an alias or a replacement service map.
@@ -638,6 +639,26 @@ function Save-FrpClientState {
         platform         = 'windows'
         install_status   = $(if ($InstallStatus) { $InstallStatus } elseif (-not $enabledAny) { 'management_only' } else { 'installed' })
     }
+    if ($null -ne $AutoEnableRdp) {
+        $state['auto_enable_rdp'] = [bool]$AutoEnableRdp
+    } elseif (-not $PSBoundParameters.ContainsKey('AutoEnableRdp') -and
+              $null -ne $previousState -and
+              [string]$previousState.machine_id -ceq $MachineId -and
+              [string]$previousState.allocator_url -ceq $AllocatorUrl -and
+              [string]$previousState.host_id -ceq $HostId -and
+              (Test-FrpObjectHasProperty -Object $previousState -Name 'auto_enable_rdp')) {
+        $state['auto_enable_rdp'] = $previousState.auto_enable_rdp
+    }
+    # Ordinary configuration rewrites must not turn a pending, explicitly
+    # requested RDP preparation into a completed installation. Only the
+    # verified Bootstrap/resume completion path owns that transition.
+    if ($state.install_status -eq 'installed' -and $state['auto_enable_rdp'] -eq $true -and
+        $null -ne $previousState -and $previousState.install_status -eq 'enrolled_incomplete' -and
+        [string]$previousState.machine_id -ceq $MachineId -and
+        [string]$previousState.allocator_url -ceq $AllocatorUrl -and
+        [string]$previousState.host_id -ceq $HostId) {
+        $state.install_status = 'enrolled_incomplete'
+    }
     $hostnamePresent = $PSBoundParameters.ContainsKey('PublicHostname')
     if ($hostnamePresent) {
         $alias = ([string]$PublicHostname).Trim()
@@ -679,6 +700,9 @@ function Read-FrpClientState {
         if (($version -isnot [int] -and $version -isnot [long]) -or $version -notin @(0,1)) {
             throw 'ERROR: STATE_SCHEMA_UNSUPPORTED: unknown Agent state schema; use a compatible product version and preserve the state.'
         }
+    }
+    if ((Test-FrpObjectHasProperty -Object $state -Name 'auto_enable_rdp') -and $state.auto_enable_rdp -isnot [bool]) {
+        throw 'ERROR: invalid persisted RDP auto-enable choice; preserve Agent state for recovery.'
     }
     return $state
 }
@@ -747,13 +771,21 @@ function Set-FrpInstallStatus {
     param(
         [Parameter(Mandatory = $true)]
         [ValidateSet('enrolling', 'enrolled_incomplete', 'installed', 'management_only')]
-        [string]$Status
+        [string]$Status,
+        [switch]$RdpPreparationVerified
     )
     $path = Get-FrpStatePath
     if (-not (Test-Path -LiteralPath $path)) {
         throw 'ERROR: client-state.json is missing; cannot set install_status'
     }
     $state = Read-FrpClientState
+    if ($Status -eq 'installed' -and $state.install_status -eq 'enrolled_incomplete' -and
+        (Test-FrpObjectHasProperty -Object $state -Name 'auto_enable_rdp') -and
+        $state.auto_enable_rdp -eq $true -and -not $RdpPreparationVerified) {
+        # Reconciliation can still apply revocations and update relay state;
+        # it cannot claim the OS preparation succeeded.
+        return
+    }
     $ht = ConvertTo-FrpPlainObject $state
     $ht['install_status'] = $Status
     if ($Status -eq 'management_only') {
@@ -862,7 +894,8 @@ function Save-FrpPendingEnroll {
         [Parameter(Mandatory = $true)]$Services,
         [string]$OperationId,
         [hashtable]$EnrollMeta,
-        $AllocatedServices
+        $AllocatedServices,
+        [Nullable[bool]]$AutoEnableRdp
     )
     Initialize-FrpDirectories
     $path = Get-FrpPendingEnrollPath
@@ -887,6 +920,18 @@ function Save-FrpPendingEnroll {
         enroll_id       = $EnrollmentId
         services        = $servicesPlain
         services_digest = $digest
+    }
+    if ($null -ne $AutoEnableRdp) {
+        $record['auto_enable_rdp'] = [bool]$AutoEnableRdp
+    } elseif (-not $PSBoundParameters.ContainsKey('AutoEnableRdp') -and $existing -and
+              [string]$existing.machine_id -ceq $MachineId -and
+              [string]$existing.allocator_url -ceq $AllocatorUrl -and
+              [string]$existing.enroll_id -ceq $EnrollmentId -and
+              [string]$existing.services_digest -ceq $digest -and
+              [string]$existing.operation_id -ceq $OperationId -and
+              (Test-FrpObjectHasProperty -Object $existing -Name 'auto_enable_rdp')) {
+        if ($existing.auto_enable_rdp -isnot [bool]) { throw 'ERROR: invalid pending RDP auto-enable choice' }
+        $record['auto_enable_rdp'] = $existing.auto_enable_rdp
     }
     $operationValue = ''
     if (-not [string]::IsNullOrWhiteSpace($OperationId)) {
@@ -955,7 +1000,13 @@ function Read-FrpPendingEnroll {
     } elseif ($propNames -contains 'enroll_secret') {
         $secret = [string]$raw.enroll_secret
     }
+    $autoEnableRdp = $null
+    if ($propNames -contains 'auto_enable_rdp') {
+        if ($raw.auto_enable_rdp -isnot [bool]) { throw 'ERROR: invalid pending RDP auto-enable choice' }
+        $autoEnableRdp = $raw.auto_enable_rdp
+    }
     return @{
+        AutoEnableRdp     = $autoEnableRdp
         Phase             = [string]$raw.phase
         MachineId         = [string]$raw.machine_id
         Hostname          = [string]$raw.hostname

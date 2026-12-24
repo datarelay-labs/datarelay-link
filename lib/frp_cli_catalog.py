@@ -223,6 +223,17 @@ ENROLL_FLAGS = (
         platform="windows",
     ),
     _flag(
+        "--auto-enable-rdp",
+        arity=1,
+        choices=("yes", "no"),
+        default="yes",
+        description="Automatically enable Windows Remote Desktop (default Yes)",
+        effect="Requires --rdp; preserves Windows Firewall, NLA, accounts and GPO",
+        risk="metadata",
+        type="enum",
+        platform="windows",
+    ),
+    _flag(
         "--rdp-port",
         arity=1,
         metavar="PORT",

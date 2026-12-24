@@ -525,6 +525,8 @@ Custom TCP → TCP/<user port>   (normal Remote Service port pool)
 Fixed TCP  → Fixed TCP/<destination port>  (public endpoint port is allocated separately from the Fixed TCP endpoint pool)
 ```
 
+Windows Zero-Touch RDP wizard additionally prompts Auto-enable Remote Desktop [Y/n] (default Yes). Select No to keep the host configuration unchanged. The same short locator command is emitted for either choice. The verified Bootstrap checks the host edition, administrator elevation, effective policy and the selected local RDP listener; it enables only the native RDP host setting without changing firewall rules, NLA, accounts or the RDP port. Existing Windows credentials and Remote Access Rules are required for login. Generic TCP/3389 services do not authorize OS changes.
+
 UDP is not offered in the normal public Service Object Wizard. v2.4 Remote Service
 consumers are TCP / Fixed TCP only. UDP remains creatable via explicit AI/one-shot
 commands where a non-Remote-Service consumer still needs it.

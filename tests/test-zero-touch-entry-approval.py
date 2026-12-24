@@ -415,6 +415,37 @@ exit $rc
         self.assertEqual(status, 200, retry)
         self.assertEqual(self.redeem(retry["challenge"])[0], 200)
 
+    def test_windows_rdp_choice_is_bound_to_authenticated_ticket(self):
+        services=MOD.normalize_services([{'id':'rdp','name':'RDP','protocol':'tcp',
+            'local_ip':'127.0.0.1','local_port':3389,'preset':'custom'}])
+        for choice in (True,False,None):
+            _,_,ticket=self.a.issue_bootstrap_ticket(services,600,entry_platform='windows',
+                auto_enable_rdp=choice)
+            self.locator=ticket['_entry_locator']
+            status,claim=self.request()
+            self.assertEqual(status,200)
+            self.assertNotIn('auto_enable_rdp',claim)
+            status,redeemed=self.redeem(claim['challenge'])
+            self.assertEqual(status,200)
+            self.assertEqual(redeemed['services'],services)
+            if choice is None:
+                self.assertNotIn('auto_enable_rdp',redeemed)
+            else:
+                self.assertIs(redeemed['auto_enable_rdp'],choice)
+            self.assertNotIn('auto_enable_rdp',MOD.ZT.render_entry_command('remote.example',self.locator,'windows'))
+
+    def test_rdp_option_refuses_non_rdp_and_non_windows(self):
+        rdp=MOD.normalize_services([{'id':'rdp','name':'RDP','protocol':'tcp',
+            'local_ip':'127.0.0.1','local_port':3389,'preset':'custom'}])
+        for choice,platform,services in (
+            (True,'linux',rdp),(False,'windows',self.env.ssh_services()),
+            (True,'windows',[]),('yes','windows',rdp),
+            (True,'windows',[{**rdp[0],'local_ip':'10.0.0.1'}]),
+            (True,'windows',[{**rdp[0],'id':'custom-tcp'}])):
+            with self.assertRaisesRegex(ValueError,'auto_enable_rdp requires'):
+                self.a.issue_bootstrap_ticket(services,600,entry_platform=platform,
+                    auto_enable_rdp=choice)
+
     def test_existing_machine_key_cannot_be_replaced(self):
         # Establish an existing enrolled identity through the actual protocol.
         status, first = self.request(self.other_key, self.other_pub, "machine-a")

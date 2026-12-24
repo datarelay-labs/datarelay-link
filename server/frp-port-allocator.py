@@ -1553,6 +1553,20 @@ def _persist_bootstrap_ticket_pair(enrollments_dir, bootstrap_dir, enroll_record
     return enroll_path, ticket_path
 
 
+def validate_auto_enable_rdp(choice, platform, services):
+    """Explicit enrollment preparation intent; not part of service authority."""
+    if choice is None:
+        return
+    if (type(choice) is not bool or platform != 'windows'
+            or not isinstance(services,list) or len(services) != 1
+            or not isinstance(services[0],dict)
+            or services[0].get('id') != 'rdp'
+            or services[0].get('preset') != 'custom'
+            or services[0].get('protocol') != 'tcp'
+            or services[0].get('local_ip') != '127.0.0.1'):
+        raise ValueError('auto_enable_rdp requires the Windows local RDP enrollment')
+
+
 def _allocate_and_persist_bootstrap_ticket_pair(
     enrollments_dir,
     bootstrap_dir,
@@ -1565,12 +1579,14 @@ def _allocate_and_persist_bootstrap_ticket_pair(
     wrap_secret='',
     entry_platform=None,
     entry_proxy='',
+    auto_enable_rdp=None,
 ):
     """Persist one pair, retrying when the ticket or handle path already exists."""
     # Owner-approved, credential-free customer proxy for this enrollment only.
     if entry_proxy and ZT is None:
         raise ValueError('customer proxy requires the Zero-Touch module')
     customer_proxy = ZT.entry_proxy(entry_proxy) if ZT is not None else ''
+    validate_auto_enable_rdp(auto_enable_rdp,entry_platform,services)
     last = None
     for _attempt in range(BOOTSTRAP_ALLOCATE_ATTEMPTS):
         raw_ticket, enroll_record, ticket_record = _prepare_bootstrap_ticket_pair(
@@ -1591,6 +1607,8 @@ def _allocate_and_persist_bootstrap_ticket_pair(
             locator_path = entry_locator_index_path(bootstrap_dir, locator)
             ticket_record['entry_approval'] = {'platform': entry_platform, 'authorization': 'first-claim',
                                                'candidates': {}, 'customer_proxy': customer_proxy}
+            if auto_enable_rdp is not None:
+                ticket_record['entry_approval']['auto_enable_rdp'] = auto_enable_rdp
             ticket_record['entry_locator_hash'] = hashlib.sha256(locator.encode('ascii')).hexdigest()
             ticket_record['_entry_locator'] = locator
             enroll_record['entry_ticket_id'] = ticket_record['id']
@@ -1624,6 +1642,7 @@ def issue_bootstrap_ticket(
     requested_count=1,
     entry_platform=None,
     entry_proxy='',
+    auto_enable_rdp=None,
 ):
     """Create a hashed bootstrap ticket plus a normal enrollment record.
 
@@ -1643,6 +1662,7 @@ def issue_bootstrap_ticket(
     Capacity ceilings (max 10/issue, max 10 active unused) are enforced under
     the same locks so concurrent issuers cannot bypass them.
     """
+    validate_auto_enable_rdp(auto_enable_rdp,entry_platform,services)
     enrollments_dir = Path(enrollments_dir)
     bootstrap_dir = ensure_secret_dir(bootstrap_dir, 0o700)
     enrollments_dir = ensure_secret_dir(enrollments_dir, 0o700)
@@ -1678,6 +1698,7 @@ def issue_bootstrap_ticket(
             wrap_secret=wrap_secret,
             entry_platform=entry_platform,
             entry_proxy=entry_proxy,
+            auto_enable_rdp=auto_enable_rdp,
         )
 
 
@@ -2761,7 +2782,7 @@ class Allocator:
             already_locked=already_locked,
         )
 
-    def issue_bootstrap_ticket(self, services, ttl, note='', label='', *, batch_id='', requested_count=1, entry_platform=None, entry_proxy=''):
+    def issue_bootstrap_ticket(self, services, ttl, note='', label='', *, batch_id='', requested_count=1, entry_platform=None, entry_proxy='', auto_enable_rdp=None):
         ensure_secret_dir(self.bootstrap_dir, 0o700)
         return issue_bootstrap_ticket(
             self.enrollments_dir,
@@ -2775,6 +2796,7 @@ class Allocator:
             requested_count=requested_count,
             entry_platform=entry_platform,
             entry_proxy=entry_proxy,
+            auto_enable_rdp=auto_enable_rdp,
         )
 
     def issue_bootstrap_ticket_batch(self, rows, ttl, *, batch_id=None, entry_platform=None):
@@ -2942,11 +2964,18 @@ class Allocator:
                     if not re.fullmatch(r'[0-9a-f]{64}', str(enrollment.get('secret') or '')):
                         return self._invalid_ticket_response()
                     services = normalize_services(record.get('services'))
+                    if 'auto_enable_rdp' in approval:
+                        if type(approval['auto_enable_rdp']) is not bool:
+                            return self._invalid_ticket_response()
+                        validate_auto_enable_rdp(approval['auto_enable_rdp'],approval.get('platform'),services)
                     candidate['challenge'] = secrets.token_hex(32)
                     record['bound_machine_id'] = machine
                     self.save_bootstrap(path, record)
-                    return 200, {'enrollment_code': eid + '.' + enrollment['secret'],
-                                 'services': services, 'note': str(record.get('note') or '')}
+                    response = {'enrollment_code': eid + '.' + enrollment['secret'],
+                                'services': services, 'note': str(record.get('note') or '')}
+                    if 'auto_enable_rdp' in approval:
+                        response['auto_enable_rdp'] = approval['auto_enable_rdp']
+                    return 200, response
         except (ValueError, TypeError, KeyError, RuntimeError, AttributeError):
             return self._invalid_ticket_response()
         except OSError:

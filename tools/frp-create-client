@@ -722,6 +722,8 @@ def parse_args(argv=None):
         metavar='PORT',
         help='Local RDP listen port (default 3389)',
     )
+    p.add_argument('--auto-enable-rdp', choices=('yes', 'no'), default=None,
+                   help='Automatically enable Windows Remote Desktop for --rdp (default: yes)')
     return p.parse_args(argv)
 
 
@@ -1067,6 +1069,8 @@ def main(argv=None):
 
     if a.ssh_port is not None and not a.ssh:
         fail('--ssh-port requires --ssh')
+    if a.auto_enable_rdp is not None and not a.rdp:
+        fail('--auto-enable-rdp requires --rdp')
     if a.rdp_port is not None and not a.rdp:
         fail('--rdp-port requires --rdp')
     if sum(bool(v) for v in (a.ssh, a.rdp, a.services_file)) > 1:
@@ -1197,6 +1201,8 @@ def main(argv=None):
 
     ssh_pre_port = first_ssh_preflight(services)
     print_client_configuration(client_name, note, services=services, ssh_port=ssh_pre_port)
+    if a.rdp:
+        print('Auto-enable Remote Desktop: %s' % ('No' if a.auto_enable_rdp == 'no' else 'Yes'))
     if not confirm_client_setup():
         return 0
 
@@ -1227,6 +1233,7 @@ def main(argv=None):
             cfg=issuance_cfg,
             entry_platform=platform,
             entry_proxy=entry_proxy,
+            **({'auto_enable_rdp': a.auto_enable_rdp != 'no'} if a.rdp else {}),
         )
     except Exception as exc:
         if type(exc).__name__ == 'ZeroTouchCapacityError' or 'MAX_ISSUABLE' in str(exc):

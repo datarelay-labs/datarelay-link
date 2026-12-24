@@ -1628,11 +1628,25 @@ switch ($Command) {
                 Write-Host 'ERROR: not enrolled; run install-client.ps1 -ZeroTouch first'
                 exit 1
             }
+            $finishRdpInstall = $false
+            if (Test-FrpCanResumeInstall) {
+                $savedState = Read-FrpClientState
+                $finishRdpInstall = (Test-FrpObjectHasProperty -Object $savedState -Name 'auto_enable_rdp')
+                if ($finishRdpInstall) {
+                    try { Complete-FrpPendingRdpHostPreparation }
+                    catch { Write-Host $_.Exception.Message; exit 1 }
+                }
+            }
             $st = Get-FrpClientStatus
             $autoOn = Test-FrpAutostartTaskExists
             $lifecycleOn = Test-FrpAutostartTaskExists -TaskName (Get-FrpLifecycleTaskName)
+            if ($finishRdpInstall) {
+                $autoOn = Test-FrpAutostartHealthy
+                $lifecycleOn = Test-FrpLifecycleTaskHealthy
+            }
             if ($st.Running -and $autoOn -and $lifecycleOn) {
                 Set-FrpClientRuntimeIntent -Intent active
+                if ($finishRdpInstall) { Set-FrpInstallStatus -Status 'installed' -RdpPreparationVerified }
                 Write-Host 'Agent Host is already active.'
                 Write-Host 'Runtime    : active'
                 Write-Host 'Autostart  : enabled'
@@ -1654,6 +1668,14 @@ switch ($Command) {
             Start-FrpClient -Force:$Force | Out-Null
             try { Set-FrpWebConnectionPaused $false }
             catch { Write-Host ('WARNING: the connection for published hostnames has not started yet; the Agent tries again: {0}' -f $_.Exception.Message) }
+            if ($finishRdpInstall) {
+                if (-not (Test-FrpAutostartHealthy) -or -not (Test-FrpLifecycleTaskHealthy) -or
+                    -not (Get-FrpClientStatus).Running) {
+                    Write-Host 'ERROR: RDP_INSTALL_INCOMPLETE: Agent runtime or SYSTEM boot tasks not verified. Retry system resume.'
+                    exit 1
+                }
+                Set-FrpInstallStatus -Status 'installed' -RdpPreparationVerified
+            }
             Write-Host 'Agent Host resumed.'
             Write-Host 'Runtime    : active'
             Write-Host 'Autostart  : enabled'
