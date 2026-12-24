@@ -1239,6 +1239,9 @@ def _verb_help(verb, role):
 
 
 
+NO_MANAGED_HOSTS = "(no Managed Hosts)\n"
+
+
 def _fmt_available(rows):
     parts = ["Available:", ""]
     names = [name for name, _desc in rows]
@@ -1327,6 +1330,7 @@ def _catalog_context_help(tokens, role, names=None, clients=None):
         ("system", "diff"),
         ("system", "backup"),
         ("system", "diagnostics"),
+        ("system", "execution"),
         ("set", "managed-host-group"),
         ("set", "remote-access"),
         ("set", "internet-access"),
@@ -1375,15 +1379,19 @@ def _catalog_context_help(tokens, role, names=None, clients=None):
             for item in available:
                 if item not in merged:
                     merged.append(item)
-            return _fmt_available([(tok, "") for tok in merged])
+            return _fmt_available([(tok, CATALOG.choice_summary(cmd["path"], tok)) for tok in merged])
     index = len(probe) - len(cmd["path"])
     if index < len(cmd["args"]):
         arg = cmd["args"][index]
         complete = _role_argument_completion(cmd, arg, role)
         if complete == CATALOG.C_CLIENT:
-            return _context_client_list(names, clients)
+            # Without a host there is nothing to choose: say what the command does.
+            inventory = _context_client_list(names, clients)
+            if inventory == NO_MANAGED_HOSTS:
+                return CATALOG.command_help(cmd).rstrip() + "\n\n" + inventory
+            return inventory
         if isinstance(complete, (list, tuple)):
-            return _fmt_available([(item, "") for item in complete])
+            return _fmt_available([(item, CATALOG.choice_summary(cmd["path"], str(item))) for item in complete])
     return CATALOG.command_help(cmd)
 
 
@@ -1876,7 +1884,7 @@ def _context_client_list(names, clients):
         for name in _safe_names(names):
             rows.append((name, "-", "-"))
     if not rows:
-        return "(no Managed Hosts)\n"
+        return NO_MANAGED_HOSTS
     parts = ["%-10s %-10s %s" % ("HOST ID", "LABEL", "HOSTNAME")]
     for cid, label, host in rows:
         parts.append("%-10s %-10s %s" % (cid, label, host))

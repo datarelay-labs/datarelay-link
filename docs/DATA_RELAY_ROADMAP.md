@@ -247,9 +247,19 @@ lifecycle/update/diagnostics/support bundle
 
 Do not fork FRP.
 
+**State of the phases (2026-12-24, candidate PR #370, not merged):**
+
+| Phase | State |
+| --- | --- |
+| DL-0 to DL-10, DL-12A | Implemented in the candidate and covered by the automated regression |
+| DL-11, DL-12 | In use; the complete CI run waits for the `structure-lint` baseline decision |
+| DL-13 to DL-15 | Open: two complete multi-host Real E2E runs, qualification of one exact HEAD, publication |
+
+What was run on which HEAD, and what was not run, is recorded in [#230](https://github.com/datarelay-labs/datarelay-link/issues/230).
+
 ## 3. Phase DL-1 — control-plane architecture closure
 
-**Status:** Architecture approved; docs-first closure in progress.
+**Status:** Complete. The architecture is implemented; its documents are kept with the code.
 
 Required:
 
@@ -266,7 +276,7 @@ No stable tag during this phase.
 
 ## 4. Phase DL-2 — SQLite control-plane implementation
 
-**Status:** Next implementation phase.
+**Status:** Implemented. SQLite is the control-plane authority.
 
 Implement:
 

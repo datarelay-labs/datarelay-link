@@ -1758,9 +1758,14 @@ write_frontend_config() {
   run_dir="$(frp_server_fs /run/drlink)"
   log_dir="$(frp_server_fs /var/log/drlink)"
   temp_root="$(frp_server_fs /var/lib/drlink/nginx)"
-  mkdir -p "$run_dir" "$run_dir/frontend" "$log_dir" "$temp_root/body" "$temp_root/proxy" \
-    "$temp_root/fastcgi" "$temp_root/uwsgi" "$temp_root/scgi"
-  chmod 700 "$run_dir" "$run_dir/frontend" "$log_dir" "$temp_root"
+  # Running services without root pass through the first three: a directory that
+  # exists keeps the access it gives them.
+  local d
+  for d in "$run_dir" "$run_dir/frontend" "$log_dir"; do
+    [[ -d "$d" ]] || { mkdir -p "$d" && chmod 700 "$d"; } || return 1
+  done
+  mkdir -p "$temp_root/body" "$temp_root/proxy" "$temp_root/fastcgi" "$temp_root/uwsgi" "$temp_root/scgi"
+  chmod 700 "$temp_root"
   mcp_cert="$(frp_server_fs /var/lib/drlink/tls/mcp/active/fullchain.pem)"
   mcp_key="$(frp_server_fs /var/lib/drlink/tls/mcp/active/privkey.pem)"
   mcp_meta="$(frp_server_fs /var/lib/drlink/tls/mcp/active/meta.json)"

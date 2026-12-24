@@ -170,6 +170,8 @@ set mcp-server acme-directory <URL>
 
 **ZT-P0-CONTRACT-20261026 — fixed eight-character entry target (owner revision 2026-11-25).** The customer starts with one OS-native command, one HTTPS authority (FQDN or IP), and one eight-character root-path file locator. Public and private HTTPS use the same target form. No preinstalled DataRelay software, inline configuration, separate enrollment ID, fingerprint, artifact hash, or installer body in the customer command. All subsequent configuration, downloads, verification, installation, recovery and enrollment belong to the multi-stage Bootstrap; their size and count are unrestricted. Issuing the command authorizes one automatic registration by the first valid signed Agent claim. Treat the short locator as a sensitive, expiring bearer capability; it is not the downstream enrollment code. See `docs/ZERO_TOUCH_REGRESSION_CONTROL.md` for exact target templates, the automatic first-claim policy, the explicit initial-transport risk and actual acceptance status. This is a design target, not installed-product qualification.
 
+Names that differ only in letter case are the same name. `set` with an existing name in another letter case changes nothing and shows the stored name.
+
 Bare named `set` enters Guided Create/Edit. A complete one-shot form skips the Wizard. Bootstrap hostname inherits public hostname and retains the allocator HTTPS port unless explicitly configured; if both are unset, use the allocator HTTPS authority. Linux/macOS and Windows installer sources are automatic qualified Server-local artifacts; previous installer URL overrides are ignored. Server settings remain action-first under `set server ...` / `unset server ...`; the guided menu places the same settings under System → Server Settings.
 
 Examples:
@@ -436,6 +438,19 @@ system certificate renew
 system certificate status
 system certificate preflight
 
+system certificate remote-service status
+system certificate remote-service import <CERT> <KEY> [CHAIN]
+system certificate remote-service issue <FQDN> [auto-renew]
+system certificate remote-service renew <FQDN> <REVISION> [auto-renew]
+system certificate remote-service rollback <SCOPE> <REVISION>
+system certificate remote-service revoke <SCOPE> <REVISION>
+system certificate remote-service import-origin-trust <NAME> <CA>
+system certificate remote-service wildcard set cloudflare [staging]
+system certificate remote-service wildcard status
+system certificate remote-service wildcard check
+system certificate remote-service wildcard renew
+system certificate remote-service wildcard remove
+
 
 system update product
 system update engine
@@ -445,6 +460,10 @@ system update rollback
 system support-bundle
 system uninstall
 ```
+
+`system history` shows the commands typed in the current interactive session,
+without secrets, and `system clear` clears the screen. Both exist on Server and
+Agent and change nothing.
 
 Software rollback (Server only) returns a host to the release it ran before its
 last successful `system update product`. `system update check-rollback` is read-only

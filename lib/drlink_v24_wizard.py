@@ -2485,7 +2485,7 @@ def run_wizard(plane: ControlPlane, resource: str, name: Optional[str]) -> int:
     if not wizard_available():
         raise ControlPlaneError(
             "ERROR:\nInteractive %s wizard requires a TTY session.\n\nNo changes were applied."
-            % resource.replace("-", " ").title()
+            % resource.replace("-", " ").title().replace("Ai ", "AI ")
         )
     try:
         if resource in ("ai-identity", "ai-access"):

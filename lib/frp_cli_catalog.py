@@ -2157,6 +2157,110 @@ def _plain(table, token):
     return " (%s)" % text if text else ""
 
 
+# What each fixed choice of a command does. "?" shows it beside the choice; a
+# choice that is a command of its own uses that command's summary.
+_CHOICE_SUMMARY = {
+    ("set", "server"): {
+        "public-hostname": "Public name of this Server",
+        "bootstrap-hostname": "Name used in installation commands; the public name when unset",
+        "publication-domain": "Domain below which web services get their names",
+        "web-publishing": "enabled or disabled: serve web services by hostname on 443 (and 80)",
+    },
+    ("unset", "server"): {
+        "public-hostname": "Clear the public name of this Server",
+        "bootstrap-hostname": "Use the public name in installation commands again",
+        "publication-domain": "Clear the domain of automatic web names",
+    },
+    ("set", "enrollment"): {
+        "zero-touch": "One command to paste on the new host; valid 1 hour by default, 24 hours at most",
+        "manual": "An Enrollment Code for the interactive installer; valid 30 days at most",
+    },
+    ("set", "mcp-server"): {
+        "hostname": "Public name AI clients connect to",
+        "mode": "How the public certificate is obtained",
+        "contact-email": "Address given to the certificate authority",
+        "acme-environment": "Production or test certificate authority",
+        "acme-directory": "Address of another ACME certificate authority",
+    },
+    ("system", "diagnostics"): {
+        "control-plane": "Configuration database and stored state",
+        "runtime": "Services, ports and connections of this host",
+        "mcp": "AI connection endpoint and its certificate",
+    },
+    ("system", "certificate"): {
+        "remote-service": "Certificates of the web services published by hostname",
+    },
+    ("system", "execution"): {
+        "status": "Show which OS accounts are approved; not a live test",
+        "configure": "Choose and approve existing OS accounts; asks before it applies",
+        "withdraw": "Withdraw the approval; AI commands and file work are then refused",
+    },
+    ("set", "ai-identity"): {
+        "rotate": "Replace the credential; the old one stops working",
+        "revoke": "End this Identity's access",
+        "authentication": "Choose how the AI client signs in",
+        "oauth-redirect": "Set the allowed OAuth redirect address",
+        "approve": "Accept a waiting OAuth registration request",
+        "deny": "Refuse a waiting OAuth registration request",
+    },
+    ("set", "managed-host"): {
+        "group": "Put the host into a Managed Host Group",
+        "remote-service": "Create, change or move a Remote Service of the host",
+    },
+    ("unset", "managed-host"): {
+        "group": "Take the host out of a Managed Host Group",
+        "remote-service": "Remove a Remote Service of the host",
+    },
+    ("show", "managed-host"): {
+        "remote-services": "Its Remote Services and their state",
+        "agent": "Its Agent version and connection",
+        "addresses": "Its reported network addresses",
+    },
+}
+
+# What to enter after a field name. An entry for one command wins.
+_FIELD_SUMMARY = {
+    "expires": "24h, 7d, a time with offset (RFC 3339) or never; WHITELIST Rules only",
+    "enabled": "switch on",
+    "disabled": "switch off; the definition stays",
+    "members": "names, separated by commas",
+    ("set", "remote-access", "source"): "Network Object or Network Group the visitor connects from",
+    ("set", "remote-access", "destination"): "Managed Host, Network Object or Network Group that is reached",
+    ("set", "remote-access", "service"): "Service Object or Service Group",
+    ("set", "internet-access", "source"): "Managed Host, Network Object or Network Group that connects out",
+    ("set", "internet-access", "destination"): "Network Object or Network Group on the Internet",
+    ("set", "internet-access", "service"): "Service Object or Service Group (TCP, HTTP, HTTPS)",
+    ("set", "ai-access", "source"): "AI Identity",
+    ("set", "ai-access", "destination"): "Managed Host, Network Group, managed-hosts:trusted or server:self",
+    ("set", "ai-access", "permission"): "Permission Object or Permission Group",
+    ("set", "ai-access", "paths"): "absolute paths files may be used in, such as '/srv/**', separated by commas",
+    ("set", "ai-access", "accounts"): "OS accounts commands may run as, separated by commas",
+    ("set", "ai-access", "default-account"): "the one of these accounts used when none is named",
+    ("set", "network-object", "value"): "address, prefix (192.0.2.0/24) or name, as the type says",
+    ("set", "service-object", "port"): "TCP or UDP port, 1 to 65535",
+    ("set", "permission-object", "permissions"): "permission names, separated by commas",
+    ("set", "remote-service", "destination"): "this-host, or a Network Object this Agent can reach",
+    ("set", "remote-service", "service"): "Service Object",
+    ("set", "remote-service", "hostname"): "auto, or a name below the publication domain",
+    ("set", "remote-service", "origin-host"): "Host header the application expects",
+    ("set", "remote-service", "origin-tls-name"): "name in the application's own certificate",
+    ("set", "remote-service", "origin-trust"): "imported CA that signed the application's certificate",
+}
+
+
+def choice_summary(path, choice):
+    """One line for one fixed choice after ``path``; empty when it says it itself."""
+    text = _CHOICE_SUMMARY.get(tuple(path), {}).get(choice)
+    if text is None:
+        child = find(list(path) + [choice])
+        text = child["summary"] if child and len(child["path"]) == len(path) + 1 else ""
+    return text
+
+
+def field_summary(path, field):
+    return _FIELD_SUMMARY.get(tuple(path) + (field,)) or _FIELD_SUMMARY.get(field) or "value"
+
+
 def command_help(cmd):
     title = " ".join(cmd["path"])
     path_key = tuple(cmd["path"])
@@ -2180,10 +2284,16 @@ def command_help(cmd):
                 rows.append((arg["name"], "required" if arg["required"] else "optional"))
         lines.extend(["", "Arguments:"])
         lines.extend(_fmt_rows(rows))
+        for arg in help_args:
+            if isinstance(arg["complete"], (list, tuple)):
+                rows = [(str(c), choice_summary(cmd["path"], str(c))) for c in arg["complete"]]
+                if all(text for _name, text in rows):
+                    lines.extend(["", "%s:" % arg["name"]])
+                    lines.extend(_fmt_rows(rows))
     if cmd.get("tail_fields"):
         rows = []
         for field, choices in cmd["tail_fields"].items():
-            description = "one of: %s" % ", ".join(choices) if isinstance(choices, list) else ("switch" if choices is False else "value")
+            description = "one of: %s" % ", ".join(choices) if isinstance(choices, list) else field_summary(cmd["path"], field)
             rows.append((field, description))
         lines.extend(["", "Fields after the name:"])
         lines.extend(_fmt_rows(rows))

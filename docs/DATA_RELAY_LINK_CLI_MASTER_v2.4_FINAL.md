@@ -2828,9 +2828,17 @@ system certificate preflight
 system update product
 system update engine
 system update check-engine
+system update check-rollback
+system update rollback
+system execution
 system support-bundle
 system uninstall
 ```
+
+`system update check-rollback` shows whether the last product update can be undone,
+and `system update rollback` undoes it after y/N confirmation. `system execution
+[status|configure|withdraw]` reviews, approves or withdraws the local OS accounts
+that AI commands may use; it is available on Server and Agent.
 
 `system history` displays only the current interactive CLI session's non-secret
 command history; `system clear` clears the terminal screen. These navigation

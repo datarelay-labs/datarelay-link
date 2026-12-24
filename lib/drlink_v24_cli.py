@@ -1744,12 +1744,46 @@ def _print_pending_web(record,*,observed=None,edit="set remote-service"):
         sys.stdout.write("Change the name: %s %s hostname <NAME|FQDN|auto>\n" % (edit, record["name"]))
 
 
+# Where the names of each resource are kept. Names are unique without regard to
+# letter case.
+_NAME_TABLES = {
+    "network-object": ("Network Object", "objects", ""),
+    "network-group": ("Network Group", "object_groups", ""),
+    "service-object": ("Service Object", "service_objects", ""),
+    "service-group": ("Service Group", "service_groups", ""),
+    "permission-object": ("Permission Object", "permission_objects", ""),
+    "permission-group": ("Permission Group", "permission_groups", ""),
+    "remote-access": ("Remote Access Rule", "policy_rules", " AND plane = 'remote'"),
+    "internet-access": ("Internet Access Rule", "policy_rules", " AND plane = 'internet'"),
+    "ai-access": ("AI Access Rule", "ai_policy_rules", ""),
+    "ai-identity": ("AI Identity", "ai_principals", ""),
+    "remote-service": ("Remote Service", "agent_remote_services", ""),
+}
+
+
+def _refuse_name_in_other_case(plane: ControlPlane, res: str, name: str) -> None:
+    """``set`` with ``OFFICE`` must not silently change the stored ``office``."""
+    if res not in _NAME_TABLES:
+        return
+    label, table, scope = _NAME_TABLES[res]
+    row = plane.conn.execute(
+        "SELECT name FROM %s WHERE name = ? COLLATE NOCASE%s" % (table, scope), (name,)
+    ).fetchone()
+    if row is not None and str(row[0]).casefold() == name.casefold() and row[0] != name:
+        raise ControlPlaneError(
+            "ERROR:\n%s '%s' already exists. Names that differ only in letter case are the same name.\n\n"
+            "To change it, use: set %s %s\n\nNo changes were applied." % (label, row[0], res, row[0])
+        )
+
+
 def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
     if not rest:
         return None
     res = rest[0]
     if _legacy_backend_resource(res):
         return None
+    if len(rest) > 1:
+        _refuse_name_in_other_case(plane, res, rest[1])
     if res == "managed-host":
         _require_server(plane, "Managed Hosts")
         if len(rest) < 3 or rest[2] != "remote-service":

@@ -925,7 +925,7 @@ frp_legacy_server_unit_is_product_owned() {
       ExecStart=*) exec_line="${line#ExecStart=}" ;;
     esac
   done <"$unit_file"
-  # Canonical product ExecStart from server/frps.service (historical + current).
+  # Canonical product ExecStart from the former frps.service and of drlink-server.service.
   case "$exec_line" in
     */usr/local/bin/frps\ -c\ /etc/frp/frps.toml|*/usr/local/bin/frps\ -c\ /etc/frp/frps.toml\ *) ;;
     /usr/local/bin/frps\ -c\ /etc/frp/frps.toml|/usr/local/bin/frps\ -c\ /etc/frp/frps.toml\ *) ;;
@@ -2969,8 +2969,10 @@ frp_txn_write() {
   frp_txn_adopt_legacy_marker "$role" || return 1
   marker="$(frp_txn_marker_path "$role")" || return 1
   dir="$(dirname "$marker")"
-  mkdir -p "$dir" || return 1
-  chmod 700 "$dir" 2>/dev/null || return 1
+  # The state directory of an installed Server is open to the group of the
+  # services without root. Closing it here refused every new connection until
+  # the update came to its permission step.
+  [[ -d "$dir" ]] || { mkdir -p "$dir" && chmod 700 "$dir"; } || return 1
   tmp="$(mktemp "${dir}/.update-pending.XXXXXX")" || return 1
   python3 - "$tmp" "$operation" "$phase" "$previous" "$candidate" \
     "${FRP_TXN_RELEASE_CHANNEL:-}" "${FRP_TXN_SOURCE_REF:-}" \

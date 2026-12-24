@@ -508,6 +508,12 @@ def _confirm_requested(confirm: Optional[bool]) -> bool:
     return env in ("yes", "y", "1", "true")
 
 
+def canonical_ip(value):
+    """The address, with an IPv4 address written as IPv6 (::ffff:192.0.2.1) as IPv4."""
+    address = ipaddress.ip_address(str(value).strip())
+    return getattr(address, "ipv4_mapped", None) or address
+
+
 def normalize_object_value(obj_type: str, value: str) -> str:
     text = str(value or "").strip()
     if not text:
@@ -515,7 +521,12 @@ def normalize_object_value(obj_type: str, value: str) -> str:
     kind = str(obj_type or "").strip().lower()
     if kind == "host":
         try:
-            return str(ipaddress.ip_address(text))
+            if "%" in text:
+                raise ValueError("zone")
+            address = canonical_ip(text)
+            if address.is_unspecified:
+                raise ValueError("unspecified")
+            return str(address)
         except ValueError:
             # Public diagnostics must not echo submitted credentials or other
             # sensitive material accidentally pasted as an IP address.
@@ -534,7 +545,7 @@ def normalize_object_value(obj_type: str, value: str) -> str:
             ) from None
     if kind == "fqdn":
         host = text.rstrip(".").lower()
-        if not FQDN_RE.fullmatch(host):
+        if not FQDN_RE.fullmatch(host) or host.rsplit(".", 1)[-1].isdigit():
             raise ControlPlaneError(
                 "Invalid FQDN value. Use a DNS hostname (for example, "
                 "api.example.com) without URL, path, or credentials."

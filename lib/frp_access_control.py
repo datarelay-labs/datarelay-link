@@ -1065,7 +1065,9 @@ def parse_remote_addr(remote_addr: str) -> str:
         # bare IPv6 without brackets, or host without port
         host = text
     try:
-        return ipaddress.ip_address(host).compressed
+        address = ipaddress.ip_address(host)
+        # An IPv4 visitor may arrive written as IPv6 (::ffff:192.0.2.1).
+        return (getattr(address, "ipv4_mapped", None) or address).compressed
     except ValueError as exc:
         raise AccessError("invalid remote address: %s" % remote_addr) from exc
 

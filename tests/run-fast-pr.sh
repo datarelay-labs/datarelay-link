@@ -298,6 +298,8 @@ python3 tests/test-db-change-watcher.py
 python3 tests/test-db-topic-wake.py
 python3 tests/test-held-claim-wake.py
 python3 tests/test-agent-held-claim.py
+python3 tests/test-cli-examples-and-names.py
+python3 tests/test-update-keeps-service-access.py
 python3 tests/test-mcp-bridge-held-claim.py
 python3 tests/test-mcp-bridge-workers.py
 python3 tests/test-lperf-egress-benchmark.py

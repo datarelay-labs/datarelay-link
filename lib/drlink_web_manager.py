@@ -110,6 +110,17 @@ class Manager:
         done = subprocess.run(["systemctl", *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60, check=False)
         if done.returncode:
             raise WebManagerError("systemctl %s: %s" % (" ".join(args), done.stdout.decode("utf-8", "replace").strip()[-300:]))
+        return done.stdout.decode("utf-8", "replace")
+
+    def keep_running(self, units):
+        """Enable and start what is not. ``enable`` makes systemd read all of its
+        units again, so it is not repeated for units that already run."""
+        states = (self.systemctl("show", "--property=ActiveState,UnitFileState", *units) or "").strip().split("\n\n")
+        wanted = {"ActiveState=active", "UnitFileState=enabled"}
+        if len(states) == len(units):
+            units = [unit for unit, state in zip(units, states) if set(state.split("\n")) != wanted]
+        if units:
+            self.systemctl("enable", "--now", *units)
 
     @staticmethod
     def _authority(op):
@@ -336,7 +347,7 @@ ops = ["Login", "NewProxy", "NewUserConn"]
             for entry in entries:
                 owners[entry["owner_id"]].add(entry["key"])
             if enabled:
-                self.systemctl("enable", "--now", *UNITS)
+                self.keep_running(UNITS)
             # A lane made for other Server state is somebody else's. Whatever is
             # not wanted ends completely before an Agent gets a new one.
             for owner in [o for o, lane in lanes.items() if o not in owners or lane["server_epoch"] != epoch]:
@@ -351,7 +362,7 @@ ops = ["Login", "NewProxy", "NewUserConn"]
             for owner, ids in owners.items():
                 self.ensure_lane(owner, ids, epoch, lanes)
             if lanes:
-                self.systemctl("enable", "--now", *(UNIT % lane["lane"] for lane in lanes.values()))
+                self.keep_running([UNIT % lane["lane"] for lane in lanes.values()])
             applied = self.apply(enabled)
             self.frontend(cfg, enabled, scopes, refused)
             # Only now may the Agents connect: the relay already expects them.

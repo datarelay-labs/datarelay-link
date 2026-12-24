@@ -76,6 +76,22 @@ class Base(Publications, unittest.TestCase):
 
 
 class Manager(Base):
+    def test_a_running_unit_is_not_enabled_again(self):
+        # "systemctl enable" makes systemd read every unit of the host again.
+        states = {"a.service": ("active", "enabled"), "b.service": ("failed", "enabled"), "c.service": ("active", "disabled")}
+        calls = []
+
+        def systemctl(*args):
+            calls.append(args)
+            if args[0] == "show":
+                return "\n\n".join("ActiveState=%s\nUnitFileState=%s" % states[unit] for unit in args[2:]) + "\n"
+
+        manager = manager_module.Manager(self.root, systemctl=systemctl, authority=self.authority)
+        manager.keep_running(["a.service"])
+        self.assertEqual([c[0] for c in calls], ["show"])
+        manager.keep_running(list(states))
+        self.assertEqual(calls[-1], ("enable", "--now", "b.service", "c.service"))
+
     def test_each_agent_gets_an_identity_nobody_else_can_use(self):
         self.manager.reconcile()
         one, two = self.lane_record(ONE), self.lane_record(TWO)

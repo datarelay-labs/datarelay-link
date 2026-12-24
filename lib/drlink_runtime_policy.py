@@ -33,7 +33,7 @@ from drlink_control_db import (
     runtime_dir,
     utc_now_iso,
 )
-from drlink_control_plane import ControlPlane, RequestSpoolMaintenance, coherent_read
+from drlink_control_plane import ControlPlane, RequestSpoolMaintenance, canonical_ip, coherent_read
 import drlink_transitions as _transitions
 
 DECISION_ALLOW = "ALLOW"
@@ -199,11 +199,11 @@ def parse_remote_addr(remote_addr: str) -> str:
         end = text.find("]")
         if end > 1:
             host = text[1:end]
-            return str(ipaddress.ip_address(host))
+            return str(canonical_ip(host))
     if ":" in text and text.count(":") == 1:
         host = text.rsplit(":", 1)[0]
-        return str(ipaddress.ip_address(host))
-    return str(ipaddress.ip_address(text))
+        return str(canonical_ip(host))
+    return str(canonical_ip(text))
 
 
 def build_proxy_map(plane: ControlPlane) -> dict[str, dict]:

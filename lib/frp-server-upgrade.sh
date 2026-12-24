@@ -1604,7 +1604,8 @@ try:
 finally:
     plane.close()
 PY
-  chmod 600 "$db_file" 2>/dev/null || true
+  # An existing DB keeps the group that the access decisions read it through.
+  [[ "$created" != "1" ]] || chmod 600 "$db_file" 2>/dev/null || true
   if [[ -f "$cfg_file" ]]; then
     python3 - "$cfg_file" <<'PY' || true
 import json, os, sys, tempfile
