@@ -744,7 +744,8 @@ def assert_server_execution_payload_compatible(root,payload):
             ("drlink_control_db.py","drlink_mcp_control.py"))<UEI_SECURITY_FLOOR
             or not {"Type=notify","NotifyAccess=main","WatchdogSec=6s",
                     "Environment=DRLINK_MCP_NATIVE_OWNER_UNIT=drlink-mcp-bridge.service"}<=set(directives)):
-        raise ConfigError("UEI_SECURITY_FLOOR: incompatible Server execution payload; no downgrade or rollback allowed")
+        raise ConfigError("UEI_SECURITY_FLOOR: accounts were approved on this Server, or an Agent of this release has reported "
+                          "here, and the earlier release cannot enforce that; no downgrade or rollback allowed")
 
 
 def persist_server_execution_approval(root, *, expected_generation, default=None, accounts=None, reviewed_profile=None, generation=None):
