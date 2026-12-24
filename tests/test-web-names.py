@@ -220,6 +220,21 @@ class Assignment(Published):
         self.assertEqual(self.reserve(hostname="portal")["dns"]["state"], dns.NO_ANSWER)
         self.assertEqual(len(self.names()), 3, "services that already work are not concerned")
 
+    def test_a_deleted_port_service_does_not_hold_its_name(self):
+        with self.change():
+            self.insert("published_services", id="old1", client_id="agent1", name="again", service_type="tcp",
+                        target_mode="self", target_host="127.0.0.1", target_port=8080, public_port=6009, enabled=1,
+                        released=0, publication_mode="port", public_hostname="again.example.com")
+        with self.assertRaisesRegex(ControlPlaneError, "already uses a Port.*move start"):
+            self.reserve(name="again", hostname="again.example.com")
+        with self.change():
+            self.conn.execute("UPDATE published_services SET released=1, enabled=0 WHERE id='old1'")
+        got = self.reserve(name="again", hostname="again.example.com")
+        self.assertEqual(got["public_hostname"], "again.example.com")
+        rows = [tuple(r) for r in self.conn.execute(
+            "SELECT id='old1',publication_mode,public_port,released FROM published_services WHERE name='again'")]
+        self.assertEqual(rows, [(0, "fqdn", None, 0)])
+
     def test_names_of_this_server_are_taken(self):
         for name in ("one.example.com", "ONE.example.com"):
             with self.assertRaisesRegex(ControlPlaneError, "already used by this Server"):

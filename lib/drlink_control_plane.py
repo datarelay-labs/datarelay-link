@@ -3562,14 +3562,21 @@ class ControlPlane:
                 from drlink_mgmt_sync import _parse_expected_publication_version, _check_expected_publication_version
                 _check_expected_publication_version(_parse_expected_publication_version(expected_version),
                     old if old is not None and not old["released"] else None)
-            if old is not None and (old["publication_mode"] != "fqdn" or old["released"]):
-                raise ControlPlaneError("Existing port publication requires reviewed migration; no changes applied")
+            if old is not None and not old["released"] and old["publication_mode"] != "fqdn":
+                raise ControlPlaneError(
+                    "Remote Service %s already uses a Port. On the Server move it: set managed-host %s remote-service %s "
+                    "move start hostname <FQDN|auto>" % (old["name"], owner["label"] or owner_id, old["name"]))
             if self.conn.execute("SELECT 1 FROM managed_remote_service_requests WHERE client_id=? "
                     "AND name=? COLLATE NOCASE AND status='PENDING'", (owner_id,name)).fetchone():
                 raise ControlPlaneError("Pending managed request conflicts with FQDN reservation")
             if self.conn.execute("SELECT 1 FROM port_reservations WHERE released=0 AND "
                     "client_id=? AND service_name=? COLLATE NOCASE", (owner_id,name)).fetchone():
                 raise ControlPlaneError("Pending FQDN conflicts with existing port reservation")
+            if old is not None and old["released"]:
+                # What a deleted Port service left behind does not hold its name. The new one has an
+                # identity of its own, so a late repeat of the deletion does not match it.
+                self.conn.execute("DELETE FROM published_services WHERE id=?", (old["id"],))
+                old = None
             from drlink_mgmt_sync import assert_prior_pending_web_selector
             assert_prior_pending_web_selector(self,old,expected_prior_selector)
             prior = json.loads(old["publication_intent_json"]) if old else {}
