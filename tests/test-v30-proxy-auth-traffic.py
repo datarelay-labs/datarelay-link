@@ -141,6 +141,13 @@ class RecordFraming(unittest.TestCase):
         plain = PTLS.CONNECT_ESTABLISHED + b"not tls at all"
         self.assertEqual(self.cut(plain)[0], [PTLS.CONNECT_ESTABLISHED, b"not tls at all"])
 
+    def test_a_tunnel_after_a_challenge_is_still_framed(self):
+        records = [self.record(22, b"a" * 90), self.record(23, b"b" * 40)]
+        stream = PTLS.CHALLENGE_KEPT_OPEN + PTLS.CONNECT_ESTABLISHED + b"".join(records)
+        self.assertEqual(
+            self.cut(stream)[0], [PTLS.CHALLENGE_KEPT_OPEN, PTLS.CONNECT_ESTABLISHED] + records
+        )
+
     def test_a_partial_header_waits_only_while_more_can_come(self):
         stream = PTLS.CONNECT_ESTABLISHED + b"\x17\x03\x03"
         self.assertEqual(self.cut(stream, last=False), ([PTLS.CONNECT_ESTABLISHED], b"\x17\x03\x03"))
@@ -284,7 +291,8 @@ class ProxyAuthTraffic(unittest.TestCase):
 
     def ask(self, request_line, *, host="ignored.test", auth=None, secure=True, headers=(),
             body=b"", raw_auth=()):
-        lines = [request_line, "Host: " + host]
+        # This client reads until the connection closes, so it asks for that.
+        lines = [request_line, "Host: " + host, "Proxy-Connection: close"]
         if auth:
             lines.append("Proxy-Authorization: " + basic(*auth))
         lines.extend("Proxy-Authorization: " + value for value in raw_auth)
@@ -390,6 +398,54 @@ class ProxyAuthTraffic(unittest.TestCase):
                 self.assertIn('Proxy-Authenticate: Basic realm="Data Relay Link"', head)
         self.assertEqual(self.resolved, [])
         self.assertEqual(self.connected, [])
+
+    def talk(self, *requests):
+        """Send requests on one TLS connection. Returns the status lines and whether it closed."""
+        statuses = []
+        with self.open() as tls:
+            tls.settimeout(5)
+            for request in requests:
+                try:
+                    tls.sendall(request)
+                    data = b""
+                    while b"\r\n\r\n" not in data:
+                        chunk = tls.recv(4096)
+                        if not chunk:
+                            return statuses, True
+                        data += chunk
+                    head, body = data.split(b"\r\n\r\n", 1)
+                    size = [line for line in head.lower().split(b"\r\n") if line.startswith(b"content-length:")]
+                    while size and len(body) < int(size[0].split(b":")[1]):
+                        body += tls.recv(4096)
+                except OSError:
+                    return statuses, True
+                statuses.append(int(head.split()[1]))
+            tls.settimeout(1.5)
+            try:
+                return statuses, tls.recv(1) == b""
+            except TimeoutError:
+                return statuses, False
+            except OSError:
+                return statuses, True
+
+    def test_credentials_may_follow_a_challenge_on_the_same_connection_once(self):
+        def connect(auth=None, extra="", version="1.1"):
+            line = "Proxy-Authorization: %s\r\n" % basic(*auth) if auth else ""
+            return ("CONNECT allowed.test:443 HTTP/%s\r\nHost: allowed.test:443\r\n%s%s\r\n"
+                    % (version, line, extra)).encode()
+
+        good, wrong = connect(("alice", ALICE)), connect(("alice", "wrong"))
+        plain = b"GET http://allowed.test/ HTTP/1.1\r\nHost: allowed.test\r\n\r\n"
+        self.assertEqual(self.talk(connect()), ([407], False))
+        self.assertEqual(self.talk(connect(), good), ([407, 200], False))
+        self.assertEqual(self.talk(plain, good), ([407, 200], False))
+        self.assertEqual(self.talk(connect(), connect(), good), ([407, 407], True))
+        self.assertEqual(self.talk(connect(), wrong, good), ([407, 407], True))
+        self.assertEqual(self.talk(wrong, good), ([407], True))
+        self.assertEqual(self.talk(connect(version="1.0"), good), ([407], True))
+        self.assertEqual(self.talk(connect(extra="Proxy-Connection: close\r\n"), good), ([407], True))
+        body = b"POST http://allowed.test/ HTTP/1.1\r\nHost: allowed.test\r\nContent-Length: 4\r\n\r\nbody"
+        self.assertEqual(self.talk(body, good), ([407], True))
 
     def test_valid_user_does_not_open_other_sources_hosts_ports_or_rules(self):
         self.assertEqual(self.connect("other.test", auth=("alice", ALICE))[0], 403)
@@ -695,6 +751,11 @@ class ProxyAuthTraffic(unittest.TestCase):
         good = ["--proxy-user", "alice:" + ALICE]
         for url in ("http://allowed.test/", "https://allowed.test/"):
             done = curl(url, *good)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertTrue(done.stdout.startswith("origin-ok\n200"), done.stdout)
+        # The way git signs in: without credentials first, then with them.
+        for url in ("http://allowed.test/", "https://allowed.test/"):
+            done = curl(url, "--proxy-anyauth", *good)
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertTrue(done.stdout.startswith("origin-ok\n200"), done.stdout)
         self.assertTrue(curl("http://allowed.test/").stdout.endswith("407 000"))

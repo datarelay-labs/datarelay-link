@@ -28,6 +28,19 @@ CHUNK = 65536
 MAX_BUFFER = 256 * 1024
 MAX_WRITES_PER_TURN = 16
 CONNECT_ESTABLISHED = b"HTTP/1.1 200 Connection Established\r\n\r\n"
+AUTHENTICATE_HEADER = 'Proxy-Authenticate: Basic realm="Data Relay Link", charset="UTF-8"\r\n'
+CHALLENGE_BODY = b"proxy authentication required\n"
+# The answer to a first request without credentials. The connection stays open for the
+# second one: curl 8.18 (observed: git and curl of Ubuntu 26.04) cannot connect to an
+# HTTPS proxy again after a 407 that closes the connection.
+CHALLENGE_KEPT_OPEN = (
+    "HTTP/1.1 407 Proxy Authentication Required\r\n"
+    "Content-Type: text/plain; charset=utf-8\r\n"
+    "Content-Length: %d\r\n"
+    "Connection: keep-alive\r\n"
+    "Proxy-Connection: keep-alive\r\n"
+    "%s\r\n" % (len(CHALLENGE_BODY), AUTHENTICATE_HEADER)
+).encode("ascii") + CHALLENGE_BODY
 
 
 class ProxyTlsError(Exception):
@@ -178,15 +191,18 @@ class _RecordFramer:
 
     def __init__(self) -> None:
         self.seen = 0          # bytes of the CONNECT answer matched so far
+        self.answer: Optional[bytes] = None
         self.framing: Optional[bool] = None
         self.left = 0          # bytes left of the current inner record
 
     def limit(self, data: bytearray, more_expected: bool) -> int:
         """How many bytes of ``data`` may go out in the next write."""
         if self.framing is None:
-            wanted = CONNECT_ESTABLISHED[self.seen:]
-            if bytes(data[: len(wanted)]) == wanted:
-                return len(wanted)
+            for answer in (self.answer,) if self.answer else (CONNECT_ESTABLISHED, CHALLENGE_KEPT_OPEN):
+                wanted = answer[self.seen:]
+                if bytes(data[: len(wanted)]) == wanted:
+                    self.answer = answer
+                    return len(wanted)
             self.framing = False
         if not self.framing:
             return len(data)
@@ -205,8 +221,10 @@ class _RecordFramer:
     def sent(self, count: int) -> None:
         if self.framing is None:
             self.seen += count
-            if self.seen >= len(CONNECT_ESTABLISHED):
-                self.framing = True
+            if self.seen >= len(self.answer or b""):
+                if self.answer == CONNECT_ESTABLISHED:
+                    self.framing = True
+                self.seen, self.answer = 0, None  # after a challenge, another answer follows
         elif self.framing:
             self.left -= count
 

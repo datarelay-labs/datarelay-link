@@ -34,7 +34,7 @@ import threading
 import time
 from collections import deque
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 from urllib.parse import urlsplit
 
 ROOT = os.environ.get("FRP_DEPLOY_TEST_ROOT", "")
@@ -293,7 +293,8 @@ class GatewayState:
             self._publish_live_snapshot()
 
 
-PROXY_AUTH_CHALLENGE = 'Proxy-Authenticate: Basic realm="Data Relay Link", charset="UTF-8"\r\n'
+# Answered with a challenge, and the client may send its credentials on this connection.
+KEPT_OPEN = object()
 
 
 def _send_simple_sock(
@@ -730,8 +731,11 @@ def _identify_or_answer(
     connection_id: str,
     authorization: Optional[str],
     secure: bool,
-) -> Optional[dict]:
+    keep_open: bool = False,
+) -> Optional[Any]:
     """Return the request's identity, or answer the client and return None.
+
+    ``KEPT_OPEN`` is returned after a challenge that leaves the connection open.
 
     Runs before DNS, connect and body handling, so a missing or wrong credential
     causes no upstream activity.
@@ -771,7 +775,7 @@ def _identify_or_answer(
     decision = _durably_audit_new_decision(decision, cfg)
     EG.emit_conn_log(decision, cfg=cfg)
     if state == "challenge":
-        _send_proxy_challenge(request)
+        return KEPT_OPEN if _send_proxy_challenge(request, keep_open=keep_open) else None
     else:
         code, label, body = _IDENTITY_ANSWERS.get(
             state, (403, "Forbidden", b"authorization unavailable\n")
@@ -780,22 +784,47 @@ def _identify_or_answer(
     return None
 
 
-def _send_proxy_challenge(request: socket.socket) -> None:
+def _send_proxy_challenge(request: socket.socket, *, keep_open: bool = False) -> bool:
+    """Ask for credentials. True: the connection waits for the next request."""
+    if keep_open:
+        try:
+            request.sendall(PTLS.CHALLENGE_KEPT_OPEN)
+        except OSError:
+            return False
+        return True
     _send_simple_sock(
         request,
         407,
         "Proxy Authentication Required",
-        b"proxy authentication required\n",
-        extra=PROXY_AUTH_CHALLENGE,
+        PTLS.CHALLENGE_BODY,
+        extra=PTLS.AUTHENTICATE_HEADER,
+    )
+    return False
+
+
+def _may_ask_on_this_connection(
+    version: str, headers: dict[str, str], authorization: Optional[str], body_prefix: bytes
+) -> bool:
+    """A first request without credentials and without a body can be sent again here."""
+    tokens = ",".join((headers.get("connection", ""), headers.get("proxy-connection", "")))
+    return (
+        version == "HTTP/1.1"
+        and authorization is None
+        and not body_prefix
+        and headers.get("content-length", "0").strip() == "0"
+        and "transfer-encoding" not in headers
+        and "close" not in [token.strip().lower() for token in tokens.split(",")]
     )
 
 
-def _send_denial(request: socket.socket, decision: dict, *, secure: bool) -> None:
+def _send_denial(
+    request: socket.socket, decision: dict, *, secure: bool, keep_open: bool = False
+) -> bool:
+    """Send the answer for a denied request. True: the connection waits for the next one."""
     reason = decision.get("reason")
     if reason == PU.REASON_REQUIRED and secure:
         # Reached when only DNS could show that the destination needs a user.
-        _send_proxy_challenge(request)
-        return
+        return _send_proxy_challenge(request, keep_open=keep_open)
     if reason == EG.REASON_RESOURCE_LIMIT:
         code, label = 503, "Service Unavailable"
     elif reason in (EG.REASON_DNS_FAILURE, EG.REASON_CONNECT_FAILURE):
@@ -803,6 +832,7 @@ def _send_denial(request: socket.socket, decision: dict, *, secure: bool) -> Non
     else:
         code, label = 403, "Forbidden"
     _send_simple_sock(request, code, label, b"denied\n")
+    return False
 
 
 def _authorize_policy_only(
@@ -1489,7 +1519,9 @@ def handle_client(
         return
     gw.bump_active(1)
     try:
-        _handle_client_inner(gw, request, client_address, secure=secure)
+        if _handle_client_inner(gw, request, client_address, secure=secure, first=True):
+            # Once per connection: a second challenge closes it.
+            _handle_client_inner(gw, request, client_address, secure=secure, first=False)
     except Exception:
         # Internal faults are fail-closed. A SQLite/runtime error is not a
         # client syntax error; swallowing it as HTTP 400 hides the cause.
@@ -1509,21 +1541,32 @@ def handle_client(
 
 
 def _handle_client_inner(
-    gw: GatewayState, request: socket.socket, client_address, *, secure: bool = False
-) -> None:
+    gw: GatewayState,
+    request: socket.socket,
+    client_address,
+    *,
+    secure: bool = False,
+    first: bool = False,
+) -> bool:
+    """Serve one request. True: a challenge was sent and the connection is still open."""
     source_ip = str(client_address[0])
     connection_id, _ = _new_ids()
     try:
         raw = _read_until_double_crlf(request, MAX_HEADER_BYTES)
+        if not raw and not first:
+            return False  # the client had no credentials to send
         method, target, version, headers, body_prefix = _parse_request(raw)
     except EG.EgressError:
         _send_simple_sock(request, 400, "Bad Request", b"bad request\n")
-        return
+        return False
     except OSError:
-        return
+        return False
     # Take the credential out of the header map at once: nothing after this point
     # can forward, log or audit it.
     authorization = headers.pop("proxy-authorization", None)
+    keep_open = (
+        first and secure and _may_ask_on_this_connection(version, headers, authorization, body_prefix)
+    )
 
     if method == "CONNECT":
         try:
@@ -1545,7 +1588,7 @@ def _handle_client_inner(
                 cfg=cfg,
             )
             _send_simple_sock(request, 400, "Bad Request", b"bad connect\n")
-            return
+            return False
         identity = _identify_or_answer(
             gw,
             request,
@@ -1557,10 +1600,13 @@ def _handle_client_inner(
             connection_id=connection_id,
             authorization=authorization,
             secure=secure,
+            keep_open=keep_open,
         )
         authorization = None
+        if identity is KEPT_OPEN:
+            return True
         if identity is None:
-            return
+            return False
         # HTTPS policy: CONNECT + ClientHello SNI binding on ALL https ports.
         upstream, decision = _authorize_and_connect(
             gw,
@@ -1573,13 +1619,12 @@ def _handle_client_inner(
             identity=identity,
         )
         if upstream is None:
-            _send_denial(request, decision, secure=secure)
-            return
+            return _send_denial(request, decision, secure=secure, keep_open=keep_open)
         try:
             request.sendall(PTLS.CONNECT_ESTABLISHED)
         except OSError:
             upstream.close()
-            return
+            return False
 
         raw_hello, observed, err = _read_and_validate_client_hello(
             request, expected_hostname=host, initial=body_prefix
@@ -1597,12 +1642,12 @@ def _handle_client_inner(
                 client=request,
                 upstream=upstream,
             )
-            return
+            return False
         try:
             upstream.sendall(raw_hello)
         except OSError:
             upstream.close()
-            return
+            return False
 
         session_id = _new_ids()[1]
         session = {
@@ -1650,12 +1695,12 @@ def _handle_client_inner(
                 )
         finally:
             gw.unregister_session(session_id)
-        return
+        return False
 
     # HTTP forward proxy methods
     if method not in ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"):
         _send_simple_sock(request, 405, "Method Not Allowed", b"method not allowed\n")
-        return
+        return False
 
     # Framing validation BEFORE authorize/connect/upstream send.
     try:
@@ -1689,7 +1734,7 @@ def _handle_client_inner(
             cfg=cfg,
         )
         _send_simple_sock(request, 400, "Bad Request", b"bad request\n")
-        return
+        return False
 
     identity = _identify_or_answer(
         gw,
@@ -1702,10 +1747,13 @@ def _handle_client_inner(
         connection_id=connection_id,
         authorization=authorization,
         secure=secure,
+        keep_open=keep_open,
     )
     authorization = None
+    if identity is KEPT_OPEN:
+        return True
     if identity is None:
-        return
+        return False
 
     # Authorize BEFORE consuming/spooling any remaining body so unauthorized
     # clients cannot force large disk/memory spool or slow-body DoS.
@@ -1723,8 +1771,7 @@ def _handle_client_inner(
     if decision.get("decision") != EG.DECISION_ALLOW:
         decision["outcome"] = EG.AUDIT_POLICY_DENY
         EG.emit_conn_log(decision, cfg=cfg)
-        _send_denial(request, decision, secure=secure)
-        return
+        return _send_denial(request, decision, secure=secure, keep_open=keep_open)
 
     # Allowed: receive the exact body BEFORE DNS/connect so incomplete bodies
     # never create upstream I/O. Large bodies spool to a private tempfile.
@@ -1746,7 +1793,7 @@ def _handle_client_inner(
             cfg=cfg,
         )
         _send_simple_sock(request, 503, "Service Unavailable", b"spool budget exceeded\n")
-        return
+        return False
     spool_reserved = content_length
     try:
         try:
@@ -1769,7 +1816,7 @@ def _handle_client_inner(
                 cfg=cfg2,
             )
             _send_simple_sock(request, 400, "Bad Request", b"bad request\n")
-            return
+            return False
 
         def authorize_addresses(addresses: list[str]) -> dict:
             return _authorize_policy_only(
@@ -1796,8 +1843,7 @@ def _handle_client_inner(
             if spool is not None:
                 spool.close()
                 spool = None
-            _send_denial(request, decision, secure=secure)
-            return
+            return _send_denial(request, decision, secure=secure, keep_open=keep_open)
 
         hop_by_hop = _connection_hop_headers(headers)
         out_headers = []
@@ -1841,6 +1887,7 @@ def _handle_client_inner(
     finally:
         if spool_reserved:
             gw.release_spool(source_ip, spool_reserved)
+    return False
 
 
 class ThreadedTCPServer(socketserver.ThreadingTCPServer):

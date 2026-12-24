@@ -472,6 +472,10 @@ curl --proxy https://relay.example.com:6104 --proxy-cacert ca.crt \
 
 None of these causes DNS, a connection or any other upstream traffic.
 
+After the first request without credentials the connection stays open once, so the client can
+sign in on it. git always asks first, and curl 8.18 cannot connect to an HTTPS proxy again
+after a `407` that closes the connection. A second `407` closes it.
+
 ### Passwords
 
 - Core stores one salted PBKDF2-HMAC-SHA256 verifier (600,000 iterations) for
@@ -487,13 +491,13 @@ None of these causes DNS, a connection or any other upstream traffic.
 ### Limits
 
 - Clients must support an HTTPS proxy together with Basic authentication.
-  Checked one by one on Ubuntu 24.04 against real loopback HTTP and HTTPS
-  origins (`tests/test-v30-proxy-auth-traffic.py`):
+  Checked one by one with the clients of Ubuntu 24.04 and 26.04 against real loopback HTTP
+  and HTTPS origins (`tests/test-v30-proxy-auth-traffic.py`):
 
   | Client | Result |
   |---|---|
-  | curl 8.5 (OpenSSL) | Works for HTTP and HTTPS |
-  | git 2.43 (libcurl-gnutls) | Works for HTTPS |
+  | curl 8.5 and 8.18 (OpenSSL) | Works for HTTP and HTTPS |
+  | git 2.43 and 2.53 (libcurl-gnutls 8.5 and 8.18) | Works for HTTPS |
   | apt 2.8 | Works for HTTP and HTTPS |
   | wget 1.21 | Not supported: it accepts only `http://` proxy addresses |
 
