@@ -362,6 +362,12 @@ def restore(root, dest):
     if not meta_path.is_file():
         return None
     meta = json.loads(meta_path.read_text(encoding='utf-8'))
+    # The files replaced below include the modules this program runs from: load all it needs afterwards now.
+    import sqlite3
+    import drlink_control_db  # noqa: F401
+    import frp_control_locks  # noqa: F401
+    from frp_frontend import return_external_intent
+    from frp_server_config import undo_unused_execution_cutover
     assert_restore_authority(root, dest, meta)
     files_dir = dest / 'files'
     for item in meta.get('present') or []:
@@ -386,9 +392,6 @@ def restore(root, dest):
         target = root / rel
         if target.is_file() or target.is_symlink():
             target.unlink()
-    import sqlite3
-    from frp_frontend import return_external_intent
-    from frp_server_config import undo_unused_execution_cutover
     try:
         return_external_intent(root, files_dir)
     except (OSError, ValueError) as exc:

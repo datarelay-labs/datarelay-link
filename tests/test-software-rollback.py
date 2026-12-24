@@ -12,6 +12,7 @@ import json
 import os
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -456,6 +457,44 @@ class OlderReleaseStateTests(unittest.TestCase):
         self.assertFalse(self.intent.exists())
         kept = json.loads(self.intent.with_name(self.intent.name + ".newer-release").read_text())
         self.assertEqual(kept["includes"], ["/etc/app/nginx.conf"])
+
+    def test_the_running_program_survives_the_replacement_of_its_own_modules(self):
+        # As installed: the rollback runs from the directory whose files it replaces.
+        live = self.fx.root / LIB
+        for source in (ROOT / "lib").glob("*.py"):
+            shutil.copy2(source, live / source.name)
+        config = json.loads((self.fx.root / "etc/drlink/config.json").read_text())
+        del config["server_execution_identity"]
+        meta_path = self.fx.snap / "metadata.json"
+        meta = json.loads(meta_path.read_text())
+        for base in (self.fx.root, self.fx.snap / "files"):
+            write(base / "etc/drlink/config.json", json.dumps(config))
+        for source in live.glob("*.py"):
+            name = "%s/%s" % (LIB, source.name)
+            write(self.fx.snap / "files" / name, "# an older release without the later functions\n")
+            meta["present"].append({"path": name, "mode": 0o644})
+        meta_path.write_text(json.dumps(meta))
+        conn = sqlite3.connect(self.fx.root / "var/lib/drlink/drlink.db")
+        conn.execute("CREATE TABLE clients (id TEXT, ai_execution_inherited INTEGER)")
+        conn.executemany("INSERT INTO system_meta VALUES (?,?)", [
+            ("uei_security_floor", "2"), ("uei_global_cutover", "2"), ("uei_floor_unused", "1")])
+        for table, columns in (("ai_jobs", "id TEXT"), ("ai_policy_rules", "id TEXT")):
+            conn.execute("CREATE TABLE %s (%s)" % (table, columns))
+        conn.commit()
+        conn.close()
+        self.leave()
+        program = ("import sys; sys.path[:0] = [sys.argv[1]]; import frp_server_config, frp_install_txn, json; "
+                   "from pathlib import Path; root = Path(sys.argv[2]); "
+                   "frp_server_config._read_server_execution_config = lambda _r: "
+                   "(None, json.loads((root / 'etc/drlink/config.json').read_text()), None); "
+                   "frp_install_txn.restore(root, sys.argv[3])")
+        result = subprocess.run([sys.executable, "-B", "-c", program, str(live), str(self.fx.root), str(self.fx.snap)],
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertFalse(self.intent.exists())
+        conn = sqlite3.connect(self.fx.root / "var/lib/drlink/drlink.db")
+        self.addCleanup(conn.close)
+        self.assertEqual(conn.execute("SELECT count(*) FROM system_meta").fetchone(), (0,))
 
     def test_its_virtual_hosts_stay(self):
         write(self.older, "# knows schema 1 only\n")
