@@ -1428,7 +1428,7 @@ frp_server_apply_project_upgrade() {
     return 1
   fi
   printf '%s\n' "$control_bootstrap_out"
-  if printf '%s\n' "$control_bootstrap_out" | grep -q 'CONTROL_PLANE_BOOTSTRAP=created'; then
+  if [[ "$control_bootstrap_out" == *CONTROL_PLANE_BOOTSTRAP=created* ]]; then
     restart_access=1
     restart_egress=1
     restart_tcp_egress=1

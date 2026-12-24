@@ -16,12 +16,12 @@ print(c.render_guided_menu("server"))
 PY
 )"
 for label in "Managed Hosts" "Network Objects" "Service Objects" "Remote Access" "Internet Access" "AI Access" System Help Exit; do
-  echo "$SERVER_MENU" | grep -q "$label" || fail "server menu missing $label"
+  grep <<<"$SERVER_MENU" -q "$label" || fail "server menu missing $label"
 done
-! echo "$SERVER_MENU" | grep -q 'Controlled Egress' || fail "NO_CONTROLLED_EGRESS_ROOT"
-! echo "$SERVER_MENU" | grep -qE '(^|[[:space:]])Clients([[:space:]]|$)' || fail "NO_CLIENTS_ROOT"
-! echo "$SERVER_MENU" | grep -q 'Organize' || fail "NO_ORGANIZE_ROOT"
-! echo "$SERVER_MENU" | grep -q 'Operate' || fail "NO_OPERATE_ROOT"
+! grep <<<"$SERVER_MENU" -q 'Controlled Egress' || fail "NO_CONTROLLED_EGRESS_ROOT"
+! grep <<<"$SERVER_MENU" -qE '(^|[[:space:]])Clients([[:space:]]|$)' || fail "NO_CLIENTS_ROOT"
+! grep <<<"$SERVER_MENU" -q 'Organize' || fail "NO_ORGANIZE_ROOT"
+! grep <<<"$SERVER_MENU" -q 'Operate' || fail "NO_OPERATE_ROOT"
 pass SERVER_ROOT_DOMAINS
 
 CLIENT_MENU="$(python3 - <<'PY'
@@ -30,10 +30,10 @@ print(c.render_guided_menu("client"))
 PY
 )"
 for label in "Remote Services" Agent Configuration System Help Exit; do
-  echo "$CLIENT_MENU" | grep -q "$label" || fail "agent menu missing $label"
+  grep <<<"$CLIENT_MENU" -q "$label" || fail "agent menu missing $label"
 done
-! echo "$CLIENT_MENU" | grep -q 'Clients' || fail "agent menu must not show Clients"
-! echo "$CLIENT_MENU" | grep -q 'Internet Access' || fail "agent menu must not show Internet Access"
+! grep <<<"$CLIENT_MENU" -q 'Clients' || fail "agent menu must not show Clients"
+! grep <<<"$CLIENT_MENU" -q 'Internet Access' || fail "agent menu must not show Internet Access"
 # Diagnostics/Status live under System (not competing root entries).
 SYSTEM_MENU="$(python3 - <<'PY'
 import frp_cli_catalog as c
@@ -41,7 +41,7 @@ print(c.render_navigation_menu("client.system"))
 PY
 )"
 for label in Status Diagnostics "Support Bundle" "Version Information" Updates; do
-  echo "$SYSTEM_MENU" | grep -q "$label" || fail "agent System menu missing $label"
+  grep <<<"$SYSTEM_MENU" -q "$label" || fail "agent System menu missing $label"
 done
 pass CLIENT_ROOT_DOMAINS
 
@@ -50,8 +50,8 @@ import frp_cli_catalog as c
 print(c.render_guided_menu("both"))
 PY
 )"
-echo "$BOTH_MENU" | grep -q 'Managed Hosts' || fail "dual-role must use server domain root"
-! echo "$BOTH_MENU" | grep -q 'Client operations' || fail "dual-role must not split Client/Server ops"
+grep <<<"$BOTH_MENU" -q 'Managed Hosts' || fail "dual-role must use server domain root"
+! grep <<<"$BOTH_MENU" -q 'Client operations' || fail "dual-role must not split Client/Server ops"
 pass DUAL_ROLE_SERVER_DOMAIN_ROOT
 
 # --- ROOT ? / help domain-oriented ---
@@ -60,12 +60,12 @@ import frp_ctl_grammar as g
 print(g.context_help([], "server"))
 PY
 )"
-echo "$QMARK" | grep -q '^show$' || fail "bare ? missing show"
-echo "$QMARK" | grep -q '^set$' || fail "bare ? missing set"
-echo "$QMARK" | grep -q '^system$' || fail "bare ? missing system"
-! echo "$QMARK" | grep -qE '^Available:$' || fail "bare ? still flat Available dump"
-! echo "$QMARK" | grep -qE '^View$' || fail "bare ? View heading"
-! echo "$QMARK" | grep -q 'create' || fail "bare ? leaked create"
+grep <<<"$QMARK" -q '^show$' || fail "bare ? missing show"
+grep <<<"$QMARK" -q '^set$' || fail "bare ? missing set"
+grep <<<"$QMARK" -q '^system$' || fail "bare ? missing system"
+! grep <<<"$QMARK" -qE '^Available:$' || fail "bare ? still flat Available dump"
+! grep <<<"$QMARK" -qE '^View$' || fail "bare ? View heading"
+! grep <<<"$QMARK" -q 'create' || fail "bare ? leaked create"
 pass ROOT_QUESTION_MARK_NOT_FLAT_ACTION_DUMP
 
 HELP="$(python3 - <<'PY'
@@ -74,10 +74,10 @@ print(g.help_text([], "server"))
 PY
 )"
 for topic in "managed-hosts" "network-objects" "remote-access" internet-access ai-access system commands; do
-  echo "$HELP" | grep -q "help $topic" || fail "root help missing help $topic"
+  grep <<<"$HELP" -q "help $topic" || fail "root help missing help $topic"
   text="$(python3 -c "import frp_ctl_grammar as g; print(g.help_text(['$topic'], 'server'))")"
   [[ -n "$text" ]] || fail "help $topic empty"
-  echo "$text" | grep -qiE 'Unknown help topic' && fail "help $topic unknown"
+  grep <<<"$text" -qiE 'Unknown help topic' && fail "help $topic unknown"
 done
 pass HELP_DOMAIN_TOPICS
 
@@ -109,11 +109,11 @@ import frp_ctl_grammar as g
 print(g.context_help(["show"], "server"))
 PY
 )"
-echo "$SHOW_CTX" | grep -q 'Managed Hosts' || fail "show ? missing Managed Hosts group"
-echo "$SHOW_CTX" | grep -q 'Remote Access' || fail "show ? missing Remote Access group"
-echo "$SHOW_CTX" | grep -q 'Internet Access' || fail "show ? missing Internet Access group"
-echo "$SHOW_CTX" | grep -q 'AI Access' || fail "show ? missing AI Access group"
-echo "$SHOW_CTX" | grep -q 'System' || fail "show ? missing System group"
+grep <<<"$SHOW_CTX" -q 'Managed Hosts' || fail "show ? missing Managed Hosts group"
+grep <<<"$SHOW_CTX" -q 'Remote Access' || fail "show ? missing Remote Access group"
+grep <<<"$SHOW_CTX" -q 'Internet Access' || fail "show ? missing Internet Access group"
+grep <<<"$SHOW_CTX" -q 'AI Access' || fail "show ? missing AI Access group"
+grep <<<"$SHOW_CTX" -q 'System' || fail "show ? missing System group"
 pass CONTEXT_CANDIDATES_GROUPED
 
 TAB_FMT="$(python3 - <<'PY'
@@ -122,7 +122,7 @@ cands = g.completion_candidates("show ", "server", [], {}, [], trailing=True)
 print(g.format_tab_candidates("show ", cands, "server"))
 PY
 )"
-echo "$TAB_FMT" | grep -q 'Managed Hosts' || fail "show Tab missing Managed Hosts group"
+grep <<<"$TAB_FMT" -q 'Managed Hosts' || fail "show Tab missing Managed Hosts group"
 pass TAB_CANDIDATES_GROUPED
 
 # --- Navigation leaves use canonical drlink commands (no frp-* targets) ---
@@ -211,10 +211,10 @@ import frp_cli_catalog as c
 print(c.render_navigation_menu("server.remote", title="Remote Access"))
 PY
 )"
-echo "$REMOTE_MENU" | grep -qE 'Rules|Create Remote Access' || fail "remote missing rules"
-echo "$REMOTE_MENU" | grep -q 'Test' || fail "remote missing test"
-! echo "$REMOTE_MENU" | grep -q 'Published Services' || fail "remote must not advertise Published Services"
-! echo "$REMOTE_MENU" | grep -q 'Service Presets' || fail "remote must not advertise Service Presets"
+grep <<<"$REMOTE_MENU" -qE 'Rules|Create Remote Access' || fail "remote missing rules"
+grep <<<"$REMOTE_MENU" -q 'Test' || fail "remote missing test"
+! grep <<<"$REMOTE_MENU" -q 'Published Services' || fail "remote must not advertise Published Services"
+! grep <<<"$REMOTE_MENU" -q 'Service Presets' || fail "remote must not advertise Service Presets"
 pass REMOTE_ACCESS_MENU
 
 INTERNET_MENU="$(python3 - <<'PY'
@@ -222,9 +222,9 @@ import frp_cli_catalog as c
 print(c.render_navigation_menu("server.internet", title="Internet Access"))
 PY
 )"
-echo "$INTERNET_MENU" | grep -qE 'Rules|Create Internet Access' || fail "internet missing rules"
-echo "$INTERNET_MENU" | grep -q 'Test' || fail "internet missing test"
-! echo "$INTERNET_MENU" | grep -q 'Controlled Egress' || fail "internet menu leaked Controlled Egress"
+grep <<<"$INTERNET_MENU" -qE 'Rules|Create Internet Access' || fail "internet missing rules"
+grep <<<"$INTERNET_MENU" -q 'Test' || fail "internet missing test"
+! grep <<<"$INTERNET_MENU" -q 'Controlled Egress' || fail "internet menu leaked Controlled Egress"
 pass INTERNET_ACCESS_BEGINNER_DESCRIPTIONS
 
 # --- Network Groups workflow is wired ---

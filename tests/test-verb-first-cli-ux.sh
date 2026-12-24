@@ -40,10 +40,10 @@ import frp_ctl_grammar as g
 print(g.help_text([], "server"))
 PY
 )"
-echo "$HELP" | grep -q '^show$' || fail "root help missing show"
-echo "$HELP" | grep -q '^set$' || fail "root help missing set"
-echo "$HELP" | grep -q 'unset' || fail "root help missing unset"
-echo "$HELP" | grep -q 'system' || fail "root help missing system"
+grep <<<"$HELP" -q '^show$' || fail "root help missing show"
+grep <<<"$HELP" -q '^set$' || fail "root help missing set"
+grep <<<"$HELP" -q 'unset' || fail "root help missing unset"
+grep <<<"$HELP" -q 'system' || fail "root help missing system"
 python3 - <<'PY' || fail "help internet-access missing Internet Access"
 import sys
 sys.path.insert(0, "lib")
@@ -54,11 +54,11 @@ if "Internet Access" not in text:
     raise SystemExit("help internet-access missing Internet Access:\n%r" % (text[:500],))
 PY
 
-echo "$HELP" | grep -q 'help commands' || fail "root help missing help commands"
-! echo "$HELP" | grep -qE '^[[:space:]]*client[[:space:]]' || fail "root help advertises client"
-! echo "$HELP" | grep -qE '^[[:space:]]*enrollment[[:space:]]' || fail "root help advertises enrollment"
-! echo "$HELP" | grep -qE '^[[:space:]]*zero-touch[[:space:]]' || fail "root help advertises zero-touch"
-! echo "$HELP" | grep -qE '^View$' || fail "root help still flat View category"
+grep <<<"$HELP" -q 'help commands' || fail "root help missing help commands"
+! grep <<<"$HELP" -qE '^[[:space:]]*client[[:space:]]' || fail "root help advertises client"
+! grep <<<"$HELP" -qE '^[[:space:]]*enrollment[[:space:]]' || fail "root help advertises enrollment"
+! grep <<<"$HELP" -qE '^[[:space:]]*zero-touch[[:space:]]' || fail "root help advertises zero-touch"
+! grep <<<"$HELP" -qE '^View$' || fail "root help still flat View category"
 pass ROOT_DOMAIN_ORIENTED
 pass ROOT_ACTION_FIRST_MENTIONED_IN_DOMAIN_HELP
 
@@ -69,24 +69,24 @@ import frp_ctl_grammar as g
 print("\n".join(g.completion_candidates("show ", "server", ["24cd7856"], {}, [], trailing=True)))
 PY
 )"
-echo "$SHOW_CANDS" | grep -qx 'managed-host' || fail "show tree missing managed-host"
-echo "$SHOW_CANDS" | grep -qx 'managed-hosts' || fail "show tree missing managed-hosts"
-echo "$SHOW_CANDS" | grep -qx 'status' || fail "show tree missing status"
+grep <<<"$SHOW_CANDS" -qx 'managed-host' || fail "show tree missing managed-host"
+grep <<<"$SHOW_CANDS" -qx 'managed-hosts' || fail "show tree missing managed-hosts"
+grep <<<"$SHOW_CANDS" -qx 'status' || fail "show tree missing status"
 SET_CANDS="$(python3 - <<'PY'
 import sys; sys.path.insert(0,"lib")
 import frp_ctl_grammar as g
 print("\n".join(g.completion_candidates("set ", "server", [], {}, [], trailing=True)))
 PY
 )"
-echo "$SET_CANDS" | grep -qx 'enrollment' || fail "set tree missing enrollment"
-echo "$SET_CANDS" | grep -qx 'remote-access' || fail "set tree missing remote-access"
-echo "$SET_CANDS" | grep -qx 'internet-access' || fail "set tree missing internet-access"
-echo "$SET_CANDS" | grep -qx 'enrollment' || fail "set tree missing enrollment"
-echo "$SET_CANDS" | grep -qx 'server' || fail "set tree missing server"
+grep <<<"$SET_CANDS" -qx 'enrollment' || fail "set tree missing enrollment"
+grep <<<"$SET_CANDS" -qx 'remote-access' || fail "set tree missing remote-access"
+grep <<<"$SET_CANDS" -qx 'internet-access' || fail "set tree missing internet-access"
+grep <<<"$SET_CANDS" -qx 'enrollment' || fail "set tree missing enrollment"
+grep <<<"$SET_CANDS" -qx 'server' || fail "set tree missing server"
 # Obsolete public set children must stay absent.
-echo "$SET_CANDS" | grep -qx 'acl' && fail "set tree still exposes acl"
-echo "$SET_CANDS" | grep -qx 'service-profile' && fail "set tree still exposes service-profile"
-echo "$SET_CANDS" | grep -qx 'internet-profile' && fail "set tree still exposes internet-profile"
+grep <<<"$SET_CANDS" -qx 'acl' && fail "set tree still exposes acl"
+grep <<<"$SET_CANDS" -qx 'service-profile' && fail "set tree still exposes service-profile"
+grep <<<"$SET_CANDS" -qx 'internet-profile' && fail "set tree still exposes internet-profile"
 pass SHOW_TREE
 pass SET_TREE
 
@@ -97,18 +97,18 @@ import frp_cli_catalog as c
 print(c.render_guided_menu("server"))
 PY
 )"
-! echo "$MENU" | grep -q 'client list' || fail "menu advertises client list"
-! echo "$MENU" | grep -q 'enrollment create' || fail "menu advertises enrollment create"
-! echo "$MENU" | grep -q 'zero-touch create' || fail "menu advertises zero-touch create"
-echo "$MENU" | grep -q 'Managed Hosts' || fail "menu missing Managed Hosts"
-echo "$MENU" | grep -q 'Objects' || fail "menu missing Objects"
-echo "$MENU" | grep -q 'Remote Access' || fail "menu missing Remote Access root"
-echo "$MENU" | grep -q 'Internet Access' || fail "menu missing Internet Access"
-echo "$MENU" | grep -q 'AI Access' || fail "menu missing AI Access root"
-! echo "$MENU" | grep -q 'Controlled Egress' || fail "menu still has Controlled Egress root"
-! echo "$MENU" | grep -q 'Organize' || fail "menu still has Organize root"
-! echo "$MENU" | grep -q 'Operate' || fail "menu still has Operate root"
-! echo "$HELP" | grep -q 'client show' || fail "help advertises client show"
+! grep <<<"$MENU" -q 'client list' || fail "menu advertises client list"
+! grep <<<"$MENU" -q 'enrollment create' || fail "menu advertises enrollment create"
+! grep <<<"$MENU" -q 'zero-touch create' || fail "menu advertises zero-touch create"
+grep <<<"$MENU" -q 'Managed Hosts' || fail "menu missing Managed Hosts"
+grep <<<"$MENU" -q 'Objects' || fail "menu missing Objects"
+grep <<<"$MENU" -q 'Remote Access' || fail "menu missing Remote Access root"
+grep <<<"$MENU" -q 'Internet Access' || fail "menu missing Internet Access"
+grep <<<"$MENU" -q 'AI Access' || fail "menu missing AI Access root"
+! grep <<<"$MENU" -q 'Controlled Egress' || fail "menu still has Controlled Egress root"
+! grep <<<"$MENU" -q 'Organize' || fail "menu still has Organize root"
+! grep <<<"$MENU" -q 'Operate' || fail "menu still has Operate root"
+! grep <<<"$HELP" -q 'client show' || fail "help advertises client show"
 pass NO_PUBLIC_RESOURCE_FIRST_ADVERTISEMENT
 pass MENU_DOMAIN_ORIENTED
 # --- NO_PUBLIC_LONG_OPTIONS ---
@@ -132,15 +132,15 @@ print("\n".join("%s -> %s" % item for item in bad))
 PY
 )"
 [[ -z "$FLAG_HITS" ]] || fail "public flag completion: $FLAG_HITS"
-! echo "$HELP" | grep -qE -- '--ttl|--ssh|--force|--yes|--json|--protocol' || fail "help advertises long options"
+! grep <<<"$HELP" -qE -- '--ttl|--ssh|--force|--yes|--json|--protocol' || fail "help advertises long options"
 pass NO_PUBLIC_LONG_OPTIONS
 
 # --- NO_BACKEND_COMMAND_LEAK / argparse ---
 ERR="$(grammar 'create enrollment --')"
 assert_json_field "$ERR" status error
-echo "$ERR" | grep -qi 'do not use --options' || fail "missing no-options guidance"
-! echo "$ERR" | grep -qi 'frp-create-client' || fail "backend command leak in rejection"
-! echo "$ERR" | grep -qi 'usage: frp-' || fail "argparse usage leak"
+grep <<<"$ERR" -qi 'do not use --options' || fail "missing no-options guidance"
+! grep <<<"$ERR" -qi 'frp-create-client' || fail "backend command leak in rejection"
+! grep <<<"$ERR" -qi 'usage: frp-' || fail "argparse usage leak"
 pass NO_BACKEND_COMMAND_LEAK
 pass NO_BACKEND_ARGPARSE_USAGE_LEAK
 pass ERROR_OWNERSHIP_TEST
@@ -152,22 +152,22 @@ import frp_ctl_grammar as g
 print("\n".join(g.completion_candidates("", "server", ["24cd7856"], {}, [], trailing=True)))
 PY
 )"
-echo "$ROOT_CANDS" | grep -qx 'show' || fail "tab root missing show"
-! echo "$ROOT_CANDS" | grep -qx 'client' || fail "tab root still has client"
+grep <<<"$ROOT_CANDS" -qx 'show' || fail "tab root missing show"
+! grep <<<"$ROOT_CANDS" -qx 'client' || fail "tab root still has client"
 HOST_CANDS="$(python3 - <<'PY'
 import sys; sys.path.insert(0,"lib")
 import frp_ctl_grammar as g
 print("\n".join(g.completion_candidates("show managed-host ", "server", ["24cd7856", "aabbccdd"], {}, [], trailing=True)))
 PY
 )"
-echo "$HOST_CANDS" | grep -qx '24cd7856' || fail "tab managed-host ids"
+grep <<<"$HOST_CANDS" -qx '24cd7856' || fail "tab managed-host ids"
 pass TAB_ACTION_FIRST
 pass TAB_CLIENT_IDS
 
 # --- CONTEXT_HELP_ACTION_FIRST ---
 CTX="$(grammar 'unset ?')"
-echo "$CTX" | grep -q 'managed-host' || fail "context help missing unset managed-host"
-echo "$CTX" | grep -qi 'Available' || fail "context help missing Available"
+grep <<<"$CTX" -q 'managed-host' || fail "context help missing unset managed-host"
+grep <<<"$CTX" -qi 'Available' || fail "context help missing Available"
 pass CONTEXT_HELP_ACTION_FIRST
 
 # --- ROLE_FILTERING ---
@@ -177,24 +177,24 @@ import frp_cli_catalog as c
 print("\n".join(c.roots_for_role("client")))
 PY
 )"
-echo "$CLIENT_ROOTS" | grep -qx 'show' || fail "client role missing show"
-echo "$CLIENT_ROOTS" | grep -qx 'system' || fail "client role missing system"
-! echo "$CLIENT_ROOTS" | grep -qx 'create' || fail "client role leaked create"
-! echo "$CLIENT_ROOTS" | grep -qx 'revoke' || fail "client role still sees revoke"
+grep <<<"$CLIENT_ROOTS" -qx 'show' || fail "client role missing show"
+grep <<<"$CLIENT_ROOTS" -qx 'system' || fail "client role missing system"
+! grep <<<"$CLIENT_ROOTS" -qx 'create' || fail "client role leaked create"
+! grep <<<"$CLIENT_ROOTS" -qx 'revoke' || fail "client role still sees revoke"
 CLIENT_SYSTEM="$(python3 - <<'PY'
 import sys; sys.path.insert(0,"lib")
 import frp_ctl_grammar as g
 print("\n".join(g.completion_candidates("system ", "client", [], {}, [], trailing=True)))
 PY
 )"
-echo "$CLIENT_SYSTEM" | grep -qx 'support-bundle' || fail "client system missing support-bundle"
-! echo "$CLIENT_SYSTEM" | grep -qx 'backup' || fail "client system leaked server backup"
+grep <<<"$CLIENT_SYSTEM" -qx 'support-bundle' || fail "client system missing support-bundle"
+! grep <<<"$CLIENT_SYSTEM" -qx 'backup' || fail "client system leaked server backup"
 pass ROLE_FILTERING
 
 # --- INCOMPLETE_COMMAND_HELP ---
 INC="$(grammar 'system update')"
-echo "$INC" | grep -q 'product' || fail "incomplete usage"
-echo "$INC" | grep -q 'engine' || fail "incomplete missing update choices"
+grep <<<"$INC" -q 'product' || fail "incomplete usage"
+grep <<<"$INC" -q 'engine' || fail "incomplete missing update choices"
 pass INCOMPLETE_COMMAND_HELP
 
 # --- REMOVED_ROOT_LIFECYCLE_GRAMMAR ---

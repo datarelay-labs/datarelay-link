@@ -221,21 +221,21 @@ pass "FRPCTL_TAB_UNKNOWN_MANAGED_HOST_SAFE"
 
 # --- Secrets never appear in completion output
 secret_out="$(cands "show managed-host "; cands "unset managed-host "; cands "")"
-if echo "$secret_out" | grep -q 'SECRET_MAC_KEY_SHOULD_NOT_LEAK'; then
+if grep <<<"$secret_out" -q 'SECRET_MAC_KEY_SHOULD_NOT_LEAK'; then
   fail "mac key leaked in completion"
 fi
-if echo "$secret_out" | grep -q 'SECRET_PUBKEY_SHOULD_NOT_LEAK'; then
+if grep <<<"$secret_out" -q 'SECRET_PUBKEY_SHOULD_NOT_LEAK'; then
   fail "pubkey leaked in completion"
 fi
-if echo "$secret_out" | grep -q 'OTHER_SECRET_MAC'; then
+if grep <<<"$secret_out" -q 'OTHER_SECRET_MAC'; then
   fail "other mac leaked in completion"
 fi
-if echo "$secret_out" | grep -qiE 'server_token|BEGIN .*PRIVATE KEY'; then
+if grep <<<"$secret_out" -qiE 'server_token|BEGIN .*PRIVATE KEY'; then
   fail "secret-like material in completion"
 fi
 pass "NO_SECRET_COMPLETION"
 sel_secret="$(cands "show managed-host "; cands "set managed-host "; cands "unset managed-host ")"
-if echo "$sel_secret" | grep -qE 'SECRET_MAC_KEY_SHOULD_NOT_LEAK|SECRET_PUBKEY_SHOULD_NOT_LEAK|OTHER_SECRET_MAC'; then
+if grep <<<"$sel_secret" -qE 'SECRET_MAC_KEY_SHOULD_NOT_LEAK|SECRET_PUBKEY_SHOULD_NOT_LEAK|OTHER_SECRET_MAC'; then
   fail "selector completion leaked secret"
 fi
 echo "$sel_secret" | has_line aabbccdd || fail "selector completion missing CLIENT ID"

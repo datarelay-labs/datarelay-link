@@ -428,7 +428,7 @@ if [[ "$SERVICE_ID" == "e2e-acl" ]]; then
 else
   SHOW="$(sshx "$SERVER" "sudo frp-access show-service ${CLIENT_ID} ${SERVICE_ID}")"
   echo "$SHOW" | tee "$OUT_DIR/show-service-final.txt"
-  echo "$SHOW" | grep -q 'Access mode   : PUBLIC' || fail "not public after cleanup"
+  grep <<<"$SHOW" -q 'Access mode   : PUBLIC' || fail "not public after cleanup"
 fi
 pass CLEANUP
 

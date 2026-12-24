@@ -77,37 +77,37 @@ export FRP_CTL_DRY_RUN=1
 # --- Discoverability: set enrollment → zero-touch | manual | bulk ---
 FRP_CTL_SOURCED=1 source "$CTL"
 enrollment_cands="$(cands "set enrollment ")"
-echo "$enrollment_cands" | grep -qx 'zero-touch' || fail "set enrollment Tab missing zero-touch"
-echo "$enrollment_cands" | grep -qx 'manual' || fail "set enrollment Tab missing manual"
-echo "$enrollment_cands" | grep -qx 'bulk' || fail "set enrollment Tab missing bulk"
+grep <<<"$enrollment_cands" -qx 'zero-touch' || fail "set enrollment Tab missing zero-touch"
+grep <<<"$enrollment_cands" -qx 'manual' || fail "set enrollment Tab missing manual"
+grep <<<"$enrollment_cands" -qx 'bulk' || fail "set enrollment Tab missing bulk"
 first="$(printf '%s\n' "$enrollment_cands" | head -n1)"
 [[ "$first" == "zero-touch" ]] || fail "set enrollment first candidate is not zero-touch (got: $first)"
 pass "SET_ENROLLMENT_ZERO_TOUCH_DISCOVERABLE"
 
 # Secret-like tokens must never appear as enrollment candidates
-if echo "$enrollment_cands" | grep -qiE 'ticket|secret|bootstrap|token|password'; then
+if grep <<<"$enrollment_cands" -qiE 'ticket|secret|bootstrap|token|password'; then
   fail "secret-like set enrollment Tab candidates"
 fi
 pass "ZERO_TOUCH_SECRET_NOT_COMPLETED"
 
 # --- obsolete help topics fail closed; current Managed Hosts help teaches enrollment ---
 help_create="$(frpctl_grammar_call help '{"tokens":["create"]}' || true)"
-echo "$help_create" | grep -qiE 'Unknown help topic: create|help commands|not a current public root|set enrollment' \
+grep <<<"$help_create" -qiE 'Unknown help topic: create|help commands|not a current public root|set enrollment' \
   || fail "help create should redirect away from a create topic"
-! echo "$help_create" | grep -qiE 'Current grammar is resource-first|help legacy' \
+! grep <<<"$help_create" -qiE 'Current grammar is resource-first|help legacy' \
   || fail "help create advertised obsolete guidance"
 help_legacy="$(frpctl_grammar_call help '{"tokens":["legacy"]}' || true)"
-echo "$help_legacy" | grep -qiE "help legacy.*removed|help commands|Canonical roots" \
+grep <<<"$help_legacy" -qiE "help legacy.*removed|help commands|Canonical roots" \
   || fail "help legacy must report removal and point to help commands"
 help_managed="$(frpctl_grammar_call help '{"tokens":["managed-hosts"]}')"
-echo "$help_managed" | grep -qiE 'set enrollment|zero-touch|Zero-Touch|Managed Hosts' \
+grep <<<"$help_managed" -qiE 'set enrollment|zero-touch|Zero-Touch|Managed Hosts' \
   || fail "help managed-hosts missing onboarding path"
 root_help="$(frpctl_grammar_call help '{"tokens":[]}')"
-echo "$root_help" | grep -qE '^[[:space:]]*set([[:space:]]|$)' || fail "root help missing set"
-echo "$root_help" | grep -qE '^[[:space:]]*show([[:space:]]|$)' || fail "root help missing show"
-! echo "$root_help" | grep -qE '^[[:space:]]*create([[:space:]]|$)' || fail "root help advertises create"
-! echo "$root_help" | grep -qE '^[[:space:]]*enrollment([[:space:]]|$)' || fail "root help advertises enrollment"
-! echo "$root_help" | grep -qE '^[[:space:]]*zero-touch([[:space:]]|$)' || fail "root help advertises zero-touch"
+grep <<<"$root_help" -qE '^[[:space:]]*set([[:space:]]|$)' || fail "root help missing set"
+grep <<<"$root_help" -qE '^[[:space:]]*show([[:space:]]|$)' || fail "root help missing show"
+! grep <<<"$root_help" -qE '^[[:space:]]*create([[:space:]]|$)' || fail "root help advertises create"
+! grep <<<"$root_help" -qE '^[[:space:]]*enrollment([[:space:]]|$)' || fail "root help advertises enrollment"
+! grep <<<"$root_help" -qE '^[[:space:]]*zero-touch([[:space:]]|$)' || fail "root help advertises zero-touch"
 pass "CREATE_ZERO_TOUCH_HELP"
 
 # --- context help ---
@@ -127,21 +127,21 @@ if "help commands" not in msg:
     raise SystemExit("create ? missing help commands pointer")
 PY
 ctx_enrollment="$(frpctl_grammar_call match '{"tokens":["set","enrollment","?"],"role":"server"}')"
-echo "$ctx_enrollment" | grep -q 'zero-touch' || fail "set enrollment ? missing zero-touch"
-echo "$ctx_enrollment" | grep -q 'manual' || fail "set enrollment ? missing manual"
-echo "$ctx_enrollment" | grep -q 'bulk' || fail "set enrollment ? missing bulk"
+grep <<<"$ctx_enrollment" -q 'zero-touch' || fail "set enrollment ? missing zero-touch"
+grep <<<"$ctx_enrollment" -q 'manual' || fail "set enrollment ? missing manual"
+grep <<<"$ctx_enrollment" -q 'bulk' || fail "set enrollment ? missing bulk"
 ctx_zt="$(frpctl_grammar_call match '{"tokens":["set","enrollment","zero-touch","?"],"role":"server"}')"
-echo "$ctx_zt" | grep -qiE 'Zero-Touch|zero-touch|set enrollment' || fail "set enrollment zero-touch ? heading"
+grep <<<"$ctx_zt" -qiE 'Zero-Touch|zero-touch|set enrollment' || fail "set enrollment zero-touch ? heading"
 ctx_en="$(frpctl_grammar_call match '{"tokens":["set","enrollment","manual","?"],"role":"server"}')"
-echo "$ctx_en" | grep -qiE 'Manual Enrollment|enrollment|set enrollment' || fail "set enrollment manual ? heading"
+grep <<<"$ctx_en" -qiE 'Manual Enrollment|enrollment|set enrollment' || fail "set enrollment manual ? heading"
 pass "SET_ENROLLMENT_CONTEXT_HELP"
 
 # --- Public contract: set enrollment zero-touch / manual ---
 zt_set="$(frpctl_grammar_call match '{"tokens":["set","enrollment","zero-touch"],"role":"server"}')"
-echo "$zt_set" | grep -q '"action": "create_zero_touch"' \
+grep <<<"$zt_set" -q '"action": "create_zero_touch"' \
   || fail "set enrollment zero-touch must dispatch create_zero_touch"
 manual_set="$(frpctl_grammar_call match '{"tokens":["set","enrollment","manual"],"role":"server"}')"
-echo "$manual_set" | grep -q '"action": "create_enrollment"' \
+grep <<<"$manual_set" -q '"action": "create_enrollment"' \
   || fail "set enrollment manual must dispatch create_enrollment"
 pass "SET_ENROLLMENT_ZERO_TOUCH_PUBLIC"
 
@@ -158,12 +158,12 @@ pass "ZERO_TOUCH_SSH_GUIDED"
 
 # --- 3.0 optional pre-approval remains an explicit positional opt-in ---
 preapproved_match="$(frpctl_grammar_call match '{"tokens":["set","enrollment","zero-touch","pre-approved"],"role":"server"}')"
-echo "$preapproved_match" | grep -q '"pre_approved": true' \
+grep <<<"$preapproved_match" -q '"pre_approved": true' \
   || fail "pre-approved form must explicitly carry Admin intent"
-echo "$preapproved_match" | grep -q '"action": "create_zero_touch"' \
+grep <<<"$preapproved_match" -q '"action": "create_zero_touch"' \
   || fail "pre-approved form must preserve the canonical onboarding action"
 preapproved_agent="$(frpctl_grammar_call match '{"tokens":["set","enrollment","zero-touch","pre-approved"],"role":"agent"}')"
-echo "$preapproved_agent" | grep -q '"status": "role"' \
+grep <<<"$preapproved_agent" -q '"status": "role"' \
   || fail "Agent must not issue Server preapproved enrollment"
 run_repl "$SERVER" "$WORKDIR/zt-preapproved.out" \
   "set enrollment zero-touch pre-approved" 1 approved-lab "Explicit opt in" 1 aella 22 exit \
@@ -384,8 +384,8 @@ run_repl "$SERVER" "$WORKDIR/zt-hist.out" \
   "system history" \
   exit || fail "history secret filter"
 hist_body="$(sed -n '/^\(frpctl\|drlink\)> system history$/,/^\(frpctl\|drlink\)>/p' "$WORKDIR/zt-hist.out" || true)"
-echo "$hist_body" | grep -q 'set enrollment zero-touch' || fail "canonical zero-touch command missing from history"
-if echo "$hist_body" | grep -qiE 'FRP_BOOTSTRAP_TICKET|ticket=|bootstrap'; then
+grep <<<"$hist_body" -q 'set enrollment zero-touch' || fail "canonical zero-touch command missing from history"
+if grep <<<"$hist_body" -qiE 'FRP_BOOTSTRAP_TICKET|ticket=|bootstrap'; then
   fail "secret-like line stored in history"
 fi
 pass "ZERO_TOUCH_SECRET_NOT_HISTORY"

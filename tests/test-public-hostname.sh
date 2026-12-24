@@ -173,10 +173,10 @@ unset FRP_AUDIT_LOG || true
 mkdir -p "$TREE/var/log/drlink"
 
 OUT="$("$ROOT/tools/frp-server-set" hostname frp.example.com)"
-echo "$OUT" | grep -q 'Type  : A' || fail 'missing DNS A guidance'
-echo "$OUT" | grep -q 'frp.example.com' || fail 'missing hostname in guidance'
-echo "$OUT" | grep -q '203.0.113.10' || fail 'missing IP in guidance'
-echo "$OUT" | grep -q 'FRP control endpoint is unchanged' || fail 'missing control unchanged note'
+grep <<<"$OUT" -q 'Type  : A' || fail 'missing DNS A guidance'
+grep <<<"$OUT" -q 'frp.example.com' || fail 'missing hostname in guidance'
+grep <<<"$OUT" -q '203.0.113.10' || fail 'missing IP in guidance'
+grep <<<"$OUT" -q 'FRP control endpoint is unchanged' || fail 'missing control unchanged note'
 
 python3 - "$TREE" <<'PY' || fail 'config after set'
 import json, sys
@@ -212,10 +212,10 @@ STATUS="$(
     FRP_STATUS_SKIP_UPSTREAM=1 \
     "$ROOT/tools/frp-server-status" 2>/dev/null || true
 )"
-echo "$STATUS" | grep -q 'Public IP       : 203.0.113.10' || fail "status missing Public IP: $STATUS"
-echo "$STATUS" | grep -q 'Public hostname : frp.example.com' || fail "status missing hostname: $STATUS"
+grep <<<"$STATUS" -q 'Public IP       : 203.0.113.10' || fail "status missing Public IP: $STATUS"
+grep <<<"$STATUS" -q 'Public hostname : frp.example.com' || fail "status missing hostname: $STATUS"
 # Keep legacy readiness signal
-echo "$STATUS" | grep -q 'Public host     : configured' || fail 'legacy Public host readiness missing'
+grep <<<"$STATUS" -q 'Public host     : configured' || fail 'legacy Public host readiness missing'
 pass 'server status UX'
 
 # Access display preferred/fallback
@@ -223,9 +223,9 @@ INFO="$(
   env FRP_DEPLOY_TEST_ROOT="$TREE" \
     "$ROOT/tools/frp-client-info" aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa services
 )"
-echo "$INFO" | grep -q 'Preferred:' || fail "client-info missing Preferred: $INFO"
-echo "$INFO" | grep -q 'frp.example.com' || fail "client-info missing hostname: $INFO"
-echo "$INFO" | grep -q '203.0.113.10' || fail "client-info missing fallback IP: $INFO"
+grep <<<"$INFO" -q 'Preferred:' || fail "client-info missing Preferred: $INFO"
+grep <<<"$INFO" -q 'frp.example.com' || fail "client-info missing hostname: $INFO"
+grep <<<"$INFO" -q '203.0.113.10' || fail "client-info missing fallback IP: $INFO"
 pass 'client-info preferred/fallback'
 
 # Allocator control host stays IP; additive public_hostname
