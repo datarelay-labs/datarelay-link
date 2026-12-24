@@ -7,8 +7,8 @@
     "drlink-mcp-runtime": "11d2766469f396dd6af54653689735b2977099e59f0a2235e5efdea3d7df1f49"
   },
   "executables": {
-    "drlink-egress-worker": "aaba91c8925c03da46e0101bab8339edb375fbff693d56fce7275716ad669662",
-    "drlink-relay": "74843d7141bf694448d415a80431cfaabd0d3ea4b5f605b0715735ae9c7417f0"
+    "drlink-egress-worker": "67b4574bfcea19f7ae9d63c479572859362c492d7de4ca160f5596b8b5af95e2",
+    "drlink-relay": "d18dc04e68805409b093d38c606c49c218fdd8a392137a5b2e8e3160ad8184c9"
   },
   "glibc_baseline": "2.28",
   "libraries": {
@@ -22,6 +22,6 @@
   "linker_version": "0.14.1",
   "rustc": "1.75.0",
   "schema": 1,
-  "source_head": "fb81174891f82d59ff4ce2f15a7a68988b5a4452",
+  "source_head": "1927c5f20759109f04b8e584bce394b5a7ea6abc",
   "target": "x86_64-unknown-linux-gnu"
 }
