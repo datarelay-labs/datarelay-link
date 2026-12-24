@@ -10,6 +10,8 @@ __pycache__/
 secrets/
 *.key
 *.pem
+# public halves only, part of the product
+!/lib/release-keys.pem
 *.p12
 *.pfx
 client-identity.key
