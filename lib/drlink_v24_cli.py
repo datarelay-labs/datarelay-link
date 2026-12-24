@@ -46,6 +46,8 @@ SERVER_ONLY = frozenset(
         "permission-groups",
         "remote-access",
         "internet-access",
+        "proxy-user",
+        "proxy-users",
         "ai-access",
         "ai-access-log",
         "ai-identity",
@@ -569,6 +571,9 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
     if res == "internet-access":
         _require_server(plane, "Internet Access policy")
         return _show_policy(plane, "internet", rest)
+    if res in ("proxy-user", "proxy-users"):
+        _require_server(plane, "Proxy Users")
+        return _show_proxy_users(plane, rest)
     if res == "ai-access":
         _require_server(plane, "AI Access policy")
         if len(rest) == 1:
@@ -636,6 +641,160 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
     return None
 
 
+PROXY_USER_USAGE = (
+    "Usage:\n"
+    "  show proxy-users\n"
+    "  show proxy-user <USER>\n"
+    "  set proxy-user <USER>                      create a user (asks for a password)\n"
+    "  set proxy-user <USER> password             change the password (asks for it)\n"
+    "  set proxy-user <USER> password-stdin       create, or change the password, from stdin\n"
+    "  set proxy-user <USER> description <TEXT>\n"
+    "  set proxy-user <USER> enabled|disabled|revoked\n"
+    "  unset proxy-user <USER>\n"
+    "  set internet-access <RULE> proxy-users <USER[,USER]>|none"
+)
+
+
+def _read_proxy_password(*, from_stdin: bool) -> str:
+    """Read a password without echo, arguments, or shell history."""
+    from drlink_control_cli import _stdin_is_interactive
+
+    if from_stdin:
+        value = sys.stdin.readline()
+        return value[:-1] if value.endswith("\n") else value
+    if not _stdin_is_interactive():
+        raise ControlPlaneError(
+            "ERROR:\nA password prompt needs a terminal.\n\nNo changes were applied.\n\n"
+            "For automation: set proxy-user <USER> password-stdin < FILE"
+        )
+    import getpass
+
+    first = getpass.getpass("New password: ")
+    if first != getpass.getpass("Repeat password: "):
+        raise ControlPlaneError(
+            "ERROR:\nThe two passwords are different.\n\nNo changes were applied."
+        )
+    return first
+
+
+def _proxy_endpoint(plane: ControlPlane) -> tuple[str, str]:
+    """Return (address clients use, state) of the TLS proxy port."""
+    from drlink_proxy_tls import proxy_endpoint
+
+    info = proxy_endpoint(plane.root)
+    text = {
+        "listening": "LISTENING",
+        "off": "OFF (no enabled rule requires a Proxy User)",
+        "error": "ERROR (%s)" % (info["error"] or "see the drlink-egress log"),
+    }.get(info["state"], "UNKNOWN (drlink-egress is not reporting)")
+    return info["address"] or "-", text
+
+
+def _show_proxy_users(plane: ControlPlane, rest: list[str]) -> int:
+    from drlink_proxy_users import get_proxy_user, list_proxy_users
+
+    if rest[0] == "proxy-user":
+        if len(rest) != 2:
+            raise ControlPlaneError(PROXY_USER_USAGE)
+        user = get_proxy_user(plane, rest[1])
+        rules = [
+            "%s%s" % (rule["name"], "" if rule["enabled"] else " (disabled)")
+            for rule in user["rules"]
+        ]
+        sys.stdout.write(
+            "Proxy User       : %s\nStatus           : %s\nDescription      : %s\n"
+            "Password changed : %s\nCreated          : %s\nInternet Access  : %s\n"
+            % (
+                user["name"],
+                user["status"].upper(),
+                user["description"] or "-",
+                user["password_changed_at"] or "-",
+                user["created_at"],
+                ", ".join(rules) or "no rule names this user",
+            )
+        )
+        return 0
+    if len(rest) != 1:
+        raise ControlPlaneError(PROXY_USER_USAGE)
+    address, state = _proxy_endpoint(plane)
+    sys.stdout.write("TLS proxy : %s\nState     : %s\n\n" % (address, state))
+    users = list_proxy_users(plane)
+    if not users:
+        sys.stdout.write("No Proxy Users.\n")
+        return 0
+    sys.stdout.write("%-24s %-10s %-22s %s\n" % ("NAME", "STATUS", "PASSWORD CHANGED", "RULES"))
+    for user in users:
+        sys.stdout.write(
+            "%-24s %-10s %-22s %s\n"
+            % (
+                user["name"],
+                user["status"].upper(),
+                user["password_changed_at"] or "-",
+                ", ".join(rule["name"] for rule in user["rules"]) or "-",
+            )
+        )
+    return 0
+
+
+def _set_proxy_user(plane: ControlPlane, rest: list[str]) -> int:
+    import drlink_proxy_users as users
+    from drlink_control_cli import _run
+
+    if len(rest) < 2:
+        raise ControlPlaneError(PROXY_USER_USAGE)
+    name = rest[1]
+    action = str(rest[2]).lower() if len(rest) > 2 else ""
+    if action in ("password", "password-stdin") and len(rest) > 3:
+        raise ControlPlaneError(
+            "ERROR:\nA password is never taken from the command line, where history and "
+            "process lists can show it.\n\nNo changes were applied.\n\n"
+            "Use: set proxy-user %s password" % name
+        )
+    exists = any(
+        user["name"].lower() == name.lower() for user in users.list_proxy_users(plane)
+    )
+    if action in ("", "password", "password-stdin"):
+        if not action and exists:
+            raise ControlPlaneError(
+                "ERROR:\nProxy User '%s' already exists.\n\nNo changes were applied.\n\n%s"
+                % (name, PROXY_USER_USAGE)
+            )
+        if action == "password" and not exists:
+            users.get_proxy_user(plane, name)  # raises "was not found"
+        if not exists:
+            users.validate_user_name(name)
+        password = _read_proxy_password(from_stdin=action == "password-stdin")
+        if exists:
+            users.set_proxy_user_password(plane, name, password)
+            sys.stdout.write("Proxy User password changed: %s\n" % name)
+        else:
+            users.create_proxy_user(plane, name, password)
+            sys.stdout.write(
+                "Proxy User created: %s\n\nIt can sign in once a rule names it:\n"
+                "  set internet-access <RULE> proxy-users %s\n" % (name, name)
+            )
+        return 0
+    if action == "description" and len(rest) >= 4:
+        users.set_proxy_user_description(plane, name, " ".join(rest[3:]))
+        sys.stdout.write("Proxy User description set: %s\n" % name)
+        return 0
+    status = {
+        "enabled": users.STATUS_ACTIVE,
+        "disabled": users.STATUS_DISABLED,
+        "revoked": users.STATUS_REVOKED,
+    }.get(action)
+    if status is None or len(rest) != 3:
+        raise ControlPlaneError(PROXY_USER_USAGE)
+    result = _run(users.set_proxy_user_status, plane, name, status)
+    if isinstance(result, dict) and result.get("cancelled"):
+        return 1
+    if isinstance(result, dict) and result.get("changed") is False:
+        sys.stdout.write("Proxy User is already %s: %s\n" % (action, name))
+        return 0
+    sys.stdout.write("Proxy User %s: %s\n" % (action, name))
+    return 0
+
+
 def _show_policy(plane: ControlPlane, family: str, rest: list[str]) -> int:
     pol = v24.get_access_policy(plane, family)
     title = "Remote Access" if family == "remote" else "Internet Access"
@@ -692,6 +851,17 @@ def _show_policy(plane: ControlPlane, family: str, rest: list[str]) -> int:
             "YES" if view["enabled"] else "NO",
         )
     )
+    if view.get("expires_at"):
+        sys.stdout.write("Expires: %s\n" % view["expires_at"])
+    if family == "internet":
+        sys.stdout.write(
+            "Proxy Users: %s\n"
+            % (
+                (", ".join(view["proxy_users"]) or "required, but none are named (DENY)")
+                if view.get("proxy_auth_required")
+                else "not required (source-only)"
+            )
+        )
     return 0
 
 
@@ -1073,6 +1243,9 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             return 1
         sys.stdout.write("Permission Group set: %s\n" % name)
         return 0
+    if res == "proxy-user":
+        _require_server(plane, "Proxy Users")
+        return _set_proxy_user(plane, rest)
     if res in ("remote-access", "internet-access"):
         _require_server(plane, _policy_resource_label(res))
         if len(rest) < 2:
@@ -1088,9 +1261,11 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         title = "Remote Access" if res == "remote-access" else "Internet Access"
         kv = v24.parse_kv_tokens(
             extra,
-            allowed={"mode", "source", "destination", "service", "enabled"},
+            allowed={"mode", "source", "destination", "service", "enabled"}
+            | ({"proxy-users"} if res == "internet-access" else set()),
             resource=title,
-            allowed_hint="source, destination, service, mode, enabled|disabled",
+            allowed_hint="source, destination, service, mode, enabled|disabled"
+            + (", proxy-users" if res == "internet-access" else ""),
         )
         enabled = None
         if "enabled" in kv:
@@ -1108,6 +1283,7 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             service=kv.get("service"),
             enabled=enabled,
             oneshot=True,
+            **({"proxy_users": kv["proxy-users"]} if "proxy-users" in kv else {})
         )
         if isinstance(result, dict) and result.get("cancelled"):
             return 1
@@ -1272,6 +1448,18 @@ def handle_unset(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             return 1
         sys.stdout.write("Permission Group deleted: %s\n" % rest[1])
         return 0
+    if res == "proxy-user":
+        _require_server(plane, "Proxy Users")
+        if len(rest) != 2:
+            raise ControlPlaneError("Usage: unset proxy-user <USER>")
+        from drlink_control_cli import _run
+        from drlink_proxy_users import delete_proxy_user
+
+        result = _run(delete_proxy_user, plane, rest[1])
+        if isinstance(result, dict) and result.get("cancelled"):
+            return 1
+        sys.stdout.write("Proxy User deleted: %s\n" % rest[1])
+        return 0
     if res in ("remote-access", "internet-access"):
         _require_server(plane, _policy_resource_label(res))
         if len(rest) < 2:
@@ -1408,11 +1596,17 @@ def handle_test(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         return 0
     if res == "internet-access":
         _require_server(plane, "Internet Access policy")
-        kv = v24.parse_kv_tokens(rest[1:])
+        kv = v24.parse_kv_tokens(
+            rest[1:],
+            allowed={"source", "destination", "service", "proxy-user"},
+            resource="Internet Access test",
+            allowed_hint="source, destination, service, proxy-user",
+        )
         for req in ("source", "destination", "service"):
             if req not in kv:
                 raise ControlPlaneError(
-                    "Usage: test internet-access source <SOURCE> destination <DESTINATION> service <SERVICE>"
+                    "Usage: test internet-access source <SOURCE> destination <DESTINATION> "
+                    "service <SERVICE> [proxy-user <USER>]"
                 )
         evaluation = v24.evaluate_selector_policy(
             plane,
@@ -1420,12 +1614,18 @@ def handle_test(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             source_name=kv["source"],
             destination_name=kv["destination"],
             service_name=kv["service"],
+            proxy_user=kv.get("proxy-user"),
         )
         sys.stdout.write(
             v24.format_policy_test(
                 "internet",
                 evaluation,
-                {"source": kv["source"], "destination": kv["destination"], "service": kv["service"]},
+                {
+                    "source": kv["source"],
+                    "destination": kv["destination"],
+                    "service": kv["service"],
+                    "proxy_user": kv.get("proxy-user"),
+                },
             )
         )
         return 0

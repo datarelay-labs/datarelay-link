@@ -1,4 +1,5 @@
 import React, {useEffect, useRef, useState} from "react";
+import {parseProxyUserNames,proxyUsersForRule,type ProxySignIn} from "./uxb-proxy-users";
 import {CoreChoiceField,useCoreCatalog,type CoreCatalog} from "./uxb-core-choices";
 import {isObservedAbsoluteTime} from "./uxb-integrations-state";
 
@@ -600,6 +601,7 @@ export function GuidedPolicyJourney({api,onNavigate,initialPlane="remote",locked
   const [name,setName]=useState(""),[mode,setMode]=useState("whitelist");
   const [source,setSource]=useState(initialFlow?.source||""),[destination,setDestination]=useState(initialFlow?.destination||""),[selector,setSelector]=useState(initialFlow?.selector||"");
   const [paths,setPaths]=useState(""),[expiresAt,setExpiresAt]=useState(""),[purpose,setPurpose]=useState("");
+  const [signIn,setSignIn]=useState<ProxySignIn>("keep"),[proxyUsers,setProxyUsers]=useState("");
   const [enabled,setEnabled]=useState(true),[phase,setPhase]=useState(1);
   const [preview,setPreview]=useState<any>(null),[tests,setTests]=useState<any>(null);
   const [confirmation,setConfirmation]=useState(""),[acknowledge,setAcknowledge]=useState(false);
@@ -638,7 +640,9 @@ export function GuidedPolicyJourney({api,onNavigate,initialPlane="remote",locked
     onFlowChange?.({source:key==="source"?value:source,destination:key==="destination"?value:destination,selector:key==="selector"?value:selector});
     invalidate();
   }
-  const ready=!!name.trim()&&(operation==="delete"||!!(source.trim()&&destination.trim()&&selector.trim()));
+  const needsUsers=operation==="set"&&plane==="internet"&&mode==="whitelist"&&signIn==="users";
+  const ready=!!name.trim()&&(operation==="delete"||!!(source.trim()&&destination.trim()&&selector.trim()))
+    &&(!needsUsers||Array.isArray(proxyUsersForRule(mode,signIn,proxyUsers)));
   const prepared=preparedGuidedPolicyChange({plane,operation,name,mode,source,destination,selector,enabled,expiresAt,paths});
   async function review(){
     if(!ready||busy||previewInFlight.current)return;
@@ -652,7 +656,13 @@ export function GuidedPolicyJourney({api,onNavigate,initialPlane="remote",locked
       if(plane==="ai"){
         payload.permission=selector.trim();
         if(paths.trim())payload.paths=paths.split(",").map(item=>item.trim()).filter(Boolean);
-      }else payload.service=selector.trim();
+      }else{
+        payload.service=selector.trim();
+        if(plane==="internet"){
+          const users=proxyUsersForRule(mode,signIn,proxyUsers);
+          if(users!==undefined)payload.proxy_users=users;
+        }
+      }
     }
     try{
       const result=await api("/api/v1/guided/preview",{method:"POST",
@@ -753,6 +763,15 @@ export function GuidedPolicyJourney({api,onNavigate,initialPlane="remote",locked
           </div>
         </details>
         {plane==="ai"&&<label className="dr-field"><span>Optional AI paths (comma-separated)</span><input value={paths} onChange={e=>change(setPaths,e.target.value)} placeholder="/path/a, /path/b"/></label>}
+        {plane==="internet"&&mode==="whitelist"&&<>
+          <label className="dr-field"><span>Password at the proxy</span><select value={signIn} onChange={e=>change(setSignIn,e.target.value as ProxySignIn)}>
+            <option value="keep">Do not change (a new rule needs none)</option>
+            <option value="users">Require one of these Proxy Users</option>
+            <option value="none">Do not require a password</option></select></label>
+          {signIn==="users"&&<label className="dr-field"><span>Proxy Users (comma-separated)</span>
+            <input value={proxyUsers} onChange={e=>change(setProxyUsers,e.target.value)} placeholder="alice, build-server"/>
+            <small>Source, destination and service must still match. Clients sign in on the TLS proxy port only.</small></label>}
+        </>}
         <label className="dr-field"><span>Optional expiry · ISO 8601</span><input value={expiresAt} onChange={e=>change(setExpiresAt,e.target.value)} placeholder="2030-01-01T00:00:00Z"/></label>
         <label className="dr-field dr-p0-check"><input type="checkbox" checked={enabled} onChange={e=>change(setEnabled,e.target.checked)}/><span>Rule enabled</span></label>
       </>}
@@ -764,6 +783,9 @@ export function GuidedPolicyJourney({api,onNavigate,initialPlane="remote",locked
       {prepared.action==="SET"?<>
         <p>{prepared.source} <span aria-hidden="true">→</span> {prepared.destination} · {prepared.selector}</p>
         <p>Status: {prepared.enabled} · Expiry: {prepared.expiry}</p>
+        {prepared.plane==="internet"&&mode==="whitelist"&&<p>Password at the proxy: {signIn==="users"
+          ?(parseProxyUserNames(proxyUsers)||["enter valid Proxy User names"]).join(", ")
+          :signIn==="none"?"not required":"not changed"}</p>}
         {prepared.plane==="ai"&&<p>
           AI path limits: {prepared.aiPaths.length?prepared.aiPaths.join(", "):"NOT SPECIFIED"}
           {prepared.pathsLimited?" · additional or invalid path values require Core review":""}

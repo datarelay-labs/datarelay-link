@@ -429,7 +429,21 @@ class ManagementQueryService:
         core = {item["id"]: item for item in items if item["plane"] != "ai"}
         for item in core.values():
             item.update(sources=[], destinations=[], services=[])
+            if item["plane"] == "internet":
+                item.update(proxy_auth_required=False, proxy_users=[])
         marks = ",".join("?" * len(core))
+        if core:
+            for row in self.conn.execute(
+                "SELECT id FROM policy_rules WHERE id IN (%s) "
+                "AND CAST(proxy_auth AS TEXT) <> '0'" % marks, tuple(core),
+            ):
+                core[row["id"]]["proxy_auth_required"] = True
+            for row in self.conn.execute(
+                "SELECT b.rule_id AS rule_id,u.name AS name FROM rule_proxy_users b "
+                "JOIN proxy_users u ON u.id=b.proxy_user_id WHERE b.rule_id IN (%s) "
+                "ORDER BY u.name COLLATE NOCASE" % marks, tuple(core),
+            ):
+                core[row["rule_id"]]["proxy_users"].append(str(row["name"]))
         for table, key in (("rule_sources", "sources"), ("rule_destinations", "destinations"),
                            ("rule_service_refs", "services")):
             if core:

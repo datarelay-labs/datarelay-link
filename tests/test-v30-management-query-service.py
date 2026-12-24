@@ -14,7 +14,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
-from drlink_control_db import ControlPlaneError
+from drlink_control_db import SCHEMA_VERSION as DB_SCHEMA_VERSION, ControlPlaneError
 from drlink_control_plane import ControlPlane
 from drlink_management_service import (
     DEFAULT_PAGE_SIZE,
@@ -301,7 +301,7 @@ class V30ManagementQueryServiceTests(unittest.TestCase):
     def test_health_is_read_only_and_reports_current_schema(self):
         health = self.service.health()
         self.assertTrue(health["read_only"])
-        self.assertEqual(health["schema"], 4)
+        self.assertEqual(health["schema"], DB_SCHEMA_VERSION)
         self.assertEqual(health["clients"], 3)
 
     def test_policy_test_delegates_to_same_core_evaluator(self):

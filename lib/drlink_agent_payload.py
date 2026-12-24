@@ -45,6 +45,7 @@ AGENT_LIB_FILES: tuple[str, ...] = (
     "drlink_v30_agent_local_trust.py",
     "drlink_v30_agent_signed_updater.py",
     "drlink_control_db.py",
+    "drlink_proxy_users.py",
     "drlink_control_plane.py",
     "drlink_control_cli.py",
     "drlink_mgmt_sync.py",

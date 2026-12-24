@@ -1623,6 +1623,7 @@ def root_command_overview(role, detailed=False):
                     "  help service-objects",
                     "  help remote-access",
                     "  help internet-access",
+                    "  help proxy-users",
                     "  help ai-access",
                 ]
             )
@@ -1743,6 +1744,30 @@ def domain_help(topic, role):
             "  set remote-service <NAME> destination <DEST|this-host> service <SERVICE> enabled\n"
             "  unset remote-service <NAME>   (interactive y/N confirmation required)\n"
         )
+    if topic in ("proxy-user", "proxy-users"):
+        if not server:
+            return "Proxy User help is available on a Data Relay Link server.\n"
+        return (
+            "Proxy Users\n"
+            "===========\n\n"
+            "An Internet Access rule can require a user name and password in addition to\n"
+            "its source, destination and service. A valid password never opens anything\n"
+            "the rule does not list.\n\n"
+            "Clients sign in through the TLS proxy port (https://<SERVER>:6104). It opens\n"
+            "only while an enabled rule requires a Proxy User. The plain proxy port never\n"
+            "accepts a password. Clients must trust the server CA.\n\n"
+            "Everyday commands:\n"
+            "  show proxy-users\n"
+            "  set proxy-user <USER>\n"
+            "  set proxy-user <USER> password\n"
+            "  set proxy-user <USER> enabled|disabled|revoked\n"
+            "  unset proxy-user <USER>\n"
+            "  set internet-access <RULE> proxy-users <USER[,USER]>\n"
+            "  set internet-access <RULE> proxy-users none\n"
+            "  test internet-access source <SRC> destination <DST> service <SVC> proxy-user <USER>\n\n"
+            "A revoked user cannot be used again. Delete a user after its rules stop\n"
+            "naming it.\n"
+        )
     if topic == "internet-access":
         if not server:
             return "Internet Access help is available on a Data Relay Link server.\n"
@@ -1756,7 +1781,8 @@ def domain_help(topic, role):
             "Everyday commands:\n"
             "  show internet-access\n"
             "  set internet-access <RULE>\n"
-            "  test internet-access source <SRC> destination <DST> service <SVC>\n"
+            "  test internet-access source <SRC> destination <DST> service <SVC>\n\n"
+            "To require a user name and password: help proxy-users\n"
         )
     if topic in ("ai-access", "mcp", "ai-identity", "ai-identities"):
         if not server:
@@ -2390,6 +2416,7 @@ NAVIGATION_TREE = {
         ("server_ia_list", "Rules", "", "command", "show internet-access"),
         ("server_ia_create", "Create Internet Access rule", "", "command", "set internet-access"),
         ("server_ia_test", "Test / Explain", "", "command", "test internet-access"),
+        ("server_ia_users", "Proxy Users", "", "command", "show proxy-users"),
         ("back", "Back", "", "back", None),
     ),
     "server.internet.tcp": (
@@ -2690,6 +2717,8 @@ COMPLETION_DOMAIN_GROUPS = (
         "Internet Access",
         (
             "internet-access",
+            "proxy-users",
+            "proxy-user",
             "internet",
             "internet-profiles",
             "internet-profile",

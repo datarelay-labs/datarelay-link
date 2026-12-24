@@ -81,7 +81,7 @@ class Ui06TemporaryAccessRequestTests(unittest.TestCase):
                 (version, name, now),
             )
         DB.initialize(conn)
-        self.assertEqual(DB.current_schema_version(conn), 4)
+        self.assertEqual(DB.current_schema_version(conn), DB.SCHEMA_VERSION)
         migration = conn.execute("SELECT name FROM schema_migrations WHERE version=4").fetchone()
         self.assertEqual(migration["name"], "ui06_two_person_temporary_access")
         columns = {r[1] for r in conn.execute("PRAGMA table_info(temporary_access_requests)")}
@@ -517,7 +517,7 @@ class Ui06TemporaryAccessRequestTests(unittest.TestCase):
         plane.close()
         writable = DB.open_control_db(fresh_root)
         try:
-            self.assertEqual(DB.current_schema_version(writable), 4)
+            self.assertEqual(DB.current_schema_version(writable), DB.SCHEMA_VERSION)
             before = writable.execute(
                 "SELECT COUNT(*) FROM schema_migrations WHERE version=4"
             ).fetchone()[0]
@@ -530,7 +530,7 @@ class Ui06TemporaryAccessRequestTests(unittest.TestCase):
             writable.close()
         reader = DB.open_control_db_readonly(fresh_root)
         try:
-            self.assertEqual(DB.current_schema_version(reader), 4)
+            self.assertEqual(DB.current_schema_version(reader), DB.SCHEMA_VERSION)
             self.assertEqual(reader.execute("PRAGMA query_only").fetchone()[0], 1)
             reader.execute("SELECT COUNT(*) FROM temporary_access_requests").fetchone()
             with self.assertRaises(sqlite3.OperationalError):
@@ -569,7 +569,7 @@ class Ui06TemporaryAccessRequestTests(unittest.TestCase):
             "SELECT name FROM schema_migrations WHERE version=4"
         ).fetchone())
         DB.initialize(conn)
-        self.assertEqual(DB.current_schema_version(conn), 4)
+        self.assertEqual(DB.current_schema_version(conn), DB.SCHEMA_VERSION)
         conn.close()
 
 

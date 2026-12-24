@@ -37,6 +37,12 @@ from drlink_control_db import (
     runtime_dir,
     utc_now_iso,
 )
+from drlink_proxy_users import (
+    rule_allows_proxy_user,
+    rule_proxy_user_names,
+    rule_requires_proxy_user,
+)
+
 
 class OAuthPendingCapacityError(ControlPlaneError):
     """Live pending OAuth transactions are at the admission cap."""
@@ -2788,6 +2794,12 @@ class ControlPlane:
             "destinations": dests,
             "services": services,
             "expires_at": row["expires_at"] if "expires_at" in keys else None,
+            "proxy_auth_required": rule_requires_proxy_user(row),
+            "proxy_users": (
+                rule_proxy_user_names(self.conn, row["id"])
+                if rule_requires_proxy_user(row)
+                else []
+            ),
             "row_version": row["row_version"],
         }
 
@@ -3024,6 +3036,15 @@ class ControlPlane:
         return any(
             obj["type"] == "managed_endpoint"
             for obj in self._expand_group_members(grp["id"], set())
+        )
+
+    def _ref_has_address_destination(self, kind: str, ref_id: str) -> bool:
+        """Return whether a selector can match a hostname only after DNS."""
+        if kind == "object":
+            obj = self.conn.execute("SELECT type FROM objects WHERE id = ?", (ref_id,)).fetchone()
+            return obj is None or obj["type"] != "fqdn"
+        return any(
+            obj["type"] != "fqdn" for obj in self._expand_group_members(ref_id, set())
         )
 
     def _ref_matches_host(self, kind: str, ref_id: str, host: str) -> bool:
@@ -3306,7 +3327,14 @@ class ControlPlane:
         protocol: str,
         *,
         candidate_ips: Optional[list[str]] = None,
+        proxy_user_id: Optional[str] = None,
     ) -> dict:
+        """Evaluate Internet Access.
+
+        ``proxy_user_id`` is an identity the caller has already verified. When a
+        matching rule requires a Proxy User, source-only rules that overlap it do
+        not apply to the request: only a rule naming that user can allow it.
+        """
         from drlink_v24 import effective_policy_result, get_access_policy, rule_matches_service
         from drlink_v30_temporal import row_effective_for_new_authorization
 
@@ -3407,9 +3435,34 @@ class ControlPlane:
                     return True
             return False
 
+        # Proxy User scopes exist only on WHITELIST grants. On a BLACKLIST a
+        # matching rule denies whoever asks, so identity is never consulted.
+        identity_applies = (
+            pol["mode"] == "whitelist" and str(pol["enforcement"]).lower() != "disabled"
+        )
+
+        def _apply_identity(hits):
+            """Return (views that count, names of matching rules needing a user)."""
+            guarded = [
+                (view, row)
+                for view, row in hits
+                if identity_applies and rule_requires_proxy_user(row)
+            ]
+            if not guarded:
+                return [view for view, _row in hits], []
+            return (
+                [
+                    view
+                    for view, row in guarded
+                    if rule_allows_proxy_user(self.conn, row["id"], proxy_user_id)
+                ],
+                [view["name"] for view, _row in guarded],
+            )
+
         # Aggregate traces use hostname-level destination match (any candidate).
         traces = []
-        matched = []
+        scope_hits = []
+        address_scoped_auth = False
         ambiguous_managed_source_rules = []
         for rule_row in rule_rows:
             view, src_ok, svc_ok, managed_source = _rule_src_svc(rule_row)
@@ -3440,15 +3493,40 @@ class ControlPlane:
                 }
             )
             if hit:
-                matched.append(view)
+                scope_hits.append((view, rule_row))
             elif managed_source_ambiguous:
                 ambiguous_managed_source_rules.append(view)
+            elif (
+                identity_applies
+                and normalized_candidates is None
+                and src_ok
+                and svc_ok
+                and rule_requires_proxy_user(rule_row)
+                and any(
+                    self._ref_has_address_destination(s["ref_kind"], s["ref_id"])
+                    for s in self.conn.execute(
+                        "SELECT ref_kind, ref_id FROM rule_destinations WHERE rule_id = ?",
+                        (rule_row["id"],),
+                    )
+                )
+            ):
+                # Whether this rule applies is known only after DNS.
+                address_scoped_auth = True
+
+        matched, proxy_auth_rules = _apply_identity(scope_hits)
+        if proxy_auth_rules:
+            allowed_names = {view["name"] for view in matched}
+            for trace in traces:
+                if trace["match"] and trace["rule"]["name"] not in allowed_names:
+                    trace["match"] = False
+                    trace["proxy_user"] = False
 
         candidate_results = []
         authorized_candidates: list[str] = []
+        matched_by_candidate = {}
         if normalized_candidates is not None:
             for cand in normalized_candidates:
-                cand_matched = []
+                cand_hits = []
                 cand_ambiguous_managed_source = []
                 for rule_row in rule_rows:
                     view, src_ok, svc_ok, managed_source = _rule_src_svc(rule_row)
@@ -3457,9 +3535,12 @@ class ControlPlane:
                     if not dst_ok and not is_ip_literal:
                         dst_ok = _dest_ok(rule_row, None)
                     if src_ok and dst_ok and svc_ok:
-                        cand_matched.append(view)
+                        cand_hits.append((view, rule_row))
                     elif managed_source and dst_ok and svc_ok:
                         cand_ambiguous_managed_source.append(view)
+                cand_matched, cand_auth_rules = _apply_identity(cand_hits)
+                for view in cand_matched:
+                    matched_by_candidate.setdefault(view["name"], view)
                 cand_action = effective_policy_result(
                     pol["mode"], pol["enforcement"], bool(cand_matched)
                 )
@@ -3473,6 +3554,7 @@ class ControlPlane:
                     {
                         "ip": cand,
                         "action": cand_action,
+                        "proxy_auth_required": bool(cand_auth_rules),
                         "matched_rules": [m["name"] for m in cand_matched],
                         "ambiguous_managed_source_rules": [
                             m["name"] for m in cand_ambiguous_managed_source
@@ -3481,6 +3563,10 @@ class ControlPlane:
                 )
                 if cand_action == "ALLOW":
                     authorized_candidates.append(cand)
+            if proxy_auth_rules:
+                # Addresses of one hostname can differ in whether they need a
+                # Proxy User, so the rules that count are the per-address ones.
+                matched = list(matched_by_candidate.values())
             if pol["mode"] is None or str(pol["enforcement"]).lower() == "disabled":
                 action = "ALLOW"
             elif authorized_candidates:
@@ -3509,6 +3595,12 @@ class ControlPlane:
                 "address; fail closed for rule(s): %s"
                 % ", ".join(m["name"] for m in ambiguous_managed_source_rules)
             )
+        elif action == "DENY" and proxy_auth_rules:
+            reason = (
+                "Proxy User is not allowed by rule(s): %s"
+                if proxy_user_id
+                else "Proxy User authentication is required by rule(s): %s"
+            ) % ", ".join(proxy_auth_rules)
         else:
             reason = "No enabled Internet Access rule matched (%s)" % (
                 "ALLOW" if pol["mode"] == "blacklist" else "DENY"
@@ -3545,6 +3637,8 @@ class ControlPlane:
                     if client["hostname"]:
                         managed_host_refs.append(str(client["hostname"]))
 
+        proxy_auth_required = bool(proxy_auth_rules)
+
         from drlink_v30_cutoff import cutoff_reason, matching_cutoff
         cutoff = matching_cutoff(
             self.conn,
@@ -3570,6 +3664,11 @@ class ControlPlane:
             ]
             reason = "Managed Host admission is not approved for Internet Access"
 
+        if cutoff is not None or admission_blocked_hosts:
+            # No credential can change this answer, so none is asked for.
+            proxy_auth_required = False
+            address_scoped_auth = False
+
         return {
             "source_ip": source_ip,
             "destination": dest,
@@ -3587,6 +3686,9 @@ class ControlPlane:
             "ambiguous_managed_source_rules": [
                 m["name"] for m in ambiguous_managed_source_rules
             ],
+            "proxy_auth_required": proxy_auth_required,
+            "proxy_auth_after_dns": bool(address_scoped_auth and not proxy_auth_required),
+            "proxy_auth_rules": list(proxy_auth_rules),
             "mode": pol["mode"],
             "enforcement": pol["enforcement"],
             "action": action,

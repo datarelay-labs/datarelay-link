@@ -55,7 +55,7 @@ class V30SchemaMigrationTests(unittest.TestCase):
 
         DB.initialize(conn)
 
-        self.assertEqual(DB.current_schema_version(conn), 4)
+        self.assertEqual(DB.current_schema_version(conn), DB.SCHEMA_VERSION)
         policy_cols = {r[1] for r in conn.execute("PRAGMA table_info(policy_rules)")}
         ai_cols = {r[1] for r in conn.execute("PRAGMA table_info(ai_policy_rules)")}
         self.assertIn("expires_at", policy_cols)

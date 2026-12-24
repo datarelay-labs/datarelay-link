@@ -619,6 +619,17 @@ class WebApplication:
             from drlink_webhooks import WebhookStore
             with WebhookStore(self.root) as store:
                 return store.list_webhooks()
+        if path == "/api/v1/proxy-users":
+            if principal.role != ROLE_ADMIN:
+                raise ControlPlaneError("Admin role is required for Proxy User management.")
+            from drlink_control_plane import ControlPlane
+            from drlink_proxy_tls import proxy_endpoint
+            from drlink_proxy_users import list_proxy_users
+            plane = ControlPlane(self.root)
+            try:
+                return {"items": list_proxy_users(plane), "endpoint": proxy_endpoint(self.root)}
+            finally:
+                plane.close()
         if path == "/api/v1/operators":
             if principal.role != ROLE_ADMIN:
                 raise ControlPlaneError("Admin role is required for Web operator management.")
@@ -628,6 +639,59 @@ class WebApplication:
         if path == "/api/v1/sessions":
             return {"items": self.auth.list_sessions(principal.operator_id)}
         raise ControlPlaneError("Web API route was not found.")
+
+    def _write_proxy_user(
+        self, path: str, body: dict[str, Any], principal: WebPrincipal
+    ) -> dict[str, Any]:
+        """Proxy User changes. A password goes in and is never part of an answer."""
+        import drlink_proxy_users as users
+        from drlink_control_plane import ConfirmationRequired, ControlPlane
+
+        who = {"actor": "web:" + principal.operator_id, "interface": "WEB"}
+        plane = ControlPlane(self.root)
+        try:
+            if path == "/api/v1/proxy-users":
+                result = users.create_proxy_user(
+                    plane, body.get("name"), body.get("password"),
+                    description=body.get("description") or "", **who,
+                )
+            else:
+                user_id = body.get("id")
+                if not isinstance(user_id, str) or not user_id.startswith("pxu_"):
+                    raise ControlPlaneError("Proxy User ID is required.")
+                row = plane.conn.execute(
+                    "SELECT name FROM proxy_users WHERE id=?", (user_id,)
+                ).fetchone()
+                if row is None:
+                    raise ControlPlaneError("Proxy User was not found.")
+                name = str(row["name"])
+                if path == "/api/v1/proxy-users/password":
+                    result = users.set_proxy_user_password(
+                        plane, name, body.get("password"), **who
+                    )
+                elif path == "/api/v1/proxy-users/status":
+                    result = users.set_proxy_user_status(
+                        plane, name, str(body.get("status") or ""),
+                        confirm=body.get("confirm") is True, **who,
+                    )
+                elif path == "/api/v1/proxy-users/delete":
+                    result = users.delete_proxy_user(plane, name, **who)
+                else:
+                    raise ControlPlaneError("Proxy User operation was not found.")
+        except ConfirmationRequired as exc:
+            raise ControlPlaneError(
+                str(exc.impact.get("warning") or "This change must be confirmed.")
+                + " Confirm the change and try again. No changes were applied."
+            ) from exc
+        finally:
+            plane.close()
+        entity = result["entity"]
+        return {
+            "id": entity["id"],
+            "name": entity["name"],
+            "operation": result["operation"],
+            "revision": result.get("revision"),
+        }
 
     def write_api(
         self,
@@ -681,6 +745,10 @@ class WebApplication:
                     store.revoke(account_id, actor_id="web:" + principal.operator_id)
                     return {"id": account_id, "enabled": False}
             raise ControlPlaneError("Service Account operation was not found.")
+        if path == "/api/v1/proxy-users" or path.startswith("/api/v1/proxy-users/"):
+            if principal.role != ROLE_ADMIN:
+                raise ControlPlaneError("Admin role is required for Proxy User management.")
+            return self._write_proxy_user(path, body, principal)
         if path == "/api/v1/operators":
             if principal.role != ROLE_ADMIN:
                 raise ControlPlaneError("Admin role is required for Web operator management.")

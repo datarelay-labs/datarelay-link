@@ -1,5 +1,6 @@
 /** Who a rule lets reach what, from the names Core returns with each rule. */
 import React from "react";
+import {ruleSignInLabel} from "./uxb-proxy-users";
 
 const PLAIN=/^[^\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]{1,160}$/;
 export type ObservedPolicyFlow={source:string,destination:string,selector:string};
@@ -17,9 +18,10 @@ export function observedPolicyFlow(row:unknown):ObservedPolicyFlow{
   };
 }
 export function PolicyFlowCell({row}:{row:unknown}){
-  const flow=observedPolicyFlow(row);
+  const flow=observedPolicyFlow(row),signIn=ruleSignInLabel(row);
   return <div className="dr-policy-flow">
     <span><strong>{flow.source}</strong> <span aria-hidden="true">→</span><span className="dr-sr-only"> to </span> <strong>{flow.destination}</strong></span>
     <small>{flow.selector}</small>
+    {signIn!=="No password"&&signIn!=="Not applicable"&&<small>{signIn}</small>}
   </div>;
 }

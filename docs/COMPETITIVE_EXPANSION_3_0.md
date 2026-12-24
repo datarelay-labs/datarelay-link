@@ -20,6 +20,7 @@ that users of mature secure-connectivity products reasonably expect.
 | P1 | Public Automation API + scoped Service Accounts | GA Must Ship |
 | P1 | Signed Generic Webhook Notifications | GA Must Ship |
 | P1 | Access Hygiene / Stale Access Review | GA Must Ship, recommendation-only |
+| P1 | Controlled Egress Proxy User Authentication | GA Must Ship; optional per rule, TLS-protected Basic. Design: `CONTROLLED_EGRESS.md` 27A |
 | P2 | Lightweight one-step JIT Access Request / Approval | Stretch, non-blocking |
 
 The existing exclusions remain: no SSO/IdP requirement, device-posture/MDM platform,

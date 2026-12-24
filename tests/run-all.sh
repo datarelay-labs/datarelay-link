@@ -359,6 +359,10 @@ python3 tests/test-v30-live-access.py
 python3 tests/test-v30-audit-query.py
 python3 tests/test-v30-temporary-access.py
 python3 tests/test-v30-temporary-access-requests.py
+python3 tests/test-v30-proxy-users.py
+python3 tests/test-v30-proxy-users-cli.py
+python3 tests/test-v30-proxy-auth-traffic.py
+python3 tests/test-v30-web-proxy-users.py
 python3 tests/test-v24-upgrade-policy-preservation.py
 python3 tests/test-v24-whitelist-last-rule-outage-safety.py
 python3 tests/test-v24-empty-state-cli.py

@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import quote
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 APPLICATION_ID = 0x44524C4B  # 'DRLK'
 DEFAULT_DB_REL = "var/lib/drlink/drlink.db"
 BUSY_TIMEOUT_MS = 5000
@@ -1174,6 +1174,45 @@ def ensure_temporary_access_request_schema(conn: sqlite3.Connection) -> None:
             conn.execute(sql)
 
 
+def ensure_proxy_user_schema(conn: sqlite3.Connection) -> None:
+    """Install Proxy User identities without implicitly committing a migration.
+
+    ``policy_rules.proxy_auth`` is stored apart from the binding rows on purpose:
+    a rule whose bindings are missing still requires a Proxy User and therefore
+    matches nobody, instead of falling back to source-only access.
+    """
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS proxy_users ("
+        "id TEXT PRIMARY KEY, "
+        "name TEXT NOT NULL UNIQUE COLLATE NOCASE, "
+        "description TEXT NOT NULL DEFAULT '', "
+        "status TEXT NOT NULL CHECK (status IN ('active','disabled','revoked')), "
+        "password_verifier TEXT NOT NULL DEFAULT '', "
+        "credential_version INTEGER NOT NULL DEFAULT 1, "
+        "password_changed_at TEXT, "
+        "row_version INTEGER NOT NULL DEFAULT 1, "
+        "created_at TEXT NOT NULL, "
+        "updated_at TEXT NOT NULL)"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS rule_proxy_users ("
+        "rule_id TEXT NOT NULL, "
+        "proxy_user_id TEXT NOT NULL, "
+        "PRIMARY KEY (rule_id, proxy_user_id), "
+        "FOREIGN KEY (rule_id) REFERENCES policy_rules(id) ON DELETE CASCADE, "
+        "FOREIGN KEY (proxy_user_id) REFERENCES proxy_users(id) ON DELETE RESTRICT)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_rule_proxy_users_user "
+        "ON rule_proxy_users(proxy_user_id)"
+    )
+    columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(policy_rules)")}
+    if columns and "proxy_auth" not in columns:
+        conn.execute(
+            "ALTER TABLE policy_rules ADD COLUMN proxy_auth INTEGER NOT NULL DEFAULT 0"
+        )
+
+
 def ensure_v30_schema(conn: sqlite3.Connection) -> None:
     """Install additive 3.0 management primitives on the authoritative DB."""
     client_cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(clients)")}
@@ -1546,6 +1585,7 @@ def initialize(conn: sqlite3.Connection) -> None:
         ensure_v30_schema(conn)
         ensure_agent_lifecycle_schema(conn)
         ensure_temporary_access_request_schema(conn)
+        ensure_proxy_user_schema(conn)
         integrity_check(conn)
         return
 
@@ -1555,6 +1595,7 @@ def initialize(conn: sqlite3.Connection) -> None:
         ensure_v30_schema(conn)
         ensure_agent_lifecycle_schema(conn)
         ensure_temporary_access_request_schema(conn)
+        ensure_proxy_user_schema(conn)
         now = utc_now_iso()
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -1563,6 +1604,7 @@ def initialize(conn: sqlite3.Connection) -> None:
                 (2, "v24_canonical_objects_policy"),
                 (3, "v30_management_foundation"),
                 (4, "ui06_two_person_temporary_access"),
+                (5, "proxy_user_authentication"),
             ):
                 conn.execute(
                     "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
@@ -1603,6 +1645,7 @@ def initialize(conn: sqlite3.Connection) -> None:
         ensure_v30_schema(conn)
         ensure_agent_lifecycle_schema(conn)
         ensure_temporary_access_request_schema(conn)
+        ensure_proxy_user_schema(conn)
         now = utc_now_iso()
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -1610,6 +1653,7 @@ def initialize(conn: sqlite3.Connection) -> None:
                 (2, "v24_canonical_objects_policy"),
                 (3, "v30_management_foundation"),
                 (4, "ui06_two_person_temporary_access"),
+                (5, "proxy_user_authentication"),
             ):
                 conn.execute(
                     "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
@@ -1636,6 +1680,7 @@ def initialize(conn: sqlite3.Connection) -> None:
         ensure_agent_lifecycle_schema(conn)
         ensure_ai_auth_schema(conn)
         ensure_temporary_access_request_schema(conn)
+        ensure_proxy_user_schema(conn)
         now = utc_now_iso()
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -1646,6 +1691,10 @@ def initialize(conn: sqlite3.Connection) -> None:
             conn.execute(
                 "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
                 (4, "ui06_two_person_temporary_access", now),
+            )
+            conn.execute(
+                "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
+                (5, "proxy_user_authentication", now),
             )
             conn.execute(
                 "INSERT OR REPLACE INTO system_meta(key, value) VALUES (?, ?)",
@@ -1673,9 +1722,44 @@ def initialize(conn: sqlite3.Connection) -> None:
         conn.execute("BEGIN IMMEDIATE")
         try:
             ensure_temporary_access_request_schema(conn)
+            ensure_proxy_user_schema(conn)
             conn.execute(
                 "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
                 (4, "ui06_two_person_temporary_access", now),
+            )
+            conn.execute(
+                "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
+                (5, "proxy_user_authentication", now),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO system_meta(key, value) VALUES (?, ?)",
+                ("schema_version", str(SCHEMA_VERSION)),
+            )
+            integrity_check(conn)
+            conn.execute("COMMIT")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        return
+
+    if found == 4:
+        # An older Core must never open a DB whose rules can require a Proxy
+        # User: it would ignore the requirement. The version bump refuses it.
+        ensure_v2_schema(conn)
+        ensure_v30_schema(conn)
+        ensure_agent_lifecycle_schema(conn)
+        ensure_ai_auth_schema(conn)
+        now = utc_now_iso()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            ensure_temporary_access_request_schema(conn)
+            ensure_proxy_user_schema(conn)
+            conn.execute(
+                "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
+                (5, "proxy_user_authentication", now),
             )
             conn.execute(
                 "INSERT OR REPLACE INTO system_meta(key, value) VALUES (?, ?)",

@@ -31,6 +31,7 @@ FRP_MCP_BRIDGE_RUNTIME_HELPERS=(
   drlink_ai_agent.py
   drlink_control_db.py
   drlink_control_plane.py
+  drlink_proxy_users.py
   frp_client_registry.py
   drlink_v24.py
   drlink_mcp_tls.py
@@ -1181,6 +1182,13 @@ mod.reapply_egress_runtime_permissions(
 print("CONTROL_PERMS_OK")
 PY
   fi
+  # TLS certificate of the Proxy User port (closed until a rule requires one).
+  local pki_mod="${eg_mod%/*}/frp_pki.py"
+  if [[ -f "$pki_mod" && -f "$cfg_file" ]]; then
+    python3 "$pki_mod" ensure-egress-leaf --config "$cfg_file" \
+      --root "${FRP_SERVER_TEST_ROOT:-}" \
+      || echo "WARNING: the TLS proxy certificate was not issued; Internet Access rules that require a Proxy User will deny." >&2
+  fi
   if [[ "$created" == "1" ]]; then
     echo "CONTROL_PLANE_BOOTSTRAP=created"
   else
@@ -1352,6 +1360,10 @@ frp_server_apply_project_upgrade() {
   frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_runtime_policy.py && restart_egress=1
   frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_control_db.py && restart_egress=1
   frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_control_plane.py && restart_egress=1
+  frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_proxy_users.py && restart_access=1
+  frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_proxy_users.py && restart_egress=1
+  frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_proxy_users.py && restart_tcp_egress=1
+  frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_proxy_tls.py && restart_egress=1
   frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_runtime_policy.py && restart_tcp_egress=1
   frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_control_db.py && restart_tcp_egress=1
   frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_control_plane.py && restart_tcp_egress=1

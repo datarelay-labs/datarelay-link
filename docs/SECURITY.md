@@ -174,6 +174,18 @@ Ambiguous parsing or unsafe resolution fails closed.
 
 Internet Access does not turn Managed Host enrollment identity into a proxy authentication credential. A Managed Host used as an Internet Access source remains an address-backed selector: the observed proxy peer IP must match an eligible active address reported for that Managed Host. If a BLACKLIST rule otherwise matches destination/service but that source identity cannot be proven, the request is denied fail-closed rather than treated as unmatched/ALLOW. This preserves the separate durable Managed Host identity model while refusing to invent per-host identity across NAT.
 
+### 11.1 Proxy User credentials (3.0)
+
+```text
+credentials accepted only on the TLS proxy port
+valid user AND source AND destination AND service
+no DNS, connect or upstream I/O before sign-in succeeds
+missing, corrupt or empty identity state denies
+salted slow verifier; no cleartext at rest, in export, logs or audit
+bounded verification, failure limits per source+name and per source
+separate TLS key; the gateway account cannot read the project CA key
+```
+
 ## 12. Object context validation
 
 Objects are neutral but context validation is mandatory.

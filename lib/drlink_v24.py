@@ -18,6 +18,17 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from drlink_control_db import ControlPlaneError, utc_now_iso
+from drlink_proxy_users import (
+    binding_change,
+    get_proxy_user,
+    parse_rule_users,
+    resolve_rule_users,
+    rule_allows_proxy_user,
+    rule_proxy_user_names,
+    rule_requires_proxy_user,
+    rule_restore_fingerprint,
+    write_rule_binding,
+)
 
 NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9._-]{0,63}$")
 RESERVED_TOKENS = frozenset({"enabled", "disabled", "policy"})
@@ -1202,6 +1213,7 @@ def access_rule_update_security_impact(
     service: Optional[str] = None,
     enabled: Optional[bool] = None,
     expires_at: Optional[str] = None,
+    proxy_users: Optional[list[str]] = None,
 ) -> Optional[dict]:
     """Security impact for Remote/Internet Rule mutation (enable / selector change).
 
@@ -1334,6 +1346,48 @@ def access_rule_update_security_impact(
                 "before": "WHITELIST / enabled Rule match set",
                 "after": "WHITELIST / changed selectors / additional flows may ALLOW",
             }
+    user_direction = binding_change(
+        list(view.get("proxy_users") or []) if view.get("proxy_auth_required") else None,
+        proxy_users,
+    )
+    if mode == "whitelist" and effectively_enabled and user_direction == "broaden":
+        dropped = proxy_users == []
+        return {
+            "access_broadened": True,
+            "access_narrowed": False,
+            "requires_confirmation": True,
+            "warning": (
+                "This change broadens %s: WHITELIST Rule '%s' would no longer require "
+                "a Proxy User." % (title, rule_name)
+                if dropped
+                else "This change broadens %s by letting more Proxy Users pass "
+                "WHITELIST Rule '%s'." % (title, rule_name)
+            ),
+            "affected_rules": [rule_name],
+            "before": "WHITELIST / Proxy User required",
+            "after": (
+                "WHITELIST / source-only / matching flows ALLOW without a password"
+                if dropped
+                else "WHITELIST / Proxy User required / more users ALLOW"
+            ),
+        }
+    if mode == "whitelist" and effectively_enabled and user_direction == "narrow":
+        return {
+            "access_broadened": False,
+            "access_narrowed": True,
+            "requires_confirmation": True,
+            "warning": (
+                "This change narrows %s: only the named Proxy Users can pass WHITELIST "
+                "Rule '%s', and only through the TLS proxy port." % (title, rule_name)
+            ),
+            "affected_rules": [rule_name],
+            "before": (
+                "WHITELIST / Proxy User required"
+                if view.get("proxy_auth_required")
+                else "WHITELIST / source-only"
+            ),
+            "after": "WHITELIST / Proxy User required / other requests DENY",
+        }
     if mode == "whitelist" and effectively_enabled and expiry_direction == "broaden":
         return {
             "access_broadened": True,
@@ -1816,7 +1870,7 @@ def _enabled_rule_fingerprints(conn: sqlite3.Connection, plane: str) -> set[str]
             ):
                 services.append("{%s:%s}" % (s["protocol"], s["port"]))
         out.add(
-            "%s|%s|src=%s|dst=%s|svc=%s|expires=%s"
+            "%s|%s|src=%s|dst=%s|svc=%s|expires=%s|proxy=%s"
             % (
                 plane,
                 row["name"],
@@ -1824,6 +1878,7 @@ def _enabled_rule_fingerprints(conn: sqlite3.Connection, plane: str) -> set[str]
                 ",".join(destinations) or "-",
                 ",".join(services) or "-",
                 row["expires_at"] if "expires_at" in row.keys() and row["expires_at"] else "-",
+                rule_restore_fingerprint(conn, row),
             )
         )
     return out
@@ -3746,13 +3801,41 @@ def set_access_rule(
     service: Optional[str] = None,
     enabled: Optional[bool] = None,
     expires_at: Optional[str] = None,
+    proxy_users: Any = None,
     oneshot: bool = False,
     confirm: Optional[bool] = None,
     expected_revision: Optional[int] = None,
 ) -> dict:
+    """Create or edit a Remote/Internet Access rule.
+
+    ``proxy_users`` applies to Internet Access WHITELIST rules: ``None`` keeps
+    the current requirement, ``"none"`` makes the rule source-only, and names
+    require one of those Proxy Users.
+    """
     plane = _plane_key(family)
     name = validate_public_name(name, "Rule name")
     existing = plane_db._get_rule(plane, name)
+    user_names = parse_rule_users(proxy_users)
+    if user_names is not None and plane != "internet":
+        raise ControlPlaneError(
+            cli_error("Proxy Users apply to Internet Access rules only.")
+        )
+    if user_names:
+        effective_mode = str(
+            mode or get_access_policy(plane_db, plane).get("mode") or ""
+        ).lower()
+        if effective_mode != "whitelist":
+            raise ControlPlaneError(
+                cli_error("Proxy Users can be required only on WHITELIST rules.")
+            )
+        bound = (
+            {item.lower() for item in rule_proxy_user_names(plane_db.conn, existing["id"])}
+            if existing is not None
+            else set()
+        )
+        resolve_rule_users(
+            plane_db.conn, [item for item in user_names if item.lower() not in bound]
+        )
     expiry_provided = expires_at is not None
     normalized_expiry = None
     if expiry_provided:
@@ -3945,6 +4028,8 @@ def set_access_rule(
                         "INSERT OR IGNORE INTO rule_services(rule_id, protocol, port) VALUES (?, ?, ?)",
                         (rule_id, proto, int(member["port"])),
                     )
+        if user_names is not None:
+            write_rule_binding(plane_db.conn, rule_id, user_names)
         return {"entity": {"type": "%s-access" % plane, "id": rule_id, "name": name}, "operation": op}
 
     impact = None
@@ -3966,6 +4051,7 @@ def set_access_rule(
             service=service,
             enabled=enabled,
             expires_at=expires_at,
+            proxy_users=user_names,
         )
 
     return plane_db._mutate(
@@ -4155,6 +4241,7 @@ def _evaluate_resolved_access(
     proto: str,
     prt: int,
     resolve_fn: Optional[Callable[[str], list[str]]] = None,
+    proxy_user_id: Optional[str] = None,
 ) -> dict:
     """Run one concrete Remote/Internet evaluation through runtime-equivalent APIs."""
     if plane == "internet" and str(proto).lower() == "udp":
@@ -4201,10 +4288,15 @@ def _evaluate_resolved_access(
                     )
                 ) from exc
         evaluation = plane_db.evaluate_internet_access(
-            str(src), dest_s, int(prt), str(proto), candidate_ips=candidate_ips
+            str(src),
+            dest_s,
+            int(prt),
+            str(proto),
+            candidate_ips=candidate_ips,
+            proxy_user_id=proxy_user_id,
         )
     action = str(evaluation.get("effective") or evaluation.get("action") or "DENY").upper()
-    return {
+    out = {
         "mode": evaluation.get("mode"),
         "enforcement": evaluation.get("enforcement"),
         "matched_rules": list(evaluation.get("matched_rules") or []),
@@ -4213,6 +4305,11 @@ def _evaluate_resolved_access(
         "authorized_candidates": list(evaluation.get("authorized_candidates") or []),
         "candidate_ips": list(evaluation.get("candidate_ips") or []),
     }
+    if evaluation.get("proxy_auth_required"):
+        out["proxy_auth_required"] = True
+        if action != "ALLOW":
+            out["reason"] = evaluation.get("reason")
+    return out
 
 
 def evaluate_selector_policy(
@@ -4227,8 +4324,12 @@ def evaluate_selector_policy(
     destination_name: Optional[str] = None,
     service_name: Optional[str] = None,
     resolve_fn: Optional[Callable[[str], list[str]]] = None,
+    proxy_user: Optional[str] = None,
 ) -> dict:
     """Evaluate Remote/Internet Access using runtime-equivalent semantics.
+
+    ``proxy_user`` names the Proxy User to assume is signed in. Without it, a
+    rule that requires a Proxy User does not allow the tested request.
 
     Named Object selectors are resolved to canonical values (IP/FQDN/protocol/port)
     so Object identity alone never decides the match — matching the datapath.
@@ -4243,6 +4344,13 @@ def evaluate_selector_policy(
     from drlink_v30_temporal import row_effective_for_new_authorization
 
     plane = _plane_key(family)
+    proxy_user_id = None
+    if proxy_user:
+        if plane != "internet":
+            raise ControlPlaneError(
+                cli_error("Proxy Users apply to Internet Access only.")
+            )
+        proxy_user_id = get_proxy_user(plane_db, proxy_user)["id"]
 
     # Public CLI path: named selectors → resolve → same evaluators as runtime.
     if source_name is not None or destination_name is not None or service_name is not None:
@@ -4274,6 +4382,7 @@ def evaluate_selector_policy(
                 proto=proto,
                 prt=prt,
                 resolve_fn=resolve_fn,
+                proxy_user_id=proxy_user_id,
             )
 
         member_results: list[dict] = []
@@ -4295,6 +4404,7 @@ def evaluate_selector_policy(
                         proto=proto,
                         prt=prt,
                         resolve_fn=resolve_fn,
+                        proxy_user_id=proxy_user_id,
                     )
                     if mode is None:
                         mode = one.get("mode")
@@ -4338,6 +4448,7 @@ def evaluate_selector_policy(
     # Direct IP/protocol/port path (internal / legacy callers).
     pol = get_access_policy(plane_db, plane)
     matched_rules = []
+    matched_rows = []
     for rule_row in plane_db.conn.execute(
         "SELECT * FROM policy_rules WHERE plane = ? ORDER BY name", (plane,)
     ):
@@ -4388,6 +4499,14 @@ def evaluate_selector_policy(
             svc_ok = True
         if src_ok and dst_ok and svc_ok:
             matched_rules.append(view["name"])
+            matched_rows.append(rule_row)
+    guarded = [row for row in matched_rows if rule_requires_proxy_user(row)]
+    if guarded and pol["mode"] == "whitelist":
+        matched_rules = [
+            str(row["name"])
+            for row in guarded
+            if rule_allows_proxy_user(plane_db.conn, row["id"], proxy_user_id)
+        ]
     matched = bool(matched_rules)
     result = effective_policy_result(pol["mode"], pol["enforcement"], matched)
     return {
@@ -4431,6 +4550,7 @@ def format_policy_test(family: str, evaluation: dict, selectors: dict, remote_se
         ("service", "Service"),
         ("permission", "Permission"),
         ("path", "Path"),
+        ("proxy_user", "Proxy User"),
     ):
         if key in selectors and selectors[key] is not None:
             lines.append("%-12s: %s" % (label, selectors[key]))

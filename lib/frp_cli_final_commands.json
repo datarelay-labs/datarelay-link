@@ -1540,7 +1540,8 @@
     "detail": "Create or edit an Internet Access rule",
     "examples": [
       "set internet-access",
-      "set internet-access github-https mode whitelist source ubuntu-prod destination github service https enabled"
+      "set internet-access github-https mode whitelist source ubuntu-prod destination github service https enabled",
+      "set internet-access github-https proxy-users alice,bob"
     ],
     "args": [
       {
@@ -1690,6 +1691,115 @@
     "destructive": true,
     "hidden": false,
     "risk": "security_widening",
+    "confirmation": "y_n",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "show",
+      "proxy-users"
+    ],
+    "roles": "server",
+    "category": "Internet Access",
+    "summary": "List Proxy Users",
+    "detail": "List Proxy Users and the TLS proxy port",
+    "examples": [
+      "show proxy-users"
+    ],
+    "args": [],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "show",
+      "proxy-user"
+    ],
+    "roles": "server",
+    "category": "Internet Access",
+    "summary": "Show one Proxy User",
+    "detail": "Show one Proxy User and the rules that name it",
+    "examples": [
+      "show proxy-user alice"
+    ],
+    "args": [
+      {
+        "name": "USER",
+        "required": true
+      }
+    ],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "set",
+      "proxy-user"
+    ],
+    "roles": "server",
+    "category": "Internet Access",
+    "summary": "Create or change a Proxy User",
+    "detail": "Create a Proxy User, change its password, or enable, disable or revoke it. The password is asked for and never taken from the command line.",
+    "examples": [
+      "set proxy-user alice",
+      "set proxy-user alice password",
+      "set proxy-user alice disabled"
+    ],
+    "args": [
+      {
+        "name": "USER",
+        "required": true
+      }
+    ],
+    "tail": "any",
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "unset",
+      "proxy-user"
+    ],
+    "roles": "server",
+    "category": "Internet Access",
+    "summary": "Delete a Proxy User",
+    "detail": "Delete a Proxy User that no Internet Access rule names.",
+    "examples": [
+      "unset proxy-user <USER>"
+    ],
+    "args": [
+      {
+        "name": "SERVICE",
+        "required": true
+      }
+    ],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": true,
+    "hidden": false,
+    "risk": "irreversible",
     "confirmation": "y_n",
     "surface": "",
     "flags": []

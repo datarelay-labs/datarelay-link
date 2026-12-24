@@ -48,6 +48,8 @@ project usr/local/lib/drlink/drlink_v24_wizard.py 0644 lib/drlink_v24_wizard.py 
 project usr/local/lib/drlink/drlink_v24_ai_identity.py 0644 lib/drlink_v24_ai_identity.py python
 project usr/local/lib/drlink/drlink_v24.py 0644 lib/drlink_v24.py python
 project usr/local/lib/drlink/drlink_v24_runtime.py 0644 lib/drlink_v24_runtime.py python
+project usr/local/lib/drlink/drlink_proxy_users.py 0644 lib/drlink_proxy_users.py python
+project usr/local/lib/drlink/drlink_proxy_tls.py 0644 lib/drlink_proxy_tls.py python
 project usr/local/lib/drlink/drlink_v30_temporal.py 0644 lib/drlink_v30_temporal.py python
 project usr/local/lib/drlink/drlink_v30_cutoff.py 0644 lib/drlink_v30_cutoff.py python
 project usr/local/lib/drlink/drlink_v30_audit.py 0644 lib/drlink_v30_audit.py python

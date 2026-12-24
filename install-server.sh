@@ -46,6 +46,8 @@ for f in \
   "$BASE_DIR/lib/drlink_control_db.py" \
   "$BASE_DIR/lib/drlink_control_plane.py" \
   "$BASE_DIR/lib/drlink_control_cli.py" \
+  "$BASE_DIR/lib/drlink_proxy_users.py" \
+  "$BASE_DIR/lib/drlink_proxy_tls.py" \
   "$BASE_DIR/lib/drlink_v30_temporal.py" \
   "$BASE_DIR/lib/drlink_v30_cutoff.py" \
   "$BASE_DIR/lib/drlink_v30_audit.py" \
@@ -1522,6 +1524,12 @@ try:
     egress_listen_port = int(egress_listen_port_raw)
 except (TypeError, ValueError):
     egress_listen_port = 6102
+try:
+    egress_tls_listen_port = int(_preserved(
+        'egress_tls_listen_port', 'FRP_EGRESS_TLS_LISTEN_PORT', '6104'
+    ))
+except (TypeError, ValueError):
+    egress_tls_listen_port = 6104
 cfg = {
     'public_host': host,
     'public_ip': host,
@@ -1554,6 +1562,7 @@ cfg = {
         'egress_listen_addr', 'FRP_EGRESS_LISTEN_ADDR', '0.0.0.0'
     )),
     'egress_listen_port': egress_listen_port,
+    'egress_tls_listen_port': egress_tls_listen_port,
     'access_plugin_addr': '127.0.0.1:6101',
     'access_plugin_path': '/access-auth',
     'client_installer_url': sys.argv[10],
@@ -1562,6 +1571,10 @@ cfg = {
     'tls_server_cert': pki.rstrip('/') + '/server.crt',
     'tls_server_key': pki.rstrip('/') + '/server.key',
 }
+for key in ('egress_tls_cert', 'egress_tls_key'):
+    # Set only when an administrator uses their own proxy certificate.
+    if existing.get(key):
+        cfg[key] = existing[key]
 if hostname:
     cfg['public_hostname'] = hostname
 if bootstrap_hostname:
@@ -1955,6 +1968,16 @@ PY
       --pki-dir "$pki" \
       --public-host "$FRP_PUBLIC_HOST"
   fi
+}
+
+frp_ensure_egress_tls() {
+  # TLS certificate of the Proxy User port. The port itself opens only while an
+  # Internet Access rule requires a Proxy User, and stays closed (those rules
+  # deny) if this fails, so a failure does not stop the installation.
+  python3 "$BASE_DIR/lib/frp_pki.py" ensure-egress-leaf \
+    --config "$(frp_server_fs /etc/drlink/config.json)" \
+    --root "${FRP_SERVER_TEST_ROOT:-}" >/dev/null \
+    || echo "WARNING: the TLS proxy certificate was not issued; Internet Access rules that require a Proxy User will deny." >&2
 }
 
 frp_print_nat_summary() {
@@ -2897,6 +2920,7 @@ PY
   fi
 
   frp_server_ensure_sandbox_dirs
+  frp_ensure_egress_tls
   if ! frp_server_skip_systemd; then
     systemctl daemon-reload || {
       frp_server_fail_after_mutation SYSTEMD_RELOAD_FAILED "systemd daemon-reload failed"

@@ -38,7 +38,7 @@ STATE = "var/lib/drlink-console"
 MARKER = SHARE + "/build.json"
 MANIFEST = "lib/web-project-files.manifest"
 # The Core schema this package was built for. A test keeps it equal to Core's.
-CORE_SCHEMA_VERSION = 4
+CORE_SCHEMA_VERSION = 5
 # Requires-Python of the pinned Foundation wheel.
 MIN_PYTHON = (3, 10)
 DEFAULT_PYTHON = "/usr/bin/python3"

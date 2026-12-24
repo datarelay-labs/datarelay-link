@@ -671,6 +671,15 @@ The UI must not invent ordered-rule or per-rule ALLOW/DENY semantics.
 Rule forms use selectable Objects/Groups and explain invalid selector contexts before
 Apply.
 
+### 19.0 Proxy Users
+
+Admins manage Proxy Users on **Access → Proxy users**: create, change password,
+enable, disable, revoke and delete. The page shows the state of the TLS proxy
+port and the rules that name each user. The same Core functions serve the CLI
+and the Web; the Web keeps no credential store and has no way to read a password
+back. An Internet Access rule names its Proxy Users in the guided rule change,
+through the normal preview, test and apply steps.
+
 ### 19.1 Blast Radius Preview
 
 Every security-relevant Draft/Change Plan shows a human-readable impact preview from the

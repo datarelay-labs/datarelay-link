@@ -32,6 +32,11 @@ from drlink_control_db import (
     utc_now_iso,
 )
 from drlink_control_plane import ControlPlane
+from drlink_proxy_users import (
+    REASON_REQUIRED as REASON_PROXY_AUTH_REQUIRED,
+    REASON_USER_NOT_ALLOWED as REASON_PROXY_USER_NOT_ALLOWED,
+    any_enabled_proxy_auth_rule,
+)
 
 DECISION_ALLOW = "ALLOW"
 DECISION_DENY = "DENY"
@@ -379,8 +384,11 @@ def authorize_internet(
     port: int,
     protocol: str,
     candidate_ips: Optional[list[str]] = None,
+    proxy_user_id: Optional[str] = None,
 ) -> dict:
     """Authorize outbound Internet Access using canonical ordered rules.
+
+    ``proxy_user_id`` is a Proxy User the caller has already authenticated.
 
     When ``candidate_ips`` is provided (runtime path), policy is evaluated at
     candidate granularity and only authorized candidates may be connected.
@@ -419,9 +427,11 @@ def authorize_internet(
         int(port),
         protocol,
         candidate_ips=candidate_ips,
+        proxy_user_id=proxy_user_id,
     )
     action = str(evaluation.get("action") or DECISION_DENY).upper()
     base["source_ip"] = src
+    base["proxy_auth_required"] = bool(evaluation.get("proxy_auth_required"))
     base["hostname"] = evaluation.get("destination") or hostname
     base["is_ip_literal"] = bool(evaluation.get("is_ip_literal"))
     base["candidate_ips"] = list(evaluation.get("candidate_ips") or [])
@@ -443,6 +453,10 @@ def authorize_internet(
     base["decision"] = DECISION_ALLOW if action == DECISION_ALLOW else DECISION_DENY
     if action != DECISION_ALLOW and base["ambiguous_managed_source_rules"]:
         base["reason"] = evaluation.get("reason") or REASON_POLICY_DENY
+    elif base["proxy_auth_required"] and action != DECISION_ALLOW:
+        base["reason"] = (
+            REASON_PROXY_USER_NOT_ALLOWED if proxy_user_id else REASON_PROXY_AUTH_REQUIRED
+        )
     elif evaluation.get("implicit") and action != DECISION_ALLOW:
         base["reason"] = REASON_IMPLICIT_DENY
     elif action == DECISION_ALLOW:
@@ -453,6 +467,33 @@ def authorize_internet(
         base["rule_name"] = evaluation["winner"].get("name")
         base["rule_position"] = evaluation["winner"].get("display_position")
     return base
+
+
+def internet_proxy_auth_need(
+    plane: ControlPlane, *, source_ip: str, hostname: str, port: int, protocol: str
+) -> str:
+    """Decide, without DNS, whether a request must identify a Proxy User.
+
+    ``required``  a matching rule needs one, or only DNS could show that no such
+                  rule applies and nothing else allows the request.
+    ``possible``  a source-only rule already allows the hostname, but some of its
+                  addresses may fall into a rule that needs a Proxy User.
+    ``none``      identity cannot change the answer.
+    """
+    if not any_enabled_proxy_auth_rule(plane.conn):
+        return "none"
+    if not generation_status(plane, "internet")["healthy"]:
+        return "none"
+    try:
+        src = str(ipaddress.ip_address(str(source_ip).strip()))
+    except ValueError:
+        src = parse_remote_addr(source_ip)
+    evaluation = plane.evaluate_internet_access(src, hostname, int(port), protocol)
+    if evaluation.get("proxy_auth_required"):
+        return "required"
+    if evaluation.get("proxy_auth_after_dns"):
+        return "possible" if evaluation.get("matched_rules") else "required"
+    return "none"
 
 
 def list_enabled_fixed_tcp(plane: ControlPlane) -> dict[str, dict]:

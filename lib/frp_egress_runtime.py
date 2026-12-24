@@ -65,6 +65,7 @@ def _load_module(name: str, rel: str):
 
 EG = _load_module("frp_egress_control", "frp_egress_control.py")
 FP = _load_module("frp_policy_fingerprint", "frp_policy_fingerprint.py")
+PU = _load_module("drlink_proxy_users", "drlink_proxy_users.py")
 try:
     RP = _load_module("drlink_runtime_policy", "drlink_runtime_policy.py")
 except ImportError:
@@ -454,6 +455,7 @@ class PolicyCache:
         protocol: str,
         method=None,
         candidate_ips=None,
+        proxy_user_id=None,
     ) -> dict:
         """Authorize on a request-private SQLite connection. Fail closed.
 
@@ -494,6 +496,7 @@ class PolicyCache:
                 port=int(port),
                 protocol=protocol,
                 candidate_ips=candidate_ips,
+                proxy_user_id=proxy_user_id,
             )
             if decision.get("decision") == self._RP.DECISION_ALLOW:
                 decision["decision"] = EG.DECISION_ALLOW
@@ -521,6 +524,125 @@ class PolicyCache:
                 except Exception:
                     pass
 
+    def proxy_auth_in_use(self) -> Optional[bool]:
+        """Whether an enabled rule needs a Proxy User. None means "unknown"."""
+        isolated = None
+        try:
+            with self.lock:
+                self.reload(force=False)
+                if self.plane is None or self._RP is None or self._cp is None:
+                    return None
+            isolated, _error, _cfg = self._cp.open_isolated()
+            if isolated is None:
+                return None
+            return bool(self._RP.any_enabled_proxy_auth_rule(isolated.conn))
+        except Exception:
+            return None
+        finally:
+            if isolated is not None:
+                try:
+                    isolated.close()
+                except Exception:
+                    pass
+
+    def identify(
+        self,
+        *,
+        source_ip: str,
+        hostname: str,
+        port: int,
+        protocol: str,
+        authorization: Optional[str],
+        secure: bool,
+        authenticator,
+    ) -> dict:
+        """Identify the Proxy User of a request before any DNS or upstream I/O.
+
+        ``state`` is one of:
+
+        ``none``       no identity is needed (or the policy is unhealthy, which
+                       ``authorize`` denies on its own)
+        ``ok``         ``user_id`` and ``user_name`` are verified
+        ``challenge``  a credential is required and missing or wrong
+        ``insecure``   a credential is required but the hop is not TLS
+        ``throttled``  too many failures
+        ``busy``       verification capacity is exhausted
+        ``error``      identity could not be established; deny
+        """
+        blank = {"state": "none", "user_id": None, "user_name": None, "reason": None}
+        isolated = None
+        try:
+            with self.lock:
+                self.reload(force=False)
+                if self.plane is None or self._RP is None or self._cp is None or self.load_error:
+                    return blank
+            isolated, _error, _cfg = self._cp.open_isolated()
+            if isolated is None:
+                return blank
+            need = self._RP.internet_proxy_auth_need(
+                isolated,
+                source_ip=source_ip,
+                hostname=hostname,
+                port=int(port),
+                protocol=protocol,
+            )
+            if need == "none":
+                return blank
+            if not secure:
+                # Never answer 407 here: it would invite the client to send the
+                # password over a readable connection. One that was sent anyway
+                # is not checked.
+                if need == "possible":
+                    return blank
+                return dict(blank, state="insecure", reason=PU.REASON_TLS_REQUIRED)
+            if authorization is None:
+                if need == "possible":
+                    return blank
+                return dict(blank, state="challenge", reason=PU.REASON_REQUIRED)
+            credential = PU.parse_basic_authorization(authorization)
+            if credential is None:
+                return dict(blank, state="challenge", reason=PU.REASON_INVALID)
+            account = PU.load_account(isolated.conn, credential[0])
+            # Only one request-private connection may be open at a time, so it is
+            # released before the slow KDF. authorize() re-checks that the user is
+            # still active and still named by the rule.
+            isolated.close()
+            isolated = None
+            result = authenticator.verify(account, source_ip, credential[0], credential[1])
+            state = result["state"]
+            if state == "ok":
+                return dict(result, reason=None)
+            return {
+                "state": {"invalid": "challenge"}.get(state, state),
+                "user_id": None,
+                # A known account name only: an unknown one may be a mistyped
+                # password and must not reach a log.
+                "user_name": result.get("user_name"),
+                "reason": {
+                    "invalid": PU.REASON_INVALID,
+                    "throttled": PU.REASON_THROTTLED,
+                    "busy": PU.REASON_BUSY,
+                }.get(state, EG.REASON_AUTHORIZATION_ERROR),
+            }
+        except Exception as exc:
+            sys.stderr.write(
+                "[drlink-egress] proxy user check failed; fail-closed: %s\n"
+                % type(exc).__name__
+            )
+            return dict(blank, state="error", reason=EG.REASON_AUTHORIZATION_ERROR)
+        finally:
+            if isolated is not None:
+                try:
+                    isolated.close()
+                except Exception:
+                    pass
+
+
+def proxy_user_kwargs(identity: Optional[dict]) -> dict:
+    """Pass an identity on only when there is one."""
+    user_id = (identity or {}).get("proxy_user_id")
+    return {"proxy_user_id": user_id} if user_id else {}
+
 
 def session_still_authorized(
     *,
@@ -538,6 +660,7 @@ def session_still_authorized(
         protocol=session["protocol"],
         method=session.get("method"),
         candidate_ips=session.get("authorized_candidates") or session.get("candidate_ips"),
+        **proxy_user_kwargs(session)
     )
     if decision.get("decision") == EG.DECISION_ALLOW:
         # Mid-session: require the previously authorized set to remain eligible.

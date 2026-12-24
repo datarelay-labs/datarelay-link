@@ -11,6 +11,11 @@ v1 model (intentionally small/strict):
 - ECH (RFC 9849 encrypted_client_hello / 0xfe0d) → DENY (no TLS interception)
 - Policy compile snapshot + generation; Option B session revalidation
 - No TLS interception, chunked request bodies, Expect:100-continue, or SOCKS
+
+Proxy Users (3.0, optional per rule):
+- A rule can require a Proxy User. Credentials are accepted only on the TLS proxy
+  port, which exists only while an enabled rule needs one.
+- Identity is settled before DNS, connect or any other upstream I/O.
 """
 from __future__ import annotations
 
@@ -101,6 +106,8 @@ FP = _load_module("frp_policy_fingerprint", "frp_policy_fingerprint.py")
 
 RT = _load_module("frp_egress_runtime", "frp_egress_runtime.py")
 LIVE = _load_module("drlink_v30_live", "drlink_v30_live.py")
+PU = _load_module("drlink_proxy_users", "drlink_proxy_users.py")
+PTLS = _load_module("drlink_proxy_tls", "drlink_proxy_tls.py")
 
 # Re-export shared runtime primitives (tests mutate gateway module globals).
 audit_safe_hostname = RT.audit_safe_hostname
@@ -163,6 +170,7 @@ class GatewayState:
         per_source_spool_bytes: int = DEFAULT_PER_SOURCE_SPOOL_BYTES,
     ):
         self.cache = cache
+        self.authenticator = PU.ProxyAuthenticator()
         self.resolve_fn = resolve_fn
         self.connect_fn = connect_fn
         self.max_concurrent = max_concurrent
@@ -285,8 +293,12 @@ class GatewayState:
             self._publish_live_snapshot()
 
 
+PROXY_AUTH_CHALLENGE = 'Proxy-Authenticate: Basic realm="Data Relay Link", charset="UTF-8"\r\n'
 
-def _send_simple_sock(sock: socket.socket, code: int, reason: str, body: bytes = b"") -> None:
+
+def _send_simple_sock(
+    sock: socket.socket, code: int, reason: str, body: bytes = b"", extra: str = ""
+) -> None:
     try:
         header = (
             "HTTP/1.1 %d %s\r\n"
@@ -294,8 +306,9 @@ def _send_simple_sock(sock: socket.socket, code: int, reason: str, body: bytes =
             "Content-Length: %d\r\n"
             "Connection: close\r\n"
             "Proxy-Connection: close\r\n"
+            "%s"
             "\r\n"
-            % (code, reason, len(body))
+            % (code, reason, len(body), extra)
         ).encode("ascii", errors="strict")
         sock.sendall(header + body)
     except OSError:
@@ -390,7 +403,14 @@ def _parse_request(raw: bytes) -> tuple[str, str, str, dict[str, str], bytes]:
             raise EG.EgressError("unsafe header value")
         key = name.lower()
         if key in headers:
-            if key in ("host", "content-length", "transfer-encoding", "expect", "connection"):
+            if key in (
+                "host",
+                "content-length",
+                "transfer-encoding",
+                "expect",
+                "connection",
+                "proxy-authorization",
+            ):
                 raise EG.EgressError("duplicate sensitive header: %s" % key)
         headers[key] = value.lstrip(" ")
         if not _header_value_safe(headers[key]):
@@ -691,6 +711,100 @@ def _durably_audit_new_decision(decision: dict, cfg: Optional[dict]) -> dict:
         return current
 
 
+_IDENTITY_ANSWERS = {
+    "insecure": (403, "Forbidden", b"this destination needs a Proxy User on the TLS proxy port\n"),
+    "throttled": (429, "Too Many Requests", b"too many failed sign-ins\n"),
+    "busy": (503, "Service Unavailable", b"sign-in capacity exceeded\n"),
+}
+
+
+def _identify_or_answer(
+    gw: GatewayState,
+    request: socket.socket,
+    *,
+    source_ip: str,
+    hostname: str,
+    port: int,
+    method: str,
+    protocol: str,
+    connection_id: str,
+    authorization: Optional[str],
+    secure: bool,
+) -> Optional[dict]:
+    """Return the request's identity, or answer the client and return None.
+
+    Runs before DNS, connect and body handling, so a missing or wrong credential
+    causes no upstream activity.
+    """
+    if not hasattr(gw.cache, "identify"):
+        return {}
+    found = gw.cache.identify(
+        source_ip=source_ip,
+        hostname=hostname,
+        port=port,
+        protocol=protocol,
+        authorization=authorization,
+        secure=secure,
+        authenticator=gw.authenticator,
+    )
+    state = found.get("state")
+    if state == "none":
+        return {}
+    if state == "ok":
+        return {"proxy_user_id": found["user_id"], "proxy_user": found["user_name"]}
+    _plane, _error, cfg, _snap = gw.cache.snapshot()
+    decision = {
+        "timestamp": EG.utc_now_iso(),
+        "connection_id": connection_id,
+        "source_ip": source_ip,
+        "hostname": audit_safe_hostname(hostname),
+        "port": port,
+        "protocol": protocol,
+        "method": method,
+        "decision": EG.DECISION_DENY,
+        "reason": found.get("reason"),
+        "outcome": EG.AUDIT_POLICY_DENY,
+        "authorized_candidates": [],
+    }
+    if found.get("user_name"):
+        decision["proxy_user"] = found["user_name"]
+    decision = _durably_audit_new_decision(decision, cfg)
+    EG.emit_conn_log(decision, cfg=cfg)
+    if state == "challenge":
+        _send_proxy_challenge(request)
+    else:
+        code, label, body = _IDENTITY_ANSWERS.get(
+            state, (403, "Forbidden", b"authorization unavailable\n")
+        )
+        _send_simple_sock(request, code, label, body)
+    return None
+
+
+def _send_proxy_challenge(request: socket.socket) -> None:
+    _send_simple_sock(
+        request,
+        407,
+        "Proxy Authentication Required",
+        b"proxy authentication required\n",
+        extra=PROXY_AUTH_CHALLENGE,
+    )
+
+
+def _send_denial(request: socket.socket, decision: dict, *, secure: bool) -> None:
+    reason = decision.get("reason")
+    if reason == PU.REASON_REQUIRED and secure:
+        # Reached when only DNS could show that the destination needs a user.
+        _send_proxy_challenge(request)
+        return
+    if reason == EG.REASON_RESOURCE_LIMIT:
+        code, label = 503, "Service Unavailable"
+    elif reason in (EG.REASON_DNS_FAILURE, EG.REASON_CONNECT_FAILURE):
+        code, label = 502, "Bad Gateway"
+    else:
+        code, label = 403, "Forbidden"
+    _send_simple_sock(request, code, label, b"denied\n")
+
+
 def _authorize_policy_only(
     gw: GatewayState,
     *,
@@ -701,6 +815,7 @@ def _authorize_policy_only(
     protocol: str,
     connection_id: Optional[str] = None,
     candidate_ips: Optional[list[str]] = None,
+    identity: Optional[dict] = None,
 ) -> tuple[dict, Optional[dict]]:
     """Authorize against canonical Internet Access policy without DNS/connect I/O."""
     _plane, load_error, cfg, _snap = gw.cache.snapshot()
@@ -720,7 +835,10 @@ def _authorize_policy_only(
             protocol=protocol,
             method=method,
             candidate_ips=candidate_ips,
+            **RT.proxy_user_kwargs(identity)
         )
+    if identity and identity.get("proxy_user"):
+        decision["proxy_user"] = identity["proxy_user"]
     decision["method"] = method
     decision["timestamp"] = EG.utc_now_iso()
     if connection_id:
@@ -737,6 +855,7 @@ def _authorize_and_connect(
     method: str,
     protocol: str,
     connection_id: Optional[str] = None,
+    identity: Optional[dict] = None,
 ) -> tuple[Optional[socket.socket], dict]:
     """Resolve once (if needed) → policy with candidates → connect only authorized set."""
     _plane, load_error, cfg, _snap = gw.cache.snapshot()
@@ -841,6 +960,7 @@ def _authorize_and_connect(
         protocol=protocol,
         connection_id=connection_id,
         candidate_ips=validated,
+        identity=identity,
     )
     decision = _durably_audit_new_decision(decision, cfg)
     if decision.get("decision") != EG.DECISION_ALLOW:
@@ -898,8 +1018,16 @@ def _connect_after_authorize(
     hostname: str,
     port: int,
     cfg: Optional[dict] = None,
+    authorize_addresses: Optional[Callable[[list[str]], dict]] = None,
 ) -> tuple[Optional[socket.socket], dict]:
-    """Compatibility wrapper: resolve then filter by authorized candidates if present."""
+    """Resolve, then connect only to addresses the policy allows.
+
+    The first decision for a hostname is made without DNS. Rules that select by
+    IP or CIDR can only be applied once the addresses are known, so
+    ``authorize_addresses`` decides again with them. Without that second step an
+    address-based BLACKLIST or Proxy User rule would not cover HTTP requests that
+    use a hostname.
+    """
     authorized = list(decision.get("authorized_candidates") or [])
     if authorized:
         return _connect_authorized(
@@ -934,6 +1062,24 @@ def _connect_after_authorize(
         decision["timestamp"] = EG.utc_now_iso()
         EG.emit_conn_log(decision, cfg=cfg)
         return None, decision
+
+    if authorize_addresses is not None:
+        final = authorize_addresses(list(validated))
+        allowed = [
+            ip for ip in validated if ip in set(final.get("authorized_candidates") or [])
+        ]
+        if final.get("decision") != EG.DECISION_ALLOW or not allowed:
+            final = dict(final)
+            if final.get("decision") == EG.DECISION_ALLOW:
+                final["decision"] = EG.DECISION_DENY
+                final["reason"] = EG.REASON_DESTINATION_NOT_ALLOWED
+            final["authorized_candidates"] = []
+            final = _durably_audit_new_decision(final, cfg)
+            final["outcome"] = EG.AUDIT_POLICY_DENY
+            EG.emit_conn_log(final, cfg=cfg)
+            return None, final
+        decision = final
+        validated = allowed
 
     return _connect_authorized(
         gw, decision, hostname=hostname, port=port, connect_ips=validated, cfg=cfg
@@ -1136,6 +1282,7 @@ def _session_still_authorized(gw: GatewayState, session: dict) -> bool:
         protocol=session["protocol"],
         method=session.get("method") or "CONNECT",
         candidate_ips=session.get("authorized_candidates") or session.get("candidate_ips"),
+        **RT.proxy_user_kwargs(session)
     )
     if decision.get("decision") == EG.DECISION_ALLOW:
         prev = list(session.get("authorized_candidates") or [])
@@ -1314,7 +1461,9 @@ def _deny_sni(
         pass
 
 
-def handle_client(gw: GatewayState, request: socket.socket, client_address) -> None:
+def handle_client(
+    gw: GatewayState, request: socket.socket, client_address, *, secure: bool = False
+) -> None:
     # Concurrency is bounded in ThreadedTCPServer.process_request before the
     # worker thread is created. Do not re-acquire gw._sem here (deadlock).
     source_ip = str(client_address[0])
@@ -1340,7 +1489,7 @@ def handle_client(gw: GatewayState, request: socket.socket, client_address) -> N
         return
     gw.bump_active(1)
     try:
-        _handle_client_inner(gw, request, client_address)
+        _handle_client_inner(gw, request, client_address, secure=secure)
     except Exception:
         # Internal faults are fail-closed. A SQLite/runtime error is not a
         # client syntax error; swallowing it as HTTP 400 hides the cause.
@@ -1359,7 +1508,9 @@ def handle_client(gw: GatewayState, request: socket.socket, client_address) -> N
             pass
 
 
-def _handle_client_inner(gw: GatewayState, request: socket.socket, client_address) -> None:
+def _handle_client_inner(
+    gw: GatewayState, request: socket.socket, client_address, *, secure: bool = False
+) -> None:
     source_ip = str(client_address[0])
     connection_id, _ = _new_ids()
     try:
@@ -1370,6 +1521,9 @@ def _handle_client_inner(gw: GatewayState, request: socket.socket, client_addres
         return
     except OSError:
         return
+    # Take the credential out of the header map at once: nothing after this point
+    # can forward, log or audit it.
+    authorization = headers.pop("proxy-authorization", None)
 
     if method == "CONNECT":
         try:
@@ -1392,6 +1546,21 @@ def _handle_client_inner(gw: GatewayState, request: socket.socket, client_addres
             )
             _send_simple_sock(request, 400, "Bad Request", b"bad connect\n")
             return
+        identity = _identify_or_answer(
+            gw,
+            request,
+            source_ip=source_ip,
+            hostname=host,
+            port=port,
+            method="CONNECT",
+            protocol=EG.PROTOCOL_HTTPS,
+            connection_id=connection_id,
+            authorization=authorization,
+            secure=secure,
+        )
+        authorization = None
+        if identity is None:
+            return
         # HTTPS policy: CONNECT + ClientHello SNI binding on ALL https ports.
         upstream, decision = _authorize_and_connect(
             gw,
@@ -1401,19 +1570,13 @@ def _handle_client_inner(gw: GatewayState, request: socket.socket, client_addres
             method="CONNECT",
             protocol=EG.PROTOCOL_HTTPS,
             connection_id=connection_id,
+            identity=identity,
         )
         if upstream is None:
-            reason = decision.get("reason")
-            if reason == EG.REASON_RESOURCE_LIMIT:
-                code, label = 503, "Service Unavailable"
-            elif reason in (EG.REASON_DNS_FAILURE, EG.REASON_CONNECT_FAILURE):
-                code, label = 502, "Bad Gateway"
-            else:
-                code, label = 403, "Forbidden"
-            _send_simple_sock(request, code, label, b"denied\n")
+            _send_denial(request, decision, secure=secure)
             return
         try:
-            request.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            request.sendall(PTLS.CONNECT_ESTABLISHED)
         except OSError:
             upstream.close()
             return
@@ -1456,6 +1619,7 @@ def _handle_client_inner(gw: GatewayState, request: socket.socket, client_addres
             "authorized_candidates": list(decision.get("authorized_candidates") or []),
             "start_time": time.time(),
         }
+        session.update(identity)
         gw.register_session(session)
         try:
             _state, _err, cfg, _snap = gw.cache.snapshot()
@@ -1476,6 +1640,7 @@ def _handle_client_inner(gw: GatewayState, request: socket.socket, client_addres
                         "decision": EG.DECISION_ALLOW,
                         "reason": decision.get("reason"),
                         "outcome": outcome,
+                        "proxy_user": identity.get("proxy_user"),
                         "policy_generation": session.get("policy_generation"),
                         "session_duration_ms": int(
                             max(0.0, (time.time() - float(session["start_time"])) * 1000.0)
@@ -1526,6 +1691,22 @@ def _handle_client_inner(gw: GatewayState, request: socket.socket, client_addres
         _send_simple_sock(request, 400, "Bad Request", b"bad request\n")
         return
 
+    identity = _identify_or_answer(
+        gw,
+        request,
+        source_ip=source_ip,
+        hostname=host,
+        port=port,
+        method=method,
+        protocol=EG.PROTOCOL_HTTP,
+        connection_id=connection_id,
+        authorization=authorization,
+        secure=secure,
+    )
+    authorization = None
+    if identity is None:
+        return
+
     # Authorize BEFORE consuming/spooling any remaining body so unauthorized
     # clients cannot force large disk/memory spool or slow-body DoS.
     decision, cfg = _authorize_policy_only(
@@ -1536,17 +1717,13 @@ def _handle_client_inner(gw: GatewayState, request: socket.socket, client_addres
         method=method,
         protocol=EG.PROTOCOL_HTTP,
         connection_id=connection_id,
+        identity=identity,
     )
     decision = _durably_audit_new_decision(decision, cfg)
     if decision.get("decision") != EG.DECISION_ALLOW:
         decision["outcome"] = EG.AUDIT_POLICY_DENY
         EG.emit_conn_log(decision, cfg=cfg)
-        reason = decision.get("reason")
-        if reason == EG.REASON_RESOURCE_LIMIT:
-            code, label = 503, "Service Unavailable"
-        else:
-            code, label = 403, "Forbidden"
-        _send_simple_sock(request, code, label, b"denied\n")
+        _send_denial(request, decision, secure=secure)
         return
 
     # Allowed: receive the exact body BEFORE DNS/connect so incomplete bodies
@@ -1594,21 +1771,32 @@ def _handle_client_inner(gw: GatewayState, request: socket.socket, client_addres
             _send_simple_sock(request, 400, "Bad Request", b"bad request\n")
             return
 
+        def authorize_addresses(addresses: list[str]) -> dict:
+            return _authorize_policy_only(
+                gw,
+                source_ip=source_ip,
+                hostname=host,
+                port=port,
+                method=method,
+                protocol=EG.PROTOCOL_HTTP,
+                connection_id=connection_id,
+                candidate_ips=addresses,
+                identity=identity,
+            )[0]
+
         upstream, decision = _connect_after_authorize(
-            gw, decision, hostname=host, port=port, cfg=cfg
+            gw,
+            decision,
+            hostname=host,
+            port=port,
+            cfg=cfg,
+            authorize_addresses=authorize_addresses,
         )
         if upstream is None:
             if spool is not None:
                 spool.close()
                 spool = None
-            reason = decision.get("reason")
-            if reason == EG.REASON_RESOURCE_LIMIT:
-                code, label = 503, "Service Unavailable"
-            elif reason in (EG.REASON_DNS_FAILURE, EG.REASON_CONNECT_FAILURE):
-                code, label = 502, "Bad Gateway"
-            else:
-                code, label = 403, "Forbidden"
-            _send_simple_sock(request, code, label, b"denied\n")
+            _send_denial(request, decision, secure=secure)
             return
 
         hop_by_hop = _connection_hop_headers(headers)
@@ -1659,12 +1847,13 @@ class ThreadedTCPServer(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self, server_address, gw: GatewayState):
+    def __init__(self, server_address, gw: GatewayState, *, slots=None):
         self.gw = gw
         # Bound worker creation itself (not only handler-body acquire).
         self.max_concurrent = int(getattr(gw, "max_concurrent", DEFAULT_MAX_CONCURRENT) or DEFAULT_MAX_CONCURRENT)
         self.request_timeout = float(CLIENT_HEADER_TIMEOUT)
-        self._slot_sem = threading.BoundedSemaphore(self.max_concurrent)
+        # The TLS port shares the plain port's slots, so the limit covers both.
+        self._slot_sem = slots or threading.BoundedSemaphore(self.max_concurrent)
         super().__init__(server_address, None)
 
     def process_request(self, request, client_address):
@@ -1742,7 +1931,108 @@ class ThreadedTCPServer(socketserver.ThreadingTCPServer):
         super().server_bind()
 
 
-def _write_effective_config(host: str, port: int, gw: GatewayState) -> None:
+class TlsProxyServer(ThreadedTCPServer):
+    """The same proxy behind TLS on the client -> proxy hop."""
+
+    def __init__(self, server_address, gw: GatewayState, context, *, slots=None):
+        self.context = context
+        super().__init__(server_address, gw, slots=slots)
+
+    def finish_request(self, request, client_address):
+        source_ip = str(client_address[0])
+        # An unfinished handshake counts against its source like a request does.
+        # There is no TLS yet, so a refusal here can only close the connection.
+        if not self.gw.try_acquire_source(source_ip):
+            return
+        try:
+            tls = PTLS.accept_tls(self.context, request)
+        except PTLS.ProxyTlsError:
+            return
+        finally:
+            self.gw.release_source(source_ip)
+        PTLS.serve_tls_client(
+            tls,
+            lambda stream: handle_client(self.gw, stream, client_address, secure=True),
+            stream_timeout=self.request_timeout,
+        )
+
+
+class TlsProxyPort:
+    """Open the TLS port while an enabled rule needs a Proxy User, close it after."""
+
+    def __init__(self, gw: GatewayState, host: str, slots):
+        self.gw = gw
+        self.host = host
+        self.slots = slots
+        self.server: Optional[TlsProxyServer] = None
+        self.stamp = None
+        self.settings: dict = {}
+        self.error: Optional[str] = None
+
+    def status(self) -> dict:
+        doc = {
+            "state": "listening" if self.server is not None else ("error" if self.error else "off"),
+            "listen_addr": self.host,
+            "listen_port": self.settings.get("port"),
+        }
+        if self.error:
+            doc["error"] = self.error
+        return doc
+
+    def stop(self) -> None:
+        server, self.server = self.server, None
+        self.stamp = None
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+
+    def sync(self) -> None:
+        needed = self.gw.cache.proxy_auth_in_use()
+        if needed is None:
+            return  # Policy is unreadable; requests are denied either way.
+        if not needed:
+            self.error = None
+            self.stop()
+            return
+        try:
+            settings = PTLS.tls_settings(self.gw.cache.cfg)
+            stamp = PTLS.certificate_stamp(settings["cert"], settings["key"])
+            if self.server is not None and settings == self.settings and stamp == self.stamp:
+                return
+            context = PTLS.server_context(settings["cert"], settings["key"])
+            if self.server is not None and settings["port"] == self.settings.get("port"):
+                self.server.context = context
+            else:
+                self.stop()
+                server = TlsProxyServer(
+                    (self.host, settings["port"]), self.gw, context, slots=self.slots
+                )
+                threading.Thread(
+                    target=server.serve_forever,
+                    kwargs={"poll_interval": 0.5},
+                    name="egress-tls-proxy",
+                    daemon=True,
+                ).start()
+                self.server = server
+                sys.stderr.write(
+                    "[drlink-egress] TLS proxy port listening on %s:%d\n"
+                    % (self.host, settings["port"])
+                )
+            self.settings = settings
+            self.stamp = stamp
+            self.error = None
+        except (OSError, PTLS.ProxyTlsError) as exc:
+            # A certificate that stops loading does not close a working port; a
+            # port that never opened leaves its rules denying everyone.
+            message = str(exc)
+            if message != self.error:
+                sys.stderr.write("[drlink-egress] TLS proxy port: %s\n" % message)
+            self.error = message
+
+
+def _write_effective_config(
+    host: str, port: int, gw: GatewayState, tls_port: Optional[TlsProxyPort] = None
+) -> None:
     """Least-privilege runtime snapshot — no CA/token/secrets."""
     try:
         # Isolated RuntimeDirectory=drlink/egress (not shared /run/drlink).
@@ -1761,6 +2051,7 @@ def _write_effective_config(host: str, port: int, gw: GatewayState) -> None:
             "egress_control_file": str(gw.cache.path or ""),
             "policy_generation": gw.cache.engine.generation,
             "policy_healthy": bool(snap and snap.healthy),
+            "proxy_tls": tls_port.status() if tls_port is not None else {"state": "off"},
             "written_at": EG.utc_now_iso(),
         }
         path.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -1804,12 +2095,15 @@ def serve(
         per_source_limit=per_source_limit,
     )
     server = ThreadedTCPServer((host, port), gw)
-    _write_effective_config(host, port, gw)
+    tls_port = TlsProxyPort(gw, host, server._slot_sem)
+    tls_port.sync()
+    _write_effective_config(host, port, gw, tls_port)
 
     def health_thread():
         while not gw.shutting_down:
             cache.reload(force=False)
-            _write_effective_config(host, port, gw)
+            tls_port.sync()
+            _write_effective_config(host, port, gw, tls_port)
             time.sleep(2)
 
     threading.Thread(target=health_thread, name="egress-policy-reload", daemon=True).start()
@@ -1823,6 +2117,7 @@ def serve(
         pass
     finally:
         gw.shutting_down = True
+        tls_port.stop()
         server.shutdown()
         server.server_close()
 

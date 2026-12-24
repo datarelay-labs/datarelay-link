@@ -18,6 +18,7 @@ import os
 import re
 import sqlite3
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Iterable, Optional
 
 from drlink_control_db import ControlPlaneError, utc_now_iso
@@ -27,6 +28,12 @@ from drlink_control_plane import (
     ControlPlane,
 )
 from drlink_configuration_bundle import BundleError
+from drlink_proxy_users import (
+    parse_rule_users,
+    resolve_rule_users,
+    rule_proxy_user_names,
+    rule_requires_proxy_user,
+)
 import drlink_v24 as v24
 
 
@@ -61,9 +68,31 @@ PERMISSION_OBJECT_KEYS = frozenset({"name", "permissions", "state"})
 PERMISSION_GROUP_KEYS = frozenset({"name", "members", "state"})
 REMOTE_SERVICE_KEYS = frozenset({"name", "destination", "service", "enabled", "state"})
 ACCESS_SECTION_KEYS = frozenset({"mode", "enforcement", "rules", "state"})
-ACCESS_RULE_KEYS = frozenset({"name", "source", "destination", "service", "enabled", "state", "mode"})
+ACCESS_RULE_KEYS = frozenset(
+    {
+        "name",
+        "source",
+        "destination",
+        "service",
+        "enabled",
+        "state",
+        "mode",
+        "expiresAt",
+        "proxyUsers",
+    }
+)
 AI_RULE_KEYS = frozenset(
-    {"name", "source", "destination", "permission", "paths", "enabled", "state", "mode"}
+    {
+        "name",
+        "source",
+        "destination",
+        "permission",
+        "paths",
+        "enabled",
+        "state",
+        "mode",
+        "expiresAt",
+    }
 )
 
 
@@ -257,6 +286,26 @@ def _validate_remote_service_item(item: dict) -> dict:
     return out
 
 
+def _parse_rule_expiry(value: Any, name: str) -> str:
+    """Return a canonical expiry, or "" for an explicit "no expiry" (null)."""
+    if value is None or value == "":
+        return ""
+    if isinstance(value, datetime):
+        # YAML reads an unquoted timestamp as a datetime (UTC when it has no zone).
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        value = value.isoformat()
+    if not isinstance(value, str):
+        _bundle_error("Rule '%s' expiresAt must be an ISO-8601 timestamp or null." % name)
+    from drlink_v30_temporal import canonical_expiry
+
+    try:
+        return canonical_expiry(value)
+    except ValueError as exc:
+        _bundle_error("Rule '%s' expiresAt is invalid: %s" % (name, exc))
+    return ""
+
+
 def _validate_access_rule(item: dict, *, family: str) -> dict:
     keys = AI_RULE_KEYS if family == "ai" else ACCESS_RULE_KEYS
     item = _require_mapping(item, "%s rule" % family)
@@ -281,6 +330,18 @@ def _validate_access_rule(item: dict, *, family: str) -> dict:
         out["enabled"] = _parse_bool_field(item.get("enabled"))
     if item.get("mode") is not None:
         out["mode"] = _parse_mode(item.get("mode"))
+    if "expiresAt" in item:
+        out["expiresAt"] = _parse_rule_expiry(item.get("expiresAt"), name)
+    if "proxyUsers" in item:
+        if family != "internet":
+            _bundle_error(
+                "Rule '%s': proxyUsers applies to Internet Access rules only." % name
+            )
+        if item.get("proxyUsers") is None:
+            _bundle_error(
+                "Rule '%s' proxyUsers must list Proxy Users, or be the word none." % name
+            )
+        out["proxyUsers"] = parse_rule_users(item.get("proxyUsers"))
     if family == "ai":
         perm = item.get("permission")
         if not isinstance(perm, str) or not perm.strip():
@@ -438,6 +499,18 @@ def _ai_rule_view(plane: ControlPlane, row) -> dict:
 
 
 def _rule_matches_desired(plane: ControlPlane, family: str, existing, desired: dict) -> bool:
+    if "expiresAt" in desired and str(existing["expires_at"] or "") != desired["expiresAt"]:
+        return False
+    if "proxyUsers" in desired:
+        current = (
+            rule_proxy_user_names(plane.conn, existing["id"])
+            if rule_requires_proxy_user(existing)
+            else []
+        )
+        if bool(desired["proxyUsers"]) != rule_requires_proxy_user(existing):
+            return False
+        if not _group_members_equal(current, desired["proxyUsers"]):
+            return False
     if family == "ai":
         view = _ai_rule_view(plane, existing)
         if "enabled" in desired and bool(view["enabled"]) != bool(desired["enabled"]):
@@ -594,6 +667,7 @@ def _security_impact_for_plan(plane: ControlPlane, context: str, body: dict, cha
                     permission=item.get("permission"),
                     paths=item.get("paths") if "paths" in item else None,
                     enabled=item.get("enabled"),
+                    expires_at=item.get("expiresAt"),
                 )
             else:
                 hit = v24.access_rule_update_security_impact(
@@ -604,6 +678,8 @@ def _security_impact_for_plan(plane: ControlPlane, context: str, body: dict, cha
                     destination=item.get("destination"),
                     service=item.get("service"),
                     enabled=item.get("enabled"),
+                    expires_at=item.get("expiresAt"),
+                    proxy_users=item.get("proxyUsers"),
                 )
             if hit and hit.get("warning"):
                 text = "WARNING: %s" % hit["warning"]
@@ -1316,6 +1392,27 @@ def prepare_v24_plan(plane: ControlPlane, raw_text: str, *, role: Optional[str] 
                                     "Create it in the same ConfigurationBundle\n"
                                     "or create it before applying the Rule." % svc
                                 )
+                            if rule.get("proxyUsers"):
+                                # Accounts and passwords are never in a bundle.
+                                bound = plane._get_rule(family, rule["name"])
+                                known = (
+                                    {
+                                        item.lower()
+                                        for item in rule_proxy_user_names(
+                                            plane.conn, bound["id"]
+                                        )
+                                    }
+                                    if bound is not None
+                                    else set()
+                                )
+                                resolve_rule_users(
+                                    plane.conn,
+                                    [
+                                        item
+                                        for item in rule["proxyUsers"]
+                                        if item.lower() not in known
+                                    ],
+                                )
                     if rule.get("state") == "absent":
                         changes.append(
                             {"op": "DELETE", "kind": "%s-access-rule" % family, "name": rule.get("name"), "item": rule}
@@ -1760,6 +1857,7 @@ def _apply_one(plane: ControlPlane, change: dict) -> None:
                     destination=item.get("destination"),
                     permission=item.get("permission"),
                     paths=item.get("paths") if "paths" in item else None,
+                    expires_at=item.get("expiresAt"),
                     enabled=bool(enabled),
                     oneshot=True,
                     confirm=True,
@@ -1773,6 +1871,12 @@ def _apply_one(plane: ControlPlane, change: dict) -> None:
                     source=item.get("source"),
                     destination=item.get("destination"),
                     service=item.get("service"),
+                    expires_at=item.get("expiresAt"),
+                    proxy_users=(
+                        None
+                        if "proxyUsers" not in item
+                        else (item["proxyUsers"] or "none")
+                    ),
                     enabled=bool(enabled),
                     oneshot=True,
                     confirm=True,
@@ -1886,12 +1990,25 @@ def build_v24_rollback_bundle(plane: ControlPlane, target_text: str) -> str:
                 and str(item.get("state") or "").strip().lower() != "absent"
             }
             extras = []
+            current_by_name = {}
             for item in current_rules:
                 if not isinstance(item, dict):
                     continue
                 name = str(item.get("name") or "").strip()
+                if name:
+                    current_by_name[name.lower()] = item
                 if name and name.lower() not in target_names:
                     extras.append({"name": name, "state": "absent"})
+            for item in target_rules:
+                # An omitted field means "keep" in a bundle, so a rollback has to
+                # say explicitly that the target rule had no such limit.
+                now = current_by_name.get(str(item.get("name") or "").strip().lower())
+                if not now or str(item.get("state") or "").strip().lower() == "absent":
+                    continue
+                if now.get("expiresAt") and "expiresAt" not in item:
+                    item["expiresAt"] = None
+                if now.get("proxyUsers") and "proxyUsers" not in item:
+                    item["proxyUsers"] = "none"
             if target_rules or extras or "rules" in target_section:
                 target_section["rules"] = target_rules + extras
 
@@ -2014,15 +2131,25 @@ def export_configuration_v24(plane: ControlPlane) -> str:
                         "SELECT name FROM service_groups WHERE id = ?", (ref["ref_id"],)
                     ).fetchone()
                     svc = sgrp["name"] if sgrp else svc
-                rules.append(
-                    {
-                        "name": view["name"],
-                        "source": (view.get("sources") or ["-"])[0],
-                        "destination": (view.get("destinations") or ["-"])[0],
-                        "service": svc,
-                        "enabled": bool(view["enabled"]),
-                    }
-                )
+                rule_doc = {
+                    "name": view["name"],
+                    "source": (view.get("sources") or ["-"])[0],
+                    "destination": (view.get("destinations") or ["-"])[0],
+                    "service": svc,
+                    "enabled": bool(view["enabled"]),
+                }
+                if view.get("expires_at"):
+                    rule_doc["expiresAt"] = str(view["expires_at"])
+                if view.get("proxy_auth_required"):
+                    if not view["proxy_users"]:
+                        raise ControlPlaneError(
+                            "ERROR:\nInternet Access Rule '%s' requires a Proxy User but "
+                            "names none, so it cannot be exported.\n\nSet its Proxy Users "
+                            "first: set internet-access %s proxy-users <USER[,USER]>"
+                            % (view["name"], view["name"])
+                        )
+                    rule_doc["proxyUsers"] = list(view["proxy_users"])
+                rules.append(rule_doc)
             body[key] = {
                 "mode": pol["mode"],
                 "enforcement": pol["enforcement"],
@@ -2042,6 +2169,8 @@ def export_configuration_v24(plane: ControlPlane) -> str:
                 }
                 # Always export path scopes so same-state reapply is NO CHANGE.
                 rule_doc["paths"] = list(view.get("paths") or [])
+                if row["expires_at"]:
+                    rule_doc["expiresAt"] = str(row["expires_at"])
                 rules.append(rule_doc)
             body["aiAccess"] = {
                 "mode": pol["mode"],

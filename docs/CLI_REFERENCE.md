@@ -230,6 +230,31 @@ set ai-access disabled
 
 Rule disable excludes only that Rule from evaluation.
 
+### DRLink 3.0 development — Proxy Users
+
+```text
+show proxy-users
+show proxy-user <USER>
+set proxy-user <USER>                    create; asks for the password twice
+set proxy-user <USER> password           change the password; asks for it twice
+set proxy-user <USER> password-stdin     create or change, reading one line of stdin
+set proxy-user <USER> description <TEXT>
+set proxy-user <USER> enabled|disabled|revoked
+unset proxy-user <USER>
+
+set internet-access <RULE> proxy-users <USER[,USER]>|none
+test internet-access source <SOURCE> destination <DESTINATION> service <SERVICE> [proxy-user <USER>]
+```
+
+- A password is never accepted as a command argument.
+- `proxy-users none` makes the rule source-only. Leaving the field out keeps the
+  current requirement.
+- Removing the requirement, adding a user to a rule, enabling a user that an
+  enabled rule names, and revoking a user need confirmation.
+- `revoked` is final. `unset` is refused while a rule names the user.
+
+Behavior, ports and client setup: `docs/CONTROLLED_EGRESS.md`, section 27A.
+
 ## 5. Policy semantics
 
 Initial state:
