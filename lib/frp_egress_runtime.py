@@ -55,6 +55,9 @@ def _load_module(name: str, rel: str):
         candidates.insert(1, Path(ROOT) / "usr/local/lib/drlink" / rel)
     for path in candidates:
         if path.is_file():
+            # A module may import another one of the same directory by name.
+            if str(path.parent) not in sys.path:
+                sys.path.append(str(path.parent))
             spec = importlib.util.spec_from_file_location(name, str(path))
             mod = importlib.util.module_from_spec(spec)
             sys.modules[name] = mod
