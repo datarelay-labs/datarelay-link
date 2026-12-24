@@ -291,6 +291,14 @@ class Status(Base):
             states = publication.status(self.plane)
         self.assertEqual(states["s1"][0], "INGRESS_READY")
         self.assertEqual(states["s2"], ("PENDING_INGRESS", "the Agent is not connected for web services"))
+        # Another program answers on port 80: a plain http name leads there, an https name does not need it.
+        (self.base / "problems.json").write_text(json.dumps({"http": "another program uses TCP port 80"}))
+        entries = [e for e in publication.publications(self.plane) if e["id"] == "s1"]
+        for scheme, state in (("https", "INGRESS_READY"), ("http", "PENDING_INGRESS")):
+            with mock.patch.object(authority, "request", return_value=live), \
+                    mock.patch.object(publication, "publications", return_value=[{**entries[0], "scheme": scheme}]):
+                self.assertEqual(publication.status(self.plane)["s1"][0], state)
+        (self.base / "problems.json").write_text("{}")
         with mock.patch.object(authority, "request", return_value={**live, "serving": False, "error": "disk"}):
             self.assertIn("new connections are refused", publication.status(self.plane)["s1"][1])
         with mock.patch.object(authority, "request", side_effect=OSError("gone")):

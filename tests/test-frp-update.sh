@@ -966,7 +966,7 @@ SERVER_LOCK_READY="$WORKDIR/case-l-server-lock.ready"
   }
   frp_acquire_server_lock || exit 1
   : >"$SERVER_LOCK_READY"
-  sleep 2
+  while [[ -f "$SERVER_LOCK_READY" ]]; do sleep 0.05; done  # held until the check is over
   frp_release_server_lock
 ) &
 SERVER_LOCK_HOLDER=$!
@@ -999,6 +999,7 @@ grep -qF 'shared host-role directory lock exists' "$WORKDIR/case-l-server-lock.o
   wait "$SERVER_LOCK_HOLDER" 2>/dev/null || true
   fail "FRP updater did not report Server portable lock contention"
 }
+rm -f "$SERVER_LOCK_READY"
 wait "$SERVER_LOCK_HOLDER"
 pass "CASE L FRP update joins shared host-role lock"
 
@@ -1017,7 +1018,7 @@ CLIENT_LOCK_READY="$WORKDIR/case-m-agent-lock.ready"
   exec 9>>"$CLIENT_LOCK"
   flock -n 9
   : >"$CLIENT_LOCK_READY"
-  sleep 2
+  while [[ -f "$CLIENT_LOCK_READY" ]]; do sleep 0.05; done  # held until the check is over
 ) &
 client_lock_holder=$!
 for attempt in $(seq 1 100); do
@@ -1026,15 +1027,18 @@ for attempt in $(seq 1 100); do
 done
 [[ -f "$CLIENT_LOCK_READY" ]] || fail "Agent lifecycle lock holder did not start"
 if run_update "$M" --check >"$WORKDIR/case-m.out" 2>&1; then
+  rm -f "$CLIENT_LOCK_READY"
   wait "$client_lock_holder"
   fail "CASE M Agent updater bypassed the Agent lock due to stale Server artifacts"
 fi
 grep -q 'another Data Relay Link Agent management operation is already running' \
   "$WORKDIR/case-m.out" || {
   cat "$WORKDIR/case-m.out" >&2
+  rm -f "$CLIENT_LOCK_READY"
   wait "$client_lock_holder"
   fail "CASE M Agent updater did not use its role-specific lifecycle lock"
 }
+rm -f "$CLIENT_LOCK_READY"
 wait "$client_lock_holder"
 pass "CASE M Agent update stays on Agent lifecycle lock"
 

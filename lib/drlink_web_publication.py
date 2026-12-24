@@ -267,6 +267,8 @@ def status(plane) -> dict:
             state = "PENDING_INGRESS", failure
         elif entry["key"] in problems:
             state = "PENDING_INGRESS", problems[entry["key"]]
+        elif entry.get("scheme") == "http" and "http" in problems:
+            state = "PENDING_INGRESS", problems["http"] + "; free the port or publish it with: public-scheme https"
         elif not lane.get("tunnels"):
             state = "PENDING_INGRESS", "the Agent is not connected for web services"
         else:
