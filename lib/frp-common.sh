@@ -374,6 +374,30 @@ frp_default_release_sha256sums_url() {
   frp_github_raw_url SHA256SUMS
 }
 
+frp_verify_release_signature() {
+  # SHA256SUMS SIGNATURE_URL WORKDIR: signed by one of the release keys this version carries.
+  local sums="$1" url="$2" work="$3" keys key
+  keys="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/release-keys.pem"
+  if ! grep -qs -- '-----BEGIN PUBLIC KEY-----' "$keys"; then
+    echo "Release signature        : not checked (this version carries no release key)"
+    return 0
+  fi
+  curl -fL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 10 --max-time 120 \
+    --max-filesize 1024 -o "$work/SHA256SUMS.sig" "$url" || {
+    echo "ERROR: the signature of this release is unavailable; nothing was changed." >&2
+    return 1
+  }
+  awk -v dir="$work" '/^-----BEGIN PUBLIC KEY-----/{n++; on=1} on{print > (dir "/release-key-" n ".pem")} /^-----END/{on=0}' "$keys"
+  for key in "$work"/release-key-*.pem; do
+    if openssl dgst -sha256 -verify "$key" -signature "$work/SHA256SUMS.sig" "$sums" >/dev/null 2>&1; then
+      echo "Release signature        : verified"
+      return 0
+    fi
+  done
+  echo "ERROR: no release key of this version signed this release; nothing was changed." >&2
+  return 1
+}
+
 frp_sha256sum_entry() {
   local sums_file="$1" artifact="$2"
   [[ -f "$sums_file" ]] || return 1

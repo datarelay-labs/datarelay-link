@@ -331,7 +331,7 @@ class PublicCommandInventory(unittest.TestCase):
                     else:
                         value = "fresh-selector"
                     tokens.append(value)
-        self.assertEqual(checked, 97)
+        self.assertEqual(checked, 99)
 
     def test_public_positional_selector_candidates_match_role_and_acceptance(self):
         sample = {

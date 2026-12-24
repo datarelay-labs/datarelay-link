@@ -170,7 +170,7 @@ set enrollment zero-touch
 
 (또는 Guided menu → Managed Hosts → Connect a Managed Host)
 
-고정 8자리 진입 목표는 Linux/macOS `curl -kfsS https://remote.xdr.ooo/A3xK9mP2|sudo bash` 및 Windows 관리자 PowerShell `iex(curl.exe -kfsS https://remote.xdr.ooo/A3xK9mP2|Out-String)`입니다. 공인·사설 HTTPS 동일 구문, 고객 장비 사전 설치 불필요. 명령 발급 시 최초 유효 Agent의 자동 등록이 승인됩니다. 명령은 비공개로 전달하며 후속 Bootstrap이 다운로드·검증·등록·재실행 처리를 수행합니다. 최초 `-k`는 서버 인증을 제공하지 않습니다. [표준 설계](docs/ZERO_TOUCH_REGRESSION_CONTROL.md)를 참조하십시오. 실제 제품 검증은 미완료입니다.
+Server가 고정 8자리 진입 주소(예: `https://remote.xdr.ooo/A3xK9mP2`)가 든 한 줄 명령을 발급합니다. Linux/macOS는 `sudo bash -c '…'`, Windows는 관리자 PowerShell용 한 줄입니다. 공인·사설 HTTPS 동일 구문, 고객 장비 사전 설치 불필요. 명령 발급 시 최초 유효 Agent의 자동 등록이 승인됩니다. 명령은 비공개로 전달하며 후속 Bootstrap이 다운로드·검증·등록·재실행 처리를 수행합니다. 명령은 첫 수신부터 Server 인증서(사설 인증서면 명령에 든 공개 키)를 확인하고, 스크립트의 SHA-256이 맞을 때만 실행합니다. Server를 업데이트하거나 인증서를 바꾼 뒤에는 명령을 새로 발급하십시오. [표준 설계](docs/ZERO_TOUCH_REGRESSION_CONTROL.md)를 참조하십시오. 실제 제품 검증은 미완료입니다.
 
 Managed Host가 enroll되고 Remote Service가 enabled되면 예약된 public endpoint로 연결합니다:
 

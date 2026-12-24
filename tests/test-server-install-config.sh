@@ -527,13 +527,13 @@ from urllib.parse import urlparse
 for cfg in (domain_cfg, ip_cfg):
     expected = S.bootstrap_authority(cfg)
     assert mod.entry_authority_for_cfg(cfg) == expected
-    assert zt.render_entry_command(expected, locator, 'linux') == (
-        'curl -kfsS https://' + expected + '/' + locator + '|sudo bash')
+    assert '-fsS https://' + expected + '/' + locator + ')' in zt.render_entry_command(
+        expected, locator, 'linux', digest='0' * 64)
 assert ip_cfg.get('public_hostname') == 'remote.xdr.ooo'
 override = dict(ip_cfg, bootstrap_hostname='bootstrap.example.com')
 assert mod.entry_authority_for_cfg(override) == 'bootstrap.example.com'
-assert zt.render_entry_command('bootstrap.example.com', locator, 'windows') == (
-    'iex(curl.exe -kfsS https://bootstrap.example.com/A3xK9mP2|Out-String)')
+assert '-fsS https://bootstrap.example.com/A3xK9mP2)' in zt.render_entry_command(
+    'bootstrap.example.com', locator, 'windows', digest='0' * 64)
 print('ok')
 PY
 pass "ZT_ENTRY_AUTHORITY_PARITY"

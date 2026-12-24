@@ -7,7 +7,7 @@ pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1" >&2; exit 1; }
 
 entry_locator() {
-  sed -nE 's~^curl -kfsS https://[^/]+/([A-Za-z0-9_-]{8})\|sudo bash$~\1~p' "$1"
+  python3 "$ROOT/tests/lib/entry_command.py" "$1"
 }
 entry_id() {
   awk '/^Enrollment ID:/{print $3;exit}' "$1"
@@ -126,7 +126,7 @@ pass "BOOTSTRAP_HOSTNAME_SET"
 
 python3 "$ROOT/tools/frp-server-set" bootstrap-hostname --unset >/dev/null
 python3 "$ROOT/tools/frp-create-client" --one-line --client-name no-override >"$WORKDIR/ip.out"
-grep -Eq '^curl -kfsS https://203\.0\.113\.10:[0-9]+/[A-Za-z0-9_-]{8}\|sudo bash$' "$WORKDIR/ip.out" || fail "numeric IP command"
+python3 "$ROOT/tests/lib/entry_command.py" "$WORKDIR/ip.out" --command | grep -q 'https://203\.0\.113\.10:[0-9]*/' || fail "numeric IP command"
 pass "DEFAULT_NO_SILENT_LONG_COMMAND"
 if python3 "$ROOT/tools/frp-create-client" --one-line --long-bootstrap --client-name rejected-old-mode >"$WORKDIR/legacy.out" 2>"$WORKDIR/legacy.err"; then
   fail "removed long-form issuance option was accepted"
@@ -148,7 +148,7 @@ JSON
 OUT_MULTI="$WORKDIR/multi.out"
 issue --services-file "$SERVICES" --client-name short-multi >"$OUT_MULTI"
 for f in "$OUT_MGMT" "$OUT_SSH" "$OUT_MULTI"; do
-  grep -Eq '^curl -kfsS https://bootstrap\.example\.com/[A-Za-z0-9_-]{8}\|sudo bash$' "$f"
+  python3 "$ROOT/tests/lib/entry_command.py" "$f" --authority bootstrap.example.com --platform linux >/dev/null
   ! grep -Eq 'bt1\.|zt1\.|/i/' "$f"
 done
 pass "MANAGEMENT_ONLY_SHORT_URL"
@@ -156,9 +156,9 @@ pass "SSH_ONLY_SHORT_URL"
 pass "MULTI_SERVICE_SHORT_URL"
 OUT_WINDOWS="$WORKDIR/windows.out"
 issue --platform windows --rdp --client-name short-rdp >"$OUT_WINDOWS"
-grep -Eq '^iex\(curl\.exe -kfsS https://bootstrap\.example\.com/[A-Za-z0-9_-]{8}\|Out-String\)$' "$OUT_WINDOWS"
+python3 "$ROOT/tests/lib/entry_command.py" "$OUT_WINDOWS" --authority bootstrap.example.com --platform windows >/dev/null
 ! grep -Eq 'bt1\.|zt1\.|/i/' "$OUT_WINDOWS"
-WIN_LOCATOR="$(sed -nE 's~^iex\(curl\.exe -kfsS https://[^/]+/([A-Za-z0-9_-]{8})\|Out-String\)$~\1~p' "$OUT_WINDOWS")"
+WIN_LOCATOR="$(entry_locator "$OUT_WINDOWS")"
 pass "WINDOWS_ONE_LINE"
 TICKET="$(entry_locator "$OUT_SSH")"
 TICKET_ID="$(entry_id "$OUT_SSH")"

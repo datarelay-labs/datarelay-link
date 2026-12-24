@@ -611,9 +611,9 @@ the downloader's own proxy option, and never holds a login.
 
 When the proxy asks for a user name and password (error 407), the person at the Agent Host:
 
-1. runs `sudo -v` first (Linux and macOS), so that only one password is asked for at a time;
-2. adds `-U <user name>` after the proxy address in the command; curl asks for the password;
-3. types the user name and password once more when the installation asks.
+1. adds `-U <user name>` after the proxy address in the command; curl asks for the password, on Linux and
+   macOS after `sudo` has asked for its own;
+2. types the user name and password once more when the installation asks.
 
 The login is stored on that host only. After installation, on Linux, macOS and Windows alike:
 

@@ -9,9 +9,9 @@
 
 > **Native Runtime scope update (2026-12-14):** The [expanded NRA roadmap](DATA_RELAY_ROADMAP.md) does not modify the compact Zero-Touch command or enrollment/installation grant trust contract. Native Management/Agent transport must preserve the current Server-mediated download, Direct/single-443 and proxy paths. Conditional Grant Relay NRA-5A cannot change TLS, grant authority, endpoint or fallback behavior. Existing acceptance remains mandatory.
 
-## Fixed customer entry design (2026-11-24)
+## Fixed customer entry design (2026-11-24, verified first download 2026-12-24)
 
-**ZT-P0-CONTRACT-20261026 — fixed eight-character entry target (owner revision 2026-11-25).** The customer starts with one OS-native command, one HTTPS authority (FQDN or IP), and one eight-character root-path file locator. Public and private HTTPS use the same target form. No preinstalled DataRelay software, inline configuration, separate enrollment ID, fingerprint, artifact hash, or installer body in the customer command. All subsequent configuration, downloads, verification, installation, recovery and enrollment belong to the multi-stage Bootstrap; their size and count are unrestricted. Issuing the command authorizes one automatic registration by the first valid signed Agent claim. Treat the short locator as a sensitive, expiring bearer capability; it is not the downstream enrollment code. The exact templates, first-claim policy, initial-transport risk and acceptance status follow below. This is a design target, not installed-product qualification.
+**ZT-P0-CONTRACT-20261026 — fixed eight-character entry target (owner revision 2026-12-24).** The customer starts with one OS-native command, one HTTPS authority (FQDN or IP), and one eight-character root-path file locator. Public and private HTTPS use the same target form. By owner decision of 2026-12-24 a script received without verifying the Server is never executed as root; the earlier `curl -k` template is retired. The command therefore also carries the SHA-256 of the entry script and, for a certificate the new host cannot verify by itself, the public key of the Server certificate. The Server writes both; the customer adds nothing. No preinstalled DataRelay software, inline configuration, separate enrollment ID or installer body in the customer command. All subsequent configuration, downloads, verification, installation, recovery and enrollment belong to the multi-stage Bootstrap; their size and count are unrestricted. Issuing the command authorizes one automatic registration by the first valid signed Agent claim. Treat the short locator as a sensitive, expiring bearer capability; it is not the downstream enrollment code.
 
 ### Owner-approved optional customer proxy exception (2026-12-11)
 
@@ -24,33 +24,41 @@ Before dependency installation, obtain a time-limited installation grant using e
 | Item | Linux/macOS | Windows (administrator PowerShell) |
 |---|---|---|
 | Downloader | `curl` | `curl.exe` |
-| Download options | `-kfsS` | `-kfsS` |
+| Download options | `-fsS` | `--ssl-no-revoke -fsS` |
+| Server identity, publicly trusted certificate | verified by curl | Same |
+| Server identity, any other certificate | `-k --pinnedpubkey sha256//<KEY>` before `-fsS`: only the CA check is off, and only this key is accepted | Same, without `--ssl-no-revoke` |
 | Protocol | `https://` | `https://` |
 | Server authority | FQDN or IP, with configured port if required | Same |
 | Bootstrap filename | `/` followed by one eight-character locator | Same |
-| Execute downloaded Bootstrap | `\|sudo bash` | `iex(...\|Out-String)` |
+| Execute downloaded Bootstrap | only when `sha256sum` (macOS: `shasum -a 256`) gives the digest in the command; `sudo bash` | only when SHA-256 gives the digest in the command; `iex` |
 
-The only variable fields are Server authority and Bootstrap filename. Select the OS at Server issuance; all other syntax is fixed by the platform template. Public and private HTTPS use identical fields. No enrollment credential, hash, certificate, installer URL, configuration or other argument in the entry command. Acceptance compares these fields and exact template.
+The variable fields are Server authority, Bootstrap filename, script digest and, where needed, the key; the Server fills in all of them. Select the OS at Server issuance; all other syntax is fixed by the platform template (`render_entry_command`, written down a second time in `tests/lib/entry_command.py`). No enrollment credential, installer URL, configuration or other argument in the entry command. The Server issues no command when its entry address answers with a certificate that is neither publicly trusted for the name nor its own.
 
 Linux/macOS:
 
 ```bash
-curl -kfsS https://remote.xdr.ooo/A3xK9mP2|sudo bash
+sudo bash -c 's=$(curl -fsS https://remote.xdr.ooo/A3xK9mP2);if [[ $(sha256sum <<<"$s") == 9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c* ]];then bash<<<"$s";else echo "ERROR: this is not the installation script the Server issued. Nothing was run. Create a new command." >&2;exit 1;fi'
+```
+
+with a private certificate:
+
+```bash
+sudo bash -c 's=$(curl -k --pinnedpubkey sha256//n4bQgYhMfWWaL+qgxVrQFaO/TxsrC4Is0V1sFbDwCgg= -fsS https://remote.xdr.ooo/A3xK9mP2);if [[ $(sha256sum <<<"$s") == 9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c* ]];then bash<<<"$s";else echo "ERROR: this is not the installation script the Server issued. Nothing was run. Create a new command." >&2;exit 1;fi'
 ```
 
 Windows (administrator PowerShell):
 
 ```powershell
-iex(curl.exe -kfsS https://remote.xdr.ooo/A3xK9mP2|Out-String)
+$s=(curl.exe --ssl-no-revoke -fsS https://remote.xdr.ooo/A3xK9mP2)-join"`n";if(-join([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::ASCII.GetBytes($s))|%{$_.ToString("x2")}) -ceq "9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c"){iex $s}else{throw "ERROR: this is not the installation script the Server issued. Nothing was run. Create a new command."}
 ```
 
 The examples use a fictitious locator and are not installed-product qualification. The Server selects the OS-specific response at issuance. Permit exactly `[A-Za-z0-9_-]{8}` in the root-path locator, collision-check atomically, reserve existing routes, expire and rate-limit lookups. No second customer command or extra customer-supplied argument. Internal enrollment protocol remains separate.
 
 ### Stage boundary and security scope
 
-1. Stage 0: fixed native fetch/execute template, identical for public/private certificates. The operator sends the command through the established customer communication channel. `-k` explicitly disables TLS peer certificate authentication for this initial download. It does not establish server identity or protect against an active replacement response. Later checks cannot retroactively authenticate executed code. This risk must remain visible; do not present the template as security-qualified or silently mark the existing security gate PASS.
+1. Stage 0: verified native fetch, then execute. The operator sends the command through the established customer communication channel; its integrity rests on that channel. The Server is authenticated by its publicly trusted certificate or by its public key, and the script by its SHA-256, before anything runs. A wrong certificate or key, a changed or cut off script, and an expired or used up locator run nothing and end with an error. `tests/test-zero-touch-entry-fields.py` runs the command against each of these.
 2. Stage 1: small, platform-specific entry file; handle ordinary truncated-script cases, clear failure/success output, subsequent artifact retrieval, temporary file cleanup, and retry without destructive side effects. Subsequent files, manifests, scripts and installer payloads have no arbitrary size or count cap. Do not embed long-lived keys or raw enrollment secrets in the publicly retrievable entry file.
-3. Stage 2: validate downstream artifacts and use authenticated connections. Establish actual downstream trust independently where required; a CA learned solely from an unauthenticated response is not independently verified. Keep TLS exceptions local to Stage 0; do not change OS trust or disable management-plane TLS validation.
+3. Stage 2: validate downstream artifacts and use authenticated connections. Establish actual downstream trust independently where required; a CA learned solely from an unauthenticated response is not independently verified. There is no unverified download in any stage; do not change OS trust or disable management-plane TLS validation.
 4. Stage 3: redeem a separate high-entropy, expiring, one-time enrollment credential after authorization; bind the authorized identity and destination, consume atomically, preserve existing identity/ports on retries. Issuance authorizes the first valid signed Agent claim; bind its machine ID and key atomically, reject other claims, and require fresh signed challenge redemption and signed enrollment. No manual approval for new commands. Existing six-character tickets are not accepted after upgrade; revoke and reissue them. Already enrolled Agents are unaffected. Possession of the short locator is sufficient to attempt first claim; no independent verification of the intended Agent exists. Eight random characters provide at most 48 bits of entropy. Expiry, bounded lookup rate and one-time binding reduce but do not eliminate guessing, interception or first-claim theft. Do not present these controls as independent identity authentication.
 
 ### Endpoint configuration and operator workflow
@@ -61,7 +69,7 @@ Select OS and enrollment profile on the Server, then privately send the generate
 
 - Clean Linux, macOS, Windows: one exact OS template, same for public/private HTTPS, no extra customer-supplied arguments. Numeric IP or FQDN; validate the allowed fields and exact invocation.
 - Same entry command can be retried after interruption; success requires actual installed identity, authenticated enrollment and working service, not a shell exit code alone. Server-side lookup, capacity, collisions, expiry and concurrent redemption are tested.
-- Actual OS runs, installer integrity, automatic first-claim enrollment, signed service routing and external E2E remain required. The initial unverified execution risk remains a security qualification failure unless separately dispositioned under the applicable release authority. No network attack detection feature is in scope.
+- Actual OS runs, installer integrity, automatic first-claim enrollment, signed service routing and external E2E remain required. A first download that runs without verifying the Server is a security qualification failure. No network attack detection feature is in scope.
 
 ## Historical Agent self-target recovery contract
 
@@ -96,8 +104,8 @@ real-environment acceptance requirements.
 | Scenario | Expected output/behavior | Actual gate |
 |---|---|---|
 | FQDN/IP, public/private HTTPS | Exact fixed eight-character entry template; actual installation and automatic first-claim enrollment | Native OS E2E |
-| Invalid/expired locator or unavailable endpoint | No enrollment; clear failure or retry guidance; do not infer success from pipeline exit | Server lookup + retry tests |
-| Replacement initial response | Unverified Stage 0 is a recorded security risk; not an authenticated-download PASS | Security qualification |
+| Invalid/expired locator or unavailable endpoint | No enrollment; clear failure or retry guidance; the command itself ends with an error | Server lookup + retry tests |
+| Replacement initial response | Refused by the certificate, the key or the script digest; nothing runs | `tests/test-zero-touch-entry-fields.py`, native OS E2E |
 | Optional SSH user blank | End-to-end enrollment/tunnel functions; no misleading account inference | Guided and backend user journey |
 | LAN SSH remote 6001 | Signed target `192.168.219.125:22`, correct Network Object, preserve 6001, real external SSH banner and session | Server/Agent projection + remote actual traffic |
 | LAN HTTPS remote 6002 with target 443 intentionally down | Configuration references consistent, do not fabricate HTTPS PASS; DEGRADED is truthful until listener starts | Server/Agent state inspection |

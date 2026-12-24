@@ -25,7 +25,7 @@ root=Path(sys.argv[1])
 PY
 export FRP_DEPLOY_TEST_ROOT="$TREE"
 python3 "$ROOT/tools/frp-create-client" --one-line --client-name pending-a >"$WORK/create.out"
-TICKET="$(sed -nE 's~^curl -kfsS https://[^/]+/([A-Za-z0-9_-]{8})\|sudo bash$~\1~p' "$WORK/create.out")"
+TICKET="$(python3 "$ROOT/tests/lib/entry_command.py" "$WORK/create.out")"
 ID="$(awk '/^Enrollment ID:/{print $3;exit}' "$WORK/create.out")"
 python3 - "$TICKET" "$ID" "$TREE/var/lib/drlink/bootstrap" <<'PYINDEX'
 import hashlib,json,sys,re

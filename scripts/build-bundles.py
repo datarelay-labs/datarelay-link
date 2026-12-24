@@ -33,6 +33,7 @@ files=[
  'install-server.sh',
  'uninstall-server.sh',
  'lib/frp-common.sh',
+ 'lib/release-keys.pem',
  'lib/frp_mgmt_auth.py',
  'lib/frp_pki.py',
  'lib/frp_frontend.py',

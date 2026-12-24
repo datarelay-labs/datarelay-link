@@ -26,34 +26,31 @@ sys.path.insert(0, str(ROOT / "tests"))
 
 import drlink_agent_proxy as agent_proxy  # noqa: E402
 import frp_zero_touch as zt  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests" / "lib"))
+import entry_command  # noqa: E402
 
 AUTHORITY = "remote.xdr.ooo"
 LOCATOR = "A3xK9mP2"
 URL = "https://%s/%s" % (AUTHORITY, LOCATOR)
 PROXY = "http://10.10.10.100:8080"
+DIGEST = "0" * 64
 CA = "a" * 64
 CA_PEM = "-----BEGIN CERTIFICATE-----\nMIIBdummy\n-----END CERTIFICATE-----\n"
 INSTALLER = "https://remote.xdr.ooo/dist/bootstrap-client.sh"
 
 
 class EntryCommand(unittest.TestCase):
-    def test_no_proxy_command_is_unchanged(self):
-        self.assertEqual(zt.render_entry_command(AUTHORITY, LOCATOR, "linux"),
-                         "curl -kfsS %s|sudo bash" % URL)
-        self.assertEqual(zt.render_entry_command(AUTHORITY, LOCATOR, "linux", proxy=None),
-                         "curl -kfsS %s|sudo bash" % URL)
-        self.assertEqual(zt.render_entry_command(AUTHORITY, LOCATOR, "windows", proxy=""),
-                         "iex(curl.exe -kfsS %s|Out-String)" % URL)
-
     def test_proxy_adds_only_the_downloader_proxy_option(self):
-        for os_name in ("linux", "macos"):
-            self.assertEqual(zt.render_entry_command(AUTHORITY, LOCATOR, os_name, proxy=PROXY),
-                             "curl -kfsS -x %s %s|sudo bash" % (PROXY, URL))
-        self.assertEqual(zt.render_entry_command(AUTHORITY, LOCATOR, "windows", proxy=PROXY),
-                         "iex(curl.exe -kfsS -x %s %s|Out-String)" % (PROXY, URL))
+        for os_name in ("linux", "macos", "windows"):
+            plain = zt.render_entry_command(AUTHORITY, LOCATOR, os_name, digest=DIGEST)
+            for nothing in (None, ""):
+                self.assertEqual(zt.render_entry_command(AUTHORITY, LOCATOR, os_name, proxy=nothing, digest=DIGEST), plain)
+            with_proxy = zt.render_entry_command(AUTHORITY, LOCATOR, os_name, proxy=PROXY, digest=DIGEST)
+            self.assertEqual(with_proxy, plain.replace("-fsS ", "-fsS -x %s " % PROXY))
+            self.assertEqual(entry_command.parse(with_proxy)["proxy"], PROXY)
 
     def test_command_keeps_one_locator_and_one_authority(self):
-        command = zt.render_entry_command(AUTHORITY, LOCATOR, "linux", proxy=PROXY)
+        command = zt.render_entry_command(AUTHORITY, LOCATOR, "linux", proxy=PROXY, digest=DIGEST)
         self.assertEqual(command.count(LOCATOR), 1)
         self.assertEqual(len(re.findall(r"https://", command)), 1)
 
@@ -68,7 +65,7 @@ class EntryCommand(unittest.TestCase):
                       "10.10.10.100:8080",
                       "http://10.10.10.100:0"):
             with self.subTest(value=value), self.assertRaises(ValueError):
-                zt.render_entry_command(AUTHORITY, LOCATOR, "linux", proxy=value)
+                zt.render_entry_command(AUTHORITY, LOCATOR, "linux", proxy=value, digest=DIGEST)
 
 
 class BootstrapScript(unittest.TestCase):
@@ -247,7 +244,7 @@ class ProxyLogin(unittest.TestCase):
             text = "\n".join(zt.entry_proxy_login_help(name))
             self.assertIn("-U <user name>", text)
             self.assertIn("Never put the password in the command", text)
-            self.assertEqual("sudo -v" in text, name != "windows")
+            self.assertNotIn("sudo -v", text)  # sudo asks first, before curl starts
 
 
 class ServerRecord(unittest.TestCase):

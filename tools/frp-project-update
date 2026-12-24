@@ -166,6 +166,7 @@ curl -fL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 10 
   echo "No update changes were applied. Retry drlink system update product after verified artifacts for this release are available." >&2
   exit 1
 }
+frp_verify_release_signature "$sums" "${sums_url}.sig" "$tmp" || exit 1
 expected="$(frp_sha256sum_entry "$sums" dist/bootstrap-server.sh 2>/dev/null || true)"
 if [[ -z "$expected" ]]; then
   echo "ERROR: SHA256SUMS is missing valid metadata for dist/bootstrap-server.sh" >&2

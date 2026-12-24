@@ -20,6 +20,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
 import frp_zero_touch as zt
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests" / "lib"))
+import entry_command  # noqa: E402
 
 
 class WindowsPinnedCaCommandTests(unittest.TestCase):
@@ -323,8 +325,8 @@ Write-Output PATH_REFRESH_IDEMPOTENT=PASS
             self.assertEqual(proc.stdout.count('Current PowerShell PATH includes'), 1)
 
     def test_current_entry_and_downstream_hash_before_execute(self):
-        command=zt.render_entry_command("remote.xdr.ooo","A3xK9mP2","windows")
-        self.assertEqual(command,"iex(curl.exe -kfsS https://remote.xdr.ooo/A3xK9mP2|Out-String)")
+        command=zt.render_entry_command("remote.xdr.ooo","A3xK9mP2","windows",digest="0"*64)
+        self.assertEqual(entry_command.parse(command)["platform"],"windows")
         stage=zt.render_short_url_windows_bootstrap_script(
             "https://192.0.2.20/enroll","ab"*32,None,
             "https://192.0.2.20/artifacts/agent/bootstrap-client.ps1",

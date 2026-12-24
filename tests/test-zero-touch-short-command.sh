@@ -11,10 +11,10 @@ import importlib.util,sys
 spec=importlib.util.spec_from_file_location('zt',sys.argv[1])
 zt=importlib.util.module_from_spec(spec);spec.loader.exec_module(zt)
 locator='A3xK9mP2'
-assert zt.render_entry_command('bootstrap.example.test',locator,'linux')=='curl -kfsS https://bootstrap.example.test/A3xK9mP2|sudo bash'
+assert '-fsS https://bootstrap.example.test/A3xK9mP2)' in zt.render_entry_command('bootstrap.example.test',locator,'linux',digest='0'*64)
 for bad in ('A'*22,'bt1.'+'a'*16+'.'+'b'*64):
     try:
-        zt.render_entry_command('bootstrap.example.test',bad,'linux')
+        zt.render_entry_command('bootstrap.example.test',bad,'linux',digest='0'*64)
         raise AssertionError('accepted credential as locator')
     except ValueError:
         pass
@@ -71,7 +71,7 @@ grep -q 'unrecognized arguments: --long-bootstrap' "$WORKDIR/retired.out" \
 python3 "$ROOT/tools/frp-create-client" --one-line --client-name short-zt --note 'pkg' \
   >"$OUT" || { cat "$OUT"; fail "create one-line"; }
 grep -q 'Zero-touch Agent command' "$OUT" || fail "header"
-grep -Eq '^curl -kfsS https://bootstrap\.example\.test/[A-Za-z0-9_-]{8}\|sudo bash$' "$OUT" || fail "short URL missing"
+python3 "$ROOT/tests/lib/entry_command.py" "$OUT" --authority bootstrap.example.test >/dev/null || fail "short URL missing"
 if grep -q 'zt1\.' "$OUT"; then fail "legacy package emitted"; fi
 if grep -qiE 'curl -fsSL --insecure .*/bootstrap-client|curl -k .*/bootstrap-client' "$OUT"; then
   fail "insecure TLS on installer fetch"

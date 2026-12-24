@@ -125,8 +125,6 @@ def entry_proxy_login_help(platform):
     password, and Bootstrap asks once more on the Agent Host.
     """
     lines = ['If the customer proxy asks for a user name and password (error 407):']
-    if platform != 'windows':
-        lines.append('  run "sudo -v" first, so that only one password is asked for at a time;')
     lines += ['  add  -U <user name>  after the proxy address in the command above.',
               '  Type the password when asked, here and once more during the installation.',
               '  Never put the password in the command.']
@@ -188,23 +186,46 @@ def _entry_windows_proxy(endpoint, allocator):
   }""" % (powershell_quote(endpoint), powershell_quote(allocator))
 
 
-def render_entry_command(authority, locator, platform, proxy=None):
-    """Render the owner-approved entry fields only; no enrollment credential.
+def entry_script_digest(script, platform):
+    """SHA-256 of an entry script as the command on the new host computes it."""
+    text = str(script).rstrip('\n')
+    if platform == 'windows':
+        # PowerShell reads lines; the script is ASCII, so no console code page can change it.
+        return hashlib.sha256(text.encode('ascii')).hexdigest()
+    return hashlib.sha256((text + '\n').encode('utf-8')).hexdigest()
 
-    This is a pure renderer, not installed-product or security qualification.
-    In particular the initial fetch deliberately does not authenticate TLS.
+
+def render_entry_command(authority, locator, platform, proxy=None, *, digest, pin=''):
+    """One line that runs the entry script of this Server and nothing else.
+
+    ``pin`` is the public key of the Server certificate for an address whose
+    certificate the new host cannot verify by itself; curl then accepts that key
+    only (``-k`` switches off just the CA check). Without a pin curl verifies the
+    certificate as usual. ``digest`` is checked before the first line runs, so a
+    changed or cut off script is never executed either.
     """
     authority = entry_authority(authority)
     if not is_bootstrap_locator(locator):
         raise ValueError('invalid bootstrap locator')
-    url = 'https://%s/%s' % (authority, locator)
-    # Only the native downloader's proxy option is added; no other field changes.
+    if not re.fullmatch(r'[0-9a-f]{64}', str(digest or '')):
+        raise ValueError('the entry script digest is required')
+    if pin and not re.fullmatch(r'[A-Za-z0-9+/]{43}=', pin):
+        raise ValueError('invalid Server key pin')
+    # The native downloader's proxy option; its address is validated and has no credentials.
     endpoint = entry_proxy(proxy)
-    option = '-x %s ' % endpoint if endpoint else ''
+    fetch = '%s-fsS %shttps://%s/%s' % (
+        '-k --pinnedpubkey sha256//%s ' % pin if pin else '', '-x %s ' % endpoint if endpoint else '', authority, locator)
+    refusal = 'ERROR: this is not the installation script the Server issued. Nothing was run. Create a new command.'
     if platform in ('linux', 'macos'):
-        return 'curl -kfsS %s%s|sudo bash' % (option, url)
+        return (
+            """sudo bash -c 's=$(curl %s);if [[ $(%s <<<"$s") == %s* ]];then bash<<<"$s";else echo "%s" >&2;exit 1;fi'"""
+            % (fetch, 'sha256sum' if platform == 'linux' else 'shasum -a 256', digest, refusal))
     if platform == 'windows':
-        return 'iex(curl.exe -kfsS %s%s|Out-String)' % (option, url)
+        # Schannel would also ask for a revocation list, which a closed network cannot reach.
+        return (
+            '$s=(curl.exe %s%s)-join"`n";if(-join([Security.Cryptography.SHA256]::Create().ComputeHash('
+            '[Text.Encoding]::ASCII.GetBytes($s))|%%{$_.ToString("x2")}) -ceq "%s"){iex $s}else{throw "%s"}'
+            % ('' if pin else '--ssl-no-revoke ', fetch, digest, refusal))
     raise ValueError('unsupported bootstrap platform')
 
 

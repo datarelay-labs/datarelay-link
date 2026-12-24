@@ -8,7 +8,7 @@
   Reuses the existing allocator bootstrap/enroll protocol (no forked enrollment).
 
 .EXAMPLE
-  iex(curl.exe -kfsS https://frp.example/A3xK9mP2|Out-String)
+  the line that the Server printed (sudo drlink set enrollment zero-touch), in administrator PowerShell
 #>
 [CmdletBinding()]
 param(
@@ -33,7 +33,7 @@ function Show-FrpInstallHelp {
 Data Relay Link Windows Agent Host installer
 
 Zero-touch:
-  iex(curl.exe -kfsS https://HOST/A3xK9mP2|Out-String)
+  the line that the Server printed (sudo drlink set enrollment zero-touch), in administrator PowerShell
   Use the Server-issued locator. The first valid Agent claim is registered automatically.
 
 Existing enrolled Agent software upgrade:
@@ -64,7 +64,7 @@ After enrollment:
 
 Notes:
   - ENROLL ONCE: if already enrolled, refuse ticket re-use; use drlink system resume
-  - Initial entry HTTPS does not authenticate the TLS peer; downstream installer verification is separate.
+  - The command checks the identity of the Server and the SHA-256 of the script before it runs.
   - Does not modify Windows Firewall
 '@ | Write-Host
 }

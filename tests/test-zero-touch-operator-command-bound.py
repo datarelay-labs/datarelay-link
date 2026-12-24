@@ -27,6 +27,8 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 import frp_zero_touch as zt
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests" / "lib"))
+import entry_command  # noqa: E402
 
 _loader = importlib.machinery.SourceFileLoader(
     "frp_create_client_compact_contract", str(ROOT / "tools/frp-create-client")
@@ -49,20 +51,14 @@ class CompactZeroTouchContract(unittest.TestCase):
         ca/stage are inputs to the existing renderer fixtures, never allowed
         customer command fields. A failure is a runtime migration finding.
         """
-        url = re.escape("https://" + authority + "/") + r"[A-Za-z0-9_-]{8}"
-        if windows:
-            pattern = r"iex\(curl\.exe -kfsS " + url + r"\|Out-String\)"
-        else:
-            pattern = r"curl -kfsS " + url + r"\|sudo bash"
-        self.assertIsNotNone(re.fullmatch(pattern, command),
-                             "command does not match the required entry fields")
+        entry = entry_command.parse(command)
+        self.assertIsNotNone(entry, "command does not match the required entry fields")
+        self.assertEqual((entry["authority"], entry["platform"] == "windows"), (authority, windows))
 
     def test_short_only_template_rejects_extra_information(self):
         for authority in (HOST, "192.0.2.20:6099"):
             for windows in (False, True):
-                url = "https://" + authority + "/A3xK9mP2"
-                cmd = ("iex(curl.exe -kfsS " + url + "|Out-String)" if windows else
-                       "curl -kfsS " + url + "|sudo bash")
+                cmd = zt.render_entry_command(authority, "A3xK9mP2", "windows" if windows else "linux", digest="0" * 64)
                 self.assert_short_only(cmd, windows=windows, authority=authority)
                 for extra in (" --enrollment-id 123", " --name agent",
                               " --installer-url https://example.test/a", " --sha256 " + HASH,
@@ -133,9 +129,8 @@ class CompactZeroTouchContract(unittest.TestCase):
                 with self.subTest(authority=authority, platform=platform):
                     output = io.StringIO()
                     with redirect_stdout(output):
-                        cli.print_entry_command(authority, "A3xK9mP2", platform, 600, "a"*16)
-                    commands = [line for line in output.getvalue().splitlines()
-                                if line.startswith(("curl ", "iex("))]
+                        cli.print_entry_command(authority, "A3xK9mP2", platform, 600, "a"*16, "script\n", "")
+                    commands = [line for line in output.getvalue().splitlines() if entry_command.parse(line)]
                     self.assertEqual(len(commands), 1)
                     self.assert_short_only(commands[0], windows=platform=="windows", authority=authority)
                     self.assertNotIn("bt1.", output.getvalue())
@@ -149,10 +144,10 @@ class CompactZeroTouchContract(unittest.TestCase):
             for locator in ("a"*22, "bad/path", ""):
                 out = io.StringIO()
                 with self.subTest(platform=platform, locator=locator), redirect_stdout(out), self.assertRaises(SystemExit):
-                    cli.print_entry_command(HOST, locator, platform, 600, "a"*16)
+                    cli.print_entry_command(HOST, locator, platform, 600, "a"*16, "script\n", "")
                 self.assertNotIn("Zero-touch Agent command", out.getvalue())
             with mock.patch.object(cli, "_zt", return_value=None), self.assertRaises(SystemExit):
-                cli.print_entry_command(HOST, "A3xK9mP2", platform, 600, "a"*16)
+                cli.print_entry_command(HOST, "A3xK9mP2", platform, 600, "a"*16, "script\n", "")
 
     def test_new_stage_download_integrity_and_separate_credentials(self):
         ca = "fixture certificate"

@@ -37,7 +37,7 @@ from pathlib import Path
 # SHA256SUMS. Keep in sync with scripts/update-sha256sums.sh and
 # scripts/verify-sha256sums.sh.
 METADATA_PATHS = frozenset(
-    {"SHA256SUMS", "SOURCE_STAMP", "release-manifest.json", "dist/sbom.spdx.json"}
+    {"SHA256SUMS", "SHA256SUMS.sig", "SOURCE_STAMP", "release-manifest.json", "dist/sbom.spdx.json"}
 )
 EVIDENCE_PREFIXES = ("run-logs/",)
 

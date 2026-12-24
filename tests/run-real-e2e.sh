@@ -498,12 +498,12 @@ create_zero_touch() {
   rc=$?
   set -uo pipefail
   if [[ "$rc" -eq 0 ]]; then
-    python3 - "$out" "$cmd_out" <<'PY'
-import re, sys
+    PYTHONPATH="$ROOT/tests/lib" python3 - "$out" "$cmd_out" <<'PY'
+import sys, entry_command
 text = open(sys.argv[1], encoding="utf-8").read()
 # Only the fixed owner-approved entry fields.
 commands = [line for line in text.splitlines()
-            if re.fullmatch(r"curl -kfsS https://[^/\s]+/[A-Za-z0-9_-]{8}\|sudo bash",line)]
+            if entry_command.parse(line)]
 if len(commands) != 1:
     raise SystemExit("missing or ambiguous current Zero-Touch command")
 open(sys.argv[2], "w", encoding="utf-8").write(commands[0] + "\n")

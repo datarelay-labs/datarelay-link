@@ -30,6 +30,8 @@ from drlink_v24_wizard import (  # noqa: E402
     run_service_object_wizard,
     set_wizard_io,
 )
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests" / "lib"))
+import entry_command  # noqa: E402
 
 
 class PublicEndpointHostTests(unittest.TestCase):
@@ -87,12 +89,11 @@ class WizardWrongInputTests(unittest.TestCase):
 class ZeroTouchCommandSecurityTests(unittest.TestCase):
     def test_entry_command_public_and_private_share_fields(self):
         for host in ("remote.xdr.ooo","203.0.113.10:6099"):
-            self.assertEqual(zt.render_entry_command(host,"A3xK9mP2","linux"),
-                             "curl -kfsS https://"+host+"/A3xK9mP2|sudo bash")
-            self.assertEqual(zt.render_entry_command(host,"A3xK9mP2","windows"),
-                             "iex(curl.exe -kfsS https://"+host+"/A3xK9mP2|Out-String)")
+            for platform in ("linux","macos","windows"):
+                fields=entry_command.parse(zt.render_entry_command(host,"A3xK9mP2",platform,digest="0"*64))
+                self.assertEqual((fields["authority"],fields["locator"],fields["platform"]),(host,"A3xK9mP2",platform))
         with self.assertRaises(ValueError):
-            zt.render_entry_command("remote.xdr.ooo","A"*22,"linux")
+            zt.render_entry_command("remote.xdr.ooo","A"*22,"linux",digest="0"*64)
 
     def test_manual_install_pins_ca_before_installer_fetch(self):
         installer = "https://203.0.113.10:6099/artifacts/agent/bootstrap-client.sh"

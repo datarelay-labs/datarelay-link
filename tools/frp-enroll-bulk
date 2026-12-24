@@ -110,7 +110,7 @@ def main(argv=None):
     ca_fp = create.fingerprint_from_cert(ca_path)
     if not allocator_url.lower().startswith('https://') or not installer or not ca_fp:
         raise SystemExit('ERROR: secure allocator URL, installer URL, and CA fingerprint are required')
-    authority = create.validate_zero_touch_prerequisites(cfg, 'linux', installer, ca_fp)
+    authority, pin = create.validate_zero_touch_prerequisites(cfg, 'linux', installer, ca_fp)
     server_cfg = create.remapped_server_cfg(cfg)
     enrollments = Path(server_cfg['enrollments_dir'])
     bootstrap = Path(server_cfg['bootstrap_dir'])
@@ -190,7 +190,9 @@ def main(argv=None):
             zt_mod = create._zt()
             if zt_mod is None:
                 raise RuntimeError('Zero-Touch generator unavailable')
-            command = zt_mod.render_entry_command(authority, locator, 'linux')
+            command = zt_mod.render_entry_command(
+                authority, locator, 'linux', pin=pin, digest=zt_mod.entry_script_digest(
+                    create.entry_script(allocator, server_cfg, 'linux', locator), 'linux'))
             # Public inventory deduplicates the paired enrollment by the
             # *bootstrap ticket ID*. Emit that selector (not the internal
             # Enrollment Code ID) so CSV rows work with show/unset enrollment.

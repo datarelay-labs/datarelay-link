@@ -28,8 +28,8 @@ ssh-node,remote shell
 inventory-only,no service
 CSV
 python3 "$ROOT/tools/frp-enroll-bulk" --csv "$WORK/input.csv" >"$WORK/input.out" 2>"$WORK/input.err"
-python3 - "$WORK/count.csv" "$WORK/input.out" "$TREE/var/lib/drlink/bootstrap" <<'PY'
-import csv,json,re,sys,hashlib
+PYTHONPATH="$ROOT/tests/lib" python3 - "$WORK/count.csv" "$WORK/input.out" "$TREE/var/lib/drlink/bootstrap" <<'PY'
+import csv,json,re,sys,hashlib,entry_command
 from pathlib import Path
 rows=[]
 for name in sys.argv[1:3]:
@@ -44,9 +44,9 @@ for name in sys.argv[1:3]:
 assert len(rows)==5
 tickets=[]
 for row in rows:
-    m=re.fullmatch(r"curl -kfsS https://bootstrap\.example\.test/([A-Za-z0-9_-]{8})\|sudo bash", row['bootstrap_command'])
-    if m:
-        tickets.append(m.group(1))
+    entry=entry_command.parse(row['bootstrap_command'])
+    if entry and entry['authority']=='bootstrap.example.test' and entry['platform']=='linux':
+        tickets.append(entry['locator'])
         continue
     raise AssertionError('non-short Zero-Touch command generated')
 assert len(set(tickets))==5

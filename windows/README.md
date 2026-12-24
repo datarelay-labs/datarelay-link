@@ -21,10 +21,10 @@ The Windows path under qualification includes installation/enrollment, SYSTEM Sc
 The fixed target for administrator PowerShell is:
 
 ```powershell
-iex(curl.exe -kfsS https://remote.xdr.ooo/A3xK9mP2|Out-String)
+$s=(curl.exe --ssl-no-revoke -fsS https://remote.xdr.ooo/A3xK9mP2)-join"`n";if(-join([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::ASCII.GetBytes($s))|%{$_.ToString("x2")}) -ceq "9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c9f2c"){iex $s}else{throw "ERROR: this is not the installation script the Server issued. Nothing was run. Create a new command."}
 ```
 
-The Server selects the OS-specific entry file. No client-side DataRelay prerequisite or inline enrollment configuration. Public/private HTTPS share the target. Downstream integrity and automatic first-claim enrollment are mandatory; `-k` does not authenticate the initial peer. Native Windows and security qualification remain pending. See [canonical contract](../docs/ZERO_TOUCH_REGRESSION_CONTROL.md).
+The Server selects the OS-specific entry file. No client-side DataRelay prerequisite or inline enrollment configuration. Public/private HTTPS share the target. Downstream integrity and automatic first-claim enrollment are mandatory; the command verifies the Server and the script before it runs. Native Windows and security qualification remain pending. See [canonical contract](../docs/ZERO_TOUCH_REGRESSION_CONTROL.md).
 
 ### Customer proxy
 

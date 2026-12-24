@@ -1802,6 +1802,64 @@ def cfg_bootstrap_hostname(cfg):
 SHORT_URL_PATH_RE = re.compile(r'^/i/([^/]+)$')
 
 
+def render_bootstrap_script(cfg, platform, credential, *, entry_locator=None, customer_proxy=''):
+    """The script this Server answers with; None when it cannot be served. An entry command carries its digest."""
+    allocator = str(cfg.get('allocator_public_url') or '').strip()
+    try:
+        installer = QA.agent_installer_url(allocator, platform) if QA else ''
+    except Exception:
+        return None
+    if not installer or QA.is_forbidden_public_installer_url(installer):
+        return None
+    ca_path = str(cfg.get('tls_ca_cert') or '').strip()
+    if not allocator.lower().startswith('https://'):
+        return None
+    if not installer.lower().startswith('https://'):
+        return None
+    if not ca_path or not Path(ca_path).is_file():
+        return None
+    try:
+        ca_fp = PKI.fingerprint_from_cert_file(ca_path)
+    except Exception:
+        return None
+    if not ca_fp:
+        return None
+    try:
+        entry_kwargs = ({'entry_locator': entry_locator,
+                         'ca_pem': Path(ca_path).read_text(encoding='ascii')}
+                        if entry_locator is not None else {})
+        if platform == 'windows':
+            return ZT.render_short_url_windows_bootstrap_script(
+                allocator, ca_fp, credential, installer,
+                customer_proxy=customer_proxy, **entry_kwargs
+            )
+        provenance = None
+        # Public DNS aliases can differ from the allocator's pinned-IP
+        # origin. Carry the locally verified candidate identity in stage 1
+        # instead of falling back to the installer's older embedded HEAD.
+        if urlparse(installer).path == '/artifacts/agent/bootstrap-client.sh':
+            if QA is None:
+                return None
+            artifact_root = QA.installed_root()
+            try:
+                artifact = QA.lookup_installed(artifact_root, 'agent-installer', 'linux', 'any')
+                manifest = QA.load_manifest(artifact_root)
+                if manifest.get('qualification_status') != 'PASS':
+                    return None
+                provenance = {**manifest, 'sha256': artifact['sha256']}
+                if artifact.get('source_head') != manifest.get('source_head'):
+                    return None
+            except QA.ArtifactError:
+                return None
+        return ZT.render_short_url_bootstrap_script(
+            allocator, ca_fp, credential, installer,
+            qualified_provenance=provenance, customer_proxy=customer_proxy,
+            **entry_kwargs,
+        )
+    except (ValueError, OSError):
+        return None
+
+
 def redact_allocator_log_path(raw_path):
     """Redact sensitive /i/<ticket> path segments for allocator access logs."""
     text = str(raw_path or '/')
@@ -3053,60 +3111,8 @@ class Allocator:
 
     def _render_bootstrap_script(self, platform, credential, *, entry_locator=None, customer_proxy=''):
         self.reload_cfg_if_changed()
-        allocator = str(self.cfg.get('allocator_public_url') or '').strip()
-        try:
-            installer = QA.agent_installer_url(allocator, platform) if QA else ''
-        except Exception:
-            return None
-        if not installer or QA.is_forbidden_public_installer_url(installer):
-            return None
-        ca_path = str(self.cfg.get('tls_ca_cert') or '').strip()
-        if not allocator.lower().startswith('https://'):
-            return None
-        if not installer.lower().startswith('https://'):
-            return None
-        if not ca_path or not Path(ca_path).is_file():
-            return None
-        try:
-            ca_fp = PKI.fingerprint_from_cert_file(ca_path)
-        except Exception:
-            return None
-        if not ca_fp:
-            return None
-        try:
-            entry_kwargs = ({'entry_locator': entry_locator,
-                             'ca_pem': Path(ca_path).read_text(encoding='ascii')}
-                            if entry_locator is not None else {})
-            if platform == 'windows':
-                return ZT.render_short_url_windows_bootstrap_script(
-                    allocator, ca_fp, credential, installer,
-                    customer_proxy=customer_proxy, **entry_kwargs
-                )
-            provenance = None
-            # Public DNS aliases can differ from the allocator's pinned-IP
-            # origin. Carry the locally verified candidate identity in stage 1
-            # instead of falling back to the installer's older embedded HEAD.
-            if urlparse(installer).path == '/artifacts/agent/bootstrap-client.sh':
-                if QA is None:
-                    return None
-                artifact_root = QA.installed_root()
-                try:
-                    artifact = QA.lookup_installed(artifact_root, 'agent-installer', 'linux', 'any')
-                    manifest = QA.load_manifest(artifact_root)
-                    if manifest.get('qualification_status') != 'PASS':
-                        return None
-                    provenance = {**manifest, 'sha256': artifact['sha256']}
-                    if artifact.get('source_head') != manifest.get('source_head'):
-                        return None
-                except QA.ArtifactError:
-                    return None
-            return ZT.render_short_url_bootstrap_script(
-                allocator, ca_fp, credential, installer,
-                qualified_provenance=provenance, customer_proxy=customer_proxy,
-                **entry_kwargs,
-            )
-        except (ValueError, OSError):
-            return None
+        return render_bootstrap_script(self.cfg, platform, credential, entry_locator=entry_locator,
+                                       customer_proxy=customer_proxy)
 
     def _frozen_windows_stage1(self, raw_ticket, credential):
         """Replay a frozen Windows stage-1 script.

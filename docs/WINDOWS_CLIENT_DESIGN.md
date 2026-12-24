@@ -58,7 +58,7 @@ Sensitive files: ACL for `SYSTEM` + `Administrators` only.
 
 `set enrollment zero-touch` → platform menu → Linux or Windows (RDP-first).
 
-Fixed Windows entry target: `iex(curl.exe -kfsS https://remote.xdr.ooo/A3xK9mP2|Out-String)`. Administrator PowerShell with native curl.exe, no client-side DataRelay prerequisite. Public/private HTTPS use the same form. All subsequent artifact downloads, verification, automatic first-claim enrollment and retry belong to Bootstrap. See [canonical contract](ZERO_TOUCH_REGRESSION_CONTROL.md); native acceptance pending.
+Windows entry: one PowerShell line issued by the Server with a fixed eight-character target such as `https://remote.xdr.ooo/A3xK9mP2`. It verifies the certificate or the pinned public key of the Server and the SHA-256 of the script before `iex`. Administrator PowerShell with native curl.exe, no client-side DataRelay prerequisite. Public/private HTTPS use the same form. All subsequent artifact downloads, verification, automatic first-claim enrollment and retry belong to Bootstrap. See [canonical contract](ZERO_TOUCH_REGRESSION_CONTROL.md); native acceptance pending.
 
 ### Planned Agent-local proxy and installation egress
 
@@ -79,7 +79,7 @@ Windows uses the same Agent Host public command model as Linux/macOS. The native
 
 ## Security invariants
 
-- No global TLS bypass; fixed entry target has an initial request-local `-k` exception, which does not authenticate the peer. This is a recorded security qualification issue.
+- No TLS bypass. For a private certificate the entry command switches off only the CA check of its one request and accepts only the pinned public key.
 - `/ca.crt` may use one-shot unauthenticated TLS; fingerprint must match
 - All later calls use pinned CA
 - No ticket/token/private key in logs

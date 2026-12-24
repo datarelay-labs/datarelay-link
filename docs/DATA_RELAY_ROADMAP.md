@@ -1170,7 +1170,7 @@ UNVERIFIED list in the report remains open.
   guard, constant-time token compare, apple-silicon gating, expiry-relay failure
   handling, documentation consistency).
 - Recorded design decision, not a defect: the fixed Zero-Touch entry uses
-  `curl -kfsS` by owner decision; later stages pin the CA and verify SHA256SUMS.
+  `curl -kfsS` by owner decision (withdrawn 2026-12-24: the entry command verifies the Server and the script); later stages pin the CA and verify SHA256SUMS.
 
 ### Batch A — Independent durable resource ownership (2026-12-16)
 

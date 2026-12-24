@@ -154,7 +154,7 @@ pass "CREATE_CLIENT_HELP"
 
 "$CREATE" --one-line --client-name inventory-only >"$WORKDIR/nosvc.out" 2>"$WORKDIR/nosvc.err"
 # Default fixed entry, identical for numeric IP and FQDN.
-grep -Eq '^curl -kfsS https://203\.0\.113\.10:9443/[A-Za-z0-9_-]{8}\|sudo bash$' "$WORKDIR/nosvc.out" || fail "fixed IP command"
+python3 "$ROOT/tests/lib/entry_command.py" "$WORKDIR/nosvc.out" --authority 203.0.113.10:9443 --platform linux >/dev/null || fail "fixed IP command"
 ! grep -q 'zt1\.' "$WORKDIR/nosvc.out" || fail "default regressed to long package"
 grep -q 'no service or public port' "$WORKDIR/nosvc.out" || fail "management-only explanation"
 # Legacy env marker is no longer required; profile is server-side.
@@ -237,7 +237,7 @@ FRP_DEPLOY_TEST_ROOT="$TREE" python3 "$CREATE" --one-line --ssh --note client-01
 nontty_rc=$?
 set -e
 [[ "$nontty_rc" -eq 0 ]] || fail "non-TTY --one-line --ssh without --ssh-user should succeed"
-grep -Eq '^curl -kfsS https://[^/]+/[A-Za-z0-9_-]{8}\|sudo bash$' "$WORKDIR/nontty.out" || fail "non-TTY missing install command"
+python3 "$ROOT/tests/lib/entry_command.py" "$WORKDIR/nontty.out" >/dev/null || fail "non-TTY missing install command"
 if grep -qE 'SSH user[[:space:]]*:[[:space:]]*(ubuntu|root|stellar)\b' "$WORKDIR/nontty.out"; then
   fail "non-TTY invented an SSH username"
 fi
@@ -282,7 +282,7 @@ grep -q 'Managed Host name : seoul-groupware' "$WORKDIR/prompt.out" || fail "con
 ! grep -q 'Optional SSH login hint' "$WORKDIR/prompt.out" \
   || fail "blank username invented an SSH login hint"
 grep -qE 'Target[[:space:]]*:[[:space:]]*127.0.0.1:22' "$WORKDIR/prompt.out" || fail "confirmation target"
-grep -Eq '^curl -kfsS https://[^/]+/[A-Za-z0-9_-]{8}\|sudo bash$' "$WORKDIR/prompt.out" || fail "generated command missing install launcher"
+python3 "$ROOT/tests/lib/entry_command.py" "$WORKDIR/prompt.out" >/dev/null || fail "generated command missing install launcher"
 if grep -E 'FRP_SSH_USER=.ubuntu|Client SSH user: ubuntu|SSH user : ubuntu' \
   "$WORKDIR/prompt.out" "$WORKDIR/prompt.err"; then
   fail "prompt defaulted to ubuntu"
@@ -323,7 +323,7 @@ fi
 if grep -q '\\$' "$WORKDIR/oneline.out"; then
   fail "one-line used backslash continuation"
 fi
-CMD_LINE="$(grep -E '^curl -kfsS https://[^/]+/[A-Za-z0-9_-]{8}\|sudo bash$' "$WORKDIR/oneline.out")"
+CMD_LINE="$(python3 "$ROOT/tests/lib/entry_command.py" "$WORKDIR/oneline.out" --command)"
 [[ -n "$CMD_LINE" ]] || fail "fixed command missing"
 [[ "$(printf '%s\n' "$CMD_LINE" | wc -l)" == 1 ]] || fail "more than one install command"
 TICKET="$(extract_bootstrap_ticket "$WORKDIR/oneline.out")"
@@ -383,13 +383,12 @@ path.write_text(json.dumps(cfg, indent=2) + "\n")
 PY
 FRP_DEPLOY_TEST_ROOT="$TREE" python3 "$CREATE" --one-line --ssh --note "note;rm -rf /" \
   >"$WORKDIR/quoted.out"
-python3 - "$WORKDIR/quoted.out" <<'PY' || fail "command injection"
+PYTHONPATH="$ROOT/tests/lib" python3 - "$WORKDIR/quoted.out" <<'PY' || fail "command injection"
 from pathlib import Path
-import re,sys
+import sys,entry_command
 text=Path(sys.argv[1]).read_text()
 assert 'Zero-touch Agent command' in text
-cmd=next(line for line in text.splitlines() if line.startswith('curl -kfsS '))
-assert re.fullmatch(r'curl -kfsS https://[^/]+/[A-Za-z0-9_-]{8}\|sudo bash',cmd)
+cmd=entry_command.find(text)[0]
 assert ';uname' not in cmd and 'enroll;id' not in cmd
 assert 'zt1.' not in cmd and 'FRP_BOOTSTRAP_TICKET=' not in cmd
 assert 'note;rm -rf /' not in cmd
@@ -440,7 +439,7 @@ mod=importlib.util.module_from_spec(spec);loader.exec_module(mod)
 cfg=json.loads(Path(sys.argv[1]).read_text())
 assert mod.resolve_configured_installer_url(cfg)=='https://203.0.113.10:9443/artifacts/agent/bootstrap-client.sh'
 PY
-grep -Eq '^curl -kfsS https://[^/]+/[A-Za-z0-9_-]{8}\|sudo bash$' "$WORKDIR/derived.out" || fail "derived installer lost short handle"
+python3 "$ROOT/tests/lib/entry_command.py" "$WORKDIR/derived.out" >/dev/null || fail "derived installer lost short handle"
 if grep -qE 'raw\.githubusercontent\.com|github\.com/datarelay-labs|github\.com/fatedier' \
     "$WORKDIR/derived.out" "$WORKDIR/derived.err"; then
   fail "public installer fallback when deriving from allocator"

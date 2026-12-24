@@ -13,7 +13,7 @@ if [[ "${BASH_SOURCE[0]:-}" == "$0" ]]; then
   export PYTHONDONTWRITEBYTECODE=1
 fi
 cd "$(dirname "$0")/.."
-RELEASE_METADATA_RE='^(SHA256SUMS|SOURCE_STAMP|release-manifest\.json|dist/sbom\.spdx\.json|run-logs/)'
+RELEASE_METADATA_RE='^(SHA256SUMS(\.sig)?|SOURCE_STAMP|release-manifest\.json|dist/sbom\.spdx\.json|run-logs/)'
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
 git ls-files -z | grep -zvE "$RELEASE_METADATA_RE" | sort -z | xargs -0 sha256sum | LC_ALL=C sort -k2 >"$tmp"

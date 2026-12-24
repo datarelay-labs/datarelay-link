@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 import argparse
+import base64
+import hashlib
 import ipaddress
 import importlib.util
 import json
@@ -479,6 +481,61 @@ def entry_authority_for_cfg(cfg):
     return zt.entry_authority(server_config.bootstrap_authority(cfg))
 
 
+def entry_identity(authority, ca_file):
+    """How a new host recognizes this Server at its entry address: (TLS context, public key pin).
+
+    No pin: any host can verify the certificate by itself. A pin is returned
+    only for a certificate that is certainly ours: issued by this Server's CA, or
+    the very one this Server answers with on its own loopback address. Another
+    one means that something else answers there, and no command is issued.
+    """
+    import socket
+    import ssl
+    url = urlparse('https://' + authority)
+    host, port = url.hostname, url.port or 443
+    if _test_root() and host not in ('127.0.0.1', 'localhost', '::1'):
+        return None, ''
+
+    def leaf(context, address=host):
+        with socket.create_connection((address, port), 5) as raw:
+            with context.wrap_socket(raw, server_hostname=host) as tls:
+                return tls.getpeercert(True)
+
+    def key_pin(certificate):
+        from cryptography import x509
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        key = x509.load_der_x509_certificate(certificate).public_key()
+        return base64.b64encode(hashlib.sha256(key.public_bytes(
+            Encoding.DER, PublicFormat.SubjectPublicKeyInfo)).digest()).decode('ascii')
+
+    try:
+        own = ssl.create_default_context(cafile=str(ca_file))
+        try:
+            return own, key_pin(leaf(own))
+        except ssl.SSLError:
+            pass
+        public = ssl.create_default_context()
+        try:
+            leaf(public)
+            return public, ''
+        except ssl.SSLError:
+            pass
+        unverified = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        unverified.check_hostname, unverified.verify_mode = False, ssl.CERT_NONE
+        seen = leaf(unverified)
+        try:
+            local = leaf(unverified, '127.0.0.1')
+        except OSError:
+            local = None
+        if seen == local:
+            return unverified, key_pin(seen)
+    except (OSError, ValueError) as exc:
+        fail('Bootstrap HTTPS endpoint is not reachable (%s); no enrollment was issued. Run sudo drlink system diagnostics '
+             'and, if the Server configuration needs to be reconciled, sudo drlink system synchronize.' % exc)
+    fail('https://%s answers with a certificate that is neither publicly trusted for this name nor from this Server; '
+         'no enrollment was issued. Check the address and what answers there.' % authority)
+
+
 def validate_zero_touch_prerequisites(cfg, platform, installer, ca_fp):
     """Verify entry routing and downstream installer readiness without issuance."""
     import ssl
@@ -495,16 +552,13 @@ def validate_zero_touch_prerequisites(cfg, platform, installer, ca_fp):
     ca_file = remap(str(cfg.get('tls_ca_cert') or '/etc/drlink/pki/ca.crt'))
     if not ca_fp or not ca_file.is_file() or fingerprint_from_cert(ca_file) != ca_fp:
         fail('allocator CA SHA256 fingerprint is unavailable or inconsistent; no enrollment was issued')
+    context, pin = entry_identity(authority, ca_file)
     if not _test_root():
         class NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, req, fp, code, msg, headers, newurl):
                 return None
-        # This probe carries no credential. Like the fixed Stage-0 command it
-        # intentionally tests routing, not TLS peer identity.
         opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}),
-            urllib.request.HTTPSHandler(context=ssl._create_unverified_context()),
-            NoRedirect())
+            urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context), NoRedirect())
         try:
             with opener.open('https://' + authority + '/ZT000000', timeout=5):
                 fail('unexpected Bootstrap route response; no enrollment was issued')
@@ -519,7 +573,13 @@ def validate_zero_touch_prerequisites(cfg, platform, installer, ca_fp):
     preflight_installer_url(
         installer, label='Agent installer URL', strict_https=not bool(_test_root()),
         ca_file=ca_file if zt.same_https_origin(installer, allocator) and not _test_root() else None)
-    return authority
+    return authority, pin
+
+
+def entry_script(alloc_mod, cfg, platform, locator, customer_proxy=''):
+    """The script this Server will answer the entry command with, which carries its digest."""
+    script = alloc_mod.render_bootstrap_script(cfg, platform, None, entry_locator=locator, customer_proxy=customer_proxy)
+    return script or ('# a test tree without artifacts\n' if _test_root() else '')
 
 
 _ZT = None
@@ -1016,15 +1076,19 @@ def print_manual(cfg, record, ttl, public_host, control_public, allocator, ca_fp
     print()
 
 
-def print_entry_command(authority, locator, platform, ttl, ticket_id,
+def print_entry_command(authority, locator, platform, ttl, ticket_id, script, pin,
                         client_name='', note='', management_only=False, proxy=''):
     zt = _zt()
     try:
         if zt is None:
             raise ValueError('Zero-Touch helper unavailable')
-        command = zt.render_entry_command(authority, locator, platform, proxy=proxy)
+        if not script:
+            raise ValueError('this Server cannot serve the installation script; run sudo drlink system diagnostics')
+        command = zt.render_entry_command(authority, locator, platform, proxy=proxy, pin=pin,
+                                          digest=zt.entry_script_digest(script, platform))
     except ValueError as exc:
-        fail(str(exc))
+        fail('%s. Enrollment %s was issued without a command; revoke it with sudo drlink revoke enrollment %s.'
+             % (exc, ticket_id, ticket_id))
     print()
     print('Zero-touch Agent command')
     print('========================')
@@ -1039,7 +1103,9 @@ def print_entry_command(authority, locator, platform, ttl, ticket_id,
         print('Note: %s' % note)
     print('Run this single line in elevated PowerShell.' if platform == 'windows'
           else 'Send this single line to the remote user.')
-    print('The initial HTTPS fetch does not authenticate the TLS peer.')
+    print('It runs only the script this Server issued: it checks %s and the SHA-256 of the script.'
+          % ('the key of the Server certificate' if pin else 'the Server certificate'))
+    print('After an update of this Server or a new certificate, create a new command.')
     print('This command grants one automatic registration to the first valid Agent claim. Share it privately.')
     print('No additional customer command or Enrollment Code is required.')
     if proxy:
@@ -1166,7 +1232,7 @@ def main(argv=None):
 
     # Re-check the same gate at issuance: a Server setting or certificate may
     # have changed while the user was filling out the guided service draft.
-    authority = validate_zero_touch_prerequisites(cfg, platform, installer, ca_fp)
+    authority, pin = validate_zero_touch_prerequisites(cfg, platform, installer, ca_fp)
 
     alloc_mod = load_allocator()
     if alloc_mod is None:
@@ -1235,7 +1301,8 @@ def main(argv=None):
 
     ticket_id = str(ticket_record.get('id') or '')
     locator = str(ticket_record.get('_entry_locator') or '')
-    print_entry_command(authority, locator, platform, ttl, ticket_id,
+    script = entry_script(alloc_mod, issuance_cfg, platform, locator, entry_proxy)
+    print_entry_command(authority, locator, platform, ttl, ticket_id, script, pin,
                         client_name=client_name, note=note, management_only=not services,
                         proxy=entry_proxy)
     try:

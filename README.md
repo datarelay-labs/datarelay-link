@@ -173,7 +173,7 @@ set enrollment zero-touch
 
 (or Guided menu → Managed Hosts → Connect a Managed Host)
 
-The fixed eight-character entry target is `curl -kfsS https://remote.xdr.ooo/A3xK9mP2|sudo bash` (Linux/macOS) or `iex(curl.exe -kfsS https://remote.xdr.ooo/A3xK9mP2|Out-String)` (administrator PowerShell). Public/private HTTPS use the same form; no client-side DataRelay prerequisite. Issuance authorizes one automatic first-claim registration; share the short command privately. Later stages handle downloads, verification, enrollment and retry. Initial TLS peer authentication is not provided by `-k`; see [the canonical contract](docs/ZERO_TOUCH_REGRESSION_CONTROL.md). This target is pending product qualification.
+The Server issues one line with a fixed eight-character entry target, for example `https://remote.xdr.ooo/A3xK9mP2`: `sudo bash -c '…'` for Linux/macOS or a line for administrator PowerShell. Public/private HTTPS use the same form; no client-side DataRelay prerequisite. Issuance authorizes one automatic first-claim registration; share the short command privately. Later stages handle downloads, verification, enrollment and retry. The command accepts only this Server and only the script it issued: curl verifies the Server certificate, or for a private certificate the public key in the command, and the SHA-256 is checked before the first line runs. After an update of the Server or a new certificate, create a new command. See [the canonical contract](docs/ZERO_TOUCH_REGRESSION_CONTROL.md). This target is pending product qualification.
 
 After a Managed Host enrolls and a Remote Service is enabled, operators connect with the reserved public endpoint:
 

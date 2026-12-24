@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Automatic first-claim enrollment: isolated allocator, real P-256 signatures."""
+import sys
 import importlib.util
 import json
 import hashlib
@@ -16,6 +17,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests" / "lib"))
+import entry_command  # noqa: E402
 spec = importlib.util.spec_from_file_location("bootstrap_fixture", ROOT / "tests/test-bootstrap-ticket.py")
 fixture = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixture)
@@ -168,15 +171,10 @@ class EntryApproval(unittest.TestCase):
                 "--one-line","--platform",platform,"--client-name","fixture-"+platform],
                 env=env, capture_output=True, text=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stderr)
-            pattern = (r"iex\(curl\.exe -kfsS https://" + re.escape(host) +
-                       r"/([A-Za-z0-9_-]{8})\|Out-String\)" if platform == "windows" else
-                       r"curl -kfsS https://" + re.escape(host) +
-                       r"/([A-Za-z0-9_-]{8})\|sudo bash")
-            commands = [line for line in result.stdout.splitlines() if re.fullmatch(pattern,line)]
-            self.assertEqual(len(commands), 1, result.stdout)
+            _, entry = entry_command.find(result.stdout, host, platform)
             self.assertNotIn("bt1.", result.stdout)
             self.assertNotIn("/i/", result.stdout)
-            locator = re.fullmatch(pattern,commands[0]).group(1)
+            locator = entry["locator"]
             self.assertEqual(self.a._entry_active_ticket(locator)[0]["entry_approval"]["platform"],platform)
         # Windows entry is selected by issuance rather than query/user agent.
         _, _, win = self.a.issue_bootstrap_ticket(self.env.ssh_services(), 600, entry_platform="windows")
@@ -380,8 +378,8 @@ exit $rc
         import frp_audit,frp_doctor,frp_support_bundle
         for raw in ("GET /"+self.locator+" HTTP/1.1",
                     "https://remote.example/"+self.locator,
-                    MOD.ZT.render_entry_command("remote.example",self.locator,"linux"),
-                    MOD.ZT.render_entry_command("remote.example",self.locator,"windows"),
+                    MOD.ZT.render_entry_command("remote.example",self.locator,"linux",digest="0"*64),
+                    MOD.ZT.render_entry_command("remote.example",self.locator,"windows",digest="0"*64),
                     "FRP_BOOTSTRAP_LOCATOR="+self.locator):
             for redact in (MOD.ZT.redact_text,frp_doctor.redact,frp_support_bundle.redact_text,
                            lambda x:frp_audit._redact({"message":x})["message"]):
