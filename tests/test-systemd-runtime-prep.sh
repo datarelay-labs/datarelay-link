@@ -46,7 +46,10 @@ static_unit() {
   local unit="$1" base rw_line pre
   base="$(basename "$unit")"
   pre="$(grep -E '^ExecStartPre=' "$unit" || true)"
-  [[ "$pre" == *"/run/drlink"* ]] || return 0
+  # Only the shared /run/drlink itself: a unit's own RuntimeDirectory, such as
+  # /run/drlink-frps, is made writable by systemd and needs no ReadWritePaths.
+  local shared='/run/drlink(/|[^A-Za-z0-9_.-]|$)'
+  [[ "$pre" =~ $shared ]] || return 0
   grep -q '^ProtectSystem=strict$' "$unit" || fail "$base lost ProtectSystem=strict"
   grep -q '^NoNewPrivileges=true$' "$unit" || fail "$base lost NoNewPrivileges"
   rw_line="$(grep -E '^ReadWritePaths=' "$unit" || true)"
@@ -63,14 +66,18 @@ static_unit() {
 shopt -s nullglob
 units=("$ROOT"/server/*.service)
 [[ ${#units[@]} -gt 0 ]] || fail "no unit files"
-checked=0
+# The units that prepare the shared /run/drlink, by name: a unit that stops
+# preparing it, or a new one that starts to, must be decided here and not pass
+# by a count.
+expected="drlink-access.service drlink-allocator.service drlink-egress.service drlink-frontend.service drlink-tcp-egress.service"
+checked=""
 for unit in "${units[@]}"; do
-  if grep -q '/run/drlink' "$unit" && grep -q '^ProtectSystem=strict$' "$unit"; then
+  if grep -E '^ExecStartPre=' "$unit" | grep -qE '/run/drlink(/|[^A-Za-z0-9_.-]|$)'; then
     static_unit "$unit"
-    checked=$((checked + 1))
+    checked="${checked:+$checked }$(basename "$unit")"
   fi
 done
-[[ "$checked" -ge 9 ]] || fail "expected the hardened runtime-prep units, found $checked"
+[[ "$checked" == "$expected" ]] || fail "units that prepare /run/drlink: expected [$expected], found [$checked]"
 pass "STATIC_RUNTIME_PREP_COVERAGE"
 
 if [[ ! -d /run/systemd/system ]] || ! command -v systemctl >/dev/null 2>&1; then
