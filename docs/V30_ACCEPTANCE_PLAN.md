@@ -107,6 +107,10 @@ Person A, person B and a third account C connect their own ChatGPT or Claude to 
 real Agent of each platform among them. Record latency and CPU; set limits from the
 measured values.
 
+The workflow `v30-native-install` runs the script with virtual hosts on every push. It
+checks that no request, change or audit event is lost. A shared runner is not the reference
+Server, so its latency and CPU set no limit.
+
 ### Stage 6: Web with people
 
 | ID | Check | Expected |

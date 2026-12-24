@@ -86,3 +86,18 @@ jobs:
             echo '::endgroup::'
           done
           exit 1
+  management-load:
+    name: management load, 100 virtual hosts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      # actions/checkout@v4.2.2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Measure at 1, 10, 50 and 100 hosts
+        run: |
+          set -o pipefail
+          python3 tests/qualify-100-host.py --out /tmp/load.json | tail -n 60
+          python3 -m json.tool /tmp/load.json | tail -n 300
