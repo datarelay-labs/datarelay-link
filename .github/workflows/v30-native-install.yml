@@ -22,6 +22,10 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-26.04]
         stage: [install, upgrade]
+        include:
+          # This image has a proxy of its own that uses port 443 now and then.
+          - os: ubuntu-26.04
+            control_port: 8443
     env:
       V24_SOURCE: 93224ea763684e1975107aa5aab180f85b7fb98e
     steps:
@@ -61,6 +65,7 @@ jobs:
           FRP_E2E_SKIP_POWER_LOSS: 'YES'
           FRP_E2E_UPGRADE_DISPOSABLE: 'YES'
           FRP_E2E_UPGRADE_REHEARSAL: 'YES'
+          FRP_E2E_CONTROL_PORT: ${{ matrix.control_port }}
           STAGE: ${{ matrix.stage }}
           FRP_E2E_OUT_DIR: /tmp/v30-native-install
         run: |
@@ -71,6 +76,7 @@ jobs:
           esac
           [[ "$rc" != 3 ]] || exit 0
           sudo ss -ltnp
+          sudo journalctl -q --no-pager -n 80 -u drlink-egress -u drlink-tcp-egress -u drlink-server -u drlink-access
           systemctl list-units --no-pager --plain 'drlink-*' 'nginx*' 'apache*' || true
           for log in /tmp/v30-native-install/*.{log,txt,json}; do
             echo "::group::$(basename "$log")"

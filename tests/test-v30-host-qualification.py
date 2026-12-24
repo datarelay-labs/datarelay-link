@@ -36,6 +36,7 @@ def answer(name, **facts):
 def flag(name): return os.path.exists(os.path.join(state, name))
 if "test -e /etc/drlink" in command: sys.exit(0 if wrong == "present" else 1)
 if "sysrq" in command: open(os.path.join(state, "booted"), "w").close(); sys.exit(255)
+if command == "sudo bash -s": sys.exit(1 if wrong == "cold" else 0)
 if "boot_id" in command: print("boot-2" if flag("booted") else "boot-1"); sys.exit(0)
 if command.startswith("sudo python3 - running"):
     server = 20 if wrong == "core-restarted" and flag("web") else 10
@@ -132,13 +133,13 @@ class InstallScriptTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout[-3000:])
         self.assertEqual(set(gates.values()), {"PASS"})
         self.assertEqual(set(gates), {"I-01", "I-02", "I-03_CORE", "I-03_WEB", "I-04_CORE", "I-04_WEB",
-                                      "I-05", "I-07", "I-08", "I-09", "R-05", "HEAD_UNCHANGED"})
+                                      "I-05", "I-07", "I-08", "I-09", "I-10", "R-05", "HEAD_UNCHANGED"})
         self.assertNotIn("SECRETVALUE", self.log + done.stdout)
 
     def test_each_wrong_answer_fails_its_item(self):
         cases = (("units", "I-03_CORE"), ("files", "I-04_CORE"), ("web-absent", "I-01"),
                  ("core-restarted", "I-02"), ("web-removal", "I-07"), ("agent", "I-08"), ("agent-reason", "I-08"),
-                 ("removed", "I-09"), ("database", "R-05"))
+                 ("removed", "I-09"), ("cold", "I-10"), ("database", "R-05"))
         with ThreadPoolExecutor(4) as pool:
             results = list(pool.map(lambda case: self.run_script(case[0]), cases))
         for (wrong, item), (done, gates) in zip(cases, results):

@@ -169,6 +169,22 @@ if grep -qiE 'server_token|auth.token|BEGIN .*PRIVATE KEY|enrollment' "$WORKDIR/
 fi
 pass "SERVER_ALLOCATOR_DIAGNOSTICS"
 
+# --- A service that ends and is started again looks active at any moment. It is not ready.
+(
+  STARTS="$WORKDIR/starts"; echo 0 >"$STARTS"; LOOPING=1; export FRP_UNIT_STABLE_SEC=0.05
+  frp_server_systemctl() {
+    case "$1" in
+      is-active) return 0 ;;
+      show) [[ "$LOOPING" == 0 ]] || echo $(($(cat "$STARTS") + 1)) >"$STARTS"; echo "MainPID=$(cat "$STARTS")" ;;
+      *) echo "MOCK-SYSTEMCTL ${*}" ;;
+    esac
+  }
+  if frp_wait_unit_active drlink-egress >"$WORKDIR/loop.out" 2>&1; then exit 1; fi
+  grep -q 'drlink-egress did not stay active' "$WORKDIR/loop.out" || exit 1
+  LOOPING=0; frp_wait_unit_active drlink-egress
+) || fail "a service in a restart loop counts as ready"
+pass "SERVER_UNIT_RESTART_LOOP_NOT_READY"
+
 # --- Installer no longer assumes a fixed 2s sleep.
 if grep -nE '^[[:space:]]*sleep[[:space:]]+2[[:space:]]*$' "$ROOT/install-server.sh"; then
   fail "install-server.sh still has a fixed sleep 2"

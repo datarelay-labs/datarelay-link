@@ -461,6 +461,18 @@ def reapply_egress_runtime_permissions(
             pass
         return _setfacl_user(path, perms)
 
+    def _grant_database_file(path: Path) -> None:
+        # By group, not by ACL: SQLite gives its side files the owner and mode of the
+        # database when it makes them again, but no ACL.
+        if gid is None:
+            _acl_grant_file(path, "r--")
+            return
+        try:
+            os.chown(path, 0, gid)
+            os.chmod(path, 0o640)
+        except OSError:
+            pass
+
     # Probe ACL support on a real path (parent or target file).
     probe = None
     if parent_dirs:
@@ -493,7 +505,7 @@ def reapply_egress_runtime_permissions(
             Path(str(control_db_path) + "-shm"),
         ):
             if path.is_file():
-                _acl_grant_file(path, "r--")
+                _grant_database_file(path)
         # Runtime contains mixed-sensitivity projections.  The client inventory
         # is critical allocator state and must remain root-only.  Egress only
         # needs the Internet Access projection; grant traverse-only on the

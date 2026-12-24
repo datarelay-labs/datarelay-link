@@ -755,17 +755,25 @@ frp_print_unit_diagnostics() {
 
 frp_wait_unit_active() {
   local unit="$1"
-  local timeout interval start now
+  local timeout interval start now pid
   timeout="$(frp_allocator_ready_timeout_sec)"
   interval="$(frp_allocator_ready_interval_sec)"
   start="$(date +%s)"
   while true; do
     if frp_server_systemctl is-active --quiet "$unit"; then
-      return 0
+      # systemd calls a service active as soon as its process exists. One that cannot
+      # open its port or its files ends a moment later and is started again, so the
+      # same process must still be there.
+      pid="$(frp_server_systemctl show -p MainPID "$unit" 2>/dev/null || true)"
+      frp_server_sleep "${FRP_UNIT_STABLE_SEC:-3}"
+      if frp_server_systemctl is-active --quiet "$unit" &&
+        [[ "$(frp_server_systemctl show -p MainPID "$unit" 2>/dev/null || true)" == "$pid" ]]; then
+        return 0
+      fi
     fi
     now="$(date +%s)"
     if (( now - start >= timeout )); then
-      echo "ERROR: ${unit} did not become active within ${timeout} seconds" >&2
+      echo "ERROR: ${unit} did not stay active within ${timeout} seconds" >&2
       frp_print_unit_diagnostics "$unit"
       return 1
     fi

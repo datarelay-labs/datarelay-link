@@ -73,10 +73,12 @@ class CopyTests(unittest.TestCase):
         new.close()
         self.assertTrue(TXN.control_db_changed(self.root, self.snap))
         TXN.restore_control_db(self.root, self.snap)
+        self.assertEqual([p.name for p in self.db.parent.iterdir()], ["drlink.db"])
+        # Bytes 18 and 19 are 2 in write-ahead mode, which a reader without write access needs.
+        self.assertEqual(self.db.read_bytes()[18:20], b"\x02\x02")
         self.assertFalse(TXN.control_db_changed(self.root, self.snap))
         self.assertEqual(content(self.db), before)
         self.assertEqual(self.db.stat().st_mode & 0o777, 0o640)
-        self.assertEqual([p.name for p in self.db.parent.iterdir()], ["drlink.db"])
 
     def test_a_database_in_use_is_not_replaced(self):
         make_v2_database(self.db).close()

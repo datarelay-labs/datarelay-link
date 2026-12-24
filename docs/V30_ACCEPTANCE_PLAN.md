@@ -42,7 +42,7 @@ python3 tests/qualify-100-host.py --seconds 60 --out qualify-100.json
 
 ### Stage 1: native install and privileges
 
-`tests/run-v30-native-install-acceptance.sh` does I-01 to I-05, I-07 to I-09 and R-05 on one
+`tests/run-v30-native-install-acceptance.sh` does I-01 to I-05, I-07 to I-10 and R-05 on one
 disposable Server host. I-06 is `tests/test-web-host-lifecycle.sh`.
 
 | ID | Check | Expected |
@@ -56,6 +56,7 @@ disposable Server host. I-06 is `tests/test-web-host-lifecycle.sh`.
 | I-07 | Remove the Web package | only Web files, units and accounts go; Core data stays |
 | I-08 | Run an Agent install command on the Server host | refused with the reason; no Agent file; Core keeps working (one installation has one role) |
 | I-09 | Remove everything, install again | no leftovers; clean first start |
+| I-10 | Stop every service, then start the egress services first | all run; the egress account can read the database |
 
 ### Stage 2: upgrade and recovery
 

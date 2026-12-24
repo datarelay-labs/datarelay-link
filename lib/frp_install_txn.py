@@ -13,6 +13,7 @@ Managed project-file lists come from server-project-files.manifest.
 from __future__ import annotations
 
 import argparse
+import grp
 import json
 import os
 import shutil
@@ -328,9 +329,22 @@ def restore_control_db(root, dest):
             conn.close()
     staged = live.with_name(live.name + '.rollback.tmp')
     shutil.copyfile(str(copy), str(staged))
+    # Every version keeps this database in write-ahead mode. The egress services can
+    # only read it, so they could not switch it back themselves.
+    conn = _open_db(staged, 'rw')
+    try:
+        conn.execute('PRAGMA journal_mode=WAL')
+    finally:
+        conn.close()
+    uid, gid, mode = owner['uid'], owner['gid'], owner['mode']
     if os.geteuid() == 0:
-        os.chown(str(staged), owner['uid'], owner['gid'])
-    os.chmod(str(staged), owner['mode'])
+        # An access list does not come along with the copy. The group does the same.
+        try:
+            gid, mode = grp.getgrnam('drlink-egress').gr_gid, 0o640
+        except KeyError:
+            pass
+        os.chown(str(staged), uid, gid)
+    os.chmod(str(staged), mode)
     _fsync(staged)
     for suffix in ('-wal', '-shm'):
         extra = live.with_name(live.name + suffix)

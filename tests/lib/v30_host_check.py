@@ -55,6 +55,7 @@ ALL_PATHS = SERVER_PATHS + (
     "/usr/local/bin/drlink",
 )
 WEB_PORT = 8741
+DATABASE = "/var/lib/drlink/drlink.db"
 
 
 def run(*argv):
@@ -193,6 +194,12 @@ def check_running():
     timer = "drlink-audit-ingest.timer"
     if os.path.exists("/etc/systemd/system/" + timer) and run("systemctl", "is-active", timer).stdout.strip() != "active":
         problems.append("%s is not running" % timer)
+    if account_exists("drlink-egress") and os.path.exists(DATABASE):
+        # The account of the gateways, not root: it cannot make the side files of SQLite.
+        read = "import sqlite3; sqlite3.connect('file:%s?mode=ro', uri=True).execute('SELECT COUNT(*) FROM policy_rules').fetchone()" % DATABASE
+        done = run("runuser", "-u", "drlink-egress", "--", "/usr/bin/python3", "-c", read)
+        if done.returncode:
+            problems.append("drlink-egress cannot read the database: %s" % (done.stderr.strip().splitlines() or ["?"])[-1])
     if "drlink-server.service" not in pids:
         problems.append("drlink-server.service is not running")
     return {"pids": pids}, problems

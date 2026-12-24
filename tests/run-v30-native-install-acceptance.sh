@@ -9,7 +9,7 @@
 # Optional: DRLINK_WEB_PACKAGE_DIR, an unpacked Web package of the candidate. Without
 # it the package is staged from the source tree. FRP_E2E_SKIP_POWER_LOSS=YES leaves out the
 # reset, for a host that cannot come back from one: R-05 is then NOT_RUN and the result is
-# never PASS but PARTIAL (exit 3).
+# never PASS but PARTIAL (exit 3). FRP_E2E_CONTROL_PORT replaces port 443 of the Server.
 set -uo pipefail
 V30_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$V30_ROOT/tests/lib/prod-qual-common.sh"
@@ -48,7 +48,7 @@ stop() { pq_note "Stopped: $1"; finish; }
 
 install_core() {
   v30_run_script "$HOST" "$V30_ROOT/dist/bootstrap-server.sh" "$1" \
-    "FRP_NONINTERACTIVE=1 FRP_PUBLIC_IP='$FRP_E2E_SERVER_IP' FRP_PUBLIC_HOST='$FRP_E2E_PUBLIC_HOSTNAME' FRP_PUBLIC_HOSTNAME='$FRP_E2E_PUBLIC_HOSTNAME' FRP_RELEASE_CHANNEL=development"
+    "FRP_NONINTERACTIVE=1 FRP_PUBLIC_IP='$FRP_E2E_SERVER_IP' FRP_PUBLIC_HOST='$FRP_E2E_PUBLIC_HOSTNAME' FRP_PUBLIC_HOSTNAME='$FRP_E2E_PUBLIC_HOSTNAME' FRP_RELEASE_CHANNEL=development${FRP_E2E_CONTROL_PORT:+ FRP_CONTROL_PORT=$FRP_E2E_CONTROL_PORT}"
 }
 core_healthy() {
   v30_wait_running "$HOST" "$OUT/$1-running.json" &&
@@ -125,6 +125,25 @@ power_loss() {
     python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if 0 < d["saved"] < 400 else 1)' "$OUT/after-power-loss-database.json"
 }
 if [[ "${FRP_E2E_SKIP_POWER_LOSS:-}" == YES ]]; then pq_gate R-05 NOT_RUN; else gate R-05 power_loss; fi
+
+# --- Start from nothing -----------------------------------------------------------
+# Every service stopped, the database closed by its last user, then the services that may
+# only read it start first.
+cold_start() {
+  pq_ssh "$HOST" 'sudo bash -s' >"$OUT/cold-start.txt" 2>&1 <<'SH' || return 1
+set -eu
+units="$(systemctl list-units --plain --no-legend --state=active "drlink-*" | awk '{print $1}')"
+systemctl stop $units
+drlink show network-objects >/dev/null
+echo "side files: $(ls /var/lib/drlink | grep -c 'drlink.db-' || true)"
+systemctl start drlink-egress.service drlink-tcp-egress.service
+sleep 4
+systemctl is-active drlink-egress.service drlink-tcp-egress.service
+systemctl start $units
+SH
+  core_healthy cold-start
+}
+gate I-10 cold_start
 
 # --- Removal --------------------------------------------------------------------
 # One installation has one role: a Server refuses to become an Agent as well.

@@ -1706,7 +1706,8 @@ frp_write_compatible_systemd_unit() {
     return 0
   fi
   tmp="$(mktemp)"
-  grep -vE '^(NoNewPrivileges|ProtectSystem|ReadWritePaths|ReadOnlyPaths)=' "$src" >"$tmp"
+  # Without the sandbox the "+" prefix (systemd 231) is not needed either.
+  sed -E '/^(NoNewPrivileges|ProtectSystem|ReadWritePaths|ReadOnlyPaths)=/d; s/^ExecStartPre=\+/ExecStartPre=/' "$src" >"$tmp"
   install -m 0644 "$tmp" "$dest"
   rm -f "$tmp"
 }
