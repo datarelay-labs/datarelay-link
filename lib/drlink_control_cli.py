@@ -359,7 +359,7 @@ def dispatch(tokens, *, root=None, plane: Optional[ControlPlane] = None, client_
 
 _NOT_A_COMMAND = re.compile(
     r"(ERROR:\s*)?(Usage\b|Unexpected arguments?\b|Unknown [\w ]+ view\b|Unknown command\b|Missing [\w ]+\.|"
-    r"[\w ]+ is incomplete\.|[\w ]+ filter '\w+' requires a value)", re.I)
+    r"[\w ]+ is incomplete\.|[\w ]+ filter '\w+' requires a value|Duplicate field\b|Contradictory or duplicate |[\w -]+ does not accept ')", re.I)
 
 
 def _refuse(reason) -> int:
