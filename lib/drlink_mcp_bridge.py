@@ -42,7 +42,7 @@ HANDSHAKE_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-1
 LATEST_HANDSHAKE_VERSION = "2025-11-25"
 MCP_TRANSPORT = "streamable-http"
 MCP_SERVER_NAME = "data-relay-link"
-MCP_SERVER_VERSION = "2.4.0"
+MCP_SERVER_VERSION = "3.0.0"
 MCP_SERVER_TITLE = "Data Relay Link"
 MCP_INSTRUCTIONS = (
     "Data Relay Link MCP Bridge. Tools operate on Managed Hosts authorized by "

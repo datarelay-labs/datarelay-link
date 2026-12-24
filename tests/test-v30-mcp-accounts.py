@@ -331,6 +331,12 @@ class SignInTests(Fixture):
         with self.assertRaisesRegex(ControlPlaneError, "revoked or not VERIFIED"):
             self.plane.approve_oauth_pending(pending["id"], "alice")
 
+    def test_the_server_reports_the_product_version(self):
+        version = dict(
+            line.split("=", 1) for line in (ROOT / "VERSION").read_text().splitlines() if "=" in line
+        )["PROJECT_VERSION"]
+        self.assertEqual(BRIDGE.MCP_SERVER_VERSION, version)
+
     def test_code_is_single_use(self):
         MCP.create_account(self.plane, "alice")
         client_id = self.shared_client()

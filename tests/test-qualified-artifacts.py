@@ -24,7 +24,7 @@ def fail(name, detail=""):
 
 
 def test_pin():
-    assert qa.DRLINK_VERSION == "2.4.0"
+    assert qa.DRLINK_VERSION == "3.0.0"
     assert qa.FRP_VERSION == "0.71.0"
     assert qa.FRP_UPSTREAM_TAG == "v0.71.0"
     assert qa.FRP_UPSTREAM_COMMIT == "4a23aa181c1d7e28eecaa8216024ed753b9d27c8"

@@ -155,7 +155,7 @@ curl -fsS "http://127.0.0.1:${PORT}/artifacts/manifest.json" >"$WORKDIR/manifest
 python3 - "$WORKDIR/manifest.json" <<'PY' || fail "served manifest"
 import json,sys
 data=json.load(open(sys.argv[1], encoding="utf-8"))
-assert data["drlink_version"]=="2.4.0"
+assert data["drlink_version"]=="3.0.0"
 assert data["frp_version"]=="0.71.0"
 assert data["frp_upstream_commit"]=="4a23aa181c1d7e28eecaa8216024ed753b9d27c8"
 PY

@@ -102,7 +102,7 @@ ssh_server 'sudo python3 - <<'"'"'PY'"'"'
 import json
 from pathlib import Path
 data = json.loads(Path("/usr/local/share/drlink/artifacts/manifest.json").read_text())
-assert data["drlink_version"] == "2.4.0"
+assert data["drlink_version"] == "3.0.0"
 assert data["frp_version"] == "0.71.0"
 assert data["frp_upstream_commit"] == "4a23aa181c1d7e28eecaa8216024ed753b9d27c8"
 assert Path("/usr/local/share/drlink/artifacts/agent/bootstrap-client.sh").is_file()
@@ -160,7 +160,7 @@ python3 - "$OUT_DIR/e2e-manifest.json" <<'PY' || fail "client manifest"
 import json,sys
 data=json.load(open(sys.argv[1], encoding="utf-8"))
 assert data["frp_version"]=="0.71.0"
-assert data["drlink_version"]=="2.4.0"
+assert data["drlink_version"]=="3.0.0"
 PY
 
 note "E2E-B/C creating Zero-Touch enrollment and installing into an isolated test root"
