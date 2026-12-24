@@ -2828,6 +2828,9 @@ system certificate preflight
 system update product
 system update engine
 system update check-engine
+system update check-rollback
+system update rollback
+system execution [status|configure|withdraw]
 system support-bundle
 system uninstall
 ```

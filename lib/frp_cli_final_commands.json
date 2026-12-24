@@ -1483,7 +1483,7 @@
     "examples": [
       "set remote-access <RULE>",
       "set remote-access block-partner mode blacklist source partner-office destination ubuntu-prod service ssh enabled",
-      "set remote-access block-partner mode blacklist source partner-office destination ubuntu-prod service ssh enabled expires 24h",
+      "set remote-access allow-partner mode whitelist source partner-office destination ubuntu-prod service ssh enabled expires 24h",
       "set remote-access enabled",
       "set remote-access disabled"
     ],
@@ -2288,14 +2288,18 @@
       "system certificate status",
       "system certificate preflight",
       "system certificate remote-service status",
-      "system certificate remote-service wildcard set cloudflare [staging]",
+      "system certificate remote-service wildcard set cloudflare",
+      "system certificate remote-service wildcard set cloudflare staging",
       "system certificate remote-service wildcard status",
       "system certificate remote-service wildcard check",
       "system certificate remote-service wildcard renew",
       "system certificate remote-service wildcard remove",
-      "system certificate remote-service issue <FQDN> [auto-renew]",
-      "system certificate remote-service renew <FQDN> <REVISION> [auto-renew]",
-      "system certificate remote-service import <CERT> <KEY> [CHAIN]",
+      "system certificate remote-service issue <FQDN>",
+      "system certificate remote-service issue <FQDN> auto-renew",
+      "system certificate remote-service renew <FQDN> <REVISION>",
+      "system certificate remote-service renew <FQDN> <REVISION> auto-renew",
+      "system certificate remote-service import <CERT> <KEY>",
+      "system certificate remote-service import <CERT> <KEY> <CHAIN>",
       "system certificate remote-service import-origin-trust <NAME> <CA>",
       "system certificate remote-service rollback <SCOPE> <REVISION>",
       "system certificate remote-service revoke <SCOPE> <REVISION>"
@@ -2350,7 +2354,8 @@
     "summary": "Import and activate an MCP certificate",
     "detail": "Import matching certificate/key material and activate it after validation. The explicit command authorizes certificate activation and required service changes; no additional confirmation is used. Activation may interrupt MCP connections. Afterwards inspect system certificate status and system diagnostics.",
     "examples": [
-      "system certificate import <CERT> <KEY> [CHAIN]"
+      "system certificate import <CERT> <KEY>",
+      "system certificate import <CERT> <KEY> <CHAIN>"
     ],
     "args": [
       {
@@ -2488,7 +2493,8 @@
     "summary": "Import a certificate for published names",
     "detail": "Validate a certificate and its private key and serve them. A certificate for exactly one name is preferred over a wildcard. Existing connections stay; no MCP change.",
     "examples": [
-      "system certificate remote-service import <CERT> <KEY> [CHAIN]"
+      "system certificate remote-service import <CERT> <KEY>",
+      "system certificate remote-service import <CERT> <KEY> <CHAIN>"
     ],
     "args": [
       {
@@ -2529,7 +2535,8 @@
     "summary": "Issue an exact Remote Service certificate",
     "detail": "Obtain a certificate for one published name; the authority connects to TCP/80 of this Server. Existing connections stay. auto-renew renews it automatically.",
     "examples": [
-      "system certificate remote-service issue <FQDN> [auto-renew]"
+      "system certificate remote-service issue <FQDN>",
+      "system certificate remote-service issue <FQDN> auto-renew"
     ],
     "args": [
       {
@@ -2567,7 +2574,8 @@
     "summary": "Renew the certificate of one published name",
     "detail": "Renew one certificate now, by the revision that status shows. Existing connections stay. auto-renew renews it automatically from then on.",
     "examples": [
-      "system certificate remote-service renew <FQDN> <REVISION> [auto-renew]"
+      "system certificate remote-service renew <FQDN> <REVISION>",
+      "system certificate remote-service renew <FQDN> <REVISION> auto-renew"
     ],
     "args": [
       {
@@ -2719,7 +2727,8 @@
     "summary": "Automatic wildcard certificate through a DNS provider",
     "detail": "One certificate for all names below the publication domain, proven by a DNS record that this Server makes and removes through the provider's API, and renewed automatically. The API token is asked for without echo, or read from standard input; it is never an argument. It needs Zone Read and DNS Edit for this one zone. No other DNS record is changed. staging uses the test authority, which browsers do not trust.",
     "examples": [
-      "system certificate remote-service wildcard set cloudflare [staging]"
+      "system certificate remote-service wildcard set cloudflare",
+      "system certificate remote-service wildcard set cloudflare staging"
     ],
     "args": [
       {

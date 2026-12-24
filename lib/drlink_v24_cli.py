@@ -1184,9 +1184,11 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         return _show_policy(plane, "internet", rest)
     if res == "ai-access":
         _require_server(plane, "AI Access policy")
-        if len(rest) > 2:
-            raise ControlPlaneError("Usage: show ai-access [RULE]")
-        return _show_ai_policy(plane, rest)
+        # "impact" is accepted as on Remote Access and Internet Access rules; a named AI Access
+        # rule is always shown with its impact.
+        if len(rest) > 3 or (len(rest) == 3 and rest[2] != "impact"):
+            raise ControlPlaneError("Usage: show ai-access [RULE [impact]]")
+        return _show_ai_policy(plane, rest[:2])
     if res == "ai-access-log":
         _require_server(plane, "AI Access Log")
         return _show_ai_log(plane, rest[1:])
@@ -1744,12 +1746,68 @@ def _print_pending_web(record,*,observed=None,edit="set remote-service"):
         sys.stdout.write("Change the name: %s %s hostname <NAME|FQDN|auto>\n" % (edit, record["name"]))
 
 
+_SET_NAME_LABELS = {
+    "network-object": "Network Object",
+    "network-group": "Network Group",
+    "service-object": "Service Object",
+    "service-group": "Service Group",
+    "permission-object": "Permission Object",
+    "permission-group": "Permission Group",
+    "remote-access": "Remote Access rule",
+    "internet-access": "Internet Access rule",
+    "ai-access": "AI Access rule",
+}
+_SET_RULE_PLANES = {"remote-access": "remote", "internet-access": "internet", "ai-access": "ai"}
+
+
+def _stored_name(plane: ControlPlane, res: str, name: str) -> Optional[str]:
+    """Stored spelling of the item that ``set <res> <name>`` would edit, or None when it is new."""
+    if res == "network-object":
+        row = plane.get_object(name)
+    elif res == "network-group":
+        row = plane.get_object_group(name)
+    elif res == "service-object":
+        row = v24.get_service_object(plane, name)
+    elif res == "service-group":
+        row = v24.get_service_group(plane, name)
+    elif res == "permission-object":
+        row = v24.get_permission_object(plane, name)
+    elif res == "permission-group":
+        row = v24.get_permission_group(plane, name)
+    elif res in _SET_RULE_PLANES:
+        row = plane.conn.execute(
+            "SELECT name FROM policy_rules WHERE plane = ? AND name = ? COLLATE NOCASE",
+            (_SET_RULE_PLANES[res], name)).fetchone()
+    else:
+        return None
+    return None if row is None else str(row["name"])
+
+
+def _refuse_other_spelling(plane: ControlPlane, res: str, name: str) -> None:
+    """``set`` creates a new name and edits an existing one. Names are compared without
+    regard to case, so a name typed in another case would edit an existing item while the
+    operator may have meant a new one. Refuse and name the stored spelling; nothing is read
+    as an edit unless it is spelled the way it is stored."""
+    label = _SET_NAME_LABELS.get(res)
+    if label is None or name in ("enabled", "disabled"):
+        return
+    stored = _stored_name(plane, res, name)
+    if stored is not None and stored != name:
+        raise ControlPlaneError(
+            "%s '%s' already exists. Names are not case-sensitive, so '%s' is the same %s.\n\n"
+            "To edit it, use its stored name: set %s %s ...\n"
+            "To create another one, choose a different name."
+            % (label, stored, name, label.split()[-1].lower() if label.endswith("rule") else "object", res, stored))
+
+
 def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
     if not rest:
         return None
     res = rest[0]
     if _legacy_backend_resource(res):
         return None
+    if len(rest) >= 2:
+        _refuse_other_spelling(plane, res, rest[1])
     if res == "managed-host":
         _require_server(plane, "Managed Hosts")
         if len(rest) < 3 or rest[2] != "remote-service":
