@@ -3,6 +3,8 @@
 # Destructive by design: requires an explicitly acknowledged disposable target.
 # FRP_E2E_AGENT_ALIAS names a second disposable host. It becomes a real Managed Host
 # before the upgrade, because an empty inventory proves nothing.
+# FRP_E2E_UPGRADE_REHEARSAL=YES runs the Server part on one host from a supplied tree. It
+# has no Agent and no reboot, leaves those items NOT_RUN and writes no release evidence.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$ROOT/tests/lib/prod-qual-common.sh"
@@ -22,7 +24,12 @@ PRIOR_TREE="${FRP_V240_TREE:-${FRP_PRIOR_STABLE_TREE:-}}"
 fail_out(){ pq_gate LIVE_V240_TO_V300_UPGRADE FAIL; pq_note "$*"; exit 1; }
 [[ "$PROJECT_VERSION" == 3.0.0 ]] || fail_out "current tree must be PROJECT_VERSION=3.0.0"
 [[ "${FRP_E2E_UPGRADE_DISPOSABLE:-}" == YES ]] || fail_out "v2.4 -> v3.0 upgrade requires FRP_E2E_UPGRADE_DISPOSABLE=YES"
-[[ -n "$AGENT" && "$AGENT" != "$SERVER" ]] || fail_out "FRP_E2E_AGENT_ALIAS must name a second disposable host"
+REHEARSAL="${FRP_E2E_UPGRADE_REHEARSAL:-NO}"
+if [[ "$REHEARSAL" == YES ]]; then
+  [[ -n "$PRIOR_TREE" ]] || fail_out "a rehearsal needs FRP_V240_TREE"
+else
+  [[ -n "$AGENT" && "$AGENT" != "$SERVER" ]] || fail_out "FRP_E2E_AGENT_ALIAS must name a second disposable host"
+fi
 WORKTREE_CLEAN_START=false; [[ -n "$(git -C "$ROOT" status --porcelain --untracked-files=no)" ]] || WORKTREE_CLEAN_START=true
 [[ "$WORKTREE_CLEAN_START" == true ]] || fail_out "the source tree has changes; qualify one commit"
 frp_require_release_target >"$OUT/release-target-preflight.log" 2>&1 || fail_out "upgrade target failed release-target guard"
@@ -32,10 +39,12 @@ pq_gate UPGRADE_SOURCE_PROVENANCE_BINDING PASS
 if pq_ssh "$SERVER" 'sudo test -e /etc/drlink -o -e /var/lib/drlink'; then
   [[ "${FRP_E2E_UPGRADE_ALLOW_CURRENT_PURGE:-}" == YES ]] || fail_out "target contains current DRLink state; refusing purge"
 fi
-if pq_ssh "$AGENT" 'sudo test -e /etc/drlink -o -e /etc/frp'; then
-  fail_out "the Agent host already has Data Relay Link"
+if [[ "$REHEARSAL" != YES ]]; then
+  if pq_ssh "$AGENT" 'sudo test -e /etc/drlink -o -e /etc/frp'; then
+    fail_out "the Agent host already has Data Relay Link"
+  fi
+  pq_ssh "$AGENT" 'sudo -n true' || fail_out "the Agent host is not reachable with sudo"
 fi
-pq_ssh "$AGENT" 'sudo -n true' || fail_out "the Agent host is not reachable with sudo"
 pq_gate UPGRADE_DISPOSABLE_TARGET_PRECHECK PASS
 # Only the published tag is a qualified baseline. A supplied tree is a rehearsal.
 BASELINE_QUALIFIED=false
@@ -61,7 +70,7 @@ grep -q '2\.4\.0' "$OUT/v240-version.txt" || fail_out "installed prior runtime i
 pq_gate V240_VERSION_IDENTITY PASS
 # Seed durable v2.4 state exclusively through public CLI.
 pq_ssh "$SERVER" "sudo drlink set network-object upgrade-src type ip value 198.51.100.10 && sudo drlink set network-object upgrade-dst type ip value 198.51.100.20 && sudo drlink set service-object upgrade-ssh type tcp port 22 && sudo drlink set remote-access upgrade-preserve mode whitelist source upgrade-src destination upgrade-dst service upgrade-ssh enabled" >"$OUT/v240-seed.log" 2>&1
-v30_enroll_agent "$SERVER" "$AGENT" upgrade-host "$OUT/v240-agent.log" || fail_out "the v2.4 Agent did not register with a Remote Service"
+[[ "$REHEARSAL" == YES ]] || v30_enroll_agent "$SERVER" "$AGENT" upgrade-host "$OUT/v240-agent.log" || fail_out "the v2.4 Agent did not register with a Remote Service"
 # v2.4 makes an AI Identity only while a real client signs in, so a person does it.
 if [[ "${FRP_E2E_PAUSE_FOR_AI_SIGN_IN:-}" == YES ]]; then
   read -r -p "Connect one ChatGPT or Claude client to $FRP_E2E_PUBLIC_HOSTNAME now, then press Enter: "
@@ -105,8 +114,9 @@ pq_gate UPGRADE_RUNTIME_HEALTH PASS
 v30_observe "$SERVER" "$OUT/after-state.json" || fail_out "the v3.0 state could not be read"
 state_same "$OUT/after-state.json" policy || fail_out "v2.4 policy state not preserved"
 pq_gate UPGRADE_POLICY_STATE_PRESERVED PASS
-state_same "$OUT/after-state.json" managed_hosts || fail_out "v2.4 Managed Host state not preserved"
-pq_gate UPGRADE_MANAGED_HOST_STATE_PRESERVED PASS
+[[ "$REHEARSAL" == YES ]] || state_same "$OUT/after-state.json" managed_hosts || fail_out "v2.4 Managed Host state not preserved"
+if [[ "$REHEARSAL" == YES ]]; then pq_gate UPGRADE_MANAGED_HOST_STATE_PRESERVED NOT_RUN
+else pq_gate UPGRADE_MANAGED_HOST_STATE_PRESERVED PASS; fi
 state_same "$OUT/after-state.json" control_db || fail_out "the control database was not migrated"
 v30_check "$SERVER" "$OUT/after-database.json" database || fail_out "the migrated database is not sound"
 pq_gate UPGRADE_CONTROL_DB_MIGRATED PASS
@@ -144,6 +154,14 @@ pq_gate UPGRADE_OLD_VERSION_REFUSES_DATABASE PASS
 # The upgrade adds no Web package on its own.
 v30_check "$SERVER" "$OUT/web-absent.json" web-absent || fail_out "the Core upgrade brought the optional Web"
 pq_gate UPGRADE_WEB_OPTIONALITY_PRESERVED PASS
+if [[ "$REHEARSAL" == YES ]]; then
+  pq_gate UPGRADE_REBOOT_RECOVERY NOT_RUN
+  [[ "$(git -C "$ROOT" rev-parse HEAD)" == "$HEAD" ]] || fail_out "candidate HEAD changed during upgrade"
+  pq_gate UPGRADE_HEAD_UNCHANGED PASS
+  pq_gate LIVE_V240_TO_V300_UPGRADE NOT_RUN
+  printf 'V30_UPGRADE_REHEARSAL=PASS\n'
+  exit 3
+fi
 # Reboot recovery is mandatory for this destructive upgrade lane.
 v30_boot_id "$SERVER" >"$OUT/boot-before.txt"
 pq_ssh "$SERVER" 'sudo systemctl reboot' >/dev/null 2>&1 || true

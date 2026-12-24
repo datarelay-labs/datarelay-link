@@ -2,6 +2,7 @@ name: v30-native-install
 # The native install acceptance of docs/V30_ACCEPTANCE_PLAN.md on a disposable virtual
 # machine with systemd: the runner itself, reached over SSH as a separate host would be.
 # No container and no shared host. The runner cannot survive a reset, so R-05 stays NOT_RUN.
+# The upgrade stage is a rehearsal from the public 2.4 source below, not from a release.
 on:
   push:
     branches:
@@ -13,13 +14,16 @@ permissions:
 
 jobs:
   native-install:
-    name: native install ${{ matrix.os }}
+    name: native ${{ matrix.stage }} ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-26.04]
+        stage: [install, upgrade]
+    env:
+      V24_SOURCE: 93224ea763684e1975107aa5aab180f85b7fb98e
     steps:
       # actions/checkout@v4.2.2
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -41,16 +45,30 @@ jobs:
           ssh-keyscan "$ip" >>~/.ssh/known_hosts 2>/dev/null
           ssh -o BatchMode=yes v30-host 'sudo -n true'
           echo "FRP_E2E_SERVER_IP=$ip" >>"$GITHUB_ENV"
-      - name: Install, check, remove and install again
+      - name: Get the 2.4 source
+        if: matrix.stage == 'upgrade'
+        run: |
+          set -euo pipefail
+          git init -q ../v24 && cd ../v24
+          git fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$V24_SOURCE"
+          git checkout -q FETCH_HEAD
+          echo "FRP_V240_TREE=$PWD" >>"$GITHUB_ENV"
+      - name: Run the acceptance script
         env:
           FRP_E2E_SERVER_ALIAS: v30-host
           FRP_E2E_PUBLIC_HOSTNAME: link.v30.test
           FRP_E2E_INSTALL_DISPOSABLE: 'YES'
           FRP_E2E_SKIP_POWER_LOSS: 'YES'
+          FRP_E2E_UPGRADE_DISPOSABLE: 'YES'
+          FRP_E2E_UPGRADE_REHEARSAL: 'YES'
+          STAGE: ${{ matrix.stage }}
           FRP_E2E_OUT_DIR: /tmp/v30-native-install
         run: |
           rc=0
-          bash tests/run-v30-native-install-acceptance.sh || rc=$?
+          case "$STAGE" in
+            install) bash tests/run-v30-native-install-acceptance.sh || rc=$? ;;
+            upgrade) bash tests/run-v240-to-v300-upgrade-e2e.sh || rc=$? ;;
+          esac
           [[ "$rc" != 3 ]] || exit 0
           for log in /tmp/v30-native-install/*.{log,txt,json}; do
             echo "::group::$(basename "$log")"

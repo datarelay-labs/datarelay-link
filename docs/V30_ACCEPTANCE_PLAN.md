@@ -61,8 +61,9 @@ disposable Server host. I-06 is `tests/test-web-host-lifecycle.sh`.
 
 `tests/run-v240-to-v300-upgrade-e2e.sh` does R-01 to R-03 and the Server part of R-06. It
 needs the published tag `v2.4.0`, one disposable Server host and one disposable Agent host.
-With another 2.4 tree (`FRP_V240_TREE`) it is a rehearsal and cannot qualify a release. For
-the MCP sign-in of R-01, set `FRP_E2E_PAUSE_FOR_AI_SIGN_IN=YES` and connect a real client when
+With another 2.4 tree (`FRP_V240_TREE`) it is a rehearsal and cannot qualify a release;
+`FRP_E2E_UPGRADE_REHEARSAL=YES` then runs the Server part on one host, without an Agent and
+a reboot. The workflow `v30-native-install` does this on every push. For the MCP sign-in of R-01, set `FRP_E2E_PAUSE_FOR_AI_SIGN_IN=YES` and connect a real client when
 it asks. R-04 needs a second Server host and is done by hand.
 
 | ID | Check | Expected |
