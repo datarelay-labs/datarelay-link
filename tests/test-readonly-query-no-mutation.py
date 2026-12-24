@@ -18,16 +18,18 @@ irreversible / security_change / security_widening) on both roles:
 """
 from __future__ import annotations
 
-import re
-import shlex
-import subprocess
+import contextlib
+import io
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
+import drlink_cli  # noqa: E402
+import drlink_control_cli  # noqa: E402
 import frp_ctl_grammar as g  # noqa: E402
 
 CATALOG = g.CATALOG
@@ -126,20 +128,8 @@ class ReadOnlyQueriesNeverMutate(unittest.TestCase):
                     checked += 1
         self.assertGreater(checked, 20)
 
-    def test_native_dispatcher_reaches_no_handler_for_help_requests(self):
-        """Run the real native dispatcher with NO handler defined.
-
-        Every effect the dispatcher could call (frpctl_update, frpctl_run, the restore
-        confirmation, the control-plane dispatcher, ...) is undefined in this shell, so a
-        call would end in "command not found".  Exit status 0 with help text therefore
-        proves the read-only query never reached a mutating handler.
-        """
-        source = (ROOT / "tools/frpctl").read_text()
-        start = re.search(r"^frpctl_dispatch_canonical\(\) \{\n", source, re.M)
-        self.assertIsNotNone(start)
-        end = source.find("\n}\n", start.end())
-        self.assertGreater(end, start.end())
-        native = source[start.start():end + 3]
+    def test_a_help_request_reaches_no_handler(self):
+        """Every command enters through drlink_cli: a help request ends there, before the shell or the control plane."""
         commands = (
             ("system", "update", "product"),
             ("system", "update", "engine"),
@@ -155,39 +145,27 @@ class ReadOnlyQueriesNeverMutate(unittest.TestCase):
             ("unset", "ai-identity"),
             ("unset", "managed-host"),
         )
-        for role in ("server", "client"):
-            python_match = (
-                "import json,sys; sys.path.insert(0,%r); import frp_ctl_grammar as g; "
-                "print(json.dumps(g.match(json.loads(sys.argv[1])['tokens'],%r)))"
-                % (str(ROOT / "lib"), role)
-            )
-            script = (
-                "frpctl_grammar_call() { python3 -c %s \"$2\"; }\n"
-                "frpctl_json_get() { python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get(sys.argv[2], \"\"))' \"$1\" \"$2\"; }\n"
-                "frpctl_is_client() { return %d; }\n"
-                "frpctl_is_server() { return %d; }\n"
-                % (shlex.quote(python_match), 0 if role == "client" else 1, 0 if role == "server" else 1)
-            ) + native + '\nfrpctl_dispatch_canonical "$@"\nexit "$_FRP_CTL_RC"\n'
+        reached = AssertionError("a help request reached a handler")
+        for role in ROLES:
             for path in commands:
                 cmd = CATALOG.find(list(path))
                 self.assertIsNotNone(cmd, path)
-                runnable = CATALOG.role_allows(cmd["roles"], role)
                 for flag in ("--help", "-h"):
-                    with self.subTest(role=role, path=path, flag=flag):
-                        proc = subprocess.run(
-                            ["bash", "-c", script, "native-no-handler"] + list(path) + [flag],
-                            capture_output=True, text=True, timeout=30,
-                        )
-                        output = proc.stdout + proc.stderr
-                        self.assertNotIn("command not found", output)
-                        if runnable:
-                            self.assertEqual(proc.returncode, 0, output)
-                            self.assertIn("Usage:", output)
-                            self.assertIn(" ".join(path), output)
+                    with self.subTest(role=role, path=path, flag=flag), \
+                            mock.patch.object(drlink_cli, "read_role", return_value=role), \
+                            mock.patch.object(drlink_cli, "read_inventory", return_value={}), \
+                            mock.patch.object(drlink_cli.os, "execvp", side_effect=reached), \
+                            mock.patch.object(drlink_control_cli, "main", side_effect=reached), \
+                            contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+                        code = drlink_cli.main(["frpctl", *path, flag])
+                        if CATALOG.role_allows(cmd["roles"], role):
+                            self.assertEqual(code, 0, err.getvalue())
+                            self.assertIn("Usage:", out.getvalue())
+                            self.assertIn(" ".join(path), out.getvalue())
                         else:
                             # Other role's command: ownership guidance, still no handler.
-                            self.assertEqual(proc.returncode, 1, output)
-                            self.assertTrue(output.strip(), output)
+                            self.assertEqual(code, 1)
+                            self.assertTrue(err.getvalue().strip())
 
     def test_read_only_commands_keep_a_plain_rejection_and_gain_help(self):
         # show status is not state changing: --help is help, a wrong option still names the command to run.

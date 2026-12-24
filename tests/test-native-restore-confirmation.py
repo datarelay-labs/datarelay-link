@@ -37,7 +37,7 @@ class NativeRestoreConfirmation(unittest.TestCase):
             "frpctl_step_label", "frpctl_step_help", "frpctl_read_step",
             "frpctl_read_abort"))
         # Select the canonical dispatch arm, not the guided-menu workflow arm.
-        dispatch = source.split('action="$(frpctl_json_get "$result" action)"', 1)[1]
+        dispatch = source.split("\nfrpctl_dispatch_canonical() {", 1)[1]
         arm = dispatch.split("    restore_backup)\n", 1)[1].split(
             "    doctor)\n", 1)[0]
         self.assertTrue(arm.rstrip().endswith(";;"))

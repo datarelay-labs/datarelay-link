@@ -458,7 +458,7 @@ export FRP_CTL_SOURCED=1
 . "%s/tools/frpctl"
 frpctl_role_token() { echo conflict; }
 frpctl_dispatch_canonical() {
-  if [[ "$1" == system && "${2:-}" == diagnostics ]]; then
+  if [[ "$1" == ok && "$2" == doctor ]]; then
     echo READ_ONLY_DIAGNOSTICS_REACHED
     return 0
   fi
