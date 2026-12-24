@@ -3348,7 +3348,12 @@ def server_claim_ai_jobs(plane, auth: MgmtAuthContext, body: dict, defer_claim=N
         raise MgmtSyncError("unsupported AI executor platform")
     # A Windows host approves by its own protected profile; it claims only with one.
     plane.record_ai_executor_platform(machine_id, platform)
-    plane.assert_legacy_ai_claim_allowed(machine_id)
+    try:
+        plane.assert_legacy_ai_claim_allowed(machine_id)
+    except ControlPlaneError:
+        # No work for this host, but it did call: otherwise it reads as gone since the upgrade.
+        plane.refresh_managed_host_liveness(machine_id)
+        raise
     limit = int((body or {}).get("limit") or 4)
     wait_ms = (body or {}).get("wait_ms")
     if defer_claim is not None and wait_ms:

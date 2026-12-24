@@ -111,6 +111,22 @@ class UpgradeTests(Base):
         with self.assertRaisesRegex(ControlPlaneError, "no execution approval"):
             self.enqueue()
 
+    def test_a_refused_host_still_counts_as_seen(self):
+        self.cutover()
+        seen = lambda: self.plane.get_client(OLD)["last_seen"]
+        self.plane.conn.execute("UPDATE clients SET last_seen='2026-01-01T00:00:00Z' WHERE id IN (?,?)", (OLD, OTHER))
+        self.plane.commit_if_autonomous()
+        with self.assertRaisesRegex(ControlPlaneError, "account-bound"):
+            self.claim()
+        self.assertGreater(seen(), "2026-12-01")
+        self.assertFalse(self.plane.ai_executor_ready(self.plane.get_client(OLD)))
+        # a revoked host does not come back by calling
+        self.plane.conn.execute("UPDATE clients SET trust_status='revoked' WHERE id=?", (OTHER,))
+        self.plane.commit_if_autonomous()
+        with self.assertRaises(ControlPlaneError):
+            self.claim(OTHER)
+        self.assertEqual(self.plane.get_client(OTHER)["last_seen"], "2026-01-01T00:00:00Z")
+
     def test_a_job_that_already_runs_reports_its_result(self):
         job = self.enqueue()
         self.assertEqual([item["id"] for item in self.claim()], [job])
