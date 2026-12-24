@@ -477,20 +477,55 @@ function Test-FrpV24RuntimeService {
         return ($connected -and $success)
     } catch { return $false }
 }
+$script:FrpTargetAnswered = @{}
+function Test-FrpV24Target {
+    # The tunnel says nothing about its target. A target on this host is looked up, so its service sees no
+    # connection; one on another host is connected to at most every five minutes while it answers.
+    param([string]$TargetHost, [int]$TargetPort)
+    try {
+        $address = $null
+        if ($TargetHost -ieq 'localhost') { $TargetHost = '127.0.0.1' }
+        if ([Net.IPAddress]::TryParse($TargetHost, [ref]$address) -and [Net.IPAddress]::IsLoopback($address)) {
+            foreach ($listener in [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()) {
+                if ($listener.Port -eq $TargetPort -and ($listener.Address.Equals($address) -or
+                    $listener.Address.Equals([Net.IPAddress]::Any) -or $listener.Address.Equals([Net.IPAddress]::IPv6Any))) { return $true }
+            }
+            return $false
+        }
+    } catch { }  # not listed: ask the target itself
+    $key = '{0}|{1}' -f $TargetHost, $TargetPort
+    $last = $script:FrpTargetAnswered[$key]
+    if ($last -and ([DateTime]::UtcNow - $last).TotalSeconds -lt 300) { return $true }
+    foreach ($attempt in 1, 2) {
+        $client = New-Object System.Net.Sockets.TcpClient
+        try {
+            if ($client.ConnectAsync($TargetHost, $TargetPort).Wait(1000) -and $client.Connected) {
+                $script:FrpTargetAnswered[$key] = [DateTime]::UtcNow
+                return $true
+            }
+        } catch { } finally { $client.Close() }
+    }
+    $script:FrpTargetAnswered.Remove($key)
+    return $false
+}
 function Update-FrpV24RuntimeStatus {
     $state = Read-FrpClientState
     $map = ConvertTo-FrpV24RemoteMap
-    $claims = @(); $allAcknowledged = $true
+    $claims = @(); $allAcknowledged = $true; $targetGone = @()
     foreach ($key in @($map.Keys)) {
         $item = $map[$key]
         if (-not $item.v24_remote_service) { continue }
         if ($item.pending_publication -or $item.publication_conflict) { $allAcknowledged=$false; continue }
         $verified = Test-FrpV24RuntimeService -Item $item -HostId ([string]$state.host_id)
-        $status = if ($item.enabled -eq $false) { 'DISABLED' } elseif ($verified) { 'HEALTHY' } else { 'DEGRADED' }
+        $gone = $verified -and -not (Test-FrpV24Target -TargetHost ([string]$item.local_ip) -TargetPort ([int]$item.local_port))
+        $status = if ($item.enabled -eq $false) { 'DISABLED' } elseif ($verified -and -not $gone) { 'HEALTHY' } else { 'DEGRADED' }
+        $reason = if ($gone) { 'Destination is currently unreachable from Relay Host.' } elseif ($status -eq 'DEGRADED') { 'Current Agent runtime is not verified.' } else { '' }
+        $verified = $verified -and -not $gone
         # Demote before transport: an unavailable/tampered ACK cannot retain stale HEALTHY.
         $item.status = $(if ($item.enabled -eq $false) { 'DISABLED' } else { 'DEGRADED' })
         $item['runtime_verified'] = $false
-        $claim = [ordered]@{name=[string]$item.id;status=$status;runtime_verified=$verified;endpoint_port=$item.remote_port;reason=$(if ($status -eq 'DEGRADED') {'Current Agent runtime is not verified.'} else {''})}
+        $claim = [ordered]@{name=[string]$item.id;status=$status;runtime_verified=$verified;endpoint_port=$item.remote_port;reason=$reason}
+        if ($gone) { $targetGone += [string]$item.id }
         if ($item.publication_id -and [int64]$item.publication_generation -gt 0) {
             $claim['publication_id'] = [string]$item.publication_id
             $claim['publication_generation'] = [int64]$item.publication_generation
@@ -515,7 +550,8 @@ function Update-FrpV24RuntimeStatus {
         $item.status = $(if ($item.enabled -eq $false) { 'DISABLED' } elseif ($claim.runtime_verified -and $result.status -eq 'HEALTHY' -and $result.runtime_verified -eq $true -and -not $result.pending_allocation) { 'HEALTHY' } else { 'DEGRADED' })
         $item['runtime_verified'] = ($item.status -eq 'HEALTHY')
         $item.reason = [string]$result.reason
-        if ($item.enabled -ne $false -and $item.status -ne 'HEALTHY') { $allAcknowledged = $false }
+        # A new tunnel does not bring a target back.
+        if ($item.enabled -ne $false -and $item.status -ne 'HEALTHY' -and [string]$item.id -notin $targetGone) { $allAcknowledged = $false }
     }
     Save-FrpV24ServiceMap -Map $map
     return $allAcknowledged

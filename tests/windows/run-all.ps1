@@ -89,7 +89,8 @@ $tests = @(
     'test-web-connection.ps1',
     'test-apply-transaction.ps1',
     'test-client-lock.ps1',
-    'test-dpapi-localmachine.ps1'
+    'test-dpapi-localmachine.ps1',
+    'test-target-health.ps1'
 )
 
 if ($env:OS -eq 'Windows_NT') { $tests += @('test-cli-stdin-transport.ps1', 'test-cli-bundle-stdin.ps1') }
