@@ -13,6 +13,7 @@ import os
 import sqlite3
 import threading
 import time
+from collections import deque
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -158,6 +159,88 @@ SUPPORTED_PRAGMAS = (
     ("busy_timeout", str(BUSY_TIMEOUT_MS)),
     ("trusted_schema", "OFF"),
 )
+
+
+class Turns:
+    """At most ``limit`` threads run a section at a time; the others wait in line.
+
+    Requests of one process share one interpreter. SQLite calls hand it over at
+    every statement, so thirty runnable threads spent more time on passing it on
+    than on their work. ``first`` is for a section that ends work already begun:
+    it goes before a section that starts new work. New work that has waited for
+    ``OVERDUE_SECONDS`` gets every other place, so neither stops the other.
+    ``pause()`` belongs around every wait for something that another request or
+    process has to do. A section can still be held up inside, by a lock of
+    another process. Then the others go on without it after a while.
+    """
+
+    OVERDUE_SECONDS = 1.0
+    HELD_UP_SECONDS = {True: 1.0, False: 5.0}  # by ``first``
+
+    def __init__(self, limit: int):
+        self._free = max(1, int(limit))
+        self._lock = threading.Lock()
+        self._first = deque()
+        self._later = deque()  # (time of arrival, gate)
+        self._late_was_last = False
+        self._held = threading.local()
+
+    def _take(self, first):
+        with self._lock:
+            if self._free > 0:
+                self._free -= 1
+                return
+            gate = threading.Lock()
+            gate.acquire()
+            line, place = self._first if first else self._later, (time.monotonic(), gate)
+            line.append(place)
+        # Opened by _give(), which hands its own place over.
+        if gate.acquire(timeout=self.HELD_UP_SECONDS[bool(first)]):
+            return
+        with self._lock:
+            if place in line:
+                line.remove(place)
+                self._free -= 1  # one more than the limit, until that one is back
+
+    def _give(self):
+        with self._lock:
+            if self._free < 0:
+                self._free += 1
+                return
+            late = bool(self._later) and (not self._first or (
+                not self._late_was_last and time.monotonic()-self._later[0][0] >= self.OVERDUE_SECONDS))
+            line = self._later if late else self._first
+            self._late_was_last = late
+            if line:
+                line.popleft()[1].release()
+            else:
+                self._free += 1
+
+    @contextmanager
+    def turn(self, first=False):
+        if getattr(self._held, "turn", False):
+            yield
+            return
+        self._take(first)
+        self._held.turn = True
+        try:
+            yield
+        finally:
+            self._held.turn = False
+            self._give()
+
+    @contextmanager
+    def pause(self):
+        if not getattr(self._held, "turn", False):
+            yield
+            return
+        self._held.turn = False
+        self._give()
+        try:
+            yield
+        finally:
+            self._take(True)
+            self._held.turn = True
 
 
 class ControlPlaneError(Exception):
@@ -1814,11 +1897,17 @@ def open_unchanged_control_db(path: Path, checked) -> Optional[sqlite3.Connectio
         return None
     conn = connect_worker(path=path)
     with _connection_setup(conn):
-        if _schema_cookie(conn) == cookie and _file_identity(path) == identity:
+        if control_db_unchanged(path, conn, checked):
             setattr(conn, _AI_JOBS_SCHEMA_MARK, cookie)
             return conn
     conn.close()
     return None
+
+
+def control_db_unchanged(path: Path, conn: sqlite3.Connection, checked) -> bool:
+    """True while ``conn`` still reads the exact file and schema of that receipt."""
+    identity, cookie = checked
+    return cookie is not None and _schema_cookie(conn) == cookie and _file_identity(path) == identity
 
 
 def control_db_receipt(path: Path, conn: sqlite3.Connection):

@@ -190,7 +190,7 @@ try:
     # The drlink-egress user can traverse the trusted library directory, but
     # its 0710 mode intentionally forbids listing it. Regular sibling imports
     # inside the canonical policy therefore need known-path preloading.
-    _load_module("drlink_control_db", "drlink_control_db.py")
+    _DB = _load_module("drlink_control_db", "drlink_control_db.py")
     _load_module("drlink_rule_expiry", "drlink_rule_expiry.py")
     _load_module("drlink_expiry_relay", "drlink_expiry_relay.py")
     _load_module("drlink_transitions", "drlink_transitions.py")
@@ -522,6 +522,7 @@ class PolicyCache:
         self.path = None
         self.cfg = {}
         self.load_error = "not loaded"
+        self._decisions = _DB.Turns(1) if RP is not None else None
         self.engine = EG.PolicyEngine()
         self._cp = None
         self.plane = None
@@ -625,6 +626,15 @@ class PolicyCache:
         drops raises InterfaceError under concurrent CONNECT and can wedge
         later requests. Callers must not see that as a client syntax error.
         """
+        if self._decisions is None:
+            return self._deny_unhealthy(self.load_error, None, candidate_ips)
+        # Only one request connection may be open at a time anyway. A connected
+        # session that cannot prove its authorization in time is cut off, so its
+        # decision does not wait behind a burst of new connections.
+        with self._decisions.turn(first=admitted):
+            return self._authorize(source_ip, hostname, port, protocol, method, candidate_ips, admitted)
+
+    def _authorize(self, source_ip, hostname, port, protocol, method, candidate_ips, admitted) -> dict:
         isolated = None
         snap = None
         load_error = None
@@ -645,7 +655,7 @@ class PolicyCache:
                 )
             if unhealthy:
                 return self._deny_unhealthy(load_error, snap, candidate_ips)
-            isolated, iso_err, _cfg = self._cp.open_isolated()
+            isolated, iso_err, _cfg = self._cp.open_isolated(reloaded=True)
             if isolated is None:
                 return self._deny_unhealthy(
                     iso_err or load_error or "control DB unavailable",

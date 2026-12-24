@@ -18,6 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
+from drlink_control_db import Turns
 from drlink_control_plane import ControlPlane, ControlPlaneError
 import drlink_mgmt_sync as mgmt
 import drlink_v24 as v24
@@ -95,8 +96,7 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
         self.seed.upsert_client(MACHINE_A, label="agent-a")
 
     def tearDown(self):
-        for plane, _identity, _cookie in getattr(self.allocator, "_ai_job_planes", []):
-            plane.close()
+        self.allocator.close()
         self.seed.close()
         self.tmp.cleanup()
 
@@ -418,7 +418,7 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
         from types import SimpleNamespace
         from unittest import mock
         auth = SimpleNamespace(machine_id=MACHINE_A)
-        handler = SimpleNamespace(server=SimpleNamespace(native_deferred=None),
+        handler = SimpleNamespace(server=SimpleNamespace(native_deferred=None, job_turns=Turns(1)),
                                   send_json=mock.Mock())
         task = self.mod.DeferredAllocatorClaim(handler, self.allocator, self.seed,
                                                auth, 1, 25)
@@ -455,7 +455,7 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
         near, far = socket.socketpair()
         self.addCleanup(near.close)
         self.addCleanup(far.close)
-        handler = SimpleNamespace(server=SimpleNamespace(native_deferred=None),
+        handler = SimpleNamespace(server=SimpleNamespace(native_deferred=None, job_turns=Turns(1)),
                                   send_json=mock.Mock(), request=near)
         task = self.mod.DeferredAllocatorClaim(handler, self.allocator, self.seed,
                                                SimpleNamespace(machine_id=MACHINE_A), 1, 25)
@@ -477,10 +477,11 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
         auth = SimpleNamespace(machine_id=MACHINE_A)
         for case in ("different-open-inode", "changed-live-inode", "unknown-inode", "same-inode"):
             with self.subTest(case=case):
-                handler = SimpleNamespace(server=SimpleNamespace(native_deferred=None),
+                handler = SimpleNamespace(server=SimpleNamespace(native_deferred=None, job_turns=Turns(1)),
                                           send_json=mock.Mock())
                 task = self.mod.DeferredAllocatorClaim(handler, self.allocator,
                                                        self.seed, auth, 1, 25)
+                task._woken = True  # by the watcher, which saw a queued job
                 opened = mock.Mock()
                 opened.db_file = self.seed.db_file
                 ident = self.seed._db_ident
@@ -506,7 +507,7 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
         import sqlite3
         from types import SimpleNamespace
         from unittest import mock
-        handler = SimpleNamespace(server=SimpleNamespace(native_deferred=None),
+        handler = SimpleNamespace(server=SimpleNamespace(native_deferred=None, job_turns=Turns(1)),
                                   send_json=mock.Mock())
         auth = SimpleNamespace(machine_id=MACHINE_A)
         task = self.mod.DeferredAllocatorClaim(handler, self.allocator,
@@ -673,11 +674,14 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
                     self.assertTrue(entered.wait(3))
                     check_busy_then_complete(jobs[0])
                     release.set()
-                    self.assertTrue(resumed.wait(3))
-                    check_busy_then_complete(jobs[1])
+                    parked = time.monotonic() + 5  # until this claim waits, answered by nobody
+                    while not watcher.subscription_count() and time.monotonic() < parked:
+                        time.sleep(.01)
                     new_job = self.seed.enqueue_ai_job(principal_id=None,endpoint_object_id=None,
                         client_id=MACHINE_A,capability="read_file",arguments={"path":"/fixture"},
                         patterns=["/fixture"],timeout=30)
+                    self.assertTrue(resumed.wait(3))
+                    check_busy_then_complete(jobs[1])
                     resume_release.set()
                     reply = verified(pending.result(timeout=5))
                     self.assertEqual([job["id"] for job in reply["jobs"]],[new_job])
@@ -867,8 +871,17 @@ class AllocatorAiClaimAdmissionTests(unittest.TestCase):
                 self.seed, "POST", path, headers, body, verifier=verifier)
             self.assertEqual(code, 200, payload)
             self.assertEqual(lock.call_count, 1, "AI admission must acquire registry lock once")
-            self.assertEqual(load.call_count,1,"AI admission loads one lock-owned nonce snapshot")
-            self.assertEqual(save.call_count,1,"unexpired nonce state commits once")
+            self.assertEqual(save.call_count,1,"the first nonce creates the store")
+            loads = load.call_count
+            headers_2, _, nonce_2, _ = _signed_headers(
+                key, MACHINE_A, body, MGMT.MGMT_OP_AI_JOB_CLAIM, "POST", path)
+            code, payload = mgmt.handle_allocator_http(
+                self.seed, "POST", path, headers_2, body, verifier=verifier)
+            self.assertEqual(code, 200, payload)
+            self.assertEqual(lock.call_count, 2)
+            self.assertEqual(save.call_count, 1, "a further nonce is appended, the store stays as it is")
+            self.assertLessEqual(load.call_count - loads, 1)
+        self.assertEqual(self.allocator.check_nonce(MACHINE_A, nonce_2, int(time.time())), "replayed request")
         self.assertEqual(self.allocator.check_nonce(MACHINE_A, nonce, int(time.time())),
                          "replayed request")
         code, payload = mgmt.handle_allocator_http(

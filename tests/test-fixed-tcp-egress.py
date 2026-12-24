@@ -649,7 +649,7 @@ class SQLiteFixedTcpRuntimeTests(unittest.TestCase):
         actual_open = self.cache._cp.open_isolated
         revisions = []
 
-        def commit_before_open():
+        def commit_before_open(**kwargs):
             writer = ControlPlane(str(self.root))
             try:
                 v24.set_network_object(writer, "unrelated-generation", type="ip",
@@ -658,7 +658,7 @@ class SQLiteFixedTcpRuntimeTests(unittest.TestCase):
                 revisions.append(writer.current_revision())
             finally:
                 writer.close()
-            return actual_open()
+            return actual_open(**kwargs)
 
         with mock.patch.object(self.cache._cp, "open_isolated", side_effect=commit_before_open), \
                 mock.patch.object(self.cache, "snapshot", wraps=self.cache.snapshot) as snapshot:

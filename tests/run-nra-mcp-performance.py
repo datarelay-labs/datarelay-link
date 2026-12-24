@@ -133,10 +133,10 @@ def require_rpc_result(raw, expected_id, latency):
 
 def authenticated_machine_ids(root, management_path):
     if management_path == "allocator_tls":
-        store = root / "mgmt-nonces.json"
-        if not store.exists():
-            return set()
-        return {key.split(":", 1)[0] for key in json.loads(store.read_text())["nonces"]}
+        store, journal = root / "mgmt-nonces.json", root / "mgmt-nonces.journal"
+        admitted = json.loads(store.read_text())["nonces"] if store.exists() else {}
+        added = journal.read_text().splitlines() if journal.exists() else []
+        return {key.split(":", 1)[0] for key in (*admitted, *added)}
     return {p.name for p in (root / "signed-ready").iterdir()}
 
 

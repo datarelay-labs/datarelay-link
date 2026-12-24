@@ -15,6 +15,7 @@ from collections import OrderedDict, deque
 import http.client
 import json
 import logging
+import select
 import selectors
 import socket
 import threading
@@ -91,12 +92,19 @@ class BoundedThreadingMixIn:
         if queue is not None and self.max_concurrent > 1:
             reserve = min(4, max(1, int(self.max_concurrent) // 4))
             self._claim_sem = threading.BoundedSemaphore(int(self.max_concurrent) - reserve)
+        if queue is not None:
+            from drlink_control_db import Turns
+            # Runs the Agent job requests and the resumed claims, not their network I/O.
+            self.job_turns = Turns(1)
         self.native_deferred = (DeferredRequests(self, queue)
                                 if queue is not None else None)
 
-    def try_claim_work(self):
+    def try_claim_work(self, timeout=None):
+        """Take one claim permit; wait up to ``timeout`` seconds for it when given."""
         gate = getattr(self, "_claim_sem", None)
-        return gate is None or gate.acquire(blocking=False)
+        if gate is None:
+            return True
+        return gate.acquire(blocking=False) if timeout is None else gate.acquire(timeout=timeout)
 
     def release_claim_work(self):
         gate = getattr(self, "_claim_sem", None)
@@ -106,6 +114,9 @@ class BoundedThreadingMixIn:
     def service_actions(self):
         from drlink_mcp_runtime import publish_runtime_metrics
         publish_runtime_metrics()
+        deferred = getattr(self, "native_deferred", None)
+        if deferred is not None:
+            deferred.notify_hung_up()
         super().service_actions()
 
     def server_close(self):
@@ -330,6 +341,7 @@ class DeferredRequests:
         self._lock = threading.Lock()
         self._tasks = {}
         self._closed = False
+        self._next_hang_up_check = 0.0
         workers = min(self.MAX_RESUME_WORKERS, max(1, int(server.max_concurrent)//2))
         self._workers = threading.BoundedSemaphore(workers)
         self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers,
@@ -405,15 +417,17 @@ class DeferredRequests:
                 self._workers.release()
                 return
             # Claim continuations cannot consume reserved non-claim work.
-            # Acquire without waiting for a claim permit while holding ingress.
-            if not self.server.try_claim_work():
+            # Wait for the claim permit first, without holding ingress. Putting
+            # the token back every few milliseconds instead made every ready
+            # claim circle through the queue exactly while the service was busy.
+            if not self._wait_for(self.server.try_claim_work):
                 self._workers.release()
-                self.arm(token, .01)
+                self.cancel(token)
                 continue
-            if not self.server._slot_sem.acquire(timeout=.1):
+            if not self._wait_for(lambda timeout: self.server._slot_sem.acquire(timeout=timeout)):
                 self.server.release_claim_work()
                 self._workers.release()
-                self.arm(token, .01)
+                self.cancel(token)
                 continue
             with self._lock:
                 task = self._tasks.get(token)
@@ -429,6 +443,35 @@ class DeferredRequests:
                 self.server.release_claim_work()
                 self._workers.release()
                 self.cancel(token)
+
+    def _wait_for(self, acquire):
+        """True once ``acquire(timeout)`` succeeded, False when the server closes first."""
+        while not acquire(.1):
+            if self._closed:
+                return False
+        return True
+
+    def notify_hung_up(self):
+        """Wake the requests whose peer closed the connection; one poll for all of them.
+
+        A hung-up request must give its parked slot back soon. Only the hang-up
+        state is read, the TLS streams are left alone.
+        """
+        now = time.monotonic()
+        if now < self._next_hang_up_check or not hasattr(select, "poll"):
+            return
+        self._next_hang_up_check = now + 1.0
+        with self._lock:
+            waiting = {task.connection_fd(): token for token, task in self._tasks.items()
+                       if hasattr(task, "connection_fd")}
+        waiting.pop(-1, None)
+        if not waiting:
+            return
+        poller = select.poll()
+        for descriptor in waiting:
+            poller.register(descriptor, getattr(select, "POLLRDHUP", 0x2000))
+        for descriptor, _event in poller.poll(0):
+            self.notify(waiting[descriptor])
 
     def _resume(self, token, task):
         delay = None

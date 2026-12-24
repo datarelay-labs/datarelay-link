@@ -777,7 +777,7 @@ class AllocatorStageProfile:
         self.wrap(module.Allocator, "open_request_plane", "ai_init_admitted")
         self.wrap(module, "_close_control_plane", "request_plane_close")
         self.wrap(module.Allocator, "load_nonces", "nonce_load")
-        self.wrap(module.Allocator, "save_nonces", "nonce_save")
+        self.wrap(module.NonceStore, "add", "nonce_save")
         self.wrap_registry_lock(module.Allocator)
         self.wrap(module.Allocator, "load_registry", "registry_load")
         self.wrap(module, "validate_registry_invariants", "registry_invariants")

@@ -69,6 +69,7 @@ OPTIONAL_TREES = (
     *_STATE_PATHS.backup_tree_roots(),
 )
 CONTROL_DB_REL = "var/lib/drlink/drlink.db"
+NONCES_REL = "var/lib/drlink/mgmt-nonces.json"
 
 
 def fail(message: str) -> "NoReturn":
@@ -311,6 +312,21 @@ def create_backup(root: Path, output: Path, *, secure_parent: bool) -> None:
         fail(str(exc))
 
 
+def _take_in_nonce_journal(source: Path, target: Path) -> None:
+    """Add what the allocator has appended beside its nonce store since the last full write.
+
+    The archive keeps the one file that every version reads. A damaged store or
+    journal is archived as it is; the allocator refuses it on its own.
+    """
+    try:
+        lines = source.with_name("mgmt-nonces.journal").read_text(encoding="ascii").split("\n")[:-1]
+        store = json.loads(target.read_text(encoding="utf-8"))
+        store["nonces"].update((key, int(expiry)) for key, expiry in (line.rsplit(" ", 1) for line in lines))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return
+    target.write_text(json.dumps(store, separators=(",", ":"), sort_keys=True) + "\n", encoding="utf-8")
+
+
 def _stage_backup(root: Path, output: Path, files: list[tuple[str, Path]], *, secure_parent: bool) -> None:
     parent = output.parent
     if secure_parent:
@@ -349,6 +365,8 @@ def _stage_backup(root: Path, output: Path, files: list[tuple[str, Path]], *, se
                 mode = 0o600
             else:
                 shutil.copyfile(source, target)
+                if rel == NONCES_REL:
+                    _take_in_nonce_journal(source, target)
                 mode = stat.S_IMODE(source.stat().st_mode)
             os.chmod(target, mode)
             entries.append({"path": rel, "sha256": sha256(target), "mode": mode})

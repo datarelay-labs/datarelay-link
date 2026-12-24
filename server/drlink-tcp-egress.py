@@ -291,7 +291,7 @@ def _authorize_fixed_tcp_isolated(
                 deny["policy_generation"] = snapshot.generation
         if unhealthy:
             return deny, cfg
-        plane, error, isolated_cfg = control_cache.open_isolated()
+        plane, error, isolated_cfg = control_cache.open_isolated(reloaded=True)
         if isolated_cfg:
             cfg = isolated_cfg
         if plane is None or error is not None:
@@ -661,7 +661,7 @@ def sync_listeners(state: TcpEgressState) -> None:
             state.cache.reload(force=False)
             control_cache = state.cache._cp if not state.cache.load_error else None
         if control_cache is not None:
-            plane, error, _cfg = control_cache.open_isolated()
+            plane, error, _cfg = control_cache.open_isolated(reloaded=True)
             if plane is not None and error is None:
                 desired = _desired_enabled_relays(plane)
     finally:

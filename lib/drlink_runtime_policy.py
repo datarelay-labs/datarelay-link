@@ -1047,16 +1047,21 @@ class ControlPlaneCache:
             self.reload(force=False)
             return self.plane, self.load_error, dict(self.cfg)
 
-    def open_isolated(self) -> tuple[Optional[ControlPlane], Optional[str], dict]:
+    def open_isolated(self, *, reloaded: bool = False) -> tuple[Optional[ControlPlane], Optional[str], dict]:
         """Open a request-private ControlPlane. The caller must close it.
 
         The cached connection is used only while self.lock is held. Threaded
         NewUserConn workers must not share that connection: SQLite raises
         InterfaceError / IndexError under concurrent use even when
         check_same_thread is false.
+
+        ``reloaded`` is for a caller that has just called reload() for the same
+        decision. While other requests commit, a second one found a changed
+        file again and scanned it again.
         """
         with self.lock:
-            self.reload(force=False)
+            if not reloaded:
+                self.reload(force=False)
             cfg = dict(self.cfg)
             load_error = self.load_error
             root = self.plane.root if self.plane is not None else None

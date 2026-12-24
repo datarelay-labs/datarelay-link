@@ -6510,7 +6510,8 @@ def authorize_ai_capability_v24(
     then applies fail-closed canonical path-scope checks for file capabilities.
     Legacy ``ai_access_rules`` / ``ai_path_scopes`` are never consulted.
     """
-    from drlink_control_plane import AI_CAPABILITIES, FILE_CAPABILITIES, path_allowed, windows_path_allowed
+    from drlink_control_plane import (
+        AI_CAPABILITIES, FILE_CAPABILITIES, path_allowed, remote_path_allowed, windows_path_allowed)
 
     cap = str(capability or "").strip()
     principal = plane_db.get_principal(identity)
@@ -6656,9 +6657,10 @@ def authorize_ai_capability_v24(
 
     path_ok = True
     # A signed Agent claim selects the native path dialect; it cannot grant
-    # any access. Server-self and old POSIX Agents keep the existing checks.
+    # any access. Only a path of the Server itself is looked up in its file system.
     path_match = path_allowed
     if cap in FILE_CAPABILITIES and endpoint is not None and destination != SERVER_SELF_TARGET:
+        path_match = remote_path_allowed
         client = plane_db.client_for_endpoint(endpoint["id"])
         if client is not None and "ai_executor_platform" in client.keys() and client["ai_executor_platform"] == "windows":
             path_match = windows_path_allowed

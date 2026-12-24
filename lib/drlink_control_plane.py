@@ -46,6 +46,7 @@ from drlink_control_db import (
     integrity_check,
     open_control_db,
     control_db_receipt,
+    control_db_unchanged,
     open_unchanged_control_db,
     open_control_db_readonly,
     pragma_snapshot,
@@ -683,12 +684,15 @@ class RequestSpoolMaintenance:
     """Bound recovery to a service-owned schedule without sharing DB connections."""
 
     INTERVAL_SECONDS = 60.0
+    IDLE_MAX = 8
 
     def __init__(self):
         self._lock = threading.Lock()
         self._identity = None
         self._last = None
         self._checked = None  # (path, receipt, time) of the last complete open
+        self._idle = []  # connections no request owns at the moment
+        self._closed = False
 
     def open_connection(self, root, path):
         """A connection of its own for one request.
@@ -706,9 +710,10 @@ class RequestSpoolMaintenance:
                 # One request repeats it; those beside it go on with the last receipt.
                 self._checked = (checked[0], checked[1], now)
         if checked is not None and checked[0] == str(path) and not due:
-            conn = open_unchanged_control_db(path, checked[1])
+            conn = self._take_idle(path, checked[1]) or open_unchanged_control_db(path, checked[1])
             if conn is not None:
                 return conn
+        self._drop_idle()
         try:
             conn = open_control_db(root)
         except BaseException:
@@ -718,6 +723,46 @@ class RequestSpoolMaintenance:
         with self._lock:
             self._checked = (str(path), control_db_receipt(path, conn), now)
         return conn
+
+    def _take_idle(self, path, receipt):
+        """A connection an earlier request gave back, once it proved to be on the same file and schema.
+
+        Opening one makes SQLite read the whole schema again and prepare every
+        statement again. The request owns the connection alone, exactly as it
+        owns a new one.
+        """
+        while True:
+            with self._lock:
+                if not self._idle:
+                    return None
+                conn = self._idle.pop()
+            try:
+                if control_db_unchanged(path, conn, receipt):
+                    return conn
+            except sqlite3.Error as exc:
+                logging.getLogger(__name__).warning("idle Control DB connection dropped (%s)", type(exc).__name__)
+            conn.close()
+
+    def give_back(self, conn):
+        """Keep the connection of a finished request, unless it is inside a transaction or not needed."""
+        if not conn.in_transaction:
+            with self._lock:
+                if not self._closed and len(self._idle) < self.IDLE_MAX:
+                    self._idle.append(conn)
+                    return
+        conn.close()
+
+    def _drop_idle(self):
+        with self._lock:
+            idle, self._idle = self._idle, []
+        for conn in idle:
+            conn.close()
+
+    def close(self):
+        """Close what is idle now and whatever the requests still running give back."""
+        with self._lock:
+            self._closed = True
+        self._drop_idle()
 
     def maintain(self, plane):
         # Do not take the service maintenance lock from inside a write
@@ -994,8 +1039,11 @@ class ControlPlane:
             self._invalidate_worker_pool()
             primary = self.__dict__.get("_primary_conn")
             if primary is not None:
-                primary.close()
                 self.conn = None
+                if self._request_spool_maintenance is not None:
+                    self._request_spool_maintenance.give_back(primary)
+                else:
+                    primary.close()
         finally:
             if releaser is not None:
                 releaser()
@@ -4445,11 +4493,12 @@ class ControlPlane:
         return out
 
     # --- evaluation -------------------------------------------------------
-    def _object_matches_ip(self, obj: sqlite3.Row, ip: str, *, role: str) -> bool:
+    def _object_matches_ip(self, obj: sqlite3.Row, ip: str, *, role: str, known: Optional[dict] = None) -> bool:
+        """``known`` holds the values of every object, for a caller that looks at all of them."""
         if obj["type"] == "managed_endpoint":
             # Managed Host participates as a Network Object for source and destination
             # where the context matrix allows it (Internet Access source; Remote Access both).
-            for addr in self.conn.execute(
+            for addr in known["addresses"].get(obj["id"], ()) if known is not None else self.conn.execute(
                 "SELECT address, scope, active FROM endpoint_addresses WHERE endpoint_object_id = ?",
                 (obj["id"],),
             ):
@@ -4458,7 +4507,7 @@ class ControlPlane:
                 if addr["address"] == ip:
                     return True
             return False
-        for val in self._object_values(obj["id"]):
+        for val in self._object_values(obj["id"]) if known is None else known["values"].get(obj["id"], ()):
             if obj["type"] == "host" and val == ip:
                 return True
             if obj["type"] == "network":
@@ -4471,20 +4520,21 @@ class ControlPlane:
                 return True
         return False
 
-    def _object_matches_host(self, obj: sqlite3.Row, host: str) -> bool:
+    def _object_matches_host(self, obj: sqlite3.Row, host: str, known: Optional[dict] = None) -> bool:
+        if obj["type"] not in ("fqdn", "host", "network"):
+            return False
         host_n = str(host).rstrip(".").lower()
+        values = self._object_values(obj["id"]) if known is None else known["values"].get(obj["id"], ())
         if obj["type"] == "fqdn":
-            return any(v.lower() == host_n for v in self._object_values(obj["id"]))
+            return any(v.lower() == host_n for v in values)
         if obj["type"] == "host":
-            return any(v == host for v in self._object_values(obj["id"]))
+            return any(v == host for v in values)
         if obj["type"] == "network":
             try:
                 ip = ipaddress.ip_address(host)
             except ValueError:
                 return False
-            return any(
-                ip in ipaddress.ip_network(v, strict=False) for v in self._object_values(obj["id"])
-            )
+            return any(ip in ipaddress.ip_network(v, strict=False) for v in values)
         return False
 
     def _object_matches_internet_destination(
@@ -4609,19 +4659,24 @@ class ControlPlane:
         except Exception:
             return True
 
+    def _known_object_values(self) -> dict:
+        """Values and addresses of all objects, read once instead of once per object."""
+        known = {"values": {}, "addresses": {}}
+        for row in self.conn.execute("SELECT object_id, value FROM object_values ORDER BY object_id, value"):
+            known["values"].setdefault(row["object_id"], []).append(row["value"])
+        for row in self.conn.execute("SELECT endpoint_object_id, address, scope, active FROM endpoint_addresses"):
+            known["addresses"].setdefault(row["endpoint_object_id"], []).append(row)
+        return known
+
     def matching_objects_for_ip(self, ip: str, *, role: str) -> list[str]:
-        names = []
-        for obj in self.conn.execute("SELECT * FROM objects"):
-            if self._object_matches_ip(obj, ip, role=role):
-                names.append(obj["name"])
-        return names
+        known = self._known_object_values()
+        return [obj["name"] for obj in self.conn.execute("SELECT * FROM objects")
+                if self._object_matches_ip(obj, ip, role=role, known=known)]
 
     def matching_objects_for_host(self, host: str) -> list[str]:
-        names = []
-        for obj in self.conn.execute("SELECT * FROM objects"):
-            if self._object_matches_host(obj, host):
-                names.append(obj["name"])
-        return names
+        known = self._known_object_values()
+        return [obj["name"] for obj in self.conn.execute("SELECT * FROM objects")
+                if self._object_matches_host(obj, host, known)]
 
     def evaluate_remote_access(
         self, source_ip: str, destination: str, protocol: str, port: int, *, _ignore_expiry: bool = False
@@ -6790,13 +6845,11 @@ class ControlPlane:
         return "ai_agent_hash:%s" % client_id
 
     def _ai_job_spool_dir(self) -> Path:
-        base = Path(self.root) if self.root else Path("/")
         # Canonicalize the parent so platform-standard ancestor links such as
         # macOS /var -> /private/var are resolved once. The ai-jobs leaf is
         # deliberately appended after resolution and remains lstat/O_NOFOLLOW
         # checked by _check_spool_path_components and the file operations.
-        parent = base / "var" / "lib" / "drlink" / "runtime"
-        return parent.resolve(strict=False) / "ai-jobs"
+        return Path(os.path.realpath(os.path.join(self.root or "/", "var/lib/drlink/runtime")), "ai-jobs")
 
     def _ai_job_spool_path(self, job_id: str) -> Path:
         safe = re.sub(r"[^A-Za-z0-9._-]", "_", str(job_id or ""))
@@ -6805,20 +6858,19 @@ class ControlPlane:
     @staticmethod
     def _check_spool_path_components(directory: Path, *, allow_missing_leaf: bool = False) -> None:
         """Reject symlink/non-directory ancestors before touching spool paths."""
-        parts = list(reversed(directory.absolute().parents)) + [directory.absolute()]
-        for index, part in enumerate(parts):
+        names = os.path.abspath(directory).split(os.sep)
+        for index in range(1, len(names) + 1):
             try:
-                info = part.lstat()
+                info = os.lstat(os.sep.join(names[:index]) or os.sep)
             except FileNotFoundError:
-                if allow_missing_leaf and index == len(parts) - 1:
+                if allow_missing_leaf and index == len(names):
                     return
                 continue
             if stat.S_ISLNK(info.st_mode):
                 raise ControlPlaneError("AI result spool path contains a symlink")
-            if index < len(parts) - 1 and not stat.S_ISDIR(info.st_mode):
-                raise ControlPlaneError("AI result spool parent is not a directory")
-        if directory.exists() and not stat.S_ISDIR(directory.lstat().st_mode):
-            raise ControlPlaneError("AI result spool path is not a directory")
+            if not stat.S_ISDIR(info.st_mode):
+                raise ControlPlaneError("AI result spool %s is not a directory"
+                                        % ("path" if index == len(names) else "parent"))
 
     @staticmethod
     def _read_ai_job_spool_file(path: Path) -> bytes:
@@ -10219,7 +10271,7 @@ def path_scope_is_canonical(pattern) -> bool:
     return True
 
 
-def _pattern_prefixes(patterns: list[str]) -> list[tuple[str, str]]:
+def _pattern_prefixes(patterns: list[str], resolve=os.path.realpath) -> list[tuple[str, str]]:
     out = []
     for pattern in patterns:
         patt = str(pattern or "")
@@ -10231,7 +10283,7 @@ def _pattern_prefixes(patterns: list[str]) -> list[tuple[str, str]]:
         else:
             prefix = patt.rstrip("/")
             kind = "exact"
-        prefix_res = os.path.realpath(prefix) if prefix else prefix
+        prefix_res = resolve(prefix) if prefix else prefix
         out.append((kind, str(prefix_res).rstrip("/") or "/"))
     return out
 
@@ -10244,8 +10296,23 @@ def path_allowed(operand: str, patterns: list[str]) -> bool:
     walked = _walk_no_symlink(raw)
     if walked is None:
         return False
-    text = str(walked)
-    for kind, prefix in _pattern_prefixes(patterns):
+    return _in_prefixes(str(walked), _pattern_prefixes(patterns))
+
+
+def remote_path_allowed(operand: str, patterns: list[str]) -> bool:
+    """The match for a path of a Managed Host: by its text, never by the Server's own files.
+
+    A link of the same name on the Server says nothing about the host. The Agent
+    checks the same scopes against its own file system before it opens anything.
+    """
+    raw = _decoded_absolute_path(operand)
+    if not raw or not patterns:
+        return False
+    return _in_prefixes("/" + os.path.normpath(raw).lstrip("/"), _pattern_prefixes(patterns, os.path.normpath))
+
+
+def _in_prefixes(text: str, prefixes: list[tuple[str, str]]) -> bool:
+    for kind, prefix in prefixes:
         if kind == "tree":
             # '/**' is an explicit operator-selected filesystem-wide tree.
             # Joining '/' + '/' otherwise yields '//' and matches nothing.

@@ -733,9 +733,16 @@ class NativeManagementHTTPSConnection(http.client.HTTPSConnection):
     and connection state machine. In particular, never send proxy credentials
     via the origin request or retry a failed native write.
     """
-    def __init__(self, *args, native, **kwargs):
+    def __init__(self, *args, native, session=None, **kwargs):
         self._native = native
+        self._session = session
         super().__init__(*args, **kwargs)
+
+    def connect(self):
+        """As the stdlib does it, but offering the TLS session of the last connection."""
+        http.client.HTTPConnection.connect(self)
+        self.sock = self._context.wrap_socket(
+            self.sock, server_hostname=self._tunnel_host or self.host, session=self._session)
 
     def send(self, data):
         if isinstance(self.sock, ssl.SSLSocket) and isinstance(data, bytes):
@@ -758,6 +765,10 @@ class AgentManagementTransport:
         self.native = native
         self.key = None
         self.context = None
+        # Of the last connection of this context. The Server answers a claim
+        # with "close", so every job opens a connection; without the session
+        # each one costs the Server a private-key operation.
+        self.tls_session = None
         self.connection = None
         self.idle_at = 0.0
         self._lock = threading.RLock()
@@ -779,6 +790,7 @@ class AgentManagementTransport:
         with self._lock:
             self._retire()
             self.context = None
+            self.tls_session = None
             self.key = None
 
     def shutdown(self):
@@ -849,10 +861,12 @@ class AgentManagementTransport:
         if self.connection is None:
             if proxy is None:
                 conn = NativeManagementHTTPSConnection(parsed.hostname, parsed.port or 443,
-                                                   timeout=timeout, context=self.context, native=self.native)
+                                                   timeout=timeout, context=self.context, native=self.native,
+                                                   session=self.tls_session)
             else:
                 conn = NativeManagementHTTPSConnection(proxy.host, proxy.port,
-                                                   timeout=timeout, context=self.context, native=self.native)
+                                                   timeout=timeout, context=self.context, native=self.native,
+                                                   session=self.tls_session)
                 tunnel_headers = {}
                 if proxy.authenticated:
                     token = base64.b64encode((proxy.username+":"+proxy.password).encode()).decode("ascii")
@@ -874,7 +888,11 @@ class AgentManagementTransport:
                 target += "?" + parsed.query
             conn.request(method, target, body=payload if method.upper() != "GET" else None,
                          headers=headers)
+            sock = conn.sock
             resp = conn.getresponse()
+            if key is not None:
+                # Tickets of TLS 1.3 come with the first answer, not with the handshake.
+                self.tls_session = sock.session
             try:
                 raw = self.native.read(resp, resp.length if not resp.chunked else None)
                 status, reason, response_headers = resp.status, resp.reason, resp.headers
@@ -1622,8 +1640,7 @@ class AllocatorMgmtVerifier:
         machine_id = MGMT.extract_machine_id(headers)
         if not machine_id:
             raise MgmtAuthError("missing machine id")
-        state = self.allocator.load_registry()
-        client = (state.get("clients") or {}).get(machine_id)
+        client = self.allocator.enrolled_client(machine_id)
         error, now, nonce = self.allocator.verify_mgmt_against_client(
             client, machine_id, headers, body, op=op, method=method, path=path,
             **({"nonce_check": nonce_check} if nonce_check is not None else {})

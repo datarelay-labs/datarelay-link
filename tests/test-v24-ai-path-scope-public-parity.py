@@ -550,6 +550,22 @@ class AiPathScopePublicParity(unittest.TestCase):
         self.assertEqual(outside["action"], "DENY")
         self.assertIn("outside allowed scope", outside["reason"])
 
+    def test_a_link_on_the_server_does_not_decide_about_a_path_of_a_host(self):
+        """The path names a file of the host. The Server may have a link of the same name."""
+        link = Path(self.tmp) / "shared"
+        link.symlink_to(self.etc)
+        rc, _out, err = self._run(
+            "set", "ai-access", "allow-read", "source", "bot", "destination", "ubuntu-prod",
+            "permission", "read-only", "paths", str(link / "**"), "enabled")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self._auth("read_file", operand=str(link / "config.yaml"))["action"], "ALLOW")
+        # What the Server's link points to is not in the scope.
+        self.assertEqual(self._auth("read_file", operand=str(self.etc / "config.yaml"))["action"], "DENY")
+        for operand in (str(link) + "/../etc/config.yaml", str(link) + "/%2e%2e/etc/config.yaml",
+                        str(link) + "x/config.yaml", str(link)[1:], "", None):
+            with self.subTest(operand=operand):
+                self.assertEqual(self._auth("read_file", operand=operand)["action"], "DENY")
+
     def test_non_file_permission_does_not_require_paths(self):
         rc, _out, err = self._run(
             "set",

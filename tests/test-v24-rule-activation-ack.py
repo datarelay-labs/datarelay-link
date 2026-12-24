@@ -89,7 +89,7 @@ class ActivationAcknowledgementTests(unittest.TestCase):
                  mock.patch('sys.stderr', new_callable=io.StringIO) as err:
                 module.sync_listeners(state)
             self.assertEqual(state._servers, {})
-            state.cache._cp.open_isolated.assert_called_once_with()
+            state.cache._cp.open_isolated.assert_called_once_with(reloaded=True)
             isolated_plane.close.assert_called_once_with()
             self.assertIn('failed to bind tcp relay relay1', err.getvalue())
         # The same port can bind again after the competing listener exits.

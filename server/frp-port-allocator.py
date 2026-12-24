@@ -5,6 +5,7 @@ if sys.version_info < (3, 7):
     raise SystemExit(1)
 import argparse
 import base64
+import copy
 import fcntl
 import hashlib
 import hmac
@@ -15,6 +16,7 @@ import os
 import re
 import secrets
 import select
+import signal
 import socket
 import ssl
 import stat
@@ -45,7 +47,10 @@ MAX_NAME_LEN = 64
 MAX_HOST_LEN = 253
 ALLOWED_PRESETS = ('ssh', 'http', 'https', 'custom')
 ALLOWED_PROTOCOLS = ('tcp',)
+# A file changed this recently may change again without a new time stamp.
+INVENTORY_SETTLE_NS = 100_000_000
 NONCE_RE = re.compile(r'^[0-9a-f]{64}$')
+NONCE_LINE_RE = re.compile(rb'([0-9A-Za-z._-]{1,128}:[0-9a-f]{64}) ([0-9]{10,12})')
 ENROLL_OPERATION_ID_RE = re.compile(r'^[0-9a-f]{32}$')
 BOOTSTRAP_TICKET_PREFIX = 'bt1'
 BOOTSTRAP_ID_HEX_LEN = 16
@@ -2302,19 +2307,142 @@ def services_match_authorized(requested, authorized):
     return got == want
 
 
+class NonceStore:
+    """The nonces of signed job requests, appended to a journal instead of rewriting the store.
+
+    A request that polls for work used to read, scan and write every nonce of
+    the last 15 minutes of all Agents, with two disk flushes under the registry
+    lock. Now it adds one line. The store file and its journal are the record;
+    the copy in memory is used only while both are exactly as this process left
+    them, and only under the registry lock. A full rewrite (``save_nonces``)
+    takes the journal in.
+    """
+
+    JOURNAL_MAX_BYTES = 256 * 1024
+
+    def __init__(self):
+        self._files = None
+        self._nonces = {}
+        self._owned = {}
+        self._rewrite = False  # the next one goes through the complete path
+
+    @staticmethod
+    def _read_journal(path):
+        try:
+            return path.read_bytes()
+        except FileNotFoundError:
+            return b''
+        except OSError as exc:
+            raise RegistrySchemaError('unable to read an existing management nonce journal') from exc
+
+    @classmethod
+    def journal_entries(cls, path):
+        """What the journal adds. A last line without its end was never acknowledged."""
+        raw = cls._read_journal(path)
+        entries = {}
+        for line in raw.split(b'\n')[:-1]:
+            entry = NONCE_LINE_RE.fullmatch(line)
+            if entry is None:
+                raise RegistrySchemaError('unable to read an existing management nonce journal')
+            entries[entry[1].decode('ascii')] = int(entry[2])
+        return entries
+
+    @staticmethod
+    def _identity(path):
+        try:
+            info = os.stat(path)
+        except FileNotFoundError:
+            return None
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+    def _current_files(self, allocator):
+        return self._identity(allocator.nonce_file), self._identity(allocator.nonce_journal)
+
+    def _load(self, allocator, now):
+        files = self._current_files(allocator)
+        if self._files is None or files != self._files:
+            self._files = None
+            by_expiry = sorted(allocator.load_nonces()['nonces'].items(),
+                               key=lambda item: item[1] if type(item[1]) is int else 0)
+            self._nonces = dict(by_expiry)
+            self._owned = {}
+            for key in self._nonces:
+                owner = key.rpartition(':')[0]
+                self._owned[owner] = self._owned.get(owner, 0) + 1
+            # Lapsed entries in the files, or a line cut short by a stop: write them anew once.
+            self._rewrite = (self._drop_lapsed(now)
+                             or self._read_journal(allocator.nonce_journal)[-1:] not in (b'', b'\n'))
+            self._files = files
+        else:
+            self._drop_lapsed(now)
+
+    def _drop_lapsed(self, now):
+        """Forget what no longer blocks a request. The oldest come first; True when there were any."""
+        dropped = False
+        while self._nonces:
+            key = next(iter(self._nonces))
+            expiry = self._nonces[key]
+            if type(expiry) is int and expiry >= now:
+                break
+            self._forget(key)
+            dropped = True
+        return dropped
+
+    def _forget(self, key):
+        del self._nonces[key]
+        owner = key.rpartition(':')[0]
+        self._owned[owner] -= 1
+
+    def seen(self, allocator, machine_id, nonce, now):
+        self._load(allocator, now)
+        return f'{machine_id}:{nonce}' in self._nonces
+
+    def add(self, allocator, machine_id, nonce, now):
+        """Record one nonce durably; the error for the caller when the host has too many."""
+        self._load(allocator, now)
+        store, journal = self._files
+        if (store is None or self._rewrite or self._owned.get(machine_id, 0) >= MAX_NONCES_PER_CLIENT
+                or (journal is not None and journal[2] > self.JOURNAL_MAX_BYTES)):
+            # The complete path: evicts or refuses, and writes the store as a whole.
+            self._files = None
+            return allocator._commit_checked_nonce_data(allocator.expire_nonces(now), machine_id, nonce, now)
+        key, expiry = f'{machine_id}:{nonce}', now + MGMT_NONCE_TTL
+        line = f'{key} {expiry}'.encode('utf-8')
+        self._files = None  # until the line is on disk
+        if NONCE_LINE_RE.fullmatch(line) is None:
+            # Never write a line that the next reader would have to refuse.
+            return allocator._commit_checked_nonce_data(allocator.expire_nonces(now), machine_id, nonce, now)
+        self._append(allocator.nonce_journal, line + b'\n', journal is None)
+        self._nonces[key] = expiry
+        self._owned[machine_id] = self._owned.get(machine_id, 0) + 1
+        self._files = self._current_files(allocator)
+        return None
+
+    @staticmethod
+    def _append(path, line, created):
+        _test_before_nonce_write(str(path))
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+        try:
+            if os.write(fd, line) != len(line):
+                raise OSError('management nonce journal write was incomplete')
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if created:
+            CLOCKS.fsync_dir(path.parent)
+
+
 class Allocator:
     # Each request exclusively owns its plane, including during a held claim.
-    # Only idle, fully checked planes are retained.
-    AI_JOB_PLANE_IDLE_MAX = 32
 
     def __init__(self, config_path, *, initial_cfg=None):
-        self._ai_job_planes = []
-        self._ai_job_planes_lock = threading.Lock()
         self._request_spool_maintenance = RP.RequestSpoolMaintenance() if RP is not None else None
         # SQLite has one writer. Limit simultaneous request initialization
         # (including persistent PRAGMAs) before entering its busy handler.
         # No plane, transaction or Registry Lock is shared or retained here.
         self._ai_init_gate = threading.BoundedSemaphore(2)
+        self._inventory = None  # (file identity, clients) that enrolled_client() read last
+        self._nonce_store = NonceStore()
         self.config_path = config_path
         self._cfg_mtime_ns = None
         self._entry_rate_lock = threading.Lock()
@@ -2338,6 +2466,10 @@ class Allocator:
         with self._ai_init_gate:
             return _open_control_plane(self.cfg,
                 spool_maintenance=self._request_spool_maintenance)
+
+    def close(self):
+        if self._request_spool_maintenance is not None:
+            self._request_spool_maintenance.close()
 
     def _config_mtime_ns(self):
         try:
@@ -2421,6 +2553,29 @@ class Allocator:
             raise RegistrySchemaError('unable to read enrollment inventory projection') from exc
         require_registry_v2(state)
         return validate_registry_invariants(state, self.cfg)
+
+    def enrolled_client(self, machine_id):
+        """The enrolled record of one Agent, from the validated inventory file.
+
+        For authentication, which reads one record of a file that rarely
+        changes. Every save replaces the file, so its identity tells a changed
+        one. A file written a moment ago is read again: a second write within
+        the clock resolution of the file system would look the same.
+        """
+        def identity():
+            info = os.stat(self.registry_file)
+            return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, self._cfg_mtime_ns)
+        try:
+            before = identity()
+        except OSError:
+            before = None
+        known = self._inventory
+        if before is None or known is None or known[0] != before:
+            state = self.load_registry()
+            known = (before, state.get('clients') or {})
+            settled = before is not None and time.time_ns() - max(before[3:5]) > INVENTORY_SETTLE_NS
+            self._inventory = known if settled and identity() == before else None
+        return copy.deepcopy(known[1].get(machine_id))
 
     def save_registry(self, state):
         state = dict(state)
@@ -3491,6 +3646,16 @@ class Allocator:
         self.cleanup_expired_bootstrap_tickets(now, force=True)
 
     def load_nonces(self):
+        """Every nonce on record: the store and what was added to its journal since."""
+        data = self._load_nonce_file()
+        data['nonces'].update(NonceStore.journal_entries(self.nonce_journal))
+        return data
+
+    @property
+    def nonce_journal(self):
+        return self.nonce_file.with_name('mgmt-nonces.journal')
+
+    def _load_nonce_file(self):
         path = self.nonce_file
         if not path.exists():
             return {'schema_version': 1, 'nonces': {}}
@@ -3506,7 +3671,32 @@ class Allocator:
         return {'schema_version': 1, 'nonces': nonces}
 
     def save_nonces(self, data):
+        """Write the whole store. The journal is part of it from then on."""
         atomic_write_json(self.nonce_file, data, compact=True)
+        if self.nonce_journal.exists():
+            self.nonce_journal.unlink()
+
+    def fold_nonce_journal(self, patience=2.0):
+        """Take the journal into the store before this process ends; True when that is done.
+
+        A version from before the journal reads the store alone, and it must
+        still refuse a request that this one has admitted. The registry lock is
+        kept, so no request is admitted after this.
+        """
+        lock = os.open(registry_lock_path(self.registry_file), os.O_CREAT | os.O_RDWR, 0o600)
+        deadline = time.monotonic() + patience
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    os.close(lock)
+                    return False
+                time.sleep(0.02)
+        if self.nonce_journal.exists():
+            self.save_nonces(self.load_nonces())
+        return True
 
     def expire_nonces(self, now=None):
         now = int(now if now is not None else time.time())
@@ -3587,12 +3777,9 @@ class Allocator:
 
     @contextmanager
     def ai_nonce_admission(self):
-        """One request-owned snapshot, protected by the existing registry lock.
+        """One admission of a signed job request, protected by the registry lock.
 
         Preserve signature -> nonce check -> trusted host -> durable commit.
-        Never retain data after the lock exits, use across requests, or expose
-        it to general management mutations. Expiry cleanup remains the same
-        durable operation as check_nonce(), including its error behavior.
         """
         with self.registry_lock():
             checked = None
@@ -3603,18 +3790,16 @@ class Allocator:
                     raise RuntimeError("invalid nonce admission lifecycle")
                 if not NONCE_RE.fullmatch(nonce or ''):
                     return 'invalid nonce'
-                data = self.expire_nonces(now)
-                if f'{machine_id}:{nonce}' in data['nonces']:
+                if self._nonce_store.seen(self, machine_id, nonce, now):
                     return 'replayed request'
-                checked = (machine_id, nonce, now, data)
+                checked = (machine_id, nonce, now)
                 return None
             def commit(machine_id, nonce, now):
                 nonlocal checked
-                if not active or checked is None or checked[:3] != (machine_id, nonce, now):
+                if not active or checked is None or checked != (machine_id, nonce, now):
                     raise RuntimeError("nonce admission snapshot mismatch")
-                data = checked[3]
                 checked = None
-                return self._commit_checked_nonce_data(data, machine_id, nonce, now)
+                return self._nonce_store.add(self, machine_id, nonce, now)
             try:
                 yield check, commit
             finally:
@@ -4757,11 +4942,13 @@ class DeferredAllocatorClaim:
         self.db_file = Path(plane.db_file)
         self.db_identity = plane._db_ident
         self._first_step = True
+        self._woken = False
         self.auth = auth
         self.limit = limit
         self.deadline = time.monotonic() + hold
         self.coordinator = handler.server.native_deferred
         self.token = 0
+        self.watcher = None
         self.subscription = None
         self._lock = threading.RLock()
         self._closed = False
@@ -4776,9 +4963,10 @@ class DeferredAllocatorClaim:
             try:
                 # Register BEFORE the post-admission look on the first
                 # continuation. An earlier commit is found by that look.
-                self.subscription = get_watcher(self.db_file).subscribe(
+                self.watcher = get_watcher(self.db_file)
+                self.subscription = self.watcher.subscribe(
                     "claim", self.auth.machine_id,
-                    on_signal=lambda: self.coordinator.notify(self.token))
+                    on_signal=self._wake)
                 self.handler.server.defer_current_request(
                     lambda: self.coordinator.arm(self.token),
                     lambda: self.coordinator.cancel(self.token))
@@ -4793,6 +4981,11 @@ class DeferredAllocatorClaim:
                 self.coordinator.cancel(self.token)
                 raise
 
+    def _wake(self):
+        """The watcher saw a queued job of this host, or cannot tell."""
+        self._woken = True
+        self.coordinator.notify(self.token)
+
     def _idle_probe(self):
         reader = getattr(self.handler.server, "idle_probe_reader", None)
         if reader is not None:
@@ -4804,7 +4997,7 @@ class DeferredAllocatorClaim:
     def _idle_probe_fresh(self):
         # This read-only hint cannot authorize, claim or return a response.
         # Do not open a write/migration connection on every idle timer tick.
-        # First look, expiry, changed DB, errors, and any queued row go through
+        # Wake-ups, expiry, changed DB, errors, and any queued row go through
         # the original fully validated request-owned plane.
         import sqlite3
         from drlink_control_db import connect_read_only, ControlPlaneError
@@ -4838,37 +5031,62 @@ class DeferredAllocatorClaim:
         except (AttributeError, OSError, TypeError, ValueError):
             return False  # No hang-up report on this platform: wait as before.
 
+    def connection_fd(self):
+        """The descriptor of this connection, -1 once it is closed."""
+        try:
+            return self.handler.request.fileno()
+        except (AttributeError, OSError, ValueError):
+            return -1
+
+    def _next_look(self):
+        """Seconds until this claim looks at the database without being woken.
+
+        The watcher looks up every waiting host once a second with one query, and
+        the server watches the connections the same way. A look of its own per
+        claim and second kept a third of a core busy for a hundred idle Agents.
+        """
+        remaining = max(0, self.deadline-time.monotonic())
+        return remaining if self.watcher is not None and self.watcher.ready else min(1.0, remaining)
+
     def step(self):
+        """Seconds until the next look; None once this claim is answered or over."""
         with self._lock:
-            if self._closed or self._agent_gone():
-                return None
-            first = self._first_step
-            self._first_step = False
-            if not first and time.monotonic() < self.deadline and self._idle_probe():
-                return max(0, min(1.0, self.deadline-time.monotonic()))
-            plane = self.allocator.open_request_plane()
-            if plane is None:
-                result = (503, api_error('control plane unavailable', 'SERVER_MUTATION_FAILED'))
-            else:
-                try:
-                    # A restored database may have the identical pathname but
-                    # a different inode. A parked admission must not be carried
-                    # into that replacement or a now-unidentifiable database.
-                    if (Path(plane.db_file) != self.db_file
-                            or self.db_identity is None
-                            or plane._db_ident != self.db_identity
-                            or plane._db_file_ident() != self.db_identity):
-                        result = (503, api_error('control plane changed', 'SERVER_MUTATION_FAILED'))
-                    else:
-                        result = MGMT_SYNC.resume_deferred_ai_claim(
-                            plane, self.auth, self.limit, time.monotonic() >= self.deadline,
-                            **self._resume_options)
-                finally:
-                    _close_control_plane(plane, 'deferred management claim')
-            if result is None:
-                return max(0, min(1.0, self.deadline-time.monotonic()))
-            self.handler.send_json(result[0], result[1], close=True)
-            return None
+            with self.handler.server.job_turns.turn(first=not self._first_step):
+                delay, result = self._look()
+            if result is not None:
+                self.handler.send_json(result[0], result[1], close=True)
+            return delay
+
+    def _look(self):
+        """One look at the queue: (seconds to wait, None) or (None, the answer to send)."""
+        if self._closed or self._agent_gone():
+            return None, None
+        # The admitted request looked itself before it subscribed. What was
+        # queued in between is found by the read-only hint as well.
+        self._first_step = False
+        woken, self._woken = self._woken, False
+        if not woken and time.monotonic() < self.deadline and self._idle_probe():
+            return self._next_look(), None
+        plane = self.allocator.open_request_plane()
+        if plane is None:
+            result = (503, api_error('control plane unavailable', 'SERVER_MUTATION_FAILED'))
+        else:
+            try:
+                # A restored database may have the identical pathname but
+                # a different inode. A parked admission must not be carried
+                # into that replacement or a now-unidentifiable database.
+                if (Path(plane.db_file) != self.db_file
+                        or self.db_identity is None
+                        or plane._db_ident != self.db_identity
+                        or plane._db_file_ident() != self.db_identity):
+                    result = (503, api_error('control plane changed', 'SERVER_MUTATION_FAILED'))
+                else:
+                    result = MGMT_SYNC.resume_deferred_ai_claim(
+                        plane, self.auth, self.limit, time.monotonic() >= self.deadline,
+                        **self._resume_options)
+            finally:
+                _close_control_plane(plane, 'deferred management claim')
+        return (self._next_look() if result is None else None), result
 
     def close(self):
         with self._lock:
@@ -4894,6 +5112,9 @@ def make_handler(allocator):
         server_version = 'drlink/1.2'
         timeout = ALLOCATOR_REQUEST_TIMEOUT_SEC
         protocol_version = 'HTTP/1.1'
+        # Headers and body are two writes; the second one waited 40 ms for the
+        # delayed acknowledgement of the first.
+        disable_nagle_algorithm = True
 
         def setup(self):
             super().setup()
@@ -4908,6 +5129,26 @@ def make_handler(allocator):
 
         def _finish_deferred(self):
             super().finish()
+
+        def _management_post(self, path, body):
+            """The answer to one signed Agent request, or DEFERRED_CLAIM."""
+            plane = allocator.open_request_plane()
+            if plane is None:
+                return 503, api_error('control plane unavailable', 'SERVER_MUTATION_FAILED')
+            try:
+                # A deferred response explicitly closes its connection,
+                # including a keep-alive request.
+                defer_args = ({'defer_claim': self._defer_claim}
+                              if path == '/v1/ai-jobs/claim'
+                              and getattr(self.server, 'native_deferred', None) is not None else {})
+                return MGMT_SYNC.handle_allocator_http(
+                    plane, 'POST', path, self.headers, body,
+                    verifier=MGMT_SYNC.AllocatorMgmtVerifier(allocator),
+                    peer_host=CREG.request_source_ip(self.client_address[0], self.headers),
+                    **defer_args,
+                )
+            finally:
+                _close_control_plane(plane, 'management POST')
 
         def _defer_claim(self, plane, auth, limit, hold, execution=None):
             task = DeferredAllocatorClaim(self, allocator, plane, auth, limit, hold, execution)
@@ -5558,41 +5799,17 @@ def make_handler(allocator):
                         '/v1/install-grant',
                         '/v1/install-grant/close',
                     ) and MGMT_SYNC is not None:
-                        plane = allocator.open_request_plane()
-                        if plane is None:
-                            self.send_json(
-                                503,
-                                api_error(
-                                    'control plane unavailable',
-                                    'SERVER_MUTATION_FAILED',
-                                ),
-                            )
+                        # The answer is written after the turn: a slow peer
+                        # must not hold up the requests behind it.
+                        turns = (getattr(self.server, 'job_turns', None)
+                                 if path.startswith('/v1/ai-jobs/') else None)
+                        with nullcontext() if turns is None else turns.turn(first=path == '/v1/ai-jobs/complete'):
+                            handled = self._management_post(path, body)
+                        if handled is MGMT_SYNC.DEFERRED_CLAIM:
                             return
-                        try:
-                            # A deferred response explicitly closes its
-                            # connection, including a keep-alive request.
-                            native_deferred = getattr(self.server, 'native_deferred', None)
-                            defer_args = ({'defer_claim': self._defer_claim}
-                                          if path == '/v1/ai-jobs/claim'
-                                          and native_deferred is not None else {})
-                            handled = MGMT_SYNC.handle_allocator_http(
-                                plane,
-                                'POST',
-                                path,
-                                self.headers,
-                                body,
-                                verifier=MGMT_SYNC.AllocatorMgmtVerifier(allocator),
-                                peer_host=CREG.request_source_ip(
-                                    self.client_address[0], self.headers),
-                                **defer_args,
-                            )
-                            if handled is MGMT_SYNC.DEFERRED_CLAIM:
-                                return
-                            if handled is not None:
-                                self.send_json(handled[0], handled[1])
-                                return
-                        finally:
-                            _close_control_plane(plane, 'management POST')
+                        if handled is not None:
+                            self.send_json(handled[0], handled[1])
+                            return
                     self.send_json(404, {'error': 'not found'})
                 except json.JSONDecodeError:
                     self.send_json(400, api_error('invalid JSON', 'AUTH_FAILED'))
@@ -5768,6 +5985,7 @@ def make_allocator_server(allocator, host, port, context):
             finally:
                 if self.idle_probe_reader is not None:
                     self.idle_probe_reader.close()
+                allocator.close()
 
         def prepare_request(self, request, client_address):
             """Wrap + handshake in the worker so accept() stays non-blocking."""
@@ -5821,6 +6039,17 @@ def watch_database_integrity(root, interval=3600.0):
     threading.Thread(target=look, name='drlink-db-integrity', daemon=True).start()
 
 
+def stop_allocator(allocator):
+    """End as SIGTERM always did, after the nonce record is complete for any version."""
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    try:
+        if not allocator.fold_nonce_journal():
+            print('WARNING: the management nonce journal was not folded (registry lock busy)', flush=True)
+    except Exception as exc:
+        print('WARNING: the management nonce journal was not folded: %s' % exc, flush=True)
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--config', required=True)
@@ -5871,6 +6100,7 @@ def main():
             root = RP.root_from_cfg(allocator.cfg)
             drlink_expiry_relay.start(root)
             watch_database_integrity(root)
+        signal.signal(signal.SIGTERM, lambda *_: stop_allocator(allocator))
         print(f'FRP allocator listening on https://{host}:{port}', flush=True)
         server.serve_forever()
     finally:

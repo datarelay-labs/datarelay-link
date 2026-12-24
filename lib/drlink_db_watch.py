@@ -25,7 +25,9 @@ concerns, using one query per change for all of them:
 
 A subscriber registers first, then looks at the database, then waits; the
 watcher evaluates after each commit it notices, so a change is seen by the look
-or by the wake-up. The bounded fallback poll stays with the caller.
+or by the wake-up. The watcher repeats that evaluation once a second for all
+subscribers together. A caller needs a poll of its own only while ``ready`` is
+false.
 """
 from __future__ import annotations
 
@@ -44,6 +46,9 @@ START_BASELINE_WAIT_SECONDS = 0.2
 # How often the loop checks that the database file still exists (a restore or a
 # deleted test root replaces or removes it).
 FILE_CHECK_EVERY_SECONDS = 1.0
+# How often every subscribed topic is looked up without a noticed change. One
+# query for all of them, so a waiter needs no fallback poll of its own.
+SWEEP_EVERY_SECONDS = 1.0
 
 
 # Chunk size for the IN (...) lists of the per-change evaluation. SQLite's
@@ -134,6 +139,7 @@ class DbChangeWatcher:
         # Counters for tests and metrics: evaluations = per-change topic queries,
         # wakeups = subscriber signals sent by them.
         self.stats = {"evaluations": 0, "wakeups": 0, "data_version_checks": 0}
+        self._next_sweep = 0.0
 
     # -- state -------------------------------------------------------------
     @property
@@ -256,17 +262,15 @@ class DbChangeWatcher:
         if not claim_keys and not job_keys:
             return
         self.stats["evaluations"] += 1
+        self._next_sweep = time.monotonic() + SWEEP_EVERY_SECONDS
         topics = []
         try:
-            for start in range(0, len(claim_keys), TOPIC_QUERY_CHUNK):
-                chunk = claim_keys[start:start + TOPIC_QUERY_CHUNK]
-                marks = ",".join("?" * len(chunk))
-                for row in conn.execute(
-                    "SELECT DISTINCT client_id FROM ai_jobs WHERE status = 'queued' "
-                    "AND client_id IN (%s)" % marks,
-                    chunk,
-                ):
-                    topics.append((KIND_CLAIM, row[0]))
+            if claim_keys:
+                # Few hosts have a queued job, but every connected one waits.
+                waiting = set(claim_keys)
+                for row in conn.execute("SELECT DISTINCT client_id FROM ai_jobs WHERE status = 'queued'"):
+                    if row[0] in waiting:
+                        topics.append((KIND_CLAIM, row[0]))
             for start in range(0, len(job_keys), TOPIC_QUERY_CHUNK):
                 chunk = job_keys[start:start + TOPIC_QUERY_CHUNK]
                 marks = ",".join("?" * len(chunk))
@@ -373,6 +377,8 @@ class DbChangeWatcher:
                     continue
                 if last is not None and current != last:
                     self._bump(wake_topics=False)
+                    self._dispatch_topics(conn)
+                elif now >= self._next_sweep:
                     self._dispatch_topics(conn)
                 last = current
                 self._ready.set()

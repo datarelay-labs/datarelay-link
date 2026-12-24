@@ -239,6 +239,7 @@ python3 tests/test-db-change-watcher.py
 python3 tests/test-db-topic-wake.py
 python3 tests/test-held-claim-wake.py
 python3 tests/test-agent-held-claim.py
+python3 tests/test-claim-path-cost.py
 python3 tests/test-cli-examples-and-names.py
 python3 tests/test-update-keeps-service-access.py
 python3 tests/test-mcp-bridge-held-claim.py
@@ -373,6 +374,7 @@ python3 tests/test-destructive-selector-toctou.py
 python3 tests/test-http-relay-half-close-idle.py
 python3 tests/test-http-connection-critical-headers.py
 python3 tests/test-nonce-capacity-replay.py
+python3 tests/test-management-nonce-journal.py
 python3 tests/test-restore-corrupt-current.py
 python3 tests/test-state-paths-backup-restore.py
 python3 tests/test-enrollment-ttl-help.py

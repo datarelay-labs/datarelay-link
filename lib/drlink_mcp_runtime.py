@@ -1,6 +1,7 @@
 """Bounded MCP runtime primitives with Python-owned authorization and jobs."""
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import logging
 import os

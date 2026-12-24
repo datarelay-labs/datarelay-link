@@ -31,7 +31,7 @@ from drlink_ai_agent import AgentLoop, execute_local
 from drlink_db_watch import DbChangeWatcher, get_watcher
 from drlink_mcp_server_executor import ExecutorDenied, execute_as_unprivileged_user
 from drlink_mcp_runtime import DispatchBudget
-from drlink_control_db import ConnectionWriter, ControlPlaneError, resolve_root
+from drlink_control_db import ConnectionWriter, ControlPlaneError, Turns, resolve_root
 from drlink_control_plane import (
     clamp_claim_wait_ms,
     AI_CAPABILITIES,
@@ -697,6 +697,10 @@ class MCPBridge:
         # AUD-21 D5: per-process call budget for endpoint (Agent queue) dispatches.
         self.dispatch_budget = _dispatch_budget_from_env()
         self._dispatch_admission = DispatchBudget(self.dispatch_budget)
+        # Managed Host calls run their Python code one after the other; one that
+        # waits for its Agent does not count. The work ahead of the queue took
+        # longer in parallel, with more CPU time.
+        self._turns = Turns(1)
         self.busy_refused = 0
         self._busy_lock = threading.Lock()
 
@@ -865,7 +869,7 @@ class MCPBridge:
         if not token:
             return None
         resource = self.canonical_resource()
-        with self._lock:
+        with self._turns.turn(), self._lock:
             return self.plane.authenticate_principal(token, resource=resource)
 
     def authenticate_agent(self, headers) -> Optional[str]:
@@ -1772,6 +1776,11 @@ class MCPBridge:
             return self._call_server_self(principal, name, arguments)
         if not endpoint:
             raise ControlPlaneError("endpoint is required")
+        with self._turns.turn():
+            return self._call_managed_host(principal, name, arguments, endpoint, authz_operand)
+
+    def _call_managed_host(self, principal, name, arguments, endpoint, authz_operand):
+        """Authorize, audit and dispatch one operation of a Managed Host."""
         operand = arguments.get("path") or arguments.get("command") or arguments.get("operand")
         if authz_operand is not None:
             # Job operations authorize the original command (server-held), while the
@@ -2143,10 +2152,12 @@ class MCPBridge:
                 if watcher.ready:
                     # Wake on the completion commit; the bounded wait is the fallback
                     # that rereads the database if a signal is ever missed.
-                    sub.wait(max(0.0, min(remaining, RESULT_WAIT_FALLBACK_SECONDS)))
+                    with self._turns.pause():
+                        sub.wait(max(0.0, min(remaining, RESULT_WAIT_FALLBACK_SECONDS)))
                 else:
                     # No change feed (in-memory or missing database): keep the short poll.
-                    time.sleep(min(0.05, max(0.0, remaining)))
+                    with self._turns.pause():
+                        time.sleep(min(0.05, max(0.0, remaining)))
         finally:
             sub.close()
         with self._job_results_lock:
