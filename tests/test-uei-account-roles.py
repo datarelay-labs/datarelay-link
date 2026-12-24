@@ -6,6 +6,7 @@ host-approved      = accounts the host's local administrator approved
 AI-Access-allowed  = accounts a Rule allows one AI Identity to use on a target
 A job needs the account in both of the last two; root only when both list it.
 """
+import io as io_module
 import json
 import sys
 import tempfile
@@ -48,6 +49,23 @@ class AccountRoleWording(unittest.TestCase):
             self.assertIn(needle, text)
         self.assertIn("root only when both", text)
         self.assertIn("never escalates", text)
+
+    def test_the_status_needs_no_terminal_and_a_change_does(self):
+        import drlink_v24_wizard as wizard
+        from drlink_control_plane import ControlPlane
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(wizard, "_local_execution_record", return_value=("agent", None)), \
+                mock.patch.object(wizard.sys, "stdin", io_module.StringIO()), \
+                mock.patch.object(wizard.sys, "stdout", io_module.StringIO()) as out:
+            plane = ControlPlane(directory)
+            try:
+                self.assertEqual(wizard.run_local_execution_setup(plane, "status"), 0)
+                self.assertIn("Current approval: not configured", out.getvalue())
+                for change in ("configure", "withdraw"):
+                    with self.assertRaisesRegex(Exception, "requires a TTY"):
+                        wizard.run_local_execution_setup(plane, change)
+            finally:
+                plane.close()
 
     def test_system_execution_help_names_the_three_accounts(self):
         entry = _catalog_entry(["system", "execution"])

@@ -96,6 +96,21 @@ class Move(Publications, unittest.TestCase):
         with self.assertRaisesRegex(ControlPlaneError, "not being moved"):
             publication.cancel_move(self.plane, "agent1", "portal")
 
+    def test_a_service_keeps_the_name_it_already_has_on_its_port(self):
+        with self.change():
+            self.conn.execute("UPDATE published_services SET public_hostname='portal.example.com' WHERE id='p1'")
+            self.insert("published_services", id="p2", client_id="agent1", name="other", service_type="tcp",
+                        target_mode="self", target_host="127.0.0.1", target_port=8080, public_port=6002, enabled=1,
+                        released=0, publication_mode="port", public_hostname="other.example.com")
+        with self.assertRaisesRegex(ControlPlaneError, "The name other.example.com is already used"):
+            publication.start_move(self.plane, "agent1", "portal", hostname="other.example.com")
+        started = publication.start_move(self.plane, "agent1", "portal", hostname="portal.example.com")
+        self.assertEqual((started["hostname"], self.names()["p1"]), ("portal.example.com",) * 2)
+        publication.finish_move(self.plane, "agent1", "portal")
+        self.delete()
+        self.assertEqual((self.row()["publication_mode"], self.row()["public_hostname"]), ("fqdn", "portal.example.com"))
+        self.assertEqual(self.names()["p1"], "portal.example.com")
+
     def test_a_move_cannot_take_a_name_or_an_unknown_protocol(self):
         with self.assertRaisesRegex(ControlPlaneError, "."):
             publication.start_move(self.plane, "agent1", "portal", hostname="one.example.com")

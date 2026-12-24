@@ -3335,6 +3335,7 @@ def server_claim_ai_jobs(plane, auth: MgmtAuthContext, body: dict, defer_claim=N
         with plane.batch():
             plane.record_uei_executor(machine_id,enrollment=enrollment,profile=report['profile'],worker=worker)
             if worker not in UEI_WORKER_STATES:
+                plane.refresh_managed_host_liveness(machine_id)
                 return {'execution':{'version':1,'state':'not_ready'},'jobs':[]}
             jobs=plane.claim_uei_jobs(machine_id,enrollment=enrollment)
         if not jobs and defer_claim is not None and (body or {}).get('wait_ms'):

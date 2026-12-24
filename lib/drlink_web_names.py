@@ -64,13 +64,13 @@ def requested_name(hostname, domain):
         raise WebNameError("A web service needs a hostname: auto, a name such as portal, or a full DNS name")
     if "." not in text.rstrip("."):
         if not domain:
-            raise WebNameError("%s is not a full DNS name, and this Server has no publication-domain to add. "
+            raise WebNameError("The name %s is not a full DNS name, and this Server has no publication-domain to add. "
                              "Use a full name such as %s.example.com" % (text, text))
         text = text.rstrip(".") + "." + domain
     try:
         name = normalize_public_hostname(text)
     except ValueError as exc:
-        raise WebNameError("%s: %s" % (hostname, exc)) from exc
+        raise WebNameError("The name %s: %s" % (hostname, exc)) from exc
     if not name:
         raise WebNameError("A web service needs a hostname")
     return name
@@ -91,7 +91,7 @@ def _in_use(plane, config, existing=None, exclude_migration=None):
     """Every name this Server already serves or has promised. ``existing`` may keep its own."""
     from frp_frontend import web_ingress_reserved_hosts
 
-    reserved = web_ingress_reserved_hosts(plane, config=config, exclude_migration=exclude_migration)
+    reserved = web_ingress_reserved_hosts(plane, config=config, exclude_migration=exclude_migration, own_service=existing)
     own = {n["hostname"] for n in (names(plane).get(existing) or {}).get("previous", ())} if existing else set()
 
     def used(name):
@@ -169,7 +169,7 @@ def choose(plane, owner_id, name, *, config, hostname=None, existing=None, exclu
     used = _in_use(plane, config, existing, exclude_migration)
     if wanted:
         if used(wanted):
-            raise WebNameError("%s is already used by this Server. Choose another name, or use hostname auto" % wanted)
+            raise WebNameError("The name %s is already used by this Server. Choose another one, or use hostname auto" % wanted)
         return wanted, "explicit"
     if not domain:
         raise WebNameError("This Server cannot name services yet. Set it on the Server first: set server publication-domain <DOMAIN>")

@@ -1829,7 +1829,8 @@ def _local_execution_review(plane,io,action):
 def run_local_execution_setup(plane,action="configure",io=None):
     if action not in ("status","configure","withdraw"):
         raise ControlPlaneError("Usage: system execution [status|configure|withdraw]")
-    io=io or _io()
+    # The status asks nothing: a script or a remote shell without a terminal may read it.
+    io=io or (_WIZARD_IO or TtyIO() if action=="status" else _io())
     if action!="status" and (plane.root not in (None,"","/") or os.geteuid()!=0
             or not isinstance(io,TtyIO) or not sys.stdin.isatty()):
         raise ControlPlaneError("Local execution changes require an interactive administrator on the installed host. No changes were applied.")

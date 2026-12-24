@@ -89,8 +89,11 @@ def start_move(plane, client_id, name, *, hostname="auto", origin=None) -> dict:
 
     result = {}
     config = load_config(Path(plane.root or "/") / "etc/drlink/config.json")
+    found = plane.conn.execute("SELECT id FROM published_services WHERE client_id=? AND name=? COLLATE NOCASE AND released=0",
+                               (client_id, name)).fetchone()
+    own = found["id"] if found else None
     try:
-        reviewed = web_names.review(plane, client_id, name, hostname, config=config)
+        reviewed = web_names.review(plane, client_id, name, hostname, config=config, existing=own)
     except ValueError as exc:
         raise ControlPlaneError(str(exc)) from exc
 
@@ -108,7 +111,7 @@ def start_move(plane, client_id, name, *, hostname="auto", origin=None) -> dict:
             raise ControlPlaneError("Only a Service Object declared as http or https can be published by hostname")
         try:
             assigned, chosen = web_names.choose(
-                plane, client_id, row["name"], hostname=hostname, config=config, reviewed=reviewed)
+                plane, client_id, row["name"], hostname=hostname, config=config, existing=own, reviewed=reviewed)
             fields = normalize_web_origin_fields(origin or {}, application=row["application"], tls_mode="server")
         except ValueError as exc:
             raise ControlPlaneError(str(exc)) from exc

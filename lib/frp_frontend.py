@@ -142,11 +142,12 @@ def _web_ingress_name(value):
     return name
 
 
-def web_ingress_reserved_hosts(plane, *, config=None, include_legacy_routes=True, exclude_migration=None):
+def web_ingress_reserved_hosts(plane, *, config=None, include_legacy_routes=True, exclude_migration=None, own_service=None):
     """Shared reservation/reconciliation authority inventory.
 
     Use the caller's existing database snapshot, and include every configured,
-    pending and active control alias as well as operator-managed vhosts.
+    pending and active control alias as well as operator-managed vhosts. The
+    name that ``own_service`` already carries on its Port is its own to keep.
     """
     import drlink_mcp_tls as tls
     import frp_server_config as server_config
@@ -205,7 +206,7 @@ def web_ingress_reserved_hosts(plane, *, config=None, include_legacy_routes=True
     if include_legacy_routes:
         for row in plane.conn.execute(
             "SELECT public_hostname FROM published_services WHERE publication_mode='port' "
-            "AND released=0 AND public_hostname IS NOT NULL"):
+            "AND released=0 AND public_hostname IS NOT NULL AND id<>?", (own_service or "",)):
             add(row['public_hostname'])
     from drlink_web_names import names
     from drlink_web_publication import moving

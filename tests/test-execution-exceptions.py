@@ -120,6 +120,15 @@ class UpgradeTests(Base):
             self.claim()
         self.assertGreater(seen(), "2026-12-01")
         self.assertFalse(self.plane.ai_executor_ready(self.plane.get_client(OLD)))
+        # the updated Agent, before its administrator approved an account
+        self.plane.conn.execute("UPDATE clients SET last_seen='2026-01-01T00:00:00Z' WHERE id=?", (OLD,))
+        self.plane.commit_if_autonomous()
+        auth = mock.Mock(machine_id=OLD, client={"mgmt_pubkey": "key"})
+        with mock.patch.object(mgmt, "_require_response_key"):
+            answer = mgmt.server_claim_ai_jobs(self.plane, auth, {"execution": {"version": 1, "profile": None}})
+        self.assertEqual((answer["execution"]["state"], answer["jobs"]), ("not_ready", []))
+        self.assertGreater(seen(), "2026-12-01")
+        self.assertFalse(self.plane.ai_executor_ready(self.plane.get_client(OLD)))
         # a revoked host does not come back by calling
         self.plane.conn.execute("UPDATE clients SET trust_status='revoked' WHERE id=?", (OTHER,))
         self.plane.commit_if_autonomous()
