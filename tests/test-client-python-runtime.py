@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """EL8 maintenance selects an installed supported Python without OS changes."""
+import ast
 import json
 import os
 from pathlib import Path
@@ -19,7 +20,11 @@ class ClientPythonRuntime(unittest.TestCase):
         binaries = self.root / 'bin'
         binaries.mkdir()
         old = binaries / 'python3'
-        old.write_text('#!/bin/sh\necho "platform Python 3.6 cannot load product modules" >&2\nexit 1\n')
+        # It can run the command entry, which looks for a newer one, and nothing else.
+        old.write_text('#!/bin/sh\ncase "$1" in */drlink_cli.py) exec %s -c \'import runpy, sys; '
+                       'sys.version_info = (3, 6, 8, "final", 0); del sys.argv[0]; '
+                       'runpy.run_path(sys.argv[0], run_name="__main__")\' "$@";; esac\n'
+                       'echo "platform Python 3.6 cannot load product modules" >&2\nexit 1\n' % sys.executable)
         old.chmod(0o755)
         self.supported = binaries / 'python3.12'
         self.supported.symlink_to(sys.executable)
@@ -45,6 +50,9 @@ class ClientPythonRuntime(unittest.TestCase):
         self.assertNotIn('platform Python', proc.stderr)
         intent = json.loads((self.root / 'var/lib/drlink/agent-lifecycle.json').read_text())
         self.assertEqual(intent['intent'], 'paused')
+
+    def test_the_command_entry_is_readable_for_the_platform_interpreter(self):
+        ast.parse((ROOT / 'lib/drlink_cli.py').read_text(), feature_version=(3, 6))
 
     def test_worker_units_pin_the_supported_interpreter_and_converge(self):
         script = '''

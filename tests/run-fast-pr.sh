@@ -180,6 +180,11 @@ python3 tests/test-enrollment-retention-recovery-guidance.py
 python3 tests/test-public-help-required-operands.py
 python3 tests/test-cli-name-spelling-and-examples.py
 python3 tests/test-ai-path-scope-patterns.py
+python3 tests/test-execution-exceptions.py
+python3 tests/test-oauth-registration-and-token-lifecycle.py
+bash tests/test-release-signature.sh
+python3 tests/test-backup-encryption.py
+python3 tests/test-cli-automation.py
 python3 tests/test-native-restore-confirmation.py
 python3 tests/test-execution-approval-record.py
 python3 tests/test-uei-account-roles.py

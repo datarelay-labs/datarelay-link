@@ -2809,7 +2809,7 @@ system revision <REVISION>
 system diff <REVISION_A> <REVISION_B>
 system rollback <REVISION>
 
-system backup
+system backup [FILE] [encrypted]
 system backup validate <FILE>
 system restore <FILE>
 

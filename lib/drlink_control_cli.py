@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Optional
@@ -111,7 +112,13 @@ def _configuration_diff(plane: ControlPlane, rest):
     return 0
 
 
+_approved = False  # --yes; see approve_this_command
+
+
 def _stdin_is_interactive() -> bool:
+    """Whether the question before a change gets an answer: from a person, or already with --yes."""
+    if _approved:
+        return True
     try:
         return sys.stdin is not None and not sys.stdin.closed and sys.stdin.isatty()
     except Exception:
@@ -135,7 +142,7 @@ def _approve_configuration_mutation(operation: str = "system apply configuration
         return "cancel"
     sys.stderr.write(
         f"ERROR: {operation} requires confirmation.\n"
-        "Run interactively and answer y.\n"
+        "Run interactively and answer y, or add --yes.\n"
         "No changes were applied.\n"
     )
     return "refuse"
@@ -186,9 +193,19 @@ def _read_config_input(source: str):
     return read_bundle_from_path_or_stdin(source)
 
 
+def approve_this_command() -> None:
+    """The operator wrote --yes: every question of this one command is shown and answered with it."""
+    global _approved
+    _approved = True
+
+
 def _confirm_from_stdin(message: str) -> bool:
     sys.stdout.write(message.rstrip() + "\n")
+    if _approved:
+        sys.stdout.write("Approved with --yes.\n")
     sys.stdout.flush()
+    if _approved:
+        return True
     if not sys.stdin or sys.stdin.closed:
         return False
     try:
@@ -221,13 +238,15 @@ def _server_dr_tool_path(name: str):
     raise SystemExit("ERROR: %s is not installed." % name)
 
 
-def _server_dr_backup(path: str = "") -> int:
+def _server_dr_backup(path: str = "", encrypted: bool = False) -> int:
     """Public system backup → unified Server DR archive (frp-backup)."""
     import subprocess
 
     cmd = [sys.executable, str(_server_dr_tool_path("frp-backup"))]
     if path:
         cmd.append(path)
+    if encrypted:
+        cmd.append("encrypted")
     return int(subprocess.run(cmd, check=False).returncode or 0)
 
 
@@ -334,9 +353,28 @@ def dispatch(tokens, *, root=None, plane: Optional[ControlPlane] = None, client_
         sys.stdout.write("No changes were applied.\n")
         return 0
     except (ControlPlaneError, ConcurrencyError, SchemaTooNewError, DatabaseCorruptError) as exc:
-        sys.stderr.write("%s\n" % exc)
         _note_reported_failure(exc)
-        return 1
+        return _refuse(exc)
+
+
+_NOT_A_COMMAND = re.compile(
+    r"(ERROR:\s*)?(Usage\b|Unexpected arguments?\b|Unknown [\w ]+ view\b|Unknown command\b|Missing [\w ]+\.|"
+    r"[\w ]+ is incomplete\.|[\w ]+ filter '\w+' requires a value)", re.I)
+
+
+def _refuse(reason) -> int:
+    """Print a refusal the way every command does; 2 when it was not a valid command, else 1."""
+    text = str(reason).strip()
+    missing = re.fullmatch(r"([\w /-]+?) not found: (\S[^\n]*)", text)
+    if missing:
+        import drlink_v24 as v24
+
+        what = missing.group(1)
+        text = v24.cli_error("%s '%s' was not found." % (what[:1].upper() + what[1:], missing.group(2)))
+    elif not re.match(r"ERROR\b|Usage\b", text):
+        text = "ERROR: " + text[:1].upper() + text[1:]
+    sys.stderr.write(text + "\n")
+    return 2 if _NOT_A_COMMAND.match(text) else 1
 
 
 def _note_reported_failure(exc) -> bool:
@@ -1241,7 +1279,7 @@ def _unset(plane: ControlPlane, rest, client_sel):
                 sys.stderr.write(
                     "ERROR: unset mcp-server purge requires interactive confirmation.\n"
                     "This removes DRLink-owned MCP TLS certificate and ACME account material.\n"
-                    "Run interactively and answer y.\n"
+                    "Run interactively and answer y, or add --yes.\n"
                     "No changes were applied.\n"
                 )
                 return 1
@@ -1489,7 +1527,7 @@ def _system(plane: ControlPlane, rest):
             sys.stdout.write(plane.diagnostics_mcp())
         return 0
     if rest[0] == "backup":
-        usage = "Usage: system backup [PATH]\n       system backup validate <PATH>\n"
+        usage = "Usage: system backup [PATH] [encrypted]\n       system backup validate <PATH>\n"
         help_tokens = ("help", "-h", "--help")
         if len(rest) == 2 and rest[1] in help_tokens:
             sys.stdout.write(usage)
@@ -1501,10 +1539,11 @@ def _system(plane: ControlPlane, rest):
             if len(rest) != 3 or rest[2].startswith("-"):
                 raise SystemExit(usage.rstrip("\n"))
             return _server_dr_validate(rest[2])
-        if len(rest) > 2 or (len(rest) == 2 and rest[1].startswith("-")):
+        encrypted = len(rest) > 1 and rest[-1] == "encrypted"
+        words = rest[1:-1] if encrypted else rest[1:]
+        if len(words) > 1 or (words and words[0].startswith("-")):
             raise SystemExit(usage.rstrip("\n"))
-        path = rest[1] if len(rest) > 1 else ""
-        return _server_dr_backup(path)
+        return _server_dr_backup(words[0] if words else "", encrypted)
     if rest[0] == "restore":
         if len(rest) == 2 and rest[1] in ("help", "-h", "--help"):
             sys.stdout.write("Usage: system restore <PATH>\n")
@@ -1938,6 +1977,10 @@ def main(argv=None):
         # has already closed the pipe.
         sys.stdout.flush()
         return rc or 0
+    except SystemExit as exc:
+        if not isinstance(exc.code, str):
+            raise
+        return _refuse(exc.code)
     except ControlPlaneError as exc:
         sys.stderr.write("ERROR: %s\nRun: sudo drlink system diagnostics\n" % exc)
         return 1

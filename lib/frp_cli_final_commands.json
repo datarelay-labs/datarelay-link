@@ -721,15 +721,23 @@
     "roles": "server",
     "category": "System",
     "summary": "Create a server disaster-recovery backup",
-    "detail": "Creates the supported v2.4 Server DR archive (identity/PKI/config + canonical drlink.db). Backups contain private identity and PKI material: restrict access and store securely. Validate the archive with system backup validate <PATH> before planning a restore.",
+    "detail": "Creates the supported v2.4 Server DR archive (identity/PKI/config + canonical drlink.db). Backups contain private identity and PKI material: restrict access and store securely. Validate the archive with system backup validate <PATH> before planning a restore. With encrypted, a passphrase protects the file (AES-256, and any change to it is noticed): use it for a backup that leaves this Server. Restore and validate ask for the passphrase; without it nobody can open the file.",
     "examples": [
       "system backup",
-      "system backup /var/lib/drlink/backups/b.tar.gz"
+      "system backup /var/lib/drlink/backups/b.tar.gz",
+      "system backup /mnt/backup/server.sealed encrypted"
     ],
     "args": [
       {
         "name": "<path>",
         "complete": "path",
+        "required": false
+      },
+      {
+        "name": "[encrypted]",
+        "complete": [
+          "encrypted"
+        ],
         "required": false
       }
     ],

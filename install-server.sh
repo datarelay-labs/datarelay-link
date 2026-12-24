@@ -62,6 +62,7 @@ for f in \
   "$BASE_DIR/lib/drlink_references.py" \
   "$BASE_DIR/lib/drlink_rule_expiry.py" \
   "$BASE_DIR/lib/drlink_expiry_relay.py" \
+  "$BASE_DIR/lib/drlink_backup_seal.py" \
   "$BASE_DIR/lib/drlink_execution_exceptions.py" \
   "$BASE_DIR/lib/drlink_control_cli.py" \
   "$BASE_DIR/lib/drlink_service_diagnosis.py" \
@@ -80,6 +81,8 @@ for f in \
   "$BASE_DIR/server/drlink-mcp-bridge.service" \
   "$BASE_DIR/server/drlink-mcp-tls-renew.service" \
   "$BASE_DIR/server/drlink-mcp-tls-renew.timer" \
+  "$BASE_DIR/lib/drlink_cli.py" \
+  "$BASE_DIR/lib/drlink_cli_json.py" \
   "$BASE_DIR/lib/frp_ctl_repl.py" \
   "$BASE_DIR/lib/frp_machine_id.py" \
   "$BASE_DIR/lib/frp_bounded_server.py" \
@@ -1134,7 +1137,14 @@ resolve_server_settings() {
 
   if [[ -z "$FRP_PUBLIC_IP" ]]; then
     if frp_has_tty; then
+      echo "The address by which Agents reach this Server. ? asks https://ifconfig.me for it."
       prompt "Public IP" "$detected_public" FRP_PUBLIC_IP
+      if [[ "$FRP_PUBLIC_IP" == "?" ]]; then
+        FRP_PUBLIC_IP=""
+        detected_public="$(curl -4 -fsS --max-time 5 https://ifconfig.me 2>/dev/null || true)"
+        [[ -n "$detected_public" ]] || echo "https://ifconfig.me gave no answer."
+        prompt "Public IP" "$detected_public" FRP_PUBLIC_IP
+      fi
     fi
   fi
   require_value FRP_PUBLIC_IP "Public IP (FRP_PUBLIC_IP or FRP_PUBLIC_HOST)"
@@ -2557,8 +2567,9 @@ PY
   code="000"
   body=""
   for attempt in 1 2 3 4 5 6 7 8 9 10; do
-    body="$(curl -sS --connect-timeout 2 --max-time 5 "$url" 2>/dev/null || true)"
-    code="$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 5 "$url" 2>/dev/null || echo 000)"
+    body="$(curl -sS -w '\n%{http_code}' --connect-timeout 2 --max-time 5 "$url" 2>/dev/null || true)"
+    code="${body##*$'\n'}"
+    body="${body%$'\n'*}"
     if [[ "$code" == "200" ]]; then
       return 0
     fi
@@ -2693,11 +2704,7 @@ frp_server_main() {
 
   frp_server_prepare_host
 
-  if ! frp_server_test_mode; then
-    DETECTED_PUBLIC_IP="$(curl -4 -fsS --max-time 5 https://ifconfig.me 2>/dev/null || true)"
-  else
-    DETECTED_PUBLIC_IP="${DETECTED_PUBLIC_IP:-}"
-  fi
+  DETECTED_PUBLIC_IP="${DETECTED_PUBLIC_IP:-}"
   DETECTED_INTERNAL_IP="$(frp_detect_internal_ip)"
 
   load_existing_server_config

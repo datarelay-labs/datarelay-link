@@ -402,26 +402,52 @@ def _stage_backup(root: Path, output: Path, files: list[tuple[str, Path]], *, se
                 temp_archive.unlink()
 
 
+def _load_seal():
+    here = Path(__file__).resolve()
+    sys.path[:0] = [str(p) for p in (here.parent.parent / "lib", here.parent, Path("/usr/local/lib/drlink"))]
+    import drlink_backup_seal
+
+    return drlink_backup_seal
+
+
 def main() -> int:
-    if len(sys.argv) > 2 or (len(sys.argv) == 2 and sys.argv[1] in {"-h", "--help"}):
-        print("Usage: frp-backup [OUTPUT.tar.gz]")
-        return 0 if len(sys.argv) == 2 else 2
+    words = sys.argv[1:]
+    encrypted = words[-1:] == ["encrypted"]
+    if encrypted:
+        words.pop()
+    if len(words) > 1 or words[:1] in (["-h"], ["--help"]):
+        print("Usage: frp-backup [OUTPUT] [encrypted]")
+        return 0 if len(words) == 1 else 2
     test_root = os.environ.get("FRP_DEPLOY_TEST_ROOT", "")
     if os.geteuid() != 0 and not test_root:
         fail("run with sudo")
     root = Path(test_root or "/")
     now = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    default = root / f"var/lib/drlink/backups/server-backup-{now}.tar.gz"
-    if len(sys.argv) == 2:
-        output = _validate_user_path(sys.argv[1], what="backup output path")
+    default = root / f"var/lib/drlink/backups/server-backup-{now}.tar.gz{'.sealed' if encrypted else ''}"
+    output = default
+    if words:
+        output = _validate_user_path(words[0], what="backup output path")
         parent = output.parent
         if not parent.is_dir() or _is_symlink(parent):
             fail("backup parent directory does not exist")
-        create_backup(root, output, secure_parent=False)
+    if encrypted:
+        seal = _load_seal()
+        if _lexists(output) and (_is_symlink(output) or not output.is_file()):
+            fail("backup output must be a regular file")
+        plain = default.with_name(".%s.plain" % default.name)  # never where the operator sends the backup
+        try:
+            passphrase = seal.ask(new=True)
+            create_backup(root, plain, secure_parent=True)
+            seal.seal(plain, output, passphrase)
+        except (seal.SealError, OSError) as exc:
+            fail(str(exc))
+        finally:
+            plain.unlink(missing_ok=True)
+        print("Without the passphrase nobody can open this backup, you included.")
     else:
-        output = default
-        create_backup(root, output, secure_parent=True)
-    print("WARNING: this backup contains private keys, authentication tokens, and enrollment secrets.")
+        create_backup(root, output, secure_parent=not words)
+        print("WARNING: this backup contains private keys, authentication tokens, and enrollment secrets.")
+        print("'system backup [PATH] encrypted' protects one that leaves this Server with a passphrase.")
     print(f"Backup created: {output}")
     _audit_emit("backup.created", details={"path": str(output.name)})
     return 0

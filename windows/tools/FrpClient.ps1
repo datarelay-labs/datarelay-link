@@ -283,6 +283,15 @@ switch -Regex ($cmdLower) {
                 elseif ($Id) { Write-Host ("ERROR: unknown system autostart command: {0}" -f $Id); exit 2 }
             }
             'diagnostics' { Assert-FrpNoTrailingAfterSubcommand; $Command = 'doctor' }
+            'execution' {
+                Assert-FrpNoTrailingAfterId
+                $script:ExecutionAction = if ($Id) { ([string]$Id).ToLowerInvariant() } else { 'status' }
+                if ($script:ExecutionAction -notin @('status', 'configure', 'withdraw')) {
+                    Write-Host 'Usage: system execution [status|configure|withdraw]'; exit 2
+                }
+                $Id = $null
+                $Command = 'execution'
+            }
             'support-bundle' {
                 Assert-FrpNoTrailingAfterId
                 $Output = $Id
@@ -440,6 +449,7 @@ system
   system update product
   system update engine
   system diagnostics
+  system execution [status|configure|withdraw]
   system support-bundle
   system version
   system export configuration <FILE>
@@ -462,7 +472,7 @@ function Show-FrpClientContextHelp {
         'set' { Write-Host 'Available: remote-service <NAME> destination <DEST|this-host> service <SERVICE> enabled|disabled; proxy <http://host:port>' }
         'unset' { Write-Host 'Available: remote-service <NAME>  (interactive y/N), proxy' }
         'test' { Write-Host 'Available: configuration <file|->' }
-        'system' { Write-Host 'Available: info, pause, resume, restart, autostart, synchronize, update, diagnostics, support-bundle, version, export, diff, apply, uninstall' }
+        'system' { Write-Host 'Available: info, pause, resume, restart, autostart, synchronize, update, diagnostics, execution, support-bundle, version, export, diff, apply, uninstall' }
         'remote-service' {
             Write-Host 'Remote Services'
             Write-Host '  show remote-services'
@@ -1790,6 +1800,13 @@ switch ($Command) {
     'uninstall' { exit (Invoke-FrpClientUninstall) }
     'doctor' { exit (Invoke-FrpClientDoctor) }
     'support-bundle' { exit (Invoke-FrpClientSupportBundle -OutputPath $Output) }
+    'execution' {
+        switch ($script:ExecutionAction) {
+            'configure' { exit (Set-FrpAiExecution) }
+            'withdraw' { exit (Clear-FrpAiExecution) }
+            default { Show-FrpAiExecution; exit 0 }
+        }
+    }
     'autostart' { exit (Invoke-FrpClientAutostart -Enable:$Enable -Disable:$Disable) }
     default { Show-FrpClientHelp; exit 1 }
 }

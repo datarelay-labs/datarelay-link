@@ -60,7 +60,7 @@ class EmptyStateCliTests(unittest.TestCase):
         rc, out, err = self.dispatch(["show", "managed-host", "missing-host"])
         self.assertNotEqual(rc, 0)
         self.assertEqual(out, "")
-        self.assertIn("Managed Host not found: missing-host", err)
+        self.assertIn("Managed Host 'missing-host' was not found.", err)
         self.assertNotIn("client not found", err.lower())
 
     def test_policy_and_ai_log_empty_states_are_explicit(self):

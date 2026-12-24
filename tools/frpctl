@@ -24,6 +24,23 @@ FRP_CTL_PRODUCT_FAMILY="${FRP_CTL_PRODUCT_FAMILY:-Data Relay Link Management}"
 FRP_CTL_PROMPT="${FRP_CTL_PROMPT:-${FRP_CTL_CMD_NAME}> }"
 _FRP_CTL_SESSION_HIST=()
 _FRP_CTL_RC=0
+_FRPCTL_ROLE=""    # of the command that runs now; never inherited
+_FRPCTL_MATCHED=() # its status, action and result, from --matched
+_FRPCTL_APPROVED=0 # --yes on the command line; the same command comes as --approved
+
+# One process answers most commands (drlink_cli.py). For the others it comes back
+# with --matched and what it found out, so nothing is looked up a second time.
+_FRPCTL_ENTRY=""
+if [[ "${FRP_CTL_SOURCED:-}" != "1" && $# -gt 0 && "$1" != "--matched" && "$1" != "--approved" && "$1" != "--print-grammar-payload" ]]; then
+  for _FRPCTL_ENTRY in "${_FRPCTL_DIR}/../lib/drlink_cli.py" "${_FRPCTL_DIR}/drlink_cli.py" ""; do
+    [[ ! -f "$_FRPCTL_ENTRY" ]] || break
+  done
+  # macOS has an interpreter of its own, which is verified below first.
+  if [[ -n "$_FRPCTL_ENTRY" && "$OSTYPE" != darwin* ]] && _FRPCTL_PYTHON="${FRP_PYTHON:-$(type -P python3)}"; then
+    exec "$_FRPCTL_PYTHON" "$_FRPCTL_ENTRY" "${BASH_SOURCE[0]}" "$@"
+  fi
+fi
+
 if [[ -f "${_FRPCTL_DIR}/../lib/frp-doctor-common.sh" ]]; then
   # shellcheck source=../lib/frp-doctor-common.sh
   . "${_FRPCTL_DIR}/../lib/frp-doctor-common.sh"
@@ -84,6 +101,9 @@ python3() {
 # selected an interpreter and checked its version again (ten extra interpreter starts
 # for one "show status"). A value inherited from the environment is not used.
 _FRPCTL_PYTHON="$(frpctl_resolve_python 2>/dev/null || true)"
+if [[ -n "$_FRPCTL_ENTRY" && -n "$_FRPCTL_PYTHON" ]]; then
+  exec "$_FRPCTL_PYTHON" "$_FRPCTL_ENTRY" "${BASH_SOURCE[0]}" "$@"
+fi
 
 frpctl_path() {
   local p="$1"
@@ -115,7 +135,11 @@ PY
 }
 
 frpctl_role_token() {
-  frpctl_detect_role
+  if [[ -n "$_FRPCTL_ROLE" ]]; then
+    printf '%s' "$_FRPCTL_ROLE"
+  else
+    frpctl_detect_role
+  fi
 }
 
 frpctl_is_client() {
@@ -476,6 +500,13 @@ frpctl_grammar_py() {
   return 1
 }
 
+frpctl_entry_py() {
+  if ! frpctl_lib_candidate drlink_cli.py; then
+    echo "ERROR: the ${FRP_CTL_PRODUCT_NAME} CLI backend is incomplete (drlink_cli.py not found)." >&2
+    return 1
+  fi
+}
+
 frpctl_repl_py() {
   local path
   if path="$(frpctl_lib_candidate frp_ctl_repl.py)"; then
@@ -492,172 +523,9 @@ frpctl_grammar_payload() {
     return 0
   fi
   local built=""
-  built="$(python3 - "$(frpctl_role_token)" "$(frpctl_path /etc/drlink/config.json)" \
+  built="$(python3 "$(frpctl_entry_py)" --payload "$(frpctl_role_token)" \
     "${FRP_CTL_TEST_ROOT:-${FRP_CLIENT_TEST_ROOT:-${FRP_DEPLOY_TEST_ROOT:-${FRP_UPDATE_ROOT:-}}}}" \
-    "$(frpctl_path /etc/frp/client-state.json)" "$(frpctl_grammar_py)" <<'PY'
-import json, sys
-from pathlib import Path
-role, cfg_path, root, state_path, grammar_path = sys.argv[1:6]
-names, services, local_services, clients_meta, groups = [], {}, [], [], []
-egress, access_lists, service_profiles = [], [], []
-inventory_warning = False
-server_role = role in ("server", "partial_server")
-client_role = role in ("client", "partial_client")
-cfg = Path(cfg_path)
-
-def unique_short(mid, mids, n=8):
-    text = str(mid)
-    length = min(n, len(text)) or 1
-    while length <= len(text):
-        prefix = text[:length]
-        if sum(1 for item in mids if str(item).startswith(prefix)) == 1:
-            return prefix
-        length += 1
-    return text
-
-def _is_file(path):
-    try:
-        return path.is_file()
-    except OSError:
-        return False
-
-def _map_path(raw):
-    path = Path(str(raw or ""))
-    if root and raw and not str(path).startswith(root):
-        path = Path(root + str(path))
-    return path
-
-def _inventory_from_store(raw, key):
-    store = (raw or {}).get(key) or {}
-    if not isinstance(store, dict):
-        return None
-    items = []
-    for pid, entry in store.items():
-        pid_text = str(pid).strip()
-        if pid_text:
-            items.append(pid_text)
-        if isinstance(entry, dict):
-            name = str(entry.get("name") or "").strip()
-            if name:
-                items.append(name)
-    return items
-
-if server_role and not _is_file(cfg):
-    inventory_warning = True
-if _is_file(cfg):
-    try:
-        data = json.loads(cfg.read_text(encoding="utf-8"))
-        reg_raw = str((data or {}).get("registry_file") or "")
-        if not reg_raw:
-            inventory_warning = True
-        reg = Path(reg_raw)
-        if root and reg_raw and not str(reg).startswith(root):
-            reg = Path(root + str(reg))
-        if reg_raw and _is_file(reg):
-            state = json.loads(reg.read_text(encoding="utf-8"))
-            raw_clients = (state or {}).get("clients") or {}
-            if not isinstance(raw_clients, dict):
-                inventory_warning = True
-                raw_clients = {}
-            items = [
-                (str(mid), client)
-                for mid, client in raw_clients.items()
-                if isinstance(client, dict)
-            ]
-            mids = [mid for mid, _client in items]
-            raw_groups = (state or {}).get("groups") or {}
-            if isinstance(raw_groups, dict):
-                for gid, group in raw_groups.items():
-                    if isinstance(group, dict):
-                        groups.extend([str(gid), str(group.get("name") or "")])
-            else:
-                inventory_warning = True
-            for mid, client in items:
-                cid = unique_short(mid, mids)
-                if not cid or "\n" in cid or "\r" in cid:
-                    continue
-                names.append(cid)
-                label = str(client.get("label") or "").strip()
-                host = str(client.get("hostname") or "").strip()
-                clients_meta.append({"id": cid, "full_id": mid, "label": label, "hostname": host})
-                sids = []
-                for sid in (client.get("services") or {}):
-                    sid = str(sid)
-                    if sid and "\n" not in sid and "\r" not in sid:
-                        sids.append(sid)
-                sids = sorted(sids)
-                services[cid] = sids
-                services[mid] = sids
-                if label:
-                    services[label] = sids
-                if host:
-                    services[host] = sids
-        elif server_role:
-            inventory_warning = True
-        for cfg_key, rel_default, store_key, target in (
-            ("egress_control_file", "/var/lib/drlink/egress-control.json", "egress_profiles", egress),
-            ("access_control_file", "/var/lib/drlink/access-control.json", "access_lists", access_lists),
-            ("service_profiles_file", "/var/lib/drlink/service-profiles.json", "profiles", service_profiles),
-        ):
-            raw_path = str((data or {}).get(cfg_key) or rel_default)
-            store_path = _map_path(raw_path)
-            if not _is_file(store_path):
-                # These JSON stores are legacy/migration inputs. Current v2.4
-                # Server state is SQLite-authoritative, so their absence on a
-                # healthy fresh install is not an inventory failure.
-                continue
-            try:
-                state = json.loads(store_path.read_text(encoding="utf-8"))
-                loaded = _inventory_from_store(state, store_key)
-                if loaded is None:
-                    inventory_warning = True
-                else:
-                    target.extend(loaded)
-            except Exception:
-                inventory_warning = True
-    except Exception:
-        inventory_warning = True
-st = Path(state_path)
-if client_role and not _is_file(st):
-    inventory_warning = True
-if _is_file(st):
-    try:
-        data = json.loads(st.read_text(encoding="utf-8"))
-        raw_services = (data or {}).get("services") or {}
-        if not isinstance(raw_services, dict):
-            inventory_warning = True
-        else:
-            local_services = sorted(str(s) for s in raw_services if s)
-    except Exception:
-        inventory_warning = True
-payload = {
-    "role": role,
-    "names": sorted(set(names)),
-    "clients": clients_meta,
-    "services": services,
-    "local_services": local_services,
-    "groups": sorted(set(item for item in groups if item)),
-    "egress": sorted(set(item for item in egress if item)),
-    "access_lists": sorted(set(item for item in access_lists if item)),
-    "service_profiles": sorted(set(item for item in service_profiles if item)),
-    "inventory_warning": inventory_warning,
-}
-# JSON is only a prior-release/isolated-fixture fallback. Current Server and
-# Agent completion reads the same SQLite authority as public show commands.
-sys.path.insert(0, str(Path(grammar_path).parent))
-try:
-    from frp_ctl_grammar import read_only_completion_inventory
-    canonical = read_only_completion_inventory(role, root)
-    if canonical is not None:
-        payload.update(canonical)
-        payload['inventory_warning'] = bool(canonical.get('inventory_warning'))
-except Exception:
-    # Never advertise stale legacy selectors after an authoritative read fails.
-    payload.update(names=[], clients=[], services={}, local_services=[], groups=[], inventory={})
-    payload['inventory_warning'] = True
-json.dump(payload, sys.stdout)
-PY
-)" || return 1
+    "$(frpctl_path /etc/drlink/config.json)" "$(frpctl_path /etc/frp/client-state.json)")" || return 1
   FRP_CTL_GRAMMAR_PAYLOAD="$built"
   export FRP_CTL_GRAMMAR_PAYLOAD
   printf '%s' "$built"
@@ -3521,6 +3389,15 @@ frpctl_clear_screen() {
   fi
 }
 
+frpctl_backup_seal_module() {
+  local candidate
+  for candidate in "${_FRPCTL_DIR}/../lib/drlink_backup_seal.py" "${_FRPCTL_DIR}/drlink_backup_seal.py" \
+    /usr/local/lib/drlink/drlink_backup_seal.py; do
+    [[ -f "$candidate" ]] && { printf '%s' "$candidate"; return 0; }
+  done
+  return 1
+}
+
 frpctl_restore_backup_dir() {
   local root="${FRP_DEPLOY_TEST_ROOT:-${FRP_CTL_TEST_ROOT:-}}"
   if [[ -n "$root" ]]; then
@@ -3723,9 +3600,9 @@ rows = []
 for path in root.iterdir():
     if not path.is_file():
         continue
-    if not path.name.endswith((".tar.gz", ".tgz")):
+    if path.name.startswith(".") or not path.name.endswith((".tar.gz", ".tgz", ".tar.gz.sealed")):
         continue
-    created = "-"
+    created = "encrypted" if path.name.endswith(".sealed") else "-"
     version = "-"
     size = path.stat().st_size
     try:
@@ -3919,7 +3796,7 @@ if managed_host_selector is not None:
             file=sys.stderr,
         )
         print("Run: show managed-hosts", file=sys.stderr)
-        raise SystemExit(2)
+        raise SystemExit(1)
 
 def _control_token(value):
     # Control metadata contains identifiers, never arbitrary command operands.
@@ -4505,7 +4382,10 @@ frpctl_unset_enrollment() {
       ;;
   esac
 
-  if [[ -t 0 ]]; then
+  if [[ "$_FRPCTL_APPROVED" == "1" ]]; then
+    ans=y
+    echo "Approved with --yes."
+  elif [[ -t 0 ]]; then
     ans="$(FRP_CTL_TEST_INPUT= frpctl_read_step "Continue? [y/N]: " "N")" || { frpctl_read_abort $?; return $?; }
   elif IFS= read -r ans; then
     :
@@ -4536,11 +4416,8 @@ frpctl_unset_enrollment() {
 }
 
 frpctl_dispatch_canonical() {
-  local extra result status action extra_args=""
+  local status="$1" action="$2" result="$3"
   _FRP_CTL_RC=0
-  extra="$(python3 -c 'import json,sys; print(json.dumps({"tokens":sys.argv[1:]}))' "$@")"
-  result="$(frpctl_grammar_call match "$extra")" || return 1
-  status="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("status",""))' "$result")"
   case "$status" in
     empty|legacy|unknown)
       return 1
@@ -4591,7 +4468,6 @@ frpctl_dispatch_canonical() {
       return 1
       ;;
   esac
-  action="$(frpctl_json_get "$result" action)"
   _FRP_CTL_CANON="$result"
   set +e
   case "$action" in
@@ -4960,12 +4836,15 @@ frpctl_dispatch_canonical() {
       frpctl_require_server || return 1
       # Resolve and review the immutable Group ID and membership in one
       # operation; never resolve a mutable name again after approval.
-      if [[ ! -t 0 ]]; then
+      if [[ "$_FRPCTL_APPROVED" == "1" ]]; then
+        frpctl_invoke frp-group-set delete --yes "$(frpctl_json_get "$result" group)"
+      elif [[ ! -t 0 ]]; then
         echo "ERROR: deleting a Managed Host Group requires interactive confirmation." >&2
-        echo "Run this command interactively and answer y/N." >&2
+        echo "Run this command interactively and answer y/N, or add --yes." >&2
         return 1
+      else
+        FRP_CTL_TEST_INPUT= frpctl_invoke frp-group-set delete "$(frpctl_json_get "$result" group)"
       fi
-      FRP_CTL_TEST_INPUT= frpctl_invoke frp-group-set delete "$(frpctl_json_get "$result" group)"
       ;;
     delete_profile) frpctl_require_server || return 1; frpctl_invoke frp-profile delete "$(frpctl_json_get "$result" profile)" ;;
     add_group_member)
@@ -5087,25 +4966,35 @@ frpctl_dispatch_canonical() {
       _restore_path="$(frpctl_json_get "$result" path)"
       _restore_withdraw="$(frpctl_json_get "$result" withdraw_execution)"
       _restore_rc=0
+      _restore_private=""
+      if [[ -t 0 && -f "$_restore_path" ]]; then
+        # An encrypted backup is opened once, for the review and for the restore.
+        _restore_private="$(mktemp -d)"
+        _restore_path="$(python3 "$(frpctl_backup_seal_module)" open "$_restore_path" "$_restore_private")" || {
+          rm -rf -- "$_restore_private"
+          _FRP_CTL_RC=1
+          return 0
+        }
+      fi
       # Capture with `cmd || rc=$?` — plain `rc=$?` after a failing call is
       # lost under `set -e`, and a non-zero `return` here is swallowed by the
       # canonical dispatcher which only exports `_FRP_CTL_RC`.
       frpctl_confirm_restore "$_restore_path" "$_restore_withdraw" || _restore_rc=$?
-      if [[ "$_restore_rc" -eq 3 ]]; then
-        return 0
-      fi
       if [[ "$_restore_rc" -ne 0 ]]; then
-        _FRP_CTL_RC="$_restore_rc"
+        [[ -z "$_restore_private" ]] || rm -rf -- "$_restore_private"
+        [[ "$_restore_rc" -eq 3 ]] || _FRP_CTL_RC="$_restore_rc"
         return 0
       fi
       # Product-owned interactive confirmation already completed. Pass --yes so
       # frp-restore's authoritative security-impact gate does not double-prompt;
       # it still recalculates against live state immediately before cutover.
       if [[ "$_restore_withdraw" == "1" ]]; then
-        frpctl_run frp-restore --yes --withdraw-execution "$_restore_path"
+        frpctl_run frp-restore --yes --withdraw-execution "$_restore_path" || _restore_rc=$?
       else
-        frpctl_run frp-restore --yes "$_restore_path"
+        frpctl_run frp-restore --yes "$_restore_path" || _restore_rc=$?
       fi
+      [[ -z "$_restore_private" ]] || rm -rf -- "$_restore_private"
+      return "$_restore_rc"
       ;;
     doctor)
       if ! type frp_doctor_main >/dev/null 2>&1; then
@@ -5495,10 +5384,20 @@ frpctl_unset_client_from_canon() {
 }
 
 frpctl_dispatch() {
-  local cmd="${1:-}" canonical_rc=0
+  local cmd="${1:-}" canonical_rc=0 line
   _FRP_CTL_RC=0
   _FRP_CTL_CANON=""
   if [[ -n "$cmd" ]]; then
+    # A menu runs further commands inside this one: what was found out belongs to one of them.
+    local -a matched=()
+    if [[ ${#_FRPCTL_MATCHED[@]} -eq 3 ]]; then
+      matched=("$_FRPCTL_ROLE" "${_FRPCTL_MATCHED[@]}")
+      _FRPCTL_MATCHED=()
+    else
+      while IFS= read -r line; do matched+=("$line"); done < <(python3 "$(frpctl_entry_py)" --match "$@")
+      [[ ${#matched[@]} -eq 4 ]] || return 1
+    fi
+    local _FRPCTL_ROLE="${matched[0]}"
     case "$(frpctl_role_token)" in
       conflict)
         if [[ "$cmd" != "system" || "${2:-}" != "diagnostics" ]]; then
@@ -5507,7 +5406,7 @@ frpctl_dispatch() {
         fi
         ;;
     esac
-    frpctl_dispatch_canonical "$@" || canonical_rc=$?
+    frpctl_dispatch_canonical "${matched[@]:1}" || canonical_rc=$?
     if [[ "$canonical_rc" -eq 0 ]]; then
       return "${_FRP_CTL_RC:-0}"
     fi
@@ -5940,6 +5839,13 @@ frpctl_main() {
       ;;
     '')
       frpctl_repl
+      ;;
+    --matched|--approved)
+      [[ "$1" != "--approved" ]] || _FRPCTL_APPROVED=1
+      _FRPCTL_ROLE="$2"
+      _FRPCTL_MATCHED=("${@:3:3}")
+      shift 5
+      frpctl_dispatch "$@"
       ;;
     *)
       frpctl_dispatch "$@"

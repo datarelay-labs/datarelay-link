@@ -2218,7 +2218,7 @@ def _ownership_error_message_base(path, need):
             "No changes were applied."
         )
     if agent_resource and need_s in ("client", "agent"):
-        label = str(resource).replace("-", " ").title()
+        label = str(resource).replace("-", " ").title().replace("Ai ", "AI ")
         if resource in ("remote-service", "remote-services"):
             if v24 is not None:
                 return v24.role_error_agent_resource(label)

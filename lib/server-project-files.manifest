@@ -69,6 +69,7 @@ project usr/local/lib/drlink/drlink_v24_ai_identity.py 0644 lib/drlink_v24_ai_id
 project usr/local/lib/drlink/drlink_v24.py 0644 lib/drlink_v24.py python
 project usr/local/lib/drlink/drlink_rule_expiry.py 0644 lib/drlink_rule_expiry.py python
 project usr/local/lib/drlink/drlink_expiry_relay.py 0644 lib/drlink_expiry_relay.py python
+project usr/local/lib/drlink/drlink_backup_seal.py 0644 lib/drlink_backup_seal.py python
 project usr/local/lib/drlink/drlink_execution_exceptions.py 0644 lib/drlink_execution_exceptions.py python
 project usr/local/lib/drlink/drlink_service_diagnosis.py 0644 lib/drlink_service_diagnosis.py python
 project usr/local/lib/drlink/drlink_v24_runtime.py 0644 lib/drlink_v24_runtime.py python
@@ -105,6 +106,8 @@ project usr/local/lib/drlink/drlink-relay-launch 0755 server/drlink-relay-launch
 project usr/local/lib/drlink/drlink-frontend.cil 0644 server/drlink-frontend.cil none
 project usr/local/lib/drlink/drlink_mcp_tls_renew.py 0755 lib/drlink_mcp_tls_renew.py python
 project usr/local/lib/drlink/frp_infrastructure_ports.py 0644 lib/frp_infrastructure_ports.py python
+project usr/local/lib/drlink/drlink_cli.py 0644 lib/drlink_cli.py python
+project usr/local/lib/drlink/drlink_cli_json.py 0644 lib/drlink_cli_json.py python
 project usr/local/lib/drlink/frp_ctl_repl.py 0644 lib/frp_ctl_repl.py python
 project usr/local/lib/drlink/frp_machine_id.py 0644 lib/frp_machine_id.py python
 project usr/local/lib/drlink/frp_bounded_server.py 0644 lib/frp_bounded_server.py python

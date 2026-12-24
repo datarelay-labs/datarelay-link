@@ -2078,6 +2078,26 @@ _RISK_PLAIN = {
     "irreversible": "cannot be undone",
     "metadata": "changes labels or descriptions only",
 }
+# These ask only in a terminal: they stop the product, or replace all of its state.
+_ASKS_ONLY_IN_A_TERMINAL = {("system", "restore"), ("system", "uninstall"), ("system", "update", "rollback")}
+
+
+def accepts_yes(cmd):
+    """Whether ``--yes`` answers the question of this command."""
+    return cmd.get("confirmation", "none") != "none" and tuple(cmd["path"]) not in _ASKS_ONLY_IN_A_TERMINAL
+
+
+def _automation(cmd):
+    import drlink_cli_json
+
+    rows = []
+    if tuple(cmd["path"]) in drlink_cli_json.BUILDERS:
+        rows.append(("--json", "One JSON object instead of text"))
+    if accepts_yes(cmd):
+        rows.append(("--yes", "Answer the question with yes; what changes is still shown"))
+    return rows
+
+
 _CONFIRM_PLAIN = {
     "y_n": "asks y/N before it applies",
     "conditional_y_n": "asks y/N only when the change broadens or narrows access",
@@ -2323,6 +2343,10 @@ def command_help(cmd):
             if flag.get("examples"):
                 bits.append("e.g. %s" % ", ".join(flag["examples"]))
             rows.append((label, "; ".join(bits)))
+    else:
+        rows = []
+    rows += _automation(cmd)
+    if rows:
         lines.extend(["", "Automation options:"])
         lines.extend(_fmt_rows(rows))
     if cmd.get("risk") and cmd["risk"] != "none":
@@ -2332,6 +2356,8 @@ def command_help(cmd):
         lines.extend(["", "Risk: %s%s" % (cmd["risk"], risk_plain)])
     if cmd.get("confirmation") and cmd["confirmation"] != "none":
         lines.extend(["", "Confirmation: %s%s" % (cmd["confirmation"], _plain(_CONFIRM_PLAIN, cmd["confirmation"]))])
+    elif cmd.get("risk") == "outage":
+        lines.extend(["", "Confirmation: none (starts at once, without a question)"])
     if cmd["examples"]:
         lines.extend(["", "Examples:"])
         for item in cmd["examples"]:

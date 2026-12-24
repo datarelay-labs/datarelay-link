@@ -40,6 +40,8 @@ AGENT_LIB_FILES: tuple[str, ...] = (
     "frp_version_identity.py",
     "frp_cli_final_commands.json",
     "frp_service_profiles.py",
+    "drlink_cli.py",
+    "drlink_cli_json.py",
     "frp_ctl_repl.py",
     "frp_control_locks.py",
     "frp_infrastructure_ports.py",

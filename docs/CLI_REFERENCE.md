@@ -425,7 +425,7 @@ system revision <REVISION>
 system diff <REVISION_A> <REVISION_B>
 system rollback <REVISION>
 
-system backup
+system backup [FILE] [encrypted]
 system backup validate <FILE>
 system restore <FILE>
 
@@ -486,6 +486,11 @@ different from `system rollback <REVISION>`, which rolls back configuration.
 Restore validates the archive before offering live replacement confirmation.
 Backups contain private identity and PKI material; restrict access and store them
 securely. Run the read-only `system backup validate <FILE>` before restore.
+`system backup [FILE] encrypted` protects a backup that leaves the Server with a
+passphrase (AES-256; a changed file is refused before anything is read from it).
+Validate and restore ask for the passphrase; nobody can open the file without it.
+A scheduled backup names a file that only root can read in
+`DRLINK_BACKUP_PASSPHRASE_FILE`.
 After restore inspect `show status` and `system diagnostics`. Preserve the archive
 and error evidence if restore or rollback fails before attempting further recovery.
 After replacement, backup-time host presence and proxy health require fresh
@@ -826,7 +831,38 @@ what to do next
 
 Raw traceback or backend database errors are not the public error contract.
 
-## 17. Obsolete intermediate grammar
+## 17. Automation
+
+Programs use the same commands with one of two words at the end. No other option exists.
+
+`--json` on a command that only reads prints one JSON object instead of text. It is
+available on every `show` command, `system version`, `system revisions`,
+`system certificate status` and `system certificate remote-service status`
+(`system diagnostics --json` keeps its own format).
+
+```json
+{"schema": "drlink.cli/v1", "command": "show network-object office", "role": "server",
+ "ok": true, "exit_code": 0, "generated_at": "2026-12-24T09:00:00Z",
+ "data": {"name": "office", "type": "network", "values": ["10.0.0.0/24"], "status": "active", "description": ""},
+ "error": null}
+```
+
+A refusal has the same form with `"ok": false`, `"data": null` and
+`"error": {"code": "...", "message": "..."}`. Codes: `USAGE`, `ROLE`, `NOT_FOUND`,
+`NO_JSON`, `FAILED`. `ok` says that the question was answered, not that a service works:
+read `status` for that. Fields may be added; existing ones keep their name and meaning.
+
+`--yes` on a command that asks before it changes something prints what changes and
+answers with yes. Inherited environment variables never do. `system restore`,
+`system update rollback` and `system uninstall` ask only in a terminal.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Done, or answered |
+| 1 | Refused or failed: wrong role, not found, not confirmed, not possible now |
+| 2 | Not a valid command: unknown word, missing or extra argument, unknown option |
+
+## 18. Obsolete intermediate grammar
 
 The following are not canonical v2.4 public resources/semantics:
 

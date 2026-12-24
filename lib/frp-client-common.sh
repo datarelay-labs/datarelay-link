@@ -6949,6 +6949,8 @@ frp_client_upgrade_validate_staged() {
   python3 -m py_compile "${staged}/usr/local/lib/drlink/frp_cli_catalog.py" || return 1
   python3 -m py_compile "${staged}/usr/local/lib/drlink/frp_version_identity.py" || return 1
   python3 -m py_compile "${staged}/usr/local/lib/drlink/frp_service_profiles.py" || return 1
+  python3 -m py_compile "${staged}/usr/local/lib/drlink/drlink_cli.py" || return 1
+  python3 -m py_compile "${staged}/usr/local/lib/drlink/drlink_cli_json.py" || return 1
   python3 -m py_compile "${staged}/usr/local/lib/drlink/frp_ctl_repl.py" || return 1
   python3 -m py_compile "${staged}/usr/local/lib/drlink/drlink_mgmt_sync.py" || return 1
   python3 -m py_compile "${staged}/usr/local/lib/drlink/drlink_agent_proxy.py" || return 1

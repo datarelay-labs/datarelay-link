@@ -205,7 +205,7 @@ class PublicCommandInventory(unittest.TestCase):
                     checked += 1
                     with self.subTest(role=role, path=path, stage=index):
                         self.assertIn(token, candidates, prefix)
-        self.assertEqual(checked, 365)
+        self.assertEqual(checked, 362)
 
     def test_question_help_exposes_every_public_path_and_role_argument_choice(self):
         checked = 0
@@ -235,7 +235,7 @@ class PublicCommandInventory(unittest.TestCase):
                         for choice in expected:
                             self.assertIn(choice, rendered, (role, prefix, choice))
                     checked += 1
-        self.assertEqual(checked, 365)
+        self.assertEqual(checked, 362)
 
     def test_question_help_exposes_every_tail_field_and_enum_for_role(self):
         sample = {

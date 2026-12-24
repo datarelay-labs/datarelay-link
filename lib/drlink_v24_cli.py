@@ -195,6 +195,11 @@ def _access_rule_activation_result(plane: ControlPlane, resource: str, name: str
     return 0
 
 
+def credential_word(principal) -> str:
+    status = str(principal["credential_status"] or "")
+    return "VERIFIED" if status.lower() in ("verified", "active", "configured", "ok") else status or "UNBOUND"
+
+
 def _presence_word(connectivity: str) -> str:
     return {"connected": "Connected", "stale": "Stale"}.get(connectivity, "Disconnected")
 
@@ -374,6 +379,37 @@ def _fqdn_status(states, row, outside):
     return state
 
 
+_SERVICE_ROWS = (
+    "SELECT s.*, c.label AS host_label, c.hostname AS host_name, m.destination_name, "
+    "m.status AS service_status, m.pending_allocation, m.runtime_verified, "
+    "o.name AS object_name, o.type AS object_type, o.application AS object_application "
+    "FROM published_services s JOIN clients c ON c.id=s.client_id "
+    "LEFT JOIN remote_service_meta m ON m.service_id=s.id "
+    "LEFT JOIN service_objects o ON o.id=m.service_object_id WHERE s.released=0 "
+)
+
+
+def service_view(plane, client, row, states, outside, host):
+    """(endpoint, status) of one published service, the same in every list."""
+    if row["publication_mode"] == "fqdn":
+        return (_fqdn_connection_display(row["public_hostname"], row["publication_intent_json"]),
+                _fqdn_status(states, row, outside))
+    protocol = _connection_protocol(service_type=row["service_type"], object_type=row["object_type"],
+                                    application=row["object_application"], object_name=row["object_name"],
+                                    target_port=row["target_port"])
+    return (_connection_display(host, row["public_port"], protocol, pending=bool(row["pending_allocation"])),
+            v24.inventory_remote_service_status(
+                plane, client, enabled=bool(row["enabled"]), stored_status=row["service_status"] or "",
+                runtime_verified=bool(row["runtime_verified"])))
+
+
+def published_host(plane):
+    try:
+        return _public_endpoint_host(plane)
+    except _scfg.ConfigError:
+        return "unconfigured"
+
+
 def _show_web_readiness(plane, states, rows):
     """Why a displayed FQDN row is not published, or that it is, and whether visitors reach it."""
     import drlink_web_check
@@ -500,6 +536,15 @@ def _agent_service_status(plane, row, runtime_level, management_verified=None):
     return stored
 
 
+def agent_service_views(plane, rows, read=None):
+    """(row, endpoint, status) of Remote Services on an Agent; the Server is asked once for all."""
+    level = _agent_runtime_level(plane)
+    verified = (_agent_authenticated_management(plane, level, read)
+                if any(row["enabled"] and str(row["status"]).upper() == "HEALTHY" for row in rows) else None)
+    for row in rows:
+        yield row, _agent_connection_display(plane, row), _agent_service_status(plane, row, level, verified)
+
+
 def _agent_runtime_level(plane):
     level = v24.probe_agent_runtime_unit(root=plane.root).get('level')
     if level == 'Healthy':
@@ -565,7 +610,11 @@ def _policy_resource_label(res: str) -> str:
         "internet-access": "Internet Access policy",
         "ai-access": "AI Access policy",
     }
-    return mapping.get(res, res.replace("-", " ").title())
+    return mapping.get(res, _title(res))
+
+
+def _title(resource: str) -> str:
+    return resource.replace("-", " ").title().replace("Ai ", "AI ")
 
 
 def _require_server(plane: ControlPlane, resource: str) -> None:
@@ -860,13 +909,7 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         # Use the same authoritative publications and status calculation as
         # the per-host view. Include disabled/reserved mappings, not releases.
         rows = plane.conn.execute(
-            "SELECT s.*, c.label AS host_label, c.hostname AS host_name, "
-            "m.status AS service_status, m.pending_allocation, m.runtime_verified, "
-            "o.name AS object_name, o.type AS object_type, o.application AS object_application "
-            "FROM published_services s JOIN clients c ON c.id=s.client_id "
-            "LEFT JOIN remote_service_meta m ON m.service_id=s.id "
-            "LEFT JOIN service_objects o ON o.id=m.service_object_id "
-            "WHERE s.released=0 ORDER BY s.public_port IS NULL, s.public_port, "
+            _SERVICE_ROWS + "ORDER BY s.public_port IS NULL, s.public_port, "
             "COALESCE(c.label,c.hostname,c.id), s.name, s.id"
         ).fetchall()
         states = web_publication.status(plane)
@@ -874,10 +917,7 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         if not rows:
             sys.stdout.write("No Managed Services configured.\n")
             return 0
-        try:
-            host = _public_endpoint_host(plane)
-        except _scfg.ConfigError:
-            host = "unconfigured"
+        host = published_host(plane)
         def endpoint(address, port):
             address = str(address or "-")
             if ":" in address and not address.startswith("["):
@@ -890,18 +930,7 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             cid = row["client_id"]
             if cid not in clients:
                 clients[cid] = plane.conn.execute("SELECT * FROM clients WHERE id=?", (cid,)).fetchone()
-            protocol = _connection_protocol(service_type=row["service_type"],
-                object_type=row["object_type"], application=row["object_application"],
-                object_name=row["object_name"], target_port=row["target_port"])
-            public = _connection_display(host, row["public_port"], protocol,
-                                         pending=bool(row["pending_allocation"]))
-            status = v24.inventory_remote_service_status(
-                plane, clients[cid], enabled=bool(row["enabled"]),
-                stored_status=row["service_status"] or "", runtime_verified=bool(row["runtime_verified"]),
-            )
-            if row["publication_mode"] == "fqdn":
-                public = _fqdn_connection_display(row["public_hostname"], row["publication_intent_json"])
-                status = _fqdn_status(states, row, outside)
+            public, status = service_view(plane, clients[cid], row, states, outside, host)
             table.append((public, row["host_label"] or row["host_name"] or cid[:8], row["name"], endpoint(row["target_host"], row["target_port"]), status))
         widths = [max(len(str(value[i])) for value in [columns] + table) for i in range(len(columns))]
         for line in [columns] + table:
@@ -987,15 +1016,8 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             states = web_publication.status(plane)
             outside = web_publication.external(plane)
             services = plane.conn.execute(
-                "SELECT s.id, s.client_id, s.row_version, s.name, s.public_port, s.public_hostname, s.enabled, s.publication_mode, "
-                "s.publication_intent_json, s.service_type, s.target_port, m.destination_name, m.status, "
-                "m.service_object_id, m.pending_allocation, m.runtime_verified, "
-                "o.name AS object_name, o.type AS object_type, o.application AS object_application "
-                "FROM published_services s LEFT JOIN remote_service_meta m ON m.service_id = s.id "
-                "LEFT JOIN service_objects o ON o.id=m.service_object_id "
-                "WHERE s.client_id = ? AND s.released = 0 ORDER BY s.name",
-                (client["id"],),
-            ).fetchall()
+                _SERVICE_ROWS + "AND s.client_id = ? ORDER BY s.name", (client["id"],)).fetchall()
+            host = published_host(plane)
             if not services:
                 sys.stdout.write(
                     "No Remote Services reported for this Managed Host.\n"
@@ -1005,26 +1027,7 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                 sys.stdout.write("%-18s %-14s %-10s %-24s %-32s %s\n" % (
                     "NAME", "DESTINATION", "SERVICE", "ENDPOINT", "HOSTNAME", "STATUS"))
             for s in services:
-                protocol = _connection_protocol(service_type=s["service_type"],
-                    object_type=s["object_type"], application=s["object_application"],
-                    object_name=s["object_name"], target_port=s["target_port"])
-                endpoint = (_fqdn_connection_display(s["public_hostname"], s["publication_intent_json"])
-                    if s["publication_mode"] == "fqdn" else
-                    _connection_display(_public_endpoint_host(plane),
-                        s["public_port"], protocol, pending=bool(s["pending_allocation"])))
-                try:
-                    verified = bool(s["runtime_verified"])
-                except (KeyError, IndexError, TypeError):
-                    verified = False
-                status = v24.inventory_remote_service_status(
-                    plane,
-                    client,
-                    enabled=bool(s["enabled"]),
-                    stored_status=s["status"] or "",
-                    runtime_verified=verified,
-                )
-                if s["publication_mode"] == "fqdn":
-                    status = _fqdn_status(states, s, outside)
+                endpoint, status = service_view(plane, client, s, states, outside, host)
                 sys.stdout.write(
                     "%-18s %-14s %-10s %-24s %-32s %s\n"
                     % (
@@ -1103,7 +1106,7 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             for a in usable:
                 sys.stdout.write(
                     "  %-18s %-8s %s\n"
-                    % (a.get("address") or "-", a.get("scope") or "-", a.get("interface_name") or "-")
+                    % (a.get("address") or "-", a.get("scope") or "-", a.get("interface") or "-")
                 )
             return 0
         connectivity = plane.managed_host_connectivity(client)
@@ -1158,10 +1161,7 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             sys.stdout.write("No AI Identities configured.\n")
             return 0
         for p in rows:
-            status = "VERIFIED" if str(p["credential_status"] or "").lower() in ("verified", "active", "configured", "ok") else (
-                p["credential_status"] or "UNBOUND"
-            )
-            sys.stdout.write("%s %s\n" % (p["name"], status))
+            sys.stdout.write("%s %s\n" % (p["name"], credential_word(p)))
         return 0
     if res == "ai-identity":
         _require_server(plane, "AI Identities")
@@ -1170,9 +1170,7 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         p = plane.get_principal(rest[1])
         if not p:
             raise ControlPlaneError(v24.cli_error("AI Identity '%s' was not found." % rest[1]))
-        status = "VERIFIED" if str(p["credential_status"] or "").lower() in ("verified", "active", "configured", "ok") else (
-            p["credential_status"] or "UNBOUND"
-        )
+        status = credential_word(p)
         sys.stdout.write("AI Identity : %s\nStatus      : %s\nEnabled     : %s\n" % (p["name"], status, "YES" if p["enabled"] else "NO"))
         _show_identity_access(plane, p)
         return 0
@@ -1212,19 +1210,11 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             return 0
         sys.stdout.write("%-18s %-14s %-10s %-24s %-28s %s\n" % (
             "NAME", "DESTINATION", "SERVICE", "ENDPOINT", "HOSTNAME", "STATUS"))
-        runtime_level = _agent_runtime_level(plane)
-        management_verified = (
-            _agent_authenticated_management(plane, runtime_level, read)
-            if any(row['enabled'] and str(row['status']).upper() == 'HEALTHY' for row in rows)
-            else None
-        )
-        for row in rows:
-            endpoint = _agent_connection_display(plane, row)
+        for row, endpoint, status in agent_service_views(plane, rows, read):
             sys.stdout.write(
                 "%-18s %-14s %-10s %-24s %-28s %s\n"
                 % (row["name"], row["destination"], row["service_object"], endpoint,
-                   (row["public_hostname"] if "public_hostname" in row.keys() else None) or "-",
-                   _agent_service_status(plane, row, runtime_level, management_verified))
+                   (row["public_hostname"] if "public_hostname" in row.keys() else None) or "-", status)
             )
         sys.stdout.write(
             "Note: Status verifies the Agent/FRP proxy, not application availability at the target.\n"
@@ -1863,7 +1853,7 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         result = _run(v24.set_policy_enforcement, plane, res, rest[1] == "enabled")
         if isinstance(result, dict) and result.get("cancelled"):
             return 1
-        title = res.replace("-", " ").title()
+        title = _title(res)
         pol = v24.get_access_policy(plane, res)
         sys.stdout.write(
             "%s\n%s\n\nMode        : %s\nEnforcement : %s\nUnmatched   : %s\n\nSaved rules remain unchanged.\n"
@@ -2441,7 +2431,7 @@ def handle_unset(plane: ControlPlane, rest: list[str]) -> Optional[int]:
                 raise ControlPlaneError(
                     "unset remote-service requires interactive confirmation.\n"
                     "This deletes %s, and visitors can then no longer reach %s.\n"
-                    "Run interactively and answer y.\n"
+                    "Run interactively and answer y, or add --yes.\n"
                     "No changes were applied." % (name,pending["public_hostname"]))
             sys.stdout.write(
                 "Delete Remote Service\n"
@@ -2464,7 +2454,7 @@ def handle_unset(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             sys.stderr.write(
                 "ERROR: unset remote-service requires interactive confirmation.\n"
                 "This deletes the Agent Remote Service and removes or queues removal of its Server publication.\n"
-                "Run interactively and answer y.\n"
+                "Run interactively and answer y, or add --yes.\n"
                 "No changes were applied.\n"
             )
             return 1

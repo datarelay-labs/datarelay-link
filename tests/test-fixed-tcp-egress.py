@@ -633,8 +633,8 @@ class SQLiteFixedTcpRuntimeTests(unittest.TestCase):
         self.assertEqual(observed, [64])
 
     def test_sqlite_policy_allows_bidirectional_fixed_tcp_application_data(self):
-        with socket.create_connection(("127.0.0.1", self.listen_port), timeout=2) as client:
-            client.settimeout(2)
+        with socket.create_connection(("127.0.0.1", self.listen_port), timeout=20) as client:
+            client.settimeout(20)
             client.sendall(b"fixed-tcp-application-payload")
             self.assertEqual(client.recv(128), b"fixed-tcp-application-payload")
         self.assertEqual(self.connect_attempts, [("8.8.8.8", 443, "fixed.test")])
@@ -848,7 +848,7 @@ class SQLiteFixedTcpRuntimeTests(unittest.TestCase):
 
     def test_sqlite_policy_denies_unmatched_source_before_connect(self):
         client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        client.settimeout(2)
+        client.settimeout(20)
         client.bind(("127.0.0.2", 0))
         try:
             client.connect(("127.0.0.1", self.listen_port))

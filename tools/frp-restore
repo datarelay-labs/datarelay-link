@@ -1808,6 +1808,17 @@ def main() -> int:
         error(str(exc))
         return 1
     root = Path(test_root or "/")
+    sys.path[:0] = [str(p) for p in (Path(__file__).resolve().parent.parent / "lib", Path(__file__).resolve().parent)]
+    import drlink_backup_seal as seal
+    if seal.is_sealed(archive):
+        import atexit
+        private = tempfile.mkdtemp(prefix="drlink-restore-")
+        atexit.register(shutil.rmtree, private, True)
+        try:
+            archive = seal.unseal(archive, private, seal.ask())
+        except (seal.SealError, OSError) as exc:
+            error(str(exc))
+            return 1
 
     if validate_only:
         candidate_temp = None

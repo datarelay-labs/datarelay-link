@@ -168,6 +168,80 @@ function Get-FrpAiExecutorStatusText {
 }
 
 
+# "system execution": the approval of this host. The lifecycle worker runs as SYSTEM
+# and has no other account to offer, so the operator reads that before saying yes.
+function Show-FrpAiExecution {
+    $approved = Get-FrpAiExecutorProfile -ForStatus
+    Write-Host 'AI execution on this Agent Host'
+    Write-Host '==============================='
+    Write-Host ''
+    Write-Host ('Status   : {0}' -f (Get-FrpAiExecutorStatusText))
+    if ($approved) {
+        Write-Host ('Account  : {0}' -f $(if ($approved.AccountSid -eq 'S-1-5-18') { 'SYSTEM (S-1-5-18)' } else { $approved.AccountSid }))
+        Write-Host ('Commands : {0}' -f $(if ($approved.AllowCommandExec) { 'approved' } else { 'not approved' }))
+        Write-Host ('Folders  : {0}' -f $(if ($approved.Patterns.Count) { (@($approved.Patterns | ForEach-Object { $_.Substring(0, $_.Length - 3) }) -join ', ') } else { 'none' }))
+    }
+    Write-Host ''
+    Write-Host 'This is the stored approval, not a live test. The Server also needs an AI Access Rule.'
+}
+
+function Set-FrpAiExecution {
+    if ([Console]::IsInputRedirected) {
+        Write-Host 'ERROR: the approval of AI execution needs an interactive terminal. No changes were applied.'
+        return 1
+    }
+    if (-not (Test-FrpExecutionTreeAcl)) { Write-Host ('ERROR: {0}. No changes were applied.' -f (Get-FrpAiExecutorStatusText)); return 1 }
+    Write-Host 'AI operations on this host run as SYSTEM, the account of the Agent. It can read and change everything here.'
+    Write-Host ''
+    $roots = @()
+    foreach ($entry in ([string](Read-Host 'Folders for file operations, separated by ; (empty: none)')).Split(';')) {
+        if (-not $entry.Trim()) { continue }
+        $path = ConvertTo-FrpAiWindowsPath $entry.Trim().TrimEnd([char]92, [char]47)
+        if ($entry.Trim() -match '^[A-Za-z]:[\\/]?$') { $path = $entry.Trim().Substring(0, 1).ToUpperInvariant() + ':/' }
+        if (-not $path -or -not (Test-Path -LiteralPath $path -PathType Container)) {
+            Write-Host ('ERROR: {0} is not an existing folder. No changes were applied.' -f $entry.Trim())
+            return 1
+        }
+        $roots += $path
+    }
+    $commands = ([string](Read-Host 'Also run commands as SYSTEM? [y/N]')).Trim() -ieq 'y'
+    if (-not $roots -and -not $commands) { Write-Host 'Nothing was selected. No changes were applied.'; return 1 }
+    Write-Host ''
+    Write-Host ('Commands : {0}' -f $(if ($commands) { 'any command, as SYSTEM' } else { 'no' }))
+    Write-Host ('Folders  : {0}' -f $(if ($roots) { $roots -join ', ' } else { 'none' }))
+    if (-not (Confirm-FrpV24Destructive 'Approve this for AI identities that an AI Access Rule of the Server permits?')) {
+        Write-Host 'Cancelled. No changes were applied.'
+        return 1
+    }
+    $path = Get-FrpAiExecutorProfilePath
+    $new = $path + '.' + [guid]::NewGuid().ToString('N')
+    try {
+        New-Item -ItemType File -Path $new -Force | Out-Null
+        Restrict-FrpFileAcl -Path $new
+        [IO.File]::WriteAllText($new, (ConvertTo-Json -Compress -InputObject ([ordered]@{
+            enabled = $true; account_sid = 'S-1-5-18'; allowed_roots = @($roots); allow_command_exec = $commands })))
+        Move-Item -LiteralPath $new -Destination $path -Force
+    } finally { Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue }
+    if (-not (Get-FrpAiExecutorProfile -ForStatus)) {
+        Remove-Item -LiteralPath $path -Force
+        Write-Host 'ERROR: other accounts can change the Agent folders, so an approval cannot be kept safe. Nothing is approved.'
+        return 1
+    }
+    Write-Host 'Approved. Check it on the Server: test ai-access'
+    return 0
+}
+
+function Clear-FrpAiExecution {
+    if (-not (Test-Path -LiteralPath (Get-FrpAiExecutorProfilePath))) { Write-Host 'Nothing is approved on this host.'; return 0 }
+    if (-not (Confirm-FrpV24Destructive 'Withdraw the approval? AI commands and file operations are then refused on this host.')) {
+        Write-Host 'Cancelled. No changes were applied.'
+        return 1
+    }
+    Remove-Item -LiteralPath (Get-FrpAiExecutorProfilePath) -Force
+    Write-Host 'Withdrawn.'
+    return 0
+}
+
 function Initialize-FrpNativeAiFiles {
     if (-not (Test-FrpIsWindowsHost)) { throw 'Native Windows filesystem required' }
     if ('Drlink.NativeAiFiles' -as [type]) { return }
