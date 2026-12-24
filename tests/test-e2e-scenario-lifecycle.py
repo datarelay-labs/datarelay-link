@@ -90,6 +90,19 @@ class LifecycleTest(unittest.TestCase):
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as p:
             results=list(p.map(start,[('U-001','one'),('U-002','two')]))
         self.assertEqual(sum(results),1)
+    def test_cli_scope_retains_direct_one_resource_and_bundle(self):
+        plan=json.loads(life.path(self.root).read_text())['plan']
+        self.assertEqual(len(plan),102)
+        for sid in ('O-013','O-014'):
+            self.assertEqual(plan[sid]['server_lane'],'functional')
+            self.assertTrue(plan[sid]['criteria'])
+        life.begin(self.root,'O-013',['server','agent-a'],'direct-one')
+        self.criteria('O-013',['PASS']*len(plan['O-013']['criteria']))
+        self.record('O-013','PASS')
+        life.begin(self.root,'O-014',['server','agent-a'],'direct-bundle')
+        self.criteria('O-014',['PASS']*len(plan['O-014']['criteria']))
+        self.record('O-014','PASS')
+        self.assertEqual(cli.summary(cli.read_ledger(self.root))['PASS'],2)
     def test_full_scope_role_split_and_unfinished_receipt(self):
         root=self.root/'full';root.mkdir(mode=0o700)
         full.write_inventory(root=root,content=cli.CANONICAL.read_text(),repo_head='a'*40,host_inventory=data())

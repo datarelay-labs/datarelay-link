@@ -1,5 +1,7 @@
 # Data Relay Link — Full User E2E 116-ID Application Matrix (DRAFT)
 
+**Superseded as scheduling index (2026-12-24):** use the [complete execution matrix](CLI_E2E_EXECUTION_MATRIX.md) and [finish-first runbook](CLI_E2E_FINISH_FIRST_RUNBOOK.md). This historical draft remains preserved for review and is not a source of current PASS/skip dispositions.
+
 **Status:** Owner applicability signature PENDING. Generated from canonical scenario headings on the documentation branch, not from actual test outcomes.
 
 **Authority:** [FULL_USER_E2E_SCENARIOS.md](FULL_USER_E2E_SCENARIOS.md). Review with [E2E_TEST_METHOD_POLICY.md](E2E_TEST_METHOD_POLICY.md). No row marked PASS, NOT_APPLICABLE or NOT_IN_SCOPE.

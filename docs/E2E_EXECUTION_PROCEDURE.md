@@ -1,5 +1,7 @@
 # Data Relay Link v2.4.0 — E2E user-test and findings remediation procedure
 
+**2026-12-24 new-run execution update:** [Finish-first runbook](CLI_E2E_FINISH_FIRST_RUNBOOK.md) and [execution matrix](CLI_E2E_EXECUTION_MATRIX.md) provide mandatory wave assignments, durable continuation, actual existing host role allocation and revised criteria. Preserve current RUN_IDs. No reduction of the original qualification contract.
+
 **Status:** Profile-aware auditor/engineering procedure. Use `docs/FULL_USER_E2E_SCENARIOS.md` for full 116-ID qualification and `docs/CLI_ONLY_E2E_SCENARIOS.md` for the explicitly selected 102-ID direct CLI functional test. This procedure cannot reduce the 116 scenario entries, their applicable direct and AI/MCP coverage, strict real traffic, 3,600-second soak, or two same-HEAD PASS gates.
 
 **Current owner priority (2026-10-16):** Execute every independently authorized owner-selected runtime FCS, CLI-only or Full User E2E lane on the assigned accessible test estate while remediating verified product defects. The previous global `LAB_GO` / seven-host readiness/owner phase prerequisite is removed. Missing enrollment, OAuth or native OS support blocks only its dependent criterion. Keep fresh Direct/AI roles, exact Source HEAD, clean test-host ownership, genuine platform denials and complete release evidence. No new full E2E global-start veto applies; the release gate remains separate.

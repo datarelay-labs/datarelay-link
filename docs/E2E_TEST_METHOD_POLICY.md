@@ -1,5 +1,7 @@
 # Data Relay Link — Full User E2E Test Method and Evidence Policy
 
+**2026-12-24 finish-first update:** New runs follow the [execution runbook](CLI_E2E_FINISH_FIRST_RUNBOOK.md) and [complete matrix](CLI_E2E_EXECUTION_MATRIX.md). They implement scheduling/coverage clarification without narrowing release scope; preserve all original assertions. Earlier proposed applicability exclusions and historical ledgers remain unchanged.
+
 **Status:** Documentation change proposal; applies to new runs only after owner approves the applicable matrix and contract revision. Existing active RUN_IDs, worker assignments, historical ledgers and existing release gates are unchanged.
 **Source of truth:** [FULL_USER_E2E_SCENARIOS.md](FULL_USER_E2E_SCENARIOS.md) (116 canonical scenario IDs); [E2E_EXECUTION_PROCEDURE.md](E2E_EXECUTION_PROCEDURE.md) (execution); [RELEASE_VALIDATION.md](RELEASE_VALIDATION.md) (release).
 **Draft inventory:** [FULL_USER_E2E_APPLICATION_MATRIX_DRAFT.md](FULL_USER_E2E_APPLICATION_MATRIX_DRAFT.md).

@@ -1,5 +1,7 @@
 # Data Relay Link v2.4.0 — CLI-only E2E executable-blocker audit
 
+**2026-12-24 reconciliation:** New-run execution is in the [finish-first runbook](CLI_E2E_FINISH_FIRST_RUNBOOK.md). Audit of the c00ff504 catalog found the CLI scenario lifecycle initializer excluded O-013/O-014 via obsolete AI_ONLY membership despite their retained direct-only IDs. The test-tool fix uses MCP_ONLY and a regression verifies both can begin, record all criteria and close; no installed product behavior is changed. The 22 additional groups (354 total) are prospective, not historical PASS. G remains reserved for its explicit dedicated scope; neither unique SSH alias nor historical host inventory alone authorizes mutation.
+
 **Audit date:** 2026-11-25 (historical October findings retained)
 **Source contract:** `docs/FULL_USER_E2E_SCENARIOS.md` (116 original IDs)
 **Derived executable contract:** `docs/CLI_ONLY_E2E_SCENARIOS.md` (102 in-scope IDs, 14 `EXCLUDED_AI_MCP`)

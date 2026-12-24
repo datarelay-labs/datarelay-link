@@ -81,7 +81,7 @@ def initialize(root, ids, data, mode, criteria=None):
     mcp=[r['ssh_alias'] for r in data['hosts'] if r['role']=='mcp-server' or 'mcp-server-candidate' in r.get('test_roles',[]) or 'mcp-server' in r.get('test_roles',[])]
     plan={}
     for sid in ids:
-        if mode=='cli' and sid in AI_ONLY: continue
+        if mode=='cli' and sid in MCP_ONLY: continue
         ai=mode=='full' and sid in MCP_ONLY
         mixed=mode=='full' and sid in MIXED
         candidates=(mcp+agents if ai else func+agents+(mcp if mixed else []))
