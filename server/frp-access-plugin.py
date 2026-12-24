@@ -14,18 +14,9 @@ import os
 import sys
 import threading
 import time
-from collections import OrderedDict
-from http.server import BaseHTTPRequestHandler, HTTPServer
-from socketserver import ThreadingMixIn
+from collections import Counter, OrderedDict, deque
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
-
-# Compatibility alias for tests / older call sites.
-ThreadingHTTPServer = type(
-    "ThreadingHTTPServer",
-    (ThreadingMixIn, HTTPServer),
-    {"daemon_threads": True},
-)
 
 ROOT = os.environ.get("FRP_DEPLOY_TEST_ROOT", "")
 _LOG = logging.getLogger(__name__)
@@ -63,12 +54,8 @@ except SystemExit as exc:
     _BOUNDED = None
     _BOUNDED_LOAD_ERROR = str(exc) or "ERROR: missing frp_bounded_server.py"
 
-# NewUserConn bursts may require one independent auth request per new FRP
-# connection. Preserve a finite overload reject rather than an unbounded
-# thread pool; SQLite read-only reader capacity stays independently bounded
-# below. 512 slots (listen backlog twice that) absorb the qualified 64-connection
-# burst (P-006) with headroom; the 96-slot default of the CLI100 candidate lineage
-# addressed the same finding with a smaller bound and is superseded by this one.
+# How many new connections may wait for their access decision at once. One that waits costs a socket and its place in
+# DecisionQueue, no thread; when the queue is full the busiest port loses connections, not whoever comes last.
 ACCESS_MAX_CONCURRENT = int(os.environ.get("FRP_ACCESS_MAX_CONCURRENT", "512"))
 # NewUserConn authorization is read-only, but each SQLite reader owns a file
 # descriptor, and each authorization (open, integrity/FK scan, proxy map, ACL) is CPU-bound. Keep a small DB-reader
@@ -106,52 +93,18 @@ _REUSE_FAULT_REASONS = frozenset(
 # A value N>0 is an OPT-IN trade-off (owner decision): the verification then runs on the first request, whenever the
 # DB/WAL file fingerprint changes, and at least every N seconds.
 ACCESS_INTEGRITY_RECHECK_SECONDS = float(os.environ.get("FRP_ACCESS_INTEGRITY_RECHECK_SECONDS", "0"))
-_ACCESS_REQUEST_SLOTS = threading.BoundedSemaphore(ACCESS_MAX_CONCURRENT)
-# How long a new connection may wait for its decision before it is refused, and how many different (proxy, source)
-# pairs one verified snapshot decides. The waiting line is shorter than the HTTP slots, so a crowded line is thinned
-# out by DecisionQueue (heaviest first) and never by whoever finds the last HTTP slot taken.
+# How long a new connection may wait for its decision before it is refused, and how many different (port, source)
+# pairs one verified snapshot decides.
 ACCESS_DECISION_DEADLINE_SECONDS = 5.0
 ACCESS_BATCH_MAX = 64
 
 
-def _reject_busy(request, _client_address):
-    """Return the fail-closed FRP plugin response for an overloaded server."""
-    try:
-        body = b'{"reject":true,"reject_reason":"server busy","unchange":true}'
-        response = (
-            b"HTTP/1.1 503 Service Unavailable\r\n"
-            b"Content-Type: application/json\r\n"
-            b"Content-Length: %d\r\n"
-            b"Connection: close\r\n\r\n"
-            % len(body)
-            + body
-        )
-        request.sendall(response)
-    except OSError:
-        pass
-
-
 if _BOUNDED is not None:
-    class AccessServer(_BOUNDED.BoundedThreadingMixIn, HTTPServer):
-        """Production bounded access-plugin server (module-level for regression tests)."""
+    class AccessServer(_BOUNDED.CallbackServer):
+        """Production callback server of the access plugin (module-level for regression tests)."""
 
-        max_concurrent = ACCESS_MAX_CONCURRENT
-        # HTTPServer inherits TCPServer's backlog of 5. That queues only a
-        # fraction of the authorized worker capacity and makes connection
-        # bursts wait for TCP retransmission before policy code even runs.
+        max_waiting = ACCESS_MAX_CONCURRENT  # connections that may wait for a decision
         request_queue_size = ACCESS_MAX_CONCURRENT * 2
-        request_timeout = 30.0
-        daemon_threads = True
-        reject_callback = staticmethod(_reject_busy)
-        max_parked = 0  # FRP callbacks have no held-claim lifecycle.
-
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            try:
-                self.enable_native_ingress()
-            except BaseException:
-                self.server_close()
-                raise
 else:
     AccessServer = None
 
@@ -390,138 +343,187 @@ class PolicyCache:
             return None
 
 
-class Overloaded(Exception):
-    """No decision was reached for this connection; it must be refused."""
-
-
 class _Ticket:
-    __slots__ = ("key", "remote_addr", "wake", "verdict", "cfg", "state")
+    __slots__ = ("path", "remote_addr", "request", "ends", "state")
 
-    def __init__(self, key, remote_addr):
-        self.key, self.remote_addr = key, remote_addr
-        self.wake = threading.Event()
-        self.verdict = self.cfg = None
-        self.state = "waiting"  # waiting -> (deciding ->) done | dropped; or waiting -> leading
+    def __init__(self, path, remote_addr, request, ends):
+        self.path, self.remote_addr, self.request, self.ends = path, remote_addr, request, ends
+        self.state = "waiting"  # -> deciding -> answered, or waiting/deciding -> refused
+
+
+class _Turn:
+    """Connections waiting under one Agent, port or source; the parts of each take turns."""
+    __slots__ = ("count", "parts")
+
+    def __init__(self, parts):
+        self.count, self.parts = 0, parts
 
 
 class DecisionQueue:
     """Decides waiting connections together, in turn, and within a deadline.
 
-    One slow or flooded port must not take the authorization of the others with it. A connection that gave up is
-    not visible here (frps does not cancel its callback), so a queue that serves strictly in order and one by one
-    spends its time on connections nobody waits for any more.
+    One slow or flooded port must not take the authorization of the others with it. frps does not cancel the
+    callback of a visitor that gave up, so a queue that serves strictly in order and one by one spends its time on
+    connections nobody waits for any more.
 
-    * All connections of one source to one proxy that are waiting when a decision starts share that decision. Every
+    * Agents take turns, then the ports of an Agent, then the sources of a port.
+    * All connections of one source to one port that are waiting when a decision starts share that decision. Every
       decision still reads a snapshot taken after the connection arrived; nothing is kept for later connections.
-    * One verified read snapshot decides up to ``ACCESS_BATCH_MAX`` different (proxy, source) pairs, taken in turn
-      over the proxies and, within a proxy, over the sources.
-    * When the queue is crowded, the proxy and source with the most waiting connections lose one for each newcomer.
-    * A connection without a decision after ``ACCESS_DECISION_DEADLINE_SECONDS`` is refused and leaves the queue.
+    * One verified read snapshot decides up to ``ACCESS_BATCH_MAX`` different (port, source) pairs.
+    * When the queue is full, each newcomer costs the busiest source of the busiest port of the busiest Agent its
+      newest connection.
+    * A connection without a decision after ``deadline`` seconds is refused, whatever the decision is doing.
+    * Decisions pause as long as the last one took, so they cannot keep the callbacks from being read and answered.
+      A second one starts beside a decision only when that one hangs.
+
+    ``add`` and ``expire`` return the requests to refuse; ``decided([(ticket, verdict or None)], cfg)`` gets the others.
     """
+    HANGING_SECONDS = 0.5
 
-    def __init__(self, decide, leaders, limit, deadline):
-        self._decide, self._max_leaders = decide, leaders
+    def __init__(self, decide, decided, *, deciders, limit, deadline):
+        self._decide, self._decided = decide, decided
         self._limit, self._deadline = limit, deadline
-        self._lock = threading.Lock()
-        self._waiting = OrderedDict()  # proxy -> OrderedDict(source -> [tickets]); front = next in turn
-        self._count = 0
-        self._leaders = 0
+        self._cond = threading.Condition()
+        self._waiting = _Turn(OrderedDict())  # Agent -> port -> source -> tickets
+        self._order = deque()                 # every ticket, oldest first
+        self._running, self._started, self._pause_until = 0, 0.0, 0.0
+        self._closed = False
+        self._threads = [threading.Thread(target=self._run, name="drlink-access-decide", daemon=True)
+                         for _ in range(deciders)]
+        for thread in self._threads:
+            thread.start()
 
-    def submit(self, proxy, source, remote_addr):
-        """Return ``(verdict, cfg)``; raise Overloaded when this connection must be refused undecided."""
-        ends = time.monotonic() + self._deadline
-        ticket = _Ticket((proxy, source), remote_addr)
-        with self._lock:
-            if self._count >= self._limit:
-                self._drop_from_heaviest(ticket.key)
-            self._waiting.setdefault(proxy, OrderedDict()).setdefault(source, []).append(ticket)
-            self._count += 1
-            if self._leaders < self._max_leaders:
-                self._leaders += 1
-                ticket.state = "leading"
-        if ticket.state == "waiting":
-            ticket.wake.wait(max(0.0, ends - time.monotonic()))
-            with self._lock:
-                if ticket.state in ("waiting", "deciding"):  # out of time: nobody may answer it any more
+    def add(self, agent, proxy, source, remote_addr, request):
+        """Queue one connection. Returns the request that lost its place to it (possibly itself), or None."""
+        ticket = _Ticket((agent, proxy, source), remote_addr, request, time.monotonic() + self._deadline)
+        with self._cond:
+            turn = self._waiting
+            turn.count += 1
+            for part, inside in zip(ticket.path, (OrderedDict, OrderedDict, deque)):
+                following = turn.parts.get(part)
+                if following is None:
+                    following = turn.parts[part] = _Turn(inside())
+                turn = following
+                turn.count += 1
+            turn.parts.append(ticket)
+            self._order.append(ticket)
+            if self._waiting.count == 1:
+                self._cond.notify_all()
+            return self._drop_from_busiest() if self._waiting.count > self._limit else None
+
+    def expire(self, now):
+        """Returns ``(requests whose time is up, when the next one is)``."""
+        refused = []
+        with self._cond:
+            while self._order:
+                ticket = self._order[0]
+                if ticket.state in ("waiting", "deciding"):
+                    if ticket.ends > now:
+                        return refused, ticket.ends
                     if ticket.state == "waiting":
-                        self._remove(ticket)
-                    ticket.state = "dropped"
-        if ticket.state == "leading":
-            self._lead(ticket)
-        if ticket.state != "done":
-            raise Overloaded("server busy")
-        return ticket.verdict, ticket.cfg
+                        self._remove(ticket, oldest=True)
+                    ticket.state = "refused"
+                    refused.append(ticket.request)
+                self._order.popleft()
+        return refused, None
 
-    def _lead(self, own):
-        """Decide batches until the own connection is answered, then hand over to a waiting one."""
-        try:
-            while own.verdict is None and own.cfg is None:
-                with self._lock:
-                    batch = self._take()
-                if not batch:
-                    return
-                verdicts, cfg = {}, {}
-                try:
-                    verdicts, cfg = self._decide([(key, tickets[0].remote_addr) for key, tickets in batch])
-                except Exception as exc:
-                    _LOG.warning("access decision batch failed (%s)", type(exc).__name__)
-                finally:
-                    with self._lock:
-                        for key, tickets in batch:
-                            for ticket in tickets:
-                                if ticket.state in ("deciding", "leading"):
-                                    ticket.verdict, ticket.cfg = verdicts.get(key), cfg
-                                    ticket.state = "done"
-                                    ticket.wake.set()
-        finally:
-            with self._lock:
-                heir = next((t for sources in self._waiting.values() for ts in sources.values() for t in ts), None)
-                if heir is None:
-                    self._leaders -= 1
-                else:
-                    heir.state = "leading"
-                    heir.wake.set()
+    def close(self):
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+
+    @property
+    def waiting(self):
+        return self._waiting.count
+
+    def _drop_from_busiest(self):
+        turn = self._waiting
+        for _ in range(3):
+            turn = max(reversed(turn.parts.values()), key=lambda part: part.count)  # among equals the newest
+        ticket = turn.parts[-1]
+        self._remove(ticket, oldest=False)
+        ticket.state = "refused"
+        return ticket.request
+
+    def _remove(self, ticket, oldest):
+        """The deadline takes the oldest connection of a source, a full queue the newest."""
+        agent, proxy, source = ticket.path
+        proxies = self._waiting.parts[agent]
+        sources = proxies.parts[proxy]
+        tickets = sources.parts[source]
+        tickets.parts.popleft() if oldest else tickets.parts.pop()
+        for turn in (self._waiting, proxies, sources, tickets):
+            turn.count -= 1
+        self._forget_empty(self._waiting, agent, proxies, proxy, sources, source, tickets)
+
+    @staticmethod
+    def _forget_empty(waiting, agent, proxies, proxy, sources, source, tickets):
+        if not tickets.count:
+            del sources.parts[source]
+        if not sources.count:
+            del proxies.parts[proxy]
+        if not proxies.count:
+            del waiting.parts[agent]
 
     def _take(self):
-        batch = []
-        while self._waiting and len(batch) < ACCESS_BATCH_MAX:
-            proxy, sources = self._waiting.popitem(last=False)
-            source, tickets = sources.popitem(last=False)
-            if sources:
-                self._waiting[proxy] = sources  # behind the other proxies
-            for ticket in tickets:
-                if ticket.state == "waiting":
-                    ticket.state = "deciding"
-            self._count -= len(tickets)
-            batch.append(((proxy, source), tickets))
+        """The next batch: ``{(proxy, source): tickets}``."""
+        batch = {}
+        while self._waiting.count and len(batch) < ACCESS_BATCH_MAX:
+            waiting = self._waiting
+            agent, proxies = next(iter(waiting.parts.items()))
+            proxy, sources = next(iter(proxies.parts.items()))
+            source, tickets = next(iter(sources.parts.items()))
+            for turn in (waiting, proxies, sources):
+                turn.count -= tickets.count
+            waiting.parts.move_to_end(agent)
+            proxies.parts.move_to_end(proxy)
+            for ticket in tickets.parts:
+                ticket.state = "deciding"
+            batch.setdefault((proxy, source), []).extend(tickets.parts)
+            tickets.count = 0
+            self._forget_empty(waiting, agent, proxies, proxy, sources, source, tickets)
         return batch
 
-    def _remove(self, ticket):
-        proxy, source = ticket.key
-        sources = self._waiting[proxy]
-        sources[source].remove(ticket)
-        self._count -= 1
-        if not sources[source]:
-            del sources[source]
-            if not sources:
-                del self._waiting[proxy]
+    def _next_batch(self):
+        with self._cond:
+            while not self._closed:
+                if not self._waiting.count:
+                    self._cond.wait()
+                    continue
+                now = time.monotonic()
+                wait = (self._started + self.HANGING_SECONDS if self._running else self._pause_until) - now
+                if wait <= 0:
+                    self._running += 1
+                    self._started = now
+                    return self._take()
+                self._cond.wait(wait)
+        return None
 
-    def _drop_from_heaviest(self, newcomer):
-        """Make room by refusing one connection of the heaviest source of the heaviest proxy."""
-        load = {proxy: sum(map(len, sources.values())) for proxy, sources in self._waiting.items()}
-        load[newcomer[0]] = load.get(newcomer[0], 0) + 1
-        proxy = max(load, key=load.get)
-        sources = {source: len(tickets) for source, tickets in self._waiting.get(proxy, {}).items()}
-        if proxy == newcomer[0]:
-            sources[newcomer[1]] = sources.get(newcomer[1], 0) + 1
-        source = max(sources, key=sources.get)
-        tickets = self._waiting.get(proxy, {}).get(source, ())
-        victim = next((t for t in tickets if t.state == "waiting"), None)
-        if victim is None or (proxy, source) == newcomer:
-            raise Overloaded("server busy")
-        self._remove(victim)
-        victim.state = "dropped"
-        victim.wake.set()
+    def _run(self):
+        while True:
+            batch = self._next_batch()
+            if batch is None:
+                return
+            started, verdicts, cfg = time.monotonic(), {}, {}
+            try:
+                verdicts, cfg = self._decide([(key, tickets[0].remote_addr) for key, tickets in batch.items()])
+            except Exception as exc:
+                _LOG.warning("access decision batch failed (%s)", type(exc).__name__)
+            answered = []
+            with self._cond:
+                now = time.monotonic()
+                self._running -= 1
+                self._pause_until = now + min(now - started, self.HANGING_SECONDS)
+                self._cond.notify_all()
+                for key, tickets in batch.items():
+                    for ticket in tickets:
+                        if ticket.state == "deciding":
+                            ticket.state = "answered"
+                            answered.append((ticket, verdicts.get(key)))
+            try:
+                self._decided(answered, cfg)
+            except Exception as exc:
+                _LOG.warning("access answers failed (%s)", type(exc).__name__)
 
 
 def _decide_together(cache, asked):
@@ -561,164 +563,140 @@ def _release_plane(cache, plane, reusable=False):
             _LOG.warning("direct access plane close failed (%s)", type(close_exc).__name__)
 
 
-def make_handler(cache: PolicyCache, plugin_path: str):
-    decisions = DecisionQueue(lambda asked: _decide_together(cache, asked), leaders=ACCESS_DB_MAX_CONCURRENT,
-                              limit=max(1, ACCESS_MAX_CONCURRENT * 3 // 4), deadline=ACCESS_DECISION_DEADLINE_SECONDS)
+class AccessCallbacks:
+    """Turns frps callbacks into access decisions and answers them (application of the callback server)."""
+    HEALTH_CHECKS = 4
+    REPORT_SECONDS = 60.0
 
-    class Handler(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
+    def __init__(self, cache, plugin_path):
+        self._cache, self._plugin_path = cache, plugin_path.rstrip("/")
+        self._server = self._queue = None
+        self._health_slots = threading.BoundedSemaphore(self.HEALTH_CHECKS)
+        self._refused, self._report_at = Counter(), 0.0
 
-        def log_message(self, fmt, *args):
-            # Keep journal noise low; authorization events go to access-conn.jsonl.
-            sys.stderr.write("[drlink-access] %s - %s\n" % (self.address_string(), fmt % args))
+    def attach(self, server):
+        self._server = server
+        self._queue = DecisionQueue(lambda asked: _decide_together(self._cache, asked), self._answer,
+                                    deciders=ACCESS_DB_MAX_CONCURRENT, limit=server.max_waiting,
+                                    deadline=ACCESS_DECISION_DEADLINE_SECONDS)
 
-        def _read_json(self):
-            lengths = self.headers.get_all("Content-Length") or []
-            # FRP sends one fixed-length JSON callback. Never interpret an
-            # ambiguous framing as a successful policy request.
-            if self.headers.get_all("Transfer-Encoding") or len(lengths)>1:
-                return None
-            raw_len = lengths[0] if lengths else "0"
-            if not raw_len.isascii() or not raw_len.isdecimal():
-                return None
-            try:
-                length = int(raw_len)
-            except (TypeError, ValueError):
-                return None
-            if length < 0 or length > 1_048_576:
-                return None
-            try:
-                native = getattr(self.server, "native_framed_stream", None)
-                raw = ((native.read(self.rfile, length) if native is not None
-                        else self.rfile.read(length)) if length else b"{}")
-                if length and len(raw)!=length:
-                    return None
-            except Exception:
-                return None
-            try:
-                return json.loads(raw.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                return None
+    def close(self):
+        if self._queue is not None:
+            self._queue.close()
 
-        def _with_slot(self, fn):
-            # Connection-level bounding is enforced by BoundedThreadingMixIn in
-            # process_request (before the worker thread is created). Do not
-            # acquire a second semaphore here — that would deadlock under load.
-            return fn()
+    def tick(self, now):
+        overdue, next_deadline = self._queue.expire(now)
+        for req in overdue:
+            self._refuse_undecided(req)
+        if self._refused and now >= self._report_at:
+            self._report_at = now + self.REPORT_SECONDS
+            _LOG.warning("access overload: %d connections refused without a decision; most for %s",
+                         sum(self._refused.values()), self._refused.most_common(1)[0][0])
+            self._refused.clear()
+        return 0.5 if next_deadline is None else next_deadline - now
 
-        def _send_json(self, code: int, payload: dict):
-            body = json.dumps(payload).encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            native = getattr(self.server, "native_framed_stream", None)
-            if native is None:
-                self.wfile.write(body)
+    def request(self, req):
+        parsed = urlparse(req.target)
+        if req.method == "GET":
+            if parsed.path in ("/healthz", "/health"):
+                self._start_health_check(req)
             else:
-                native.write(self.wfile.write, body, self.request)
+                self._server.reply(req, 404, {"ok": False, "error": "not found"})
+        elif req.method != "POST" or parsed.path.rstrip("/") != self._plugin_path:
+            self._server.reply(req, 404, {"reject": True, "reject_reason": "not found"})
+        else:
+            self._callback(req, (parse_qs(parsed.query).get("op") or [""])[0])
 
-        def _refuse(self, reason: str):
-            self._send_json(200, {"reject": True, "reject_reason": reason, "unchange": True})
+    def _callback(self, req, op):
+        try:
+            message = json.loads((req.body or b"{}").decode("utf-8")) if req.body is not None else None
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            message = None
+        if not isinstance(message, dict):
+            self._refuse(req, "malformed request")
+            return
+        if (op or str(message.get("op") or "")) != "NewUserConn":
+            # Only NewUserConn is registered; ignore others safely.
+            self._server.reply(req, 200, {"reject": False, "unchange": True})
+            return
+        content = message.get("content")
+        if not isinstance(content, dict):
+            self._refuse(req, "malformed content")
+            return
+        session = content.get("user")
+        agent = str(session.get("run_id") or "") if isinstance(session, dict) else ""
+        proxy, remote_addr = str(content.get("proxy_name") or ""), str(content.get("remote_addr") or "")
+        try:
+            source = RP.parse_remote_addr(remote_addr)
+        except Exception:
+            source = remote_addr  # refused by the decision itself
+        req.body = proxy  # for the overload report
+        crowded_out = self._queue.add(agent, proxy, source, remote_addr, req)
+        if crowded_out is not None:
+            self._refuse_undecided(crowded_out)
 
-        def _log_decision(self, event, cfg):
-            # Logging must not affect allow/deny.
-            if ACL is None:
-                return
+    def _refuse(self, req, reason):
+        self._server.reply(req, 200, {"reject": True, "reject_reason": reason, "unchange": True})
+
+    def _refuse_undecided(self, req):
+        self._refused[req.body] += 1
+        self._refuse(req, "server busy")
+
+    def _answer(self, answered, cfg):
+        """Record and answer decided connections (on a decision thread)."""
+        try:
+            if ACL is not None:  # logging must not affect allow/deny
+                ACL.emit_conn_logs([verdict for _ticket, verdict in answered if verdict is not None], cfg=cfg)
+        except Exception as exc:
+            _LOG.warning("access decision connection log failed (%s)", type(exc).__name__)
+        for ticket, verdict in answered:
+            # Fail closed when the policy could not be read.
+            if verdict is None or verdict.get("unavailable"):
+                self._refuse(ticket.request, "authorization unavailable")
+            elif verdict.get("decision") == RP.DECISION_ALLOW:
+                self._server.reply(ticket.request, 200, {"reject": False, "unchange": True})
+            else:
+                self._refuse(ticket.request, str(verdict.get("reason") or "denied"))
+
+    def _start_health_check(self, req):
+        def check():
+            status, payload = 503, {"ok": False, "error": "health check failed"}
             try:
-                ACL.emit_conn_log(event, cfg=cfg)
+                status, payload = self._health()
             except Exception as exc:
-                _LOG.warning("access decision connection log failed (%s)", type(exc).__name__)
+                _LOG.warning("access health check failed (%s)", type(exc).__name__)
+            finally:
+                self._health_slots.release()
+                self._server.reply(req, status, payload)
+        if not self._health_slots.acquire(blocking=False):
+            self._server.reply(req, 503, {"reject": True, "reject_reason": "server busy", "unchange": True})
+            return
+        try:
+            threading.Thread(target=check, name="drlink-access-health", daemon=True).start()
+        except RuntimeError as exc:
+            self._health_slots.release()
+            _LOG.warning("access health check could not start (%s)", exc)
+            self._server.reply(req, 503, {"ok": False, "error": "server busy"})
 
-        def do_GET(self):
-            def _handle():
-                parsed = urlparse(self.path)
-                if parsed.path in ("/healthz", "/health"):
-                    plane, load_error, _cfg = cache.open_isolated()
-                    try:
-                        ok = load_error is None and plane is not None
-                        clients = 0
-                        services = 0
-                        if plane is not None:
-                            try:
-                                st = plane.status()
-                                clients = int(st.get("clients") or 0)
-                                services = int(st.get("services") or 0)
-                            except Exception:
-                                ok = False
-                                load_error = load_error or "control DB unhealthy"
-                        self._send_json(
-                            200 if ok else 503,
-                            {
-                                "ok": ok,
-                                "error": load_error,
-                                "clients": clients,
-                                "published_services": services,
-                                "authority": "sqlite",
-                            },
-                        )
-                    finally:
-                        _release_plane(cache, plane)
-                    return
-                self._send_json(404, {"ok": False, "error": "not found"})
-
-            self._with_slot(_handle)
-
-        def do_POST(self):
-            def _handle():
-                parsed = urlparse(self.path)
-                if parsed.path.rstrip("/") != plugin_path.rstrip("/"):
-                    self._send_json(404, {"reject": True, "reject_reason": "not found"})
-                    return
-                query = parse_qs(parsed.query)
-                op = (query.get("op") or [""])[0]
-                req = self._read_json()
-                if not isinstance(req, dict):
-                    self._send_json(
-                        200,
-                        {"reject": True, "reject_reason": "malformed request", "unchange": True},
-                    )
-                    return
-                op = op or str(req.get("op") or "")
-                if op != "NewUserConn":
-                    # Only NewUserConn is registered; ignore others safely.
-                    self._send_json(200, {"reject": False, "unchange": True})
-                    return
-                content = req.get("content")
-                if not isinstance(content, dict):
-                    self._send_json(
-                        200,
-                        {"reject": True, "reject_reason": "malformed content", "unchange": True},
-                    )
-                    return
-
-                proxy_name = str(content.get("proxy_name") or "")
-                remote_addr = str(content.get("remote_addr") or "")
+    def _health(self):
+        plane, load_error, _cfg = self._cache.open_isolated()
+        try:
+            state = {}
+            if plane is not None:
                 try:
-                    source = RP.parse_remote_addr(remote_addr)
+                    state = plane.status()
                 except Exception:
-                    source = remote_addr  # refused by the decision itself
-                try:
-                    verdict, cfg = decisions.submit(proxy_name, source, remote_addr)
-                except Overloaded as exc:
-                    self._refuse(str(exc))
-                    return
-                if verdict is None:
-                    self._refuse("authorization unavailable")
-                    return
-                self._log_decision(verdict, cfg)
-                if verdict.get("unavailable"):
-                    # Fail closed when authoritative SQLite policy cannot be loaded.
-                    self._refuse("authorization unavailable")
-                elif verdict.get("decision") == RP.DECISION_ALLOW:
-                    self._send_json(200, {"reject": False, "unchange": True})
-                else:
-                    self._refuse(str(verdict.get("reason") or "denied"))
+                    load_error = load_error or "control DB unhealthy"
+            ok = load_error is None and plane is not None
+            return 200 if ok else 503, {
+                "ok": ok, "error": load_error, "clients": int(state.get("clients") or 0),
+                "published_services": int(state.get("services") or 0), "authority": "sqlite"}
+        finally:
+            _release_plane(self._cache, plane)
 
-            self._with_slot(_handle)
 
-    return Handler
+def make_handler(cache: PolicyCache, plugin_path: str):
+    return AccessCallbacks(cache, plugin_path)
 
 
 def main():
@@ -757,9 +735,11 @@ def main():
     handler = make_handler(cache, plugin_path)
     if AccessServer is None:
         raise SystemExit(
-            _BOUNDED_LOAD_ERROR or "ERROR: missing frp_bounded_server.py; refusing unbounded server"
+            _BOUNDED_LOAD_ERROR or "ERROR: missing frp_bounded_server.py"
         )
 
+    # Reading callbacks must not wait 5 ms for every system call while a decision runs.
+    sys.setswitchinterval(0.001)
     server = AccessServer((host, port), handler)
     print("drlink-access listening on http://%s:%s%s" % (host, port, plugin_path), flush=True)
     try:

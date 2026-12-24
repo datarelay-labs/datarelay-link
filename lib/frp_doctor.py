@@ -4120,6 +4120,13 @@ def check_mcp_tls(report, paths):
                     report.add('mcp_native_executor', severity,
                                native['readiness'] + ' — ' + native['reason'], '',
                                'Run sudo drlink system diagnostics without a scope to verify installation and Bridge health; review set mcp-server for optional Server execution.', 'security')
+                    inherited = plane.hosts_with_inherited_execution()
+                    if inherited:
+                        report.add('ai_execution_inherited', INFO,
+                                   '%d Managed Host(s) run AI operations as the account of their Agent, as before the upgrade'
+                                   % len(inherited), ', '.join(inherited[:20]),
+                                   'To choose the accounts instead, run sudo drlink system execution configure on the host '
+                                   'and set ai-access <RULE> execution host-default on this Server.', 'security')
             finally:
                 plane.close()
     except Exception as exc:

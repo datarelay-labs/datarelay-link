@@ -6870,7 +6870,7 @@ class ControlPlane:
         from drlink_control_db import execution_maintenance_pending,uei_legacy_disabled
         if execution_maintenance_pending(self.root):
             raise ControlPlaneError("AI execution unavailable during Server maintenance")
-        if uei_legacy_disabled(self.conn) and not (isinstance(authz_context,dict) and isinstance(authz_context.get("execution"),dict)):
+        if uei_legacy_disabled(self.conn,client_id) and not (isinstance(authz_context,dict) and isinstance(authz_context.get("execution"),dict)):
             raise ControlPlaneError("Compatible account-bound execution is required after recovery")
         ensure_ai_jobs_safety_schema_once(self.conn)
         job_id = _new_id("job")
@@ -6980,7 +6980,7 @@ class ControlPlane:
         if not self._managed_host_admitted(client):
             return False
         from drlink_control_db import execution_maintenance_pending,uei_legacy_disabled
-        if execution_maintenance_pending(self.root) or uei_legacy_disabled(self.conn):
+        if execution_maintenance_pending(self.root) or uei_legacy_disabled(self.conn,client["id"]):
             return False
         # A UEI profile report alone is not qualified execution readiness.
         # The account-bound claim and native lifecycle will supply this gate.
@@ -7213,7 +7213,7 @@ class ControlPlane:
                 if old['generation']==new['generation'] and old!=new:
                     raise ControlPlaneError('Execution approval changed without a new generation')
             if (row['ai_execution_version'],row['ai_execution_profile_json'],row['ai_execution_enrollment'],row['ai_execution_worker'])!=(1,encoded,enrollment,worker):
-                self.conn.execute('UPDATE clients SET ai_execution_version=1,ai_execution_profile_json=?,ai_execution_enrollment=?,ai_execution_worker=?,ai_execution_epoch=ai_execution_epoch+1 WHERE id=?',
+                self.conn.execute('UPDATE clients SET ai_execution_version=1,ai_execution_inherited=0,ai_execution_profile_json=?,ai_execution_enrollment=?,ai_execution_worker=?,ai_execution_epoch=ai_execution_epoch+1 WHERE id=?',
                                   (encoded,enrollment,worker,client_id))
 
     def _uei_job_authority(self, principal_id, endpoint_object_id, client_id, capability, arguments):
@@ -7418,10 +7418,21 @@ class ControlPlane:
             return {'version':1,'state':'active','job_id':row['id'],'attempt_id':row['attempt_id'],
                     'grant_digest':digest,'sequence':request['sequence'],'ttl_ms':ttl_ms}
 
+    def hosts_with_inherited_execution(self) -> list[str]:
+        """Labels of the hosts whose Rules still run as the account of their Agent (see uei_legacy_disabled)."""
+        from drlink_control_db import uei_legacy_disabled
+        if "ai_execution_inherited" not in {row[1] for row in self.conn.execute("PRAGMA table_info(clients)")}:
+            return []
+        return [str(row["label"] or row["id"]) for row in self.conn.execute(
+                    "SELECT id,label FROM clients WHERE ai_execution_inherited=1 AND ai_execution_version=0 ORDER BY label")
+                if not uei_legacy_disabled(self.conn,row["id"])]
+
     def assert_legacy_ai_claim_allowed(self, client_id: str) -> None:
         from drlink_control_db import execution_maintenance_pending,uei_legacy_disabled
-        if execution_maintenance_pending(self.root) or uei_legacy_disabled(self.conn):
-            raise ControlPlaneError("Compatible account-bound execution is required after recovery or maintenance")
+        if execution_maintenance_pending(self.root):
+            raise ControlPlaneError("AI execution unavailable during Server maintenance")
+        if uei_legacy_disabled(self.conn,client_id):
+            raise ControlPlaneError("Compatible account-bound execution is required on this host")
         row = self.conn.execute('SELECT ai_execution_version FROM clients WHERE id=?',(client_id,)).fetchone()
         if row is None or row['ai_execution_version']!=0:
             raise ControlPlaneError('Compatible account-bound execution is required')

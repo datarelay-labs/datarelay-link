@@ -1293,12 +1293,20 @@ def authorize(
         return result
 
 
+_conn_log_pruned = None
+
+
 def _rotate_conn_log(path: Path) -> None:
     try:
         if not path.exists():
             return
         if path.stat().st_size < CONN_LOG_MAX_BYTES:
-            # age-based prune of rotated files
+            # age-based prune of rotated files, at most once a minute
+            global _conn_log_pruned
+            now = time.monotonic()
+            if _conn_log_pruned is not None and now - _conn_log_pruned < 60:
+                return
+            _conn_log_pruned = now
             cutoff = time.time() - CONN_LOG_MAX_AGE_DAYS * 86400
             for sibling in path.parent.glob(path.name + ".*"):
                 try:
@@ -1324,11 +1332,24 @@ def _rotate_conn_log(path: Path) -> None:
 
 
 def emit_conn_log(event: dict, path: Optional[Path] = None, cfg: Optional[dict] = None) -> None:
-    """Best-effort bounded connection authorization log. Never raises to callers.
+    """Best-effort bounded connection authorization log. Never raises to callers."""
+    emit_conn_logs([event], path, cfg)
+
+
+CONN_LOG_FIELDS = (
+    "client_id", "client_label", "service_id", "public_port", "source_ip", "access_mode", "access_list_id",
+    "access_list_name", "matched_entry_id", "matched_entry_name", "decision", "reason", "proxy_name",
+)
+
+
+def emit_conn_logs(events: list, path: Optional[Path] = None, cfg: Optional[dict] = None) -> None:
+    """One line for each event, written together. Never raises to callers.
 
     Flock the log inode (not a sidecar ``*.lock``) so traverse-only log
     directories remain compatible if the access plugin ever drops privileges.
     """
+    if not events:
+        return
     try:
         path = path or conn_log_path(cfg)
         try:
@@ -1339,23 +1360,11 @@ def emit_conn_log(event: dict, path: Optional[Path] = None, cfg: Optional[dict] 
             _rotate_conn_log(path)
         except OSError:
             pass
-        record = {
-            "timestamp": event.get("timestamp") or utc_now_iso(),
-            "client_id": event.get("client_id"),
-            "client_label": event.get("client_label"),
-            "service_id": event.get("service_id"),
-            "public_port": event.get("public_port"),
-            "source_ip": event.get("source_ip"),
-            "access_mode": event.get("access_mode"),
-            "access_list_id": event.get("access_list_id"),
-            "access_list_name": event.get("access_list_name"),
-            "matched_entry_id": event.get("matched_entry_id"),
-            "matched_entry_name": event.get("matched_entry_name"),
-            "decision": event.get("decision"),
-            "reason": event.get("reason"),
-            "proxy_name": event.get("proxy_name"),
-        }
-        line = json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
+        lines = "".join(
+            json.dumps(dict({field: event.get(field) for field in CONN_LOG_FIELDS},
+                            timestamp=event.get("timestamp") or utc_now_iso()),
+                       sort_keys=True, separators=(",", ":")) + "\n"
+            for event in events)
         flags = os.O_WRONLY | os.O_APPEND
         if not path.exists():
             flags |= os.O_CREAT
@@ -1368,7 +1377,7 @@ def emit_conn_log(event: dict, path: Optional[Path] = None, cfg: Optional[dict] 
                 except OSError:
                     pass
                 # Do NOT chmod shared /var/log/drlink parent — clears egress ACL.
-            os.write(fd, line.encode("utf-8"))
+            os.write(fd, lines.encode("utf-8"))
         finally:
             try:
                 fcntl.flock(fd, fcntl.LOCK_UN)

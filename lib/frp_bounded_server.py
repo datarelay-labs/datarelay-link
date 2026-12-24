@@ -11,10 +11,14 @@ from __future__ import annotations
 
 import contextlib
 import concurrent.futures
-from collections import deque
+from collections import OrderedDict, deque
+import http.client
+import json
 import logging
+import selectors
 import socket
 import threading
+import time
 from typing import Iterator, Optional
 
 # The server whose worker thread is running this request (None outside one).
@@ -297,9 +301,10 @@ class IngressWorkers:
             except BaseException as exc:
                 _LOG.warning("ingress worker failed (%s)", type(exc).__name__)
             finally:
+                # Nobody waits for a finished task. Waking the idle workers here would cost
+                # every request one wake-up of each of them.
                 with self._cond:
                     self._admitted -= 1
-                    self._cond.notify_all()
 
     def close(self):
         with self._cond:
@@ -493,3 +498,227 @@ def close_quietly(sock: Optional[socket.socket]) -> None:
         sock.close()
     except OSError as exc:
         _LOG.warning("bounded server socket close failed (%s)", type(exc).__name__)
+
+
+class CallbackRequest:
+    """One callback connection: the request it carries and where its answer goes."""
+    __slots__ = ("sock", "buffer", "deadline", "method", "target", "body")
+
+    def __init__(self, sock, deadline):
+        self.sock, self.deadline = sock, deadline
+        self.buffer = bytearray()
+        self.method = self.target = ""
+        self.body = None  # None: the framing was not acceptable
+
+    def feed(self, data) -> bool:
+        """Add received bytes; True once the request is complete or can never be."""
+        self.buffer += data
+        end = self.buffer.find(b"\r\n\r\n")
+        if end < 0:
+            return len(self.buffer) > CallbackServer.max_head
+        if not self.method:
+            self._parse_head(bytes(self.buffer[:end]))
+        if self.body is None:
+            return True
+        size = self.body
+        if len(self.buffer) - end - 4 < size:
+            return False
+        self.body = bytes(self.buffer[end + 4:end + 4 + size])
+        return True
+
+    def _parse_head(self, head):
+        """Set method, target and the declared body length. Ambiguous framing leaves ``body`` None."""
+        lines = head.split(b"\r\n")
+        words = lines[0].decode("latin-1").split(" ")
+        self.method, self.target = (words[0], words[1]) if len(words) == 3 else ("?", "")
+        lengths = []
+        for line in lines[1:]:
+            name, colon, value = line.partition(b":")
+            name = name.lower()
+            if not colon or name != name.strip() or name == b"transfer-encoding":
+                return
+            if name == b"content-length":
+                lengths.append(value.strip())
+        length = lengths[0] if lengths else b"0"
+        if len(lengths) < 2 and length.isdigit() and len(length) < 10 and int(length) <= CallbackServer.max_body:
+            self.body = int(length)
+
+
+class CallbackServer:
+    """Answers short JSON callbacks of a local process from one thread, without a thread per connection.
+
+    A connection costs a buffer, not a worker, so a burst reaches the application at once and the application -
+    not the order of arrival - decides who is served and who is refused. ``application`` gets:
+
+      - ``attach(server)`` / ``close()``: life cycle
+      - ``request(req)``: a complete request, on the server thread; must not block
+      - ``tick(now) -> seconds``: called after each turn; returns when it wants the next one at the latest
+
+    It answers each request once, from any thread, with ``server.reply(req, status, payload)``.
+    """
+
+    max_head, max_body = 65536, 1048576
+    request_queue_size = 1024
+    max_incomplete = 1024    # connections whose request has not arrived completely
+    request_timeout = 5.0    # for the request to arrive
+
+    def __init__(self, address, application):
+        family = socket.AF_INET6 if ":" in address[0] else socket.AF_INET
+        self.socket = socket.socket(family, socket.SOCK_STREAM)
+        self._selector = selectors.DefaultSelector()
+        self._waker, self._woken = socket.socketpair()
+        self._stop, self._stopped = threading.Event(), threading.Event()
+        self._stopped.set()
+        self._incomplete = OrderedDict()  # request -> None, oldest first
+        self._answers = deque()
+        self._thread = None
+        self.application = application
+        try:
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self.socket.bind(address)
+            self.socket.listen(self.request_queue_size)
+            self.server_address = self.socket.getsockname()
+            for end in (self.socket, self._waker, self._woken):
+                end.setblocking(False)
+            self._selector.register(self.socket, selectors.EVENT_READ, None)
+            self._selector.register(self._woken, selectors.EVENT_READ, self._woken)
+            application.attach(self)
+        except BaseException:
+            self.server_close()
+            raise
+
+    def serve_forever(self, poll_interval=0.5):
+        self._thread = threading.get_ident()
+        self._stopped.clear()
+        wait = 0.0
+        try:
+            while not self._stop.is_set():
+                for key, _mask in self._selector.select(max(0.0, min(wait, poll_interval))):
+                    if key.data is None:
+                        self._accept()
+                    elif key.data is self._woken:
+                        self._drain_wakeups()
+                    else:
+                        self._receive(key.data)
+                now = time.monotonic()
+                self._expire_incomplete(now)
+                wait = self.application.tick(now)
+                self._send_answers()
+                if self._answers:
+                    wait = 0.0
+        finally:
+            self._thread = None
+            self._stopped.set()
+
+    def shutdown(self):
+        self._stop.set()
+        self._wake()
+        self._stopped.wait()
+
+    def server_close(self):
+        self.application.close()
+        for req in list(self._incomplete):
+            close_quietly(req.sock)
+        self._incomplete.clear()
+        while self._answers:
+            close_quietly(self._answers.popleft()[0].sock)
+        self._selector.close()
+        for end in (self.socket, self._waker, self._woken):
+            close_quietly(end)
+
+    def reply(self, req, status, payload):
+        self._answers.append((req, status, payload))
+        if threading.get_ident() != self._thread:
+            self._wake()
+
+    def _wake(self):
+        try:
+            self._waker.send(b"\0")
+        except BlockingIOError:
+            pass  # a wake-up is already on its way
+        except OSError as exc:
+            _LOG.debug("callback server wake-up failed (%s)", type(exc).__name__)
+
+    def _drain_wakeups(self):
+        try:
+            while len(self._woken.recv(4096)) == 4096:
+                pass
+        except BlockingIOError:
+            pass
+
+    def _accept(self):
+        for _ in range(256):  # then give the answers a turn
+            try:
+                sock, _peer = self.socket.accept()
+            except BlockingIOError:
+                return
+            except OSError as exc:
+                _LOG.warning("callback server accept failed (%s)", type(exc).__name__)
+                time.sleep(0.01)
+                return
+            sock.setblocking(False)
+            req = CallbackRequest(sock, time.monotonic() + self.request_timeout)
+            self._incomplete[req] = None
+            if not self._receive(req, registered=False):  # usually the request is already here
+                self._selector.register(sock, selectors.EVENT_READ, req)
+            if len(self._incomplete) > self.max_incomplete:
+                self._abandon(next(iter(self._incomplete)))
+
+    def _receive(self, req, registered=True) -> bool:
+        """Read what has arrived. True when the request has left the incomplete ones."""
+        try:
+            data = req.sock.recv(65536)
+        except BlockingIOError:
+            return False
+        except OSError:
+            data = b""
+        if data and not req.feed(data):
+            return False
+        if registered:
+            self._selector.unregister(req.sock)
+        del self._incomplete[req]
+        if data:
+            self._hand_over(req)
+        elif req.method:  # the body was cut short
+            req.body = None
+            self._hand_over(req)
+        else:
+            close_quietly(req.sock)
+        return True
+
+    def _hand_over(self, req):
+        req.buffer = None
+        try:
+            self.application.request(req)
+        except Exception as exc:
+            _LOG.warning("callback request failed (%s)", type(exc).__name__)
+            self.reply(req, 500, {"reject": True, "reject_reason": "internal error", "unchange": True})
+
+    def _abandon(self, req):
+        self._selector.unregister(req.sock)
+        del self._incomplete[req]
+        if req.method:
+            req.body = None
+            self._hand_over(req)
+        else:
+            close_quietly(req.sock)
+
+    def _expire_incomplete(self, now):
+        while self._incomplete:
+            req = next(iter(self._incomplete))
+            if req.deadline > now:
+                return
+            self._abandon(req)
+
+    def _send_answers(self):
+        for _ in range(len(self._answers)):
+            req, status, payload = self._answers.popleft()
+            body = json.dumps(payload).encode("utf-8")
+            head = "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % (
+                status, http.client.responses.get(status, "Status"), len(body))
+            try:
+                req.sock.sendall(head.encode("latin-1") + body)
+                req.sock.shutdown(socket.SHUT_WR)
+            except OSError as exc:
+                _LOG.debug("callback answer not delivered (%s)", type(exc).__name__)
+            close_quietly(req.sock)

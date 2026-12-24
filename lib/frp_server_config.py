@@ -693,12 +693,44 @@ def _prior_release_enforces_record(lib,directives):
                  "RuntimeDirectory=drlink-mcp-control"}<=set(directives))
 
 
+def server_execution_floor_unused(root=None):
+    """The upgrade switched legacy execution off, and nobody has approved anything since."""
+    import sqlite3
+    from drlink_control_db import uei_floor_unused
+    if server_execution_migration_required(root):return False
+    db=Path(root or "/")/"var/lib/drlink/drlink.db"
+    if db.is_symlink() or not db.is_file():return False
+    try:
+        conn=sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True,timeout=2)
+        try:return uei_floor_unused(conn)
+        finally:conn.close()
+    except sqlite3.Error as exc:
+        raise ConfigError("Unable to verify retained execution authority") from exc
+
+
+def undo_unused_execution_cutover(root,payload):
+    """After the software went back to a release without approvals: let it leave no trace of the cutover."""
+    import sqlite3
+    from drlink_control_db import payload_floor_constant,UEI_SECURITY_FLOOR,undo_unused_uei_cutover
+    lib=Path(payload)/"usr/local/lib/drlink"
+    db=Path(root or "/")/"var/lib/drlink/drlink.db"
+    if (payload_floor_constant(lib/"drlink_control_db.py")>=UEI_SECURITY_FLOOR
+            or not server_execution_floor_unused(root)):return False
+    conn=sqlite3.connect(str(db),timeout=5)
+    try:return undo_unused_uei_cutover(conn)
+    finally:conn.close()
+
+
 def assert_server_execution_payload_compatible(root,payload):
-    """Supported software updates/rollbacks may not erase the execution floor."""
+    """Supported software updates/rollbacks may not erase the execution floor.
+
+    Before the first approval there is nothing to erase: an upgrade from a
+    release without approvals must be able to fail, or be undone, and return.
+    """
     from drlink_control_db import payload_floor_constant,UEI_SECURITY_FLOOR
     from drlink_web_publication import assert_payload_serves_web
     assert_payload_serves_web(root,payload)
-    if not server_execution_floor_required(root):return
+    if not server_execution_floor_required(root) or server_execution_floor_unused(root):return
     payload=Path(payload)
     lib=payload/"usr/local/lib/drlink"
     unit=payload/"etc/systemd/system/drlink-mcp-bridge.service"

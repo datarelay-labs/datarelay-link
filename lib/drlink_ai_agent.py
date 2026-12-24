@@ -585,16 +585,21 @@ class AgentLoop:
             import drlink_mgmt_sync as mgmt
 
             import drlink_v24_runtime as runtime
-            # During source integration, an existing unconverted Agent keeps
-            # its historical contract. The UEI migration gate will require the
-            # new protocol globally before an integrated release. Presence of
-            # the explicit approval field (even null) selects UEI irreversibly
-            # for this process; it cannot fall back on a failed negotiation.
+            # An Agent updated from a release without approvals keeps its
+            # historical contract until its owner approves accounts here.
+            # Presence of the explicit approval field (even null) selects UEI
+            # irreversibly for this process; it cannot fall back on a failed
+            # negotiation.
             state = runtime.load_client_state(self.agent_root, strict=True)
             if 'execution_identity' in state:
                 self._account_bound_execution = True
             if not self._account_bound_execution:
-                payload = mgmt.claim_ai_jobs_on_server(root=self.agent_root,limit=4,wait_ms=self.wait_ms)
+                try:
+                    payload = mgmt.claim_ai_jobs_on_server(root=self.agent_root,limit=4,wait_ms=self.wait_ms)
+                except ControlPlaneError as exc:
+                    if 'account-bound execution is required' in str(exc):
+                        self._account_bound_execution = True  # the Server ended it for this host
+                    raise
                 return list(payload.get('jobs') or [])
             try:
                 profile = runtime.load_approved_agent_execution(self.agent_root)
@@ -1081,8 +1086,9 @@ def main(argv=None):
             if Path(agent_root).resolve()!=Path('/'):
                 raise SystemExit("ERROR: installed watchdog requires the native Agent root")
             supervisor=default_supervisor(owner_watchdog=SystemdOwnerWatchdog())
+        from drlink_v24_runtime import runs_inherited_execution
         AgentLoop(agent_root=agent_root, wait_ms=AI_AGENT_CLAIM_WAIT_MS,job_supervisor=supervisor,
-                  require_account_bound=True).run()
+                  require_account_bound=not runs_inherited_execution(agent_root)).run()
         return
     if not args.url:
         raise SystemExit("ERROR: bearer-token mode requires --url / DRLINK_MCP_URL")

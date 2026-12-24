@@ -1774,6 +1774,11 @@ def _local_execution_review(plane,io,action):
     _emit(io,"Current approval: "+("approved" if old else "withdrawn" if current else "not configured"))
     if old:
         _emit(io,"Default: "+old["default"]+"; Accounts: "+", ".join(old["accounts"]))
+    if role=="agent" and current is None:
+        from drlink_v24_runtime import runs_inherited_execution
+        if runs_inherited_execution(plane.root):
+            _emit(io,"This host was updated from a release without approvals: AI operations its Rules allow still run as the "
+                     "Agent's own account. The first approval or withdrawal here ends that.")
     if action=="status":
         _emit(io,"Stored approval only; live OS execution: NOT TESTED")
         return 0

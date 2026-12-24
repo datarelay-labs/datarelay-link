@@ -386,6 +386,13 @@ def restore(root, dest):
         target = root / rel
         if target.is_file() or target.is_symlink():
             target.unlink()
+    import sqlite3
+    from frp_server_config import undo_unused_execution_cutover
+    try:
+        undo_unused_execution_cutover(root, files_dir)
+    except sqlite3.Error as exc:
+        # The older release ignores these marks; only a later upgrade would miss hosts enrolled until then.
+        print('WARNING: the execution cutover could not be undone (%s)' % type(exc).__name__, file=sys.stderr)
     return meta
 
 

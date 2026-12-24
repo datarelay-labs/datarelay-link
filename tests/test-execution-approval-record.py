@@ -206,6 +206,165 @@ class PayloadFloorTests(Base):
         cfg.assert_server_execution_payload_compatible(self.root, self.payload(1))
 
 
+    def test_an_upgrade_without_any_approval_since_can_be_undone(self):
+        """The first start of this release records the cutover by itself; that alone is nobody's decision."""
+        from drlink_control_plane import ControlPlane
+        self.live(None)
+        plane = ControlPlane(str(self.root))
+        try:
+            for _start in range(2):
+                with plane.batch():
+                    drlink_control_db.activate_uei_global_cutover(plane.conn)
+            self.assertTrue(cfg.server_execution_floor_required(self.root))
+            cfg.assert_server_execution_payload_compatible(self.root, self.payload(1))
+            with plane.batch():  # a Managed Host negotiates its approval, or a Rule names an account
+                drlink_control_db.retain_uei_security_floor(plane.conn)
+            with self.assertRaisesRegex(cfg.ConfigError, "UEI_SECURITY_FLOOR"):
+                cfg.assert_server_execution_payload_compatible(self.root, self.payload(1))
+            with plane.batch():  # and a later start does not forget it
+                drlink_control_db.activate_uei_global_cutover(plane.conn)
+            with self.assertRaisesRegex(cfg.ConfigError, "UEI_SECURITY_FLOOR"):
+                cfg.assert_server_execution_payload_compatible(self.root, self.payload(1))
+        finally:
+            plane.close()
+
+    def test_an_authority_from_before_the_cutover_keeps_the_floor(self):
+        from drlink_control_plane import ControlPlane
+        self.live(None)
+        plane = ControlPlane(str(self.root))
+        try:
+            with plane.batch():
+                drlink_control_db.retain_uei_security_floor(plane.conn)
+                drlink_control_db.activate_uei_global_cutover(plane.conn)
+            with self.assertRaisesRegex(cfg.ConfigError, "UEI_SECURITY_FLOOR"):
+                cfg.assert_server_execution_payload_compatible(self.root, self.payload(1))
+        finally:
+            plane.close()
+
+
+class InheritedExecutionTests(Base):
+    """An upgrade keeps the AI operations that were allowed before it, and nothing more."""
+    payload = PayloadFloorTests.payload
+
+    def setUp(self):
+        super().setUp()
+        from drlink_control_plane import ControlPlane
+        self.live(None)
+        self.plane = ControlPlane(str(self.root))
+        self.addCleanup(self.plane.close)
+        self.enroll("a", "before")
+
+    def enroll(self, letter, label):
+        self.plane.upsert_client(letter * 32, label=label, hostname=label)
+
+    def cutover(self):
+        with self.plane.batch():
+            drlink_control_db.activate_uei_global_cutover(self.plane.conn)
+
+    def allowed(self, letter):
+        return not drlink_control_db.uei_legacy_disabled(self.plane.conn, letter * 32)
+
+    def test_only_hosts_enrolled_before_the_upgrade_go_on_as_before(self):
+        self.cutover()
+        self.enroll("b", "after")
+        self.assertEqual((self.allowed("a"), self.allowed("b"), self.allowed("c")), (True, False, False))
+        self.assertTrue(drlink_control_db.uei_legacy_disabled(self.plane.conn), "This Server itself is account-bound")
+        self.cutover()  # every later start
+        self.assertFalse(self.allowed("b"))
+        self.assertEqual(self.plane.hosts_with_inherited_execution(), ["before"])
+
+    def test_the_first_negotiation_of_a_host_ends_it_there(self):
+        self.enroll("b", "other")
+        self.cutover()
+        with self.plane.batch():
+            self.plane.conn.execute("UPDATE clients SET ai_execution_version=1 WHERE id=?", ("a" * 32,))
+        self.assertEqual((self.allowed("a"), self.allowed("b")), (False, True))
+
+    def test_a_restore_ends_it_everywhere(self):
+        self.cutover()
+        with self.plane.batch():
+            self.plane.conn.execute("INSERT INTO system_meta(key,value) VALUES ('uei_recovery_epoch','1')")
+        self.assertFalse(self.allowed("a"))
+
+    def test_long_jobs_of_the_older_release_do_not_forbid_the_way_back(self):
+        with self.plane.batch():
+            self.plane.conn.execute(
+                "INSERT INTO managed_job_reservations(job_id,principal_id,client_id,started_at,expires_at) "
+                "VALUES ('mhj_1','p',?,'2026-12-01T00:00:00+00:00','2026-12-02T00:00:00+00:00')", ("a" * 32,))
+        self.assertFalse(cfg.server_execution_floor_required(self.root))
+        self.cutover()
+        cfg.assert_server_execution_payload_compatible(self.root, self.payload(1))
+
+    def test_going_back_and_upgrading_again_is_a_new_cutover(self):
+        self.cutover()
+        self.assertFalse(cfg.undo_unused_execution_cutover(self.root, self.payload(drlink_control_db.UEI_SECURITY_FLOOR)))
+        self.assertTrue(cfg.undo_unused_execution_cutover(self.root, self.payload(1)))
+        self.assertFalse(cfg.server_execution_floor_required(self.root))
+        self.enroll("b", "enrolled-on-the-older-release")
+        self.cutover()
+        self.assertEqual((self.allowed("a"), self.allowed("b")), (True, True))
+        with self.plane.batch():
+            drlink_control_db.retain_uei_security_floor(self.plane.conn)
+        self.assertFalse(cfg.undo_unused_execution_cutover(self.root, self.payload(1)), "an approval stays")
+        self.assertTrue(cfg.server_execution_floor_required(self.root))
+
+
+class InheritedAgentTests(unittest.TestCase):
+    """The updated Agent goes on as before only when it replaced one that had no approvals."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="frp-inherited."))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.state = self.root / "etc/frp/client-state.json"
+        self.lib = self.root / LIB
+
+    def agent(self, floor, state):
+        write(self.state, json.dumps(state), 0o600)
+        for name in ("drlink_control_db.py", "drlink_v24_runtime.py", "drlink_ai_agent.py"):
+            write(self.lib / name, "" if floor is None else "UEI_SECURITY_FLOOR = %d\n" % floor)
+
+    def update(self):
+        import drlink_v24_runtime as runtime
+        kept = runtime.keep_inherited_execution(self.state, self.lib)
+        self.assertEqual(runtime.runs_inherited_execution(self.root), kept)
+        return kept
+
+    def test_an_agent_without_approvals_is_carried_over(self):
+        self.agent(None, {"machine_id": "a" * 32, "services": {"ssh": {"port": 22}}})
+        self.assertTrue(self.update())
+        self.assertTrue(self.update())
+        state = json.loads(self.state.read_text())
+        self.assertEqual(state["services"], {"ssh": {"port": 22}})
+        self.assertEqual(self.state.stat().st_mode & 0o777, 0o600)
+
+    def test_an_approval_or_a_withdrawal_or_a_newer_agent_is_not(self):
+        self.agent(None, {"machine_id": "a" * 32, "execution_identity": None})
+        self.assertFalse(self.update())
+        self.agent(2, {"machine_id": "a" * 32})
+        self.assertFalse(self.update())
+        self.agent(None, {"machine_id": "a" * 32})
+        write(self.lib / "drlink_control_db.py", "UEI_SECURITY_FLOOR = 2\n")  # the first release with approvals
+        self.assertFalse(self.update())
+        shutil.rmtree(self.lib)  # a new installation
+        self.assertFalse(self.update())
+
+    def test_the_agent_obeys_when_the_server_ended_it(self):
+        import drlink_ai_agent
+        import drlink_mgmt_sync
+        self.agent(None, {"machine_id": "a" * 32})
+        loop = drlink_ai_agent.AgentLoop(agent_root=str(self.root))
+        calls = []
+
+        def claim(**kwargs):
+            calls.append(kwargs)
+            raise drlink_ai_agent.ControlPlaneError("Compatible account-bound execution is required on this host")
+        with mock.patch.object(drlink_mgmt_sync, "claim_ai_jobs_on_server", side_effect=claim):
+            with self.assertRaises(drlink_ai_agent.ControlPlaneError):
+                loop._claim()
+        self.assertTrue(loop._account_bound_execution)
+        self.assertNotIn("profile", calls[0])
+
+
 class RestoreAuthorityTests(Base):
     def check(self, snap_rec, **kw):
         dest, meta = self.snapshot(snap_rec, **kw)

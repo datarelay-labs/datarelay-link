@@ -429,6 +429,7 @@ CREATE TABLE clients (
   ai_execution_enrollment TEXT,
   ai_execution_worker TEXT,
   ai_execution_epoch INTEGER NOT NULL DEFAULT 0,
+  ai_execution_inherited INTEGER NOT NULL DEFAULT 0,
   row_version INTEGER NOT NULL DEFAULT 1,
   created_revision INTEGER,
   updated_revision INTEGER,
@@ -909,11 +910,27 @@ def has_uei_execution_state(conn: sqlite3.Connection) -> bool:
     """Detect retained UEI authority/history, without migrating or writing a DB.
 
     The mere presence of additive schema columns is not a negotiated floor.
-    A reported withdrawal still has a nonzero version/epoch. Job reservations
-    also fence restores after an enrolled host or rule has been removed.
+    A reported withdrawal still has a nonzero version/epoch, and negotiation
+    retains ``uei_security_floor`` for the time after a host or Rule is removed.
+    Job reservations prove nothing: earlier releases write them as well.
     """
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='system_meta'").fetchone():
         if conn.execute("SELECT 1 FROM system_meta WHERE key='uei_security_floor'").fetchone():return True
+    return _has_uei_authority(conn)
+
+
+def uei_floor_unused(conn: sqlite3.Connection) -> bool:
+    """True while this release has only switched legacy execution off.
+
+    No host, Rule or job carries an approval and none ever did, so undoing the
+    upgrade loses no owner decision. The mark goes with the first approval and
+    never comes back.
+    """
+    return (conn.execute("SELECT 1 FROM system_meta WHERE key='uei_floor_unused'").fetchone() is not None
+            and not _has_uei_authority(conn))
+
+
+def _has_uei_authority(conn: sqlite3.Connection) -> bool:
     for table,columns in (
         ("clients",("ai_execution_version","ai_execution_epoch","ai_execution_profile_json",
                     "ai_execution_enrollment","ai_execution_worker")),
@@ -936,8 +953,6 @@ def has_uei_execution_state(conn: sqlite3.Connection) -> bool:
                 binding=json.loads(raw)
                 if not isinstance(binding,dict) or set(binding)!={"default","accounts"}:return True
             except (ValueError,TypeError):return True
-    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='managed_job_reservations'").fetchone():
-        if conn.execute("SELECT 1 FROM managed_job_reservations LIMIT 1").fetchone():return True
     return False
 
 
@@ -950,28 +965,60 @@ def retain_uei_security_floor(conn: sqlite3.Connection) -> None:
             raise ControlPlaneError("Unsupported retained execution security floor")
         conn.execute("INSERT OR REPLACE INTO system_meta(key,value) VALUES ('uei_security_floor',?)",
                      (str(UEI_SECURITY_FLOOR),))
+        conn.execute("DELETE FROM system_meta WHERE key='uei_floor_unused'")
 
 
-def uei_legacy_disabled(conn: sqlite3.Connection) -> bool:
-    return conn.execute("SELECT 1 FROM system_meta WHERE key IN ('uei_global_cutover','uei_recovery_epoch') LIMIT 1").fetchone() is not None
+def uei_legacy_disabled(conn: sqlite3.Connection, client_id: Optional[str] = None) -> bool:
+    """True when only account-bound execution is allowed: on this Server or, with ``client_id``, on that host.
+
+    A host that was enrolled before the upgrade keeps the AI operations its Rules
+    already allowed, run as before by the account of its Agent, until its owner
+    approves execution accounts there. A restore ends that for every host.
+    """
+    ended={row[0] for row in conn.execute("SELECT key FROM system_meta WHERE key IN ('uei_global_cutover','uei_recovery_epoch')")}
+    if not ended:return False
+    if client_id is None or "uei_recovery_epoch" in ended:return True
+    return conn.execute("SELECT 1 FROM clients WHERE id=? AND ai_execution_inherited=1 AND ai_execution_version=0",
+                        (client_id,)).fetchone() is None
+
+
+def undo_unused_uei_cutover(conn: sqlite3.Connection) -> bool:
+    """Forget a cutover nobody built on, when an older release takes the database back.
+
+    Otherwise a later upgrade would skip its own cutover and with it the hosts
+    enrolled in between.
+    """
+    with ConnectionWriter(conn).batch():
+        if not uei_floor_unused(conn):return False
+        conn.execute("DELETE FROM system_meta WHERE key IN "
+                     "('uei_global_cutover','uei_security_floor','uei_floor_unused')")
+        conn.execute("UPDATE clients SET ai_execution_inherited=0")
+    return True
 
 
 def activate_uei_global_cutover(conn: sqlite3.Connection) -> None:
     """Only the verified Native owner startup calls this, in the existing
-    writer transaction. Do not implicitly migrate an inherited-account job.
+    writer transaction. Do not implicitly migrate an inherited-account job:
+    hosts enrolled before it keep that kind of execution (uei_legacy_disabled),
+    no host enrolled later gets it.
     Existing native attempts retain their independent signed lease fences.
     """
     with ConnectionWriter(conn).batch():
         if uei_legacy_disabled(conn):
-            retain_uei_security_floor(conn)
+            if not uei_floor_unused(conn):retain_uei_security_floor(conn)
             return
-        for row in conn.execute("SELECT status,payload_json FROM ai_jobs WHERE status IN ('queued','running')"):
+        first_authority=not has_uei_execution_state(conn)
+        conn.execute("UPDATE clients SET ai_execution_inherited=1 WHERE ai_execution_version=0")
+        for row in conn.execute("SELECT status,payload_json FROM ai_jobs WHERE status IN ('queued','running') "
+                                "AND COALESCE(client_id,'') NOT IN (SELECT id FROM clients WHERE ai_execution_inherited=1)"):
             try:bound=isinstance(json.loads(row[1]).get("authz",{}).get("execution"),dict)
             except (ValueError,TypeError,AttributeError):bound=False
             if not bound:
                 raise ControlPlaneError("UEI cutover requires quiescent legacy AI jobs; no execution authority changed")
         retain_uei_security_floor(conn)
         conn.execute("INSERT INTO system_meta(key,value) VALUES ('uei_global_cutover',?)",(str(UEI_SECURITY_FLOOR),))
+        if first_authority:
+            conn.execute("INSERT INTO system_meta(key,value) VALUES ('uei_floor_unused','1')")
 
 
 def uei_recovery_epoch(conn: sqlite3.Connection):
@@ -1587,7 +1634,8 @@ def ensure_agent_lifecycle_schema(conn: sqlite3.Connection) -> None:
                                    ("ai_execution_profile_json","TEXT"),
                                    ("ai_execution_enrollment","TEXT"),
                                    ("ai_execution_worker","TEXT"),
-                                   ("ai_execution_epoch","INTEGER NOT NULL DEFAULT 0")):
+                                   ("ai_execution_epoch","INTEGER NOT NULL DEFAULT 0"),
+                                   ("ai_execution_inherited","INTEGER NOT NULL DEFAULT 0")):
             if column not in cols:
                 conn.execute("ALTER TABLE clients ADD COLUMN " + column + " " + definition)
 
