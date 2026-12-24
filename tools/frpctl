@@ -79,6 +79,12 @@ python3() {
   command "${_FRPCTL_PYTHON}" "$@"
 }
 
+# Select the interpreter once, in the main shell. Most callers run python3 inside
+# $(...), where an assignment made by the function above is lost, so every such call
+# selected an interpreter and checked its version again (ten extra interpreter starts
+# for one "show status"). A value inherited from the environment is not used.
+_FRPCTL_PYTHON="$(frpctl_resolve_python 2>/dev/null || true)"
+
 frpctl_path() {
   local p="$1"
   local root="${FRP_CTL_TEST_ROOT:-${FRP_CLIENT_TEST_ROOT:-${FRP_DEPLOY_TEST_ROOT:-${FRP_UPDATE_ROOT:-}}}}"

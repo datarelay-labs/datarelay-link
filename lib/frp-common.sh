@@ -50,6 +50,11 @@ frp_os() {
   esac
 }
 
+# frp_os is almost always called as $(frp_os); a cache filled inside that subshell is
+# lost, so the kernel name was asked again on every call. Fill it once when this file is
+# sourced. FRP_TEST_UNAME_S still takes precedence inside frp_os.
+_FRP_UNAME_S_CACHE="$(uname -s 2>/dev/null || printf 'Linux')"
+
 frp_is_darwin() {
   [[ "$(frp_os)" == darwin ]]
 }

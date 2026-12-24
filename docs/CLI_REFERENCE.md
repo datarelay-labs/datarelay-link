@@ -409,6 +409,8 @@ The Server guided System menu includes Configuration (Test / Diff / Apply / Expo
 
 For Internet Access, Policy readiness describes configuration enforcement only. Runtime readiness separately reports unavailable endpoints or connectivity not tested. Use `system diagnostics` to investigate runtime readiness.
 
+Inside the interactive `drlink>` session on a Server or an Agent Host, `system history` lists the commands of this session (it is never written to disk) and `system clear` clears the screen.
+
 **Documented automation options:** `system diagnostics --json`, `--verbose`, `--quiet`; `system support-bundle --output <PATH>`; `set managed-host-group <GROUP> --description <TEXT>`. These explicitly supported options do not grant additional authority or bypass confirmations. Enrollment remains guided without GNU options. Declining policy reset returns nonzero for all three policy families.
 
 
@@ -680,6 +682,25 @@ After reconnect, DRLink synchronizes, allocates/activates, and transitions to `H
 `system certificate remote-service import <CERT> <KEY> [CHAIN]` validates one DNS SAN set and serves it. An exact name is preferred over a wildcard; an expired, withdrawn or damaged exact match is an error and does not fall back. `status` lists public certificate metadata, `rollback <SCOPE> <REVISION>` serves the previous certificate again, and `revoke <SCOPE> <REVISION>` stops using one here. Existing connections stay in all three cases. `import-origin-trust <NAME> <CA>` stores the CA that verifies an HTTPS target.
 
 `set managed-host <HOST> remote-service <NAME> move start [hostname <NAME|FQDN|auto>]` publishes a Port service by hostname as well; `move finish` releases the Port once the hostname is verified from outside, and `move cancel` withdraws the hostname. `show managed-host <HOST> remote-services moves` lists unfinished moves.
+
+Every certificate command for published names, in full:
+
+```text
+system certificate remote-service status
+system certificate remote-service import <CERT> <KEY> [CHAIN]
+system certificate remote-service issue <FQDN> [auto-renew]
+system certificate remote-service renew <FQDN> <REVISION> [auto-renew]
+system certificate remote-service rollback <SCOPE> <REVISION>
+system certificate remote-service revoke <SCOPE> <REVISION>
+system certificate remote-service import-origin-trust <NAME> <CA>
+system certificate remote-service wildcard set cloudflare [staging]
+system certificate remote-service wildcard status
+system certificate remote-service wildcard check
+system certificate remote-service wildcard renew
+system certificate remote-service wildcard remove
+```
+
+`issue` obtains a certificate for one published name and `renew` replaces it; `auto-renew` keeps it renewed. `import-origin-trust` stores the CA that signs an HTTPS target, so the Agent can verify that target.
 
 The complete contract of names, verification and certificates is [CLI Master §32.1](DATA_RELAY_LINK_CLI_MASTER_v2.4_FINAL.md).
 
