@@ -35,12 +35,40 @@ jobs:
         run: |
           rustup toolchain install 1.75.0 --profile minimal --no-self-update
           rustup target add --toolchain 1.75.0 "${{ matrix.target }}"
+      # The archive is ~49 MB and the site is slow at times. Keep it between runs;
+      # a broken or stalled transfer goes on from where it stopped.
+      - name: Restore the pinned linker archive
+        id: linker
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/zig.tar.xz
+          key: linker-${{ matrix.target }}-${{ hashFiles('scripts/native-linux-build-policy.json') }}
+      - name: Download the pinned linker archive
+        if: steps.linker.outputs.cache-hit != 'true'
+        timeout-minutes: 40
+        run: |
+          policy=scripts/native-linux-build-policy.json host="$(uname -m)" file="$RUNNER_TEMP/zig.tar.xz"
+          version="$(jq -r .zig "$policy")" digest="$(jq -r --arg h "$host" '.archives[$h].sha256' "$policy")"
+          for attempt in 1 2 3 4 5 6; do
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+              --connect-timeout 15 --speed-limit 1024 --speed-time 60 --continue-at - -o "$file" \
+              "https://ziglang.org/download/$version/zig-$host-linux-$version.tar.xz" && break
+            echo "attempt $attempt stopped at $(stat -c %s "$file" 2>/dev/null || echo 0) bytes"
+            sleep 5
+          done
+          echo "$digest  $file" | sha256sum --check
+      - name: Keep the pinned linker archive
+        if: steps.linker.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/zig.tar.xz
+          key: ${{ steps.linker.outputs.cache-primary-key }}
       - name: Test and build target-bound runtime assets
         run: |
           cargo +1.75.0 test --locked --manifest-path native/drlink-egress/Cargo.toml
           cargo +1.75.0 test --locked --manifest-path native/drlink-mcp-runtime/Cargo.toml
           cargo +1.75.0 test --locked --manifest-path native/drlink-mcp-server/Cargo.toml
-          python3 scripts/build-native-linux-assets.py --target "${{ matrix.target }}"
+          python3 scripts/build-native-linux-assets.py --target "${{ matrix.target }}" --zig-archive "$RUNNER_TEMP/zig.tar.xz"
           python3 scripts/verify-native-mcp-server-assets.py --target "${{ matrix.target }}"
           python3 scripts/verify-native-runtime-assets.py --target "${{ matrix.target }}"
           python3 scripts/check-native-linux-abi.py --target "${{ matrix.target }}"
