@@ -3,7 +3,7 @@
   "project_version": "3.0.0",
   "frp_version": "0.71.0",
   "channel": "development",
-  "git_ref": "5cefd9c1e4eec9c4d7a4351578af884e8959c181",
+  "git_ref": "ecfae2f50dfdd2a54548ab7973206fce9a51d92e",
   "owner": "datarelay-labs",
   "repo": "datarelay-link",
   "https_raw_base": "https://raw.githubusercontent.com/datarelay-labs/datarelay-link",
@@ -66,7 +66,7 @@
     "bootstrap-client.sh": {
       "path": "dist/bootstrap-client.sh",
       "url_path": "dist/bootstrap-client.sh",
-      "sha256": "2a0a6a0a061e8cce4f1473d13ccd1f86f02fbbcf9a37514624e683c74619db6d"
+      "sha256": "2d50936da9ba776e5dbfd58f04bddec2537b94418683396eefed3ba7ddd7b1e2"
     },
     "bootstrap-client.ps1": {
       "path": "dist/bootstrap-client.ps1",
@@ -76,7 +76,7 @@
     "bootstrap-server.sh": {
       "path": "dist/bootstrap-server.sh",
       "url_path": "dist/bootstrap-server.sh",
-      "sha256": "be222e6de72ce7355d1345b0984806b39e71277424eb42722be6e406204e7b35"
+      "sha256": "73fc4121cf83b0d38a1602a9471feecf36c6095f118f2d11175698e3364a1d01"
     },
     "uninstall-client.sh": {
       "path": "dist/uninstall-client.sh",
@@ -89,9 +89,9 @@
       "sha256": "37e467684ae6e20bd03934d5881f908c988b5789a894acee3d5610a751aa2b26"
     }
   },
-  "source_head": "5cefd9c1e4eec9c4d7a4351578af884e8959c181",
+  "source_head": "ecfae2f50dfdd2a54548ab7973206fce9a51d92e",
   "features": {
     "mcp_included": true
   },
-  "immutable_source_ref": "5cefd9c1e4eec9c4d7a4351578af884e8959c181"
+  "immutable_source_ref": "ecfae2f50dfdd2a54548ab7973206fce9a51d92e"
 }
