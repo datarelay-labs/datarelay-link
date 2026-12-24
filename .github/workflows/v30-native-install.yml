@@ -1,0 +1,60 @@
+name: v30-native-install
+# The native install acceptance of docs/V30_ACCEPTANCE_PLAN.md on a disposable virtual
+# machine with systemd: the runner itself, reached over SSH as a separate host would be.
+# No container and no shared host. The runner cannot survive a reset, so R-05 stays NOT_RUN.
+on:
+  push:
+    branches:
+      - 'claude/v3-**'
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  native-install:
+    name: native install ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04]
+    steps:
+      # actions/checkout@v4.2.2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Reach this machine as a test host
+        run: |
+          set -euo pipefail
+          ip="$(ip -4 route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')"
+          sudo systemctl start ssh
+          echo "$ip link.v30.test" | sudo tee -a /etc/hosts >/dev/null
+          install -d -m 700 ~/.ssh
+          ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/v30
+          cat ~/.ssh/v30.pub >>~/.ssh/authorized_keys
+          chmod 600 ~/.ssh/authorized_keys
+          printf 'Host v30-host\n  HostName %s\n  User %s\n  IdentityFile ~/.ssh/v30\n' "$ip" "$USER" >>~/.ssh/config
+          chmod 600 ~/.ssh/config
+          ssh-keyscan "$ip" >>~/.ssh/known_hosts 2>/dev/null
+          ssh -o BatchMode=yes v30-host 'sudo -n true'
+          echo "FRP_E2E_SERVER_IP=$ip" >>"$GITHUB_ENV"
+      - name: Install, check, remove and install again
+        env:
+          FRP_E2E_SERVER_ALIAS: v30-host
+          FRP_E2E_PUBLIC_HOSTNAME: link.v30.test
+          FRP_E2E_INSTALL_DISPOSABLE: 'YES'
+          FRP_E2E_SKIP_POWER_LOSS: 'YES'
+          FRP_E2E_OUT_DIR: /tmp/v30-native-install
+        run: |
+          rc=0
+          bash tests/run-v30-native-install-acceptance.sh || rc=$?
+          [[ "$rc" != 3 ]] || exit 0
+          for log in /tmp/v30-native-install/*.{log,txt,json}; do
+            echo "::group::$(basename "$log")"
+            tail -n 60 "$log" | sed -E 's/(zt1\.|[Tt]oken[^A-Za-z0-9]{1,4})[A-Za-z0-9._-]+/\1REDACTED/g'
+            echo '::endgroup::'
+          done
+          exit 1

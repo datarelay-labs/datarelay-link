@@ -7,7 +7,9 @@
 #   FRP_E2E_SERVER_ALIAS, FRP_E2E_PUBLIC_HOSTNAME, FRP_E2E_SERVER_IP   one host
 #   FRP_E2E_INSTALL_DISPOSABLE=YES                                     your consent
 # Optional: DRLINK_WEB_PACKAGE_DIR, an unpacked Web package of the candidate. Without
-# it the package is staged from the source tree.
+# it the package is staged from the source tree. FRP_E2E_SKIP_POWER_LOSS=YES leaves out the
+# reset, for a host that cannot come back from one: R-05 is then NOT_RUN and the result is
+# never PASS but PARTIAL (exit 3).
 set -uo pipefail
 V30_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$V30_ROOT/tests/lib/prod-qual-common.sh"
@@ -36,6 +38,9 @@ gate() { local id="$1"; shift; if "$@"; then pq_gate "$id" PASS; else pq_gate "$
 finish() {
   if [[ "$PROD_QUAL_FAILS" == 0 ]] && ! grep -q '=NOT_RUN$' "$PROD_QUAL_GATES"; then
     pq_note "V30_NATIVE_INSTALL=PASS"; exit 0
+  fi
+  if [[ "$PROD_QUAL_FAILS" == 0 && "$(grep '=NOT_RUN$' "$PROD_QUAL_GATES")" == "R-05=NOT_RUN" ]]; then
+    pq_note "V30_NATIVE_INSTALL=PARTIAL (R-05 NOT_RUN; logs in $OUT)"; exit 3
   fi
   pq_note "V30_NATIVE_INSTALL=FAIL ($PROD_QUAL_FAILS failed; logs in $OUT)"; exit 1
 }
@@ -119,7 +124,7 @@ power_loss() {
   core_healthy after-power-loss && v30_check "$HOST" "$OUT/after-power-loss-database.json" database &&
     python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if 0 < d["saved"] < 400 else 1)' "$OUT/after-power-loss-database.json"
 }
-gate R-05 power_loss
+if [[ "${FRP_E2E_SKIP_POWER_LOSS:-}" == YES ]]; then pq_gate R-05 NOT_RUN; else gate R-05 power_loss; fi
 
 # --- Removal --------------------------------------------------------------------
 agent_survives() {
