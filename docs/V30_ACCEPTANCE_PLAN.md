@@ -50,7 +50,7 @@ disposable Server host. I-06 is `tests/test-web-host-lifecycle.sh`.
 | I-01 | Install Core without the Web package | CLI, MCP and all access planes work; no Web unit, account or port |
 | I-02 | Install the Web package | Web starts on its own account; Core services are not restarted |
 | I-03 | `systemctl show -p User,NoNewPrivileges,ProtectSystem` for each `drlink-*` unit | values of the shipped units |
-| I-04 | Read the control database, CA key and allocator key as each service account | only `drlink-egress` can, and only the database (`SECURITY.md` section 3) |
+| I-04 | Read the control database, CA key and allocator key as each service account | only `drlink-egress` can, and only the database (`SECURITY.md` section 3); of the other files it can read none with a secret except its own TLS key |
 | I-05 | Kill the Web network frontend, then the Web core service | access, CLI and MCP keep working; both restart |
 | I-06 | Stop the installer at each step (`tests/test-web-host-lifecycle.sh` lists them) | earlier files, units and accounts are back |
 | I-07 | Remove the Web package | only Web files, units and accounts go; Core data stays |

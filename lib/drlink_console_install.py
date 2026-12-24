@@ -414,6 +414,7 @@ class ConsoleInstaller:
                 pass  # absent, or something else now lives there
         if journal.get("account_absent") and self.account_tool and self.account_tool("exists"):
             self.account_tool("remove")
+        self.clear_socket()
         self._save_record(journal["record"])
         self._ctl("daemon-reload")
         if journal.get("service", {}).get("active"):
@@ -459,6 +460,20 @@ class ConsoleInstaller:
         self.systemctl("reset-failed", SERVICE)
         if self.systemctl("is-active", "--quiet", SERVICE):
             raise InstallError("Web Management did not stop.")
+
+    def clear_socket(self) -> None:
+        """systemd creates the socket's directory but never removes it."""
+        if self.at("etc/systemd/system/drlink-console-core.socket").exists():
+            return
+        sock = self.at(CORE_SOCKET.lstrip("/"))
+        try:
+            sock.unlink()
+        except OSError:
+            pass
+        try:
+            sock.parent.rmdir()
+        except OSError:
+            pass  # absent, or something else lives there
 
     def healthy(self, seconds: float = 20) -> bool:
         """The frontend stays up and the Core process answers a request."""
@@ -565,6 +580,7 @@ class ConsoleInstaller:
             elif share.exists():
                 shutil.rmtree(str(share))
             self._ctl("daemon-reload")
+            self.clear_socket()
             if record.get("account_created") and self.account_tool and self.account_tool("exists"):
                 self.account_tool("remove")
             # Last: until here an interrupted uninstall can simply be repeated.

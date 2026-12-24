@@ -176,6 +176,26 @@ class WebInstallTransactionTests(unittest.TestCase):
         self.installer().uninstall(self.next)
         self.assertEqual(files(snapshot(self.root, skip=())), files(self.core_only))
 
+    def test_the_socket_directory_of_systemd_goes_with_the_package(self):
+        directory = self.root / "run/drlink-console"
+
+        def listen():
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / "core.sock").touch()
+
+        self.installer().install(self.next)
+        listen()
+        self.change_package()
+        self.installer().install(self.next)
+        self.assertTrue((directory / "core.sock").exists())
+        self.installer().uninstall(self.next)
+        self.assertFalse(directory.exists())
+        self.installer().install(self.next)
+        listen()
+        (directory / "other").touch()
+        self.installer().uninstall(self.next)
+        self.assertEqual([path.name for path in directory.iterdir()], ["other"])
+
     def test_uninstall_keeps_an_account_it_did_not_create(self):
         self.accounts.present = True
         self.installer().install(self.next)

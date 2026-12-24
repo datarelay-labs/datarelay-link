@@ -27,9 +27,11 @@ v30_run_script() {
 # The one-time install command is a secret: it stays in a variable and in no log.
 v30_enroll_agent() {
   local server="$1" agent="$2" name="$3" log="$4" command
-  command="$(pq_ssh "$server" "sudo /usr/local/lib/drlink/frp-create-client --one-line --client-name '$name'" 2>/dev/null \
-    | grep -E "sudo bash -s -- '|\| *sudo bash" | head -1)"
-  [[ -n "$command" ]] || { echo "no install command was issued" >"$log"; return 1; }
+  local answer
+  answer="$(pq_ssh "$server" "sudo /usr/local/lib/drlink/frp-create-client --one-line --client-name '$name'" 2>&1)"
+  command="$(grep -E "sudo bash -s -- '|\| *sudo bash" <<<"$answer" | head -1)"
+  [[ -n "$command" ]] || {
+    { echo "no install command was issued"; sed -E "s/zt1\.[A-Za-z0-9._-]+/zt1.REDACTED/g; s#https?://[^ ]+#URL#g" <<<"$answer"; } >"$log"; return 1; }
   pq_ssh "$agent" "bash -s" <<<"$command" 2>&1 | sed -E "s/zt1\.[A-Za-z0-9._-]+/zt1.REDACTED/g" >"$log"
   [[ "${PIPESTATUS[0]}" == 0 ]] || return 1
   pq_ssh "$agent" "sudo drlink set remote-service qual-ssh destination this-host service ssh enabled" >>"$log" 2>&1 || return 1

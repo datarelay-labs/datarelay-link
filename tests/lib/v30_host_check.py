@@ -28,6 +28,9 @@ READABLE = {
         # The gateway decides each connection from the database, read only.
         "/var/lib/drlink/drlink.db", "/var/lib/drlink/drlink.db-wal", "/var/lib/drlink/drlink.db-shm",
         "/var/lib/drlink/runtime/internet-access.json",
+        # No secrets: the installed version, a process number, the hash of a public file.
+        "/etc/drlink/version", "/var/lib/drlink/server-lifecycle.lock.pid",
+        "/var/lib/drlink/runtime-active/drlink-mcp-bridge.sha",
     ),
     "drlink-console": (),
     "nobody": ("/var/lib/drlink/tls/mcp/acme-www/",),
