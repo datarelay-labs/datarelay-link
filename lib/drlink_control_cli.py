@@ -1623,6 +1623,8 @@ def _ai_identity_action(plane: ControlPlane, name: str, args: list[str]) -> int:
             sys.stdout.write("Credential issued once. Store it now; it will not be shown again.\n")
             sys.stdout.write("Fingerprint: %s\n" % result.get("fingerprint"))
             sys.stdout.write("Token: %s\n" % token)
+            if not plane.get_principal(name)["enabled"]:
+                sys.stdout.write("The AI Identity is disabled by configuration (enabled: false); it cannot sign in until it is enabled.\n")
     elif action == "revoke":
         _run(plane.revoke_ai_credential, name)
         sys.stdout.write("Credential revoked.\n")
