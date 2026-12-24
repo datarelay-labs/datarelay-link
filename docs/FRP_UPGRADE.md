@@ -417,22 +417,33 @@ digest). That digest is not a substitute for SHA256SUMS verification.
   GitHub download path is available only when an operator explicitly sets
   `FRP_UPDATE_ALLOW_GITHUB_FALLBACK=1` for that invocation.
 - Server project tools: `drlink system update check-rollback` (read-only) and `drlink system update rollback` (implementation: `frp-project-update --rollback`) return to the release from before the last successful `drlink system update product` on the same host, using the snapshot that update took. The check refuses, before stopping any service, when the snapshot, host, security floor, configuration identity or approval generation cannot be confirmed. Runtime state, approvals and withdrawals are never restored. Installing an older build with `--source` is not a rollback.
-- The first upgrade to a release with account-bound execution keeps the AI file
-  and command operations that were allowed before it. On every Managed Host that
-  was enrolled at that moment they go on under the same AI Access Rules, run by
-  the account of its Agent as before; the Agent can be updated later without
-  losing them. Hosts enrolled afterwards need an approval from the start.
-  `drlink system diagnostics` on the Server lists the hosts that still work this
-  way. To choose the accounts instead, run `sudo drlink system execution configure`
-  on the host and name an account in each AI Access Rule that grants the
-  operations (`set ai-access <RULE> execution host-default`, or `accounts` and
-  `default-account`); from then on the host never returns to the earlier way. A
-  denied call names the step that is missing. A restore ends the earlier way on
-  every host.
+- From the first release with account-bound execution on, AI file and command
+  operations run on a Managed Host only with an approval. Nobody's execution is
+  carried over by itself, and never as root unnoticed. The upgrade shows every
+  host first (`--check` only shows): `APPROVED` (accounts approved on the host),
+  `LOCAL` (Windows: the protected profile on the host decides), `EXCEPTION` or
+  `MISSING` with the step that is needed. When hosts would stop running
+  operations a Rule allows, it asks; without a terminal it changes nothing unless
+  `DRLINK_ACCEPT_EXECUTION_APPROVALS=1` is set. Connections, Remote Services and
+  Agents are not affected.
+- Per host: `sudo drlink system update product`, then
+  `sudo drlink system execution configure`. An AI Access Rule from before the
+  upgrade then means the approved default account of that host, when it is not an
+  administrative one. A Rule that is new, or whose source, destination or
+  permission is changed, names its account (`set ai-access <RULE> execution
+  host-default`, or `accounts` and `default-account`).
+- A host whose Agent cannot be updated yet can get an exception on the Server:
+  `sudo drlink system execution exception approve <HOST>`. The administrator types
+  the account (an old Agent can only use its own, `root`), the permissions and
+  1 to 14 days. It allows no long jobs, ends by itself, with
+  `exception withdraw <HOST>`, with a restore of the Server and with the update of
+  that Agent, and does not come back by a restart. `exception status` shows all hosts.
 - This Server itself runs AI commands only with an approval. An approval applied
   with the reviewed operator profile of the older release is carried over.
 - Until the first approval after such an upgrade, `system update rollback` and an
-  upgrade that fails return to the older release. An approval closes that way.
+  upgrade that fails return to the older release. An approval closes that way, and
+  so does an exception that was withdrawn or has expired: the older release would
+  run those operations again.
 - Disaster recovery: `sudo drlink system restore <backup>` after validating it with `sudo drlink system backup validate <backup>`.
 
 ## Operator-managed HTTPS virtual hosts (single-443)

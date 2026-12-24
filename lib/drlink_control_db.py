@@ -429,7 +429,6 @@ CREATE TABLE clients (
   ai_execution_enrollment TEXT,
   ai_execution_worker TEXT,
   ai_execution_epoch INTEGER NOT NULL DEFAULT 0,
-  ai_execution_inherited INTEGER NOT NULL DEFAULT 0,
   row_version INTEGER NOT NULL DEFAULT 1,
   created_revision INTEGER,
   updated_revision INTEGER,
@@ -920,14 +919,17 @@ def has_uei_execution_state(conn: sqlite3.Connection) -> bool:
 
 
 def uei_floor_unused(conn: sqlite3.Connection) -> bool:
-    """True while this release has only switched legacy execution off.
+    """True while this release has only switched unapproved execution off.
 
-    No host, Rule or job carries an approval and none ever did, so undoing the
-    upgrade loses no owner decision. The mark goes with the first approval and
-    never comes back.
+    No host, Rule or job carries an approval and none ever did, and no exception
+    was withdrawn or has expired since, so undoing the upgrade loses no owner
+    decision. The mark goes with the first approval and never comes back.
     """
-    return (conn.execute("SELECT 1 FROM system_meta WHERE key='uei_floor_unused'").fetchone() is not None
-            and not _has_uei_authority(conn))
+    if conn.execute("SELECT 1 FROM system_meta WHERE key='uei_floor_unused'").fetchone() is None:return False
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='ai_execution_exceptions'").fetchone() and conn.execute(
+            "SELECT 1 FROM ai_execution_exceptions WHERE withdrawn_at IS NOT NULL OR expires_at<=?",
+            (utc_now_iso(),)).fetchone():return False
+    return not _has_uei_authority(conn)
 
 
 def _has_uei_authority(conn: sqlite3.Connection) -> bool:
@@ -968,57 +970,92 @@ def retain_uei_security_floor(conn: sqlite3.Connection) -> None:
         conn.execute("DELETE FROM system_meta WHERE key='uei_floor_unused'")
 
 
-def uei_legacy_disabled(conn: sqlite3.Connection, client_id: Optional[str] = None) -> bool:
-    """True when only account-bound execution is allowed: on this Server or, with ``client_id``, on that host.
+EXECUTION_EXCEPTION_MAX_DAYS = 14
+EXECUTION_EXCEPTIONS_SQL = """
+CREATE TABLE IF NOT EXISTS ai_execution_exceptions (
+  client_id TEXT PRIMARY KEY,
+  account TEXT NOT NULL,
+  permissions_json TEXT NOT NULL,
+  approved_by TEXT NOT NULL,
+  approved_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  withdrawn_at TEXT
+);
+"""
 
-    A host that was enrolled before the upgrade keeps the AI operations its Rules
-    already allowed, run as before by the account of its Agent, until its owner
-    approves execution accounts there. A restore ends that for every host.
+
+def execution_exception(conn: sqlite3.Connection, client_id: str, now: Optional[str] = None) -> Optional[dict]:
+    """The exception that is in force for a host whose Agent knows no approvals, or None.
+
+    An administrator named the host, the account, the permissions and the end. It
+    belongs to the enrollment it was approved for and to a clock that runs forward.
     """
-    ended={row[0] for row in conn.execute("SELECT key FROM system_meta WHERE key IN ('uei_global_cutover','uei_recovery_epoch')")}
-    if not ended:return False
-    if client_id is None or "uei_recovery_epoch" in ended:return True
-    return conn.execute("SELECT 1 FROM clients WHERE id=? AND ai_execution_inherited=1 AND ai_execution_version=0",
-                        (client_id,)).fetchone() is None
+    row=conn.execute(
+        "SELECT e.account,e.permissions_json,e.approved_at,e.expires_at FROM ai_execution_exceptions e "
+        "JOIN clients c ON c.id=e.client_id WHERE e.client_id=? AND e.withdrawn_at IS NULL AND e.approved_at<=? "
+        "AND e.expires_at>? AND c.created_at<=e.approved_at AND c.ai_execution_version=0",
+        (client_id,now or utc_now_iso(),now or utc_now_iso())).fetchone()
+    if row is None:return None
+    return {"account":row[0],"permissions":json.loads(row[1]),"approved_at":row[2],"expires_at":row[3]}
+
+
+def uei_legacy_disabled(conn: sqlite3.Connection, client_id: Optional[str] = None,
+                        permission: Optional[str] = None) -> bool:
+    """True when nothing may run without an approval: on this Server or, with ``client_id``, on that host.
+
+    An approval is one of three: the execution accounts approved on the host (the
+    account-bound protocol, not this one), the protected local profile of a Windows
+    host, which that host checks for each job, or an exception (execution_exception).
+    """
+    if conn.execute("SELECT 1 FROM system_meta WHERE key IN ('uei_global_cutover','uei_recovery_epoch')").fetchone() is None:
+        return False
+    if client_id is None:return True
+    host=conn.execute("SELECT ai_execution_version,ai_executor_platform FROM clients WHERE id=?",(client_id,)).fetchone()
+    if host is None or host[0]!=0:return True
+    if host[1]=="windows":return False
+    exception=execution_exception(conn,client_id)
+    return exception is None or (permission is not None and permission not in exception["permissions"])
 
 
 def undo_unused_uei_cutover(conn: sqlite3.Connection) -> bool:
-    """Forget a cutover nobody built on, when an older release takes the database back.
-
-    Otherwise a later upgrade would skip its own cutover and with it the hosts
-    enrolled in between.
-    """
+    """Forget a cutover nobody built on, when an older release takes the database back."""
     with ConnectionWriter(conn).batch():
         if not uei_floor_unused(conn):return False
         conn.execute("DELETE FROM system_meta WHERE key IN "
                      "('uei_global_cutover','uei_security_floor','uei_floor_unused')")
-        conn.execute("UPDATE clients SET ai_execution_inherited=0")
+        if "execution_carried" in {row[1] for row in conn.execute("PRAGMA table_info(ai_policy_rules)")}:
+            conn.execute("UPDATE ai_policy_rules SET execution_carried=0")
     return True
 
 
 def activate_uei_global_cutover(conn: sqlite3.Connection) -> None:
     """Only the verified Native owner startup calls this, in the existing
-    writer transaction. Do not implicitly migrate an inherited-account job:
-    hosts enrolled before it keep that kind of execution (uei_legacy_disabled),
-    no host enrolled later gets it.
-    Existing native attempts retain their independent signed lease fences.
+    writer transaction. From here on nothing starts without an approval.
+
+    A Rule from before keeps its grant: once a host has approved accounts, the
+    Rule means that host's nonadministrative default, until somebody edits whom,
+    where or what it allows. Waiting jobs without an approval end here; one that
+    already runs ends by its own deadline and may still report its result.
     """
     with ConnectionWriter(conn).batch():
         if uei_legacy_disabled(conn):
             if not uei_floor_unused(conn):retain_uei_security_floor(conn)
             return
         first_authority=not has_uei_execution_state(conn)
-        conn.execute("UPDATE clients SET ai_execution_inherited=1 WHERE ai_execution_version=0")
-        for row in conn.execute("SELECT status,payload_json FROM ai_jobs WHERE status IN ('queued','running') "
-                                "AND COALESCE(client_id,'') NOT IN (SELECT id FROM clients WHERE ai_execution_inherited=1)"):
-            try:bound=isinstance(json.loads(row[1]).get("authz",{}).get("execution"),dict)
-            except (ValueError,TypeError,AttributeError):bound=False
-            if not bound:
-                raise ControlPlaneError("UEI cutover requires quiescent legacy AI jobs; no execution authority changed")
         retain_uei_security_floor(conn)
         conn.execute("INSERT INTO system_meta(key,value) VALUES ('uei_global_cutover',?)",(str(UEI_SECURITY_FLOOR),))
         if first_authority:
             conn.execute("INSERT INTO system_meta(key,value) VALUES ('uei_floor_unused','1')")
+        conn.execute("UPDATE ai_policy_rules SET execution_carried=1 "
+                     "WHERE execution_json IS NULL AND destination_ref_kind!='server'")
+        import drlink_transitions
+        for row in conn.execute("SELECT id,client_id,payload_json FROM ai_jobs WHERE status='queued'").fetchall():
+            try:bound=isinstance(json.loads(row[2]).get("authz",{}).get("execution"),dict)
+            except (ValueError,TypeError,AttributeError):bound=False
+            if not bound and uei_legacy_disabled(conn,row[1]):
+                drlink_transitions.transition(conn,"ai_jobs",row[0],frm="queued",to="expired",owner_id=row[1],updates={
+                    "updated_at":utc_now_iso(),
+                    "result_json":json.dumps({"error":"This host has no execution approval"})})
 
 
 def uei_recovery_epoch(conn: sqlite3.Connection):
@@ -1634,10 +1671,10 @@ def ensure_agent_lifecycle_schema(conn: sqlite3.Connection) -> None:
                                    ("ai_execution_profile_json","TEXT"),
                                    ("ai_execution_enrollment","TEXT"),
                                    ("ai_execution_worker","TEXT"),
-                                   ("ai_execution_epoch","INTEGER NOT NULL DEFAULT 0"),
-                                   ("ai_execution_inherited","INTEGER NOT NULL DEFAULT 0")):
+                                   ("ai_execution_epoch","INTEGER NOT NULL DEFAULT 0")):
             if column not in cols:
                 conn.execute("ALTER TABLE clients ADD COLUMN " + column + " " + definition)
+        conn.execute(EXECUTION_EXCEPTIONS_SQL)
 
 
 def initialize(conn: sqlite3.Connection) -> None:

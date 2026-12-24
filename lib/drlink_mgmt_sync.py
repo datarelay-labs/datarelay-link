@@ -3326,11 +3326,12 @@ def server_claim_ai_jobs(plane, auth: MgmtAuthContext, body: dict, defer_claim=N
             if hold>0 and defer_claim(plane,auth,1,hold,execution={'enrollment':enrollment,'report':report}):
                 return DEFERRED_CLAIM
         return {'execution':{'version':1,'state':UEI_WORKER_STATES[worker]},'jobs':jobs}
-    plane.assert_legacy_ai_claim_allowed(machine_id)
     platform = (body or {}).get("platform", "posix")
     if platform not in ("posix", "windows"):
         raise MgmtSyncError("unsupported AI executor platform")
+    # A Windows host approves by its own protected profile; it claims only with one.
     plane.record_ai_executor_platform(machine_id, platform)
+    plane.assert_legacy_ai_claim_allowed(machine_id)
     limit = int((body or {}).get("limit") or 4)
     wait_ms = (body or {}).get("wait_ms")
     if defer_claim is not None and wait_ms:

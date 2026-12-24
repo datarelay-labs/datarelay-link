@@ -6922,19 +6922,6 @@ except (ControlPlaneError,OSError,ValueError) as exc:raise SystemExit(str(exc))
 PYFLOOR
 }
 
-frp_client_keep_inherited_execution() {
-  local floor_lib
-  floor_lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-  python3 - "$floor_lib" "$(frp_client_state_path)" "$(frp_client_path /usr/local/lib/drlink)" <<'PYKEEP'
-import sys
-sys.path.insert(0,sys.argv[1])
-from drlink_v24_runtime import keep_inherited_execution
-from drlink_control_db import ControlPlaneError
-try:keep_inherited_execution(sys.argv[2],sys.argv[3])
-except (ControlPlaneError,OSError,ValueError) as exc:raise SystemExit("ERROR: Agent state: "+str(exc))
-PYKEEP
-}
-
 frp_client_upgrade_validate_staged() {
   local staged="$1" rel mode src dest
   frp_client_assert_execution_payload_compatible "$staged" || return 1
@@ -7288,7 +7275,6 @@ frp_client_upgrade_stage() {
 frp_client_upgrade_install_staged() {
   local staged="$1" live rel mode src rendered
   local replaced=0
-  frp_client_keep_inherited_execution || return 1
   while IFS=: read -r rel mode src; do
     [[ -n "$rel" ]] || continue
     live="$(frp_client_path "/${rel}")"

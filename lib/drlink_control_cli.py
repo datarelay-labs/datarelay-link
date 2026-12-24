@@ -302,7 +302,7 @@ def _public_command_is_read_only(tokens) -> bool:
     if verb != "system" or len(tokens) < 2:
         return False
     op = str(tokens[1])
-    if tokens==["system","execution","status"]:
+    if tokens in (["system","execution","status"],["system","execution","exception"],["system","execution","exception","status"]):
         return True
     if op in ("diagnostics", "revisions", "revision", "diff", "audit"):
         return True
@@ -1457,8 +1457,11 @@ def _system(plane: ControlPlane, rest):
         return _configuration_apply(plane, rest[2:])
     if rest[0]=="execution":
         from drlink_v24_wizard import run_local_execution_setup
+        if rest[1:2]==["exception"]:
+            from drlink_v24_wizard import run_execution_exception
+            return run_execution_exception(plane,rest[2:])
         if len(rest)>2:
-            raise ControlPlaneError("Usage: system execution [status|configure|withdraw]")
+            raise ControlPlaneError("Usage: system execution [status|configure|withdraw|exception]")
         return run_local_execution_setup(plane,rest[1] if len(rest)==2 else "configure")
     if rest[0] == "synchronize":
         import drlink_v24 as v24

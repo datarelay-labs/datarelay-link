@@ -4181,12 +4181,15 @@
     "roles": "any",
     "category": "System",
     "summary": "Review local execution account approval",
-    "detail": "Configure existing OS accounts on this host or explicitly withdraw approval. The installer account (which only installs) is separate from the host-approved accounts chosen here and from the accounts an AI Access Rule allows per AI; a job needs an account in both, and root only when the host approval and the Rule both name it, in a separate job. The local administrator reviews default account, approved alternatives, administrative opt-in and directories. Status reports stored approval, not a live execution test. Linux native provider only.",
+    "detail": "Configure existing OS accounts on this host or explicitly withdraw approval. The installer account (which only installs) is separate from the host-approved accounts chosen here and from the accounts an AI Access Rule allows per AI; a job needs an account in both, and root only when the host approval and the Rule both name it, in a separate job. The local administrator reviews default account, approved alternatives, administrative opt-in and directories. Status reports stored approval, not a live execution test. Linux native provider only. On the Server, exception status lists every Managed Host with its approval or the missing step; exception approve <HOST> lets a host whose Agent is from before execution approvals run AI operations for 1 to 14 days as the account of that Agent (root), with the account, permissions and days typed by the administrator; exception withdraw <HOST> ends it at once.",
     "examples": [
       "system execution",
       "system execution status",
       "system execution configure",
-      "system execution withdraw"
+      "system execution withdraw",
+      "system execution exception status",
+      "system execution exception approve app-01",
+      "system execution exception withdraw app-01"
     ],
     "args": [
       {
@@ -4194,8 +4197,17 @@
         "complete": [
           "status",
           "configure",
-          "withdraw"
+          "withdraw",
+          "exception"
         ],
+        "required": false
+      },
+      {
+        "name": "<status|approve|withdraw>",
+        "required": false
+      },
+      {
+        "name": "<HOST>",
         "required": false
       }
     ],

@@ -188,35 +188,6 @@ def assert_agent_execution_payload_compatible(state_path,payload):
         raise ControlPlaneError("UEI_SECURITY_FLOOR: incompatible Agent execution payload; no downgrade or rollback allowed")
 
 
-INHERITED_EXECUTION = "inherited_execution"
-
-
-def keep_inherited_execution(state_path,replaced_lib):
-    """During an update: remember that the replaced Agent ran AI operations as its own account.
-
-    The updated Agent then continues to do so, for the same Rules, until its
-    owner approves execution accounts here (`system execution configure`). An
-    Agent installed anew never gets this mark, and the Server allows such
-    operations only for hosts enrolled before its own upgrade.
-    """
-    from drlink_control_db import payload_floor_constant
-    path,lib=Path(state_path),Path(replaced_lib)
-    if not path.is_file() or not (lib/"drlink_ai_agent.py").is_file():return False
-    if any(payload_floor_constant(lib/name)>=UEI_SECURITY_FLOOR for name in
-           ("drlink_control_db.py","drlink_v24_runtime.py","drlink_ai_agent.py")):return False
-    state=json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(state,dict) or "execution_identity" in state:return False
-    if state.get(INHERITED_EXECUTION) is not True:
-        state[INHERITED_EXECUTION]=True
-        _write_agent_state_keeping_approval(path,state)
-    return True
-
-
-def runs_inherited_execution(root=None):
-    state=load_client_state(root,strict=True)
-    return state.get(INHERITED_EXECUTION) is True and "execution_identity" not in state
-
-
 def _approved_agent_record(state,machine):
     import drlink_v24 as v24
     import hashlib,re
@@ -316,7 +287,6 @@ def persist_approved_agent_execution(root, profile, *, expected_generation):
                 full.approved_execution_account(profile,name)
         record={'machine_id':machine,'generation':generation,'profile':profile}
         state['execution_identity']=record
-        state.pop(INHERITED_EXECUTION,None)
         observed_path,observed,observed_machine = _read_protected_execution_state(root)
         if (observed_path!=path or observed_machine!=machine or
                 json.dumps(observed,sort_keys=True,separators=(',',':'))!=original):

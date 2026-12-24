@@ -475,7 +475,7 @@ class OlderReleaseStateTests(unittest.TestCase):
             meta["present"].append({"path": name, "mode": 0o644})
         meta_path.write_text(json.dumps(meta))
         conn = sqlite3.connect(self.fx.root / "var/lib/drlink/drlink.db")
-        conn.execute("CREATE TABLE clients (id TEXT, ai_execution_inherited INTEGER)")
+        conn.execute("CREATE TABLE clients (id TEXT)")
         conn.executemany("INSERT INTO system_meta VALUES (?,?)", [
             ("uei_security_floor", "2"), ("uei_global_cutover", "2"), ("uei_floor_unused", "1")])
         for table, columns in (("ai_jobs", "id TEXT"), ("ai_policy_rules", "id TEXT")):

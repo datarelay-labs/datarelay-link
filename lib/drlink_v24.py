@@ -479,6 +479,9 @@ def _ensure_v2_schema_in_batch(conn: sqlite3.Connection) -> None:
     ai_rule_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(ai_policy_rules)")}
     if "execution_json" not in ai_rule_cols:
         conn.execute("ALTER TABLE ai_policy_rules ADD COLUMN execution_json TEXT")
+    if "execution_carried" not in ai_rule_cols:
+        # 1: from before approvals existed; means the approved default account of the host (activate_uei_global_cutover).
+        conn.execute("ALTER TABLE ai_policy_rules ADD COLUMN execution_carried INTEGER NOT NULL DEFAULT 0")
     if "job_timeout_seconds" not in ai_rule_cols:
         conn.execute("ALTER TABLE ai_policy_rules ADD COLUMN job_timeout_seconds INTEGER")
     # Additive identity column for Managed Host Remote Service destinations.
@@ -5500,6 +5503,8 @@ def set_ai_access_rule(
             )
         if paths is not None:
             _replace_ai_policy_path_scopes(plane_db, rule_id, paths)
+        if existing is not None and any(value is not None for value in (source, destination, permission, execution)):
+            plane_db.conn.execute("UPDATE ai_policy_rules SET execution_carried=0 WHERE id=?", (rule_id,))
         if execution is not None:
             if not server_target or execution=={"mode":"host-default"}:
                 from drlink_control_db import retain_uei_security_floor
@@ -6403,6 +6408,8 @@ def _resolve_ai_execution_grant(
         if approved_profile is not None:
             # The approved-profile contract never treats a missing binding or
             # legacy reader/administrator as permission. Resolve only this rule.
+            if binding is None and row['execution_carried']:
+                binding = {'mode':'host-default'}
             if binding is None:
                 continue
             if binding == {'mode':'host-default'}:

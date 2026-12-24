@@ -242,9 +242,14 @@ class PayloadFloorTests(Base):
             plane.close()
 
 
-class InheritedExecutionTests(Base):
-    """An upgrade keeps the AI operations that were allowed before it, and nothing more."""
-    payload = PayloadFloorTests.payload
+class WayBackTests(Base):
+    """An upgrade from a release without approvals can be undone while no owner decision would be lost."""
+
+    def payload(self, floor):
+        payload = self.tmp / "payload"
+        shutil.rmtree(payload, ignore_errors=True)
+        software(payload, floor)
+        return payload
 
     def setUp(self):
         super().setUp()
@@ -264,27 +269,12 @@ class InheritedExecutionTests(Base):
     def allowed(self, letter):
         return not drlink_control_db.uei_legacy_disabled(self.plane.conn, letter * 32)
 
-    def test_only_hosts_enrolled_before_the_upgrade_go_on_as_before(self):
+    def test_no_host_goes_on_without_an_approval(self):
+        self.assertTrue(self.allowed("a"))
         self.cutover()
         self.enroll("b", "after")
-        self.assertEqual((self.allowed("a"), self.allowed("b"), self.allowed("c")), (True, False, False))
+        self.assertEqual((self.allowed("a"), self.allowed("b"), self.allowed("c")), (False, False, False))
         self.assertTrue(drlink_control_db.uei_legacy_disabled(self.plane.conn), "This Server itself is account-bound")
-        self.cutover()  # every later start
-        self.assertFalse(self.allowed("b"))
-        self.assertEqual(self.plane.hosts_with_inherited_execution(), ["before"])
-
-    def test_the_first_negotiation_of_a_host_ends_it_there(self):
-        self.enroll("b", "other")
-        self.cutover()
-        with self.plane.batch():
-            self.plane.conn.execute("UPDATE clients SET ai_execution_version=1 WHERE id=?", ("a" * 32,))
-        self.assertEqual((self.allowed("a"), self.allowed("b")), (False, True))
-
-    def test_a_restore_ends_it_everywhere(self):
-        self.cutover()
-        with self.plane.batch():
-            self.plane.conn.execute("INSERT INTO system_meta(key,value) VALUES ('uei_recovery_epoch','1')")
-        self.assertFalse(self.allowed("a"))
 
     def test_long_jobs_of_the_older_release_do_not_forbid_the_way_back(self):
         with self.plane.batch():
@@ -302,67 +292,11 @@ class InheritedExecutionTests(Base):
         self.assertFalse(cfg.server_execution_floor_required(self.root))
         self.enroll("b", "enrolled-on-the-older-release")
         self.cutover()
-        self.assertEqual((self.allowed("a"), self.allowed("b")), (True, True))
+        self.assertEqual((self.allowed("a"), self.allowed("b")), (False, False))
         with self.plane.batch():
             drlink_control_db.retain_uei_security_floor(self.plane.conn)
         self.assertFalse(cfg.undo_unused_execution_cutover(self.root, self.payload(1)), "an approval stays")
         self.assertTrue(cfg.server_execution_floor_required(self.root))
-
-
-class InheritedAgentTests(unittest.TestCase):
-    """The updated Agent goes on as before only when it replaced one that had no approvals."""
-
-    def setUp(self):
-        self.root = Path(tempfile.mkdtemp(prefix="frp-inherited."))
-        self.addCleanup(shutil.rmtree, self.root, True)
-        self.state = self.root / "etc/frp/client-state.json"
-        self.lib = self.root / LIB
-
-    def agent(self, floor, state):
-        write(self.state, json.dumps(state), 0o600)
-        for name in ("drlink_control_db.py", "drlink_v24_runtime.py", "drlink_ai_agent.py"):
-            write(self.lib / name, "" if floor is None else "UEI_SECURITY_FLOOR = %d\n" % floor)
-
-    def update(self):
-        import drlink_v24_runtime as runtime
-        kept = runtime.keep_inherited_execution(self.state, self.lib)
-        self.assertEqual(runtime.runs_inherited_execution(self.root), kept)
-        return kept
-
-    def test_an_agent_without_approvals_is_carried_over(self):
-        self.agent(None, {"machine_id": "a" * 32, "services": {"ssh": {"port": 22}}})
-        self.assertTrue(self.update())
-        self.assertTrue(self.update())
-        state = json.loads(self.state.read_text())
-        self.assertEqual(state["services"], {"ssh": {"port": 22}})
-        self.assertEqual(self.state.stat().st_mode & 0o777, 0o600)
-
-    def test_an_approval_or_a_withdrawal_or_a_newer_agent_is_not(self):
-        self.agent(None, {"machine_id": "a" * 32, "execution_identity": None})
-        self.assertFalse(self.update())
-        self.agent(2, {"machine_id": "a" * 32})
-        self.assertFalse(self.update())
-        self.agent(None, {"machine_id": "a" * 32})
-        write(self.lib / "drlink_control_db.py", "UEI_SECURITY_FLOOR = 2\n")  # the first release with approvals
-        self.assertFalse(self.update())
-        shutil.rmtree(self.lib)  # a new installation
-        self.assertFalse(self.update())
-
-    def test_the_agent_obeys_when_the_server_ended_it(self):
-        import drlink_ai_agent
-        import drlink_mgmt_sync
-        self.agent(None, {"machine_id": "a" * 32})
-        loop = drlink_ai_agent.AgentLoop(agent_root=str(self.root))
-        calls = []
-
-        def claim(**kwargs):
-            calls.append(kwargs)
-            raise drlink_ai_agent.ControlPlaneError("Compatible account-bound execution is required on this host")
-        with mock.patch.object(drlink_mgmt_sync, "claim_ai_jobs_on_server", side_effect=claim):
-            with self.assertRaises(drlink_ai_agent.ControlPlaneError):
-                loop._claim()
-        self.assertTrue(loop._account_bound_execution)
-        self.assertNotIn("profile", calls[0])
 
 
 class RestoreAuthorityTests(Base):

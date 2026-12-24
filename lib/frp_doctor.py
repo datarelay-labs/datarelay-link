@@ -4128,13 +4128,16 @@ def check_mcp_tls(report, paths):
                                    ', '.join('%s: %s' % item for item in unusable[:20]),
                                    'Use an exact path or a directory with everything below it: '
                                    'set ai-access <RULE> paths /app/**', 'security')
-                    inherited = plane.hosts_with_inherited_execution()
-                    if inherited:
-                        report.add('ai_execution_inherited', INFO,
-                                   '%d Managed Host(s) run AI operations as the account of their Agent, as before the upgrade'
-                                   % len(inherited), ', '.join(inherited[:20]),
-                                   'To choose the accounts instead, run sudo drlink system execution configure on the host '
-                                   'and set ai-access <RULE> execution host-default on this Server.', 'security')
+                    from drlink_execution_exceptions import review, unapproved
+                    hosts = review(plane.conn)
+                    for state, group, text in (
+                            (WARN, unapproved(hosts), '%d Managed Host(s) refuse the AI operations a Rule allows: no execution approval'),
+                            (INFO, [h for h in hosts if h['state'] == 'exception'],
+                             '%d Managed Host(s) run AI operations by an exception, as the account of their Agent')):
+                        if group:
+                            report.add('ai_execution_approval' if state == WARN else 'ai_execution_exception', state,
+                                       text % len(group), '; '.join('%s: %s' % (h['host'], h['detail']) for h in group[:20]),
+                                       group[0]['remedy'], 'security')
             finally:
                 plane.close()
     except Exception as exc:

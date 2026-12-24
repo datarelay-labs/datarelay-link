@@ -2831,6 +2831,7 @@ system update check-engine
 system update check-rollback
 system update rollback
 system execution
+system execution exception
 system support-bundle
 system uninstall
 ```

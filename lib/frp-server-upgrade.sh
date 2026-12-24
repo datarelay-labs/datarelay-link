@@ -18,6 +18,7 @@ FRP_ALLOCATOR_RUNTIME_HELPERS=(
   drlink_references.py
   drlink_rule_expiry.py
   drlink_expiry_relay.py
+  drlink_execution_exceptions.py
   drlink_mgmt_sync.py
   drlink_agent_proxy.py
   drlink_install_transport.py
@@ -74,6 +75,7 @@ FRP_ACCESS_RUNTIME_HELPERS=(
   drlink_references.py
   drlink_db_watch.py
   drlink_expiry_relay.py
+  drlink_execution_exceptions.py
   drlink_frpc_supervisor.py
   drlink_mcp_full_control.py
   drlink_mcp_runtime.py
@@ -128,6 +130,7 @@ FRP_EGRESS_RUNTIME_HELPERS=(
   drlink_references.py
   drlink_db_watch.py
   drlink_expiry_relay.py
+  drlink_execution_exceptions.py
   drlink_frpc_supervisor.py
   drlink_mcp_full_control.py
   drlink_mcp_runtime.py
@@ -189,6 +192,7 @@ FRP_POLICY_RUNTIME_MODULES=(
   drlink_references.py
   drlink_rule_expiry.py
   drlink_expiry_relay.py
+  drlink_execution_exceptions.py
   drlink_v24.py
   frp_policy_fingerprint.py
 )
@@ -206,6 +210,7 @@ FRP_MCP_BRIDGE_RUNTIME_HELPERS=(
   drlink_references.py
   drlink_rule_expiry.py
   drlink_expiry_relay.py
+  drlink_execution_exceptions.py
   frp_client_registry.py
   drlink_v24.py
   drlink_mcp_tls.py
@@ -1689,6 +1694,14 @@ PY
 # Pre-rename v2.3 state lives under the legacy prefix. A --check is read-only
 # even for those hosts: validate a private temporary projection, never mutate
 # the installed paths or create compatibility symlinks just to inspect them.
+frp_server_upgrade_review_execution_approvals() {
+  # Read-only: the candidate shows which hosts may run AI operations afterwards.
+  local staged="$1" args=()
+  [[ "$2" == "1" ]] && args=(--check)
+  python3 -B "$staged/usr/local/lib/drlink/drlink_execution_exceptions.py" \
+    --before-upgrade "$(frp_server_fs /var/lib/drlink/drlink.db)" "${args[@]+"${args[@]}"}"
+}
+
 frp_server_upgrade_check_legacy_readonly() (
   local source="$1" original_root scratch rel actual target
   original_root="${FRP_SERVER_TEST_ROOT:-}"
@@ -1898,6 +1911,14 @@ frp_server_apply_project_upgrade() {
       if [[ "$external_digest" != "$rendered_digest" ]]; then
         update_needed=1
       fi
+    fi
+  fi
+
+  if [[ "$check_only" == "1" || "$update_needed" == "1" ]]; then
+    if ! frp_server_upgrade_review_execution_approvals "$staged" "$check_only"; then
+      echo "State mutation             : NO"
+      frp_emit_failure_class EXECUTION_APPROVAL_REVIEW_REQUIRED
+      return 1
     fi
   fi
 

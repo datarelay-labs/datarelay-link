@@ -1020,16 +1020,15 @@ class FullControlBridgeAuthorizationTests(unittest.TestCase):
             job=self.plane.enqueue_ai_job(principal_id=self.principal["id"],endpoint_object_id="fixture",
                 client_id="c"*32,capability="exec",arguments={"command":"true"},patterns=[],timeout=30)
             # A job without account whose host is not enrolled any more belongs to nobody.
-            self.plane.conn.execute("UPDATE ai_jobs SET client_id=? WHERE id=?",("d"*32,job))
-        with self.assertRaisesRegex(ControlPlaneError,"quiescent"):
-            with self.plane.batch():activate_uei_global_cutover(self.plane.conn)
+            orphan=self.plane.enqueue_ai_job(principal_id=self.principal["id"],endpoint_object_id="fixture",
+                client_id="c"*32,capability="exec",arguments={"command":"true"},patterns=[],timeout=30)
+            self.plane.conn.execute("UPDATE ai_jobs SET client_id=? WHERE id=?",("d"*32,orphan))
         self.assertFalse(uei_legacy_disabled(self.plane.conn))
         with self.plane.batch():
-            self.plane.conn.execute("UPDATE ai_jobs SET client_id=? WHERE id=?",("c"*32,job))
             activate_uei_global_cutover(self.plane.conn)
-        self.assertEqual(self.plane.conn.execute("SELECT status FROM ai_jobs WHERE id=?",(job,)).fetchone()[0],"queued")
-        self.plane.assert_legacy_ai_claim_allowed("c"*32)  # enrolled before: goes on as before
-        self.assertEqual(self.plane.hosts_with_inherited_execution(),["old-agent"])
+        self.assertEqual(self.plane.conn.execute("SELECT group_concat(DISTINCT status) FROM ai_jobs WHERE id IN (?,?)",(job,orphan)).fetchone()[0],"expired")
+        with self.assertRaisesRegex(ControlPlaneError,"Compatible account-bound"):
+            self.plane.assert_legacy_ai_claim_allowed("c"*32)  # enrolled before: no approval either
         self.plane.upsert_client("e"*32,label="new-agent",hostname="new-agent")
         self.assertTrue(uei_legacy_disabled(self.plane.conn))
         self.assertTrue(server_legacy_execution_disabled(self.root))
@@ -1037,7 +1036,7 @@ class FullControlBridgeAuthorizationTests(unittest.TestCase):
         self.assertIsNotNone(self.plane.get_client("c"*32))
         with self.assertRaisesRegex(ControlPlaneError,"Compatible account-bound"):
             self.plane.assert_legacy_ai_claim_allowed("e"*32)
-        with self.assertRaisesRegex(ControlPlaneError,"Compatible account-bound"):
+        with self.assertRaisesRegex(ControlPlaneError,"no execution approval"):
             self.plane.enqueue_ai_job(principal_id=self.principal["id"],endpoint_object_id="fixture",
                 client_id="e"*32,capability="exec",arguments={"command":"true"},patterns=[],timeout=30)
         self.assertTrue(self.bridge.call_tool(self.principal,"server_run",{"cwd":str(self.root),

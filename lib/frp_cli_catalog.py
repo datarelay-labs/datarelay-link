@@ -2194,6 +2194,7 @@ _CHOICE_SUMMARY = {
         "status": "Show which OS accounts are approved; not a live test",
         "configure": "Choose and approve existing OS accounts; asks before it applies",
         "withdraw": "Withdraw the approval; AI commands and file work are then refused",
+        "exception": "Server: hosts whose Agent knows no approvals; status, approve <HOST> or withdraw <HOST>",
     },
     ("set", "ai-identity"): {
         "rotate": "Replace the credential; the old one stops working",

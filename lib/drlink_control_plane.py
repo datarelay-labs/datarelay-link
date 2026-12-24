@@ -6866,11 +6866,15 @@ class ControlPlane:
         ``authz_context`` (the operand that was authorized) makes ``claim_ai_jobs`` re-evaluate the
         CURRENT AI Access policy before the job starts; the MCP Bridge always passes it.
         """
-        from drlink_control_db import execution_maintenance_pending,uei_legacy_disabled
+        from drlink_control_db import execution_exception,execution_maintenance_pending
         if execution_maintenance_pending(self.root):
             raise ControlPlaneError("AI execution unavailable during Server maintenance")
-        if uei_legacy_disabled(self.conn,client_id) and not (isinstance(authz_context,dict) and isinstance(authz_context.get("execution"),dict)):
-            raise ControlPlaneError("Compatible account-bound execution is required after recovery")
+        if not (isinstance(authz_context,dict) and isinstance(authz_context.get("execution"),dict)):
+            refused=self.unapproved_execution_refusal(client_id,capability,arguments)
+            if refused is not None:raise ControlPlaneError(refused)
+            exception=execution_exception(self.conn,client_id)
+            if exception is not None and (not authz_valid_until or exception["expires_at"]<authz_valid_until):
+                authz_valid_until=exception["expires_at"]
         ensure_ai_jobs_safety_schema_once(self.conn)
         job_id = _new_id("job")
         now = utc_now_iso()
@@ -7212,7 +7216,7 @@ class ControlPlane:
                 if old['generation']==new['generation'] and old!=new:
                     raise ControlPlaneError('Execution approval changed without a new generation')
             if (row['ai_execution_version'],row['ai_execution_profile_json'],row['ai_execution_enrollment'],row['ai_execution_worker'])!=(1,encoded,enrollment,worker):
-                self.conn.execute('UPDATE clients SET ai_execution_version=1,ai_execution_inherited=0,ai_execution_profile_json=?,ai_execution_enrollment=?,ai_execution_worker=?,ai_execution_epoch=ai_execution_epoch+1 WHERE id=?',
+                self.conn.execute('UPDATE clients SET ai_execution_version=1,ai_execution_profile_json=?,ai_execution_enrollment=?,ai_execution_worker=?,ai_execution_epoch=ai_execution_epoch+1 WHERE id=?',
                                   (encoded,enrollment,worker,client_id))
 
     def _uei_job_authority(self, principal_id, endpoint_object_id, client_id, capability, arguments):
@@ -7417,14 +7421,21 @@ class ControlPlane:
             return {'version':1,'state':'active','job_id':row['id'],'attempt_id':row['attempt_id'],
                     'grant_digest':digest,'sequence':request['sequence'],'ttl_ms':ttl_ms}
 
-    def hosts_with_inherited_execution(self) -> list[str]:
-        """Labels of the hosts whose Rules still run as the account of their Agent (see uei_legacy_disabled)."""
-        from drlink_control_db import uei_legacy_disabled
-        if "ai_execution_inherited" not in {row[1] for row in self.conn.execute("PRAGMA table_info(clients)")}:
-            return []
-        return [str(row["label"] or row["id"]) for row in self.conn.execute(
-                    "SELECT id,label FROM clients WHERE ai_execution_inherited=1 AND ai_execution_version=0 ORDER BY label")
-                if not uei_legacy_disabled(self.conn,row["id"])]
+    def unapproved_execution_refusal(self, client_id: str, capability: str, arguments=None) -> Optional[str]:
+        """Why an operation that carries no approved account may not run on this host, or None."""
+        from drlink_control_db import execution_exception,uei_legacy_disabled
+        from drlink_v24 import CAP_TO_PERMISSION
+        if not uei_legacy_disabled(self.conn,client_id):
+            exception=execution_exception(self.conn,client_id) if uei_legacy_disabled(self.conn) else None
+            if exception is None:return None  # not switched over yet, or a Windows host
+            if CAP_TO_PERMISSION.get(capability) not in exception["permissions"]:
+                return ("The exception for this host does not include %s. It allows %s until %s."
+                        % (CAP_TO_PERMISSION.get(capability) or capability,", ".join(exception["permissions"]),exception["expires_at"]))
+            if isinstance(arguments,dict) and arguments.get("op") in ("job_start","job_input"):
+                return "An exception allows no long jobs. Approve execution accounts on the host for them."
+            return None
+        return ("This host has no execution approval. On the host run 'sudo drlink system update product' and "
+                "'sudo drlink system execution configure'; until then nothing runs there for AI.")
 
     def assert_legacy_ai_claim_allowed(self, client_id: str) -> None:
         from drlink_control_db import execution_maintenance_pending,uei_legacy_disabled
@@ -7549,7 +7560,8 @@ class ControlPlane:
                 except (ControlPlaneError,ValueError,TypeError,KeyError):
                     lapse = 'Account-bound queued grant missing or changed'
             else:
-                lapse = self._queued_ai_job_authorization_lapse(row, payload)
+                lapse = (self.unapproved_execution_refusal(client_id,row['capability'],payload.get('arguments'))
+                         or self._queued_ai_job_authorization_lapse(row, payload))
             if lapse is not None:
                 # The grant that admitted this job no longer holds (Rule removed, disabled, changed,
                 # expired, or the AI Identity was disabled): fail closed, never start it.

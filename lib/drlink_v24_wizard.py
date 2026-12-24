@@ -1765,11 +1765,6 @@ def _local_execution_review(plane,io,action):
     _emit(io,"Current approval: "+("approved" if old else "withdrawn" if current else "not configured"))
     if old:
         _emit(io,"Default: "+old["default"]+"; Accounts: "+", ".join(old["accounts"]))
-    if role=="agent" and current is None:
-        from drlink_v24_runtime import runs_inherited_execution
-        if runs_inherited_execution(plane.root):
-            _emit(io,"This host was updated from a release without approvals: AI operations its Rules allow still run as the "
-                     "Agent's own account. The first approval or withdrawal here ends that.")
     if action=="status":
         _emit(io,"Stored approval only; live OS execution: NOT TESTED")
         return 0
@@ -1832,6 +1827,57 @@ def run_local_execution_setup(plane,action="configure",io=None):
         return _local_execution_review(plane,io,action)
     except WizardCancelled:
         _emit(io,_cancel_message());return 1
+
+
+def _approve_execution_exception(plane, name, io):
+    import drlink_execution_exceptions as exceptions
+    host = exceptions.find_host(plane, name)
+    label = host["label"] or host["id"]
+    _emit(io, "Exception for %s. Its Agent is from before execution approvals: it runs every allowed operation as its own "
+              "account, %s, with that account's full rights on the host." % (label, exceptions.AGENT_ACCOUNT))
+    _emit(io, "Better, without an exception — " + exceptions.UPDATE_THEN_APPROVE)
+    account = _ask_text(io, "Account to approve (type its name)")
+    permissions = [p.strip() for p in _ask_text(io, "Permissions, comma separated (%s)" % ", ".join(exceptions.PERMISSIONS)).split(",")]
+    raw = _ask_text(io, "Days (1-%d)" % exceptions.EXECUTION_EXCEPTION_MAX_DAYS,
+                    validate=lambda text: None if text.isascii() and text.isdigit() else "Enter a number of days.")
+    _emit(io, "Host %s; account %s; permissions %s; %s day(s). AI Access Rules still decide who may use them." % (
+        label, account, ", ".join(permissions), raw))
+    if not _ask_yes_no(io, "Approve this exception?", default=False):
+        raise WizardCancelled()
+    result = exceptions.approve(plane, host["id"], account=account, permissions=permissions, days=int(raw),
+                     approved_by=os.environ.get("SUDO_USER") or "root")
+    _emit(io, "Exception approved until %s. End it earlier: sudo drlink system execution exception withdraw %s" % (
+        result["expires_at"], label))
+
+
+def run_execution_exception(plane, words, io=None):
+    """``system execution exception [status | approve HOST | withdraw HOST]`` on the Server."""
+    import drlink_execution_exceptions as exceptions
+    if v24.detect_cli_role(plane.root) == "agent":
+        raise ControlPlaneError("Exceptions are approved on the Server. On this host use: sudo drlink system execution configure")
+    if words in ([], ["status"]):
+        sys.stdout.write(exceptions.format_review(exceptions.review(plane.conn)))
+        return 0
+    if len(words) != 2 or words[0] not in ("approve", "withdraw"):
+        raise ControlPlaneError("Usage: system execution exception [status | approve HOST | withdraw HOST]")
+    io = io or _io()
+    if plane.root not in (None, "", "/") or os.geteuid() != 0 or not isinstance(io, TtyIO) or not sys.stdin.isatty():
+        raise ControlPlaneError("An exception needs an interactive administrator on this Server. No changes were applied.")
+    try:
+        if words[0] == "approve":
+            _approve_execution_exception(plane, words[1], io)
+            return 0
+        if not _ask_yes_no(io, "Withdraw the exception for %s? AI operations stop there now" % words[1], default=False):
+            raise WizardCancelled()
+        result = exceptions.withdraw(plane, words[1])
+        _emit(io, "Exception for %s withdrawn." % result["host"])
+        if result["running"]:
+            _emit(io, "%d operation(s) already run there; their Agent ends them by %s at the latest." % (
+                result["running"], result["last_deadline"]))
+        return 0
+    except WizardCancelled:
+        _emit(io, _cancel_message())
+        return 1
 
 
 def _configure_mcp_local_execution(plane, io):
