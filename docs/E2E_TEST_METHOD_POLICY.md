@@ -5,7 +5,7 @@
 **Draft inventory:** [FULL_USER_E2E_APPLICATION_MATRIX_DRAFT.md](FULL_USER_E2E_APPLICATION_MATRIX_DRAFT.md).
 **Date:** 2026-11-01. This document concerns test-method improvements, not product changes, feature de-scoping, or release approval.
 
-**Current owner product scope (owner decision 2026-12-12):** Product deployment is native Linux/systemd Server and supported native Agent platforms only. All deployment and test execution, including CI, uses native OS installations and authorized actual VMs only; no alternative test infrastructure may replace missing native hosts.
+**Current owner product scope (owner decision 2026-12-12):** Product deployment is native Linux/systemd Server and supported native Agent platforms only. All deployment and test execution, including CI, uses native OS installations on hosts the owner registered; no virtual machines; no alternative test infrastructure may replace missing native hosts.
 
 ## Owner decision — NRA integrated qualification scheduling (2026-12-13)
 

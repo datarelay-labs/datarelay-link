@@ -89,12 +89,12 @@ class E2EProcedureGuard(unittest.TestCase):
         release = (ROOT / "docs/RELEASE_VALIDATION.md").read_text(encoding="utf-8")
         agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
         # Owner decision 2026-12-12 supersedes the 2026-12-06 wording: every execution
-        # document states the native OS installation + actual VM scope, and the
+        # document states the native OS installation on registered hosts, since 2026-12-24 without VMs, and the
         # tracked-file guard in tests/test-version-governance.sh keeps removed
         # runtime/test-environment names out of the tree.
         for doc in (self.canonical, self.procedure, cli, method, release, agents):
             self.assertIn("native", doc.lower())
-            self.assertIn("actual vm", doc.lower())
+            self.assertIn("no virtual machines", doc.lower())
         for readme in ("README.md", "README.ko.md"):
             content = (ROOT / readme).read_text(encoding="utf-8")
             self.assertIn("native", content.lower())

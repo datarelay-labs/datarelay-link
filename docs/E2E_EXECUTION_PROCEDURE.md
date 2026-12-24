@@ -4,7 +4,7 @@
 
 **Current owner priority (2026-10-16):** Execute every independently authorized owner-selected runtime FCS, CLI-only or Full User E2E lane on the assigned accessible test estate while remediating verified product defects. The previous global `LAB_GO` / seven-host readiness/owner phase prerequisite is removed. Missing enrollment, OAuth or native OS support blocks only its dependent criterion. Keep fresh Direct/AI roles, exact Source HEAD, clean test-host ownership, genuine platform denials and complete release evidence. No new full E2E global-start veto applies; the release gate remains separate.
 
-**Current execution environment (owner decision 2026-12-12):** all deployment and test execution, including CI, must use native OS installations and authorized actual VMs only. No alternative test infrastructure may replace missing native hosts.
+**Current execution environment (owner decision 2026-12-12):** all deployment and test execution, including CI, must use native OS installations on hosts the owner registered; no virtual machines (2026-12-24). No alternative test infrastructure may replace missing native hosts.
 
 ## Owner decision — integrated NRA development and qualification (2026-12-13)
 
@@ -29,7 +29,7 @@ Smoke and focused Delta are development evidence only. Preflight is a per-host/p
 **Owner's destructive test-host authorization — execute, do not reapprove:** Hosts explicitly assigned as disposable for the current run in the owner-private DRLink E2E roster are disposable test machines within the assigned scenario scope. Mapping a role, alternate alias, candidate, dependency, or management host does not itself authorize lifecycle mutation. The owner accepts data loss, product/service
 interruption, reboot, broken configurations and unsuccessful installation
 on these machines during tests; stop asking for repeated permission just
-because a test VM might fail. **Before the first product operation on each
+because a test host might fail. **Before the first product operation on each
 host, clean the prior E2E product/runtime state, previous RUN_ID data and
 test-only helper services, then verify a clean start.** Reinstall the
 qualified candidate and immediately perform the scenario's actual steps.

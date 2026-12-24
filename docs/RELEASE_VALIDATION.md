@@ -21,7 +21,7 @@ An unqualified request for `User E2E`, `사용자 E2E`, `Full User E2E`, `전체
 
 Appendix A of the same file retains the v2.4 operator manual runbook. It does not replace FULL_USER_E2E and it is not a second canonical document.
 
-**Test environment:** Validate exclusively on authorized native Server/Agent OS hosts and actual VMs. Product deployment is native Linux/systemd Server and supported native Agent platforms. Isolated local processes and temporary ports are supporting smoke evidence only, never a substitute for mandatory installed-host acceptance.
+**Test environment:** Validate exclusively on authorized native Server/Agent OS hosts the owner registered; no virtual machines. Product deployment is native Linux/systemd Server and supported native Agent platforms. Isolated local processes and temporary ports are supporting smoke evidence only, never a substitute for mandatory installed-host acceptance.
 
 A targeted subset is valid only when the requested scope is explicitly narrowed. Final release qualification still requires the exact-HEAD double Full Real E2E passes defined later in this document.
 

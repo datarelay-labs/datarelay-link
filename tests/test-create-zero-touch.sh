@@ -638,6 +638,7 @@ pass "ZERO_TOUCH_REAL_CLI_FAILS_BEFORE_USER_INPUT"
 
 # For a real numeric-IP private CA Server the same *public* drlink Wizard
 # must proceed to the identification menu after, not before, the gate.
+# The command it would issue pins the key this Server presents, so one has to answer.
 VALID="$WORKDIR/valid-private-ca-server"
 mkdir -p "$VALID/etc/drlink" "$VALID/var/lib/drlink"
 python3 - "$ROOT" "$VALID" <<'PY2'
@@ -647,11 +648,36 @@ sys.path.insert(0, str(Path(sys.argv[1]) / 'lib'))
 import frp_pki
 root = Path(sys.argv[2])
 frp_pki.ensure_pki(root / 'etc/drlink/pki', '127.0.0.1')
+PY2
+python3 - "$VALID" <<'PY2' &
+import socket, ssl, sys, time
+root = sys.argv[1]
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+context.load_cert_chain(root + '/etc/drlink/pki/server.crt', root + '/etc/drlink/pki/server.key')
+listener = socket.create_server(('127.0.0.1', 0))
+open(root + '/port.new', 'w').write(str(listener.getsockname()[1]))
+import os; os.rename(root + '/port.new', root + '/port')
+listener.settimeout(120)
+while True:
+    try:
+        context.wrap_socket(listener.accept()[0], server_side=True).close()
+    except socket.timeout:
+        break
+    except OSError:
+        pass
+PY2
+TLS_PID=$!
+for _ in $(seq 100); do [[ -f "$VALID/port" ]] && break; sleep 0.1; done
+python3 - "$ROOT" "$VALID" <<'PY2'
+import json,sys
+from pathlib import Path
+root = Path(sys.argv[2])
+port = (root / 'port').read_text()
 config = {
     'enrollments_dir': '/var/lib/drlink/enrollments',
-    'allocator_public_url': 'https://127.0.0.1:49191/enroll',
-    'client_installer_url': 'https://127.0.0.1:49191/artifacts/agent/bootstrap-client.sh',
-    'windows_client_installer_url': 'https://127.0.0.1:49191/artifacts/agent/bootstrap-client.ps1',
+    'allocator_public_url': 'https://127.0.0.1:%s/enroll' % port,
+    'client_installer_url': 'https://127.0.0.1:%s/artifacts/agent/bootstrap-client.sh' % port,
+    'windows_client_installer_url': 'https://127.0.0.1:%s/artifacts/agent/bootstrap-client.ps1' % port,
     'tls_ca_cert': '/etc/drlink/pki/ca.crt',
     'tls_server_cert': '/etc/drlink/pki/server.crt',
     'public_ip': '127.0.0.1', 'control_port': 443,
@@ -676,6 +702,7 @@ text=open(sys.argv[1], encoding='utf-8').read()
 assert text.index('Zero-Touch prerequisites verified') < text.index('Managed Host details')
 PY2
 done
+kill "$TLS_PID"
 if find "$VALID" "$SERVER" -type f -path '*/enrollments/*.json' | grep -q .; then
   fail 'early preflight issued an enrollment without owner confirmation'
 fi

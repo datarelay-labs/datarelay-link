@@ -40,7 +40,7 @@ INTRO = """# Data Relay Link v2.4.0 — CLI-only Full Functional E2E (102 scenar
 > **Generation:** `python3 tools/generate_cli_only_e2e_contract.py --write`; `--check` verifies no source drift.
 > **Safety:** preserve current authorization, exact live platform/tool refusals, other actors, host ownership and management access; never reroute a denied effect.
 > **Candidate:** do not infer installed Source HEAD from a Git checkout; record each installed Server/Agent's provenance.
-> **Test environment:** Use authorized native OS hosts and actual VMs only (owner decision 2026-12-12); isolated local processes provide supporting evidence only. Only existing native test hosts explicitly mapped from the dev-drlink SSH Config and the private inventory are used; never install a runtime or provision another VM/cloud host for E2E.
+> **Test environment:** Use native OS hosts the owner registered, no virtual machines (owner decisions 2026-12-12 and 2026-12-24); isolated local processes provide supporting evidence only. Only existing native test hosts explicitly mapped from the dev-drlink SSH Config and the private inventory are used; never install a runtime or provision another VM/cloud host for E2E.
 
 ## 1. Scope and complete original-ID traceability
 

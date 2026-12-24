@@ -265,7 +265,7 @@ for rel in (
 print("OK")
 PYCI
 
-# Owner policy (2026-12-12): native Server/Agent installs and actual VMs only. No container
+# Owner policy (2026-12-12): native Server/Agent installs on registered hosts only. No container
 # runtime, image, orchestrator or container-based test environment anywhere in tracked source,
 # docs, tests, scripts or CI. Derived output (dist/), vendored third-party code and the
 # public-suffix data are not source. Every allowance below is a reviewed exception.
