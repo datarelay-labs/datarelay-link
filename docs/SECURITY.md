@@ -48,8 +48,16 @@ PRAGMA trusted_schema = OFF;
 ```
 
 Database and secret files are root-owned with restrictive modes appropriate to their contents.
+Of the service accounts, only `drlink-egress` may read the database, and only read it: the
+gateway decides each connection from it. `drlink-console` cannot read it and asks the Console
+Core over its socket.
 
 An unsupported newer schema, failed integrity check, or corruption that prevents safe interpretation fails closed.
+
+A full integrity check reads the whole file, so it is not part of each request. A service
+checks the database when it starts, when the file is replaced, and once an hour in the
+background. A command relies on a check of the last 24 hours. Diagnostics, backup and restore
+always check in full. After a failed check nothing is allowed until a check passes.
 
 ## 4. Runtime generation integrity
 

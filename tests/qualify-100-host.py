@@ -9,6 +9,9 @@ saturation, not real Agent platforms or real traffic.
     python3 tests/qualify-100-host.py --out result.json
     python3 tests/qualify-100-host.py --hosts 100 --seconds 60 --out result.json
 
+The database starts with a history of 200000 audit events (--history), because a cost
+that grows with the history does not show in an empty one.
+
 It exits non-zero when any request fails, an answer comes from the wrong Host,
 a configuration change or audit event is lost, or the database is damaged.
 Latency and CPU are reported, not judged: the roadmap freezes limits only from
@@ -34,9 +37,14 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
 import drlink_mcp_accounts as MCP  # noqa: E402
+import drlink_runtime_policy as RP  # noqa: E402
 import drlink_v24 as v24  # noqa: E402
+from drlink_control_db import db_path  # noqa: E402
 from drlink_control_plane import ControlPlane  # noqa: E402
 from drlink_mcp_bridge import MCP_CALLS_PER_MINUTE  # noqa: E402
+from drlink_v30_audit import (  # noqa: E402
+    AuditIngestor, DurableAuditSpool, build_access_decision_event, default_access_spool_root,
+)
 
 MCP_USERS = 4
 WEB_SESSIONS = 4
@@ -194,6 +202,38 @@ def seed(root: str, hosts: int) -> list[str]:
         plane.close()
 
 
+def seed_history(root: str, events: int) -> None:
+    """Copy real events until the audit history has the given size."""
+    if not events:
+        return
+    spool = DurableAuditSpool(default_access_spool_root("remote", root), "remote-access")
+    spool.enqueue(build_access_decision_event(
+        source="remote-access", event_type="remote.connect", result="ALLOW",
+        resource_type="managed-host", resource_id="host-000",
+        source_meta={"ip": "10.0.0.5"}, destination_meta={"host": "host-000", "port": 22},
+    ))
+    plane = ControlPlane(root)
+    try:
+        AuditIngestor(plane.conn, spool).ingest()
+        columns = [row[1] for row in plane.conn.execute("PRAGMA table_info(audit_events)") if row[1] != "id"]
+        changed = {
+            "event_id": "'history-' || n",
+            "source_sequence": "NULL",
+            "occurred_at": "strftime('%Y-%m-%dT%H:%M:%SZ', '2026-01-01', '+' || n || ' minutes')",
+            "timestamp": "strftime('%Y-%m-%dT%H:%M:%SZ', '2026-01-01', '+' || n || ' minutes')",
+        }
+        plane.conn.execute(
+            "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < ?) "
+            "INSERT INTO audit_events(%s) SELECT %s FROM c, "
+            "(SELECT * FROM audit_events WHERE event_type = 'remote.connect' LIMIT 1)" % (
+                ",".join(columns), ",".join(changed.get(name, name) for name in columns)),
+            (events - 1,),
+        )
+        plane.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        plane.close()
+
+
 def sign_in(root: str, resource: str) -> list[str]:
     plane = ControlPlane(root)
     try:
@@ -245,9 +285,10 @@ def call_tool(port: int, token: str, name: str, arguments: dict) -> str:
     return payload["result"]["content"][0]["text"]
 
 
-def measure(hosts: int, seconds: float) -> dict:
+def measure(hosts: int, seconds: float, history: int) -> dict:
     with tempfile.TemporaryDirectory(prefix="drlink-qualify-") as root:
         names = seed(root, hosts)
+        seed_history(root, history)
         plane = ControlPlane(root)
         tokens = [plane.issue_agent_credential(row["id"], rotate=True) for row in plane.connected_clients()]
         plane.close()
@@ -261,17 +302,13 @@ def measure(hosts: int, seconds: float) -> dict:
                 "agents", "--url", "http://127.0.0.1:%d" % bridge.info["port"], stdin=json.dumps(tokens)
             )
             started.append(agents)
-            return run_load(root, names, bridge, web, agents, seconds)
+            return run_load(root, names, bridge, web, agents, seconds, history)
         finally:
             for process in reversed(started):
                 process.stop()
 
 
-def run_load(root, names, bridge, web, agents, seconds) -> dict:
-    from drlink_v30_audit import (
-        AuditIngestor, DurableAuditSpool, build_access_decision_event, default_access_spool_root,
-    )
-
+def run_load(root, names, bridge, web, agents, seconds, history) -> dict:
     users = sign_in(root, bridge.info["resource"])
     sessions = []
     for _ in range(WEB_SESSIONS):
@@ -352,6 +389,29 @@ def run_load(root, names, bridge, web, agents, seconds) -> dict:
         finally:
             plane.close()
 
+    def decisions():
+        """What the gateway and the access plugin do for each connection, and one command."""
+        config = Path(root) / "etc/drlink/config.json"
+        if not config.exists():
+            config.parent.mkdir(parents=True, exist_ok=True)
+            config.write_text(json.dumps({"control_db_file": str(db_path(root))}))
+        cache = RP.ControlPlaneCache(config)
+
+        def decide():
+            isolated, error, _cfg = cache.open_isolated()
+            if isolated is None:
+                raise RuntimeError(error)
+            try:
+                RP.generation_status(isolated, "internet")
+            finally:
+                isolated.close()
+
+        while not stop.is_set():
+            for _ in range(10):
+                samples.run("access.decide", decide)
+            samples.run("core.open", lambda: ControlPlane(root).close())
+            stop.wait(1.0)
+
     spool = DurableAuditSpool(default_access_spool_root("remote", root), "remote-access")
 
     def audit_source():
@@ -397,12 +457,13 @@ def run_load(root, names, bridge, web, agents, seconds) -> dict:
 
     plane = ControlPlane(root)
     revision = plane.current_revision()
+    earlier = plane.conn.execute("SELECT COUNT(*) FROM audit_events WHERE event_type = 'remote.connect'").fetchone()[0]
     plane.close()
     cpu = {process.name: process.cpu_seconds() for process in (bridge, web, agents)}
     sources = [threading.Thread(target=target, args=args) for target, args in (
         *((mcp_user, (index,)) for index in range(MCP_USERS)),
         *((web_user, (index,)) for index in range(WEB_SESSIONS)),
-        (writer, ()), (audit_source, ()), (reconnects, ()),
+        (writer, ()), (audit_source, ()), (reconnects, ()), (decisions, ()),
     )]
     collector = threading.Thread(target=ingest)
     start = time.monotonic()
@@ -436,7 +497,7 @@ def run_load(root, names, bridge, web, agents, seconds) -> dict:
     asked = sum(row["ok"] + row["failed"] for name, row in report.items() if name.startswith("mcp."))
     checks = {
         "no_request_failed": not any(row["failed"] for row in report.values()),
-        "every_audit_event_stored": stored == counts["audit"],
+        "every_audit_event_stored": stored - earlier == counts["audit"],
         "every_mcp_call_audited": calls == asked,
         "every_configuration_write_kept": advanced == counts["writes"],
         "database_intact": integrity == "ok",
@@ -445,6 +506,7 @@ def run_load(root, names, bridge, web, agents, seconds) -> dict:
     return {
         "hosts": len(names),
         "seconds": round(elapsed, 1),
+        "history_events": history,
         "bridge_idle_cpu_percent": idle_cpu,
         "resources": resources,
         "volume": {**counts, "mcp_calls": asked},
@@ -458,6 +520,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--hosts", default="1,10,50,100")
     parser.add_argument("--seconds", type=float, default=30.0)
+    parser.add_argument("--history", type=int, default=200000)
     parser.add_argument("--out")
     parser.add_argument("--role", choices=("bridge", "web", "agents"), help=argparse.SUPPRESS)
     parser.add_argument("--root", help=argparse.SUPPRESS)
@@ -484,7 +547,7 @@ def main() -> int:
         "profiles": [],
     }
     for hosts in [int(item) for item in args.hosts.split(",")]:
-        profile = measure(hosts, args.seconds)
+        profile = measure(hosts, args.seconds, args.history)
         result["profiles"].append(profile)
         print("%3d hosts: %s" % (hosts, "PASS" if profile["passed"] else "FAIL"), flush=True)
         for name, row in profile["operations"].items():

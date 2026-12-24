@@ -810,9 +810,10 @@ class MCPBridge:
             hosts = []
             decision = None
             with self._lock:
-                for obj in self.plane.list_objects():
-                    if obj["type"] != "managed_endpoint":
-                        continue
+                objects = [obj for obj in self.plane.list_objects() if obj["type"] == "managed_endpoint"]
+            # One Host at a time, so that a long inventory does not hold up other users.
+            for obj in objects:
+                with self._lock:
                     allowed = False
                     for cap in ("list_hosts", "get_host", "get_system_info"):
                         decision = self._authorize(principal, obj["name"], cap)

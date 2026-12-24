@@ -31,7 +31,9 @@ from drlink_control_db import (
     SchemaTooNewError,
     db_path,
     ensure_ai_jobs_safety_schema,
+    forget_integrity,
     integrity_check,
+    verify_integrity,
     open_control_db,
     open_control_db_readonly,
     pragma_snapshot,
@@ -43,6 +45,14 @@ from drlink_proxy_users import (
     rule_proxy_user_names,
     rule_requires_proxy_user,
 )
+
+
+class RuntimeActivationError(ControlPlaneError):
+    """The runtime artifacts of a change could not be written. Nothing was committed."""
+
+    def __init__(self, earlier: dict):
+        super().__init__("runtime activation failed")
+        self.earlier = earlier
 
 
 class OAuthPendingCapacityError(ControlPlaneError):
@@ -357,6 +367,7 @@ class ControlPlane:
         )
         self._db_ident = self._db_file_ident()
         self._batch_mode = False
+        self._mutation_open = False
         self._batch_results: list = []
         self._public_revision_guard_consumed = False
         # Who changes made through this plane are recorded for, when the call
@@ -575,16 +586,85 @@ class ControlPlane:
             ),
         )
 
-    def _pre_activation_checkpoint(self) -> dict:
-        """Snapshot authoritative DB + runtime artifacts before a mutating Apply."""
-        runtime_snap: dict[str, bytes] = {}
+    def _runtime_files(self) -> dict:
+        found: dict[str, bytes] = {}
         if self.runtime.exists():
             for path in self.runtime.iterdir():
                 if path.is_file():
                     try:
-                        runtime_snap[path.name] = path.read_bytes()
+                        found[path.name] = path.read_bytes()
                     except OSError:
                         pass
+        return found
+
+    def _restore_runtime_files(self, wanted: dict) -> None:
+        self.runtime.mkdir(parents=True, exist_ok=True)
+        for path in list(self.runtime.iterdir()):
+            if path.is_file() and path.name not in wanted:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+        for name, data in wanted.items():
+            target = self.runtime / name
+            target.write_bytes(data)
+            try:
+                os.chmod(target, 0o600)
+            except OSError:
+                pass
+
+    def activate_in_transaction(self) -> Optional[dict]:
+        """Write the runtime artifacts before the change is committed.
+
+        The change and its generation become visible in one commit, and a failure
+        is undone by ROLLBACK. The earlier design copied the whole database before
+        each change and put the copy back on failure. That took longer with every
+        audit event and dropped what other processes had written in the meantime.
+
+        Returns the earlier artifacts, which undo_activation needs.
+        """
+        if not self._activation_should_run():
+            return None
+        earlier = self._runtime_files()
+        try:
+            if self._forced_activation_failure():
+                raise ControlPlaneError("simulated activation failure")
+            self.compile_runtime()
+        except Exception as exc:
+            raise RuntimeActivationError(earlier) from exc
+        return earlier
+
+    def undo_activation(self, earlier: Optional[dict]) -> None:
+        """Roll back the open change and put the earlier artifacts back."""
+        self._rollback_open_transaction()
+        if earlier is None:
+            return
+        self._fail_if_rollback_fault()
+        self._restore_runtime_files(earlier)
+
+    def raise_activation_failure(self, error: RuntimeActivationError) -> None:
+        try:
+            self.undo_activation(error.earlier)
+        except Exception:
+            self._mark_generation_failed("activation failed; rollback incomplete")
+            raise ControlPlaneError(
+                "ERROR:\nApply failed and automatic rollback was not fully successful.\n\n"
+                "The current runtime state may require operator attention.\n\n"
+                "Run:\n  system diagnostics"
+            ) from None
+        raise ControlPlaneError(
+            "ERROR:\nRuntime activation failed.\n\n"
+            "Previous configuration was restored.\n"
+            "No configuration changes remain active."
+        ) from None
+
+    def _pre_activation_checkpoint(self) -> dict:
+        """Copy the whole database. Only for replacing it (restore) and on an Agent.
+
+        An Agent applies its runtime through systemd after the commit, so ROLLBACK
+        cannot undo it. Its database holds no audit history of a Server.
+        """
+        runtime_snap = self._runtime_files()
         fd, backup_path = tempfile.mkstemp(prefix="drlink-act-", suffix=".tar")
         os.close(fd)
         try:
@@ -629,10 +709,12 @@ class ControlPlane:
         tmp = db_file.with_suffix(db_file.suffix + ".restore-tmp")
         tmp.write_bytes(payload)
         os.replace(str(tmp), str(db_file))
+        forget_integrity(db_file)
         self.conn = open_control_db(self.root)
         self._db_ident = self._db_file_ident()
 
-    def _rollback_activation(self, checkpoint: dict) -> None:
+    @staticmethod
+    def _fail_if_rollback_fault() -> None:
         if str(os.environ.get("DRLINK_FAULT_ROLLBACK") or "").strip().lower() in (
             "1",
             "yes",
@@ -640,25 +722,14 @@ class ControlPlane:
             "true",
         ):
             raise ControlPlaneError("simulated rollback failure")
+
+    def _rollback_activation(self, checkpoint: dict) -> None:
+        self._fail_if_rollback_fault()
         backup_path = checkpoint.get("backup")
         if not backup_path:
             raise ControlPlaneError("activation checkpoint missing")
         self._restore_db_only(str(backup_path))
-        self.runtime.mkdir(parents=True, exist_ok=True)
-        wanted = set((checkpoint.get("runtime") or {}).keys())
-        for path in list(self.runtime.iterdir()):
-            if path.is_file() and path.name not in wanted:
-                try:
-                    path.unlink()
-                except OSError:
-                    pass
-        for name, data in (checkpoint.get("runtime") or {}).items():
-            target = self.runtime / name
-            target.write_bytes(data)
-            try:
-                os.chmod(target, 0o600)
-            except OSError:
-                pass
+        self._restore_runtime_files(checkpoint.get("runtime") or {})
 
     def _cleanup_activation_checkpoint(self, checkpoint: Optional[dict]) -> None:
         if not checkpoint:
@@ -714,7 +785,7 @@ class ControlPlane:
 
     def commit_if_autonomous(self) -> None:
         """Commit only when this plane is not participating in an outer batch."""
-        if self._batch_mode:
+        if self._batch_mode or self._mutation_open:
             return
         self._commit_open_transaction()
 
@@ -809,16 +880,12 @@ class ControlPlane:
             result = writer()
             self._batch_results.append(result)
             return result
-        checkpoint = None
-        if compile_runtime and self._activation_should_run():
-            checkpoint = self._pre_activation_checkpoint()
         public_expected_revision = self._public_expected_revision()
         if (
             explicit_expected_revision is not None
             and public_expected_revision is not None
             and explicit_expected_revision != public_expected_revision
         ):
-            self._cleanup_activation_checkpoint(checkpoint)
             raise ControlPlaneError(
                 "Conflicting expected revision guards were provided.\n"
                 "No changes were applied."
@@ -828,7 +895,9 @@ class ControlPlane:
             if explicit_expected_revision is not None
             else public_expected_revision
         )
+        earlier = None
         self.conn.execute("BEGIN IMMEDIATE")
+        self._mutation_open = True
         try:
             if revision_precondition is not None:
                 current = self.current_revision()
@@ -886,24 +955,18 @@ class ControlPlane:
                     actor=actor,
                     interface=interface,
                 )
+            if compile_runtime:
+                earlier = self.activate_in_transaction()
             self._commit_open_transaction()
             if public_expected_revision is not None:
                 self._public_revision_guard_consumed = True
-        except ConfirmationRequired:
-            self._rollback_open_transaction()
-            self._cleanup_activation_checkpoint(checkpoint)
-            raise
-        except ConcurrencyError:
-            self._rollback_open_transaction()
-            self._cleanup_activation_checkpoint(checkpoint)
-            raise
+        except RuntimeActivationError as exc:
+            self.raise_activation_failure(exc)
         except ControlPlaneError:
-            self._rollback_open_transaction()
-            self._cleanup_activation_checkpoint(checkpoint)
+            self.undo_activation(earlier)
             raise
         except Exception as exc:
-            self._rollback_open_transaction()
-            self._cleanup_activation_checkpoint(checkpoint)
+            self.undo_activation(earlier)
             if isinstance(exc, sqlite3.IntegrityError) and "foreign key" in str(exc).lower():
                 raise ControlPlaneError(
                     "ERROR:\nCannot apply this change because a referenced dependency still exists.\n\n"
@@ -912,31 +975,8 @@ class ControlPlane:
                     "ConfigurationBundle with dependency-aware delete ordering."
                 ) from exc
             raise ControlPlaneError("No changes were applied. %s" % exc) from exc
-        if compile_runtime and self._activation_should_run():
-            try:
-                if self._forced_activation_failure():
-                    raise ControlPlaneError("simulated activation failure")
-                self.compile_runtime()
-            except Exception:
-                try:
-                    self._rollback_activation(checkpoint or {})
-                except Exception:
-                    self._mark_generation_failed("activation failed; rollback incomplete")
-                    self._cleanup_activation_checkpoint(checkpoint)
-                    raise ControlPlaneError(
-                        "ERROR:\nApply failed and automatic rollback was not fully successful.\n\n"
-                        "The current runtime state may require operator attention.\n\n"
-                        "Run:\n  system diagnostics"
-                    ) from None
-                self._cleanup_activation_checkpoint(checkpoint)
-                raise ControlPlaneError(
-                    "ERROR:\nRuntime activation failed.\n\n"
-                    "Previous configuration was restored.\n"
-                    "No configuration changes remain active."
-                ) from None
-            self._cleanup_activation_checkpoint(checkpoint)
-        else:
-            self._cleanup_activation_checkpoint(checkpoint)
+        finally:
+            self._mutation_open = False
         return result
 
     def _format_impact(self, impact: dict) -> str:
@@ -1138,15 +1178,22 @@ class ControlPlane:
             raise ControlPlaneError("Object Group cycle detected.")
         seen.add(group_id)
         out = []
+        # Every access decision expands groups, so read the members at once.
+        objects = {
+            row["id"]: row
+            for row in self.conn.execute(
+                "SELECT o.* FROM object_group_members m JOIN objects o ON o.id = m.member_id "
+                "WHERE m.group_id = ? AND m.member_kind = 'object'",
+                (group_id,),
+            )
+        }
         for mem in self.conn.execute(
             "SELECT * FROM object_group_members WHERE group_id = ? "
             "ORDER BY member_kind, member_id",
             (group_id,),
-        ):
+        ).fetchall():
             if mem["member_kind"] == "object":
-                obj = self.conn.execute(
-                    "SELECT * FROM objects WHERE id = ?", (mem["member_id"],)
-                ).fetchone()
+                obj = objects.get(mem["member_id"])
                 if obj:
                     out.append(obj)
             else:
@@ -6406,14 +6453,14 @@ class ControlPlane:
             (max(rev - 1, 0), plane),
         )
 
-    def status(self) -> dict:
+    def status(self, *, full_check: bool = False) -> dict:
         rev = self.current_revision()
         gens = {r["plane"]: dict(r) for r in self.conn.execute("SELECT * FROM runtime_generations")}
         clients = self.conn.execute("SELECT COUNT(*) FROM clients").fetchone()[0]
         services = self.conn.execute("SELECT COUNT(*) FROM published_services WHERE released = 0").fetchone()[0]
         db_ok = True
         try:
-            integrity_check(self.conn)
+            (integrity_check if full_check else verify_integrity)(self.conn)
         except Exception:
             db_ok = False
         mismatch = any(
@@ -6967,7 +7014,7 @@ class ControlPlane:
             if self._forced_restore_failure():
                 raise ControlPlaneError("simulated restore activation failure")
             self.compile_runtime()
-            st = self.status()
+            st = self.status(full_check=True)
             self._cleanup_activation_checkpoint(checkpoint)
             return {"ok": True, "revision": st["revision"]}
         except Exception as exc:

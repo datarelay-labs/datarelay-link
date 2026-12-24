@@ -26,6 +26,7 @@ from drlink_control_plane import (
     ConcurrencyError,
     ConfirmationRequired,
     ControlPlane,
+    RuntimeActivationError,
 )
 from drlink_configuration_bundle import BundleError
 from drlink_proxy_users import (
@@ -1600,10 +1601,11 @@ def apply_v24_plan(
     compile_runtime = not is_agent
     plane._agent_mgmt_side_effects = []
     checkpoint = None
+    earlier = None
     fresh: V24Plan = plan
     rev: Optional[int] = None
     try:
-        if (is_agent or compile_runtime) and plane._activation_should_run():
+        if is_agent and plane._activation_should_run():
             checkpoint = plane._pre_activation_checkpoint()
 
         plane.conn.execute("BEGIN IMMEDIATE")
@@ -1655,18 +1657,16 @@ def apply_v24_plan(
                 actor=actor_id,
                 interface=interface,
             )
+            if compile_runtime:
+                earlier = plane.activate_in_transaction()
             plane._commit_open_transaction()
-        except ConfirmationRequired:
-            plane._rollback_open_transaction()
-            raise
-        except ConcurrencyError:
-            plane._rollback_open_transaction()
-            raise
+        except RuntimeActivationError as exc:
+            plane.raise_activation_failure(exc)
         except ControlPlaneError:
-            plane._rollback_open_transaction()
+            plane.undo_activation(earlier)
             raise
         except Exception as exc:
-            plane._rollback_open_transaction()
+            plane.undo_activation(earlier)
             if isinstance(exc, sqlite3.IntegrityError) and "foreign key" in str(exc).lower():
                 raise ControlPlaneError(
                     "ERROR:\nCannot apply this change because a referenced dependency still exists.\n\n"
@@ -1675,31 +1675,6 @@ def apply_v24_plan(
                     "ConfigurationBundle with dependency-aware delete ordering."
                 ) from exc
             raise ControlPlaneError("No changes were applied. %s" % exc) from exc
-
-        if compile_runtime and plane._activation_should_run():
-            try:
-                if plane._forced_activation_failure():
-                    raise ControlPlaneError("simulated activation failure")
-                plane.compile_runtime()
-            except Exception:
-                try:
-                    plane._rollback_activation(checkpoint or {})
-                except Exception:
-                    plane._mark_generation_failed("activation failed; rollback incomplete")
-                    plane._cleanup_activation_checkpoint(checkpoint)
-                    raise ControlPlaneError(
-                        "ERROR:\nApply failed and automatic rollback was not fully successful.\n\n"
-                        "The current runtime state may require operator attention.\n\n"
-                        "Run:\n  system diagnostics"
-                    ) from None
-                plane._cleanup_activation_checkpoint(checkpoint)
-                raise ControlPlaneError(
-                    "ERROR:\nRuntime activation failed.\n\n"
-                    "Previous configuration was restored.\n"
-                    "No configuration changes remain active."
-                ) from None
-            plane._cleanup_activation_checkpoint(checkpoint)
-            checkpoint = None
 
         if is_agent:
             _finalize_agent_bundle_runtime(plane, fresh, checkpoint)

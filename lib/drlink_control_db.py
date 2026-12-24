@@ -10,9 +10,12 @@ import json
 import os
 import secrets
 import sqlite3
+import sys
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 from urllib.parse import quote
 
 SCHEMA_VERSION = 5
@@ -660,6 +663,98 @@ def integrity_check(conn: sqlite3.Connection) -> None:
         raise DatabaseCorruptError("foreign key check failed (%s rows)" % len(fk))
 
 
+# integrity_check reads the whole file, and the audit history may hold millions of
+# events. A service that ran it for each connection got slower with every event.
+# Each process therefore checks a database file once and again every hour, in the
+# background. A failed check is never remembered as good: it is repeated, and the
+# caller fails closed until it passes. Diagnostics, backup and restore always run
+# the full check.
+INTEGRITY_RECHECK_SECONDS = 3600.0
+INTEGRITY_STAMP_KEY = "integrity_checked_at"
+INTEGRITY_STAMP_SECONDS = 86400.0
+_integrity_lock = threading.Lock()
+_integrity_state: dict = {}
+
+
+def _integrity_key(conn: sqlite3.Connection) -> Optional[tuple]:
+    """Identify the database file, so that a replaced file is checked at once."""
+    for row in conn.execute("PRAGMA database_list"):
+        if row[1] == "main" and row[2]:
+            try:
+                stat = os.stat(row[2])
+            except OSError:
+                return None
+            return (row[2], stat.st_dev, stat.st_ino)
+    return None
+
+
+def forget_integrity(path: Any) -> None:
+    """The content of this file was replaced: the next caller checks it again."""
+    with _integrity_lock:
+        for key in [key for key in _integrity_state if key[0] == str(path)]:
+            del _integrity_state[key]
+
+
+def _recent_integrity_stamp(conn: sqlite3.Connection) -> bool:
+    row = conn.execute("SELECT value FROM system_meta WHERE key=?", (INTEGRITY_STAMP_KEY,)).fetchone()
+    try:
+        return bool(row) and 0 <= time.time() - float(row[0]) < INTEGRITY_STAMP_SECONDS
+    except (TypeError, ValueError):
+        return False
+
+
+def _stamp_integrity(conn: sqlite3.Connection) -> None:
+    """Tell short-lived commands that a full check passed. Best effort."""
+    try:
+        if not conn.in_transaction and not conn.execute("PRAGMA query_only").fetchone()[0]:
+            conn.execute(
+                "INSERT OR REPLACE INTO system_meta(key, value) VALUES (?, ?)",
+                (INTEGRITY_STAMP_KEY, "%d" % time.time()),
+            )
+    except sqlite3.Error:
+        pass
+
+
+def _background_integrity(key: tuple) -> None:
+    passed = False
+    try:
+        conn = sqlite3.connect("file:%s?mode=ro" % quote(key[0], safe="/:"), uri=True, isolation_level=None)
+        try:
+            integrity_check(conn)
+            passed = True
+        finally:
+            conn.close()
+    except Exception as exc:
+        sys.stderr.write("[drlink] control database check failed: %s\n" % exc)
+    with _integrity_lock:
+        if passed and key in _integrity_state:
+            _integrity_state[key] = {"at": time.monotonic(), "running": False}
+        else:
+            _integrity_state.pop(key, None)
+
+
+def verify_integrity(conn: sqlite3.Connection) -> None:
+    """Raise unless the database passed a full check recently enough."""
+    key = _integrity_key(conn)
+    if key is None:
+        integrity_check(conn)
+        return
+    start = False
+    with _integrity_lock:
+        state = _integrity_state.get(key)
+        if state is None and _recent_integrity_stamp(conn):
+            state = _integrity_state[key] = {"at": time.monotonic(), "running": False}
+        if state is None:
+            integrity_check(conn)
+            _integrity_state[key] = {"at": time.monotonic(), "running": False}
+        elif not state["running"] and time.monotonic() - state["at"] > INTEGRITY_RECHECK_SECONDS:
+            state["running"] = start = True
+    if start:
+        threading.Thread(target=_background_integrity, args=(key,), daemon=True).start()
+    elif state is None:
+        _stamp_integrity(conn)
+
+
 def connect(path: Optional[Path] = None, root: Optional[str] = None, *, create: bool = True) -> sqlite3.Connection:
     target = Path(path) if path else db_path(root)
     if create:
@@ -1293,6 +1388,17 @@ def ensure_mcp_account_schema(conn: sqlite3.Connection) -> None:
             conn.execute("DELETE FROM ai_oauth_pending WHERE " + shared)
 
 
+# A row that the 3.0 envelope can still complete from its 2.x columns.
+AUDIT_INCOMPLETE_SQL = (
+    "(schema_version IS NULL OR category IS NULL OR source IS NULL OR actor_type IS NULL "
+    "OR interface IS NULL OR (event_type IS NULL AND operation IS NOT NULL) "
+    "OR (occurred_at IS NULL AND timestamp IS NOT NULL) "
+    "OR (actor_id IS NULL AND actor IS NOT NULL) "
+    "OR (revision_after IS NULL AND revision IS NOT NULL) "
+    "OR (revision_before IS NULL AND revision > 0))"
+)
+
+
 def ensure_v30_schema(conn: sqlite3.Connection) -> None:
     """Install additive 3.0 management primitives on the authoritative DB."""
     client_cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(clients)")}
@@ -1361,6 +1467,21 @@ def ensure_v30_schema(conn: sqlite3.Connection) -> None:
 
     # Existing 2.x control audit remains queryable through the 3.0 envelope.
     # event_id stays NULL for historical rows; new writes receive stable IDs.
+    # Only rows that still lack a value are touched. The partial index holds just
+    # those, so opening the database costs the same with one event or a million.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_audit_events_incomplete ON audit_events(id) WHERE "
+        + AUDIT_INCOMPLETE_SQL
+    )
+    # Both lookups of converge_legacy_ai_activity, for each row of the 2.x history.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_audit_events_legacy_ai "
+        "ON audit_events(source_sequence) WHERE source='legacy-ai_activity'"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_audit_events_without_id "
+        "ON audit_events(timestamp) WHERE event_id IS NULL"
+    )
     conn.execute(
         "UPDATE audit_events SET "
         "schema_version=COALESCE(schema_version,1),"
@@ -1373,7 +1494,8 @@ def ensure_v30_schema(conn: sqlite3.Connection) -> None:
         "interface=COALESCE(interface,'LEGACY'),"
         "revision_after=COALESCE(revision_after,revision),"
         "revision_before=COALESCE("
-        "revision_before,CASE WHEN revision > 0 THEN revision - 1 ELSE NULL END)"
+        "revision_before,CASE WHEN revision > 0 THEN revision - 1 ELSE NULL END) WHERE "
+        + AUDIT_INCOMPLETE_SQL
     )
 
     conn.executescript(V30_SCHEMA_SQL)
@@ -1450,6 +1572,19 @@ def ensure_v30_schema(conn: sqlite3.Connection) -> None:
 LEGACY_AI_ACTIVITY_CONVERGENCE_BATCH = 200
 
 
+AI_ACTIVITY_CONVERGED_KEY = "v30_ai_activity_converged_id"
+
+
+def _mark_ai_activity_converged(conn: sqlite3.Connection, newest: int) -> None:
+    try:
+        conn.execute(
+            "INSERT OR REPLACE INTO system_meta(key,value) VALUES (?,?)",
+            (AI_ACTIVITY_CONVERGED_KEY, str(newest)),
+        )
+    except sqlite3.OperationalError:
+        pass  # busy: the next open records it
+
+
 def converge_legacy_ai_activity(
     conn: sqlite3.Connection,
     *,
@@ -1494,16 +1629,27 @@ def converge_legacy_ai_activity(
     if not required <= columns:
         return {"processed": 0, "remaining": 0}
 
+    # 3.0 does not write ai_activity. Rows up to this ID were taken over once. They
+    # must not come back after audit retention removed the copy in audit_events.
+    done = conn.execute(
+        "SELECT value FROM system_meta WHERE key=?", (AI_ACTIVITY_CONVERGED_KEY,)
+    ).fetchone()
+    converged = int(done[0]) if done and str(done[0]).isdigit() else 0
+    newest = int(conn.execute("SELECT COALESCE(MAX(id),0) FROM ai_activity").fetchone()[0])
+    if newest <= converged:
+        return {"processed": 0, "remaining": 0}
+
     batch = max(1, min(int(limit), 1000))
     rows = conn.execute(
         "SELECT a.* FROM ai_activity a "
-        "WHERE NOT EXISTS ("
+        "WHERE a.id > ? AND NOT EXISTS ("
         "SELECT 1 FROM audit_events e "
         "WHERE e.source='legacy-ai_activity' AND e.source_sequence=a.id"
         ") ORDER BY a.id DESC LIMIT ?",
-        (batch,),
+        (converged, batch),
     ).fetchall()
     if not rows:
+        _mark_ai_activity_converged(conn, newest)
         return {"processed": 0, "remaining": 0}
 
     processed = 0
@@ -1654,6 +1800,14 @@ def converge_legacy_ai_activity(
 
 
 def initialize(conn: sqlite3.Connection) -> None:
+    changed = current_schema_version(conn) != SCHEMA_VERSION
+    _initialize(conn)
+    if changed:
+        # Creating and migrating a database end with a full check.
+        _stamp_integrity(conn)
+
+
+def _initialize(conn: sqlite3.Connection) -> None:
     from drlink_v24 import ensure_v2_schema
 
     found = current_schema_version(conn)
@@ -1667,7 +1821,7 @@ def initialize(conn: sqlite3.Connection) -> None:
         ensure_temporary_access_request_schema(conn)
         ensure_proxy_user_schema(conn)
         ensure_mcp_account_schema(conn)
-        integrity_check(conn)
+        verify_integrity(conn)
         return
 
     if found == 0:
