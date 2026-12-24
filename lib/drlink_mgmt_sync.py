@@ -41,7 +41,7 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import quote, unquote, urlparse, urlunparse
 
-from drlink_control_db import ControlPlaneError, NoOpMutation, utc_now_iso
+from drlink_control_db import ControlPlaneError, NoOpMutation, reserve_public_port, utc_now_iso
 try:
     import drlink_agent_proxy as AGENT_PROXY
 except ModuleNotFoundError as exc:  # Artifact transport must survive damaged Agent files.
@@ -2163,12 +2163,7 @@ def server_upsert_remote_service(plane, auth: MgmtAuthContext, body: dict) -> di
                 ),
             )
             if endpoint_port is not None:
-                plane.conn.execute(
-                    "INSERT OR REPLACE INTO port_reservations"
-                    "(public_port, client_id, service_id, service_name, released, created_at) "
-                    "VALUES (?, ?, ?, ?, 0, ?)",
-                    (endpoint_port, client["id"], pub["id"], name, utc_now_iso()),
-                )
+                reserve_public_port(plane.conn, endpoint_port, client["id"], pub["id"], name)
             if managed_id is not None:
                 record_managed_request_effect(plane.conn, managed_id)
             return {
