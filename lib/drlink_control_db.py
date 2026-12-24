@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1213,6 +1214,85 @@ def ensure_proxy_user_schema(conn: sqlite3.Connection) -> None:
         )
 
 
+def ensure_mcp_account_schema(conn: sqlite3.Connection) -> None:
+    """Install per-sign-in MCP connections without implicitly committing.
+
+    Before this, tokens were grouped by client and identity, and a shared client
+    registration was bound to the first identity approved through it. Sign-ins
+    that are live at upgrade keep working as one connection for each group they
+    had; the shared bindings are dropped, so the next sign-in names an identity.
+    """
+    tables = {
+        str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+    }
+    if not {"ai_principals", "ai_oauth_tokens", "ai_oauth_codes"} <= tables:
+        return
+    first = "ai_oauth_connections" not in tables
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS ai_oauth_connections ("
+        "id TEXT PRIMARY KEY, "
+        "principal_id TEXT NOT NULL, "
+        "client_id TEXT NOT NULL, "
+        "client_name TEXT NOT NULL DEFAULT '', "
+        "client_source TEXT NOT NULL DEFAULT '', "
+        "resource TEXT NOT NULL DEFAULT '', "
+        "redirect_host TEXT NOT NULL DEFAULT '', "
+        "approved_by TEXT NOT NULL DEFAULT '', "
+        "created_at TEXT NOT NULL, "
+        "last_used_at TEXT, "
+        "revoked_at TEXT, "
+        "revoked_by TEXT NOT NULL DEFAULT '', "
+        "revoke_reason TEXT NOT NULL DEFAULT '', "
+        "FOREIGN KEY (principal_id) REFERENCES ai_principals(id) ON DELETE CASCADE)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_ai_oauth_connections_principal "
+        "ON ai_oauth_connections(principal_id, revoked_at)"
+    )
+    for table, name, ddl in (
+        ("ai_principals", "kind", "TEXT NOT NULL DEFAULT 'identity'"),
+        ("ai_principals", "access_expires_at", "TEXT"),
+        ("ai_principals", "command_timeout_seconds", "INTEGER"),
+        ("ai_oauth_tokens", "connection_id", "TEXT NOT NULL DEFAULT ''"),
+        ("ai_oauth_codes", "connection_id", "TEXT NOT NULL DEFAULT ''"),
+        ("ai_oauth_codes", "approved_by", "TEXT NOT NULL DEFAULT ''"),
+    ):
+        columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(%s)" % table)}
+        if name not in columns:
+            conn.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, name, ddl))
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_ai_oauth_tokens_connection "
+        "ON ai_oauth_tokens(connection_id)"
+    )
+    if not first:
+        return
+    now = utc_now_iso()
+    for row in conn.execute(
+        "SELECT principal_id, client_id, resource, MIN(created_at) FROM ai_oauth_tokens "
+        "WHERE revoked_at IS NULL AND expires_at > ? "
+        "GROUP BY principal_id, client_id, resource",
+        (now,),
+    ).fetchall():
+        ident = "aic_" + secrets.token_hex(8)
+        conn.execute(
+            "INSERT INTO ai_oauth_connections(id, principal_id, client_id, client_name, "
+            "client_source, resource, created_at) VALUES (?, ?, ?, ?, 'before-upgrade', ?, ?)",
+            (ident, row[0], row[1] or "", row[1] or "", row[2] or "", row[3] or now),
+        )
+        conn.execute(
+            "UPDATE ai_oauth_tokens SET connection_id = ? WHERE principal_id = ? "
+            "AND client_id IS ? AND resource = ? AND revoked_at IS NULL",
+            (ident, row[0], row[1], row[2]),
+        )
+    if "ai_oauth_clients" in tables:
+        shared = "client_id LIKE 'https://%'"
+        if "ai_oauth_dcr_clients" in tables:
+            shared += " OR client_id IN (SELECT client_id FROM ai_oauth_dcr_clients)"
+        conn.execute("DELETE FROM ai_oauth_clients WHERE " + shared)
+        if "ai_oauth_pending" in tables:
+            conn.execute("DELETE FROM ai_oauth_pending WHERE " + shared)
+
+
 def ensure_v30_schema(conn: sqlite3.Connection) -> None:
     """Install additive 3.0 management primitives on the authoritative DB."""
     client_cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(clients)")}
@@ -1586,6 +1666,7 @@ def initialize(conn: sqlite3.Connection) -> None:
         ensure_agent_lifecycle_schema(conn)
         ensure_temporary_access_request_schema(conn)
         ensure_proxy_user_schema(conn)
+        ensure_mcp_account_schema(conn)
         integrity_check(conn)
         return
 
@@ -1596,6 +1677,7 @@ def initialize(conn: sqlite3.Connection) -> None:
         ensure_agent_lifecycle_schema(conn)
         ensure_temporary_access_request_schema(conn)
         ensure_proxy_user_schema(conn)
+        ensure_mcp_account_schema(conn)
         now = utc_now_iso()
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -1604,7 +1686,7 @@ def initialize(conn: sqlite3.Connection) -> None:
                 (2, "v24_canonical_objects_policy"),
                 (3, "v30_management_foundation"),
                 (4, "ui06_two_person_temporary_access"),
-                (5, "proxy_user_authentication"),
+                (5, "proxy_users_and_mcp_accounts"),
             ):
                 conn.execute(
                     "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
@@ -1646,6 +1728,7 @@ def initialize(conn: sqlite3.Connection) -> None:
         ensure_agent_lifecycle_schema(conn)
         ensure_temporary_access_request_schema(conn)
         ensure_proxy_user_schema(conn)
+        ensure_mcp_account_schema(conn)
         now = utc_now_iso()
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -1653,7 +1736,7 @@ def initialize(conn: sqlite3.Connection) -> None:
                 (2, "v24_canonical_objects_policy"),
                 (3, "v30_management_foundation"),
                 (4, "ui06_two_person_temporary_access"),
-                (5, "proxy_user_authentication"),
+                (5, "proxy_users_and_mcp_accounts"),
             ):
                 conn.execute(
                     "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
@@ -1681,6 +1764,7 @@ def initialize(conn: sqlite3.Connection) -> None:
         ensure_ai_auth_schema(conn)
         ensure_temporary_access_request_schema(conn)
         ensure_proxy_user_schema(conn)
+        ensure_mcp_account_schema(conn)
         now = utc_now_iso()
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -1694,7 +1778,7 @@ def initialize(conn: sqlite3.Connection) -> None:
             )
             conn.execute(
                 "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
-                (5, "proxy_user_authentication", now),
+                (5, "proxy_users_and_mcp_accounts", now),
             )
             conn.execute(
                 "INSERT OR REPLACE INTO system_meta(key, value) VALUES (?, ?)",
@@ -1723,13 +1807,14 @@ def initialize(conn: sqlite3.Connection) -> None:
         try:
             ensure_temporary_access_request_schema(conn)
             ensure_proxy_user_schema(conn)
+            ensure_mcp_account_schema(conn)
             conn.execute(
                 "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
                 (4, "ui06_two_person_temporary_access", now),
             )
             conn.execute(
                 "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
-                (5, "proxy_user_authentication", now),
+                (5, "proxy_users_and_mcp_accounts", now),
             )
             conn.execute(
                 "INSERT OR REPLACE INTO system_meta(key, value) VALUES (?, ?)",
@@ -1757,9 +1842,10 @@ def initialize(conn: sqlite3.Connection) -> None:
         try:
             ensure_temporary_access_request_schema(conn)
             ensure_proxy_user_schema(conn)
+            ensure_mcp_account_schema(conn)
             conn.execute(
                 "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
-                (5, "proxy_user_authentication", now),
+                (5, "proxy_users_and_mcp_accounts", now),
             )
             conn.execute(
                 "INSERT OR REPLACE INTO system_meta(key, value) VALUES (?, ?)",

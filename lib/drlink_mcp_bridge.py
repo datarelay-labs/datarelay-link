@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -32,6 +33,7 @@ from drlink_control_plane import (
     OAuthPendingCapacityError,
 )
 from frp_client_registry import request_source_ip
+import drlink_mcp_accounts as MCP
 import drlink_v24 as v24
 
 MCP_PROTOCOL_VERSION = "2026-07-28"
@@ -66,6 +68,8 @@ OAUTH_TOOL_SECURITY_SCHEMES = ({"type": "oauth2", "scopes": ["drlink.ai"]},)
 # other peer are ignored.
 OAUTH_AUTHORIZE_RATE_LIMIT = 12
 OAUTH_AUTHORIZE_RATE_WINDOW_S = 60
+REJECTED_AUDIT_SECONDS = 60.0
+REJECTED_AUDIT_KEYS = 1024
 
 
 def trusted_oauth_source(peer: str, headers) -> str:
@@ -286,10 +290,14 @@ class MCPBridge:
         self.root = root or resolve_root()
         self.plane = plane or ControlPlane(self.root)
         self.running_ops = {}
-        self._lock = threading.Lock()
+        # The one lock for the shared database connection. Two threads running the
+        # same statement at once can rebind each other's parameters, which would
+        # answer one person's request with another's row, so every use takes it.
+        self._lock = self.plane._db_lock
         self._agents = {}
         self._agent_stop = threading.Event()
         self._job_results = {}
+        self._rejected = {}
         self.listen_host = DEFAULT_LISTEN
         self.listen_port = DEFAULT_PORT
         # Production default is False: Managed Host workers claim jobs themselves.
@@ -298,13 +306,15 @@ class MCPBridge:
 
     def canonical_public_base(self) -> str:
         """Issuer/resource base from configured control identity, never request Host."""
-        url = self.plane.mcp_public_url()
+        with self._lock:
+            url = self.plane.mcp_public_url()
         if url and url != "Not configured":
             return url[:-4] if url.endswith("/mcp") else url.rstrip("/")
         return "http://%s:%s" % (self.listen_host, self.listen_port)
 
     def canonical_resource(self) -> str:
-        url = self.plane.mcp_public_url()
+        with self._lock:
+            url = self.plane.mcp_public_url()
         if url and url != "Not configured":
             return url
         return self.canonical_public_base() + "/mcp"
@@ -366,7 +376,45 @@ class MCPBridge:
             return None
         resource = self.canonical_resource()
         with self._lock:
-            return self.plane.authenticate_principal(token, resource=resource)
+            principal = self.plane.authenticate_principal(token, resource=resource)
+            if principal is None:
+                self._note_rejected(token)
+            return principal
+
+    def _note_rejected(self, token: str) -> None:
+        """Audit a known sign-in that was turned away, at most once a minute each.
+
+        Unknown tokens leave no row, so a guesser cannot fill the audit log, and
+        neither does an ordinary expired token that the client will refresh.
+        """
+        try:
+            found = MCP.rejected_sign_in(self.plane.conn, token)
+            if found is None:
+                return
+            now = time.monotonic()
+            key = (found["connection_id"] or found["identity"], found["reason"])
+            if now - self._rejected.get(key, -REJECTED_AUDIT_SECONDS) < REJECTED_AUDIT_SECONDS:
+                return
+            if len(self._rejected) >= REJECTED_AUDIT_KEYS:
+                self._rejected.clear()
+            self._rejected[key] = now
+            MCP.audit(
+                self.plane.conn,
+                event="ai.connection.rejected",
+                actor=found["identity"],
+                interface="MCP",
+                entity_type="ai-connection",
+                entity_id=found["connection_id"] or found["identity"],
+                result="denied",
+                identity=found["identity"],
+                client_id=found["client_id"],
+                connection_id=found["connection_id"],
+                reason=found["reason"],
+            )
+        except sqlite3.Error:
+            # The request is refused either way; a busy database must not turn
+            # that refusal into a server error.
+            return
 
     def authenticate_agent(self, headers) -> Optional[str]:
         auth = _header(headers, "Authorization")
@@ -409,11 +457,15 @@ class MCPBridge:
         grant = str(fields.get("grant_type") or "")
         if grant == "refresh_token":
             resource = str(fields.get("resource") or "")
-            return self.plane.exchange_refresh_token(
-                refresh_token=str(fields.get("refresh_token") or ""),
+            refresh_token = str(fields.get("refresh_token") or "")
+            issued = self.plane.exchange_refresh_token(
+                refresh_token=refresh_token,
                 client_id=str(fields.get("client_id") or ""),
                 resource=resource,
             )
+            if issued is None:
+                self._note_rejected(refresh_token)
+            return issued
         resource = self._require_canonical_resource(str(fields.get("resource") or ""))
         if grant == "client_credentials":
             issued = self.plane.client_credentials_token(
@@ -710,13 +762,25 @@ class MCPBridge:
         return 404, _jsonrpc_error(req_id, -32601, "Method not found")
 
     def _authorize(self, principal, endpoint: str, capability: str, operand=None) -> dict:
-        return v24.authorize_ai_capability_v24(
-            self.plane,
-            identity=principal["name"],
-            destination=endpoint,
-            capability=capability,
-            operand=operand,
-        )
+        with self._lock:
+            return v24.authorize_ai_capability_v24(
+                self.plane,
+                identity=principal["name"],
+                destination=endpoint,
+                capability=capability,
+                operand=operand,
+            )
+
+    def _record(self, principal, **activity) -> None:
+        """Record a call with the sign-in it came through, not just its identity."""
+        keys = principal.keys()
+        with self._lock:
+            self.plane.record_ai_activity(
+                principal=principal["name"],
+                connection_id=principal["connection_id"] if "connection_id" in keys else "",
+                client_id=principal["oauth_client_id"] if "oauth_client_id" in keys else "",
+                **activity,
+            )
 
     @staticmethod
     def _rule_name(decision: dict):
@@ -727,43 +791,45 @@ class MCPBridge:
 
     def call_tool(self, principal, name: str, arguments: dict) -> dict:
         if name not in AI_CAPABILITIES:
-            self.plane.record_ai_activity(
-                principal=principal["name"],
+            self._record(
+                principal,
                 endpoint=str(arguments.get("endpoint") or "-"),
                 capability=name,
                 result="DENY",
                 operand="unknown capability",
+                reason="unknown capability",
             )
             return _text_result("DENY: unknown capability", is_error=True)
         if name == "list_hosts":
             hosts = []
             decision = None
-            for obj in self.plane.list_objects():
-                if obj["type"] != "managed_endpoint":
-                    continue
-                allowed = False
-                for cap in ("list_hosts", "get_host", "get_system_info"):
-                    decision = self._authorize(principal, obj["name"], cap)
-                    if decision["action"] == "ALLOW":
-                        allowed = True
-                        break
-                if allowed:
-                    client = None
-                    if obj.get("client_id"):
-                        client = self.plane.conn.execute(
-                            "SELECT * FROM clients WHERE id = ?", (obj["client_id"],)
-                        ).fetchone()
-                    hosts.append(
-                        {
-                            "name": obj["name"],
-                            "status": obj.get("status"),
-                            "client_id": obj.get("client_id"),
-                            "connectivity": self.plane.managed_host_connectivity(client),
-                            "ai_executor": self.plane.ai_executor_status(client),
-                        }
-                    )
-            self.plane.record_ai_activity(
-                principal=principal["name"],
+            with self._lock:
+                for obj in self.plane.list_objects():
+                    if obj["type"] != "managed_endpoint":
+                        continue
+                    allowed = False
+                    for cap in ("list_hosts", "get_host", "get_system_info"):
+                        decision = self._authorize(principal, obj["name"], cap)
+                        if decision["action"] == "ALLOW":
+                            allowed = True
+                            break
+                    if allowed:
+                        client = None
+                        if obj.get("client_id"):
+                            client = self.plane.conn.execute(
+                                "SELECT * FROM clients WHERE id = ?", (obj["client_id"],)
+                            ).fetchone()
+                        hosts.append(
+                            {
+                                "name": obj["name"],
+                                "status": obj.get("status"),
+                                "client_id": obj.get("client_id"),
+                                "connectivity": self.plane.managed_host_connectivity(client),
+                                "ai_executor": self.plane.ai_executor_status(client),
+                            }
+                        )
+            self._record(
+                principal,
                 endpoint="*",
                 capability="list_hosts",
                 result="ALLOW" if hosts else "DENY",
@@ -777,20 +843,21 @@ class MCPBridge:
         start = time.monotonic()
         decision = self._authorize(principal, endpoint, name, operand)
         if decision["action"] != "ALLOW":
-            self.plane.record_ai_activity(
-                principal=principal["name"],
+            self._record(
+                principal,
                 endpoint=endpoint,
                 capability=name,
                 result="DENY",
                 rule=self._rule_name(decision),
                 operand=operand,
                 duration_ms=int((time.monotonic() - start) * 1000),
+                reason=decision["reason"],
             )
             return _text_result("DENY\nReason: %s" % decision["reason"], is_error=True)
         ep = decision.get("endpoint_row")
         if ep is None:
-            self.plane.record_ai_activity(
-                principal=principal["name"],
+            self._record(
+                principal,
                 endpoint=endpoint,
                 capability=name,
                 result="UNAVAILABLE",
@@ -799,8 +866,8 @@ class MCPBridge:
             )
             return _text_result("Authorization: ALLOW\nDelivery: endpoint unavailable", is_error=True)
         if ep["status"] == "orphaned":
-            self.plane.record_ai_activity(
-                principal=principal["name"],
+            self._record(
+                principal,
                 endpoint=endpoint,
                 capability=name,
                 result="UNAVAILABLE",
@@ -808,10 +875,12 @@ class MCPBridge:
                 operand=operand,
             )
             return _text_result("Authorization: ALLOW\nDelivery: endpoint unavailable (orphaned)", is_error=True)
-        client = self.plane.client_for_endpoint(ep["id"])
-        if client is None or not self.plane.client_effectively_connected(client):
-            self.plane.record_ai_activity(
-                principal=principal["name"],
+        with self._lock:
+            client = self.plane.client_for_endpoint(ep["id"])
+            connected = client is not None and self.plane.client_effectively_connected(client)
+        if not connected:
+            self._record(
+                principal,
                 endpoint=endpoint,
                 capability=name,
                 result="UNAVAILABLE",
@@ -826,8 +895,8 @@ class MCPBridge:
                 "type": ep["type"],
                 "origin": ep["origin"],
             }
-            self.plane.record_ai_activity(
-                principal=principal["name"],
+            self._record(
+                principal,
                 endpoint=endpoint,
                 capability=name,
                 result="ALLOW",
@@ -850,8 +919,8 @@ class MCPBridge:
         )
         duration_ms = int((time.monotonic() - start) * 1000)
         op_result = payload.get("result") or "ALLOW"
-        self.plane.record_ai_activity(
-            principal=principal["name"],
+        self._record(
+            principal,
             endpoint=endpoint,
             capability=name,
             result=op_result,
@@ -893,12 +962,13 @@ class MCPBridge:
             with self._lock:
                 if job_id in self._job_results:
                     return self._job_results.pop(job_id)
-            job = self.plane.get_ai_job(job_id)
+            with self._lock:
+                job = self.plane.get_ai_job(job_id)
             if job and job.get("status") == "done":
                 with self._lock:
                     if job_id in self._job_results:
                         return self._job_results.pop(job_id)
-                consumed = self.plane.consume_ai_job_result(job_id)
+                    consumed = self.plane.consume_ai_job_result(job_id)
                 if consumed is not None:
                     return consumed
             if job and job.get("status") in (
@@ -916,21 +986,23 @@ class MCPBridge:
         with self._lock:
             if job_id in self._job_results:
                 return self._job_results.pop(job_id)
-        job = self.plane.get_ai_job(job_id)
-        if job and job.get("status") == "done":
-            consumed = self.plane.consume_ai_job_result(job_id)
-            if consumed is not None:
-                return consumed
+            job = self.plane.get_ai_job(job_id)
+            if job and job.get("status") == "done":
+                consumed = self.plane.consume_ai_job_result(job_id)
+                if consumed is not None:
+                    return consumed
         # Unmistakable hermetic-test seam only. Production service config must
         # never set both DRLINK_AI_TEST_LOCAL_EXEC=1 and DRLINK_TEST_ROOT.
         if os.environ.get("DRLINK_AI_TEST_LOCAL_EXEC") == "1" and os.environ.get("DRLINK_TEST_ROOT"):
             try:
-                claimed = self.plane.claim_ai_jobs(client_id, limit=64)
+                with self._lock:
+                    claimed = self.plane.claim_ai_jobs(client_id, limit=64)
             except ControlPlaneError:
                 claimed = []
             match = next((item for item in claimed if item.get("id") == job_id), None)
             if match is None:
-                self.plane.terminalize_ai_job(job_id, "timeout")
+                with self._lock:
+                    self.plane.terminalize_ai_job(job_id, "timeout")
                 return {"result": "TIMEOUT", "error": "agent did not complete the job"}
             try:
                 payload = execute_local(capability, arguments, patterns=patterns, timeout=timeout)
@@ -949,7 +1021,8 @@ class MCPBridge:
                 except ControlPlaneError:
                     pass
             return payload
-        self.plane.terminalize_ai_job(job_id, "timeout")
+        with self._lock:
+            self.plane.terminalize_ai_job(job_id, "timeout")
         return {"result": "TIMEOUT", "error": "agent did not complete the job"}
 
 
@@ -1032,7 +1105,8 @@ def make_handler(bridge: MCPBridge):
                 return
             parsed = urlparse(self.path)
             if parsed.path in ("/healthz", "/health"):
-                st = bridge.plane.status()
+                with bridge._lock:
+                    st = bridge.plane.status()
                 mcp = "Healthy" if st.get("mcp_configured") else "Not configured"
                 self._send(200, {"status": mcp, "revision": st["revision"]})
                 return
@@ -1101,9 +1175,10 @@ def make_handler(bridge: MCPBridge):
                 )
                 if auto and not pending.get("unbound"):
                     try:
-                        approved = bridge.plane.approve_oauth_pending(
-                            pending["id"], retain_for_browser=False
-                        )
+                        with bridge._lock:
+                            approved = bridge.plane.approve_oauth_pending(
+                                pending["id"], retain_for_browser=False
+                            )
                     except ControlPlaneError as exc:
                         self._send(400, {"error": "access_denied", "error_description": str(exc)})
                         return
@@ -1131,6 +1206,7 @@ def make_handler(bridge: MCPBridge):
                     "<title>MCP OAuth consent</title></head><body>"
                     "<p>Approve this MCP OAuth request as operator:</p>"
                     "<pre>%s</pre>"
+                    "<p>An Admin can also approve it in the Web console under AI accounts.</p>"
                     "<p>After approval this browser continues automatically to the registered redirect.</p>"
                     "<p><a href='%s'>Continue after approval</a></p>"
                     "<p>This is a consent page, not a management UI.</p>"
@@ -1304,9 +1380,20 @@ def make_handler(bridge: MCPBridge):
                     except Exception:
                         pass
                 try:
-                    issued = bridge.issue_oauth_token(fields, self.headers)
+                    # One token request at a time: a code or refresh token is
+                    # checked, used up and replaced as one step.
+                    with bridge._lock:
+                        issued = bridge.issue_oauth_token(fields, self.headers)
                 except ControlPlaneError as exc:
                     self._send(400, {"error": "invalid_request", "error_description": str(exc)})
+                    return
+                if issued is None and str(fields.get("grant_type") or "") in (
+                    "authorization_code",
+                    "refresh_token",
+                ):
+                    # RFC 6749 5.2. Clients answer invalid_grant by asking the
+                    # person to sign in again, which is what a closed connection needs.
+                    self._send(400, {"error": "invalid_grant"}, extra_headers=self._public_cors())
                     return
                 if issued is None:
                     self.send_response(401)

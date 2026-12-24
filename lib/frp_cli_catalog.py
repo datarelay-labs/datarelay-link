@@ -1802,6 +1802,15 @@ def domain_help(topic, role):
             "Everyday commands:\n"
             "  set ai-identity <NAME>\n"
             "  show ai-identities\n"
+            "\nSeveral people on one MCP endpoint, each with their own access:\n"
+            "  set ai-identity <NAME> mcp-account\n"
+            "  show ai-requests\n"
+            "  system credential approve-oauth <REQUEST> <NAME>\n"
+            "  show ai-connections\n"
+            "  unset ai-connection <CONNECTION>\n"
+            "  set ai-identity <NAME> enabled|disabled\n"
+            "  set ai-identity <NAME> expires <ISO-8601>|never\n"
+            "  set ai-identity <NAME> command-timeout <SECONDS>|default\n"
             "  set permission-object <NAME> permissions <PERM>[,PERM...]\n"
             "  set permission-group <NAME> members <PO>[,PO...]\n"
             "  set ai-access <RULE> mode <blacklist|whitelist> source <IDENTITY> \\\n"
@@ -2738,6 +2747,9 @@ COMPLETION_DOMAIN_GROUPS = (
             "ai-access",
             "ai-identities",
             "ai-identity",
+            "ai-requests",
+            "ai-connections",
+            "ai-connection",
             "ai-principals",
             "ai-principal",
             "ai-activity",

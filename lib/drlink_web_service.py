@@ -630,6 +630,22 @@ class WebApplication:
                 return {"items": list_proxy_users(plane), "endpoint": proxy_endpoint(self.root)}
             finally:
                 plane.close()
+        if path == "/api/v1/ai-accounts":
+            if principal.role != ROLE_ADMIN:
+                raise ControlPlaneError("Admin role is required for AI account management.")
+            import drlink_mcp_accounts as accounts
+            from drlink_control_plane import ControlPlane
+            plane = ControlPlane(self.root)
+            try:
+                url = plane.mcp_public_url()
+                return {
+                    "accounts": accounts.list_accounts(plane),
+                    "connections": accounts.list_connections(plane),
+                    "requests": accounts.list_requests(plane),
+                    "endpoint": url if str(url or "").startswith("https://") else "",
+                }
+            finally:
+                plane.close()
         if path == "/api/v1/operators":
             if principal.role != ROLE_ADMIN:
                 raise ControlPlaneError("Admin role is required for Web operator management.")
@@ -678,6 +694,74 @@ class WebApplication:
                     result = users.delete_proxy_user(plane, name, **who)
                 else:
                     raise ControlPlaneError("Proxy User operation was not found.")
+        except ConfirmationRequired as exc:
+            raise ControlPlaneError(
+                str(exc.impact.get("warning") or "This change must be confirmed.")
+                + " Confirm the change and try again. No changes were applied."
+            ) from exc
+        finally:
+            plane.close()
+        entity = result["entity"]
+        return {
+            "id": entity["id"],
+            "name": entity["name"],
+            "operation": result["operation"],
+            "revision": result.get("revision"),
+        }
+
+    def _write_ai_account(
+        self, path: str, body: dict[str, Any], principal: WebPrincipal
+    ) -> dict[str, Any]:
+        """MCP account changes and sign-in decisions. No token or code is returned."""
+        import drlink_mcp_accounts as accounts
+        from drlink_control_plane import ConfirmationRequired, ControlPlane
+
+        who = {"actor": "web:" + principal.operator_id, "interface": "WEB"}
+        plane = ControlPlane(self.root)
+
+        def identity() -> str:
+            row = plane.conn.execute(
+                "SELECT name FROM ai_principals WHERE id=?", (str(body.get("id") or ""),)
+            ).fetchone()
+            if row is None or plane.get_principal(str(row["name"])) is None:
+                raise ControlPlaneError("AI Identity was not found.")
+            return str(row["name"])
+
+        try:
+            if path in ("/api/v1/ai-accounts/approve", "/api/v1/ai-accounts/deny"):
+                request_id = str(body.get("request_id") or "")
+                if request_id not in {row["id"] for row in accounts.list_requests(plane)}:
+                    raise ControlPlaneError(
+                        "This sign-in request is no longer waiting. No changes were applied."
+                    )
+                if path.endswith("/approve"):
+                    name = identity()
+                    done = plane.approve_oauth_pending(request_id, name, **who)
+                else:
+                    name = ""
+                    done = plane.deny_oauth_pending(request_id, **who)
+                return {"request_id": request_id, "status": done["status"], "name": name}
+            if path == "/api/v1/ai-accounts":
+                result = accounts.create_account(
+                    plane, body.get("name"), description=body.get("description") or "",
+                    expires_at=body.get("expires_at"), **who,
+                )
+            elif path == "/api/v1/ai-accounts/update":
+                enabled = body.get("enabled")
+                if enabled is not None and not isinstance(enabled, bool):
+                    raise ControlPlaneError("enabled must be a boolean.")
+                result = accounts.update_account(
+                    plane, identity(), enabled=enabled, expires_at=body.get("expires_at"),
+                    command_timeout=body.get("command_timeout"),
+                    confirm=body.get("confirm") is True, **who,
+                )
+            elif path == "/api/v1/ai-accounts/disconnect":
+                ident = str(body.get("connection_id") or "")
+                if not ident.startswith("aic_"):
+                    raise ControlPlaneError("Connection ID is required.")
+                result = accounts.disconnect(plane, connection_id=ident, **who)
+            else:
+                raise ControlPlaneError("AI account operation was not found.")
         except ConfirmationRequired as exc:
             raise ControlPlaneError(
                 str(exc.impact.get("warning") or "This change must be confirmed.")
@@ -749,6 +833,10 @@ class WebApplication:
             if principal.role != ROLE_ADMIN:
                 raise ControlPlaneError("Admin role is required for Proxy User management.")
             return self._write_proxy_user(path, body, principal)
+        if path == "/api/v1/ai-accounts" or path.startswith("/api/v1/ai-accounts/"):
+            if principal.role != ROLE_ADMIN:
+                raise ControlPlaneError("Admin role is required for AI account management.")
+            return self._write_ai_account(path, body, principal)
         if path == "/api/v1/operators":
             if principal.role != ROLE_ADMIN:
                 raise ControlPlaneError("Admin role is required for Web operator management.")

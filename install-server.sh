@@ -47,6 +47,7 @@ for f in \
   "$BASE_DIR/lib/drlink_control_plane.py" \
   "$BASE_DIR/lib/drlink_control_cli.py" \
   "$BASE_DIR/lib/drlink_proxy_users.py" \
+  "$BASE_DIR/lib/drlink_mcp_accounts.py" \
   "$BASE_DIR/lib/drlink_proxy_tls.py" \
   "$BASE_DIR/lib/drlink_v30_temporal.py" \
   "$BASE_DIR/lib/drlink_v30_cutoff.py" \

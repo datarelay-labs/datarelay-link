@@ -61,6 +61,7 @@ files=[
  'lib/drlink_v24_ai_identity.py',
  'lib/drlink_v24_runtime.py',
  'lib/drlink_proxy_users.py',
+ 'lib/drlink_mcp_accounts.py',
  'lib/drlink_proxy_tls.py',
  'lib/drlink_v30_temporal.py',
  'lib/drlink_v30_cutoff.py',

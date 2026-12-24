@@ -58,7 +58,7 @@ def legacy_connection_evidence_contract(root: Optional[str] = None) -> dict[str,
 
 SOURCE_META_KEYS = frozenset({
     "ip", "managed_host_id", "managed_host_name",
-    "ai_identity", "relay_id", "relay_name",
+    "ai_identity", "client_id", "relay_id", "relay_name",
 })
 DESTINATION_META_KEYS = frozenset({
     "host", "ip", "port", "protocol", "service_id",

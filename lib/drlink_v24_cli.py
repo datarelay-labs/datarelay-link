@@ -51,6 +51,9 @@ SERVER_ONLY = frozenset(
         "ai-access",
         "ai-access-log",
         "ai-identity",
+        "ai-connection",
+        "ai-connections",
+        "ai-requests",
         "ai-identities",
         "managed-host",
         "managed-hosts",
@@ -564,7 +567,13 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             p["credential_status"] or "UNBOUND"
         )
         sys.stdout.write("AI Identity : %s\nStatus      : %s\n" % (p["name"], status))
+        _show_ai_identity_detail(plane, p)
         return 0
+    if res in ("ai-connections", "ai-requests"):
+        _require_server(plane, "AI Identities")
+        if len(rest) != 1:
+            raise ControlPlaneError(AI_ACCOUNT_USAGE)
+        return _show_ai_connections(plane) if res == "ai-connections" else _show_ai_requests(plane)
     if res == "remote-access":
         _require_server(plane, "Remote Access policy")
         return _show_policy(plane, "remote", rest)
@@ -639,6 +648,147 @@ def handle_show(plane: ControlPlane, rest: list[str]) -> Optional[int]:
             sys.stdout.write("Reason: %s\n" % row["reason"])
         return 0
     return None
+
+
+AI_ACCOUNT_USAGE = (
+    "Usage:\n"
+    "  show ai-identities\n"
+    "  show ai-identity <NAME>\n"
+    "  set ai-identity <NAME> mcp-account             create an account for one MCP user\n"
+    "  set ai-identity <NAME> enabled|disabled\n"
+    "  set ai-identity <NAME> expires <ISO-8601>|never\n"
+    "  set ai-identity <NAME> command-timeout <SECONDS>|default\n"
+    "  show ai-requests                               sign-ins waiting for approval\n"
+    "  system credential approve-oauth <REQUEST> <NAME>\n"
+    "  system credential deny-oauth <REQUEST>\n"
+    "  show ai-connections\n"
+    "  unset ai-connection <CONNECTION>"
+)
+
+
+def _show_ai_identity_detail(plane: ControlPlane, principal) -> None:
+    import drlink_mcp_accounts as accounts
+
+    view = next(row for row in accounts.list_accounts(plane) if row["id"] == principal["id"])
+    rules = [
+        "%s%s" % (rule["name"], "" if rule["enabled"] else " (disabled)") for rule in view["rules"]
+    ]
+    none = (
+        "no rule; every request is denied"
+        if view["kind"] == accounts.KIND_ACCOUNT
+        else "no rule names this identity"
+    )
+    sys.stdout.write(
+        "Type        : %s\nState       : %s\nSign-in     : %s\nExpires     : %s\n"
+        "Commands    : %s\nAI Access   : %s\n"
+        % (
+            "MCP account" if view["kind"] == accounts.KIND_ACCOUNT else "AI Identity",
+            view["state"].upper(),
+            "last %s" % view["last_authenticated_at"]
+            if view["last_authenticated_at"]
+            else "never",
+            view["expires_at"] or "never",
+            "stop after %s seconds" % view["command_timeout_seconds"]
+            if view["command_timeout_seconds"]
+            else "default time limit",
+            ", ".join(rules) or none,
+        )
+    )
+    connections = accounts.list_connections(plane, name=principal["name"])
+    sys.stdout.write("Connections : %d\n" % len(connections))
+    for row in connections:
+        sys.stdout.write(
+            "  %s  %s  %s\n" % (row["id"], row["state"].upper(), row["client_name"] or "-")
+        )
+
+
+def _show_ai_connections(plane: ControlPlane) -> int:
+    import drlink_mcp_accounts as accounts
+
+    rows = accounts.list_connections(plane)
+    if not rows:
+        sys.stdout.write("No MCP client is connected.\n")
+        return 0
+    sys.stdout.write(
+        "%-22s %-20s %-18s %-22s %s\n" % ("CONNECTION", "IDENTITY", "STATE", "LAST USED", "CLIENT")
+    )
+    for row in rows:
+        sys.stdout.write(
+            "%-22s %-20s %-18s %-22s %s\n"
+            % (
+                row["id"],
+                row["identity"],
+                row["state"].upper(),
+                row["last_used_at"] or "never",
+                row["client_name"] or "-",
+            )
+        )
+    return 0
+
+
+def _show_ai_requests(plane: ControlPlane) -> int:
+    import drlink_mcp_accounts as accounts
+
+    rows = accounts.list_requests(plane)
+    if not rows:
+        sys.stdout.write("No sign-in is waiting for approval.\n")
+        return 0
+    for row in rows:
+        sys.stdout.write(
+            "Request   : %s\nClient    : %s (name given by the client, not verified)\n"
+            "Returns to: %s\nFrom      : %s\nExpires   : %s\n"
+            % (
+                row["id"],
+                row["client_name"] or "-",
+                row["redirect_host"] or "-",
+                row["source_ip"] or "-",
+                row["expires_at"],
+            )
+        )
+        if row["identity"]:
+            sys.stdout.write(
+                "Identity  : %s\nApprove   : system credential approve-oauth %s\n\n"
+                % (row["identity"], row["id"])
+            )
+        else:
+            sys.stdout.write(
+                "Approve   : system credential approve-oauth %s <AI-IDENTITY>\n\n" % row["id"]
+            )
+    sys.stdout.write(
+        "Check with the person that they started the request before approving it.\n"
+    )
+    return 0
+
+
+def _set_ai_account(plane: ControlPlane, rest: list[str]) -> int:
+    import drlink_mcp_accounts as accounts
+    from drlink_control_cli import _run
+
+    name, action = rest[1], str(rest[2]).lower()
+    if action == "mcp-account" and len(rest) == 3:
+        accounts.create_account(plane, name)
+        sys.stdout.write(
+            "MCP account created: %s\n\nIt has no access yet. Give it a WHITELIST rule:\n"
+            "  set ai-access <RULE> source %s destination <HOST> permission <PERMISSION> "
+            "mode whitelist enabled\n\n"
+            "When the person connects their MCP client:\n"
+            "  show ai-requests\n"
+            "  system credential approve-oauth <REQUEST> %s\n" % (name, name, name)
+        )
+        return 0
+    if action in ("enabled", "disabled") and len(rest) == 3:
+        change, done = {"enabled": action == "enabled"}, action
+    elif action == "expires" and len(rest) == 4:
+        change, done = {"expires_at": rest[3]}, "expiry set"
+    elif action == "command-timeout" and len(rest) == 4:
+        change, done = {"command_timeout": rest[3]}, "command time limit set"
+    else:
+        raise ControlPlaneError(AI_ACCOUNT_USAGE)
+    result = _run(accounts.update_account, plane, name, **change)
+    if isinstance(result, dict) and result.get("cancelled"):
+        return 1
+    sys.stdout.write("AI Identity %s: %s\n" % (done, name))
+    return 0
 
 
 PROXY_USER_USAGE = (
@@ -1335,6 +1485,8 @@ def handle_set(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         _require_server(plane, "AI Identities")
         if len(rest) < 2:
             raise ControlPlaneError("Usage: set ai-identity <NAME>")
+        if len(rest) > 2:
+            return _set_ai_account(plane, rest)
         name = rest[1]
         from drlink_v24_wizard import run_wizard
 
@@ -1506,6 +1658,18 @@ def handle_unset(plane: ControlPlane, rest: list[str]) -> Optional[int]:
         if isinstance(result, dict) and result.get("cancelled"):
             return 1
         sys.stdout.write("AI Identity deleted: %s\n" % rest[1])
+        return 0
+    if res == "ai-connection":
+        _require_server(plane, "AI Identities")
+        if len(rest) != 2:
+            raise ControlPlaneError(AI_ACCOUNT_USAGE)
+        from drlink_mcp_accounts import disconnect
+
+        disconnect(plane, connection_id=rest[1])
+        sys.stdout.write(
+            "Connection closed: %s\n\nThe person can ask to sign in again. To stop that too:\n"
+            "  set ai-identity <NAME> disabled\n" % rest[1]
+        )
         return 0
     if res == "managed-host":
         _require_server(plane, "Managed Hosts")

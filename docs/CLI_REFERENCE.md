@@ -488,6 +488,23 @@ show ai-identity <NAME>
 unset ai-identity <NAME>
 ```
 
+Accounts for several people on one MCP endpoint (3.0):
+
+```text
+set ai-identity <NAME> mcp-account
+set ai-identity <NAME> enabled|disabled
+set ai-identity <NAME> expires <ISO-8601>|never
+set ai-identity <NAME> command-timeout <SECONDS>|default
+show ai-requests
+system credential approve-oauth <REQUEST> <NAME>
+system credential deny-oauth <REQUEST>
+show ai-connections
+unset ai-connection <CONNECTION>
+```
+
+An MCP account has no access until an AI Access WHITELIST rule names it. See
+`AI_ACCESS_MCP.md`.
+
 Interactive AI binds through OAuth Authorization Code verification.
 
 Automation / Custom AI binds through OAuth Client Credentials verification.

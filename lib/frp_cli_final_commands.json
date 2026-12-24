@@ -3613,10 +3613,13 @@
     ],
     "roles": "server",
     "category": "AI Access",
-    "summary": "Connect / bind an AI Identity",
-    "detail": "Connect / bind an AI Identity",
+    "summary": "Create or change an AI Identity",
+    "detail": "Verify an AI Identity, create an account for one MCP user, or change who may sign in and for how long.",
     "examples": [
-      "set ai-identity"
+      "set ai-identity automation-bot",
+      "set ai-identity alice mcp-account",
+      "set ai-identity alice expires 2027-01-31T00:00:00Z",
+      "set ai-identity alice disabled"
     ],
     "args": [
       {
@@ -3624,7 +3627,7 @@
         "required": true
       }
     ],
-    "tail": null,
+    "tail": "any",
     "internal": null,
     "aliases": [],
     "destructive": false,
@@ -3660,6 +3663,80 @@
     "hidden": false,
     "risk": "irreversible",
     "confirmation": "y_n",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "show",
+      "ai-requests"
+    ],
+    "roles": "server",
+    "category": "AI Access",
+    "summary": "Show MCP sign-ins waiting for approval",
+    "detail": "Show MCP sign-in requests that wait for an Admin to choose an AI Identity",
+    "examples": [
+      "show ai-requests"
+    ],
+    "args": [],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "show",
+      "ai-connections"
+    ],
+    "roles": "server",
+    "category": "AI Access",
+    "summary": "Show connected MCP clients",
+    "detail": "Show each MCP client connection, the AI Identity it acts as and when it was last used",
+    "examples": [
+      "show ai-connections"
+    ],
+    "args": [],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": false,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
+    "surface": "",
+    "flags": []
+  },
+  {
+    "path": [
+      "unset",
+      "ai-connection"
+    ],
+    "roles": "server",
+    "category": "AI Access",
+    "summary": "Disconnect one MCP client",
+    "detail": "End one MCP client connection. Other connections, of the same identity too, stay.",
+    "examples": [
+      "unset ai-connection <CONNECTION>"
+    ],
+    "args": [
+      {
+        "name": "CONNECTION",
+        "required": true
+      }
+    ],
+    "tail": null,
+    "internal": null,
+    "aliases": [],
+    "destructive": true,
+    "hidden": false,
+    "risk": "none",
+    "confirmation": "none",
     "surface": "",
     "flags": []
   },

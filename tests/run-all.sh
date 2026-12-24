@@ -363,6 +363,9 @@ python3 tests/test-v30-proxy-users.py
 python3 tests/test-v30-proxy-users-cli.py
 python3 tests/test-v30-proxy-auth-traffic.py
 python3 tests/test-v30-web-proxy-users.py
+python3 tests/test-v30-mcp-accounts.py
+python3 tests/test-v30-mcp-accounts-cli.py
+python3 tests/test-v30-web-ai-accounts.py
 python3 tests/test-v24-upgrade-policy-preservation.py
 python3 tests/test-v24-whitelist-last-rule-outage-safety.py
 python3 tests/test-v24-empty-state-cli.py

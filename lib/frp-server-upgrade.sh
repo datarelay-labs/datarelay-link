@@ -32,6 +32,7 @@ FRP_MCP_BRIDGE_RUNTIME_HELPERS=(
   drlink_control_db.py
   drlink_control_plane.py
   drlink_proxy_users.py
+  drlink_mcp_accounts.py
   frp_client_registry.py
   drlink_v24.py
   drlink_mcp_tls.py
@@ -1361,8 +1362,11 @@ frp_server_apply_project_upgrade() {
   frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_control_db.py && restart_egress=1
   frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_control_plane.py && restart_egress=1
   frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_proxy_users.py && restart_access=1
+  frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_mcp_accounts.py && restart_access=1
   frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_proxy_users.py && restart_egress=1
+  frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_mcp_accounts.py && restart_egress=1
   frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_proxy_users.py && restart_tcp_egress=1
+  frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_mcp_accounts.py && restart_tcp_egress=1
   frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_proxy_tls.py && restart_egress=1
   frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_runtime_policy.py && restart_tcp_egress=1
   frp_server_upgrade_changed "$staged" usr/local/lib/drlink/drlink_control_db.py && restart_tcp_egress=1

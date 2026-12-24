@@ -5,6 +5,7 @@ import {AdministrationHub,type AdministrationHubTask} from "@datarelay-labs/foun
 import {createLinkFoundationAdministrationTasks} from "./foundation-administration";
 import {backupToolReadiness} from "./foundation-administration";
 import {observedCoreFlag,observedCoreCount,observedCoreNames} from "./uxb-impact-evidence";
+import {AiAccountsPanel} from "./p0-ai-accounts";
 import {ProxyUsersPanel} from "./p0-proxy-users";
 import {AccessEvidenceExplorer,GuidedPolicyJourney,accessPlanePurpose,coreFlowKey,coreCutoffKey,visibleCoreEvidence,resolveCompletePolicyMatch,observedHostInspectContext,type AccessPlane} from "./p0-access-policy";
 import {ServerRoute,observedServerLifecyclePlan,requireServerLifecycleReceipt,type ServerManagementAction} from "./workflow-servers";
@@ -3279,6 +3280,7 @@ function LegacyView({active,operator,onNavigate,context,setupDraft,onSetupDraftC
   </section>;
   if(active==="users")return <UsersPanel operator={operator}/>;
   if(active==="integrations")return operator.role==="Admin"?<IntegrationsPanel/>:<div className="error">Admin role required</div>;
+  if(active==="ai-accounts")return operator.role==="Admin"?<AiAccountsPanel api={api} onNavigate={onNavigate}/>:<div className="error">Admin role required</div>;
   if(active==="proxy-users")return operator.role==="Admin"?<ProxyUsersPanel api={api} onNavigate={onNavigate}/>:<div className="error">Admin role required</div>;
   if(active==="drafts")return <><DraftWorkflowReference context={context} onNavigate={onNavigate}/><DraftWorkspace/></>;
   if(active==="access")return <AccessOperations operator={operator} onNavigate={onNavigate} context={context}/>;

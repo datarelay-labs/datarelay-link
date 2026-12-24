@@ -13,7 +13,7 @@ export const navGroups = [
     ["hosts","Servers & Agents"],["services","Published services"],
   ]},
   {id:"access",label:"Access",description:"Define and explain who may connect",items:[
-    ["policies","Access rules"],["access","Test & explain access"],["proxy-users","Proxy users"],["objects","Resources & groups · Advanced"],
+    ["policies","Access rules"],["access","Test & explain access"],["proxy-users","Proxy users"],["ai-accounts","AI accounts"],["objects","Resources & groups · Advanced"],
   ]},
   {id:"activity",label:"Activity & Health",description:"Find problems, audit decisions and track changes",items:[
     ["health","System health"],["hygiene","Attention & troubleshooting"],["audit","Activity log"],
@@ -48,6 +48,7 @@ export const pageDescriptions: Record<string,string> = {
   users:"Admin-only user accounts, roles and per-user MFA",
   integrations:"Admin-only service accounts and signed Webhook destinations",
   "proxy-users":"Admin-only names and passwords that an Internet Access rule can require",
+  "ai-accounts":"Admin-only accounts, sign-in approvals and connected MCP clients for AI Access",
   enrollments:"Four-stage Agent invitation, installation, approval and verification",
   setup:"Guided connection setup with separate Remote / Internet / AI semantics",
   drafts:"Advanced ConfigurationBundle editor; changes still require Core confirmation",
@@ -71,6 +72,7 @@ export const oldAliases: Record<string,string[]> = {
   system:["system","system admin","system settings"],
   users:["users","accounts","mfa","administration"],
   integrations:["integrations","webhooks","service accounts","administration"],
+  "ai-accounts":["ai accounts","ai identities","mcp","oauth approval","chatgpt","claude","connected ai clients"],
   "proxy-users":["proxy users","proxy password","internet access password","407"],
   enrollments:["connect agent","enrollment","install agent","onboarding"],
   setup:["first connection","guided setup","getting started","new connection","connect ssh"],
@@ -80,7 +82,7 @@ export const oldAliases: Record<string,string[]> = {
 };
 
 export function visibleRoute(id:string,role:string):boolean {
-  if(["users","integrations","enrollments","proxy-users"].includes(id))return role==="Admin";
+  if(["users","integrations","enrollments","proxy-users","ai-accounts"].includes(id))return role==="Admin";
   if(id==="drafts")return role!=="Read Only";
   return true;
 }

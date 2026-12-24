@@ -4690,7 +4690,12 @@ def set_ai_access_rule(
                 )
             )
         status = str(principal["credential_status"] or "").lower()
-        if status not in ("verified", "active"):
+        # An MCP account can be given its rules before the person first signs in;
+        # they allow nothing until that sign-in verifies it.
+        from drlink_mcp_accounts import is_account
+
+        waiting = status == "pending" and is_account(principal)
+        if status not in ("verified", "active") and not waiting:
             raise ControlPlaneError(
                 "ERROR:\nAI Identity '%s' is not VERIFIED.\n\n"
                 "Authentication is required before AI Access authorization.\n\n"
@@ -4825,6 +4830,7 @@ def evaluate_ai_access_v24(
     destination: str,
     permission: str,
 ) -> dict:
+    from drlink_mcp_accounts import identity_open, is_account
     from drlink_v30_temporal import row_effective_for_new_authorization
 
     pol = get_access_policy(plane_db, "ai")
@@ -4840,7 +4846,7 @@ def evaluate_ai_access_v24(
         }
     # Display name / pending shell alone is never authenticated.
     status = str(principal["credential_status"] or "").lower()
-    auth_ok = status in ("verified", "active") and bool(principal["enabled"])
+    auth_ok = status in ("verified", "active") and identity_open(principal)
     if not auth_ok:
         return {
             "mode": pol["mode"],
@@ -4882,6 +4888,13 @@ def evaluate_ai_access_v24(
             matched.append(row["name"])
     # Policy enforcement disabled => ALLOW only after authentication succeeds.
     result = effective_policy_result(pol["mode"], pol["enforcement"], bool(matched))
+    unlisted = is_account(principal) and not (
+        matched and str(pol["mode"] or "").upper() == "WHITELIST"
+    )
+    if unlisted:
+        # One person's MCP account never inherits what a permissive mode or
+        # disabled enforcement leaves open to other identities.
+        result = "DENY"
 
     from drlink_v30_cutoff import cutoff_reason, matching_cutoff
     cutoff = matching_cutoff(
@@ -4903,6 +4916,7 @@ def evaluate_ai_access_v24(
         "auth": "VERIFIED",
         "cutoff": cutoff,
         "reason": reason,
+        "unlisted_account": unlisted,
     }
 
 
@@ -5230,7 +5244,7 @@ def authorize_ai_capability_v24(
             "auth": evaluation.get("auth"),
             "principal_row": principal,
             "endpoint_row": endpoint,
-            "exec_timeout": None,
+            "exec_timeout": principal["command_timeout_seconds"] if principal is not None else None,
             "path_ok": path_ok,
             "implicit": winner is None and action == "DENY",
             "evaluation": evaluation,
@@ -5289,7 +5303,7 @@ def authorize_ai_capability_v24(
 
     action = str(evaluation.get("result") or "DENY").upper()
     if evaluation.get("auth") == "UNAUTHENTICATED":
-        reason = "unknown, disabled or unverified AI Identity"
+        reason = "unknown, disabled, expired or unverified AI Identity"
     elif evaluation.get("cutoff"):
         reason = str(evaluation.get("reason") or "Emergency New-Access Cutoff active")
     elif action == "ALLOW" and matched_rows:
@@ -5304,6 +5318,8 @@ def authorize_ai_capability_v24(
             reason = "AI Access policy ALLOW"
     elif matched_rows:
         reason = "AI Access rule %s" % matched_rows[0]["name"]
+    elif evaluation.get("unlisted_account"):
+        reason = "no AI Access WHITELIST rule allows this MCP account"
     else:
         reason = "implicit DENY"
 

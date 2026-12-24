@@ -309,6 +309,23 @@ audit attribution
 
 Do not assume that a network source IP is sufficient AI identity.
 
+### 18.1 MCP accounts and connections (3.0)
+
+```text
+a shared MCP client registration never selects an identity
+an Admin names the identity for every new sign-in
+client-supplied names, e-mail addresses and subjects are not identity
+one sign-in = one connection = its own access and refresh tokens
+refresh rotation and revocation stay inside the connection
+identity disabled, expired or revoked, or connection closed → next request denied
+MCP accounts are denied unless an AI Access WHITELIST rule names them
+tokens and codes are stored as hashes and never listed, logged or exported
+```
+
+The MCP Bridge serves all identities from one process and one database connection.
+Every use of that connection takes one lock, so concurrent requests cannot see each
+other's rows.
+
 ## 19. AI capability authorization
 
 Capabilities are explicit grants.

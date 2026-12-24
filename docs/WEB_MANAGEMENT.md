@@ -832,6 +832,15 @@ DRL3-4 implementation contract:
   Plugin/MCP capability in this slice.
 
 ## 21. AI Access
+
+### 21.0 AI accounts
+
+Admins manage MCP accounts on **Access → AI accounts**: create an account, choose the
+account for a waiting sign-in or deny it, set an end date and a command time limit,
+disable or enable, and disconnect one client. No account is preselected for a sign-in.
+The page shows the rules that give each account access and links to AI Access. It uses
+the same Core functions as the CLI and never receives a token or authorization code.
+
 AI Access Web Management includes:
 
 - AI Identity inventory and verification state;
