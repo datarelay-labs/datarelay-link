@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -1778,6 +1779,57 @@ def desired_runtime_drift(
     return bool(desired) and record != desired
 
 
+TARGET_PROBE_SECONDS = 300.0
+_target_answered = {}  # (host, port) of a target on another host -> when it last answered
+
+
+def _listens_locally(host, port):
+    """True when the kernel lists a listener for this loopback target (no connection is made)."""
+    import ipaddress
+    try:
+        address = ipaddress.ip_address('127.0.0.1' if host == 'localhost' else host)
+        if not address.is_loopback:
+            return False
+        for table in ('/proc/net/tcp', '/proc/net/tcp6'):
+            with open(table, encoding='ascii') as lines:
+                for line in lines:
+                    fields = line.split()
+                    if fields[3] != '0A' or int(fields[1].rpartition(':')[2], 16) != port:
+                        continue
+                    raw = bytes.fromhex(fields[1].rpartition(':')[0])
+                    words = b''.join(raw[i:i + 4][::-1] if sys.byteorder == 'little' else raw[i:i + 4]
+                                     for i in range(0, len(raw), 4))
+                    bound = ipaddress.ip_address(words)
+                    bound = getattr(bound, 'ipv4_mapped', None) or bound
+                    if bound == address or (bound.is_unspecified and (bound.version == address.version
+                                                                      or bound.version == 6)):
+                        return True
+    except (OSError, ValueError, IndexError):
+        pass
+    return False
+
+
+def target_answers(host, port):
+    """Whether something accepts connections at a published target.
+
+    A registered proxy says nothing about its target. A local target is looked up, so its service sees no
+    connection. A target on another host is connected to at most every TARGET_PROBE_SECONDS while it answers,
+    and counts as gone only after two attempts.
+    """
+    host, port = str(host), int(port)
+    if _listens_locally(host, port):
+        return True
+    now, key = time.monotonic(), (host, port)
+    if now - _target_answered.get(key, float('-inf')) < TARGET_PROBE_SECONDS:
+        return True
+    from drlink_v24 import _probe_tcp
+    if _probe_tcp(host, port, 1.0) or _probe_tcp(host, port, 1.0):
+        _target_answered[key] = now
+        return True
+    _target_answered.pop(key, None)
+    return False
+
+
 def verified_remote_service_status(
     plane_db, name: str, *, root: Optional[str] = None,
     allow_unverified: bool = False,
@@ -1842,6 +1894,9 @@ def verified_remote_service_status(
     # stale success from a previous process generation.
     if not _current_runtime_ready(actual_root, host_id, {proxy_id: record}):
         return 'DEGRADED', 'Runtime proxy is not ready in the active generation.'
+    if not target_answers(record['local_ip'], record['local_port']):
+        from drlink_v24 import DESTINATION_UNREACHABLE_REASON
+        return 'DEGRADED', DESTINATION_UNREACHABLE_REASON
     return 'HEALTHY', ''
 
 

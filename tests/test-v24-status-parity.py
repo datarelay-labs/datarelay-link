@@ -724,6 +724,88 @@ class StatusParityTests(unittest.TestCase):
                         allow_unverified=True,
                     )[0], 'DEGRADED')
 
+    def test_a_target_that_goes_away_is_reported_by_the_next_heartbeat(self):
+        """It stayed HEALTHY until the Agent synchronized in full, for example during a Server upgrade."""
+        import socket
+        from unittest import mock
+        import drlink_v24_runtime as runtime
+
+        listener = socket.socket()
+        listener.bind(('127.0.0.1', 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        v24.set_service_object(self.server, 'watched-target', type='tcp', port=port, oneshot=True)
+        with mock.patch.dict(os.environ, {'FRP_DEPLOY_TEST_ROOT': self.agent_tmp}):
+            created = v24.set_remote_service_agent(
+                self.agent, 'watched', destination='this-host', service='watched-target',
+                enabled=True, oneshot=True, root=self.agent_tmp)
+            endpoint = created['view']['endpoint_port']
+            proxy_id = runtime.remote_service_proxy_id('watched')
+            record = {'id': proxy_id, 'local_ip': '127.0.0.1', 'local_port': port, 'remote_port': endpoint}
+            Path(self.agent_tmp, 'etc/frp/frpc.toml').write_text(
+                '[[proxies]]\nname = "agent-a-%s"\nlocalIP = "127.0.0.1"\nlocalPort = %s\nremotePort = %s\n'
+                % (proxy_id, port, endpoint))
+
+            def heartbeat():
+                with mock.patch.object(runtime, '_isolated_skip_fixture', return_value=False), \
+                     mock.patch.object(runtime, 'load_client_state',
+                                       return_value={'host_id': 'agent-a', 'services': {proxy_id: record}}), \
+                     mock.patch.object(runtime, 'build_desired_runtime_services', return_value={proxy_id: record}), \
+                     mock.patch.object(runtime, 'desired_runtime_drift', return_value=False), \
+                     mock.patch.object(runtime, '_configured_v24_runtime_ports', return_value={'watched': endpoint}), \
+                     mock.patch.object(runtime, '_current_runtime_ready', return_value=True), \
+                     mock.patch.object(runtime, 'apply_agent_runtime') as apply, \
+                     mock.patch.object(runtime, '_restart_frpc') as restart:
+                    result = v24.synchronize_agent_remote_services(
+                        self.agent, root=self.agent_tmp, server_verification_only=True)
+                apply.assert_not_called()
+                restart.assert_not_called()
+                row = self.server.conn.execute(
+                    "SELECT m.status,m.reason FROM remote_service_meta m JOIN published_services s "
+                    "ON m.service_id=s.id WHERE s.name='watched'").fetchone()
+                return result['status'], row['status'], row['reason']
+
+            self.assertEqual(heartbeat(), ('SYNCHRONIZED', 'HEALTHY', ''))
+            listener.close()
+            for _ in range(2):
+                self.assertEqual(heartbeat(), ('DEGRADED', 'DEGRADED', v24.DESTINATION_UNREACHABLE_REASON))
+            with socket.socket() as again:
+                again.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                again.bind(('127.0.0.1', port))
+                again.listen(1)
+                self.assertEqual(heartbeat(), ('SYNCHRONIZED', 'HEALTHY', ''))
+
+    def test_targets_are_checked_without_disturbing_them(self):
+        import socket
+        from unittest import mock
+        import drlink_v24_runtime as runtime
+        with socket.socket() as local:
+            local.bind(('127.0.0.1', 0))
+            local.listen(1)
+            port = local.getsockname()[1]
+            if sys.platform.startswith('linux'):
+                with mock.patch.object(runtime.socket, 'create_connection') as connect:
+                    self.assertTrue(runtime.target_answers('127.0.0.1', port))
+                    connect.assert_not_called()
+                    self.assertFalse(runtime._listens_locally('127.0.0.2', port))
+        self.assertFalse(runtime.target_answers('127.0.0.1', port))
+        attempts = []
+
+        def connect(address, timeout=None):
+            attempts.append(address)
+            if len(attempts) in (1, 3, 4):  # one lost attempt is not an outage; two are
+                raise OSError('timed out')
+            return mock.MagicMock()
+        clock = [1000.0]
+        with mock.patch.object(runtime.socket, 'create_connection', side_effect=connect), \
+             mock.patch.object(runtime.time, 'monotonic', side_effect=lambda: clock[0]):
+            for _ in range(5):
+                self.assertTrue(runtime.target_answers('192.0.2.10', 22))
+            self.assertEqual(len(attempts), 2)
+            clock[0] += runtime.TARGET_PROBE_SECONDS + 1
+            self.assertFalse(runtime.target_answers('192.0.2.10', 22))
+            self.assertTrue(runtime.target_answers('192.0.2.10', 22))
+
     def test_runtime_generation_fixture_requires_exact_isolated_skip(self):
         from unittest import mock
         import drlink_v24_runtime as runtime
