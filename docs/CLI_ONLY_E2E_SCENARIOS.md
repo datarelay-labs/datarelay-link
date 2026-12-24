@@ -4,7 +4,7 @@
 > **Source:** `docs/FULL_USER_E2E_SCENARIOS.md` (all 116 original IDs and headings preserved in its canonical document).
 > **Product baseline:** v2.4.0 **includes** AI Access and MCP Bridge; they are excluded **only from this test profile**, not removed from the product.
 > **Executor:** current owner-selected runtime (default `CHATGPT_CHAT`); current explicit instruction overrides historical Codex-only text.
-> **Canonical Full User E2E SHA256:** `06f66d34c06582213300558e11aee2a56a3b20dc593bb145c9bd250e03ee6ac4`
+> **Canonical Full User E2E SHA256:** `10d8190830fadc8a96d3b684fa9e7b0108d6871fae62a1ec889aa1535db3e675`
 > **Generation:** `python3 tools/generate_cli_only_e2e_contract.py --write`; `--check` verifies no source drift.
 > **2026-12-24 execution revision:** [Finish-first runbook](CLI_E2E_FINISH_FIRST_RUNBOOK.md) and [complete execution matrix](CLI_E2E_EXECUTION_MATRIX.md) govern new runs; 359 criterion groups retain all 102 original IDs. For all CLI features, complete the companion ledger as well. Keep actual AI/MCP acceptance separate.
 > **Safety:** preserve current authorization, exact live platform/tool refusals, other actors, host ownership and management access; never reroute a denied effect.
@@ -178,6 +178,8 @@ Same-run evidence reuse is required when all of the following hold:
 3. same `PRODUCT_SOURCE_HEAD`;
 4. the earlier evidence still describes compatible, unchanged product/test state for the overlapping assertion;
 5. the reused evidence is linked explicitly from the later scenario disposition.
+
+New runs save each action once as a proof receipt (`tools/e2e_proof.py`). The ledger also compares host, platform, time of the lease, Server lock, background load and repeat number before another scenario may use it, and only for the criteria that `tools/e2e_execution_plan.py` names. A difference in any of them needs a new action.
 
 Do **not** repeat equivalent destructive, enrollment, restore, or load work solely to attach a second scenario label. Independent assertions that need distinct mutation, timing, or recovery proof still require their own evidence.
 
@@ -1750,6 +1752,8 @@ WARMUP=60s
 STEADY_STATE_EACH_CASE=300s
 SOAK=3600s
 ~~~
+
+The three point samples of section 1.3.2 are taken after the warm-up inside this 300 s window, at least one in each third. They are not three separate windows. Each separate load case has its own warm-up and window.
 
 The mandatory soak is a quality gate, but it is **not a serial end-of-run wait**. Start it as soon as a stable representative traffic/topology baseline exists and overlap independent persona, recovery, read-only, isolated-load lanes whenever state isolation permits. Do not leave runnable work idle merely because the soak clock is running.
 

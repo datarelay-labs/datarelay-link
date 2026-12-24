@@ -99,18 +99,18 @@ A-005  W3  W3  IA  l          2 -                         55  0 0 policy
 A-007  W3  W3  S   l          1 A-002,A-003               35  0 0 object
 S-001  W3  W3  X   l          2 U-003,A-005               15  0 0 policy
 C-005  W3  W3  IA  a,r        4 U-006                     40  0 0 policy
-C-007  W3  W3  X   P          1 C-004                     45  0 0 fleet
+C-007  W7  W7  X   P          1 C-004                     45  0 0 fleet
 A-018  W4  W4  X   l,w,m      1 U-009                     80 35 0 web
 S-017  W4  W4  X   l,w        1 A-018                    120 25 0 web
 U-008  W5  W5  X   l,w,m      1 U-001                     40 25 0 outage
 O-005  W5  W5  X   l,w        1 O-004                     40 20 0 outage
 S-007  W5  W5  X   l          1 O-005                     25  0 0 outage
 S-008  W5  W5  S   l,w,m      2 U-001                     45 30 0 agent
-S-009  W6  W6  D   l          1 U-001                     40  0 0 rebuild
+S-009  W6  W6  D   l          1 S-021                     40  0 0 rebuild
 S-011  W5  W5  S   l          1 O-004                     35  0 0 agent
 S-012  W5  W5  S   l          1 O-004                     30  0 0 agent
 S-015  W5  W5  X   l,w        2 U-002                     70 30 0 outage
-S-021  W6  W6  D   l          1 S-009                     50  0 0 rebuild
+S-021  W6  W6  D   l          1 U-001                     50  0 0 rebuild
 S-022  W5  W5  S   l,w        2 U-002                     50 30 0 object
 S-024  W5  W5  X   l,w,m      1 U-010                     90 30 0 object
 S-025  W6  W8  X   l,w        1 S-024                     90 30 0 object
@@ -121,20 +121,20 @@ C-011  W5  W5  X   l          4 C-003                     60  0 0 pool
 C-014  W5  W5  X   P          1 C-004                     45  0 0 fleet
 C-015  W5  W5  X   P          1 C-014                     75  0 0 fleet
 O-008  W6  W6  S   l,w,m      1 -                         20 12 0 read
-O-009  W6  W6  S   a,r,w,m    1 O-002                     40 25 0 agent
-O-010  W6  W6  S   P          1 U-001                     15 12 0 agent
+O-009  W6  W6  S   a,r,w,m    1 A-019                     40 25 0 agent
+O-010  W6  W6  S   P          1 C-012                     15 12 0 agent
 O-011  W6  W6  S   a,r,w,m    1 O-010                     35 25 0 enroll
 A-008  W6  W6  X   l          1 A-004                     40  0 0 object
 A-009  W6  W6  D   l          1 A-008                     90  0 0 rebuild
 A-011  W6  W6  X   l,w        1 -                         50 20 0 agent
-A-014  W6  W6  X   -          1 A-002                     30  0 0 object
+A-014  W6  W6  X   -          1 A-017                     30  0 0 object
 A-015  W6  W6  D   l          1 A-009                    100  0 0 rebuild
-A-017  W6  W6  X   -          1 A-014                     40  0 0 object
-A-019  W6  W6  D   a,r,w,m    2 O-009                    110 35 0 rebuild
+A-017  W6  W6  X   -          1 A-002                     40  0 0 object
+A-019  W6  W6  D   a,r,w,m    2 O-002                    110 35 0 rebuild
 A-020  W6  W6  D   l,w,m      1 A-019                    120 40 0 rebuild
 S-010  W6  W6  D   -          1 A-009                     45  0 0 rebuild
-C-012  W6  W6  X   P          1 O-010                     35  0 0 fleet
-C-013  W6  W6  X   P          1 O-009                     50  0 0 fleet
+C-012  W6  W6  X   P          1 C-001                     35  0 0 fleet
+C-013  W6  W6  X   P          1 A-019                     50  0 0 fleet
 P-001  W7  W7  X   l          2 U-002                     15  0 4 load
 P-002  W7  W7  X   l          2 P-001                     10  0 2 load
 P-003  W7  W7  X   l          2 P-001                      5  0 2 load
@@ -242,15 +242,99 @@ CLASS = {
                 "Failure injected, stated truthfully, recovered with public commands, traffic after recovery.",
                 "Read rollback and update status first. If the product cannot recover, record FAIL, reinstall the candidate and continue at the next failure."),
     "load": ("Direct baseline and working paths; nothing else on the Server.",
-             "60 s warm-up and three 300 s windows for each case, receiver-side integrity, CPU, memory and descriptors, recovery.",
+             "60 s warm-up and 300 s of steady load for each case with samples in each third, receiver-side integrity, CPU, memory and descriptors, recovery.",
              "Stop generators by recorded process id. Repeat only the window that was cut; a soak restarts from zero."),
     "ai": ("Isolated AI identities; policy state noted.",
            "Allowed and refused result for each rule, revocation effective, only owned identities removed.",
            "Disable the owned rules, list pending requests, continue at the first cell without a receipt."),
 }
 
+# Contract 1.3.2 and 12: 60 s of warm-up, 300 s of steady load for each case and
+# at least three point samples after the warm-up. The samples are taken inside
+# the one steady window; the contract does not ask for three windows.
 WARMUP_MIN, STEADY_MIN, SAMPLES = 1, 5, 3
-CASE_MIN = WARMUP_MIN + STEADY_MIN * SAMPLES
+CASE_MIN = WARMUP_MIN + STEADY_MIN
+SOAK_MIN = {"P-013": 60, "P-019": 480}
+# Every separate load case by name. A case is closed only by its own window.
+CASES = {k: v.split() for k, v in {
+    "P-001": "tcp-up tcp-down connect-rate https-latency", "P-002": "stream file", "P-003": "stream file",
+    "P-004": "duplex", "P-005": "ramp-low ramp-mid ramp-limit", "P-006": "sessions-4 sessions-16 sessions-64",
+    "P-007": "direct relay fixed https", "P-008": "mixed", "P-009": "hosts-1 hosts-2 hosts-all",
+    "P-010": "up down duplex", "P-011": "host-info file-read file-write sessions denied", "P-012": "churn",
+    "P-014": "backup-restore", "P-015": "up down duplex", "P-016": "cps-with-throughput",
+    "P-020": "latency jitter loss bandwidth partition", "P-021": "saturation single-port", "P-022": "control-plane",
+    "P-023": "ramp peak", "P-024": "throughput churn mixed-protocol"}.items()}
+# Criteria whose action must happen while representative load runs.
+LOAD_ONLY = {"C-007", "P-014", "P-016", "P-018", "P-022", "P-023", "P-024"}
+
+# --- Repetition ------------------------------------------------------------
+# Minimum of contract 1.3.2 by class, counted over all proofs of a scenario,
+# also the shared ones. 'contexts' is one idle and one busy context.
+REPEAT_CLASS = {"read": "contexts:2", "object": "cycle:3", "enroll": "fresh:2 refused:1", "agent": "recovery:3",
+                "policy": "cycle:3", "pool": "cycle:3", "web": "cycle:3", "outage": "fault:2", "fleet": "round:3",
+                "rebuild": "fault:2", "load": "", "ai": "state:2"}
+REPEAT = {"C-001": "round:1", "C-008": "recovery:3", "C-012": "recovery:3", "O-009": "cycle:3", "O-011": "cycle:3",
+          "A-009": "cycle:3", "A-011": "cycle:3", "A-015": "cycle:3", "A-019": "cycle:3", "P-017": "recovery:3",
+          "S-025": "contexts:2 cycle:3 fresh:2 refused:1 recovery:3 round:3 fault:2"}
+
+# --- Shared proof ----------------------------------------------------------
+# criterion: scenarios whose own action can also prove it. The tool still checks
+# run, candidate, host, platform, time, background and repetition of the proof.
+# A criterion that is not named here always needs its own action.
+SHARED_TEXT = """
+S-001.01 U-003 A-004 | S-001.02 U-006 U-012 A-005 | S-002.01 S-014 | S-002.02 O-014 A-010 | S-002.03 O-013
+S-006.01 O-012 | S-006.02 O-012 | S-006.03 O-012
+S-007.01 O-005 C-009 | S-007.02 O-005 C-009 | S-007.03 O-005 C-009 | S-008.02 U-004 O-004 | S-008.03 U-004 O-004
+S-009.01 S-021 A-020 | S-009.02 S-021 A-020 | S-009.03 S-021 A-020 | S-010.01 A-009
+S-012.01 C-009 | S-012.02 C-009 | S-012.03 C-009
+S-013.01 A-013 | S-013.02 A-013 | S-013.03 A-013 | S-018.01 A-010 | S-018.02 O-014 A-010 | S-018.03 A-010 O-014
+S-020.01 A-012 O-003 | S-020.02 S-013 A-013 | S-020.03 C-011
+S-023.01 O-002 | S-023.02 O-002 | S-023.03 O-002
+S-024.01 O-012 S-006 O-015 U-010 | S-024.02 S-014 A-007 | S-024.03 S-002 S-014 S-018 | S-024.04 O-015 A-014 A-017
+S-024.05 O-002 A-012 S-017 | S-024.06 S-015 C-011 | S-024.07 S-014 O-013 | S-024.08 O-015 S-014 DA-04
+S-025.01 O-001 O-008 P-018 | S-025.02 U-001 O-004 A-002 A-003 U-003 A-004 A-005 | S-025.03 O-002 O-003 A-012 S-023
+S-025.04 O-014 A-010 A-008 A-009 S-010 | S-025.05 O-006 O-010 C-012 A-019 A-020 C-013
+S-025.06 C-011 A-013 S-013 A-020 | S-025.07 S-017 DA-02
+O-003.02 A-012 | O-003.03 A-012 | O-009.02 A-019 C-013 | O-010.01 C-012 | O-010.02 C-012 | O-010.03 C-012
+U-008.01 O-005 O-006 | U-008.03 O-005 O-006 | U-010.03 O-015 | U-012.02 U-006 | U-012.04 U-006
+A-004.02 U-003 | A-004.03 U-003 | A-005.02 U-006 | A-005.04 U-006 U-012 | A-007.01 A-002 | A-007.02 A-003 | A-007.03 A-001
+A-014.02 A-017 | A-014.03 A-017 | A-018.02 U-009 | C-002.03 A-012 | C-011.03 C-002 A-012 | S-017.03 A-018
+P-012.03 C-009 | P-017.01 C-008 C-009 O-005 | P-017.02 S-008 S-015 | P-017.03 A-013 S-013
+P-018.01 P-013 P-022 P-024 | P-018.02 P-014 P-013 P-024 | P-018.03 P-013 P-022 P-024
+P-024.01 P-013 P-022 | P-024.02 C-007 P-013 | P-024.03 P-013 P-022 | P-024.05 P-016 | P-024.06 P-020 | P-024.07 P-013
+U-013.01 * | U-013.02 * | U-013.03 * | U-013.04 * | U-013.05 * | A-016.02 * | A-016.03 *
+"""
+
+
+def _shared():
+    out = {}
+    for part in SHARED_TEXT.replace("\n", "|").split("|"):
+        if part.strip():
+            cid, *names = part.split()
+            if cid in out or not names:
+                raise ValueError("shared proof row is not unique: " + part)
+            out[cid] = names
+    return out
+
+
+SHARED = _shared()
+
+
+def sources(cid):
+    """Scenarios whose lease may supply a proof for this criterion."""
+    names = SHARED.get(cid, [])
+    return set(PLAN) - {cid.split(".")[0]} if names == ["*"] else set(names)
+
+
+def needs_load(cid):
+    return cid.split(".")[0] in LOAD_ONLY
+
+
+def repeats(sid):
+    text = REPEAT.get(sid, REPEAT_CLASS[PLAN[sid]["class"]])
+    return {k: int(v) for k, v in (x.split(":") for x in text.split())}
+
+
 SHARED_LANES = 4
 WAVES = {
     "W0": "First contact: discovery, roles, wrong place, help",
@@ -358,6 +442,11 @@ def validate(scenario_ids, criteria):
     unknown = [c for c in [*CELLS, *NEEDS] if c not in criteria and c not in PLAN]
     if unknown:
         raise ValueError("plan names unknown criteria: %s" % unknown)
+    for cid, names in SHARED.items():
+        if cid not in criteria or (names != ["*"] and not set(names) <= set(PLAN)):
+            raise ValueError("shared proof names an unknown criterion or scenario: " + cid)
+    if {s: len(v) for s, v in CASES.items()} != {s: r["cases"] for s, r in PLAN.items() if r["cases"]}:
+        raise ValueError("load cases and their names differ")
     for name in {n for cid in [*NEEDS, *SCENARIO_NEEDS] for n in needs(cid)}:
         if name not in FIXTURE:
             raise ValueError("unknown fixture: " + name)
@@ -379,88 +468,228 @@ def validate(scenario_ids, criteria):
 
 
 # --- schedule --------------------------------------------------------------
+# Planning assumptions, all in minutes. They are estimates until 'pace' has
+# measured the same class in a run; they are never a time limit.
+SHARED_SAVING = 0.65   # part of a criterion's own work saved when a proof of another scenario fits
+# Work of a scenario that needs its hosts but not the Server (before), and the
+# recording afterwards that needs neither. Both are part of the core minutes.
+OFF_SERVER = {"read": (0, 5), "object": (5, 5), "enroll": (5, 5), "agent": (5, 5), "policy": (5, 5), "pool": (3, 4),
+              "web": (15, 10), "outage": (5, 5), "fleet": (0, 8), "rebuild": (10, 8), "load": (3, 5), "ai": (4, 6)}
+# Waiting for a person or for DNS, on top of the core, without any lock.
+WAITS = {"S-017": 25, "A-018": 10, "DA-02": 15, "U-007": 40, "U-011": 10, "X-002": 15}
+SETUP_MIN = 60         # clean estate, install the candidate, first enrollments
+RESERVE = 0.25         # failed steps, reinstalls, sleeping hosts
+MIXED_AI_MIN = 15      # AI part of each scenario that has a direct and an AI side
+# Command forms. 18 commands took 0.2 to 4.1 s on three installed hosts on
+# 24 December 2026 (not the candidate).
+PROBE_SECONDS = 4
+PROBE_COMMANDS = {"help": 3, "refuse": 1, "json": 2}
+TYPED_FORM_MIN = 1.0   # one form typed only for its receipt
+TYPED_IN_SCENARIOS = 0.6   # part of the typed forms that scenario steps already show
+
+
 def estate_hosts():
     return [{"ssh_alias": a, "profile": p, "role": "agent" if p[0] in "udra" else "native-agent",
              "platform_kind": "windows" if p.startswith("win") else "macos" if p.startswith("mac") else "linux"}
             for a, p in ESTATE.items() if p != "server"]
 
 
-def segments(sid, hosts):
-    """Work packages of one scenario. Shared scenarios split by platform."""
+def timing(sid, *, share=True, off=True, waits=True, windows=1, factor=None):
+    """Minutes of one scenario: before the Server, with it, after it, each further platform."""
     row = PLAN[sid]
-    main, cell = minutes(sid)
+    core = row["core"]
+    if share and sid in _criteria():
+        own = _criteria()[sid]
+        core *= 1 - SHARED_SAVING * sum(1 for c in own if c in SHARED) / len(own)
+    before, after = OFF_SERVER[row["class"]] if off and sid not in SOAK_MIN else (0, 0)
+    limit = 0.4 * core
+    if before + after > limit:
+        before, after = before * limit / (before + after), after * limit / (before + after)
+    scale = (factor or {}).get(row["class"], 1)
+    held = (core - before - after) * scale + row["cases"] * (WARMUP_MIN + STEADY_MIN * windows)
+    before, after = before * scale, after * scale + (WAITS.get(sid, 0) if waits else 0)
+    return {"before": round(before), "held": max(1, round(held)), "after": round(after), "cell": round(row["cell"] * scale)}
+
+
+_CRITERIA = {}
+
+
+def _criteria():
+    if not _CRITERIA:
+        for cid in re.findall(r"(?m)^\| ([UOASCP]-\d{3}\.\d{2}) \|", (DOC / "CLI_ONLY_E2E_CRITERIA.md").read_text(encoding="utf-8")):
+            _CRITERIA.setdefault(cid.split(".")[0], []).append(cid)
+    return _CRITERIA
+
+
+def segments(sid, hosts, **options):
+    """Work packages of one scenario. One lease holds them; a shared one runs its platforms side by side."""
+    row = PLAN[sid]
+    t = timing(sid, **options)
     linux = [h["ssh_alias"] for h in hosts if h["platform_kind"] == "linux"]
     wanted, _missing = required_cells(sid, hosts)
+    base = {"sid": sid, "lock": row["lock"], "before": t["before"], "min": t["held"], "after": t["after"]}
     if row["cells"] == "P" and row["lock"] != "S":
-        return [{"sid": sid, "min": main, "need": [[h["ssh_alias"]] for h in hosts]}]
+        return [{**base, "cells": wanted, "need": [[h["ssh_alias"]] for h in hosts]}]
     if row["cells"] == "-":
-        return [{"sid": sid, "min": main, "need": []}]
+        return [{**base, "cells": [], "need": []}]
     groups = [[h["ssh_alias"] for h in hosts if c in host_cells(h)] for c in wanted]
     if row["lock"] in {"X", "D", "M"}:
         extra = [linux] * max(0, row["linux"] - sum(1 for g in groups if set(g) <= set(linux)))
-        return [{"sid": sid, "min": main + (cell if len(groups) > 1 else 0), "need": groups + extra}]
-    first = {"sid": sid, "min": main, "need": [groups[0]] + [linux] * (row["linux"] - 1)}
-    return [first] + [{"sid": sid, "min": cell or main, "need": [g]} for g in groups[1:]]
+        return [{**base, "cells": wanted, "min": t["held"] + (t["cell"] if len(groups) > 1 else 0), "need": groups + extra}]
+    first = {**base, "cells": wanted[:1], "need": [groups[0]] + [linux] * (row["linux"] - 1)}
+    return [first] + [{**base, "cells": [c], "before": 0, "after": 0, "min": t["cell"] or t["held"], "need": [g]}
+                      for c, g in zip(wanted[1:], groups[1:])]
 
 
-def simulate(ids, hosts, recovery_server=False, lanes=SHARED_LANES):
-    """Greedy schedule with the same locks the lease tool enforces."""
-    todo = [s for sid in ids for s in segments(sid, hosts)]
+def form_segments(hosts):
+    """The command ledger as shared work under U-013 and O-012, one lane for each platform."""
+    import cli_e2e_companion as companion
+    seconds, typed = {}, {}
+    for row in companion.variants().values():
+        for cell in row["cells"]:
+            if row["kind"] in PROBE_COMMANDS:
+                seconds[cell] = seconds.get(cell, 0) + PROBE_SECONDS * PROBE_COMMANDS[row["kind"]]
+            else:
+                typed[cell] = typed.get(cell, 0) + 1
+    out = []
+    for cell in sorted(set(seconds) | set(typed)):
+        minutes_ = seconds.get(cell, 0) / 60 + typed.get(cell, 0) * (1 - TYPED_IN_SCENARIOS) * TYPED_FORM_MIN
+        group = [h["ssh_alias"] for h in hosts if cell in host_cells(h)]
+        out.append({"sid": "FORMS-" + cell, "lock": "S", "before": 0, "min": round(minutes_), "after": 0, "cells": [cell],
+                    "need": [group] if group else [], "wait_for": ["O-002"]})
+    return out
+
+
+def predecessors(sid, ids):
+    """Ordered work: what must exist first, and the scenario whose proof is meant to be shared."""
+    out = list(PLAN[sid]["after"]) if sid in PLAN else []
+    for cid in _criteria().get(sid, ()):
+        names = SHARED.get(cid, [])
+        if names and names != ["*"]:
+            out.append(names[0])
+    return [s for s in dict.fromkeys(out) if s in ids]
+
+
+def simulate(ids, hosts, recovery_server=False, **options):
+    """Shortest of four greedy schedules. They differ in how much shared work is collected before it starts."""
+    return min((_simulate(ids, hosts, recovery_server, batch=n, **options) for n in (1, 2, 3, 4)), key=lambda r: r["minutes"])
+
+
+def _simulate(ids, hosts, recovery_server, batch, lanes=SHARED_LANES, forms=False, full=False, **options):
+    """One schedule with the locks that the lease tool enforces."""
+    todo = [s for sid in ids for s in segments(sid, hosts, **options)]
+    if full:
+        import e2e_scenario_lifecycle as life
+        todo += [{"sid": "AI-" + s, "lock": "M", "before": 0, "min": MIXED_AI_MIN, "after": 0, "cells": [], "need": [],
+                  "wait_for": ["A-006"]} for s in sorted(life.MIXED)]
+    if forms:
+        todo += form_segments(hosts)
+    known = set(ids)
+    follow = {s["sid"]: [p for p in s.get("wait_for", predecessors(s["sid"], known)) if p in known] for s in todo}
     rank = {}
 
     def tail(sid):
         if sid not in rank:
-            rank[sid] = sum(minutes(sid)) + max([tail(o) for o in ids if sid in PLAN[o]["after"]], default=0)
+            own = max(s["before"] + s["min"] for s in todo if s["sid"] == sid)
+            rank[sid] = own + max([tail(o) for o in follow if sid in follow[o]], default=0)
         return rank[sid]
-    todo.sort(key=lambda s: (-tail(s["sid"]), s["sid"], -s["min"]))
-    left = {}
     for s in todo:
-        left[s["sid"]] = left.get(s["sid"], 0) + 1
-    clock, running, done, log, used = 0, [], set(), [], {}
+        s["rank"] = tail(s["sid"])
+    todo.sort(key=lambda s: (-s["rank"], s["sid"], -s["min"]))
+    open_parts = {}
+    for s in todo:
+        open_parts.setdefault(s["sid"], []).append(s)
+    clock, active, log, used = 0, [], [], {}
 
-    def fits(task):
-        lock = PLAN[task["sid"]]["lock"]
-        server = "R" if lock == "D" and recovery_server else "M" if lock == "M" else "F"
-        mode, planes = server_resources(task["sid"])
-        mine = [r for r in running if r["server"] == server]
-        if mode == "exclusive" and mine or any(r["mode"] == "exclusive" for r in mine):
-            return None
-        if mode == "shared" and len(mine) >= lanes:
-            return None
-        for name, want in planes.items():
-            if any(name in r["planes"] and "exclusive" in (want, r["planes"][name]) for r in mine):
-                return None
-        busy = {h for r in running for h in r["hosts"]}
+    def blocked(task):
+        """A predecessor part is still open: the one for the same platform, or its first part."""
+        for p in follow[task["sid"]]:
+            parts = open_parts[p]
+            same = [x for x in parts if set(x["cells"]) & set(task["cells"])] or parts[:1]
+            for x in same:
+                if x.get("end") is None or x["end"] > clock:
+                    return True
+        return False
+
+    def server_free(task):
+        mode, planes = ("exclusive", {}) if task["lock"] in {"X", "D", "M"} else server_resources(task["sid"]) if task["sid"] in PLAN else ("shared", {})
+        task.update(mode=mode, planes=planes, server="R" if task["lock"] == "D" and recovery_server else "M" if task["lock"] == "M" else "F")
+        mine = [r for r in active if r["server"] == task["server"] and r.get("start") is not None]
+        if mine and (mode == "exclusive" or any(r["mode"] == "exclusive" for r in mine)) or len(mine) >= lanes:
+            return False
+        return not any(name in r["planes"] and "exclusive" in (want, r["planes"][name])
+                       for name, want in planes.items() for r in mine)
+
+    def hosts_for(task):
+        busy = {h for r in active for h in r["hosts"]}
         chosen = []
         for group in sorted(task["need"], key=len):
             free = [h for h in group if h not in busy and h not in chosen]
             if not free:
                 return None
             chosen.append(min(free, key=lambda h: used.get(h, 0)))
-        return {**task, "server": server, "mode": mode, "planes": planes, "hosts": chosen}
-    while todo or running:
+        return chosen
+    while todo or active:
+        for task in [r for r in active if r.get("start") is None and r["ready"] <= clock]:
+            if server_free(task):
+                task.update(start=clock, end=clock + task["min"])
+        waiting = {r["server"] for r in active if r.get("start") is None}
+        ready = [t for t in todo if not blocked(t) and server_free(t) and hosts_for(t) is not None]
+        shared = [t for t in ready if t["mode"] == "shared"]
+        collect = (len(shared) < batch and any(t["mode"] == "exclusive" and t["server"] == "F" for t in ready)
+                   or "F" in waiting) and not any(r["server"] == "F" and r.get("start") is not None for r in active)
         for task in list(todo):
-            if any(p in left and p not in done for p in PLAN[task["sid"]]["after"]):
+            if blocked(task):
                 continue
-            slot = fits(task)
-            if slot:
-                slot["start"], slot["end"] = clock, clock + task["min"]
-                running.append(slot)
-                for h in slot["hosts"]:
-                    used[h] = used.get(h, 0) + task["min"]
-                log.append(slot)
-                todo.remove(task)
-        if not running:
-            raise ValueError("no host set can run: " + ", ".join(sorted({t["sid"] for t in todo})))
-        clock = min(r["end"] for r in running)
-        for r in [r for r in running if r["end"] <= clock]:
-            running.remove(r)
-            left[r["sid"]] -= 1
-            if not left[r["sid"]]:
-                done.add(r["sid"])
-    alone = sum(t["min"] for t in log if t["mode"] == "exclusive" and t["server"] == "F")
-    serial = sum(t["min"] for t in log)
-    return {"minutes": clock, "server_alone_minutes": alone, "serial_minutes": serial, "log": log}
+            free = server_free(task)
+            alone = task["mode"] == "exclusive"
+            # One scenario at a time may prepare its hosts while it waits for the Server.
+            if not free and (not alone or not task["before"] or task["server"] in waiting) or collect and not alone:
+                continue
+            chosen = hosts_for(task)
+            if chosen is None:
+                continue
+            task.update(hosts=chosen, begin=clock)
+            if alone and task["before"]:
+                task.update(ready=clock + task["before"])
+                waiting.add(task["server"])
+            else:
+                task.update(start=clock, end=clock + task["before"] + task["min"], ready=clock)
+            for h in chosen:
+                used[h] = used.get(h, 0) + task["before"] + task["min"]
+            active.append(task)
+            log.append(task)
+            todo.remove(task)
+        times = [r["end"] for r in active if r.get("end") is not None] + \
+                [r["ready"] for r in active if r.get("start") is None and r["ready"] > clock]
+        if not times:
+            raise ValueError("no host set can run: " + ", ".join(sorted({t["sid"] for t in todo + active})))
+        clock = min(times)
+        active = [r for r in active if r.get("end") is None or r["end"] > clock]
+    finish = max(t["end"] + t["after"] for t in log)
+    # The longest chain of work that must follow each other, with any number of hosts and Servers.
+    chain = [max(rank, key=rank.get)]
+    while any(chain[-1] in follow[o] for o in follow):
+        chain.append(max((o for o in follow if chain[-1] in follow[o]), key=rank.get))
+    alone = sum(t["end"] - t["start"] for t in log if t["mode"] == "exclusive" and t["server"] == "F")
+    return {"minutes": finish, "server_alone_minutes": alone,
+            "serial_minutes": sum(t["before"] + t["min"] + t["after"] for t in log),
+            "chain": chain, "chain_minutes": rank[chain[0]], "log": log}
+
+
+def estimate(hosts, factor=None):
+    """Planned time of each result, without and with the recovery Server. Not a time limit."""
+    cli, full = cli_ids(companion=False), [s for s in PLAN if s != "P-019" and not s.startswith("DA-")]
+    out = {}
+    for name, ids, extra in (("CLI_ONLY_E2E", cli, {}), ("ALL_CLI_USER_JOURNEYS", cli_ids(), {"forms": True}),
+                             ("FULL_USER_E2E", cli_ids() + [s for s in full if PLAN[s]["lock"] == "M"], {"forms": True, "full": True})):
+        for recovery in (False, True):
+            r = simulate(ids, hosts, recovery, factor=factor, **extra)
+            one = SETUP_MIN + r["minutes"]
+            out.setdefault(name, []).append({"recovery_server": recovery, "one_pass": one, "with_reserve": round(one * (1 + RESERVE)),
+                                             "two_passes": 2 * one, "two_with_reserve": round(2 * one * (1 + RESERVE)),
+                                             "server_alone": r["server_alone_minutes"], "chain_minutes": r["chain_minutes"], "chain": r["chain"]})
+    return out
 
 
 def cli_ids(companion=True, soak=False):
@@ -469,8 +698,22 @@ def cli_ids(companion=True, soak=False):
 
 
 # --- commands --------------------------------------------------------------
+def _proven(items, wanted):
+    """Every criterion has a PASS on a platform that the next scenario uses, or on any if none is common."""
+    for item in items:
+        cells = item.get("cells") or {}
+        same = [c for name, c in cells.items() if name in wanted] or list(cells.values()) or [item]
+        if not any(c["result"] == "PASS" for c in same):
+            return False
+    return bool(items)
+
+
 def next_work(root):
-    """Continuations first, then scenarios whose predecessors have a result."""
+    """Continuations first, then scenarios whose predecessors gave the state that they need.
+
+    A predecessor need not be closed: a sleeping macOS host must not stop work
+    that only needs the Linux part of it.
+    """
     import cli_only_e2e_inventory as cli
     import e2e_scenario_lifecycle as life
     if not life.path(root).exists():
@@ -483,7 +726,16 @@ def next_work(root):
         in_run = set(state["plan"])
         frozen_cells = {sid: rule.get("cells", {}) for sid, rule in state["plan"].items()}
     final = {h["scenario_id"]: h["result"] for h in state["history"] if h["result"] != "SUSPENDED"}
-    out = []
+    ai, forms, out = {}, {}, []
+    book = life.safe_root(root) / "ledger/companion.json"
+    if book.is_file():
+        ledger = json.loads(book.read_text(encoding="utf-8"))
+        ai = {k: ledger["results"][k] for k in ledger["plan"]["ai"]}
+        for fid, row in ledger["plan"]["commands"].items():
+            for cell, item in ledger["results"][fid].items():
+                if item["result"] == "NOT_RUN" and "primary" in row:
+                    left = forms.setdefault(row["primary"], {})
+                    left[cell] = left.get(cell, 0) + 1
     for sid in sorted(in_run, key=lambda s: (s not in active, s not in waiting, PLAN[s]["wave"], s)):
         if sid in final and sid not in active and sid not in waiting:
             continue
@@ -492,13 +744,24 @@ def next_work(root):
         open_cells = frozen_cells[sid] if full else {
             cid: cli.open_cells(item) for cid, item in plan["results"].items()
             if cid.startswith(sid + ".") and item["result"] == "NOT_RUN"}
-        before = [p for p in PLAN[sid]["after"] if p in in_run and p not in final]
+        wanted = sorted({c for cells in frozen_cells[sid].values() for c in cells})
+        pending = [p for p in PLAN[sid]["after"] if p in in_run and p not in final]
+
+        def gave(p, cells):
+            if full:
+                return False
+            if p in ai:
+                return ai[p].get("server", {}).get("result") == "PASS"
+            return _proven([v for c, v in plan["results"].items() if c.startswith(p + ".")], cells)
+        ready = [c for c in wanted if all(gave(p, {c}) for p in pending)]
+        before = [] if ready else [p for p in pending if not gave(p, set(wanted))]
+        share = sorted({n for c in open_cells for n in SHARED.get(c, []) if n != "*" and n in in_run and n not in final})
         place = life.available(root, sid)
         out.append({
             "scenario_id": sid, "wave": PLAN[sid]["wave"],
             "state": "ACTIVE" if sid in active else "CONTINUE" if sid in waiting else
                      "WAITS_FOR" if before else "READY",
-            "waits_for": before, "continuation": waiting.get(sid, {}).get("continuation", ""),
+            "waits_for": before, "ready_platforms": ready, "proof_can_come_from": share, "open_forms": forms.get(sid, {}), "continuation": waiting.get(sid, {}).get("continuation", ""),
             "failed_predecessors": [p for p in PLAN[sid]["after"] if str(final.get(p, "")).startswith("FAIL")],
             "open": open_cells, "lock": PLAN[sid]["lock"], "minutes": minutes(sid),
             "fixtures": sorted({n for cid in [*open_cells, sid] for n in needs(cid)}),
@@ -507,26 +770,35 @@ def next_work(root):
 
 
 def pace(root):
-    """Measured lease time against the plan, and what that means for the rest."""
+    """Measured time against the plan by class, and what that means for the rest of the run."""
     import datetime as dt
-    import cli_only_e2e_inventory as cli
     import e2e_scenario_lifecycle as life
     with life.transaction(root) as (state, _frozen):
         history, in_run = list(state["history"]), set(state["plan"])
-    actual = {}
+
+    def span(a, b):
+        return (dt.datetime.fromisoformat(b) - dt.datetime.fromisoformat(a)).total_seconds() / 60
+    leased, alone = {}, {}
     for h in history:
-        span = dt.datetime.fromisoformat(h["ended_utc"]) - dt.datetime.fromisoformat(h["started_utc"])
-        actual[h["scenario_id"]] = actual.get(h["scenario_id"], 0) + span.total_seconds() / 60
+        sid = h["scenario_id"]
+        leased[sid] = leased.get(sid, 0) + span(h["started_utc"], h["ended_utc"])
+        if state["plan"][sid]["server_access"] == "exclusive":
+            alone[sid] = alone.get(sid, 0) + sum(span(a, b or h["ended_utc"]) for a, b in life.alone(h))
     closed = {h["scenario_id"] for h in history if h["result"] != "SUSPENDED"}
-    optional = {r["SCENARIO_ID"] for r in cli.read_ledger(root)
-                if r["SCENARIO_ID"] == "P-019" and r["PERFORMANCE_PROFILE"] != cli.OPTIONAL_SELECTED}
-    planned = sum(sum(minutes(s)) for s in closed)
-    rest = [s for s in in_run if s not in closed | optional]
-    factor = sum(actual[s] for s in closed) / planned if planned else None
-    schedule = simulate(rest, estate_hosts())["minutes"] if rest else 0
-    return {"closed": len(closed), "open": len(rest), "measured_over_planned": factor and round(factor, 2),
-            "remaining_planned_minutes": schedule,
-            "remaining_estimate_minutes": round(schedule * factor) if factor else None}
+    planned, actual = {}, {}
+    for sid in closed:
+        t, kind = timing(sid, waits=False), PLAN[sid]["class"]
+        planned[kind] = planned.get(kind, 0) + t["before"] + t["held"] + t["cell"]
+        actual[kind] = actual.get(kind, 0) + leased[sid]
+    factor = {k: actual[k] / planned[k] for k in planned if planned[k]}
+    whole = sum(actual.values()) / sum(planned.values()) if planned else None
+    rest = [s for s in in_run if s not in closed and s != "P-019"]
+    use = {k: factor.get(k, whole) for k in CLASS} if whole else None
+    return {"closed": len(closed), "open": len(rest), "measured_over_planned": whole and round(whole, 2),
+            "by_class": {k: round(v, 2) for k, v in factor.items()},
+            "server_alone_minutes_measured": round(sum(alone.values())),
+            "remaining_planned_minutes": simulate(rest, estate_hosts())["minutes"] if rest else 0,
+            "remaining_estimate_minutes": simulate(rest, estate_hosts(), factor=use)["minutes"] if rest and use else None}
 
 
 def check_estate(data, config):
@@ -550,7 +822,7 @@ def check_estate(data, config):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("action", choices=["check", "schedule", "next", "pace", "estate"])
+    p.add_argument("action", choices=["check", "schedule", "estimate", "next", "pace", "estate"])
     p.add_argument("--run-root", type=Path)
     p.add_argument("--ssh-config", type=Path, default=Path.home() / ".ssh/config")
     p.add_argument("--recovery-server", action="store_true")
@@ -563,11 +835,13 @@ def main():
             validate([r["SCENARIO_ID"] for r in cli.scopes(text)], cli.criteria_catalog(text))
             print("E2E_EXECUTION_PLAN=PASS (plan only)")
         elif a.action == "schedule":
-            result = simulate(cli_ids(), estate_hosts(), a.recovery_server)
+            result = simulate(cli_ids(), estate_hosts(), a.recovery_server, forms=True)
             for t in result["log"]:
                 print("%5d-%-5d %-6s %s%s %s" % (t["start"], t["end"], t["sid"], t["server"],
                       "*" if t["mode"] == "exclusive" else " ", ",".join(h[8:] for h in t["hosts"])))
             print(json.dumps({k: v for k, v in result.items() if k != "log"}))
+        elif a.action == "estimate":
+            print(json.dumps(estimate(estate_hosts()), indent=1))
         elif a.action in {"next", "pace"} and not a.run_root:
             p.error(a.action + " needs --run-root")
         elif a.action == "pace":

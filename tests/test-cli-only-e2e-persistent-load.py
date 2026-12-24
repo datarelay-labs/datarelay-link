@@ -22,5 +22,12 @@ class PersistentLoadTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             m.duration("5seconds")
 
+    def test_each_load_case_keeps_its_own_window(self):
+        self.assertEqual(m.check_case("P-001","steady","tcp-up"),"P-001-tcp-up-steady")
+        self.assertEqual(m.check_case("P-013","soak",""),"P-013-soak")
+        for case in ("","unknown"):
+            with self.assertRaises(ValueError):
+                m.check_case("P-001","steady",case)
+
 if __name__=="__main__":
     unittest.main()

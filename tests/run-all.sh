@@ -592,6 +592,7 @@ python3 tests/test-e2e-host-inventory.py
 python3 tests/test-e2e-scenario-lifecycle.py
 python3 tests/test-e2e-execution-plan.py
 python3 tests/test-cli-e2e-mission-plan.py
+python3 tests/test-e2e-proof.py
 python3 tests/test-e2e-owner-preflight-procedure.py
 # CLI-only E2E source/ledger policy and durable load runner contract.
 # These are deterministic non-live regressions; real CLI/soak runs keep

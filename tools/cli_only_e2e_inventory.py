@@ -18,6 +18,7 @@ from pathlib import Path
 from e2e_candidate_identity import bound_installed_head
 import e2e_execution_plan as execution
 import e2e_host_inventory as host_registry
+import e2e_proof as proofs
 import e2e_scenario_lifecycle as lifecycle
 import re
 import tempfile
@@ -192,7 +193,16 @@ def _stage_criterion(root, plan, rows, cid, *, result, installed_head, target, c
         raise ValueError("unknown criterion or legacy run; initialize a new run")
     if result not in {"PASS", "FAIL", "PARTIAL", "FAIL_PRECONDITION", "MEASURED_NOT_QUALIFIED"} | BLOCKED:
         raise ValueError("invalid criterion disposition; unsupported subcases must be documented in the group")
-    if lifecycle_enabled(root):
+    if proofs.required(root) and result == "PASS":
+        # The proof carries its own lease, so a finished lease or another
+        # scenario's action can be used without reserving the hosts again.
+        cache = receipts.setdefault(("proof", evidence), {})
+        if not cache:
+            cache.update(proofs.load_proof(root, evidence, lease_state))
+        proofs.usable_for(cache, cid, target)
+        if installed_head != cache["installed_head"]:
+            raise ValueError("the proof was made on another installed Source HEAD")
+    elif lifecycle_enabled(root):
         lease=(lifecycle.require_active_snapshot(lease_state,cid.split(".")[0],target.split(";"))
                if lease_state is not None else lifecycle.require_active(root,cid.split(".")[0],target.split(";")))
         if lease.get("observe_only") and result=="PASS":
@@ -202,17 +212,22 @@ def _stage_criterion(root, plan, rows, cid, *, result, installed_head, target, c
         if result in BLOCKED:
             blocker(reason)
     item = plan["results"][cid]
-    if item["result"] == "PASS":
+    failed = result in {"FAIL", "FAIL_PRECONDITION"}
+    if item["result"] == "PASS" and not failed:
         raise ValueError("freeze passed criterion evidence; use a new RUN_ID to retest")
     parent = next(r for r in rows if r["SCENARIO_ID"] == cid.split(".")[0])
-    if parent["RESULT"] in POSITIVE | {"NOT_APPLICABLE"}:
+    if parent["RESULT"] in POSITIVE | {"NOT_APPLICABLE"} and not failed:
         raise ValueError("parent verdict frozen; use new RUN_ID")
+    if result == "PASS" and not item.get("cells") and any(cid in c for c in plan.get("platforms_not_assigned", {}).values()):
+        raise ValueError("no assigned host can prove the platforms of this criterion")
     if not target or not command or not evidence or not evidence_file(root, evidence):
         raise ValueError("criterion needs actual action, target and in-run evidence")
     if installed_head and not HEAD_RE.fullmatch(installed_head):
         raise ValueError("installed Source HEAD must be an exact SHA or unknown")
     if result == "PASS":
-        bound_installed_head(CANONICAL.parents[1], plan["source_head"], installed_head)
+        if ("head", installed_head) not in receipts:
+            bound_installed_head(CANONICAL.parents[1], plan["source_head"], installed_head)
+            receipts["head", installed_head] = True
     elif not reason:
         raise ValueError("incomplete criterion needs concrete reason")
     entry = {"result": result, "installed_head": installed_head,
@@ -226,9 +241,13 @@ def _stage_criterion(root, plan, rows, cid, *, result, installed_head, target, c
                          "use a new RUN_ID with the fix, or state the proven test error as " + RETEST)
     # Every attempt stays readable, also when a later one decides the cell.
     attempts = item.get("attempts", []) + [dict(entry, cells=covered)]
+    if parent["RESULT"] in POSITIVE | {"NOT_APPLICABLE"}:
+        # The closed row stays as it was; the run can no longer qualify.
+        plan.setdefault("late_failures", []).append(dict(entry, criterion=cid, cells=covered))
+        return
     if cells:
         for name in covered:
-            if cells[name]["result"] != "PASS":
+            if cells[name]["result"] != "PASS" or failed:
                 cells[name] = entry
         entry = dict(entry, cells=cells, result=combine(cells))
     plan["results"][cid] = dict(entry, attempts=attempts)
@@ -269,7 +288,7 @@ def record_criteria_batch(root, records):
             seen.add(key)
             _stage_criterion(root,plan,rows,**rec,receipts=receipts,lease_state=lease_state)
         # A receipt changed during validation must never be published as PASS.
-        for name,digest in receipts.items():
+        for name,digest in [(n,d) for n,d in receipts.items() if isinstance(n,str)]:
             if not evidence_file(root,name) or hashlib.sha256((root/name).read_bytes()).hexdigest()!=digest:
                 raise ValueError("receipt changed during batch")
         write_json_atomic(criterion_path(root),plan)
@@ -362,7 +381,7 @@ def write_atomic(path: Path, rows: list[dict]):
 
 
 @serialized
-def initialize(root: Path, canonical_text: str, source_head: str, *, extended_soak=False, host_inventory=None, extra_ids=()):
+def initialize(root: Path, canonical_text: str, source_head: str, *, extended_soak=False, host_inventory=None, extra_ids=(), proof=False):
     if not HEAD_RE.fullmatch(source_head):
         raise ValueError("source_head must be exact 40-hex Git SHA")
     root = safe_root(root)
@@ -405,6 +424,8 @@ def initialize(root: Path, canonical_text: str, source_head: str, *, extended_so
     }
     if frozen_hosts is not None:
         receipt["scenario_lifecycle_required"] = True
+        if proof:
+            receipt["proof_schema"] = proofs.SCHEMA
         receipt["host_inventory_sha256"] = hashlib.sha256(frozen_hosts.read_bytes()).hexdigest()
     meta.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with meta.open("x", encoding="utf-8") as fh:
@@ -513,6 +534,13 @@ def record(
                 raise ValueError("terminal scenario requires actual evidence")
             cleanup_evidence = cleanup_evidence or evidence
             lifecycle.evidence(root,cleanup_evidence)
+            left = open_forms(root, sid)
+            if left and result != "NOT_APPLICABLE":
+                raise ValueError("%d command forms of this scenario have no result yet, first: %s" % (len(left), left[0]))
+            if result in POSITIVE and proofs.required(root):
+                short = proofs.shortfall(sid, scenario_proofs(root, groups))
+                if short:
+                    raise ValueError("required repetitions are missing: " + "; ".join(short))
     if result == "NOT_APPLICABLE":
         if sid != "P-020" or not (skip_reason and target and command and evidence and evidence_file(root, evidence)):
             raise ValueError("N/A only for documented unsupported P-020 impairment, with actual evidence")
@@ -559,6 +587,22 @@ def record(
     return current
 
 
+def open_forms(root, sid):
+    """Command forms owned by this scenario without a result, when the run has a command ledger."""
+    path = safe_root(root) / "ledger/companion.json"
+    if not path.is_file():
+        return []
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return sorted("%s@%s" % (fid, cell) for fid, row in data["plan"]["commands"].items() if row.get("primary") == sid
+                  for cell, item in data["results"][fid].items() if item["result"] == "NOT_RUN")
+
+
+def scenario_proofs(root, groups):
+    """Every distinct proof behind the PASS records of one scenario."""
+    names = {a["evidence"] for g in groups for a in g.get("attempts", []) if a["result"] == "PASS"}
+    return [proofs.load_proof(root, n) for n in sorted(names)]
+
+
 def evidence_file(root: Path, relative: str):
     if not relative or Path(relative).is_absolute():
         return False
@@ -587,6 +631,7 @@ def summary(rows: list[dict], plan=None):
     if plan is not None:
         by_id = {r["SCENARIO_ID"]: r for r in included}
         observed_failure |= any(item["result"] in {"FAIL", "FAIL_PRECONDITION"} for item in plan["results"].values())
+        observed_failure |= bool(plan.get("late_failures"))
         all_dispositioned &= not any(item["result"] in {"NOT_RUN", "PARTIAL"} for cid,item in plan["results"].items()
             if by_id[cid.split(".")[0]]["RESULT"] != "NOT_APPLICABLE"
             and (not cid.startswith("P-019.") or selected))
@@ -641,7 +686,7 @@ def main():
     if args.action == "init":
         if not args.source_head:
             p.error("init needs --source-head")
-        initialize(args.run_root, CANONICAL.read_text(encoding="utf-8"), args.source_head, extended_soak=args.extended_soak, host_inventory=host_registry.load())
+        initialize(args.run_root, CANONICAL.read_text(encoding="utf-8"), args.source_head, extended_soak=args.extended_soak, host_inventory=host_registry.load(), proof=True)
     elif args.action == "record":
         if not args.scenario_id or not args.result:
             p.error("record requires --scenario-id and --result")
@@ -668,6 +713,7 @@ def main():
         report["PLATFORMS_NOT_ASSIGNED"] = {k: len(v) for k, v in plan.get("platforms_not_assigned", {}).items()}
         report["PASS_AFTER_TEST_ERROR"] = sorted(cid for cid, item in plan["results"].items()
             if any(a["reason"].startswith(RETEST) for a in item.get("attempts", [])))
+        report["LATE_FAILURES"] = sorted({f["criterion"] for f in plan.get("late_failures", [])})
         if report["PLATFORMS_NOT_ASSIGNED"]:
             report["ALL_APPLICABLE_CLI_E2E_PASS"] = False
     if lifecycle_enabled(args.run_root):

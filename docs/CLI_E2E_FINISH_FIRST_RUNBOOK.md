@@ -1,8 +1,6 @@
 # DataRelay Link 2.4 — CLI Full User E2E: finish-first runbook
 
-Revision 2026-12-24, second edition. For new runs only. A run that already started keeps its own frozen contract. 3.0 and the Web Console are out of scope.
-
-**2026-12-25 integrated execution supplement (new runs only):** [Integrated CLI mission runbook](CLI_E2E_INTEGRATED_RUNBOOK.md) and [51-step matrix](CLI_E2E_INTEGRATED_MISSION_MATRIX.md) route shared same-run proof, corrected wrong-role command cells, reviewed batch recording and close checks. All canonical assertions, existing resource locks and full qualification gates remain intact.
+Revision 2026-12-25, third edition. For new runs only. A run that already started keeps its own frozen contract. 3.0 and the Web Console are out of scope.
 
 This page is for the person or agent who controls the run. The acting user never reads it: that user starts from the installed `drlink` and its own help.
 
@@ -10,6 +8,7 @@ This page is for the person or agent who controls the run. The acting user never
 |---|---|
 | What must be true for each scenario | [Full contract](FULL_USER_E2E_SCENARIOS.md) and [criterion catalog](CLI_ONLY_E2E_CRITERIA.md) |
 | Which wave, hosts, lock, predecessors, fixtures and minutes | [Execution matrix](CLI_E2E_EXECUTION_MATRIX.md), generated from `tools/e2e_execution_plan.py` |
+| Which user missions, actions and effects, and which scenario may supply a proof for another | [Mission matrix](CLI_E2E_INTEGRATED_MISSION_MATRIX.md), generated from `tools/cli_e2e_mission_plan.py` |
 | How to run, stop and continue | This page |
 | Why earlier runs did not finish | [Blocker audit](CLI_ONLY_E2E_BLOCKER_AUDIT.md) |
 
@@ -50,47 +49,72 @@ export DRLINK_E2E_HOST_INVENTORY=~/.config/drlink/e2e-hosts.json
 python3 tools/cli_e2e_companion.py init --run-root "$RUN" --source-head "$HEAD"
 ```
 
-`init` freezes the hosts, 359 criteria with their platforms, the command forms and DA-01..DA-10. Use `cli_only_e2e_inventory.py init` when only `CLI_ONLY_E2E` is wanted.
+`init` freezes the hosts, 359 criteria with their platforms, the command forms and DA-01..DA-10. Use `cli_only_e2e_inventory.py init` when only `CLI_ONLY_E2E` is wanted. A run that started before 25 December keeps its own rules: do not convert its receipts.
 
-Then repeat until `next` is empty:
+Repeat until `next` is empty:
 
 ```sh
-# 1. What can run now. Active and suspended scenarios come first.
+# 1. What can run now, on which platform, and which other scenario could supply a proof.
 python3 tools/e2e_execution_plan.py next --run-root "$RUN"
 
-# 2. Reserve the hosts. The Server lock comes from the plan.
-python3 tools/e2e_scenario_lifecycle.py begin --run-root "$RUN" --scenario-id U-001 \
-  --targets 'frp-e2e-server;frp-e2e-ubuntu22' --namespace "$NS"
+# 2. Reserve the hosts. A scenario that needs the Server alone first prepares its hosts without it.
+python3 tools/e2e_scenario_lifecycle.py begin --run-root "$RUN" --scenario-id A-013 \
+  --targets 'frp-e2e-server;frp-e2e-ubuntu22' --namespace "$NS" --prepare
+python3 tools/e2e_scenario_lifecycle.py lock --run-root "$RUN" --scenario-id A-013
 
-# 3. Act as the user. Save each receipt, then record it at once.
-python3 tools/cli_only_e2e_inventory.py record-criterion --run-root "$RUN" --criterion-id U-001.01 \
-  --result PASS --target frp-e2e-ubuntu22 --installed-head "$HEAD" \
-  --actual-command "$TYPED" --evidence receipts/U-001.01-ubuntu22.txt
-python3 tools/cli_e2e_companion.py record --run-root "$RUN" --id 'show.remote-services#*' \
-  --scenario-id U-001 --result PASS --target frp-e2e-ubuntu22 --installed-head "$HEAD" \
-  --actual-command "$TYPED" --evidence receipts/U-001.01-ubuntu22.txt
+# 3. Act as the user. Save one proof for each action, then use it for everything it shows.
+python3 tools/e2e_proof.py save --run-root "$RUN" --draft pool-1.json --proof receipts/pool-1.json
+python3 tools/e2e_proof.py apply --run-root "$RUN" --proof receipts/pool-1.json \
+  --criteria A-013.01,A-013.03,S-013.01,S-013.03,S-020.02
 
-# 4a. All criteria and platforms have a result: clean up, then close.
-python3 tools/cli_only_e2e_inventory.py record --run-root "$RUN" --scenario-id U-001 --result PASS \
-  --target 'frp-e2e-server;frp-e2e-ubuntu22' --installed-head "$HEAD" --actual-command "$TYPED" \
-  --evidence receipts/U-001.txt --cleanup DONE --cleanup-evidence receipts/U-001-cleanup.txt
+# 4. Read the Server state back and give the Server to the next scenario. Recording can follow later.
+python3 tools/e2e_scenario_lifecycle.py unlock --run-root "$RUN" --scenario-id A-013 \
+  --cleanup-evidence receipts/pool-restored.txt
 
-# 4b. A platform is not free, or the session ends: free the hosts, keep the scenario open.
-python3 tools/cli_only_e2e_inventory.py suspend --run-root "$RUN" --scenario-id U-001 \
-  --continuation 'Publish SSH on Windows and log in from a second host' \
-  --cleanup DONE --cleanup-evidence receipts/U-001-cleanup.txt
+# 5a. Nothing is open: close. The same gaps that check-close names are refused here.
+python3 tools/cli_e2e_mission_plan.py check-close --run-root "$RUN" --scenario-id A-013
+python3 tools/cli_only_e2e_inventory.py record --run-root "$RUN" --scenario-id A-013 --result PASS \
+  --target 'frp-e2e-server;frp-e2e-ubuntu22' --installed-head "$INSTALLED" --actual-command "$TYPED" \
+  --evidence receipts/pool-1.json --cleanup DONE --cleanup-evidence receipts/pool-clean.txt
+
+# 5b. A platform is not free, or the session ends: free the hosts, keep the scenario open.
+python3 tools/cli_only_e2e_inventory.py suspend --run-root "$RUN" --scenario-id A-013 \
+  --continuation 'Fill the Fixed TCP pool and free one port' \
+  --cleanup DONE --cleanup-evidence receipts/pool-clean.txt
 ```
 
-A DA cell uses `begin`, `cli_e2e_companion.py record --id DA-04 --scenario-id DA-04`, and `cli_e2e_companion.py close --id DA-04`.
+A DA cell uses `begin`, one `apply --criteria DA-04` for each step, `cli_e2e_companion.py record --id DA-04 --scenario-id DA-04` for its result and `cli_e2e_companion.py close --id DA-04`.
 
-Rules that the tools enforce:
+### One action, one proof
 
-- A criterion passes only when each of its platforms has a PASS receipt. The target host decides which platform a receipt proves.
-- A failure stays a failure for this Source HEAD. A later PASS needs `RETEST_AFTER_TEST_ERROR:` and the proof that the test was wrong. A product fix needs a new HEAD and a new run.
-- A blocker needs `cause=…; attempted=…; error=…; alternative=…`. Missing time, a closed session, a host in use or an action not yet run is refused as a cause.
-- `PARTIAL` needs passed work and a proven blocker. Unfinished work stays `IN_PROGRESS` and is suspended.
-- Failed cleanup holds back only the hosts named in `--failed-targets`. `recover` frees them after proof.
-- When the process stops between the result and the end of the lease, the same `record` command finishes the close.
+A draft holds what the person or agent saw. `save` adds the run, candidate, lease and digests.
+
+```json
+{"scenario": "A-013", "persona": "administrator", "installed_head": "<40 hex digits shown by system version>",
+ "start_state": "pool range read, two ports in use", "variant": "fill, refuse, free, reuse", "context": "idle",
+ "repeat": {"kind": "cycle", "index": 1}, "started_utc": "…", "ended_utc": "…",
+ "steps": [{"on": "frp-e2e-server", "typed": "drlink show managed-services", "exit": 0, "output": "receipts/pool-1/001.txt"}],
+ "observed": {"frp-e2e-ubuntu22": "last port allocated, next one refused, freed port used again, SSH answered on it"},
+ "final_state": "starting count restored"}
+```
+
+- `observed` names each host that showed the effect. A host that is not named there proves nothing.
+- A step can have `answer` (`no`, `end`, `yes`, `environment`) for a confirmation and `key: tab` for a Tab press.
+- A load proof adds `load` with the case name, the warm-up, the steady window and the measured samples.
+- `apply` finds the command forms by itself from the typed commands, exit codes and output. Nobody claims a form by hand, and a pattern never passes.
+- `apply` can be repeated after a stop. It adds only what is missing.
+- `--result FAIL --reason … --failed-forms …` records what went wrong. A failure seen after a PASS replaces it. A failure seen after the scenario was closed disqualifies the run.
+
+The tool refuses a proof when the run, the candidate, the lease, the host, the time, the background or the platform does not fit, when the Server was not held alone although the scenario needs it, or when the [mission matrix](CLI_E2E_INTEGRATED_MISSION_MATRIX.md) does not name the scenario as a source for that criterion. Then run the action again under the right conditions. It cannot judge whether the observed effect is correct: that stays with the person or agent who saw it.
+
+### Mechanical forms
+
+```sh
+python3 tools/e2e_proof.py probe --run-root "$RUN" --scenario-id U-013 --on frp-e2e-ubuntu22 \
+  --proof receipts/forms-ubuntu22-1.json --installed-head "$INSTALLED" --limit 40
+```
+
+`probe` types help, `?`, Tab, unknown words, wrong-role commands and JSON reads on the installed CLI of a leased host. These forms read or must be refused. Forms that did not behave are listed under `review` and stay open: look at the output, then record a FAIL or type the form again. First discovery by the acting user, wizards, confirmations and every form that changes something are not automated.
 
 ## 4. Lanes, locks and time
 
@@ -101,24 +125,49 @@ Rules that the tools enforce:
 | Server alone | Global policy, names and certificates, port exhaustion, outages, fleet and load |
 | Server alone, may use the recovery Server | Restore, reinstall, update and injected failures |
 
-- Start shared lanes first. They need no order between platforms. Then run the scenarios that need the Server alone.
-- When a Windows or macOS host sleeps, suspend that platform and continue with the next scenario.
-- A load window measures only its own load. Planned disturbances belong to the same scenario. Repeat a window that an outside lane disturbed.
-- One load case is 60 s of warm-up and three windows of 300 s. The soak is 3,600 s without a break. A cut soak starts again from zero.
-- One receipt can prove several scenarios when HEAD, state and assertion are the same. Name the same file in each record.
+- The lock of a scenario did not become weaker. What changed is how long it is held: `--prepare` leases only the hosts, `lock` takes the Server, `unlock` gives it back. Before `lock` and after `unlock` the scenario must not touch the Server. A PASS needs an action inside the locked time.
+- One scenario has one lease, also when its platforms run side by side. `extend` adds a host when it becomes free, `release` returns a host whose part is finished.
+- A successor starts on a platform as soon as its predecessor passed there. A sleeping macOS host stops only macOS work.
+- One load case is 60 s of warm-up and 300 s of steady load with at least three measured samples, one in each third of the window. The contract asks for samples, not for three windows. Each named case has its own window. The soak is 3,600 s without a break; a cut soak starts again from zero.
+- P-018 and most rows of P-024 use the running load of P-013, P-022 or P-016. The contract allows rows to share a window; each row still needs its own action and effect.
+- Planned disturbances belong to the same scenario. Repeat a window that an outside lane disturbed.
 - Only P-011 has an approved numeric limit (p95 of 550 ms or less). The [last measurement](performance/CONCURRENT_AI_CALLS_20261224.md) missed it, so expect a FAIL there until the product changes. Other completed load cases without an approved limit end as `FUNCTIONAL_PASS_NUMERIC_UNQUALIFIED`: correct work under load is still PASS or FAIL, only the number is not judged.
-- The matrix gives the planned hours. After the first ten scenarios use `e2e_execution_plan.py pace`: it compares measured and planned time and projects the rest.
+- The matrix gives the planned hours for each result. After the first ten scenarios use `e2e_execution_plan.py pace`: it measures each class and projects the rest. A run is never stopped because it takes longer than planned.
+
+### Order of work
+
+| Mission | First | Can run beside it |
+|---|---|---|
+| J0 discovery, J1 connect | First use on the Server, then enrollment on every platform | Reads and help on every enrolled host |
+| J2 services | Shared lanes with their own names; pool and Bundle races alone | Windows and macOS lanes as soon as they are enrolled |
+| J3 policy and AI administration | Both directions with real allow and deny | Internet Access lanes on the protected sources |
+| J4 names and certificates | Hostname settings, then DNS and certificates | Everything else while a DNS change spreads: `unlock` before waiting |
+| J5 incidents | Outages with working traffic on every protocol | Preparation of the next exclusive scenario |
+| J6 maintenance | Update first, its state serves O-009; restore last | The recovery Server, when one is assigned |
+| J7 load | Direct baseline, single cases, mixed load, soak | Reads and policy changes that belong to P-018, P-022, P-024 and C-007 |
+| J8 close | Only what no earlier proof covers | Command forms that are still open |
 
 ## 5. Stop and continue
 
-1. Record each criterion right after its receipt. Then a stop loses at most one action.
+1. Apply each proof right after its action. Then a stop loses at most one action.
 2. Start long work as a job on the host that runs it, and save job id, command, start time and log path in the receipt directory before waiting.
 3. After a stop, run `next`, then `e2e_scenario_lifecycle.py status`. Do not repeat a change with an unknown result: read the state with `drlink` first.
 4. The class of the scenario in the matrix says what to restore before the next action.
-5. `e2e_scenario_lifecycle.py owners` lists which run holds which host.
-6. Do not ask the owner again to continue. Stop only when `next` is empty, or when every open row waits for the same proven blocker.
+5. `e2e_scenario_lifecycle.py owners` lists which run holds which host. It sees only runs that use these tools. Before the first change on a Server read `system revisions`: a recent revision that this run did not make means that somebody else is using the host. Suspend and take other work.
+6. `forget` frees the hosts of a run whose private directory no longer exists, after their state was read back.
+7. Do not ask the owner again to continue. Stop only when `next` is empty, or when every open row waits for the same proven blocker.
 
 A product defect is recorded as FAIL. Finish the other criteria, do not change the product during the run, and hand over the findings afterwards. A scenario whose predecessor failed is still tried; use `FAIL_PRECONDITION` only when that failure makes its result impossible.
+
+The tools also enforce these rules:
+
+- A criterion passes only when each of its platforms has a PASS. The host decides which platform a proof covers. A platform without a registered host keeps the criterion open.
+- A failure stays a failure for this Source HEAD. A later PASS needs `RETEST_AFTER_TEST_ERROR:` and the proof that the test was wrong. A product fix needs a new HEAD and a new run.
+- A blocker needs `cause=…; attempted=…; error=…; alternative=…`. Missing time, a closed session, a host in use or an action not yet run is refused as a cause.
+- `PARTIAL` needs passed work and a proven blocker. Unfinished work stays `IN_PROGRESS` and is suspended.
+- A scenario closes only when every command form that it owns has a result, and passes only with the repetitions and load cases of the matrix.
+- Failed cleanup holds back only the hosts named in `--failed-targets`. `recover` frees them after proof.
+- When the process stops between the result and the end of the lease, the same `record` command finishes the close.
 
 ## 6. Checks added for current 2.4 functions
 
@@ -139,13 +188,13 @@ These 27 criteria extend the original scenarios. Each covers the platforms of it
 | A-001.04 | Group A/B current membership add/remove/rename; group list/current counts, IDs stable; no endpoint/host retirement, same-name recreated group new identity, overlap explicitly displayed; independent users validate actual AI claims in companion/full lane. |
 | A-005.05 | The same with a real application through Internet Access. When the last Rule of the WHITELIST expires, access is denied and never opened. |
 | A-009.05 | Encrypted backup, valid validation and TTY restore to disposable test Server; wrong/missing passphrase or corrupt file refuses before mutation; no secret in command/logs; readback config/runtime and actual traffic. Keep prior archive separate. |
-| A-009.06 | Restore with execution authority history: plain restore rejected if withdrawal required; reviewed `system restore ... withdraw-execution` and explicit TTY; local approval and restored AI rules disabled, old credentials not revived; reapprove intentional test identity only. Actual AI job checks companion lane. |
+| A-009.06 | Restore with execution authority history: plain restore rejected if withdrawal required; reviewed `system restore ... withdraw-execution` and explicit TTY; local approval and restored AI rules disabled, old credentials not revived; reapprove intentional test identity only. Actual AI job checks companion lane. After it nothing returns by itself: each AI Identity needs `rotate`, each Rule `enabled` and each host its own approval. An AI Identity that the configuration had disabled stays DISABLED after `rotate`. |
 | A-011.04 | `system execution status/configure/withdraw` in actual local administrator PTY on supported Server/Agent; choose existing nonadmin default, alternative if approved, reject invalid/nonexistent account/workdir, cancel unchanged, withdraw status; Windows native CLI same contract where supported; separate live execution receipts. |
 | A-015.04 | Install a Server in Enterprise single-443 mode as documented. Enroll Linux and Windows, use SSH and HTTPS, confirm that Agents need only TCP 443 for control, then return to Direct mode. Use the recovery Server when assigned. |
 | A-018.04 | `set/unset server publication-domain`, `set server web-publishing enabled/disabled` and review; exact/wildcard DNS observed independently, wrong IP/NXDOMAIN no ready claim, occupied TCP80 truthful, 443 existing other endpoint unaffected. No automatic A/AAAA edits. Revert only owned publication settings. |
 | A-018.05 | Auto naming host-service sanitized lower-case, collision numeric suffix, label length, manual short/full FQDN, reserved/ambiguous name denial; rename retains old mapping until verified, stale name never silently assigned to another host. Inspect stable ID/ACL/Agent and actual separate receiver. |
 | A-019.04 | Prior installed nonempty Server/Agent, compare actual identities, public ports/DNS, ACLs, approval and traffic before update. Local unapproved execution is not implicitly elevated; explicit per-host 1–14 day exception only approved reviewed account/permissions/expiry; withdraw and verify. Approved state not silently inherited. |
-| A-020.05 | Actual check-rollback, supported update then rollback; compare logical allocation vs timestamps and stale dead socket handling, never remove live socket. failure/interruption preserves real endpoints, actual jobs and service readiness. If original target was down, classify actual baseline, not false PASS. |
+| A-020.05 | Actual check-rollback, supported update then rollback; compare logical allocation vs timestamps and stale dead socket handling, never remove live socket. failure/interruption preserves real endpoints, actual jobs and service readiness. If original target was down, classify actual baseline, not false PASS. A product update after which Agents, Remote Services, names, Rules or AI commands do not come back returns to the earlier version by itself and says so. |
 | S-017.05 | Real Cloudflare DNS-01 scoped token with secure input, staging if appropriate, issue/check/renew/remove; DNS challenge propagation and cleanup, unrelated records unchanged; wrong/expired token/provider failure retains valid cert without leakage. Real public trusted issuance is separate from staging and needs approved test zone; no substitute mock PASS. |
 | S-017.06 | Scoped cert import/issue/renew/rollback/revoke, exact outranks wildcard; revoked/expired/invalid exact does not fall back. HTTPS origin trust/SNI/Host vs public scheme, passthrough rejects incompatible fields, bad chain/hostname fail closed. Existing independent traffic and certificate identity measured before/during/after. |
 | S-017.07 | Port-to-FQDN move start, external verification, finish releases only original owned port, cancel keeps original; wrong DNS/unreachable target cannot finish; old connections and stable ID/ACL/port preserved on cancel. Agent offline changes refuse (no fallback to port). |
@@ -161,14 +210,14 @@ Real public commands on isolated test identities. A real AI call, OAuth sign-in 
 | Cell | CLI user sequence | Required direct proof |
 |---|---|---|
 | DA-01 | `set mcp-server`, endpoint/hostname/mode/cert/ACME config, status/help, first-use guided and cancel; reuse existing valid TLS | visible settings/actual TLS check, failed apply unchanged; no external production service; real client discovery separately |
-| DA-02 | `set ai-identity`, listed identity, OAuth selected, approve/deny pending, retry expired/not found; rotate/revoke/remove; static bearer if supported | CLI reflects verified/pending/error and credential lifecycle; actual OAuth callback/token invalidation separately |
+| DA-02 | `set ai-identity`, listed identity, OAuth selected, approve/deny pending, retry expired/not found; rotate/revoke/remove; static bearer if supported | CLI reflects verified/pending/error and credential lifecycle; actual OAuth callback/token invalidation separately `rotate` returns a revoked identity and the old credential stays refused; an identity disabled by configuration is listed DISABLED, `rotate` says so and does not enable it; approval of a revoked or disabled identity is refused and names the next command |
 | DA-03 | permission Object/Group create, edit, references and safe deletion, built-in read-only/full-management; invalid capability/rule | show and test permission decisions, exact scope; no actual OS effect inferred |
 | DA-04 | `set ai-access` direct + wizard, verified identity plus destination one host/group/all-trusted/server:self, path/expiry/job timeout. Explicit policy enabled/disabled/clear on isolated state, deny default, only whitelist | `test ai-access` positive/negative/role/path, `show ai-access ... impact`, log/filter and unchanged unrelated rules; real data operations independently |
 | DA-05 | A and B independent identities/group rules; A current, add/remove/rename/move, overlapping membership, broad all rule interaction, deleted group recreated same name | `set/unset managed-host ... group ...`, `show managed-host-group`, `test ai-access` after each change; separate real client list/exec/read/queued/running revoke, B unaffected; do not assume instant running-lease expiry |
-| DA-06 | local `system execution configure/status/withdraw` and explicit rule `execution host-default` or allowed account/default; server:self separate; root only dual explicit approval | direct policy/grant reports allowed/denied; real benign command UID/default/alt/root with approved rule and host separately, no escalation on denial; path restrictions OS permissions |
+| DA-06 | local `system execution configure/status/withdraw` and explicit rule `execution host-default` or allowed account/default; server:self separate; root only dual explicit approval | direct policy/grant reports allowed/denied; real benign command UID/default/alt/root with approved rule and host separately, no escalation on denial; path restrictions OS permissions On macOS the product says that AI operations do not run there and approves nothing |
 | DA-07 | migration exception status/approve/withdraw named account/capabilities/1–14 days; invalid range, default no, expiration/restart and normal local approval | direct state before/after/expiry, approved scope exactly; real legacy job denied when exception absent, revoked or expired in separate client lane |
 | DA-08 | async job timeout and log filtering, revoke rule/identity, remove group member, terminate active own job and descendants; another authorized identity stays | direct rule/lapse/audit readback; actual client start/poll/input/stop/lease/revoke and independently confirm no surviving own process; already completed effects not undone |
-| DA-09 | export/test/diff/apply backup/restore of AI/admin settings with real secret protection; withdrawal history and rollback rejection | direct CLI no secrets, state safety and explicit reauthorization; actual old credential/job refused |
+| DA-09 | export/test/diff/apply backup/restore of AI/admin settings with real secret protection; withdrawal history and rollback rejection | direct CLI no secrets, state safety and explicit reauthorization; actual old credential/job refused After a restore that withdrew execution: identities listed as revoked, approval names `rotate`, Rules disabled until `enabled`, no local approval left on any host |
 | DA-10 | `unset mcp-server` vs purge, `unset ai-access policy`, unapproved identity, reference-safe deletion, CLI invalid/malformed/wrong role, exact log filters | review and actual removal only test instance/owned records; state and real TLS/client denial independent; restore next baseline. |
 
 ## 7. Open points of the estate

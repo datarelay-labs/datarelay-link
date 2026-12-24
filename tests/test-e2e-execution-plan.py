@@ -63,22 +63,42 @@ class PlanTest(unittest.TestCase):
             self.assertEqual({t["sid"] for t in log}, set(ids))
             for i, a in enumerate(log):
                 for b in log[i + 1:]:
-                    if a["start"] < b["end"] and b["start"] < a["end"]:
+                    if a["begin"] < b["end"] and b["begin"] < a["end"]:
                         self.assertFalse(set(a["hosts"]) & set(b["hosts"]), (a, b))
-                        if a["server"] == b["server"]:
-                            self.assertEqual((a["mode"], b["mode"]), ("shared", "shared"), (a, b))
-            end = {}
+                    if a["start"] < b["end"] and b["start"] < a["end"] and a["server"] == b["server"]:
+                        self.assertEqual((a["mode"], b["mode"]), ("shared", "shared"), (a, b))
             for t in log:
-                end[t["sid"]] = max(end.get(t["sid"], 0), t["end"])
-            for t in log:
-                for before in plan.PLAN[t["sid"]]["after"]:
-                    if before in end:
-                        self.assertGreaterEqual(t["start"], end[before])
+                for before in plan.predecessors(t["sid"], ids):
+                    parts = [p for p in log if p["sid"] == before]
+                    same = [p for p in parts if set(p["cells"]) & set(t["cells"])]
+                    self.assertTrue(all(t["begin"] >= p["end"] for p in same) and (same or any(t["begin"] >= p["end"] for p in parts)),
+                                    (t["sid"], before))
         self.assertNotIn("P-019", ids)
 
     def test_load_case_keeps_contract_durations(self):
-        self.assertEqual((plan.WARMUP_MIN, plan.STEADY_MIN, plan.SAMPLES), (1, 5, 3))
-        self.assertGreaterEqual(plan.PLAN["P-013"]["core"], 60)
+        """The numbers are read from the contract, so neither side can change alone."""
+        text = cli.CANONICAL.read_text(encoding="utf-8")
+        for line in ("WARMUP=60s", "STEADY_STATE_EACH_CASE=300s", "SOAK=3600s", "PERFORMANCE_POINT_SAMPLES=AT_LEAST_3_AFTER_WARMUP_WHERE_MEASURABLE"):
+            self.assertIn(line, text)
+        self.assertEqual((plan.WARMUP_MIN, plan.STEADY_MIN, plan.SAMPLES, plan.SOAK_MIN["P-013"]), (1, 5, 3, 60))
+        self.assertEqual(sum(len(v) for v in plan.CASES.values()), 50)
+        self.assertEqual(plan.timing("P-013")["held"], plan.PLAN["P-013"]["core"])
+
+    def test_repetitions_are_not_below_the_contract(self):
+        least = {"cycle": 3, "fresh": 2, "refused": 1, "recovery": 3, "round": 3, "fault": 2, "contexts": 2, "state": 2}
+        for sid in plan.PLAN:
+            for kind, count in plan.repeats(sid).items():
+                if sid != "C-001":  # one state of the whole fleet, not a race
+                    self.assertGreaterEqual(count, least[kind], (sid, kind))
+
+    def test_estimate_separates_the_three_results(self):
+        rows = plan.estimate(plan.estate_hosts())
+        one = {name: v[0]["one_pass"] for name, v in rows.items()}
+        self.assertLess(one["CLI_ONLY_E2E"], one["ALL_CLI_USER_JOURNEYS"])
+        for v in rows.values():
+            for r in v:
+                self.assertEqual(r["two_passes"], 2 * r["one_pass"])
+                self.assertGreaterEqual(r["one_pass"], r["chain_minutes"])
 
 
 class RunTest(unittest.TestCase):
@@ -268,9 +288,13 @@ class RunTest(unittest.TestCase):
             self.assertTrue(form in used, form)
         self.begin("O-001", "ubuntu", "windows")
         with self.assertRaisesRegex(ValueError, "outside scenario lease"):
-            companion.record(self.root, "show.status#*", "O-001", result="PASS", target="macos", installed_head=HEAD, command="show status", evidence="action.txt")
-        changed = companion.record(self.root, "show.status#*", "O-001", result="PASS", target="ubuntu", installed_head=HEAD, command="show status", evidence="action.txt")
-        self.assertTrue(changed and all(c.endswith("@linux") for c in changed))
+            companion.record(self.root, "show.status#01", "O-001", result="PASS", target="macos", installed_head=HEAD, command="show status", evidence="action.txt")
+        with self.assertRaisesRegex(ValueError, "pattern proves nothing"):
+            companion.record(self.root, "show.status#*", "O-001", result="PASS", target="ubuntu", installed_head=HEAD, command="show status", evidence="action.txt")
+        with self.assertRaisesRegex(ValueError, "pattern proves nothing"):
+            companion.record(self.root, "show.status#01", "O-001", result="PASS", target="ubuntu;windows", installed_head=HEAD, command="show status", evidence="action.txt")
+        changed = companion.record(self.root, "show.status#01", "O-001", result="PASS", target="ubuntu", installed_head=HEAD, command="show status", evidence="action.txt")
+        self.assertEqual(changed, ["show.status#01@linux"])
         self.assertEqual(companion.remaining(self.root, "show status")[0]["open"], ["server", "windows", "macos"])
         cli.suspend(self.root, "O-001", continuation="Repeat discovery on macOS", cleanup="NO_OWNED_RESOURCES", cleanup_evidence="cleanup.txt")
         self.begin("DA-01")
@@ -287,6 +311,11 @@ class RunTest(unittest.TestCase):
         """Every mandatory scenario can be opened, recorded and closed with the planned hosts."""
         agents = ["ubuntu", "debian", "rocky", "windows", "macos"]
         everyone = ";".join(["server", *agents])
+        book = json.loads(companion.ledger(self.root).read_text())
+        for cells in book["results"].values():
+            for cell in cells:
+                cells[cell] = {"result": "BLOCKED_TOOLING"}  # the command ledger is not under test here
+        cli.write_json_atomic(companion.ledger(self.root), book)
         order = plan.validate([s for s in plan.PLAN if not s.startswith("DA-")], cli.criteria_catalog())
         in_run = [s for s in plan.cli_ids(companion=False) if s != "P-019"]
         for sid in sorted(in_run, key=lambda s: order[s]):
@@ -298,6 +327,66 @@ class RunTest(unittest.TestCase):
         report = cli.summary(cli.read_ledger(self.root), cli.read_criteria(self.root))
         self.assertTrue(report["CLI_FUNCTIONAL_E2E_PASS"] and report["EXECUTABLE_SCOPE_COMPLETE"])
         self.assertFalse(report["PERFORMANCE_NUMERIC_QUALIFIED"])
+
+
+    def test_next_needs_the_platform_not_the_closed_predecessor(self):
+        self.begin("U-001", "ubuntu", "debian")
+        for n in (1, 2, 3):
+            self.criterion(f"U-001.0{n}", "PASS", "ubuntu")
+        work = {w["scenario_id"]: w for w in plan.next_work(self.root)}
+        self.assertEqual((work["U-005"]["waits_for"], work["U-005"]["ready_platforms"]), ([], ["linux"]))
+        self.assertEqual(work["U-008"]["ready_platforms"], ["linux"])
+        self.assertEqual(work["S-022"]["waits_for"], ["U-002"])
+        self.assertEqual(work["U-003"]["waits_for"], [])  # Linux only
+        self.assertIn("U-003", work["S-001"]["proof_can_come_from"])
+        mechanical = [v for v in companion.variants().values() if v["primary"] == "U-013" and "windows" in v["cells"]]
+        self.assertEqual(work["U-013"]["open_forms"]["windows"], len(mechanical))
+
+    def test_prepare_lock_unlock(self):
+        entry = life.begin(self.root, "A-018", ["server", "ubuntu"], "names", prepare=True)
+        self.assertNotIn("server", entry["resources"])
+        self.begin("S-014", "debian")
+        with self.assertRaisesRegex(ValueError, "unfinished scenario"):
+            life.lock(self.root, "A-018")
+        cli.suspend(self.root, "S-014", continuation="continue with selectors", cleanup="DONE", cleanup_evidence="cleanup.txt")
+        self.assertEqual(life.lock(self.root, "A-018")["resources"]["server"], "exclusive")
+        with self.assertRaisesRegex(ValueError, "unfinished scenario"):
+            self.begin("S-002", "debian")
+        life.unlock(self.root, "A-018", "cleanup.txt")
+        self.begin("S-002", "debian")
+        self.assertEqual(len(life.alone(life.active(self.root, "A-018"))), 1)
+        with self.assertRaisesRegex(ValueError, "Server alone is prepared"):
+            life.begin(self.root, "U-002", ["server", "rocky"], "web", prepare=True)
+
+    def test_extend_and_release_platform_lanes(self):
+        self.begin("U-001", "ubuntu")
+        self.begin("U-002", "windows")
+        with self.assertRaisesRegex(ValueError, "unfinished scenario"):
+            life.extend(self.root, "U-001", ["windows"])
+        life.extend(self.root, "U-001", ["macos"])
+        with self.assertRaisesRegex(ValueError, "leased Agent hosts"):
+            life.release(self.root, "U-001", ["server"], "DONE", "cleanup.txt")
+        life.release(self.root, "U-001", ["ubuntu"], "DONE", "cleanup.txt")
+        self.begin("S-014", "ubuntu")
+        entry = life.active(self.root, "U-001")
+        self.assertIsNotNone(life.held(entry, "ubuntu")[0][1])
+        self.assertIsNone(life.held(entry, "macos")[0][1])
+        life.release(self.root, "U-001", ["macos"], "FAILED", "cleanup.txt")
+        with self.assertRaisesRegex(ValueError, "cleanup"):
+            self.begin("O-013", "macos")
+
+    def test_lost_run_is_freed_only_without_its_ledger(self):
+        lost = self.root / "lost"
+        lost.mkdir(mode=0o700)
+        cli.initialize(lost, cli.CANONICAL.read_text(encoding="utf-8"), HEAD, host_inventory=data())
+        life.begin(lost, "S-014", ["server", "rocky"], "lost-one")
+        with self.assertRaisesRegex(ValueError, "still has its ledger"):
+            life.forget(self.root, str(lost.resolve()), "cleanup.txt")
+        life.path(lost).unlink()
+        with self.assertRaisesRegex(ValueError, "RESOURCE_BUSY"):
+            self.begin("O-013", "rocky")
+        life.forget(self.root, str(lost.resolve()), "cleanup.txt")
+        self.begin("O-013", "rocky")
 
 
 class EstateTest(unittest.TestCase):

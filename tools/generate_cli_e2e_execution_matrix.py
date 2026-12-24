@@ -27,6 +27,8 @@ FEATURES=(
 ('Agent behind a customer proxy, without and with login','U-012.05 O-002.04'),
 ('Managed Host Groups and AI rules that follow membership','A-001.04 DA-05'),
 ('AI identities, permissions, rules, path scopes, expiry, job timeout','DA-02 DA-03 DA-04 DA-08'),
+('AI identity after a restore: nothing returns by itself, rotate returns a revoked one, a disabled one stays disabled','DA-02 DA-09 A-009.06'),
+('Service isolation: one Agent, name or certificate changes, other sessions continue','C-004.03 C-014.02 P-024.09'),
 ('Execution accounts: approval on the host, withdrawal, exception','A-011.04 DA-06 DA-07'),
 ('Configuration Bundle on Server and Agent','O-007.02 O-014.01 A-010.02 S-018.02'),
 ('Revisions, audit, rollback of configuration','A-008.01 A-008.02 A-017.03'),
@@ -68,36 +70,84 @@ def command_owner(p,cat):
     if p=='system uninstall': return 'O-011 / A-015'
     if p in ('system history','system clear'): return 'A-011 / U-013'
     raise ValueError('unmapped public command '+p+' category='+cat)
+# One scenario owns each form: the user task in which the command is really used.
+FORM_OWNERS=[(re.compile(a),b) for a,b in (
+ (r'^(show status|show agent|system (status|info|version)|menu|help|exit)\b','O-001'),
+ (r'\bmove\b|\bmoves\b|certificate remote-service','S-017'),
+ (r'^(set|unset) server\b','A-018'),
+ (r'managed-host-group|^(set|unset) managed-host \S+ group','A-001'),
+ (r'managed-host .*remote-service|show managed-services','O-004'),
+ (r'managed-host','A-001'),
+ (r'^set enrollment bulk','O-003'),(r'^set enrollment','O-002'),(r'enrollment','A-012'),
+ (r'remote-access.*expires','U-003'),(r'remote-access','A-004'),(r'internet-access','A-005'),
+ (r'^unset (mcp-server|ai-access policy|ai-identity|permission)','DA-10'),
+ (r'mcp-server','DA-01'),(r'ai-identit','DA-02'),(r'permission-','DA-03'),(r'ai-access-log','DA-08'),(r'ai-access','DA-04'),
+ (r'network-','A-002'),(r'service-(object|group)','A-003'),
+ (r'remote-service .*(publication|hostname|application|public-scheme|tls|origin)','U-002'),(r'remote-service','O-004'),
+ (r'proxy','U-012'),(r'^system certificate','A-011'),
+ (r'^system update (check-)?rollback','A-020'),(r'^system update product','A-019'),(r'^system update','O-009'),
+ (r'^system (backup|restore)','A-009'),(r'^system (revisions?|rollback|audit)\b|^system diff(?! configuration)','A-008'),
+ (r'configuration','O-007'),(r'^system (diagnostics|support-bundle)','O-008'),
+ (r'^system (pause|resume|restart|autostart)','O-006'),(r'^system synchronize','O-005'),
+ (r'^system execution .*exception','DA-07'),(r'^system execution','DA-06'),
+ (r'^system uninstall','O-011'),(r'^system (history|clear)','A-011'))]
+def form_owner(path,text):
+    line=text if text.startswith(path) else path
+    for rule,sid in FORM_OWNERS:
+        if rule.search(line):return sid
+    raise ValueError('no owner for form: '+text)
 PLATFORM_TEXT={'l':'Linux','a':'apt family','r':'rpm family','w':'Windows','m':'macOS','P':'every platform','-':'Server only'}
 LOCK_TEXT={'S':'shared','IA':'shared, alone on Internet Access','EN':'shared, alone on enrollment','X':'Server alone','D':'Server alone, may use the recovery Server','M':'MCP Server'}
 def hours(m):return f'{m/60:.0f} h'
 def schedule_text(groups):
     """Planned time, bottleneck and lane layout, computed from the plan."""
     hosts=plan.estate_hosts(); ids=plan.cli_ids()
-    one=plan.simulate(ids,hosts); two=plan.simulate(ids,hosts,recovery_server=True)
-    short=lambda a:a.replace('frp-e2e-','')
+    old=dict(share=False,off=False,waits=False)
+    steps=[('Every scenario alone, three windows for each load case (plan of 24 December)',dict(old,windows=3)),
+           ('One 300 s window for each load case, as the contract says',old),
+           ('Shared proof where the plan names it',dict(old,share=True)),
+           ('Host work and recording outside the Server lock',dict(old,share=True,off=True)),
+           ('Waiting for people and DNS added',{}),
+           ('Command forms added',dict(forms=True))]
+    runs=[(name,plan.simulate(ids,hosts,**o),plan.simulate(ids,hosts,recovery_server=True,**o)) for name,o in steps]
+    one=runs[-1][1]; est=plan.estimate(hosts)
     out=['## Time and lanes','',
-     f'One pass covers {len(ids)} work items ({sum(1 for s in ids if not s.startswith("DA-"))} scenarios and 10 AI administration cells). P-019 is optional and not included. Times are planning estimates, made before the first run. `e2e_execution_plan.py pace` replaces them with measured values.','',
-     '| Layout | One pass | Server alone | Same work one after another |','|---|---|---|---|',
-     f'| One Server | {hours(one["minutes"])} | {hours(one["server_alone_minutes"])} | {hours(one["serial_minutes"])} |',
-     f'| With a recovery Server for the rebuild scenarios | {hours(two["minutes"])} | {hours(two["server_alone_minutes"])} | {hours(two["serial_minutes"])} |','',
-     f'Bottleneck: {one["server_alone_minutes"]*100//one["minutes"]}% of a pass needs the functional Server alone. More Agent hosts do not shorten it. Release needs two passes on one Source HEAD.','',
-     '| Wave | Purpose | Items | Server alone | Load windows |','|---|---|---|---|---|']
+     f'These are planning estimates for {len(ids)} work items ({sum(1 for s in ids if not s.startswith("DA-"))} scenarios and 10 AI administration cells) without the optional P-019. No complete run has been measured. A longer run is not stopped, and a shorter one proves nothing by its length. `e2e_execution_plan.py pace` replaces the estimates by class while a run goes on.','',
+     '| What the plan contains | One Server | With a recovery Server |','|---|---|---|']
+    out+=[f"| {name} | {a['minutes']/60:.1f} h | {b['minutes']/60:.1f} h |" for name,a,b in runs]
+    out+=['',f'The last row still leaves out {plan.SETUP_MIN} minutes to clean the hosts and install the candidate. The next table includes them. The reserve of {plan.RESERVE:.0%} is an assumption for failed steps, reinstalls and sleeping hosts.','',
+     '| Result | Recovery Server | One pass | One pass with reserve | Two passes | Two passes with reserve |','|---|---|---|---|---|---|']
+    for name,rows in est.items():
+        for r in rows:
+            out.append(f"| `{name}` | {'yes' if r['recovery_server'] else 'no'} | {hours(r['one_pass'])} | {hours(r['with_reserve'])} | {hours(r['two_passes'])} | {hours(r['two_with_reserve'])} |")
+    out+=['',f'Only `FULL_USER_E2E` needs two passes on one Source HEAD for a release. Its AI lane runs on the MCP Server beside the CLI lanes. {MIXED_NOTE}','',
+     f"Two things set the length. The functional Server is held alone for {hours(one['server_alone_minutes'])} of the {hours(one['minutes'])} CLI schedule; more Agent hosts do not shorten that part. The longest chain of work that must follow each other takes {hours(one['chain_minutes'])}, with any number of hosts: {' → '.join(one['chain'])}.",'',
+     '### Assumptions behind the numbers','',
+     '| Item | Value | Basis |','|---|---|---|',
+     '| Minutes of each scenario and platform | see the assignment table | estimate |',
+     f'| Load case | {plan.WARMUP_MIN} + {plan.STEADY_MIN} min, soak {plan.SOAK_MIN["P-013"]} min | contract sections 1.3.2 and 12 |',
+     f'| Own work saved by a shared proof | {plan.SHARED_SAVING:.0%} of the share of the criterion | estimate; platform minutes are not reduced |',
+     '| Host preparation and recording outside the lock | by class, at most 40% of the core minutes | estimate |',
+     f'| Waiting for people and DNS | {sum(v for k,v in plan.WAITS.items() if k in ids)} min in the CLI scope | estimate |',
+     f'| One mechanical command (help, refusal, JSON) | {plan.PROBE_SECONDS} s | upper end of 0.2 to 4.1 s for 18 commands on three installed hosts on 24 December, not on the candidate |',
+     f'| Typed form that no scenario step shows | {plan.TYPED_FORM_MIN:.0f} min for {1-plan.TYPED_IN_SCENARIOS:.0%} of them | estimate |','',
+     '| Wave | Purpose | Items | Server alone | Load cases |','|---|---|---|---|---|']
     alone={}
     for t in one['log']:
-        if t['mode']=='exclusive':alone[t['sid']]=alone.get(t['sid'],0)+t['min']
+        if t['mode']=='exclusive':alone[t['sid']]=alone.get(t['sid'],0)+t['end']-t['start']
     for w,goal in plan.WAVES.items():
         mine=[s for s in ids if plan.PLAN[s]['wave']==w]
-        out.append(f"| {w} | {goal} | {len(mine)} | {hours(sum(alone.get(s,0) for s in mine))} | {hours(sum(plan.PLAN[s]['cases']*plan.CASE_MIN for s in mine))} |")
+        out.append(f"| {w} | {goal} | {len(mine)} | {sum(alone.get(s,0) for s in mine)/60:.1f} h | {sum(plan.PLAN[s]['cases'] for s in mine)} |")
     use={}
     for t in one['log']:
-        for h in t['hosts']:use[h]=use.get(h,0)+t['min']
+        for h in t['hosts']:use[h]=use.get(h,0)+t['before']+t['min']
     out+=['','| Host | Platform | Planned use in one pass | Platform cells only this host can prove |','|---|---|---|---|']
     for h in hosts:
         alias=h['ssh_alias']
         only=[c for c in sorted(plan.host_cells(h)) if sum(c in plan.host_cells(o) for o in hosts)==1]
         out.append(f"| {alias} | {h['profile']} | {hours(use.get(alias,0))} | {', '.join(only) or '—'} |")
     return out+['']
+MIXED_NOTE='Real AI clients, consent pages and the optional Plugin stack are outside the control of the plan.'
 def fixture_text(groups):
     where={}
     for cid in [c for g in groups.values() for c in g]+[s for s in plan.PLAN if s not in groups]:
@@ -132,8 +182,9 @@ def render():
     out+=['','## Preconditions, completion and resumption by scenario class','','| Class | Before the first action | Complete when | After an interruption |','|---|---|---|---|']
     out+=[f'| {k} | {b1} | {d} | {r} |' for k,(b1,d,r) in plan.CLASS.items()]
     out+=['','## 116 original scenario assignments','',
-    'Platforms are the minimum that the ledger enforces for each criterion. `W0→W8` starts in the first wave and closes in the last. Minutes are the main lane plus each further platform.','',
-    '| Original ID | Wave | Class | Scenario goal | Criteria | Platforms | Server | After | Fixtures | Minutes |','|---|---|---|---|---|---|---|---|---|---|']
+    'Platforms are the minimum that the ledger enforces for each criterion. `W0→W8` starts in the first wave and closes in the last. Minutes are the main lane plus each further platform, before any shared proof.','',
+    'Counted repetitions and named load cases are checked by the ledger before a PASS. Proofs of other scenarios count when the [mission matrix](CLI_E2E_INTEGRATED_MISSION_MATRIX.md) names them for the criterion.','',
+    '| Original ID | Wave | Class | Scenario goal | Criteria | Platforms | Server | After | Fixtures | Repetitions and load cases | Minutes |','|---|---|---|---|---|---|---|---|---|---|---|']
     for sid,title in ids+[(s,'AI administration, see runbook') for s in plan.PLAN if s.startswith('DA-')]:
         r=plan.PLAN[sid]; mine=groups.get(sid,[])
         detail=f"{mine[0]}–{mine[-1].split('.')[1]}" if mine else ('one cell' if sid.startswith('DA-') else 'full profile')
@@ -141,7 +192,7 @@ def render():
         main,cell=plan.minutes(sid)
         out.append('| '+' | '.join([sid,r['wave']+('→'+r['close'] if r['close']!=r['wave'] else ''),r['class'],esc(title),detail,
             ', '.join(PLATFORM_TEXT[c] for c in r['cells'].split(',')),LOCK_TEXT[r['lock']],', '.join(r['after']) or '—',
-            ', '.join(fixtures) or '—',f"{main}{'+'+str(cell) if cell else ''}"])+' |')
+            ', '.join(fixtures) or '—',' '.join([f'{k}×{v}' for k,v in plan.repeats(sid).items()]+plan.CASES.get(sid,[])) or '—',f"{main}{'+'+str(cell) if cell else ''}"])+' |')
     out+=['','## Public paths: command, role, confirmation, owning user journey','',
     'Every path and form needs its own receipt in the companion ledger (`tools/cli_e2e_companion.py`). A help screen alone is not use of a command. The acting user finds the path in the installed CLI, not here.','',
     '| CLI path | Role | Public flags from catalog | Confirmation | Owning scenario(s) |','|---|---|---|---|---|']

@@ -17,6 +17,7 @@ import re
 import cli_only_e2e_inventory as cli
 import e2e_execution_plan as execution
 import e2e_host_inventory as registry
+import e2e_proof as proofs
 import e2e_scenario_lifecycle as life
 import generate_cli_e2e_execution_matrix as matrix
 from e2e_candidate_identity import bound_installed_head
@@ -79,19 +80,21 @@ def variants():
         if row["roles"] in {"server", "client"}:
             add("refuse", f"{path} on the wrong role: exit code 1 and where to run it")
         if path.split()[0] not in {"menu", "exit", "help"}:
-            add("refuse", f"{path} with an unknown word: exit code 2 and the right form")
+            add("refuse", f"{path} with an unknown word or option: exit code 2 and the right form")
         cells = {"server": ["server"], "client": ["linux", "windows", "macos"],
                  "any": ["server", "linux", "windows", "macos"]}[row["roles"]]
         for number, (kind, text) in enumerate(forms, 1):
             form_id = f"{path.replace(' ', '.')}#{number:02d}"
-            # Wrong-context proof must be observed on the *opposite* role.
-            # Keeping the allowed-role cells for this negative was impossible
-            # to satisfy truthfully and risked 118 mislabeled form outcomes.
-            actual_cells = cells
-            if kind == "refuse" and text.endswith("on the wrong role: exit code 1 and where to run it"):
-                actual_cells = ["linux","windows","macos"] if row["roles"]=="server" else ["server"]
-            out[form_id] = {"path": path, "kind": kind, "form": text, "cells": actual_cells,
-                            "owner": matrix.command_owner(path, row["category"])}
+            # A wrong-role refusal is seen on the other role only.
+            wrong_role = kind == "refuse" and "on the wrong role" in text
+            if wrong_role:
+                shown_on = ["linux", "windows", "macos"] if row["roles"] == "server" else ["server"]
+            else:
+                shown_on = cells
+            out[form_id] = {"path": path, "kind": kind, "form": text, "cells": shown_on,
+                            "owner": matrix.command_owner(path, row["category"]),
+                            "primary": "O-012" if wrong_role else "U-013" if kind in {"help", "refuse", "json"}
+                            else matrix.form_owner(path, text)}
     return out
 
 
@@ -110,7 +113,7 @@ def _digest(data):
     return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 
-def initialize(root, source_head, *, extended_soak=False, host_inventory=None):
+def initialize(root, source_head, *, extended_soak=False, host_inventory=None, proof=False):
     """Start one run: criteria, command variants and AI administration cells."""
     if host_inventory is None:
         raise ValueError("an all-CLI run needs the owner-private host inventory")
@@ -119,7 +122,7 @@ def initialize(root, source_head, *, extended_soak=False, host_inventory=None):
     commands = variants()
     cells = ai_cells()
     cli.initialize(root, cli.CANONICAL.read_text(encoding="utf-8"), source_head, extended_soak=extended_soak,
-                   host_inventory=host_inventory, extra_ids=sorted(cells))
+                   host_inventory=host_inventory, extra_ids=sorted(cells), proof=proof)
     plan = {"commands": commands, "ai": cells}
     results = {k: {c: {"result": "NOT_RUN"} for c in v["cells"] if c in known} for k, v in commands.items()}
     results.update({k: {"server": {"result": "NOT_RUN"}} for k in cells})
@@ -150,43 +153,67 @@ def _cells_of(root, target):
     return out
 
 
-def _stage_record(root, data, chosen, scenario, *, result, target, installed_head, command, evidence, reason="", receipts, lease_state=None):
-    """Stage an actual reviewed form disposition; never writes the ledger."""
+def _stage(root, data, fid, entry, cells):
+    """Put one result on the open cells of one form. Never writes the ledger."""
+    changed = []
+    for name in cells:
+        old = data["results"][fid].get(name)
+        if old is None or (old["result"] == "PASS" and entry["result"] not in {"FAIL"}):
+            continue
+        if entry["result"] == "PASS" and old["result"] == "FAIL" and not entry["reason"].startswith(cli.RETEST):
+            raise ValueError("a later PASS does not remove an observed failure: " + fid)
+        data["results"][fid][name] = entry
+        changed.append(f"{fid}@{name}")
+    return changed
 
+
+def _stage_record(root, data, chosen, scenario, *, result, target, installed_head, command, evidence, reason="",
+                  receipts, lease_state=None):
+    """Check and stage one reviewed result; never writes the ledger."""
     if not chosen:
         raise ValueError("no planned form matches")
     if any(k.startswith("DA-") for k in chosen) and chosen != [scenario]:
         raise ValueError("record one DA cell under its own lease")
     if result not in {"PASS", "FAIL"} | cli.BLOCKED:
         raise ValueError("result must be PASS, FAIL or a proven blocker")
+    if result == "PASS" and (len(chosen) != 1 or ";" in target):
+        raise ValueError("a PASS names one exact form and one host; a pattern proves nothing")
     if result in cli.BLOCKED:
         cli.blocker(reason)
     elif result == "FAIL" and not reason:
         raise ValueError("a failure needs what was expected and what happened")
     if not command:
         raise ValueError("record the command that was typed")
-    lease=(life.require_active_snapshot(lease_state,scenario,target.split(";"))
-           if lease_state is not None else life.require_active(root,scenario,target.split(";")))
+    lease = (life.require_active_snapshot(lease_state, scenario, target.split(";"))
+             if lease_state is not None else life.require_active(root, scenario, target.split(";")))
     if result == "PASS":
         if lease and lease.get("observe_only"):
             raise ValueError("observation-only lease cannot qualify command form")
-        bound_installed_head(ROOT, data["source_head"], installed_head)
+        if proofs.required(root):
+            proof = proofs.load_proof(root, evidence, lease_state)
+            if proof["installed_head"] != installed_head:
+                raise ValueError("the proof was made on another installed Source HEAD")
+            if chosen[0].startswith("DA-"):
+                if proof["scenario"] != scenario:
+                    raise ValueError("a DA cell needs a proof of its own lease")
+                steps = {n: proofs.load_proof(root, n, lease_state) for n in data.get("steps", {}).get(scenario, {})}
+                if any(p["digest"] != data["steps"][scenario][n] for n, p in steps.items()):
+                    raise ValueError("a proof of an earlier step changed")
+                short = proofs.shortfall(scenario, list({**steps, evidence: proof}.values()))
+                if short:
+                    raise ValueError("required repetitions are missing: " + "; ".join(short))
+            elif not any(f == chosen[0] and a == target for f, _, a in proofs.forms_shown(root, proof, {chosen[0]: data["plan"]["commands"][chosen[0]]})):
+                raise ValueError("the typed commands of this proof do not show the form: " + chosen[0])
+        if ("head", installed_head) not in receipts:
+            bound_installed_head(ROOT, data["source_head"], installed_head)
+            receipts["head", installed_head] = True
     if evidence not in receipts:
-        receipts[evidence] = life.evidence(root,evidence)
-    receipt = receipts[evidence]
-    proven = _cells_of(root, target)
+        receipts[evidence] = life.evidence(root, evidence)
     entry = {"result": result, "target": target, "installed_head": installed_head, "command": command,
-             "evidence": evidence, "receipt_sha256": receipt["sha256"], "reason": reason,
+             "evidence": evidence, "receipt_sha256": receipts[evidence]["sha256"], "reason": reason,
              "scenario": scenario, "recorded_utc": cli.utc_now()}
-    changed = []
-    for form in chosen:
-        for name, old in data["results"][form].items():
-            if name not in proven or old["result"] == "PASS":
-                continue
-            if result == "PASS" and old["result"] == "FAIL" and not reason.startswith(cli.RETEST):
-                raise ValueError("a later PASS does not remove an observed failure: " + form)
-            data["results"][form][name] = entry
-            changed.append(f"{form}@{name}")
+    proven = _cells_of(root, target)
+    changed = [c for form in chosen for c in _stage(root, data, form, entry, [n for n in data["results"][form] if n in proven])]
     if not changed:
         raise ValueError("target proves no open platform of these forms")
     data["attempts"].append(dict(entry, forms=changed))
@@ -195,37 +222,153 @@ def _stage_record(root, data, chosen, scenario, *, result, target, installed_hea
 
 @cli.serialized
 def record(root, selector, scenario, *, result, target, installed_head, command, evidence, reason=""):
-    """Legacy single-action interface; existing semantics preserved."""
-    data=read(root)
-    chosen=[k for part in selector.split(",") for k in data["results"] if fnmatch.fnmatchcase(k,part)]
-    changed=_stage_record(root,data,chosen,scenario,result=result,target=target,installed_head=installed_head,
-                          command=command,evidence=evidence,reason=reason,receipts={})
-    cli.write_json_atomic(ledger(root),data)
+    """One result. A pattern is allowed for a failure or a proven blocker, never for a PASS."""
+    data = read(root)
+    chosen = [k for part in selector.split(",") for k in data["results"] if fnmatch.fnmatchcase(k, part)]
+    changed = _stage_record(root, data, chosen, scenario, result=result, target=target, installed_head=installed_head,
+                            command=command, evidence=evidence, reason=reason, receipts={})
+    cli.write_json_atomic(ledger(root), data)
     return changed
 
 
 @cli.serialized
 def record_forms_batch(root, records):
     """Atomic explicit form/target records. No wildcard or multi-host claims."""
-    if not isinstance(records,list) or not 1<=len(records)<=256:
+    if not isinstance(records, list) or not 1 <= len(records) <= 256:
         raise ValueError("form batch must have 1..256 explicit records")
-    data=read(root); receipts={}; seen=set(); changed=[]
-    required={"form_id","scenario","result","target","installed_head","command","evidence","reason"}
-    with life.transaction(root) as (lease_state,_):
+    data, receipts, seen, changed = read(root), {}, set(), []
+    required = {"form_id", "scenario", "result", "target", "installed_head", "command", "evidence", "reason"}
+    with life.transaction(root) as (lease_state, _):
         for rec in records:
-            if not isinstance(rec,dict) or set(rec)!=required or not all(isinstance(v,str) for v in rec.values()):
+            if not isinstance(rec, dict) or set(rec) != required or not all(isinstance(v, str) for v in rec.values()):
                 raise ValueError("form record requires exact named string fields")
-            fid=rec["form_id"]; target=rec["target"]
+            fid, target = rec["form_id"], rec["target"]
             if fid not in data["results"] or ";" in target or not target:
                 raise ValueError("exact form ID and one actual target required (no wildcard)")
-            key=(fid,target)
-            if key in seen: raise ValueError("duplicate form/target in batch")
-            seen.add(key)
-            changed.extend(_stage_record(root,data,[fid],**{k:v for k,v in rec.items() if k!="form_id"},receipts=receipts,lease_state=lease_state))
-        for name,receipt in receipts.items():
-            if life.evidence(root,name)!=receipt: raise ValueError("receipt changed during batch")
-        cli.write_json_atomic(ledger(root),data)
+            if (fid, target) in seen:
+                raise ValueError("duplicate form/target in batch")
+            seen.add((fid, target))
+            changed.extend(_stage_record(root, data, [fid], **{k: v for k, v in rec.items() if k != "form_id"},
+                                         receipts=receipts, lease_state=lease_state))
+        _unchanged(root, receipts)
+        cli.write_json_atomic(ledger(root), data)
     return changed
+
+
+def _unchanged(root, receipts):
+    for name, receipt in receipts.items():
+        if isinstance(name, str) and life.evidence(root, name)["sha256"] != (receipt if isinstance(receipt, str) else receipt["sha256"]):
+            raise ValueError("receipt changed during batch")
+
+
+@cli.serialized
+def apply(root, name, criteria, *, result="PASS", reason="", failed_forms=()):
+    """Use one proof for all criteria it names and for every command form that its steps show.
+
+    Safe to repeat: after a stop between the two ledgers the same call adds only
+    what is missing. A failure is recorded for the named criteria and forms only.
+    """
+    data, plan, rows = read(root), cli.read_criteria(root), cli.read_ledger(root)
+    if not proofs.required(root):
+        raise ValueError("this run was started without proof receipts; use its own record commands")
+    if result not in {"PASS", "FAIL"}:
+        raise ValueError("a proof shows a PASS or a FAIL; record a blocker with its reason instead")
+    if result == "FAIL" and not reason:
+        raise ValueError("a failure needs what was expected and what happened")
+    unknown = [f for f in failed_forms if f not in data["results"]]
+    if unknown:
+        raise ValueError("unknown form: " + ", ".join(unknown))
+    receipts, done = {}, {"criteria": [], "forms": [], "already": [], "steps": ""}
+    with life.transaction(root) as (state, _):
+        proof = proofs.load_proof(root, name, state)
+        bound_installed_head(ROOT, data["source_head"], proof["installed_head"])
+        receipts["head", proof["installed_head"]] = True
+        hosts = ";".join(sorted(proof["observed"]))
+        typed = "; ".join(dict.fromkeys(s["typed"] for s in proof["steps"]))[:400]
+        for cid in criteria:
+            if cid.startswith("DA-"):
+                # One step of an AI cell. The cell passes with its own record after its last step.
+                if cid != proof["scenario"]:
+                    raise ValueError("a DA cell needs a proof of its own lease")
+                data.setdefault("steps", {}).setdefault(cid, {})[name] = proof["digest"]
+                done["steps"] = cid
+                continue
+            if cid not in plan["results"]:
+                raise ValueError("unknown criterion: " + cid)
+            item, targets = plan["results"][cid], hosts
+            if item.get("cells"):
+                agents = [a for a in sorted(proof["observed"]) if _cells_of(root, a) & set(item["cells"])]
+                if not agents:
+                    raise ValueError("no host of this proof has a platform of " + cid)
+                targets = ";".join(agents)
+            if any(a["evidence"] == name and a["receipt_sha256"] == proof["digest"] and a["result"] == result for a in item.get("attempts", [])):
+                done["already"].append(cid)
+                continue
+            if result == "PASS" and item["result"] == "PASS":
+                # A further repetition of a criterion that already has all platforms.
+                proofs.usable_for(proof, cid, targets)
+                item["attempts"].append({"result": "PASS", "evidence": name, "receipt_sha256": proof["digest"], "target": targets,
+                                         "installed_head": proof["installed_head"], "command": typed, "reason": reason,
+                                         "recorded_utc": cli.utc_now(), "cells": []})
+            else:
+                cli._stage_criterion(root, plan, rows, cid, result=result, installed_head=proof["installed_head"], target=targets,
+                                     command=typed, evidence=name, reason=reason, receipts=receipts, lease_state=state)
+            done["criteria"].append(cid)
+        entry = {"installed_head": proof["installed_head"], "command": typed, "evidence": name, "receipt_sha256": proof["digest"],
+                 "scenario": proof["scenario"], "recorded_utc": cli.utc_now()}
+        for fid, cell, alias in proofs.forms_shown(root, proof, data["plan"]["commands"]):
+            if fid in failed_forms or cell not in data["results"][fid] or data["results"][fid][cell]["result"] == "FAIL":
+                continue
+            done["forms"] += _stage(root, data, fid, dict(entry, result="PASS", target=alias, reason=reason if result == "PASS" else ""), [cell])
+        for fid in failed_forms:
+            for alias in sorted({s["on"] for s in proof["steps"]}):
+                done["forms"] += _stage(root, data, fid, dict(entry, result="FAIL", target=alias, reason=reason or "form did not behave as planned"),
+                                        [c for c in _cells_of(root, alias) if c in data["results"][fid]])
+        if done["forms"]:
+            data["attempts"].append(dict(entry, result=result, target=hosts, reason=reason, forms=done["forms"]))
+        if life.evidence(root, name)["sha256"] != proof["digest"]:
+            raise ValueError("receipt changed during batch")
+        cli.write_json_atomic(cli.criterion_path(root), plan)
+        cli.write_json_atomic(ledger(root), data)
+    return done
+
+
+def probe(root, scenario, alias, name, installed_head, limit=40):
+    """Type the open mechanical forms of one leased host and record those that behave as planned.
+
+    Help, Tab, refusals and JSON output only: these read or must be refused. A
+    form that did not behave is listed for review and stays open.
+    """
+    data = read(root)
+    kind = _cells_of(root, alias)
+    commands, folder = data["plan"]["commands"], str(Path(name).with_suffix(""))
+    open_rows = [(fid, row, cell) for fid, row in commands.items() for cell in row["cells"]
+                 if cell in kind and data["results"][fid].get(cell, {}).get("result") == "NOT_RUN" and proofs.probe_lines(row, commands)][:limit]
+    if not open_rows:
+        return {"open": 0}
+    with life.transaction(root) as (state, _):
+        busy = len(state["sessions"]) > 1
+    start, number, tabs = life.now(), 1, []
+    steps = [proofs.run_step(root, alias, "system version", folder, number)]
+    if not installed_head or installed_head not in (life.safe_root(root) / steps[0]["output"]).read_text(encoding="utf-8"):
+        raise ValueError("the host runs another Source HEAD; read its 'system version'")
+    for fid, row, cell in open_rows:
+        for line in proofs.probe_lines(row, commands):
+            number += 1
+            steps.append(proofs.run_step(root, alias, line, folder, number))
+        if row["kind"] == "help":
+            tabs.append(row["path"])
+    if tabs:
+        steps += proofs.tab_steps(root, alias, tabs, folder, number + 1)
+    proofs.save(root, name, {"scenario": scenario, "installed_head": installed_head, "persona": "operator",
+                             "start_state": "installed candidate, no change made", "variant": "shell commands and Tab",
+                             "context": "contention" if busy else "idle", "repeat": {"kind": "read", "index": 1}, "steps": steps,
+                             "observed": {alias: "%d commands answered or refused" % len(steps)},
+                             "final_state": "read or refused, nothing applied", "started_utc": start, "ended_utc": life.now()})
+    got = apply(root, name, [])
+    asked = {"%s@%s" % (fid, cell) for fid, _, cell in open_rows}
+    seconds = sum(s.get("seconds", 0) for s in steps)
+    return {"recorded": len(got["forms"]), "review": sorted(asked - set(got["forms"])), "commands": len(steps), "seconds": round(seconds, 1)}
 
 
 @cli.serialized
@@ -295,7 +438,7 @@ def main():
             out = {"paths": len({v["path"] for v in rows.values()}), "forms": len(rows),
                    "form_platform_cells": sum(len(v["cells"]) for v in rows.values()), "ai_cells": len(ai_cells())}
         elif a.action == "init":
-            out = str(initialize(a.run_root, a.source_head, extended_soak=a.extended_soak, host_inventory=registry.load()))
+            out = str(initialize(a.run_root, a.source_head, extended_soak=a.extended_soak, host_inventory=registry.load(), proof=True))
         elif a.action == "record":
             out = record(a.run_root, a.id, a.scenario_id, result=a.result, target=a.target, installed_head=a.installed_head,
                          command=a.actual_command, evidence=a.evidence, reason=a.reason)

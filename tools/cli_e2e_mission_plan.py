@@ -13,18 +13,18 @@ import json
 from pathlib import Path
 import re
 
-import analyze_cli_e2e_time_optimization as optimization
 import cli_only_e2e_inventory as cli
 import cli_e2e_companion as companion
 import e2e_execution_plan as execution
+import e2e_proof as proofs
 import e2e_scenario_lifecycle as life
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "docs/CLI_E2E_INTEGRATED_MISSION_MATRIX.md"
 JSON_OUTPUT = ROOT / "docs/cli-e2e-integrated-missions.json"
 
-# Scenario owner is the primary mission step. Other steps can supply exact
-# assertion receipts, not merely a scenario label. Original locks still govern.
+# Each scenario belongs to one step. Which other scenario may supply a proof is
+# decided in tools/e2e_execution_plan.py (SHARED_TEXT), not here.
 # Each row: step, owners, concrete user mission, observable oracle, repeat/condition.
 STEPS = [
  ("J0.01","O-001","First-use discovery on installed Server and every distinct Agent role. Start menu, shell/REPL, help, Tab, status/version and role-aware navigation.","Actual transcript, correct routes and role/version, no mutations.","Idle and loaded contexts; independent first-use persona."),
@@ -65,7 +65,7 @@ STEPS = [
  ("J6.06","O-010 O-011 A-011 C-012","Local execution/system status/diagnostics, authorized reboot/autostart, uninstall/reinstall and parallel native reboot.","Native actual service start, stable or re-enrolled identity per intended mode, real traffic and cleanup.","Every required native platform; 3 restart/reconnect where safe, no hypervisor changes."),
  ("J6.07","DA-06 DA-07","Local execution approval/withdraw/expiry and explicit existing-host migration exception before/after upgrade, regular/root execution account transitions.","Local status/readback, rules cannot create local privilege, no implicit approval/restore; actual UID or OS account through M only.","Required before candidate migration where applicable, all supported platforms; direct versus AI evidence distinct."),
  ("J7.01","P-001","Measure same-environment direct target baseline without Link where possible.","Per-direction throughput, CPS, p50/95/99, resource/error and integrity proof.","60s warmup, 300s distinct steady case, >=3 point samples; no fabricated baseline."),
- ("J7.02","P-002 P-003 P-004 P-007","Separate upload/download/full duplex, direct/relay/fixed/HTTPS connect/request latency workload.","Goodput, receiver hashes, independent direction metrics, p50/95/99 and resource time series.","Each required homogeneous case and profile window distinct; preserve three samples and current 3x300 default until approved clarification."),
+ ("J7.02","P-002 P-003 P-004 P-007","Separate upload/download/full duplex, direct/relay/fixed/HTTPS connect/request latency workload.","Goodput, receiver hashes, independent direction metrics, p50/95/99 and resource time series.","Each named case has its own 60 s warm-up and 300 s window with samples in each third; no case borrows another one's window."),
  ("J7.03","P-005 P-006 P-021","CPS ramp/active tiers/saturation boundary and bounded authorized fixture-only single-port pressure.","Attempt/success/error, isolation, denied path not reached, recovery/CPU/RSS/FD, no corruption.","Each required tier distinct, no external/unowned load; controlled profile and explicit recovery."),
  ("J7.04","P-008 P-009 P-010 P-015 P-016","Mixed services, physical 1/2/N host topology, all-host throughput fairness, outbound and simultaneous CPS/policy load.","Per-host metrics and fairness, separate logical vs physical scale, receiver integrity, allow/deny and recovery.","N=every suitable reachable assigned host. Required different workloads cannot share incompatible samples."),
  ("J7.05","C-007 P-018 P-022 P-024","Maintain representative safe load while independent actual CLI show/diagnostics/audit, service CRUD, ACL, egress, Bundle, backup and Agent changes; wrong input and continued FQDN/port traffic.","Each collision row distinct event, actual command latency, traffic/receiver integrity, before/after state and resource return.","Overlap compatible windows only; all collision rows 100%; actual AI under-load separately M; no quiet-only inference."),
@@ -80,45 +80,6 @@ STEPS = [
  ("OPT.01","P-019","Explicitly selected extended 8h or 24h endurance.","Continuous time-series, traffic integrity and post-load recovery.","Optional until selected; does not replace mandatory 3600-second soak."),
 ]
 
-# Criteria that need proofs in multiple missions. This is a required
-# cross-reference, not automatic PASS sharing, and does not change owner.
-CROSS = {
- "U-002.04":["J4.02"],"U-009.01":["J4.01"],"U-009.03":["J1.02"],
- "U-009.05":["J1.02","J4.02"],"U-013.03":["J0.02","J2.08","J8.01"],
- "U-013.05":["J0.01","J0.02","J2.05","J8.01"],"A-016.03":["J3.01","J3.02","M.01"],
- "S-001.02":["J3.02"],"S-020.01":["J1.03"],"S-020.03":["J5.06"],
- "A-018.04":["J4.02"],"A-018.05":["J4.02"],"A-019.04":["J6.07"],
- "A-009.06":["J6.07","M.01"],"A-011.04":["J6.07"],"C-004.03":["J4.02","J7.05"],
- "P-017.01":["J5.01","J5.02","J5.05"],"P-017.02":["J5.01","J5.04"],
- "P-017.03":["J2.07","J5.03"],"P-012.01":["J5.05"],"P-012.03":["J5.02"],
- "P-014.01":["J6.04"],"P-014.03":["J6.04"],"P-018.01":["J0.01","J0.03"],
- "P-024.01":["J0.03","J7.04"],"P-024.02":["J2.04","J3.01"],
- "P-024.03":["J3.02","J2.06","J6.04"],"P-024.04":["J5.01"],
- "P-024.05":["J2.07","J5.04"],"P-024.06":["J7.06"],
- "P-024.07":["J2.08","J8.01"],"P-024.09":["J4.02","J5.05","J6.02"],
- "S-024.01":["J0.01","J0.02"],"S-024.02":["J2.03","J2.08"],
- "S-024.03":["J2.06","J2.08"],"S-024.04":["J2.05","J6.05"],
- "S-024.05":["J1.01","J1.02","J4.02"],"S-024.06":["J5.04","J5.06"],
- "S-024.07":["J2.08","J5.06"],"S-024.08":["J2.05","J3.04"],
- "S-025.01":["J0.01","J7.05"],"S-025.02":["J2.03","J2.04","J3.01","J3.02"],
- "S-025.03":["J1.02","J1.03"],"S-025.04":["J2.06","J6.04","J6.05"],
- "S-025.05":["J5.01","J6.02","J6.03","J6.06"],
- "S-025.06":["J2.07","J5.06","J6.03"],"S-025.07":["J3.04","J4.02"],
-}
-
-# Operational dependency hints are *not* new global blockers; verify
-# per-action actual prerequisite state. Independent steps may execute earlier.
-HINTS = {
- "J1.02":["J1.01"],"J1.04":["J1.02"],"J2.02":["J1.02"],
- "J2.07":["J2.03"],"J3.01":["J2.01"],"J3.02":["J2.03"],
- "J3.03":["J3.04"],"J3.05":["J3.04"],"J4.02":["J4.01"],
- "J5.02":["J1.04","J2.01"],"J5.05":["J1.04","J2.02"],
- "J6.02":["J6.07"],"J6.03":["J6.02"],"J7.02":["J7.01"],
- "J7.03":["J7.01"],"J7.04":["J7.02"],"J7.05":["J7.04"],
- "J7.07":["J6.04"],"J7.08":["J7.04"],"J7.09":["J7.04"],
- "M.02":["M.01"],"M.03":["M.01"],
-}
-
 def build():
     text = cli.CANONICAL.read_text()
     titles = dict(re.findall(r"(?m)^## ([UOASCPX]-\d{3}) [—:-] (.+)$", text))
@@ -129,47 +90,37 @@ def build():
         ids=ids.split()
         if step in steps or set(ids)&set(owner): raise ValueError("duplicate mission ownership")
         steps[step]={"id":step,"owners":ids,"action":action,"oracle":oracle,
-                     "repeat":repeat,"prerequisite_hints":HINTS.get(step,[]),
+                     "repeat":repeat,
                      "criteria":[],"forms":[],"da":[]}
         owner.update({sid:step for sid in ids})
     if set(owner)!=set(execution.PLAN) or set(titles)!=set(owner)-set(companion.ai_cells()):
         raise ValueError("scenario or DA coverage differs from canonical plan")
-    if set(CROSS)-set(catalog) or {s for ss in CROSS.values() for s in ss}-set(steps):
-        raise ValueError("invalid cross-proof")
     criteria={}
     for cid, title in catalog.items():
         sid=cid.split(".")[0]; row=execution.PLAN[sid]; step=owner[sid]
         criteria[cid]={"title":title,"scenario":sid,"step":step,
-            "additional_proof_from":CROSS.get(cid,[]),"platform_spec":execution.CELLS.get(cid,row["cells"]),
+            "shared_proof_from":execution.SHARED.get(cid,[]),"platform_spec":execution.CELLS.get(cid,row["cells"]),
             "fixtures":execution.needs(cid),"legacy_lock":row["lock"]}
         steps[step]["criteria"].append(cid)
     da=companion.ai_cells()
     for sid,v in da.items():
         steps[owner[sid]]["da"].append(sid)
     forms=companion.variants()
-    # The existing command catalog supplies recommended owner scenarios.
-    # DA ranges are expanded; actual recording must use one authorized lease.
     for fid, item in forms.items():
-        candidates=re.findall(r"(?:[UOASCPX]-\d{3}|DA-\d{2})",item["owner"])
-        if "DA-01..DA-10" in item["owner"]:
-            candidates=[f"DA-{n:02d}" for n in range(1,11)] + candidates
-        candidates=list(dict.fromkeys(s for s in candidates if s in owner and not owner[s].startswith("M.")))
-        if not candidates: raise ValueError("no CLI owner for "+fid)
-        # Route the AI path to its actual feature rather than the generic A-006.
-        if item["path"].startswith(("set ai-identity","show ai-identity","unset ai-identity","show ai-identities")):
-            primary="DA-02"
-        elif "ai-access" in item["path"]:
-            primary="DA-04"
-        elif "permission" in item["path"] and "DA-03" in candidates:
-            primary="DA-03"
-        else: primary=candidates[0]
-        if primary not in candidates: primary=candidates[0]
-        item.update({"primary_scenario":primary,"step":owner[primary],"permitted_owner_candidates":candidates})
-        steps[owner[primary]]["forms"].append(fid)
+        if owner[item["primary"]].startswith("M."): raise ValueError("form owned outside the CLI scope: "+fid)
+        item["step"]=owner[item["primary"]]
+        steps[item["step"]]["forms"].append(fid)
     # Full-only and mixed AI responsibility remain explicit, not fake Direct passes.
     mixed = sorted(life.MIXED)
     full_only = sorted(s for s in titles if scope[s]=="EXCLUDED_AI_MCP")
-    return {"schema":1,"base_contract_sha256":hashlib.sha256(text.encode()).hexdigest(),
+    for step in steps.values():
+        step["repeats"]={s:execution.repeats(s) for s in step["owners"]}
+        step["load_cases"]={s:execution.CASES[s] for s in step["owners"] if s in execution.CASES}
+        step["locks"]={s:execution.PLAN[s]["lock"] for s in step["owners"]}
+        step["after"]=sorted({p for s in step["owners"] for p in execution.PLAN[s]["after"] if p not in step["owners"]})
+        step["platforms"]=sorted({c for s in step["owners"] for c in execution.PLAN[s]["cells"].split(",")})
+        step["fixtures"]=sorted({n for c in step["criteria"]+step["owners"] for n in execution.needs(c)})
+    return {"schema":2,"base_contract_sha256":hashlib.sha256(text.encode()).hexdigest(),
             "scenario_titles":titles,"scenario_owner":owner,"steps":steps,"criteria":criteria,
             "forms":forms,"da":da,"full_only":full_only,"mixed_ai":mixed,
             "counts":{"scenarios":len(titles),"cli_scenarios":len(titles)-len(full_only),
@@ -183,20 +134,25 @@ def render(plan):
            "Generated by tools/cli_e2e_mission_plan.py. **Planning and proof routing, not PASS evidence.** Original scenario bodies, roles, repetitions, native platform applicability and existing lease/record/close rules remain authoritative.",
            "",f"Contract SHA256: `{plan['base_contract_sha256']}`. Counts: "+", ".join(f"{k}={v}" for k,v in c.items())+".",
            "","## Execution steps (perform actual public commands and observe real effects)","",
-           "| Step | Original scenario/DA owners | Action | Independent oracle | Repeat / condition | Criteria / forms |",
-           "|---|---|---|---|---|---|"]
+           "Locks: S shared, IA/EN shared but alone on Internet Access or enrollment, X Server alone, D Server alone or recovery Server, M MCP Server. Platforms: l Linux, a apt, r rpm, w Windows, m macOS, P every platform, - Server only.",
+           "",
+           "| Step | Original scenario/DA owners | Before it | Lock, platforms, fixtures | Action | Independent oracle | Condition | Counted repetitions and load cases | Criteria / forms |",
+           "|---|---|---|---|---|---|---|---|---|"]
     for s in plan["steps"].values():
-        lines.append("| "+" | ".join([s["id"]," ".join(s["owners"]),s["action"],s["oracle"],s["repeat"],f"{len(s['criteria'])} / {len(s['forms'])}"])+" |")
-    lines+=["","## All criterion groups: owner, cross-proof, native coverage", "",
-            "| Criterion | Original coverage | Step | Additional proof candidates (verify compatibility) | Platform spec | Fixtures | Existing lock |",
+        lines.append("| "+" | ".join([s["id"]," ".join(s["owners"]),", ".join(s["after"]) or "—",
+            " ".join(f"{k}:{v}" for k,v in s["locks"].items())+"; "+", ".join(s["platforms"])+("; "+", ".join(s["fixtures"]) if s["fixtures"] else ""),
+            s["action"],s["oracle"],s["repeat"],
+            "; ".join(f"{k} "+" ".join([f"{a}×{b}" for a,b in s["repeats"][k].items()]+s["load_cases"].get(k,[])) for k in s["owners"] if s["repeats"][k] or k in s["load_cases"]) or "—",f"{len(s['criteria'])} / {len(s['forms'])}"])+" |")
+    lines+=["","## All criterion groups: owner, shared proof, native coverage", "",
+            "| Criterion | Original coverage | Step | Scenarios that may supply the proof (the tool checks run, candidate, host, time, background) | Platform spec | Fixtures | Lock |",
             "|---|---|---|---|---|---|---|"]
     for cid,v in plan["criteria"].items():
-        lines.append("| "+" | ".join([cid,v["title"],v["step"],", ".join(v["additional_proof_from"]) or "—",v["platform_spec"],", ".join(v["fixtures"]) or "—",v["legacy_lock"]])+" |")
-    lines+=["","## Complete public command forms and platform cells","","Each row is an exact variant ID from the companion catalog. Examples are templates; actual discovered command, effect and platform receipts are required.",
+        lines.append("| "+" | ".join([cid,v["title"],v["step"],("any" if v["shared_proof_from"]==["*"] else ", ".join(v["shared_proof_from"])) or "—",v["platform_spec"],", ".join(v["fixtures"]) or "—",v["legacy_lock"]])+" |")
+    lines+=["","## Complete public command forms and platform cells","","Each row is an exact variant ID from the companion catalog. Examples are templates; the command that was typed, its effect and a receipt for each platform are required.",
             "","| Form ID | Type | Public path/form | Primary original scenario | Step | Platform cells |",
             "|---|---|---|---|---|---|"]
     for fid,v in plan["forms"].items():
-        lines.append("| "+" | ".join([fid,v["kind"],v["form"].replace("|","\\|"),v["primary_scenario"],v["step"],", ".join(v["cells"])])+" |")
+        lines.append("| "+" | ".join([fid,v["kind"],v["form"].replace("|","\\|"),v["primary"],v["step"],", ".join(v["cells"])])+" |")
     lines+=["","## Full User evidence (not covered by CLI ledger)",
             "M-only/conditional original IDs: "+", ".join(plan["full_only"])+".",
             "Mixed-role original IDs: "+", ".join(plan["mixed_ai"])+". Each applicable AI role/substep retains actual independent receipt and canonical Full gate.",
@@ -236,7 +192,7 @@ def remaining(root, plan):
                 classify({"id":cid,"cell":cell,"scenario":cid.split(".")[0]},proof["result"])
         for fid in step["forms"]+step["da"]:
             for cell,proof in comp["results"][fid].items():
-                item={"id":fid,"cell":cell,"scenario":plan["forms"].get(fid,{}).get("primary_scenario",fid)}
+                item={"id":fid,"cell":cell,"scenario":plan["forms"].get(fid,{}).get("primary",fid)}
                 classify(item,proof["result"])
         for parent in step["owners"]:
             if parent in rows and rows[parent]["RESULT"] in {"NOT_RUN","IN_PROGRESS"}:
@@ -256,7 +212,7 @@ def remaining(root, plan):
             continue
         step=plan["steps"][step_id]
         need_criteria=[cid for cid in step["criteria"] if cid.startswith(parent+".")]
-        need_forms=[fid for fid in step["forms"] if plan["forms"][fid]["primary_scenario"]==parent]
+        need_forms=[fid for fid in step["forms"] if plan["forms"][fid]["primary"]==parent]
         if parent in plan["da"]: need_forms.append(parent)
         pending=[]; nonpass=[]; missing=[]
         for cid in need_criteria:
@@ -265,22 +221,37 @@ def remaining(root, plan):
             for cell,proof in (item.get("cells") or {"server-or-scenario":item}).items():
                 if proof["result"] in {"NOT_RUN","IN_PROGRESS"}: pending.append(cid+"@"+cell)
                 elif proof["result"]!="PASS": nonpass.append(cid+"@"+cell+":"+proof["result"])
-            missing.extend(cid+"@"+cell for cell in criteria.get("platforms_not_assigned",{}).get(cid,[]))
+            missing.extend(cid+"@"+platform for platform,names in criteria.get("platforms_not_assigned",{}).items() if cid in names)
         for fid in need_forms:
             for cell,proof in comp["results"][fid].items():
                 if proof["result"] in {"NOT_RUN","IN_PROGRESS"}: pending.append(fid+"@"+cell)
                 elif proof["result"]!="PASS": nonpass.append(fid+"@"+cell+":"+proof["result"])
             if fid in plan["forms"]:
                 missing.extend(fid+"@"+cell for cell in set(plan["forms"][fid]["cells"])-set(comp["results"][fid]))
-        close_checks[parent]={"step":step_id,"open":sorted(pending),"unassigned":sorted(missing),
+        repeats=[]
+        if proofs.required(root) and parent in active|suspended:
+            groups=[criteria["results"][c] for c in need_criteria]
+            names=set(comp.get("steps",{}).get(parent,{}))
+            repeats=proofs.shortfall(parent,cli.scenario_proofs(root,groups)+[proofs.load_proof(root,n) for n in sorted(names)])
+        close_checks[parent]={"step":step_id,"repetitions_missing":repeats,"open":sorted(pending),"unassigned":sorted(missing),
                               "nonpass":sorted(nonpass),"active":parent in active,
                               "already_closed":parent in closed,
-                              "review_close_possible":not pending and not missing,
+                              "review_close_possible":not pending and not missing and not repeats,
                               "late_gap_after_close":parent in closed and bool(pending or missing)}
     return {"run_id":root.name,"source_head":criteria["source_head"],"quarantine":quarantine,
             "unassigned_platforms":criteria.get("platforms_not_assigned",{}),
             "unassigned_form_cells":{fid:sorted(set(v["cells"])-set(comp["results"][fid])) for fid,v in plan["forms"].items() if set(v["cells"])-set(comp["results"][fid])},
-            "steps":out,"scenario_close_checks":close_checks,"note":"Advisory only; reserve actual resources via original lifecycle before action; consult final authoritative summaries."}
+            "steps":out,"scenario_close_checks":close_checks,"note":"A view of the ledgers. The record command refuses the same gaps when a scenario is closed."}
+
+def compact(plan):
+    """One line for each entry, so a change is readable in a diff."""
+    parts=[]
+    for key,value in plan.items():
+        if isinstance(value,dict) and value and all(isinstance(v,(dict,str)) for v in value.values()):
+            rows=",\n".join("  %s: %s"%(json.dumps(k),json.dumps(v,ensure_ascii=False)) for k,v in value.items())
+            parts.append(" %s: {\n%s\n }"%(json.dumps(key),rows))
+        else: parts.append(" %s: %s"%(json.dumps(key),json.dumps(value,ensure_ascii=False)))
+    return "{\n"+",\n".join(parts)+"\n}\n"
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
@@ -308,7 +279,7 @@ def main():
                 return 0 if check["review_close_possible"] and check["active"] else 3
             print(json.dumps(result,ensure_ascii=False))
         else:
-            outputs={OUTPUT:render(plan),JSON_OUTPUT:json.dumps(plan,ensure_ascii=False,indent=2)+"\n"}
+            outputs={OUTPUT:render(plan),JSON_OUTPUT:compact(plan)}
             for path,content in outputs.items():
                 if a.action=="write": path.write_text(content)
                 elif not path.exists() or path.read_text()!=content: raise ValueError("generated mission artifact drift: "+path.name)
@@ -317,4 +288,4 @@ def main():
         p.exit(2,"CLI_E2E_MISSIONS_ERROR: "+str(exc)+"\n")
 
 if __name__=="__main__":
-    main()
+    raise SystemExit(main())
