@@ -349,6 +349,7 @@ python3 tests/test-bootstrap-ca-pin-mismatch-message.py
 ./tests/test-frpctl-manual-enrollment-lifetime.sh
 python3 tests/test-v24-access-rule-lost-update.py
 python3 tests/test-v24-ai-identity-unset-credential-cleanup.py
+python3 tests/test-restored-ai-identity-return.py
 python3 tests/test-v24-stale-apply-no-confirmation-prompt.py
 python3 tests/test-v24-usage-error-newline.py
 python3 tests/test-access-plugin-newuserconn-burst.py
