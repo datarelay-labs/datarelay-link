@@ -522,8 +522,9 @@ frpctl_grammar_payload() {
     printf '%s' "$FRP_CTL_GRAMMAR_PAYLOAD"
     return 0
   fi
-  local built=""
-  built="$(python3 "$(frpctl_entry_py)" --payload "$(frpctl_role_token)" \
+  local built="" entry=""
+  entry="$(frpctl_entry_py)" || return 1
+  built="$(python3 "$entry" --payload "$(frpctl_role_token)" \
     "${FRP_CTL_TEST_ROOT:-${FRP_CLIENT_TEST_ROOT:-${FRP_DEPLOY_TEST_ROOT:-${FRP_UPDATE_ROOT:-}}}}" \
     "$(frpctl_path /etc/drlink/config.json)" "$(frpctl_path /etc/frp/client-state.json)")" || return 1
   FRP_CTL_GRAMMAR_PAYLOAD="$built"
@@ -5391,10 +5392,11 @@ frpctl_dispatch() {
     # A menu runs further commands inside this one: what was found out belongs to one of them.
     local -a matched=()
     if [[ ${#_FRPCTL_MATCHED[@]} -eq 3 ]]; then
-      matched=("$_FRPCTL_ROLE" "${_FRPCTL_MATCHED[@]}")
+      matched=("$_FRPCTL_ROLE" ${_FRPCTL_MATCHED[@]+"${_FRPCTL_MATCHED[@]}"})
       _FRPCTL_MATCHED=()
     else
-      while IFS= read -r line; do matched+=("$line"); done < <(python3 "$(frpctl_entry_py)" --match "$@")
+      line="$(frpctl_entry_py)" || return 1
+      while IFS= read -r line; do matched+=("$line"); done < <(python3 "$line" --match "$@")
       [[ ${#matched[@]} -eq 4 ]] || return 1
     fi
     local _FRPCTL_ROLE="${matched[0]}"

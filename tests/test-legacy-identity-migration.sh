@@ -201,7 +201,8 @@ help_out="$(FRP_CTL_TEST_ROOT="$CLEAN/root-missing" PATH="$CLEAN/usr/local/bin:$
 # Backend resolves via absolute /usr/local/lib/drlink only when installed system-wide.
 # For harness, invoke with backend beside wrapper by placing both under a prefix.
 PREFIX="$WORK/prefix"
-mkdir -p "$PREFIX/bin" "$PREFIX/lib"
+mkdir -p "$PREFIX/bin"
+cp -r "$ROOT/lib" "$PREFIX/lib"
 install -m 0755 "$ROOT/tools/frpctl" "$PREFIX/lib/frpctl"
 # Wrapper looks for sibling tools/frpctl or /usr/local/lib/drlink/frpctl.
 # Emulate source-tree layout for this assertion:
